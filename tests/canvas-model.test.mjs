@@ -63,6 +63,73 @@ try {
   const minimap = await modules.load('projectCanvas/minimapGeometry.js');
   const shortcuts = await modules.load('shortcuts.js');
 
+  const boundary = (sizeId, x, y, width, height) => ({ pageId: 'p', sizeId, label: sizeId, kind: 'page', rect: { x, y, width, height } });
+  await test('boundary guides choose the nearest match per axis before the grid', () => {
+    const rect = { x: 96, y: 297, width: 40, height: 40 };
+    const snapped = geometry.snapBoundaryRect(rect, [boundary('a', 100, 0, 200, 100), boundary('b', 400, 300, 100, 100)], 6,
+      { fallback: { ...rect, x: 96, y: 296 } });
+    assert.deepEqual(snapped.offsets, { x: 4, y: 3 });
+    assert.deepEqual(snapped.rect, { x: 100, y: 300, width: 40, height: 40 });
+    assert.deepEqual(snapped.guides, [
+      { axis: 'x', from: { x: 100, y: 0 }, to: { x: 100, y: 340 } },
+      { axis: 'y', from: { x: 100, y: 300 }, to: { x: 500, y: 300 } },
+    ]);
+    assert.deepEqual(rect, { x: 96, y: 297, width: 40, height: 40 });
+  });
+
+  await test('all moving edges can match any boundary edge or centre', () => {
+    for (const target of [100, 140, 180]) for (const edge of [0, 0.5, 1]) {
+      const rect = { x: target - 20 * edge + 2, y: 0, width: 20, height: 20 };
+      const snapped = geometry.snapBoundaryRect(rect, [boundary('a', 100, 1000, 80, 100)], 6);
+      assert.equal(snapped.offsets.x, -2);
+      assert.equal(snapped.rect.x + 20 * edge, target);
+    }
+    for (const target of [100, 140, 180]) for (const edge of [0, 0.5, 1]) {
+      const rect = { x: 0, y: target - 20 * edge + 2, width: 20, height: 20 };
+      const snapped = geometry.snapBoundaryRect(rect, [boundary('a', 1000, 100, 100, 80)], 6);
+      assert.equal(snapped.offsets.y, -2);
+      assert.equal(snapped.rect.y + 20 * edge, target);
+    }
+  });
+
+  await test('guides span every boundary on the matched line and exclude the mover', () => {
+    const rect = { x: 104, y: 203, width: 40, height: 40 };
+    const snapped = geometry.snapBoundaryRect(rect, [boundary('self', 104, 203, 40, 40),
+      boundary('a', 100, -500, 200, 100), boundary('b', 100, 800, 200, 100)], 6,
+      { excludeSizeId: 'self', fallback: { ...rect, y: 200 } });
+    assert.deepEqual(snapped.offsets, { x: -4, y: null });
+    assert.equal(snapped.rect.y, 200);
+    assert.deepEqual(snapped.guides, [{ axis: 'x', from: { x: 100, y: -500 }, to: { x: 100, y: 900 } }]);
+  });
+
+  await test('drawing snaps only the free corner and keeps the anchor or centre fixed', () => {
+    const rect = { x: 10, y: 20, width: 87, height: 73 };
+    const corner = { x: 1, y: 1 };
+    const snapped = geometry.snapBoundaryRect(rect, [boundary('a', 100, 500, 100, 100)], 6,
+      { corner, fallback: { ...rect, width: 86, height: 76 } });
+    assert.deepEqual(snapped.rect, { x: 10, y: 20, width: 90, height: 76 });
+    assert.deepEqual(snapped.offsets, { x: 3, y: null });
+    assert.deepEqual(geometry.snapBoundaryRect(rect, [boundary('anchor', 10, 20, 400, 400)], 6, { corner }).guides, []);
+    const backwards = geometry.snapBoundaryRect({ x: 13, y: 23, width: 87, height: 77 }, [boundary('a', 10, 20, 400, 400)], 6,
+      { corner: { x: 0, y: 0 } });
+    assert.deepEqual(backwards.rect, { x: 10, y: 20, width: 90, height: 80 });
+    const centred = geometry.snapBoundaryRect({ x: 10, y: 20, width: 180, height: 160 }, [boundary('a', 193, 183, 200, 200)], 6,
+      { corner, fromCentre: true });
+    assert.deepEqual(centred.rect, { x: 7, y: 17, width: 186, height: 166 });
+  });
+
+  await test('guide thresholds scale with zoom and no candidates preserve the grid fallback', () => {
+    const rect = { x: 0, y: 0, width: 20, height: 20 };
+    const candidates = [boundary('a', 27, 100, 100, 100)];
+    assert.equal(geometry.snapBoundaryRect(rect, candidates, 6 / 1).offsets.x, null);
+    assert.equal(geometry.snapBoundaryRect(rect, candidates, 6 / 0.5).offsets.x, 7);
+    assert.equal(geometry.snapBoundaryRect(rect, [boundary('a', 26, 100, 100, 100)], 6).offsets.x, 6);
+    const fallback = { ...rect, x: 8, y: 8 };
+    assert.deepEqual(geometry.snapBoundaryRect(rect, [], 6, { fallback }), { rect: fallback, offsets: { x: null, y: null }, guides: [] });
+    assert.equal(geometry.snapBoundaryRect({ ...rect, width: 2 }, [boundary('a', 0, 100, 100, 100)], 6,
+      { corner: { x: 1, y: 1 } }).offsets.x, null);
+  });
+
   const baseStyle = () => ({
     fill: '#ffffff',
     stroke: { color: null, width: 0 },

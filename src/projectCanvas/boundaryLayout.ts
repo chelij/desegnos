@@ -61,6 +61,56 @@ export function drawnBoundaryRect(start: Point, end: Point, spacing: number): Re
     height: Math.max(MIN_SIZE, Math.abs(snapValue(end.y, spacing) - snapValue(start.y, spacing))) };
 }
 
+export type BoundaryGuide = { axis: 'x' | 'y'; from: Point; to: Point };
+
+type BoundarySnapOptions = {
+  excludeSizeId?: string;
+  fallback?: Rect;
+  // Drawing uses only the free edges: 0 is left/top, 1 is right/bottom.
+  corner?: { x: 0 | 1; y: 0 | 1 };
+  fromCentre?: boolean;
+};
+
+/** Match unsnapped geometry first; use the grid fallback independently on unmatched axes. */
+export function snapBoundaryRect(rect: Rect, boundaries: Boundary[], threshold: number, options: BoundarySnapOptions = {}) {
+  const candidates = boundaries.filter(item => item.sizeId !== options.excludeSizeId);
+  const result = { ...(options.fallback ?? rect) };
+  const offsets: { x: number | null; y: number | null } = { x: null, y: null };
+  const matches: { axis: 'x' | 'y'; value: number; boundaries: Boundary[] }[] = [];
+  for (const axis of ['x', 'y'] as const) {
+    const dimension = axis === 'x' ? 'width' : 'height';
+    const edges = options.corner ? [options.corner[axis]] : [0, 0.5, 1];
+    let best: { offset: number; value: number } | null = null;
+    for (const boundary of candidates) for (const edge of [0, 0.5, 1]) for (const movingEdge of edges) {
+      const value = boundary.rect[axis] + boundary.rect[dimension] * edge;
+      const offset = value - rect[axis] - rect[dimension] * movingEdge;
+      const growth = options.corner ? offset * (options.corner[axis] === 0 ? -1 : 1) * (options.fromCentre ? 2 : 1) : 0;
+      if (rect[dimension] + growth < MIN_SIZE) continue;
+      if (Math.abs(offset) <= threshold && (!best || Math.abs(offset) < Math.abs(best.offset))) best = { offset, value };
+    }
+    if (!best) continue;
+    offsets[axis] = best.offset;
+    result[axis] = rect[axis]; result[dimension] = rect[dimension];
+    if (options.corner) {
+      const direction = options.corner[axis] === 0 ? -1 : 1;
+      result[dimension] += direction * best.offset * (options.fromCentre ? 2 : 1);
+      if (options.fromCentre) result[axis] -= direction * best.offset;
+      else if (direction === -1) result[axis] += best.offset;
+    } else result[axis] += best.offset;
+    matches.push({ axis, value: best.value, boundaries: candidates.filter(item =>
+      [0, 0.5, 1].some(edge => item.rect[axis] + item.rect[dimension] * edge === best.value)) });
+  }
+  const guides: BoundaryGuide[] = matches.map(({ axis, value, boundaries: matched }) => {
+    const other = axis === 'x' ? 'y' : 'x', dimension = axis === 'x' ? 'height' : 'width';
+    const rects = [result, ...matched.map(item => item.rect)];
+    const start = Math.min(...rects.map(item => item[other]));
+    const end = Math.max(...rects.map(item => item[other] + item[dimension]));
+    return { axis, from: axis === 'x' ? { x: value, y: start } : { x: start, y: value },
+      to: axis === 'x' ? { x: value, y: end } : { x: end, y: value } };
+  });
+  return { rect: result, offsets, guides };
+}
+
 export function pageRectFromCanvas(rect: Rect, origin: Point): Rect {
   return { x: rect.x - origin.x, y: rect.y - origin.y, width: rect.width, height: rect.height };
 }

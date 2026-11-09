@@ -149,6 +149,7 @@ export function useProjectCanvas({
   }
   const moving = activeDrag?.kind === 'move-boundary' && activeDrag.moved ? activeDrag : null;
   const draft = activeDrag?.kind === 'draw-boundary' ? activeDrag.rect : null;
+  const boundaryGuides = activeDrag?.kind === 'move-boundary' || activeDrag?.kind === 'draw-boundary' ? activeDrag.guides ?? [] : [];
   const draftNote = activeDrag?.kind === 'draw-note' ? activeDrag.rect : null;
   const draftElement = activeDrag?.kind === 'draw-element' ? activeDrag : null;
   const marquee = activeDrag?.kind === 'marquee' && activeDrag.moved ? rectFromPoints(activeDrag.start, activeDrag.current) : null;
@@ -615,7 +616,7 @@ export function useProjectCanvas({
     surface, tool, requestShape, panning, spaceHeld, zoomHeld, painterArmed, play, dropHover, dotStyle,
     pointerDown, keyDown, doubleClick, paste, dropText, imagePicker, chooseImage, camera, scrubbed, focused,
     selection, moving, openPage, editing, movingElements, openPlaceholder, viewport, inverse, project,
-    boundaries, requestDraft, draftArea, selectRequest, movingItems, draftNote, draft, boundaryKind,
+    boundaries, requestDraft, draftArea, selectRequest, movingItems, draftNote, draft, boundaryGuides, boundaryKind,
     draftElement, marquee, zoomRect, entries, autoLinks, behaviours, pointerDraft, selectedPointerIds, pointerStates,
     choosePointer, updatePointer, createdPointer, selectionScreen, viewSize,
     selectionFill, selectionLinked, selectionLinkable, selectionHyperlink, focusElementLink, selectionScope, setSelectionFill, alignSelection, distributeSelection,

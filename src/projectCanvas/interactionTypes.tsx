@@ -2,7 +2,7 @@ import { ELEMENT_DEFAULTS } from '../generated/limits';
 import { type BoundaryToolKind } from './boundaryDefaults';
 import type { ProjectEdits } from '../session/projectEdits';
 import { MIN_SIZE, snapValue, type CanvasCamera, type Point } from './camera';
-import { drawnBoundaryRect } from './boundaryLayout';
+import { drawnBoundaryRect, type BoundaryGuide } from './boundaryLayout';
 import { type CanvasTarget, type ElementTarget, type RequestBox } from './canvasTargets';
 import { type ReferenceCorner } from './referenceGeometry';
 import type { Command, WorkspaceView, Element, ElementKind, NamedView, PointerSource, PointerStateView, PointerTarget, Project, Rect } from '../types';
@@ -16,9 +16,9 @@ import { elementPath, elementParents, findPageElement, axisLockedDelta, type Ele
 
 type PanDrag = { kind: 'pan'; pointerId: number; start: Point; camera: CanvasCamera; moved: boolean; pageId: string | null };
 
-export type MoveBoundaryDrag = { kind: 'move-boundary'; pointerId: number; start: Point; pageId: string; sizeId: string; origin: Rect; rect: Rect; moved: boolean };
+export type MoveBoundaryDrag = { kind: 'move-boundary'; pointerId: number; start: Point; pageId: string; sizeId: string; origin: Rect; rect: Rect; guides?: BoundaryGuide[]; moved: boolean };
 
-type DrawBoundaryDrag = { kind: 'draw-boundary'; pointerId: number; start: Point; rect: Rect; moved: boolean };
+type DrawBoundaryDrag = { kind: 'draw-boundary'; pointerId: number; start: Point; rect: Rect; guides?: BoundaryGuide[]; moved: boolean };
 
 type DrawRequestAreaDrag = { kind: 'draw-request-area'; pointerId: number; start: Point; current: Point; shape: 'rect' | 'ellipse' | 'freehand'; points: Point[]; keys?: { square: boolean; fromCentre: boolean }; moved: boolean };
 

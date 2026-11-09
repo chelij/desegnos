@@ -4,7 +4,7 @@ import type { ProjectCanvasProps } from './interactionTypes';
 import { type PointerEvent as ReactPointerEvent } from 'react';
 import { canvasTargetKey, type CanvasTarget, type ElementTarget } from './canvasTargets';
 import { fitCamera, MAX_ZOOM, panCamera, zoomCameraAt, type CanvasCamera, type Point } from './camera';
-import { boundaryAt, type Boundary } from './boundaryLayout';
+import { boundaryAt, snapBoundaryRect, type Boundary } from './boundaryLayout';
 import { referenceNoteRect, movedReferenceRect, resizedReferenceRect, CLICK_NOTE_SIZE } from './referenceGeometry';
 import { samePointerEndpoint } from './pointerGeometry';
 import { steppedZoom } from './camera';
@@ -358,7 +358,7 @@ export function createCanvasInteraction(context: () => InteractionContext) {
   }
 
   function pointerMove(event: DragInput) {
-    const { drag, touched, setCamera, worldPoint, lastPointer, camera, renderDrag, project } = context();
+    const { drag, touched, setCamera, worldPoint, lastPointer, camera, renderDrag, project, boundaries } = context();
     const active = drag.current;
     if (!active || active.kind === 'polygon-request' || active.pointerId !== event.pointerId) return;
     if (active.kind === 'pan') {
@@ -375,9 +375,21 @@ export function createCanvasInteraction(context: () => InteractionContext) {
     // A click that wobbles a few pixels is still a click, not a drag.
     if (!active.moved && Math.hypot(point.x - pointerStart.x, point.y - pointerStart.y) * camera.zoom < 4) return;
     active.moved = true;
-    if (active.kind === 'move-boundary') {
-      active.rect = { ...active.origin, ...snapPoint({ x: active.origin.x + point.x - active.start.x, y: active.origin.y + point.y - active.start.y }, project.gridSettings.snap ? project.gridSettings.spacing : 0) };
-    } else if (active.kind === 'draw-boundary') active.rect = boundaryDrawRect(active.start, point, { square: event.shiftKey, fromCentre: event.altKey }, project.gridSettings.snap ? project.gridSettings.spacing : 0);
+    if (active.kind === 'move-boundary' || active.kind === 'draw-boundary') {
+      const spacing = project.gridSettings.snap ? project.gridSettings.spacing : 0;
+      const moving = active.kind === 'move-boundary';
+      const keys = { square: event.shiftKey, fromCentre: event.altKey };
+      const start = snapPoint(active.start, spacing);
+      const rect = moving ? { ...active.origin, x: active.origin.x + point.x - active.start.x, y: active.origin.y + point.y - active.start.y }
+        : boundaryDrawRect(start, point, keys, 0);
+      const fallback = moving ? { ...rect, ...snapPoint(rect, spacing) } : boundaryDrawRect(active.start, point, keys, spacing);
+      const snapped = snapBoundaryRect(rect, event.ctrlKey || event.metaKey ? [] : boundaries, 6 / camera.zoom, {
+        fallback, excludeSizeId: moving ? active.sizeId : undefined,
+        corner: moving ? undefined : { x: point.x < start.x ? 0 : 1, y: point.y < start.y ? 0 : 1 },
+        fromCentre: !moving && event.altKey,
+      });
+      active.rect = snapped.rect; active.guides = snapped.guides;
+    }
     else if (active.kind === 'draw-request-area') {
       active.current = point;
       active.keys = { square: event.shiftKey, fromCentre: event.altKey };
