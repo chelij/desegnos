@@ -108,6 +108,26 @@ export function createEditorActions(context: () => Context) {
     return !!entry && (entry.enabled?.() ?? true);
   }
 
+  function disabledReason(action: ActionId): string | undefined {
+    if (can(action)) return;
+    const entry = entries[action];
+    if (!editorProject() && !(entry?.withoutProject ?? bindingOf(action)?.withoutProject)) return context().current.current?.project ? 'Return to the canvas to use this command.' : 'Open a project to use this command.';
+    if (action === 'undo' || action === 'redo') return `No changes to ${action}.`;
+    if (action === 'checkUpdates') return 'An update check is already running.';
+    if (action === 'recoverUnsaved') return 'No recovered projects are available.';
+    if (action === 'paste' || action === 'pasteChoice') return 'Copy layers and choose a boundary to paste into.';
+    if (action === 'pasteStyle') return 'Copy a style and select layers to apply it to.';
+    if (action === 'bold' || action === 'italic') return 'Edit text to change its formatting.';
+    if (action === 'fontSizeUp' || action === 'fontSizeDown') return 'Select a text layer without editing its text.';
+    if (action === 'group') return 'Select at least two layers in the same boundary.';
+    if (action === 'stack') return 'Select layers in the same boundary.';
+    if (action === 'ungroup') return 'Select one group.';
+    if (action === 'requestFromShape') return 'Select one layer.';
+    if (action === 'distributeHorizontal' || action === 'distributeVertical') return 'Select at least three layers.';
+    if (action === 'selectChild') return 'Select a layer with children.';
+    return 'Select layers or a boundary that supports this command.';
+  }
+
   function perform(action: ActionId, event: ActionEvent = NO_ACTION_EVENT) {
     if (!can(action) || event.repeat && bindingOf(action)?.repeat === false) return;
     if (action === 'paste' && event !== NO_ACTION_EVENT) return;
@@ -124,7 +144,7 @@ export function createEditorActions(context: () => Context) {
     return { id, label: actionLabel(action), shortcut: actionKeys(action), disabled: !can(action), action: () => perform(action) };
   }
 
-  return { perform, can, menuItem };
+  return { perform, can, disabledReason, menuItem };
 }
 
 /** The editor-level actions, for components that render buttons from them. */

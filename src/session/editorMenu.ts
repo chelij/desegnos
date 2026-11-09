@@ -67,7 +67,7 @@ export function paletteCommands(actions: EditorActions, menuItems: MenuItem[]): 
   return [
     ...KEYMAP.filter(binding => binding.action !== 'commandPalette' && binding.palette !== false).map(binding => ({
       id: `action:${binding.action}`, label: binding.label, keys: binding.display, group: binding.group,
-      disabled: !actions.can(binding.action),
+      disabled: !actions.can(binding.action), disabledReason: actions.disabledReason(binding.action),
       run: () => actions.perform(binding.action),
     })),
     ...menuPaletteCommands(menuItems),

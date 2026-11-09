@@ -6,15 +6,19 @@ import { errorValue, type ErrorValue } from '../errorMessage.js';
 import type { GenerationJobView, IdentityAnalysis, WorkspaceView } from '../types';
 
 /** Closing or restarting asks first when work is unsaved or a generation or analysis is still running. */
-export function useWindowClose({ settle, current, generation, aiAuthentication, setError }: {
+export function useWindowClose({ saveAll, discardAll, settle, current, generation, aiAuthentication, setError }: {
+  saveAll: () => Promise<boolean>;
+  discardAll: () => Promise<void>;
   settle: () => Promise<void>;
   current: { current: WorkspaceView | null };
   generation: { current: GenerationJobView | null };
   aiAuthentication: { current: { authentication: string } | null };
   setError: (message: ErrorValue) => void;
 }) {
-  const [closeRequest, setCloseRequest] = useState<{ action: string; message: string; resolve: (answer: boolean) => void } | null>(null);
+  const [closeRequest, setCloseRequest] = useState<{ action: string; message: string; save?: () => Promise<boolean>; discard?: () => Promise<void>; resolve: (answer: boolean) => void } | null>(null);
   const closing = useRef(false);
+  const discardAllNow = useRef(discardAll); discardAllNow.current = discardAll;
+  const saveAllNow = useRef(saveAll); saveAllNow.current = saveAll;
   const confirmExit = useCallback(async (action = 'Close Desegnos') => {
     if (closing.current) return false;
     closing.current = true;
@@ -32,7 +36,7 @@ export function useWindowClose({ settle, current, generation, aiAuthentication, 
       const generating = generation.current?.status === 'generating' || identity?.status === 'analyzing';
       const plan = identity?.status === 'analyzing' ? (identity.authentication ?? aiAuthentication.current?.authentication) === 'chatgpt' : generation.current?.authentication === 'chatgpt';
       const leaving = action === 'Close Desegnos' ? 'Closing' : 'Restarting';
-      if ((current.current?.anyDirty || current.current?.dirty || generating || identityUnavailable) && !await new Promise<boolean>(resolve => setCloseRequest({ action, resolve, message: `${identityUnavailable ? `Identity analysis status could not be checked. ${leaving} may interrupt submitted work, which may still use your plan or credits. ` : ''}${generating ? `Generation is still running. ${leaving} may interrupt the request, and ${plan ? 'submitted work may still use your ChatGPT plan or credits' : 'OpenAI may still charge for submitted work'}. Its outcome will be shown as uncertain when you return. ` : ''}${current.current?.anyDirty || current.current?.dirty ? 'There are changes that have not been saved to their files. ' : ''}${action}?` }))) return false;
+      if ((current.current?.anyDirty || current.current?.dirty || generating || identityUnavailable) && !await new Promise<boolean>(resolve => setCloseRequest({ action, resolve, save: current.current?.anyDirty || current.current?.dirty ? () => saveAllNow.current() : undefined, discard: current.current?.anyDirty || current.current?.dirty ? () => discardAllNow.current() : undefined, message: `${identityUnavailable ? `Identity analysis status could not be checked. ${leaving} may interrupt submitted work, which may still use your plan or credits. ` : ''}${generating ? `Generation is still running. ${leaving} may interrupt the request, and ${plan ? 'submitted work may still use your ChatGPT plan or credits' : 'OpenAI may still charge for submitted work'}. Its outcome will be shown as uncertain when you return. ` : ''}${current.current?.anyDirty || current.current?.dirty ? 'There are changes that have not been saved to their files. ' : ''}${action}?` }))) return false;
       return true;
     } catch (error) { setError(errorValue(error)); return false; }
     finally { closing.current = false; }

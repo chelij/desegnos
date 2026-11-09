@@ -1,3 +1,4 @@
+import { useProjectDraft } from './session/useProjectDraft';
 import type { ProjectEdits } from './session/projectEdits';
 import { useId, useState, type FormEvent } from 'react';
 import { DraftText } from './DraftText';
@@ -49,14 +50,14 @@ export function Notes({ project, initialSection = 'overview', edits, changeBrief
   const latest = project.latestGeneration;
   const brief = ([['Purpose', project.brief.purpose], ['Audience', project.brief.audience], ['Brand name', project.brief.brandName], ['Voice and tone', project.brief.tone]] as const)
     .filter(([, value]) => value.trim());
-  const [editing, setEditing] = useState<Decision | null>(null);
-  const [topic, setTopic] = useState('');
-  const [value, setValue] = useState('');
-  const [scope, setScope] = useState<Scope>({ kind: 'project' });
-  const [protectedDecision, setProtectedDecision] = useState(false);
-  const [rule, setRule] = useState('');
-  const [reason, setReason] = useState('');
-  const [exceptionScope, setExceptionScope] = useState<Scope>({ kind: 'project' });
+  const [editing, setEditing] = useProjectDraft<Decision | null>(project.id, 'editing', null);
+  const [topic, setTopic] = useProjectDraft(project.id, 'topic', '');
+  const [value, setValue] = useProjectDraft(project.id, 'value', '');
+  const [scope, setScope] = useProjectDraft<Scope>(project.id, 'scope', { kind: 'project' });
+  const [protectedDecision, setProtectedDecision] = useProjectDraft(project.id, 'protectedDecision', false);
+  const [rule, setRule] = useProjectDraft(project.id, 'rule', '');
+  const [reason, setReason] = useProjectDraft(project.id, 'reason', '');
+  const [exceptionScope, setExceptionScope] = useProjectDraft<Scope>(project.id, 'exceptionScope', { kind: 'project' });
   const [busy, setBusy] = useState(false);
   function resetDecision() { setEditing(null); setTopic(''); setValue(''); setScope({ kind: 'project' }); setProtectedDecision(false); }
   function editDecision(decision: Decision) {
@@ -108,7 +109,7 @@ export function Notes({ project, initialSection = 'overview', edits, changeBrief
         <label>Rule<textarea required rows={3} maxLength={MAX_PROMPT_CHARS} value={value} onChange={event => setValue(event.target.value)} /></label>
         <ScopeSelect project={project} value={scope} change={setScope} disabled={!!editing} />
         <label className="check-label"><input type="checkbox" checked={protectedDecision} onChange={event => setProtectedDecision(event.target.checked)} />Never change this rule</label>
-        <div className="form-actions">{editing && <button type="button" disabled={busy} onClick={resetDecision}>Cancel editing</button>}<button className="primary" disabled={busy || !topic.trim() || !value.trim()}>{editing ? 'Save rule' : 'Add rule'}</button></div>
+        <div className="form-actions">{(editing || topic || value) && <button type="button" disabled={busy} onClick={resetDecision}>Discard draft</button>}<button className="primary" disabled={busy || !topic.trim() || !value.trim()}>{editing ? 'Save rule' : 'Add rule'}</button></div>
       </form>
     </div>}
     {tab === 'exceptions' && <div className="notes-section">

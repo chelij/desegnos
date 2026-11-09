@@ -161,7 +161,7 @@ export function createProjectCommands(context: Context) {
 
   async function switchProjectTab(projectId: string) {
     const { current, settle, queue, accept, setShowStartPage, setCanvasSelection, setCanvasFocus, setNotice } = context;
-    if (projectId === current.current?.project?.id) return;
+    if (projectId === current.current?.project?.id) { setShowStartPage(false); return; }
     await settle();
     await queue(async () => {
       accept(await native<WorkspaceView>('switch_project', { projectId }));
@@ -170,7 +170,7 @@ export function createProjectCommands(context: Context) {
   }
 
   async function closeProjectTab(projectId: string) {
-    const { current, setConfirmation, queue, accept, setNotice } = context;
+    const { current, queue, accept, setNotice } = context;
     const entry = current.current?.openProjects?.find(item => item.id === projectId);
     if (!entry) return;
     if (projectId === current.current?.project?.id) {
@@ -178,18 +178,40 @@ export function createProjectCommands(context: Context) {
       return;
     }
     if (entry.dirty) {
-      setConfirmation({ title: `Close “${entry.name}”?`, confirmLabel: 'Close project', message: 'This project has changes that are not saved to its file. Closing it will discard them.', action: async () => {
-        await queue(async () => {
-          accept(await native<WorkspaceView>('close_project', { projectId, discard: true }));
-          setNotice('Project closed.');
-        });
-      } });
+      await switchProjectTab(projectId);
+      await closeProject();
       return;
     }
     await queue(async () => {
       accept(await native<WorkspaceView>('close_project', { projectId, discard: false }));
       setNotice('Project closed.');
     });
+  }
+
+  async function discardAll(): Promise<void> {
+    const { current, settle, queue, accept } = context;
+    await settle();
+    const dirtyIds = current.current?.openProjects.filter(entry => entry.dirty).map(entry => entry.id) ?? [];
+    for (const projectId of dirtyIds) await queue(async () => {
+      accept(await native<WorkspaceView>('close_project', { projectId, discard: true }));
+    });
+  }
+
+  async function saveAll(): Promise<boolean> {
+    const { current, settle } = context;
+    await settle();
+    const original = current.current?.project?.id;
+    const dirtyIds = current.current?.openProjects.filter(entry => entry.dirty).map(entry => entry.id) ?? [];
+    try {
+      for (const id of dirtyIds) {
+        await switchProjectTab(id);
+        const saved = await save();
+        if (!saved || saved.dirty) return false;
+      }
+      return !current.current?.anyDirty && !current.current?.dirty;
+    } finally {
+      if (original && current.current?.project?.id !== original) await switchProjectTab(original);
+    }
   }
 
   async function openAlongside(run: () => Promise<void>) {
@@ -276,6 +298,6 @@ export function createProjectCommands(context: Context) {
 
   return {
     chooseSaveConflict, closeUntitledSave, saveUntitledProject, save,
-    closeProject, switchProjectTab, closeProjectTab, open, openRecent, newUntitled,
+    closeProject, switchProjectTab, closeProjectTab, saveAll, discardAll, open, openRecent, newUntitled,
     recover, dismissRecoveries, travel, saveCopy, compactHistory };
 }

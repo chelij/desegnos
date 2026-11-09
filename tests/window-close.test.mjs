@@ -9,7 +9,7 @@ try {
     .replace(/^import .* from '@tauri-apps\/api\/window';$/m, 'const getCurrentWindow = () => globalThis.__windowClose.window;')
     .replace(/^import .* from 'react';$/m, 'const { useCallback, useEffect, useRef, useState } = globalThis.__windowClose.hooks;')
     .replace(/^import .* from '\.\.\/api\.js';$/m, 'const native = (...args) => globalThis.__windowClose.native(...args);'));
-  let handler, request, destroyed, errors;
+  let handler, request, destroyed, errors, saves;
   globalThis.__windowClose = {
     hooks: {
       useCallback(callback) { return callback; },
@@ -25,13 +25,13 @@ try {
   };
   const { useWindowClose } = await modules.load('session/useWindowClose.js');
   function setup({ identity = null, failure, dirty = false, generation = null } = {}) {
-    request = null; destroyed = 0; errors = [];
+    request = null; destroyed = 0; errors = []; saves = 0;
     globalThis.__windowClose.native = async command => {
       assert.equal(command, 'get_identity_analysis');
       if (failure) throw failure;
       return identity;
     };
-    useWindowClose({ settle: async () => {}, current: { current: { dirty } },
+    useWindowClose({ discardAll: async () => {}, saveAll: async () => { saves++; return true; }, settle: async () => {}, current: { current: { dirty } },
       generation: { current: generation }, aiAuthentication: { current: null }, setError: error => errors.push(error) });
   }
   async function close() {
@@ -61,6 +61,20 @@ try {
     const second = await close();
     request.resolve(true); await second.result;
     assert.equal(destroyed, 1);
+  });
+  await test('dirty exits offer saving while clean busy exits do not', async () => {
+    setup({ dirty: true });
+    const first = await close();
+    assert.equal(typeof request.save, 'function');
+    assert.equal(await request.save(), true);
+    assert.equal(saves, 1);
+    request.resolve(true); await first.result;
+    assert.equal(destroyed, 1);
+    setup({ identity: { status: 'analyzing' } });
+    const second = await close();
+    assert.equal(request.save, undefined);
+    request.resolve(false); await second.result;
+    assert.equal(destroyed, 0);
   });
   await test('clean idle window exits without confirmation', async () => {
     setup();
