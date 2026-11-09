@@ -208,6 +208,10 @@ async function runIsolated() {
   const log = createWriteStream(join(evidence, 'app.log'), { flags: 'wx' });
   let app;
   let driver;
+  let child;
+  let pointer;
+  let native;
+  let mouse;
   async function stop() {
     if (driver) { try { await driver.stop(); } catch { /* The process may already be gone. */ } driver = null; }
     if (app) {
@@ -220,10 +224,10 @@ async function runIsolated() {
     }
   }
   for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => { void stop().finally(() => process.exit(1)); });
-  try {
+  async function start() {
     app = spawn(binary, [], { cwd: root, env: { ...process.env, TAURI_WEBDRIVER_PORT: String(port) }, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
     app.stdout.pipe(log, { end: false }); app.stderr.pipe(log, { end: false });
-    const child = app;
+    child = app;
     child.streamsClosed = new Promise(accept => child.once('close', accept));
     await new Promise((accept, reject) => { child.once('spawn', accept); child.once('error', reject); });
     const environment = await waitFor(async () => {
@@ -232,8 +236,8 @@ async function runIsolated() {
     }, 'The app did not bind to the private X11 display', 5000);
     assert.ok(environment.includes(`DISPLAY=${process.env.DISPLAY}`));
     driver = await new WebDriver(port).start(() => alive(child));
-    const pointer = new Pointer(driver);
-    const native = new NativeDialog(child.pid);
+    pointer = new Pointer(driver);
+    native = new NativeDialog(child.pid);
     await waitFor(async () => {
       const source = await driver.command('GET', '/source');
       return typeof source === 'string' && /class="application(?:\s|")/.test(source);
@@ -253,9 +257,12 @@ async function runIsolated() {
       };
       return true;
     });
-    const mouse = new PhysicalPointer(driver, child.pid);
+    mouse = new PhysicalPointer(driver, child.pid);
     await mouse.initialize();
     report.pointerGeometry = mouse.geometry;
+  }
+  try {
+    await start();
 
     const canvas = () => driver.execute(() => {
       const node = document.querySelector('#project-canvas');
@@ -631,9 +638,111 @@ async function runIsolated() {
       assert.ok(rows.length >= 1);
     });
 
-    await step('Open History', async () => {
-      await driver.click('[aria-label="History and alternatives"]');
-      await driver.ready('.history-panel');
+    const surfaceSkips = report.surfaceSkips = [];
+    const skipSurfaceCheck = (surface, check, reason) => {
+      surfaceSkips.push({ surface, check, reason });
+      console.log(`SKIP ${surface}: ${check}: ${reason}`);
+    };
+    const surfaces = [
+      { name: 'Export', selector: 'section[aria-label="Export"]', button: '[aria-label="Export"]', close: '[aria-label="Close export"]', dock: 'export' },
+      { name: 'History', selector: 'section[aria-label="History"]', button: '[aria-label="History and alternatives"]', close: '[aria-label="Close history"]', dock: 'history' },
+      // Preview has a named iframe and a visible Close (Esc) button, but no aria-label on its wrapper or Close.
+      { name: 'Preview', selector: '.preview-overlay', button: '[aria-label="Preview export"]',
+        close: '//button[normalize-space(.)="Close (Esc)"]', closeUsing: 'xpath', optional: true },
+      { name: 'Command palette', selector: '[aria-label="Command palette"]', open: () => pointer.combo('Control', '/'), focus: '[aria-label="Search commands"]',
+        noClose: 'The palette has no Close control; Escape and outside clicks dismiss it.', noToggle: 'The palette opens by keyboard shortcut; it has no toolbar button.' },
+      { name: 'Keyboard shortcuts', selector: 'section[aria-label="Keyboard shortcuts"]', open: () => driver.menu(['Keyboard shortcuts']), close: '[aria-label="Close Keyboard shortcuts"]',
+        noToggle: 'Keyboard shortcuts opens from Menu; it has no toolbar button.' },
+      { name: 'AI settings', selector: 'dialog[aria-label="AI settings"]', button: 'button[aria-label="AI settings"]', close: '[aria-label="Close AI settings"]',
+        noToggle: 'The opener hides while the modal is open, and the modal makes the toolbar inert.' },
+      { name: 'Project brief', selector: 'section[aria-label="Project brief"]', open: () => driver.menu(['Project brief']), close: '[aria-label="Close Project brief"]',
+        noToggle: 'Project brief opens from Menu; it has no toolbar button.' },
+      { name: 'Grid settings', selector: 'section[aria-label="Grid settings"]', button: 'button[aria-label="Grid settings"]', close: '[aria-label="Close Grid settings"]',
+        noToggle: 'The status bar opener hides while Grid settings is open.' },
+    ];
+    const surfaceSelectors = surfaces.map(surface => surface.selector);
+    const visibleSurfaces = () => driver.execute(selectors => selectors.filter(selector => [...document.querySelectorAll(selector)].some(node =>
+      node.getClientRects().length && getComputedStyle(node).visibility === 'visible' && !node.closest('dialog:not([open])'))), surfaceSelectors);
+    const stayClosed = async label => {
+      await waitFor(async () => (await visibleSurfaces()).length === 0, `${label}: a surface stayed open`);
+      // Observe the whole interval, including a surface that reopens and closes before the deadline.
+      const reopened = await driver.executeAsync(selectors => new Promise(resolve => {
+        let found = [];
+        const inspect = () => {
+          const visible = selectors.filter(selector => [...document.querySelectorAll(selector)].some(node =>
+            node.getClientRects().length && getComputedStyle(node).visibility === 'visible' && !node.closest('dialog:not([open])')));
+          if (visible.length) found = [...new Set([...found, ...visible])];
+        };
+        const observer = new MutationObserver(inspect);
+        observer.observe(document.documentElement, { childList: true, subtree: true, attributes: true });
+        const timer = setInterval(inspect, 50);
+        inspect();
+        setTimeout(() => { inspect(); observer.disconnect(); clearInterval(timer); resolve(found); }, 2000);
+      }), surfaceSelectors);
+      assert.deepEqual(reopened, [], `${label}: surfaces reopened within 2 s`);
+    };
+    const openSurface = async surface => {
+      if (surface.open) await surface.open(); else await driver.click(surface.button);
+      await driver.ready(surface.selector);
+      if (surface.dock) {
+        const expand = `[aria-label="Expand ${surface.dock}"]`;
+        if (await driver.execute(selector => !!document.querySelector(selector), expand)) await driver.click(expand);
+      }
+      assert.deepEqual(await visibleSurfaces(), [surface.selector], `${surface.name}: opening also opened another surface`);
+      if (surface.dock === 'export') assert.equal(await driver.execute(() => !!document.querySelector('.export-panel-job')), false, 'The toolbar started an export instead of only opening the panel');
+    };
+    for (const surface of surfaces) {
+      await step(`Surface sweep: ${surface.name}`, async () => {
+        if (surface.optional && !(await driver.execute(selector => !!document.querySelector(selector), surface.button))) {
+          skipSurfaceCheck(surface.name, 'all', 'Preview is unavailable for this project’s boundaries.');
+          return;
+        }
+        await openSurface(surface);
+        if (surface.close) {
+          await driver.click(surface.close, surface.closeUsing);
+          await stayClosed(`${surface.name} Close`);
+          await openSurface(surface);
+        } else skipSurfaceCheck(surface.name, 'Close control', surface.noClose);
+        // Focus an actual descendant before sending a single Escape, so bubbling regressions fail.
+        const focus = surface.focus ?? surface.close;
+        await driver.execute((selector, using) => {
+          const node = using === 'xpath'
+            ? document.evaluate(selector, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue
+            : document.querySelector(selector);
+          node.focus();
+        }, focus, surface.closeUsing);
+        assert.ok(await driver.execute(selector => document.querySelector(selector)?.contains(document.activeElement), surface.selector), `${surface.name}: focus did not enter the surface`);
+        await pointer.key('\uE00C');
+        await stayClosed(`${surface.name} Escape`);
+        if (surface.noToggle) skipSurfaceCheck(surface.name, 'toolbar toggle', surface.noToggle);
+        else {
+          await openSurface(surface);
+          await driver.click(surface.button);
+          await stayClosed(`${surface.name} toolbar toggle`);
+        }
+        if (surface.dock) {
+          await openSurface(surface);
+          await driver.click(`[aria-label="Collapse ${surface.dock}"]`);
+          await driver.ready(`[aria-label="Expand ${surface.dock}"]`);
+          await driver.click(surface.close);
+          await stayClosed(`${surface.name} collapsed header Close`);
+        }
+      });
+    }
+
+    await step('Surface sweep: Keyboard shortcuts on Home', async () => {
+      await home();
+      const shortcuts = surfaces.find(surface => surface.name === 'Keyboard shortcuts');
+      await openSurface(shortcuts);
+      await driver.click(shortcuts.close);
+      await stayClosed('Home shortcuts Close');
+      await openSurface(shortcuts);
+      await driver.execute(selector => document.querySelector(selector).focus(), shortcuts.close);
+      assert.ok(await driver.execute(selector => document.querySelector(selector)?.contains(document.activeElement), shortcuts.selector), 'Home shortcuts: focus did not enter the surface');
+      await pointer.key('\uE00C');
+      await stayClosed('Home shortcuts Escape');
+      await driver.menu(['Back to canvas']);
+      await driver.ready('#project-canvas');
     });
 
     let savedPath;
@@ -665,6 +774,20 @@ async function runIsolated() {
     const errors = await driver.execute(() => window.__desegnosSmokeErrors);
     await writeFile(join(evidence, 'browser-errors.json'), JSON.stringify(errors, null, 2));
     report.browserErrors = errors;
+    await step('Closed surfaces stay closed after relaunch', async () => {
+      await stop();
+      await start();
+      await waitFor(() => driver.execute(() => !!document.querySelector('.start-page, #project-canvas')), 'The relaunched editor did not become ready');
+      await stayClosed('Relaunch');
+      // Home may be the launch preference; inspect the saved canvas too.
+      if (await driver.execute(() => !!document.querySelector('.start-page'))) {
+        await driver.click(`//button[contains(@class,"start-recent-open")][.//span[normalize-space(.)=${xpathString('Smoke canvas')}]]`, 'xpath');
+        await driver.ready('#project-canvas');
+        await stayClosed('Reopened canvas after relaunch');
+      }
+      report.browserErrors.push(...await driver.execute(() => window.__desegnosSmokeErrors));
+      await writeFile(join(evidence, 'browser-errors.json'), JSON.stringify(report.browserErrors, null, 2));
+    });
     await writeFile(join(evidence, 'final.png'), Buffer.from(await driver.screenshot(), 'base64'));
     await writeFile(join(evidence, 'saved-project.sha256'), `${await hashFile(savedPath)}\n`);
     report.passed = true;
