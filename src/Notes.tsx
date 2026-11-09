@@ -103,12 +103,12 @@ export function Notes({ project, initialSection = 'overview', edits, changeBrief
         <p className="preserve-text">{decision.value}</p><p className="small muted">{scopeLabel(project, decision.scope)}</p>
         <div className="inline-actions">{editing?.id !== decision.id && <button onClick={() => editDecision(decision)}>Edit rule</button>}<button className="subtle danger" onClick={() => { void edits.removeDecision(decision.id); if (editing?.id === decision.id) resetDecision(); }}>Remove rule</button></div>
       </article>)}</div>
-      <form className="notes-entry" onSubmit={saveDecision}><h3>{editing ? 'Edit choice' : 'Add a choice'}</h3>
+      <form className="notes-entry" onSubmit={saveDecision}><h3>{editing ? 'Edit rule' : 'Add a rule'}</h3>
         <label>Topic<input required maxLength={MAX_NAME_CHARS} value={topic} onChange={event => setTopic(event.target.value)} disabled={!!editing} /></label>
         <label>Rule<textarea required rows={3} maxLength={MAX_PROMPT_CHARS} value={value} onChange={event => setValue(event.target.value)} /></label>
         <ScopeSelect project={project} value={scope} change={setScope} disabled={!!editing} />
         <label className="check-label"><input type="checkbox" checked={protectedDecision} onChange={event => setProtectedDecision(event.target.checked)} />Never change this rule</label>
-        <div className="form-actions">{editing && <button type="button" disabled={busy} onClick={resetDecision}>Cancel editing</button>}<button className="primary" disabled={busy || !topic.trim() || !value.trim()}>{editing ? 'Save choice' : 'Add choice'}</button></div>
+        <div className="form-actions">{editing && <button type="button" disabled={busy} onClick={resetDecision}>Cancel editing</button>}<button className="primary" disabled={busy || !topic.trim() || !value.trim()}>{editing ? 'Save rule' : 'Add rule'}</button></div>
       </form>
     </div>}
     {tab === 'exceptions' && <div className="notes-section">

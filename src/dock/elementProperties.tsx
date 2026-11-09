@@ -1,6 +1,7 @@
 import { RequestBox } from './RequestBox';
 import { MAX_EDITOR_COORDINATE, MAX_GRID_COLUMNS, MAX_FONT_WEIGHT, TEXT_SIZE_RANGE } from '../generated/limits';
 import { PICTURE_ACCEPT, pictureDataUri } from '../pictureFile';
+import { elementLabel } from '../projectCanvas/elementFacts';
 import { linkedDefinition } from '../projectCanvas/links';
 import { sizeTarget } from '../projectCanvas/canvasTargets';
 import { sharedElementValues } from '../projectCanvas/sharedElementValues';
@@ -291,24 +292,38 @@ export function ElementProperties({ project, page, sizeId, elements, busy, updat
   // A layer inside a linked copy is already shared; only a plain layer can be made linked.
   const makeLinkable = !!single && !linked && !canUnlink;
   return <div className="dock-form props">
-    <div className="dock-layer-title" style={{ alignItems: 'center' }}><strong>{single ? elementKindLabel(single) : `${elements.length} layers`}</strong>
+    <div className="dock-layer-title" style={{ alignItems: 'center', flexWrap: 'wrap' }}><strong style={{ minWidth: 0, overflowWrap: 'anywhere' }}>{single ? elementLabel(single) : `${elements.length} layers`}</strong>
+      {single && <span>{single.kind === 'box' ? 'Rectangle' : elementKindLabel(single)}</span>}
       {page.sizes.length > 1 && <EditScopeChoice scope={sizeId === null ? 'all' : 'this'} choose={requestEditScope} />}
     </div>
     {single && <>
-      <CompactTextField label="Name" placeholder="Name" field="layer-name" value={single.name ?? ''} disabled={busy} commit={name => void commitName(name)} />
+      <CompactTextField label="Name" placeholder="Name" field="layer-name" value={elementLabel(single)} disabled={busy} commit={name => void commitName(name)} />
       {nameError && <p className="dock-field-error" role="alert">{nameError}</p>}
-      {linked && <CompactTextField label="Linked element name" field="linked-name" value={linked.name} disabled={busy}
-        valid={name => name.trim().length > 0} commit={name => update([{ id: single.id, linked_name: name }])} />}
     </>}
-    {(sharedLinkId || canLink || canUnlink || makeLinkable) && <div className="form-actions">
-      {sharedLinkId
-        ? <><span className="dock-hint" title="These layers share one linked element">Linked · {sharedLinked?.name ?? 'Linked element'}</span>
-          <button type="button" className="dock-action" disabled={busy} title="Unlink the selected layers (Ctrl/Cmd+Alt+B)" onClick={unlink}>Unlink</button></>
-        : <>
-          {(canLink || makeLinkable) && <button type="button" className="dock-action" disabled={busy} title="Make the selected layers linked (Ctrl/Cmd+Alt+K)" onClick={link}>{single ? 'Make linked' : `Make linked (${elements.length})`}</button>}
-          {canUnlink && <button type="button" className="dock-action" disabled={busy} title="Detach this copy (Ctrl/Cmd+Alt+B)" onClick={unlink}>Unlink</button>}
-        </>}
-    </div>}
+    {textKind && <PropsSection id="props-text" title="Text">
+      {picker('text')}
+      <FontField label="Font" value={textStyle?.fontFamily ?? ''} disabled={busy} commit={value => commitStyle(style => { style.textStyle.fontFamily = value; })} />
+      {font?.fellBack && <span className="field-help">Not installed — using Archivo</span>}
+      <div className="props-grid">
+        <CompactNumberField prefix="S" label="Size" min={TEXT_SIZE_RANGE[0]} max={TEXT_SIZE_RANGE[1]} unit="px" value={textStyle?.size ?? ''} placeholder={mixed(textStyle) ? 'Mixed' : undefined} disabled={busy} valid={value => Number(value) >= TEXT_SIZE_RANGE[0] && Number(value) <= TEXT_SIZE_RANGE[1]}
+          commit={value => commitStyle(style => { style.textStyle.size = Number(value); })} />
+        <CompactNumberField prefix="W" label="Weight" min={1} max={MAX_FONT_WEIGHT} value={textStyle?.weight ?? ''} placeholder={mixed(textStyle) ? 'Mixed' : undefined} disabled={busy} valid={value => Number(value) >= 1 && Number(value) <= MAX_FONT_WEIGHT}
+          commit={value => commitStyle(style => { style.textStyle.weight = Number(value); })} />
+        <CompactNumberField prefix="LH" label="Line height" min={0} value={textStyle?.lineHeight ?? ''} placeholder={mixed(textStyle) ? 'Mixed' : undefined} disabled={busy} valid={value => Number(value) >= 0}
+          commit={value => commitStyle(style => { style.textStyle.lineHeight = Number(value); })} />
+        <CompactNumberField prefix="LS" label="Letter spacing" unit="px" value={textStyle?.letterSpacing ?? ''} placeholder={mixed(textStyle) ? 'Mixed' : undefined} disabled={busy} valid={validNumber}
+          commit={value => commitStyle(style => { style.textStyle.letterSpacing = Number(value); })} />
+      </div>
+      <div className="props-colour-style"><ColourField label="Text colour" value={textColour ?? ''} mixed={mixed(textColour)} disabled={busy} commit={value => { rememberColour('text', value.trim() || null); commitStyle(style => { style.textStyle.color = value.trim() || '#1a1a1a'; style.references = { ...style.references, textColour: null }; }); }} />{picker('textColour')}</div>
+      <label className="check-label"><input type="checkbox" disabled={busy} checked={!!textStyle?.italic} onChange={event => commitStyle(style => { style.textStyle.italic = event.target.checked; })} />Italic</label>
+      <div className="props-choice"><ChoiceRow label="Align" value={textStyle?.align ?? 'left'} choices={[['left', 'Left'], ['center', 'Center'], ['right', 'Right']]} disabled={busy}
+        choose={align => commitStyle(style => { style.textStyle.align = align; })} /></div>
+      {kind === 'input' && <div className="props-choice"><ChoiceRow label="Input type" value={kindFields(elements[0]).inputType ?? 'text'} choices={inputTypes.map(type => [type, type[0].toUpperCase() + type.slice(1)] as [InputType, string])} disabled={busy}
+        choose={input_type => update(elements.map(element => ({ id: element.id, input_type })))} /></div>}
+      {kind === 'select' && <LongTextField label="Options" placeholder="One option per line" rows={5} value={(kindFields(elements[0]).options ?? []).join('\n')}
+        commit={value => { const options = value.split('\n').map(option => option.trim()).filter(Boolean); if (options.length) update(elements.map(element => ({ id: element.id, options }))); }} />}
+      <LongTextField label="Text" placeholder="Text" value={text ?? ''} commit={value => update(elements.map(element => ({ id: element.id, text: value })))} />
+    </PropsSection>}
     {(single || multi) && <PropsSection id="props-layout" title="Layout">
       <div className="props-grid">
         <CompactNumberField prefix="X" label="X" min={-MAX_EDITOR_COORDINATE} max={MAX_EDITOR_COORDINATE} value={x ?? ''} placeholder={mixed(x) ? 'Mixed' : undefined} disabled={busy}
@@ -372,13 +387,6 @@ export function ElementProperties({ project, page, sizeId, elements, busy, updat
         </>}
       </>}
     </PropsSection>}
-    {hyperlinkKind && single && <PropsSection id="props-link" title="Link">
-      <ProjectPageSelect label="Link to…" project={project} value={single.url} disabled={busy} choose={commitUrl} />
-      <CompactTextField label="Link address" field="element-link" placeholder="https://example.com or /page" value={single.url ?? ''}
-        disabled={busy} valid={validLink} commit={commitUrl} />
-      {single.url && <button type="button" className="dock-action" disabled={busy} onClick={() => commitUrl('')}>Remove link</button>}
-    </PropsSection>}
-    {single && behaviour && <PropsSection id="props-behaviour" title="Behaviour"><BehaviourNote {...behaviour} /></PropsSection>}
     {visual && <PropsSection id="props-appearance" title="Appearance">
       {kind !== 'line' && <div className="props-colour-style"><ColourField label="Fill" value={fill ?? ''} mixed={mixed(fill)} disabled={busy} commit={value => { rememberColour('fill', value.trim() || null); commitStyle(style => { style.fill = value.trim() || null; style.references = { ...style.references, fill: null }; }); }} />{picker('fill')}</div>}
       <div className="props-stroke">
@@ -400,30 +408,6 @@ export function ElementProperties({ project, page, sizeId, elements, busy, updat
       {kind === 'embed' && single && <ProjectPageSelect label="Embed page…" project={project} value={single.url} disabled={busy} choose={commitUrl} />}
       {mediaKind && <CompactTextField label="Address" value={url ?? ''} disabled={busy} valid={kind === 'embed' ? validEmbedAddress : validHttpUrl} commit={value => update(elements.map(element => ({ id: element.id, url: value.trim() })))} />}
     </PropsSection>}
-    {textKind && <PropsSection id="props-text" title="Text">
-      {picker('text')}
-      <FontField label="Font" value={textStyle?.fontFamily ?? ''} disabled={busy} commit={value => commitStyle(style => { style.textStyle.fontFamily = value; })} />
-      {font?.fellBack && <span className="field-help">Not installed — using Archivo</span>}
-      <div className="props-grid">
-        <CompactNumberField prefix="S" label="Size" min={TEXT_SIZE_RANGE[0]} max={TEXT_SIZE_RANGE[1]} unit="px" value={textStyle?.size ?? ''} placeholder={mixed(textStyle) ? 'Mixed' : undefined} disabled={busy} valid={value => Number(value) >= TEXT_SIZE_RANGE[0] && Number(value) <= TEXT_SIZE_RANGE[1]}
-          commit={value => commitStyle(style => { style.textStyle.size = Number(value); })} />
-        <CompactNumberField prefix="W" label="Weight" min={1} max={MAX_FONT_WEIGHT} value={textStyle?.weight ?? ''} placeholder={mixed(textStyle) ? 'Mixed' : undefined} disabled={busy} valid={value => Number(value) >= 1 && Number(value) <= MAX_FONT_WEIGHT}
-          commit={value => commitStyle(style => { style.textStyle.weight = Number(value); })} />
-        <CompactNumberField prefix="LH" label="Line height" min={0} value={textStyle?.lineHeight ?? ''} placeholder={mixed(textStyle) ? 'Mixed' : undefined} disabled={busy} valid={value => Number(value) >= 0}
-          commit={value => commitStyle(style => { style.textStyle.lineHeight = Number(value); })} />
-        <CompactNumberField prefix="LS" label="Letter spacing" unit="px" value={textStyle?.letterSpacing ?? ''} placeholder={mixed(textStyle) ? 'Mixed' : undefined} disabled={busy} valid={validNumber}
-          commit={value => commitStyle(style => { style.textStyle.letterSpacing = Number(value); })} />
-      </div>
-      <div className="props-colour-style"><ColourField label="Text colour" value={textColour ?? ''} mixed={mixed(textColour)} disabled={busy} commit={value => { rememberColour('text', value.trim() || null); commitStyle(style => { style.textStyle.color = value.trim() || '#1a1a1a'; style.references = { ...style.references, textColour: null }; }); }} />{picker('textColour')}</div>
-      <label className="check-label"><input type="checkbox" disabled={busy} checked={!!textStyle?.italic} onChange={event => commitStyle(style => { style.textStyle.italic = event.target.checked; })} />Italic</label>
-      <div className="props-choice"><ChoiceRow label="Align" value={textStyle?.align ?? 'left'} choices={[['left', 'Left'], ['center', 'Center'], ['right', 'Right']]} disabled={busy}
-        choose={align => commitStyle(style => { style.textStyle.align = align; })} /></div>
-      {kind === 'input' && <div className="props-choice"><ChoiceRow label="Input type" value={kindFields(elements[0]).inputType ?? 'text'} choices={inputTypes.map(type => [type, type[0].toUpperCase() + type.slice(1)] as [InputType, string])} disabled={busy}
-        choose={input_type => update(elements.map(element => ({ id: element.id, input_type })))} /></div>}
-      {kind === 'select' && <LongTextField label="Options" placeholder="One option per line" rows={5} value={(kindFields(elements[0]).options ?? []).join('\n')}
-        commit={value => { const options = value.split('\n').map(option => option.trim()).filter(Boolean); if (options.length) update(elements.map(element => ({ id: element.id, options }))); }} />}
-      <LongTextField label="Text" placeholder="Text" value={text ?? ''} commit={value => update(elements.map(element => ({ id: element.id, text: value })))} />
-    </PropsSection>}
     {codeKind && single && <PropsSection id="props-code" title="Code">
       <CompactTextField label="Language" value={kindFields(single).language ?? ''} disabled={busy} valid={value => value.trim().length > 0} commit={value => update([{ id: single.id, language: value.trim() }])} />
       <CodeField language={kindFields(single).language ?? ''} source={kindFields(single).source ?? ''} commit={source => update([{ id: single.id, source }])} />
@@ -440,6 +424,24 @@ export function ElementProperties({ project, page, sizeId, elements, busy, updat
             commit={value => commitStyle(style => { style.shadow.blur = Number(value); })} />
         </div>
     </PropsSection>}
+    {single && linked && <CompactTextField label="Linked element name" field="linked-name" value={linked.name} disabled={busy}
+      valid={name => name.trim().length > 0} commit={name => update([{ id: single.id, linked_name: name }])} />}
+    {(sharedLinkId || canLink || canUnlink || makeLinkable) && <div className="form-actions">
+      {sharedLinkId
+        ? <><span className="dock-hint" title="These layers share one linked element">Linked · {sharedLinked?.name ?? 'Linked element'}</span>
+          <button type="button" className="dock-action" disabled={busy} title="Unlink the selected layers (Ctrl/Cmd+Alt+B)" onClick={unlink}>Unlink</button></>
+        : <>
+          {(canLink || makeLinkable) && <button type="button" className="dock-action" disabled={busy} title="Create a reusable linked element (Ctrl/Cmd+Alt+K)" onClick={link}>{single ? 'Create linked element' : `Create linked element (${elements.length})`}</button>}
+          {canUnlink && <button type="button" className="dock-action" disabled={busy} title="Detach this copy (Ctrl/Cmd+Alt+B)" onClick={unlink}>Unlink</button>}
+        </>}
+    </div>}
+    {hyperlinkKind && single && <PropsSection id="props-link" title="Link">
+      <ProjectPageSelect label="Link to…" project={project} value={single.url} disabled={busy} choose={commitUrl} />
+      <CompactTextField label="Link address" field="element-link" placeholder="https://example.com or /page" value={single.url ?? ''}
+        disabled={busy} valid={validLink} commit={commitUrl} />
+      {single.url && <button type="button" className="dock-action" disabled={busy} onClick={() => commitUrl('')}>Remove link</button>}
+    </PropsSection>}
+    {single && behaviour && <PropsSection id="props-behaviour" title="Behaviour"><BehaviourNote {...behaviour} /></PropsSection>}
     {single && <RequestArea element={single} project={project} request={request} setRequest={setRequest} error={error} busy={busy} requestFocus={requestFocus} />}
     {!single && <p className="dock-hint">{elements.map(element => elementKindLabel(element)).filter((label, index, all) => all.indexOf(label) === index).join(', ')}</p>}
   </div>;

@@ -58,10 +58,10 @@ export function BoundaryProperties({ page, commit, updateSize, adaptSize, addSiz
   const shownWidth = previewing ? widthPreview.width : selectedSize.width;
   return <div className="dock-form props boundary-props">
     <div className="dock-layer-title"><strong>{kindWord}</strong></div>
-    <PropsSection id="boundary-layout" title="Layout">
+    <>
       <CompactTextField label="Name" placeholder="Name" value={page.name} disabled={busy} valid={name => name.trim().length > 0} commit={name => commit({ name: name.trim() })} />
       {hasPath && <CompactTextField prefix="URL" label="Path" placeholder="/path" value={page.path} disabled={busy} valid={path => path.trim().startsWith('/')} commit={path => commit({ path: path.trim() })} />}
-    </PropsSection>
+    </>
     {setRequest && <RequestBox request={request ?? null} commit={setRequest} busy={busy} focus={requestFocus} />}
     {behaviour?.pointer && <PropsSection id="props-behaviour" title="Behaviour"><BehaviourNote {...behaviour} /></PropsSection>}
     {hasPath && minWidth < maxWidth && previewWidth && <PropsSection id="boundary-preview" title="Responsive preview">

@@ -100,7 +100,7 @@ export function SelectionBar({ screen, viewWidth, fill, linked, linkable, hyperl
     <span className="floating-bar-divider" aria-hidden="true" />
     <button type="button" className="selection-action labeled" title={withShortcut('Request', 'askAI')} onClick={onRequest}>Request</button>
     <button type="button" className="selection-action" aria-label="Link to…" title="Link to…" disabled={!hyperlink} onClick={onLinkTo}><Icon name="link" /></button>
-    <button type="button" className="selection-action" aria-label={linked ? 'Unlink layer' : 'Make linked'} title={withShortcut(linked ? 'Unlink' : 'Make linked', linked ? 'unlink' : 'link')}
+    <button type="button" className="selection-action" aria-label={linked ? 'Unlink layer' : 'Create linked element'} title={withShortcut(linked ? 'Unlink' : 'Create linked element', linked ? 'unlink' : 'link')}
       disabled={!linked && !linkable} onClick={linked ? onUnlink : onLink}><Icon name="linked-copies" /></button>
     <button type="button" className="selection-action" aria-label="Duplicate" title={withShortcut('Duplicate', 'duplicate')} onClick={onDuplicate}><Icon name="copy" /></button>
     <button type="button" className="selection-action" aria-label="Delete" title={withShortcut('Delete', 'delete')} onClick={onDelete}><Icon name="trash" /></button>
