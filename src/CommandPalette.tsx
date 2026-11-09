@@ -8,6 +8,7 @@ export type PaletteCommand = {
   keys?: string;
   group: string;
   disabled?: boolean;
+  disabledReason?: string;
   run: () => void;
 };
 
@@ -59,6 +60,7 @@ export function CommandPalette({ commands, close }: { commands: PaletteCommand[]
   const [query, setQuery] = useState('');
   const [recents] = useState(readRecent);
   const [activeId, setActiveId] = useState<string | null>(null);
+  const opener = useRef(document.activeElement instanceof HTMLElement ? document.activeElement : null);
   const panel = useRef<HTMLDivElement>(null);
   const input = useRef<HTMLInputElement>(null);
   const closeNow = useRef(close); closeNow.current = close;
@@ -67,10 +69,17 @@ export function CommandPalette({ commands, close }: { commands: PaletteCommand[]
   const active = runnable.find(command => command.id === activeId) ?? runnable[0] ?? null;
   const activeIndex = active ? results.indexOf(active) : -1;
 
-  useEffect(() => { input.current?.focus({ preventScroll: true }); }, []);
+  function closePalette() {
+    if (opener.current?.isConnected) opener.current.focus({ preventScroll: true });
+    closeNow.current();
+  }
+  useEffect(() => {
+    input.current?.focus({ preventScroll: true });
+    return () => { if (document.activeElement === document.body && opener.current?.isConnected) opener.current.focus({ preventScroll: true }); };
+  }, []);
   useEffect(() => {
     const outside = (event: PointerEvent) => {
-      if (event.target instanceof Node && !panel.current?.contains(event.target)) closeNow.current();
+      if (event.target instanceof Node && !panel.current?.contains(event.target)) closePalette();
     };
     document.addEventListener('pointerdown', outside, true);
     return () => document.removeEventListener('pointerdown', outside, true);
@@ -79,7 +88,7 @@ export function CommandPalette({ commands, close }: { commands: PaletteCommand[]
   function run(command: PaletteCommand | null) {
     if (!command || command.disabled) return;
     rememberRecent(command.id);
-    closeNow.current();
+    closePalette();
     command.run();
   }
   function move(step: number) {
@@ -90,7 +99,7 @@ export function CommandPalette({ commands, close }: { commands: PaletteCommand[]
     panel.current?.querySelector<HTMLElement>(`#command-palette-row-${results.indexOf(next)}`)?.scrollIntoView({ block: 'nearest' });
   }
   function keydown(event: KeyboardEvent<HTMLDivElement>) {
-    if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); closeNow.current(); return; }
+    if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); closePalette(); return; }
     if (event.key === 'ArrowDown') { event.preventDefault(); move(1); return; }
     if (event.key === 'ArrowUp') { event.preventDefault(); move(-1); return; }
     if (event.key === 'Home' && runnable.length) { event.preventDefault(); setActiveId(runnable[0].id); return; }
@@ -106,6 +115,7 @@ export function CommandPalette({ commands, close }: { commands: PaletteCommand[]
         placeholder="Search commands" value={query} onChange={event => { setQuery(event.target.value); setActiveId(null); }} />
       <ul className="palette-list" id="command-palette-list" role="listbox" aria-label="Commands">
         {results.map((command, index) => <li key={command.id} id={`command-palette-row-${index}`} data-command={command.id} role="option"
+          title={command.disabled ? command.disabledReason : undefined}
           aria-selected={index === activeIndex} aria-disabled={command.disabled || undefined}
           className={`palette-row${index === activeIndex ? ' active' : ''}${command.disabled ? ' unavailable' : ''}`}
           onPointerDown={event => event.preventDefault()} onPointerEnter={() => { if (!command.disabled) setActiveId(command.id); }}

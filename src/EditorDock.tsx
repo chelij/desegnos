@@ -12,8 +12,8 @@ function DockSection({ name, open, toggle, close, children, grow, register, fitC
   return <section ref={register} className={`dock-panel${open ? '' : ' is-collapsed'}${fitContent ? ' is-fit-content' : ''}`} aria-label={name} style={open && !fitContent ? { flexGrow: grow } : undefined}>
     <header className="dock-panel-header">
       <h2>{name}</h2>
-      <button type="button" className="icon-button sm" aria-expanded={open} aria-label={`${open ? 'Collapse' : 'Expand'} ${name.toLowerCase()}`} title={open ? `Collapse ${name}` : `Expand ${name}`} onClick={toggle}><Icon name="chevron-right" className={open ? 'expanded' : undefined} /></button>
-      {close && <button type="button" className="icon-button sm" aria-label={`Close ${name.toLowerCase()}`} title={`Close ${name}`} onClick={close}><Icon name="close" /></button>}
+      <div className="dock-panel-actions"><button type="button" className="icon-button sm" aria-expanded={open} aria-label={`${open ? 'Collapse' : 'Expand'} ${name.toLowerCase()}`} title={open ? `Collapse ${name}` : `Expand ${name}`} onClick={toggle}><Icon name="chevron-right" className={open ? 'expanded' : undefined} /></button>
+      {close && <button type="button" className="icon-button sm" aria-label={`Close ${name.toLowerCase()}`} title={`Close ${name}`} onClick={close}><Icon name="close" /></button>}</div>
     </header>
     {open && <div className="dock-panel-body">{children}</div>}
   </section>;
