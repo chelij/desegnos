@@ -19,7 +19,7 @@ export const hostname = (url: string) => { try { return new URL(url).hostname; }
 export type HeldKeys = 'none' | 'space' | 'zoom' | 'space-and-zoom';
 
 // Camera, wheel, Space-pan and Fit: the surface's view of the world, separate from its content.
-export function useCanvasCamera(surface: { current: HTMLDivElement | null }, boundaries: Boundary[], projectId: string) {
+export function useCanvasCamera(surface: { current: HTMLDivElement | null }, boundaries: Boundary[], projectId: string, contentRects = boundaries.map(item => item.rect)) {
   const [camera, setCamera] = useState<CanvasCamera>({ x: 0, y: 0, zoom: 1 });
   const [panning, setPanning] = useState(false);
   const [heldKeys, setHeldKeys] = useState<HeldKeys>('none');
@@ -76,7 +76,7 @@ export function useCanvasCamera(surface: { current: HTMLDivElement | null }, bou
     const box = node.getBoundingClientRect();
     if (box.width < 1 || box.height < 1) return;
     fittedProject.current = projectId;
-    if (boundaries.length) setCamera(fitCamera(unionBounds(boundaries.map(item => item.rect)), { width: box.width, height: box.height }));
+    if (contentRects.length) setCamera(fitCamera(unionBounds(contentRects), { width: box.width, height: box.height }));
   }, [boundaries, projectId]);
 
   useEffect(() => {
@@ -110,11 +110,11 @@ export function useCanvasCamera(surface: { current: HTMLDivElement | null }, bou
 
   function fit() {
     const node = surface.current;
-    if (!node || !boundaries.length) return;
+    if (!node || !contentRects.length) return;
     const box = node.getBoundingClientRect();
     stopTransition();
     touched.current = false;
-    setCamera(fitCamera(unionBounds(boundaries.map(item => item.rect)), { width: box.width, height: box.height }));
+    setCamera(fitCamera(unionBounds(contentRects), { width: box.width, height: box.height }));
   }
   function zoomStep(direction: number) {
     const node = surface.current;

@@ -1,3 +1,4 @@
+import { snapCanvasPoint } from './grid';
 import { pointerAt, POINTER_HIT_PX } from './pointerGeometry';
 import { boundaryAt, type Boundary } from './boundaryLayout';
 import { viewportWorldRect, type CanvasCamera, type Point } from './camera';
@@ -78,6 +79,12 @@ export function createRequestTool(context: () => RequestToolContext) {
 
   function closeRequestArea(input: Rect | Point[], kind: 'rect' | 'ellipse' | 'polygon' | 'freehand') {
     const { boundaryUnder, project, boundaries, movingItems, setPolygonDraft, setRequestDraft, surface } = context();
+    const sizeId = boundaryUnder(Array.isArray(input) ? input[0] : input)?.sizeId;
+    if (Array.isArray(input)) input = input.map(point => snapCanvasPoint(project, point, sizeId));
+    else {
+      const start = snapCanvasPoint(project, input, sizeId), end = snapCanvasPoint(project, { x: input.x + input.width, y: input.y + input.height }, sizeId);
+      input = { ...start, width: Math.max(1, end.x - start.x), height: Math.max(1, end.y - start.y) };
+    }
     const shape: RequestShape = kind === 'polygon' || kind === 'freehand'
       ? { kind, points: (input as Point[]).map(point => ({ x: point.x, y: point.y })) }
       : { kind, rect: input as Rect };
