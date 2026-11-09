@@ -9,6 +9,7 @@ Desegnos is a Tauri desktop app: React 19 and TypeScript for the editor, Rust fo
 - [Editor design](DESIGN.md)
 - [Glossary](GLOSSARY.md)
 - [Project map](docs/PROJECT_MAP.md)
+- [Snags](docs/SNAGS.md): open usability problems; live runs add to it
 
 ## What the app does
 
