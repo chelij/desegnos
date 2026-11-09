@@ -31,6 +31,8 @@ type Context = {
   canvasRef: RefObject<ProjectCanvasHandle | null>;
   togglePlay: (pageId?: string | null) => void;
   previewSelectedBoundary: () => void;
+  previewOpen: boolean;
+  closePreview: () => void;
   adaptSelectedSize: () => void;
   openExportPanel: (restore?: boolean) => void;
   openInBrowser: () => Promise<void>;
@@ -70,7 +72,7 @@ export function createEditorActions(context: () => Context) {
     fitSelection: { run: () => canvas()?.fitSelection() },
     play: { run: () => context().togglePlay() },
     adaptLayout: { run: () => context().adaptSelectedSize() },
-    preview: { run: () => context().previewSelectedBoundary() },
+    preview: { run: () => { if (context().previewOpen) context().closePreview(); else context().previewSelectedBoundary(); } },
     export: { run: () => { if (context().panel.kind === 'export') { context().closePanel('export'); return; } context().openExportPanel(); } },
     openInBrowser: { run: () => context().openInBrowser() },
     undo: { enabled: () => !!context().current.current?.canUndo, run: () => context().travel('undo_project') },
