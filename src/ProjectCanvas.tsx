@@ -38,7 +38,7 @@ export const ProjectCanvas = forwardRef<ProjectCanvasHandle, ProjectCanvasProps>
     startRequestOnSelection, linkSelection, unlinkSelection, duplicateElements, deleteSelectedLayers,
     minimapVisible, stopTransition, touched, setCamera, selectedPointerId, armedPointer, startReattach,
     selectedElementTargets, startElementResize, editingElement, editingScreen, commitEditingText,
-    placeholderChoice, resolvePlaceholder, setPlaceholderChoice, submitRequestDraft, askRequestDraft,
+    placeholderChoice, resolvePlaceholder, setPlaceholderChoice, submitRequestDraft,
     cancelRequestDraft, selectedItem, selectedItemScreen, createdItem, startReferenceResize, pasteChoice,
     setPasteChoice, confirmPaste, linkChoice, linkCopies, setLinkChoice, dropNotice,
     setDropNotice,
@@ -109,8 +109,8 @@ export const ProjectCanvas = forwardRef<ProjectCanvasHandle, ProjectCanvasProps>
     {placeholderChoice && <PlaceholderChoiceRow screen={placeholderChoice.screen}
       include={() => resolvePlaceholder(placeholderChoice, true)} dismiss={() => resolvePlaceholder(placeholderChoice, false)}
       close={() => { setPlaceholderChoice(null); surface.current?.focus({ preventScroll: true }); }} />}
-    {requestDraft && <RequestBoxEditor screen={requestDraft.screen} text={draftRequest?.text ?? ''} submit={text => submitRequestDraft(text, draftRequest)}
-      ask={requestDraft.targets.some(target => target.kind === 'element') ? text => askRequestDraft(text, draftRequest) : undefined} close={cancelRequestDraft} />}
+    {requestDraft && <RequestBoxEditor key={JSON.stringify([requestDraft.targets, requestDraft.area])} screen={requestDraft.screen} text={draftRequest?.text ?? ''} submit={text => submitRequestDraft(text, draftRequest)}
+      close={cancelRequestDraft} />}
     {selectedItem && selectedItemScreen && selectedItem.kind.kind === 'note' && <ReferenceNoteEditor key={selectedItem.id} item={selectedItem}
       kind={selectedItem.kind} screen={selectedItemScreen} autoFocus={createdItem.current === selectedItem.id}
       change={text => edits.updateReference(selectedItem.id, { text })} close={() => { createdItem.current = null; surface.current?.focus({ preventScroll: true }); }} />}

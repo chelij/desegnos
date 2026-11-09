@@ -228,8 +228,9 @@ export function useEditor({ initialView }: { initialView?: WorkspaceView } = {})
         event.preventDefault(); document.execCommand(event.shiftKey ? 'redo' : 'undo'); return;
       }
       // One Escape path: the newest overlay closes first, then the canvas ends its own gesture, Play or preview.
-      if (event.key === 'Escape' && !editingText && dismissNewestOverlay()) { event.preventDefault(); return; }
-      if (!onStartPage && canvasRef.current?.handleKeyDown(event)) return;
+      if (event.key === 'Escape' && !event.isComposing && dismissNewestOverlay()) { event.preventDefault(); return; }
+      if (!onStartPage && canvasRef.current?.handleKeyDown(event, generation.canStop)) return;
+      if (event.key === 'Escape' && !event.isComposing && generation.canStop) { event.preventDefault(); void generation.cancel(); return; }
       const canvasText = event.target instanceof HTMLElement && event.target.classList.contains('element-text-editor');
       const action = shortcutFor(event, editingText, canvasText, undefined, canvasRef.current?.containsTarget(event.target) ?? false);
       if (action) actions.perform(action, event);

@@ -1,3 +1,4 @@
+import type { FeedbackTarget, FeedbackResult } from './useRequestEdits';
 import { useCallback, useMemo, useRef } from 'react';
 import { native } from '../api';
 import { announcesStatus } from '../generationSession.js';
@@ -21,7 +22,7 @@ export function useGenerationFlow({ project, canGenerateFromBrief, canvasSelecti
   requireAiReady: () => Promise<void>;
   setNotice: (message: string) => void;
   setError: (message: string) => void;
-  addFeedback: (targets: { pageId: string; elementId: string }[], text: string) => Promise<string[]>;
+  addFeedback: (targets: FeedbackTarget[], text: string) => Promise<FeedbackResult>;
 }) {
   const briefGenerateFlight = useRef(false);
   const activeProjectId = project?.id ?? null;
@@ -83,10 +84,9 @@ export function useGenerationFlow({ project, canGenerateFromBrief, canvasSelecti
     } finally { briefGenerateFlight.current = false; }
   }
 
-  async function replyToGeneration(targets: { pageId: string; elementId: string }[], text: string) {
-    const elementIds = await addFeedback(targets, text);
-    if (!elementIds.length) throw new Error('Those requests are no longer in the project.');
-    await generation.prepare(elementIds);
+  async function replyToGeneration(targets: FeedbackTarget[], text: string) {
+    const { elementIds, boundary } = await addFeedback(targets, text);
+    await generation.prepare(boundary ? undefined : elementIds);
   }
 
   return { generation, working, showGenerationStatus, requestedAreas, nothingToGenerate, generate, replyToGeneration };

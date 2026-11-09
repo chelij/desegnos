@@ -81,19 +81,21 @@ export type KeyboardContext = {
 };
 
 export function createKeyboardActions(context: () => KeyboardContext) {
-  function escapeCanvas() {
+  function escapeCanvas(deferSelection = false) {
     const { drag, cancelDrag, painterArmed, transitionPainter, latest, onPlayExit, requestDraft, polygonDraft, draftArea, cancelRequestDraft, editing, finishEditingText, selection, selectBoundary, focused } = context();
-    if (drag.current) { cancelDrag(); return; }
-    if (painterArmed) { transitionPainter({ kind: 'disarm' }); return; }
-    if (playIsActive(latest.current.play)) { onPlayExit(); return; }
-    if (requestDraft || polygonDraft || draftArea) { cancelRequestDraft(); return; }
-    if (editing) { finishEditingText(); return; }
+    if (drag.current) { cancelDrag(); return true; }
+    if (painterArmed) { transitionPainter({ kind: 'disarm' }); return true; }
+    if (playIsActive(latest.current.play)) { onPlayExit(); return true; }
+    if (requestDraft || polygonDraft || draftArea) { cancelRequestDraft(); return true; }
+    if (editing) { finishEditingText(); return true; }
+    if (deferSelection) return false;
     if (selection.length) {
       const target = selection.find(target => target.kind === 'element');
       selectBoundary(target?.pageId ?? null);
-      return;
+      return true;
     }
-    if (focused) selectBoundary(null);
+    if (focused) { selectBoundary(null); return true; }
+    return false;
   }
 
   function selectAllSiblings() {

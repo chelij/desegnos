@@ -79,6 +79,18 @@ try {
     assert.match(html, /Built the page/);
   });
 
+  await test('a frozen boundary request shows its prompt and accepts replies after application', () => {
+    const packet = { requests: [{ requestId: 'boundary-request', text: 'Build a booking page', requestedAt: 'now', attachments: [], area: null,
+      targets: [{ kind: 'boundary', pageId: 'page', sizeId: null }] }] };
+    const boundaryJob = { ...job, status: 'applied', areas: [],
+      requirements: { markdown: `\`\`\`json\n${JSON.stringify(packet)}\n\`\`\``, requestCount: 1 },
+      candidate: { ...job.candidate, requests: [{ requestId: 'boundary-request', elementId: null, status: 'implemented', operations: [] }] } };
+    const html = render({ job: boundaryJob, project: { ...project, requests: [] } });
+    assert.match(html, /Build a booking page/);
+    assert.match(html, /Home · Boundary · Done/);
+    assert.match(html, /aria-label="Reply to the AI"/);
+  });
+
   await test('page edits and dropped operations appear once alongside partial success', () => {
     const warning = { elementId: null, kind: 'operation', disposition: 'dropped', message: 'Request 1 operation 2 skipped: invalid target' };
     const partial = { ...job, status: 'applied', areas: [], validationEvents: [warning],
