@@ -138,7 +138,6 @@ export function createRequestTool(context: () => RequestToolContext) {
   function submitRequestDraft(text: string, existing: PendingRequest | null = null) {
     const { requestDraft, setRequestDraft, surface, editProject, selectRequest } = context();
     const draft = requestDraft;
-    setRequestDraft(null);
     const trimmed = text.trim();
     if (!draft || !trimmed) { surface.current?.focus({ preventScroll: true }); return Promise.resolve(false); }
     const request: PendingRequest = existing ? { ...existing, text: trimmed } : {
@@ -148,17 +147,12 @@ export function createRequestTool(context: () => RequestToolContext) {
     const saved = editProject({ type: existing ? 'update_request' : 'add_request', request });
     return saved.then(workspace => {
       if (!workspace) return false;
+      if (context().requestDraft !== draft) return true;
+      setRequestDraft(null);
       selectRequest(request.id);
+      surface.current?.focus({ preventScroll: true });
       return true;
-    })
-      .finally(() => surface.current?.focus({ preventScroll: true }));
-  }
-
-  /** Saves the draft, then generates for the layers it targets once the request is stored. */
-  function askRequestDraft(text: string, existing: PendingRequest | null = null) {
-    const { requestDraft, generate } = context();
-    const elementIds = (requestDraft?.targets ?? []).flatMap(target => target.kind === 'element' ? [target.id] : []);
-    void submitRequestDraft(text, existing).then(saved => { if (saved && elementIds.length) generate(elementIds); });
+    });
   }
 
   function cancelRequestDraft() {
@@ -170,6 +164,6 @@ export function createRequestTool(context: () => RequestToolContext) {
 
   return {
     requestTargetAt, requestEditorScreen, closeRequestArea, startRequestOnSelection,
-    startRequestFromShape, submitRequestDraft, askRequestDraft, cancelRequestDraft,
+    startRequestFromShape, submitRequestDraft, cancelRequestDraft,
   };
 }

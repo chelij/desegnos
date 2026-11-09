@@ -74,7 +74,7 @@ export type PreviewState = { pageId: string; url: string; stale: boolean };
 
 export type CanvasActionOptions = { key?: string; slot?: number; repeat?: boolean };
 
-export type ProjectCanvasHandle = { containsTarget: (target: EventTarget | null) => boolean; handleKeyDown: (event: KeyboardEvent) => boolean; handleKeyUp: (event: KeyboardEvent) => void; focusCanvas: () => void; fit: () => void; fitSelection: () => void; zoomStep: (direction: number) => void; zoomTo: (zoom: number) => void; focusBoundary: (pageId: string) => void; armPointer: (pointerId: string) => void; linkSelection: () => void; unlinkSelection: () => void;
+export type ProjectCanvasHandle = { containsTarget: (target: EventTarget | null) => boolean; handleKeyDown: (event: KeyboardEvent, deferSelection?: boolean) => boolean; handleKeyUp: (event: KeyboardEvent) => void; focusCanvas: () => void; fit: () => void; fitSelection: () => void; zoomStep: (direction: number) => void; zoomTo: (zoom: number) => void; focusBoundary: (pageId: string) => void; armPointer: (pointerId: string) => void; linkSelection: () => void; unlinkSelection: () => void;
   copyStyle: () => void; pasteStyle: () => void; paintFormat: () => void;
   /** Opens the request box on the current selection; false when nothing is selected. */
   startRequestOnSelection: () => boolean;
