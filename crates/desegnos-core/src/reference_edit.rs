@@ -352,6 +352,9 @@ impl Project {
                         .any(|id| !sizes.iter().any(|size| size.id == *id))
                     {
                         if let Some(over) = source.and_then(|id| element.overrides.get(&id)) {
+                            if let Some(text) = &over.text {
+                                element.text = text.clone();
+                            }
                             if let Some(rect) = over.rect {
                                 element.rect = rect;
                             }

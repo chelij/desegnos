@@ -508,6 +508,8 @@ impl ElementMeta {
 #[derive(ts_rs::TS, Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ElementOverride {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
     /// True only for overrides owned by deterministic responsive adaptation.
     #[serde(default)]
     #[ts(optional = nullable)]
@@ -527,6 +529,7 @@ pub struct ElementOverride {
 impl ElementOverride {
     pub fn is_empty(&self) -> bool {
         self.rect.is_none()
+            && self.text.is_none()
             && self.style.is_none()
             && self.layout.is_none()
             && !self.hidden
@@ -534,6 +537,12 @@ impl ElementOverride {
     }
 
     pub(crate) fn validate(&self, element: &Element) -> Result<()> {
+        if let Some(text) = &self.text {
+            ensure(
+                text.chars().count() <= MAX_PROMPT_CHARS && !text.contains('\0'),
+                "Element text is limited to 16,384 characters.",
+            )?;
+        }
         if let Some(rect) = &self.rect {
             validate_element_rect(rect)?;
         }
@@ -553,7 +562,17 @@ impl ElementOverride {
         )
     }
 
-    pub(crate) fn clear(&mut self, rect: bool, style: bool, layout: bool, visible: bool) {
+    pub(crate) fn clear(
+        &mut self,
+        rect: bool,
+        style: bool,
+        layout: bool,
+        visible: bool,
+        text: bool,
+    ) {
+        if text {
+            self.text = None;
+        }
         if rect {
             self.rect = None;
         }
@@ -1050,6 +1069,9 @@ pub fn resolve_shared_styles(project: &Project, elements: &mut [Element]) {
 pub(crate) fn apply_size_overrides(elements: &mut [Element], size_id: Uuid) {
     for element in elements {
         if let Some(over) = element.overrides.get(&size_id) {
+            if let Some(text) = &over.text {
+                element.text = text.clone();
+            }
             if let Some(rect) = &over.rect {
                 element.rect = *rect;
             }

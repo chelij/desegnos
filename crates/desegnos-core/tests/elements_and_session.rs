@@ -546,7 +546,10 @@ fn size_override_edits_only_that_size_and_all_sizes_edits_clear_overrides() {
         Some(rect(40.0, 60.0, 200.0, 30.0))
     );
     assert_eq!(phone_tree[0].text, "Edited in phone");
-    assert_eq!(base_tree[0].text, "Edited in phone", "text is shared");
+    assert_eq!(
+        base_tree[0].text, "Shared text",
+        "a phone edit preserves base text"
+    );
 
     // Base-size edits change the inherited value and leave the phone override alone.
     let mut base_patch = patch(element_id);
@@ -566,6 +569,7 @@ fn size_override_edits_only_that_size_and_all_sizes_edits_clear_overrides() {
     // Double-click editing changes the base and clears every size's override.
     let mut all = patch(element_id);
     all.rect = Some(rect(70.0, 80.0, 140.0, 28.0));
+    all.text = Some("All sizes".into());
     all.all_sizes = true;
     let project = apply(
         &project,
@@ -589,6 +593,20 @@ fn size_override_edits_only_that_size_and_all_sizes_edits_clear_overrides() {
             .rect
             .is_none(),
         "the all-sizes edit removed the manually changed geometry"
+    );
+    assert_eq!(
+        resolve_for_size(&project, page_ref, base)[0].text,
+        "All sizes"
+    );
+    assert_eq!(
+        resolve_for_size(&project, page_ref, phone)[0].text,
+        "All sizes"
+    );
+    assert!(
+        page_ref.elements[0]
+            .overrides
+            .get(&phone)
+            .is_none_or(|over| over.text.is_none())
     );
 }
 
