@@ -4,7 +4,7 @@ import type { MenuItem } from './Menus';
 import type { ProjectCanvasHandle } from './ProjectCanvas';
 import type { PanelActions } from './dock/panelState';
 import { playIsActive, type PlayState, idlePlay } from './projectCanvas/play';
-import type { OpenPanel } from './session/editorPanel';
+import type { EditorPanel, OpenPanel } from './session/editorPanel';
 import { actionKeys, actionLabel, bindingOf, TOOL_ACTIONS, viewSlot, type ActionId, type ShortcutAction } from './shortcuts';
 import type { CanvasTemplate, WorkspaceView } from './types';
 
@@ -20,6 +20,8 @@ type Context = {
   play: PlayState;
   setPlay: Dispatch<SetStateAction<PlayState>>;
   openPanel: (panel: OpenPanel) => void;
+  panel: EditorPanel;
+  closePanel: (kind: EditorPanel['kind']) => void;
   setShowPalette: Dispatch<SetStateAction<boolean>>;
   setShowStartPage: Dispatch<SetStateAction<boolean>>;
   setShowAiSettings: Dispatch<SetStateAction<boolean>>;
@@ -73,7 +75,7 @@ export function createEditorActions(context: () => Context) {
     play: { run: () => { const { play, setPlay, togglePlay } = context(); if (playIsActive(play)) setPlay(idlePlay); else togglePlay(); } },
     adaptLayout: { run: () => context().adaptSelectedSize() },
     preview: { run: () => context().previewSelectedBoundary() },
-    export: { run: () => { context().openExportPanel(); return context().runExport(); } },
+    export: { run: () => { if (context().panel.kind === 'export') { context().closePanel('export'); return; } context().openExportPanel(); return context().runExport(); } },
     openInBrowser: { run: () => context().openInBrowser() },
     undo: { enabled: () => !!context().current.current?.canUndo, run: () => context().travel('undo_project') },
     redo: { enabled: () => !!context().current.current?.canRedo, run: () => context().travel('redo_project') },

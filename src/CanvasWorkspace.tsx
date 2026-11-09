@@ -60,12 +60,11 @@ export function CanvasWorkspace({ editor, project }: { editor: Editor; project: 
           <SurfaceHost place="panel" />
         </main>
       </div>
-      <EditorDock requestFocus={editor.requestFocus?.serial} state={panels} actions={panelActions}
+      <EditorDock requestFocus={editor.requestFocus?.serial} state={panels} actions={panelActions} closePanel={closePanel}
         exportPanel={panel.kind === 'export'
           ? <ExportPanel openSettings={() => setShowAiSettings(true)} project={project} exports={exports} busy={pending > 0}
               selectBoundary={selectCanvasBoundary} setIncluded={(pageId, included) => updateCanvasPage(pageId, { included })}
-              setOutput={(pageId, output) => void mutate({ type: 'set_page_output', page_id: pageId, output })}
-              close={() => closePanel('export')} />
+              setOutput={(pageId, output) => void mutate({ type: 'set_page_output', page_id: pageId, output })} />
           : undefined}
         history={panel.kind === 'history'
           ? <HistoryPanel projectId={project.id} refreshKey={`${project.id}:${view?.dirty ? 'dirty' : 'saved'}:${view?.history?.version ?? 0}:${historyEpoch}`}
