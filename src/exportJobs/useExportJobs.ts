@@ -58,6 +58,9 @@ export function useExportJobs(context: Context) {
   const [exportJob, setExportJob] = useState<ExportJobView | null>(null);
   const [exportError, setExportError] = useState('');
   const [exportSending, setExportSending] = useState(false);
+  const operation = useRef<{ kind: 'export' | 'preview'; jobId: string | null } | null>(null);
+  const previewEpoch = useRef(0);
+  const [playingPreview, setPlayingPreview] = useState(false);
   const [checkedStates, setCheckedStates] = useState<PointerStateView[] | null>(null);
   const [checkedProject, setCheckedProject] = useState<string | null>(null);
   const [previewResult, setPreview] = useState<(Omit<PreviewState, 'stale'> & { revision: number | null }) | null>(null);
@@ -85,7 +88,7 @@ export function useExportJobs(context: Context) {
     return () => window.removeEventListener('focus', onFocus);
   }, [scheduleExportCheck]);
   useEffect(() => { if (panel.kind === 'history') scheduleExportCheck(); }, [panel.kind, scheduleExportCheck]);
-  useEffect(() => { closePanel('export'); setExportJob(null); setExportError(''); setPreview(null); setPlay(idlePlay); }, [view?.project?.id]);
+  useEffect(() => { closePanel('export'); setExportJob(null); setExportError(''); closePreview(); setPlay(idlePlay); }, [view?.project?.id]);
   // An error about a boundary that was added or removed no longer describes the current export.
   const pageIds = view?.project?.pages.map(page => page.id).join() ?? '';
   useEffect(() => { setExportError(''); }, [pageIds]);
@@ -106,7 +109,8 @@ export function useExportJobs(context: Context) {
     const project = current.current?.project;
     if (!project) return;
     openPanel({ kind: 'export' });
-    if (restore && !exportJob) void native<ExportJobView | null>('get_export_job', { projectId: project.id }).then(job => { if (job) setExportJob(job); }).catch(error => setExportError(errorMessage(error)));
+    const epoch = previewEpoch.current;
+    if (restore && !exportJob) void native<ExportJobView | null>('get_export_job', { projectId: project.id }).then(job => { if (job && previewEpoch.current === epoch && latest.current.current.current?.project?.id === project.id && !operation.current) setExportJob(job); }).catch(error => { if (latest.current.current.current?.project?.id === project.id) setExportError(errorMessage(error)); });
     if (panels.hidden) panelActions.toggleHidden();
     if (panels.collapsed) panelActions.setCollapsed(false);
   }
@@ -139,69 +143,95 @@ export function useExportJobs(context: Context) {
     setExportFolders(current => ({ ...current, [project.id]: trimmed.replace(/[\\/]+$/, '') || trimmed }));
   }
 
-  async function showJobResult(job: ExportJobView, previewPageId?: string | null) {
-    const { current, accept, setNotice } = context;
-    let revision = current.current?.project?.revision ?? null;
+  async function showJobResult(job: ExportJobView, previewPageId?: string | null, currentRequest = () => true) {
+    if (!currentRequest() || latest.current.current.current?.project?.id !== job.projectId) return;
+    let revision = latest.current.current.current?.project?.revision ?? null;
     if (job.status === 'ready') {
       const workspace = await native<WorkspaceView>('get_workspace');
-      if (workspace.project?.id !== job.projectId) return;
-      accept(workspace);
+      if (!currentRequest() || workspace.project?.id !== job.projectId || latest.current.current.current?.project?.id !== job.projectId) return;
+      latest.current.accept(workspace);
       revision = workspace.project.revision;
     }
-    if (job.result?.previewUrl) {
-      const pageId = previewPageId ?? job.pages[0]?.pageId ?? null;
-      if (pageId) setPreview({ pageId, url: job.result.previewUrl, revision });
-    }
-    if (job.status === 'ready' && !job.result?.previewUrl) setNotice(job.message);
+    if (previewPageId && job.result?.previewUrl) setPreview({ pageId: previewPageId, url: job.result.previewUrl, revision });
+    if (!previewPageId && job.status === 'ready' && latest.current.panel.kind !== 'export') latest.current.setNotice(job.message);
   }
 
-  async function runExport(previewPageId: string | null = null) {
-    const { settle, current, aiConnected, spendingLimitUsd } = context;
-    await settle();
-    const project = current.current?.project;
-    if (!project) return;
-    const destination = previewPageId ? null : await ensureExportDestination(project);
-    if (!previewPageId && !destination) { await chooseExportDestination(); return; }
-    setExportError(''); openPanel({ kind: 'export' }); setExportSending(false); setExportJob(null);
+  async function runExport(previewPageId: string | null = null, playing = false) {
+    if (operation.current?.kind === 'export' || operation.current && !previewPageId) return;
+    if (previewPageId) closePreview();
+    const turn = ++previewEpoch.current;
+    const projectId = current.current?.project?.id;
+    const active = { kind: previewPageId ? 'preview' as const : 'export' as const, jobId: null as string | null };
+    operation.current = active;
+    setExportSending(true);
+    if (previewPageId) { setPlayingPreview(playing); setPreview({ pageId: previewPageId, url: null, revision: null }); }
+    const currentRequest = () => operation.current === active && (!previewPageId || previewEpoch.current === turn)
+      && latest.current.current.current?.project?.id === projectId;
     try {
+      await context.settle();
+      if (!currentRequest()) return;
+      const project = current.current?.project;
+      if (!project) return;
       if (previewPageId) {
-        setExportSending(true);
-        await previewCodeJob(native, project, previewPageId, {
-          aiConnected, spendingLimitUsd,
+        const job = await previewCodeJob(native, project, previewPageId, {
+          aiConnected: context.aiConnected, spendingLimitUsd: context.spendingLimitUsd, current: currentRequest,
           onJob: async job => {
-            setExportJob(job); await showJobResult(job, previewPageId);
-            if (job.status === 'failed' || job.status === 'cancelled') setExportError(job.message);
+            active.jobId = job.jobId;
+            await showJobResult(job, previewPageId, currentRequest);
           },
         });
+        if (currentRequest() && job.status !== 'ready') {
+          latest.current.setNotice(job.message);
+          setPlayingPreview(false); setPreview(null);
+        }
       } else {
+        const destination = await ensureExportDestination(project);
+        if (!currentRequest()) return;
+        if (!destination) { await chooseExportDestination(); return; }
+        setExportError(''); setExportJob(null);
         const job = await native<ExportJobView>('prepare_export', {
           projectId: project.id, revision: project.revision, destination,
           pageIds: null, preview: false, buildBehaviours: false,
         });
-        setExportJob(job); await showJobResult(job);
+        if (!currentRequest()) return;
+        active.jobId = job.jobId;
+        setExportJob(job); await showJobResult(job, null, currentRequest);
       }
-    } catch (error) { setExportError(errorMessage(error)); }
-    finally { setExportSending(false); }
+    } catch (error) {
+      if (currentRequest()) {
+        if (previewPageId) { latest.current.setNotice(errorMessage(error)); setPlayingPreview(false); setPreview(null); }
+        else setExportError(errorMessage(error));
+      }
+    } finally {
+      if (operation.current === active) { operation.current = null; setExportSending(false); }
+    }
   }
 
   async function sendExport(prepared: ExportJobView | null = null) {
-    // Buttons call this with their click event; only a prepared job overrides the shown one.
     const target = prepared && typeof prepared === 'object' && 'jobId' in prepared ? prepared : exportJob;
-    if (!target) return;
+    if (!target || operation.current) return;
+    const active = { kind: 'export' as const, jobId: target.jobId };
+    operation.current = active;
+    const currentRequest = () => operation.current === active && latest.current.current.current?.project?.id === target.projectId;
     setExportSending(true); setExportError('');
     try {
       const job = await native<ExportJobView>('start_export', { jobId: target.jobId });
+      if (!currentRequest()) return;
       setExportJob(job);
-      await showJobResult(job);
+      await showJobResult(job, null, currentRequest);
       if (job.status === 'failed' || job.status === 'cancelled') setExportError(job.message);
-    } catch (error) { setExportError(errorMessage(error)); }
-    finally { setExportSending(false); }
+    } catch (error) { if (currentRequest()) setExportError(errorMessage(error)); }
+    finally { if (operation.current === active) { operation.current = null; setExportSending(false); } }
   }
 
   async function cancelExport() {
 
-    if (!exportJob) return;
-    try { setExportJob(await native<ExportJobView>('cancel_export', { jobId: exportJob.jobId })); }
+    if (!exportJob || operation.current?.kind === 'preview') return;
+    const target = exportJob;
+    try {
+      const job = await native<ExportJobView>('cancel_export', { jobId: target.jobId });
+      if (latest.current.current.current?.project?.id === target.projectId) setExportJob(job);
+    }
     catch (error) { setExportError(errorMessage(error)); }
   }
 
@@ -239,7 +269,7 @@ export function useExportJobs(context: Context) {
     void mutate({ type: 'forget_export_pointer', pointer_id: pointerId });
   }
 
-  function previewSelectedBoundary(preferredPageId?: string | null) {
+  function previewSelectedBoundary(preferredPageId?: string | null, playing = false) {
     const { canvasFocus, selectedElementPageId, current, play, setPlay } = context;
     const project = current.current?.project;
     if (!project || !projectHasPreviewPages(project)) return;
@@ -249,26 +279,33 @@ export function useExportJobs(context: Context) {
       ?? project.pages.find(page => page.output === 'webpage')?.id;
     if (!target) return;
     if (playIsActive(play)) setPlay(idlePlay);
-    void runExport(target);
+    void runExport(target, playing);
   }
 
   function closePreview() {
-
+    previewEpoch.current += 1;
+    const active = operation.current;
+    if (active?.kind === 'preview') {
+      operation.current = null;
+      setExportSending(false);
+      if (active.jobId) void native('cancel_export', { jobId: active.jobId }).catch(() => {});
+    }
+    setPlayingPreview(false);
     setPreview(null);
-    void native('close_preview').catch(error => setExportError(errorMessage(error)));
+    void native('close_preview').catch(error => latest.current.setNotice(errorMessage(error)));
   }
 
   function refreshPreview() {
 
     const pageId = preview?.pageId;
     if (!pageId) return;
-    closePreview();
-    void runExport(pageId);
+    void runExport(pageId, playingPreview);
   }
 
   return {
     destination: exportDestination, job: exportJob, error: exportError, sending: exportSending,
-    checkedStates, checkedProject, preview,
+    previewBusy: exportSending && operation.current?.kind === 'preview',
+    checkedStates, checkedProject, preview, playingPreview,
     openPanel: openExportPanel, chooseDestination: chooseExportDestination, setDestination: setExportDestination,
     /** Exports the included boundaries, or previews one page when given its id. */
     buildBehaviours, run: runExport, send: sendExport, cancel: cancelExport,

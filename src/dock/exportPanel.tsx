@@ -6,9 +6,9 @@ import type { ExportJobs } from '../exportJobs/useExportJobs';
 const money = (value: number) => new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', minimumFractionDigits: 2, maximumFractionDigits: 4 }).format(value);
 
 const OUTPUT_CHOICES: [string, string][] = [
-  ['webpage', 'Page'],
-  ['slide', 'Slide'],
-  ['image', 'Image'],
+  ['webpage', 'HTML'],
+  ['slide', 'PDF'],
+  ['image', 'PNG'],
 ];
 
 const STATUS_LABELS: Record<string, string> = {
@@ -27,6 +27,7 @@ export function ExportPanel({ project, exports, busy, selectBoundary, setInclude
   openSettings: () => void;
 }) {
   const { destination, job, sending, error, setDestination, openFolder } = exports;
+  const exporting = busy || sending || job?.status === 'sending';
   // Every action reports its own failure in the panel; a rejection needs no further handling.
   const act = (action: () => Promise<unknown>) => () => { void action(); };
   const chooseDestination = act(exports.chooseDestination);
@@ -44,26 +45,26 @@ export function ExportPanel({ project, exports, busy, selectBoundary, setInclude
   return <div className="dock-form export-panel">
     <div className="export-panel-list" role="group" aria-label="Export boundaries">
       {boundaries.map(page => <div key={page.id} className="export-panel-row">
-        <input type="checkbox" aria-label={`Include ${page.name} in export`} checked={page.included} disabled={busy || running} onChange={event => setIncluded(page.id, event.target.checked)} />
-        <button type="button" className="dock-action export-panel-name" onClick={() => selectBoundary(page.id)}>{page.name}</button>
-        <select aria-label={`Export ${page.name} as`} value={page.output} disabled={busy || running} onChange={event => setOutput(page.id, event.target.value as OutputType)}>
+        <input type="checkbox" aria-label={`Include ${page.name} in export`} checked={page.included} disabled={exporting} onChange={event => setIncluded(page.id, event.target.checked)} />
+        <button type="button" className="export-panel-name" onClick={() => selectBoundary(page.id)}>{page.name}</button>
+        <select aria-label={`Export ${page.name} as`} value={page.output} disabled={exporting} onChange={event => setOutput(page.id, event.target.value as OutputType)}>
           {OUTPUT_CHOICES.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
         </select>
         {page.output === 'slide' || page.output === 'image'
           ? null
-          : <button type="button" className="dock-action" disabled={busy || running} onClick={() => previewExport(page.id)}>Preview</button>}
+          : <button type="button" className="dock-action" disabled={exporting} onClick={() => previewExport(page.id)}>Preview</button>}
       </div>)}
     </div>
     <label className="dock-field">Folder
-      <input value={folder} placeholder="Choose a folder" spellCheck={false} disabled={busy || running}
+      <input value={folder} placeholder="Choose a folder" spellCheck={false} disabled={exporting}
         onChange={event => setFolder(event.target.value)} onBlur={commitFolder}
         onKeyDown={event => { if (event.key === 'Enter') { event.preventDefault(); commitFolder(); } else if (event.key === 'Escape') setFolder(destination ?? ''); }} />
     </label>
-    <button type="button" className="dock-action" disabled={busy || running} onClick={chooseDestination}>Choose folder…</button>
+    <button type="button" className="dock-action" disabled={exporting} onClick={chooseDestination}>Choose folder…</button>
     {error && !job?.providerError && <p className="dock-error">{userError(error)}</p>}
     {job && <div className="export-panel-job" role="status">
-      <p><strong>{prepared && sending ? 'Writing behaviour…' : STATUS_LABELS[job.status] ?? job.status}</strong>{job.status === 'prepared' && job.estimateUsd > 0 ? ` · ${money(job.estimateUsd)} estimate` : ''}</p>
-      {!(prepared && sending) && <p>{job.providerError ? userError(job) : job.message}</p>}
+      <p><strong>{prepared && sending && !exports.previewBusy ? 'Writing behaviour…' : STATUS_LABELS[job.status] ?? job.status}</strong>{job.status === 'prepared' && job.estimateUsd > 0 ? ` · ${money(job.estimateUsd)} estimate` : ''}</p>
+      {!(prepared && sending && !exports.previewBusy) && <p>{job.providerError ? userError(job) : job.message}</p>}
       {job.kind === 'code' && <p className="muted">Export {job.pages.length} {job.pages.length === 1 ? 'boundary' : 'boundaries'} · {job.sizeCount} {job.sizeCount === 1 ? 'size' : 'sizes'} · {job.pointerCount} {job.pointerCount === 1 ? 'behaviour' : 'behaviours'}{job.reusedBehaviourCount ? ` · ${job.reusedBehaviourCount} ${job.reusedBehaviourCount === 1 ? 'behaviour' : 'behaviours'} reused` : ''}</p>}
       {job.summary && <details className="export-panel-notes"><summary>AI notes</summary><p className="muted">{job.summary}</p></details>}
       {job.usage && <p className="muted">{job.usage.inputTokens.toLocaleString()} in · {job.usage.outputTokens.toLocaleString()} out tokens{job.attempts.length > 1 ? ` · ${job.attempts.length} attempts` : ''}</p>}
@@ -71,15 +72,15 @@ export function ExportPanel({ project, exports, busy, selectBoundary, setInclude
       {job.warnings.map(warning => <p key={warning} className="dock-warning">{warning}</p>)}
       {job.result && <div className="form-actions">
         <button type="button" className="dock-action" onClick={() => job.result && openFolder(job.result.path)}>Open folder</button>
-        <button type="button" className="dock-action" onClick={openInBrowser}>Open in browser</button>
+        <button type="button" className="dock-action" disabled={exporting} onClick={openInBrowser}>Open in browser</button>
       </div>}
     </div>}
     <div className="form-actions export-panel-actions">
-      {!running && <button type="button" className={prepared ? 'dock-action' : 'primary'} disabled={busy || !destination || !boundaries.some(page => page.included)} onClick={runExport}>{prepared ? 'Start a new export' : 'Export'}</button>}
-      {prepared && <button type="button" className="primary" disabled={sending} onClick={sendExport}>{sending ? 'Sending…' : job?.kind === 'comment' ? 'Send to rewrite the comment' : 'Generate behaviour'}</button>}
-      {prepared && <button type="button" className="dock-action" disabled={sending} onClick={cancelExport}>Cancel</button>}
-      {running && <button type="button" className="dock-action" onClick={cancelExport}>Cancel</button>}
-      {(job?.status === 'failed' || job?.status === 'cancelled' || job?.status === 'stale') && <button type="button" className="dock-action" disabled={sending} onClick={providerProblem(job.providerError)?.settings ? openSettings : sendExport}>{providerProblem(job.providerError)?.action ?? 'Try again'}</button>}
+      {!running && <button type="button" className={prepared ? 'dock-action' : 'primary'} disabled={exporting || !destination || !boundaries.some(page => page.included)} onClick={runExport}>{sending ? 'Exporting…' : prepared ? 'Start a new export' : 'Export'}</button>}
+      {prepared && <button type="button" className="primary" disabled={exporting} onClick={sendExport}>{sending ? 'Sending…' : job?.kind === 'comment' ? 'Send to rewrite the comment' : 'Generate behaviour'}</button>}
+      {prepared && <button type="button" className="dock-action" disabled={busy || exports.previewBusy} onClick={cancelExport}>Cancel</button>}
+      {running && <button type="button" className="dock-action" disabled={busy || exports.previewBusy} onClick={cancelExport}>Cancel</button>}
+      {(job?.status === 'failed' || job?.status === 'cancelled' || job?.status === 'stale') && <button type="button" className="dock-action" disabled={exporting} onClick={providerProblem(job.providerError)?.settings ? openSettings : sendExport}>{providerProblem(job.providerError)?.action ?? 'Try again'}</button>}
     </div>
   </div>;
 }
