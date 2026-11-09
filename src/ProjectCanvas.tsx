@@ -31,7 +31,7 @@ export const ProjectCanvas = forwardRef<ProjectCanvasHandle, ProjectCanvasProps>
   const {
     surface, panning, spaceHeld, zoomHeld, painterArmed, dropHover, dotStyle, pointerDown, keyDown,
     doubleClick, paste, dropText, imagePicker, chooseImage, camera, scrubbed, moving, editing, movingElements,
-    openPlaceholder, viewport, inverse, boundaries, requestDraft, draftArea, movingItems, draftNote, draft,
+    openPlaceholder, viewport, inverse, boundaries, requestDraft, draftArea, movingItems, draftNote, draft, boundaryGuides,
     draftElement, marquee, zoomRect, entries, autoLinks, behaviours, pointerDraft, selectedPointerIds, choosePointer,
     createdPointer, selectionScreen, viewSize, selectionFill, selectionLinked,
     selectionLinkable, selectionHyperlink, focusElementLink, selectionScope, setSelectionFill, alignSelection, distributeSelection, setSelectionScope,
@@ -80,6 +80,8 @@ export const ProjectCanvas = forwardRef<ProjectCanvasHandle, ProjectCanvasProps>
         draftArea={draftArea} inverse={inverse} selectRequest={selectRequest} />
       <ReferenceLayer project={project} movingItems={movingItems} selection={selection} draftNote={draftNote} />
       {draft && <div className={`boundary-draft${layoutKind(boundaryKind, project) === 'screen' ? ' screen' : ''}`} style={{ left: draft.x, top: draft.y, width: draft.width, height: draft.height, borderWidth: 2 * inverse }} />}
+      {boundaryGuides.map(guide => <div key={guide.axis} className="boundary-guide" style={{ left: guide.from.x, top: guide.from.y,
+        width: guide.axis === 'x' ? inverse : guide.to.x - guide.from.x, height: guide.axis === 'y' ? inverse : guide.to.y - guide.from.y }} />)}
       {draftElement && <div className={`element-draft${draftElement.line ? ' line' : ''}`} style={{ left: draftElement.rect.x, top: draftElement.rect.y, width: draftElement.rect.width, height: draftElement.rect.height, borderWidth: inverse, transform: draftElement.rotation ? `rotate(${draftElement.rotation}deg)` : undefined }} />}
       {marquee && <div className="element-marquee" style={{ left: marquee.x, top: marquee.y, width: marquee.width, height: marquee.height, borderWidth: inverse }} />}
       {zoomRect && <div className="zoom-marquee" style={{ left: zoomRect.x, top: zoomRect.y, width: zoomRect.width, height: zoomRect.height, borderWidth: inverse }} />}
