@@ -205,7 +205,7 @@ export function useEditor({ initialView }: { initialView?: WorkspaceView } = {})
   const actions = createEditorActions(() => ({
     run, showStartPage, current, pending, openPanel, panel, closePanel, setShowPalette, setShowStartPage, setShowAiSettings,
     newUntitled, open, clearInsertKind: tool.clearInsertKind, bumpInsertSignal: tool.bumpInsertSignal, chooseTool: tool.chooseTool,
-    panelActions, canvasRef, togglePlay, previewSelectedBoundary: exports.previewBoundary,
+    panelActions, canvasRef, togglePlay, previewSelectedBoundary: exports.previewBoundary, previewOpen: !!preview, closePreview,
     openExportPanel: exports.openPanel, openInBrowser: exports.openInBrowser,
     travel, save, saveCopy, closeProject, checkForUpdates, checkingForUpdates: updateState.kind === 'checking' || updateState.kind === 'installing',
     hasRecoveries: !!view?.recoveries.length,
@@ -261,7 +261,7 @@ export function useEditor({ initialView }: { initialView?: WorkspaceView } = {})
     ...tool, ...selection, focusCanvasRequest, ...canvasEdits, ...startData, ...flow,
     actions, edits, exports, canvasRef, run, mutate, accept, save,
     view, project, pending, onStartPage, loading, load, error, setError, problemAction,
-    panel, openPanel, closePanel, togglePanel, panels, panelActions, historyEpoch,
+    previewOpen: !!preview, panel, openPanel, closePanel, togglePanel, panels, panelActions, historyEpoch,
     saving, replacement, setReplacement, confirmation, setConfirmation, chooseSaveConflict, closeUntitledSave, saveUntitledProject, compactHistory,
     notices, setNotice, dismissNotice, updateState, dismissUpdate, installUpdate, openRelease, openFailure, setOpenFailure, dismissedRecovery, setDismissedRecovery,
     closeRequest, setCloseRequest, showPalette, setShowPalette, paletteCommands: paletteCommands(actions, menuItems), menuItems,

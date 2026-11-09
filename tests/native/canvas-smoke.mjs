@@ -694,17 +694,22 @@ async function runIsolated() {
           await stayClosed(`${surface.name} Close`);
           await openSurface(surface);
         } else skipSurfaceCheck(surface.name, 'Close control', surface.noClose);
+        // Docked panels stay put like Properties and Layers; Escape belongs to the canvas there.
+        if (surface.dock) { skipSurfaceCheck(surface.name, 'Escape', 'Docked panels close from their header, not Escape.'); await driver.click(surface.close); await stayClosed(`${surface.name} Close again`); }
+        else {
         // Focus an actual descendant before sending a single Escape, so bubbling regressions fail.
         const focus = surface.focus ?? surface.close;
-        await driver.execute((selector, using) => {
+        // Focus can be taken back once while a surface finishes loading (the preview iframe), so retry.
+        await waitFor(() => driver.execute((selector, using, root) => {
           const node = using === 'xpath'
             ? document.evaluate(selector, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue
             : document.querySelector(selector);
           node.focus();
-        }, focus, surface.closeUsing);
-        assert.ok(await driver.execute(selector => document.querySelector(selector)?.contains(document.activeElement), surface.selector), `${surface.name}: focus did not enter the surface`);
+          return document.querySelector(root)?.contains(document.activeElement);
+        }, focus, surface.closeUsing, surface.selector), `${surface.name}: focus did not enter the surface`);
         await pointer.key('\uE00C');
         await stayClosed(`${surface.name} Escape`);
+        }
         if (surface.noToggle) skipSurfaceCheck(surface.name, 'toolbar toggle', surface.noToggle);
         else {
           await openSurface(surface);
@@ -742,7 +747,10 @@ async function runIsolated() {
       savedPath = join(documents, 'Smoke canvas.desegnos');
       await pointer.combo('Control', 's');
       await driver.ready('[aria-label="Save untitled project"]');
-      await driver.fill('Project name', 'Smoke canvas');
+      // Properties also has a "Project name" field when nothing is selected; type into the save form's.
+      const nameField = await driver.ready('//form[@aria-label="Save untitled project"]//label[normalize-space(text())="Project name"]/input', 'xpath');
+      await driver.command('POST', `/element/${nameField}/clear`, {});
+      await driver.command('POST', `/element/${nameField}/value`, { text: 'Smoke canvas' });
       await native.chooseFile(
         () => driver.click(`//form[@aria-label="Save untitled project"]//button[normalize-space(.)=${xpathString('Choose location…')}]`, 'xpath'),
         savedPath, 'save-project', evidence,
