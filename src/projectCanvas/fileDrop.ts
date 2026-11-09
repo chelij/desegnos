@@ -1,5 +1,6 @@
 import type { NativeFile } from './surface';
 import { MAX_PROMPT_CHARS } from '../generated/limits';
+import { svgDataUri } from '../pictureFile';
 
 /** Text dropped from the file manager is stored as a note or layer, so keep it readable. */
 const MAX_DROPPED_TEXT = MAX_PROMPT_CHARS;
@@ -18,6 +19,7 @@ export function droppedFileKind(file: NativeFile): DroppedFileKind | null {
 
 /** The native reader sends base64; a data URI is already in the form layers expect. */
 export function droppedDataUri(file: NativeFile): string {
+  if (file.mime === 'image/svg+xml') return svgDataUri(new TextDecoder().decode(droppedBytes(file)));
   return file.data.startsWith('data:') ? file.data : `data:${file.mime};base64,${file.data}`;
 }
 
