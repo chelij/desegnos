@@ -6,10 +6,7 @@ Severity: **blocker** (stuck, wrong result or lost work), **annoying** (slows or
 
 ## Open
 
-- **minor** *live* — Right-clicking very small text at low zoom (32%) selects the page instead of the text, so Cut and Copy are disabled.
-- **minor** *live* — The sticky Layers header (search and Add page) covers the top of the "Styles" row.
-- **minor** *live* — A rejected edit shows the backend's raw message (for example "invalid args `command` for command `edit_project`…") instead of a plain sentence.
-- **decision** — Ctrl/Cmd+I italicises only while typing; on a selected text layer it opens Insert. Making it italicise would need a different shortcut for Insert.
+Nothing open.
 
 ### By design (not fixing)
 
@@ -70,7 +67,7 @@ Live sweep: Website template, no AI connected, native test build on a private Xv
 - D4 **annoying** *live* — The floating selection toolbar covers the page label and content above the selection.
 - D5 **annoying** *code* — Paste goes to the page under the last pointer position, not the selected page.
 - D6 **annoying** *code* — Copy, cut and duplicate don't work on notes, reference images or requests.
-- D7 **annoying** *code* — Ctrl/Cmd+B did nothing on a selected text layer, only while typing in it. (Bold now works; italic stays typing-only, see Open.)
+- D7 **annoying** *code* — Ctrl/Cmd+B did nothing on a selected text layer, only while typing in it. (Both now work on a selected text layer.)
 - D8 **annoying** *code* — Enter doesn't start editing a selected text layer.
 - D9 **annoying** *code* — F2 rename and the toolbar's "Link to…" do nothing when Properties is collapsed or hidden.
 - D10 **annoying** *code* — Space on a focused toolbar or dock button pans instead of pressing the button.
@@ -107,6 +104,10 @@ Live sweep: Website template, no AI connected, native test build on a private Xv
 
 #### Found while verifying
 
+- Right-clicking a selected small layer started a resize on its handle and selected the page; right-clicks on handles now keep the selection.
+- The sticky Layers header blended into the rows scrolling under it; it now has an edge.
+- Tauri's raw IPC errors ("invalid args `command`…") now read "That change couldn't be applied. Try again." and go to the console.
+- Ctrl/Cmd+I italicises a selected or edited text layer and opens Insert otherwise; Ctrl/Cmd+B bolds a selected text layer.
 - Adding a Phone, Tablet or Desktop size to a page failed: the request carried an unknown `preset` field — `b536801`.
 - Clicking Preview while a preview was open rebuilt it instead of closing it; the button now toggles and shows as pressed — `2a71d61`.
 

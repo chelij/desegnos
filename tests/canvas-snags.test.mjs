@@ -51,7 +51,7 @@ try {
     assert.equal(changes[1].patches[0].size_id, 'phone');
     actions.canvasAction('selectChild').run();
     assert.deepEqual(opened[0], ['page', selection[0].elementId, 'phone', false]);
-    assert.equal(shortcutFor({ key: 'b', ctrlKey: true, metaKey: false, altKey: false, shiftKey: false }, false), 'bold');
+    assert.equal(shortcutFor({ key: 'b', ctrlKey: true, metaKey: false, altKey: false, shiftKey: false }, false, false, undefined, true, true), 'bold');
   });
 
   await test('D2: sibling guides use six screen pixels, bypass and axis locks', () => {

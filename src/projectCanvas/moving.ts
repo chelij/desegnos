@@ -229,7 +229,8 @@ export function createMovingActions(context: () => MovingContext) {
 
   function startElementResize(event: ReactPointerEvent<HTMLButtonElement>, elementId: string, corner: ElementCorner, sizeId: string | null) {
     const { surface, selection, project, boundaryRect, beginPointerSession, drag, worldPoint } = context();
-    if (!surface.current) return;
+    // Only the primary button resizes; a right-click on a handle opens the context menu for the selection.
+    if (!surface.current || event.button !== 0) return;
     const entries = selectionEntries(project, selection, boundaryRect);
     if (entries.length > 1) {
       event.preventDefault(); event.stopPropagation(); beginPointerSession(event);

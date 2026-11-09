@@ -65,7 +65,12 @@ export function userError(error: unknown): string {
     case 'browser': return "Desegnos couldn't open your browser. Check your default browser settings.";
     case 'aiSettings': return errorMessage(error) || 'Check your AI settings and try again.';
     case 'command': return errorMessage(error) || 'The operation could not finish. Try again.';
-    default: return errorMessage(error);
+    default: {
+      const message = errorMessage(error);
+      // Tauri's own IPC failures ("invalid args `command` for command `edit_project`: …") are bugs, not advice.
+      if (/^(invalid args `|command \S+ not found)/.test(message)) { console.error(message); return "That change couldn't be applied. Try again."; }
+      return message;
+    }
   }
 }
 

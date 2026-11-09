@@ -37,6 +37,10 @@ type Binding = {
   withoutProject?: boolean;
   inText?: boolean;
   textOnly?: boolean;
+  /** Fires while editing text or with a text layer selected; otherwise the key falls through (Ctrl+I to Insert). */
+  textLayer?: boolean;
+  /** Steps aside while a text layer is selected or edited, for the textLayer binding on the same key. */
+  yieldsToText?: boolean;
 };
 
 const plain = (key: string): KeyCombo => ({ key, shift: false });
@@ -69,8 +73,8 @@ const bindings: Omit<Binding, "display">[] = [
   { action: 'delete', label: 'Delete selection', group: 'Edit', keys: [{ key: 'Delete', shift: false }, { key: 'Backspace', shift: false }] },
   { action: 'renameLayer', label: 'Rename selected layer', group: 'Edit', keys: [{ key: 'F2', shift: false }] },
 
-  { action: 'bold', label: 'Toggle bold', group: 'Edit', keys: [mod('b')], inText: true },
-  { action: 'italic', label: 'Toggle italic', group: 'Edit', keys: [mod('i')], inText: true, textOnly: true },
+  { action: 'bold', label: 'Toggle bold', group: 'Edit', keys: [mod('b')], inText: true, textLayer: true },
+  { action: 'italic', label: 'Toggle italic', group: 'Edit', keys: [mod('i')], inText: true, textLayer: true },
   { action: 'fontSizeUp', label: 'Increase font size', group: 'Edit', keys: [{ code: 'Period', mod: true, shift: true }, modShift('>')] },
   { action: 'fontSizeDown', label: 'Decrease font size', group: 'Edit', keys: [{ code: 'Comma', mod: true, shift: true }, modShift('<')] },
   { action: 'opacity100', canvasOnly: true, label: 'Opacity 100%', group: 'Edit', keys: [plain('0')] },
@@ -124,7 +128,7 @@ const bindings: Omit<Binding, "display">[] = [
   { action: 'ellipseTool', tool: 'ellipse', elementKind: 'ellipse', toolOrder: 5, label: 'Ellipse tool', group: 'Tools', keys: [plain('o')] },
   { action: 'lineTool', tool: 'line', elementKind: 'line', toolOrder: 6, label: 'Line tool', group: 'Tools', keys: [plain('l')] },
   { action: 'imageTool', tool: 'image', toolOrder: 7, label: 'Image tool', group: 'Tools', keys: [{ key: 'k', mod: true, shift: true, alt: false }] },
-  { action: 'insert', tool: 'insert', toolOrder: 8, label: 'Insert any element', group: 'Tools', keys: [mod('i')] },
+  { action: 'insert', tool: 'insert', toolOrder: 8, label: 'Insert any element', group: 'Tools', keys: [mod('i')], yieldsToText: true },
   { action: 'pointerTool', tool: 'pointer', toolOrder: 9, label: 'Pointer tool', group: 'Tools', keys: [plain('p')] },
   { action: 'noteTool', tool: 'note', toolOrder: 10, label: 'Note tool', group: 'Tools', keys: [plain('n')] },
   { action: 'panTool', tool: 'pan', toolOrder: 11, label: 'Pan tool', group: 'Tools', keys: [plain('h')] },
@@ -210,12 +214,14 @@ function comboMatches(combo: KeyCombo, event: ShortcutInput) {
   return false;
 }
 
-export function shortcutFor(event: ShortcutInput, editingText: boolean, canvasText = false, scope?: 'held' | 'presentation', canvasFocused = true): ShortcutAction | null {
+export function shortcutFor(event: ShortcutInput, editingText: boolean, canvasText = false, scope?: 'held' | 'presentation', canvasFocused = true, textSelected = false): ShortcutAction | null {
   if (event.defaultPrevented || event.isComposing) return null;
   for (const binding of KEYMAP) {
     if (binding.scope !== scope || binding.canvasOnly && !canvasFocused) continue;
     if (editingText && !binding.inText && !(binding.textOnly && canvasText)) continue;
     if (binding.textOnly && !canvasText) continue;
+    if (binding.textLayer && !canvasText && !textSelected) continue;
+    if (binding.yieldsToText && (canvasText || textSelected)) continue;
     if (editingText && !canvasText && (binding.action === 'bold' || binding.action === 'italic')) continue;
     if (binding.keys.some(combo => comboMatches(combo, event))) return binding.action;
   }
