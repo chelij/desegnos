@@ -36,7 +36,7 @@ type ResizeReferenceDrag = { kind: 'resize-reference'; pointerId: number; start:
 
 export type ElementEntry = { id: string; pageId: string; sizeId: string; allSizes: boolean; parentId: string | null; index: number; element: Element; rect: Rect; parentOrigin: Point; boundaryOrigin: Point; world: Rect };
 
-export type ClipboardEntry = { id: string; pageId: string; parentId: string | null; index: number; element: Element; world: Rect; rect: Rect };
+export type ClipboardEntry = { boundaryOrigin?: Point; id: string; pageId: string; parentId: string | null; index: number; element: Element; world: Rect; rect: Rect };
 
 export type PasteTarget = { pageId: string; sizeId: string; allSizes: boolean; parentId: string | null; parentOrigin: Point; boundary: Rect };
 
@@ -44,7 +44,7 @@ export type PasteChoice = { target: PasteTarget; offset: number; value: PasteMod
 
 export type LinkDecision = { copies: LinkCopy[]; error: string | null; screen: ScreenRect };
 
-export type MoveElementsDrag = { kind: 'move-elements'; pointerId: number; start: Point; entries: ElementEntry[]; rects: Record<string, Rect>; moved: boolean; duplicate: boolean; axisLocked: boolean };
+export type MoveElementsDrag = { guides?: BoundaryGuide[]; delta?: Point; kind: 'move-elements'; pointerId: number; start: Point; entries: ElementEntry[]; rects: Record<string, Rect>; moved: boolean; duplicate: boolean; axisLocked: boolean };
 
 type ResizeElementDrag = { kind: 'resize-element'; pointerId: number; start: Point; corner: ElementCorner; entry: ElementEntry; rect: Rect; moved: boolean };
 
@@ -56,7 +56,9 @@ type ZoomDrag = { kind: 'zoom-rect'; pointerId: number; start: Point; current: P
 
 type PolygonDrag = { kind: 'polygon-request'; pointerId: number; points: Point[] };
 
-export type Drag = PolygonDrag | PanDrag | MoveBoundaryDrag | DrawBoundaryDrag | DrawRequestAreaDrag | DrawNoteDrag | DrawPointerDrag | ReattachPointerDrag | MoveSelectionDrag | ResizeReferenceDrag | MoveElementsDrag | ResizeElementDrag | DrawElementDrag | MarqueeDrag | ZoomDrag;
+export type ResizeSelectionDrag = { kind: 'resize-selection'; pointerId: number; start: Point; corner: ElementCorner; entries: ElementEntry[]; origin: Rect; rect: Rect; rects: Record<string, Rect>; moved: boolean };
+
+export type Drag = ResizeSelectionDrag | PolygonDrag | PanDrag | MoveBoundaryDrag | DrawBoundaryDrag | DrawRequestAreaDrag | DrawNoteDrag | DrawPointerDrag | ReattachPointerDrag | MoveSelectionDrag | ResizeReferenceDrag | MoveElementsDrag | ResizeElementDrag | DrawElementDrag | MarqueeDrag | ZoomDrag;
 
 export const CORNERS: ReferenceCorner[] = ['nw', 'ne', 'sw', 'se'];
 
@@ -74,7 +76,7 @@ export type PreviewState = { pageId: string; url: string | null; stale: boolean 
 
 export type CanvasActionOptions = { key?: string; slot?: number; repeat?: boolean };
 
-export type ProjectCanvasHandle = { containsTarget: (target: EventTarget | null) => boolean; handleKeyDown: (event: KeyboardEvent, deferSelection?: boolean) => boolean; handleKeyUp: (event: KeyboardEvent) => void; focusCanvas: () => void; fit: () => void; fitSelection: () => void; zoomStep: (direction: number) => void; zoomTo: (zoom: number) => void; focusBoundary: (pageId: string) => void; armPointer: (pointerId: string) => void; linkSelection: () => void; unlinkSelection: () => void;
+export type ProjectCanvasHandle = { selectContextTarget: (event: { target: EventTarget | null; clientX: number; clientY: number }) => void; containsTarget: (target: EventTarget | null) => boolean; handleKeyDown: (event: KeyboardEvent, deferSelection?: boolean) => boolean; handleKeyUp: (event: KeyboardEvent) => void; focusCanvas: () => void; fit: () => void; fitSelection: () => void; zoomStep: (direction: number) => void; zoomTo: (zoom: number) => void; focusBoundary: (pageId: string) => void; armPointer: (pointerId: string) => void; linkSelection: () => void; unlinkSelection: () => void;
   copyStyle: () => void; pasteStyle: () => void; paintFormat: () => void;
   /** Opens the request box on the current selection; false when nothing is selected. */
   startRequestOnSelection: () => boolean;

@@ -1721,6 +1721,7 @@ fn collect_overrides(elements: &[Element], overrides: &mut BTreeMap<Uuid, Elemen
                 hidden: false,
                 dismissed: false,
                 automatic: false,
+                text: None,
             },
         );
         collect_overrides(&element.children, overrides);

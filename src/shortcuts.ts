@@ -69,8 +69,8 @@ const bindings: Omit<Binding, "display">[] = [
   { action: 'delete', label: 'Delete selection', group: 'Edit', keys: [{ key: 'Delete', shift: false }, { key: 'Backspace', shift: false }] },
   { action: 'renameLayer', label: 'Rename selected layer', group: 'Edit', keys: [{ key: 'F2', shift: false }] },
 
-  { action: 'bold', label: 'Toggle bold', group: 'Edit', keys: [mod('b')], inText: true, textOnly: true },
-  { action: 'italic', label: 'Toggle italic', group: 'Edit', keys: [mod('i')], inText: true, textOnly: true },
+  { action: 'bold', label: 'Toggle bold', group: 'Edit', keys: [mod('b')], inText: true },
+  { action: 'italic', label: 'Toggle italic', group: 'Edit', keys: [mod('i')], inText: true },
   { action: 'fontSizeUp', label: 'Increase font size', group: 'Edit', keys: [{ code: 'Period', mod: true, shift: true }, modShift('>')] },
   { action: 'fontSizeDown', label: 'Decrease font size', group: 'Edit', keys: [{ code: 'Comma', mod: true, shift: true }, modShift('<')] },
   { action: 'opacity100', canvasOnly: true, label: 'Opacity 100%', group: 'Edit', keys: [plain('0')] },
@@ -216,6 +216,7 @@ export function shortcutFor(event: ShortcutInput, editingText: boolean, canvasTe
     if (binding.scope !== scope || binding.canvasOnly && !canvasFocused) continue;
     if (editingText && !binding.inText && !(binding.textOnly && canvasText)) continue;
     if (binding.textOnly && !canvasText) continue;
+    if (editingText && !canvasText && (binding.action === 'bold' || binding.action === 'italic')) continue;
     if (binding.keys.some(combo => comboMatches(combo, event))) return binding.action;
   }
   return null;

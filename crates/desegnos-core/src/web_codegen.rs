@@ -377,6 +377,20 @@ fn markup(
             escape(language),
             escape(source)
         )),
+        Text if element.overrides.values().any(|over| over.text.is_some()) => {
+            out.push_str(&format!(
+                "<span data-desegnos-text=\"base\">{}</span>",
+                escape(&element.text)
+            ));
+            for (size, over) in &element.overrides {
+                if let Some(text) = &over.text {
+                    out.push_str(&format!(
+                        "<span data-desegnos-text=\"{size}\">{}</span>",
+                        escape(text)
+                    ));
+                }
+            }
+        }
         _ => out.push_str(&escape(&element.text)),
     }
     for child in &element.children {
@@ -941,6 +955,26 @@ fn declarations(element: &Element, parent: &ElementLayout, fonts: &mut Fonts) ->
     css
 }
 
+fn text_size_rules(elements: &[Element], size: Uuid, css: &mut String) {
+    for element in elements {
+        if matches!(element.kind, ElementKind::Text)
+            && element.overrides.values().any(|over| over.text.is_some())
+        {
+            let active = if element
+                .overrides
+                .get(&size)
+                .is_some_and(|over| over.text.is_some())
+            {
+                size.to_string()
+            } else {
+                "base".into()
+            };
+            css.push_str(&format!(".{}>[data-desegnos-text]{{display:none}}\n.{}>[data-desegnos-text=\"{active}\"]{{display:contents}}\n", class(element.id), class(element.id)));
+        }
+        text_size_rules(&element.children, size, css);
+    }
+}
+
 fn rules(
     elements: &[Element],
     parent: &ElementLayout,
@@ -1109,6 +1143,7 @@ pub(super) fn render(
             let page_css = page_declarations(size, &elements, page);
             let mut sorted = BTreeMap::new();
             rules(&elements, &ElementLayout::Free, &mut fonts, &mut sorted);
+            text_size_rules(&elements, size.id, &mut css);
             match (&base_page, &base_rules) {
                 (Some(base_page), Some(base_rules)) => {
                     // A size restates declarations that differ from the preceding size.
@@ -1218,6 +1253,40 @@ mod tests {
     fn exported_css(project: &Project) -> String {
         let bundle = direct_export_bundle(project, &[]).unwrap();
         String::from_utf8(bundle.files["index.css"].clone()).unwrap()
+    }
+
+    #[test]
+    fn sized_text_keeps_both_labels_and_selects_the_matching_breakpoint() {
+        let mut project = project();
+        let phone = Uuid::new_v4();
+        project.pages[0].sizes.push(PageSize {
+            id: phone,
+            label: "Phone".into(),
+            width: 390,
+            height: 844,
+            kind: BoundaryKind::Screen,
+            x: 1200.0,
+            y: 0.0,
+        });
+        let mut text = element(ElementKind::Text);
+        text.text = "Desktop label".into();
+        text.overrides.insert(
+            phone,
+            ElementOverride {
+                text: Some("Phone label".into()),
+                ..Default::default()
+            },
+        );
+        project.pages[0].elements.push(text);
+        let bundle = direct_export_bundle(&project, &[]).unwrap();
+        let html = std::str::from_utf8(&bundle.files["index.html"]).unwrap();
+        let css = std::str::from_utf8(&bundle.files["index.css"]).unwrap();
+        assert!(html.contains("Desktop label</span>"));
+        assert!(html.contains("Phone label</span>"));
+        assert!(css.contains(&format!(
+            "[data-desegnos-text=\"{phone}\"]{{display:contents}}"
+        )));
+        assert!(css.contains("[data-desegnos-text=\"base\"]{display:contents}"));
     }
 
     #[test]

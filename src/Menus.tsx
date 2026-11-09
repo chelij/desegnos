@@ -60,6 +60,25 @@ export function MenuButton({ label, items, ariaLabel, title, className = '', sho
   </div>;
 }
 
+/** The same menu surface and keyboard navigation at a pointer location. */
+export function ContextMenu({ x, y, items, close }: { x: number; y: number; items: MenuItem[]; close: () => void }) {
+  const container = useRef<HTMLDivElement>(null);
+  const restore = useRef(document.activeElement);
+  useEffect(() => {
+    const outside = (event: PointerEvent) => {
+      if (event.target instanceof Node && !container.current?.contains(event.target)) close();
+    };
+    document.addEventListener('pointerdown', outside, true);
+    window.addEventListener('resize', close);
+    return () => { document.removeEventListener('pointerdown', outside, true); window.removeEventListener('resize', close); };
+  }, [close]);
+  const dismiss = () => { close(); if (restore.current instanceof HTMLElement) restore.current.focus({ preventScroll: true }); };
+  return <div ref={container} onContextMenu={event => event.preventDefault()} onPointerDown={event => event.stopPropagation()}>
+    <MenuLevel id="selection-context-menu" label="Selection actions" items={items}
+      anchor={{ getBoundingClientRect: () => new DOMRect(x, y, 0, 0) }} rootClose={dismiss} />
+  </div>;
+}
+
 function MenuLevel({ id, label, items, anchor, last = false, nested = false, back, rootClose, align = 'start', measured }: {
   id: string; label: string; items: MenuItem[]; anchor: Pick<HTMLElement, 'getBoundingClientRect'> | null; last?: boolean; nested?: boolean; align?: 'start' | 'end'; measured?: (height: number) => void;
   back?: () => void; rootClose: (restore?: boolean) => void;

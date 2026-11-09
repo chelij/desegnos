@@ -23,6 +23,7 @@ export function applyOverrides(elements: Element[], sizeId: string) {
   for (const element of elements) {
     const over = element.overrides?.[sizeId];
     if (over) {
+      if (over.text != null) element.text = over.text;
       if (over.rect) element.rect = { ...over.rect };
       if (over.style) element.style = structuredClone(over.style);
       if (over.layout) element.layout = structuredClone(over.layout);
