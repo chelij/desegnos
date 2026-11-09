@@ -226,7 +226,7 @@ export type ElementOperation = { "kind": "setPage", pageId: string, name: string
   | { "kind": "addReference", item: ReferenceDraft, };
 
 export type ElementOverride = {
-automatic?: boolean, rect?: Rect | null, style?: ElementStyle | null, layout?: ElementLayout | null, hidden: boolean, dismissed: boolean, };
+text?: string | null, automatic?: boolean, rect?: Rect | null, style?: ElementStyle | null, layout?: ElementLayout | null, hidden: boolean, dismissed: boolean, };
 
 export type ElementPadding = { top: number, right: number, bottom: number, left: number, };
 

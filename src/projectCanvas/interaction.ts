@@ -1,3 +1,5 @@
+import { snapCanvasPoint } from './grid';
+import { proportionalSelectionRects, selectionResizePatches, snappedLayerMove } from './selectionGeometry';
 import { TOOL_ACTIONS } from '../shortcuts';
 import { sizeTarget } from './canvasTargets';
 import type { ProjectCanvasProps } from './interactionTypes';
@@ -15,15 +17,16 @@ import { shownReference } from './reference';
 import { type ScreenRect } from './surface';
 import { elementLocalRect, isTextKind } from './elementGeometry';
 import { playIsActive } from './play';
-import { elementTree, axisLockedDelta, drawRectWithKeys, rectFromPoints, resizedRectWithKeys, snappedLineEnd, snapPoint } from './elementGeometry';
+import { elementTree, axisLockedDelta, drawRectWithKeys, rectFromPoints, resizedRectWithKeys, snappedLineEnd } from './elementGeometry';
 import { findElementIn } from './elementFacts';
 import {
   MoveTarget, MoveSelectionDrag, ElementEntry, PasteChoice, LinkDecision, MoveElementsDrag, DrawElementDrag,
-  Drag, DRAW_TOOLS, DragInput, elementChain, chainPage, elementTargetAt, elementMoveDelta,
+  Drag, DRAW_TOOLS, DragInput, elementChain, chainPage, elementTargetAt,
   boundaryDrawRect, defaultSize,
 } from './interactionTypes';
 
 export type InteractionContext = {
+  editingAllSizes: (pageId: string) => boolean;
   busy: import("react").RefObject<boolean>;
   startPan: (event: ReactPointerEvent<HTMLDivElement>, pageId: string | null) => void;
   pasteChoice: PasteChoice | null;
@@ -107,7 +110,7 @@ export type InteractionContext = {
 export function createCanvasInteraction(context: () => InteractionContext) {
   function pointerDown(event: ReactPointerEvent<HTMLDivElement>) {
     const { busy, startPan, pasteChoice, linkChoice, setPasteChoice, setLinkChoice, worldPoint, lastPointer, held, drag, painterArmed, project, selection, applyPainterStyle, surface, transitionPainter, selectRequest, latest, tool, requestShape, requestTargetAt, requestDraft, setRequestDraft, requestEditorScreen, setPolygonDraft, polygonDraft, camera, closeRequestArea, boundaryUnder, boundaryNear, pointerSourceAt, pageFor, startEditingElement, editingSizeId, drawElementDrag, insertKind, pendingImage, imagePicker, selectElement, selectBoundary, elementEntries, nextSelectionFor, selectReference, beginMove, boundaries, movingItems } = context();
-    if (busy.current) return;
+    if (busy.current || event.button === 2) return;
     // Middle-button drag pans from any tool and never touches the selection.
     if (event.button === 1) { startPan(event, null); return; }
     if (pasteChoice || linkChoice) { setPasteChoice(null); setLinkChoice(null); }
@@ -204,7 +207,7 @@ export function createCanvasInteraction(context: () => InteractionContext) {
     if (tool === 'note' || (tool === 'text' && !boundaryUnder(point) && !boundaryNear(point))) {
       event.preventDefault();
       beginPointerSession(event);
-      drag.current = { kind: 'draw-note', pointerId: event.pointerId, start: point, rect: referenceNoteRect(point, point, project.gridSettings.snap ? project.gridSettings.spacing : 0), moved: false };
+      drag.current = { kind: 'draw-note', pointerId: event.pointerId, start: point, rect: referenceNoteRect(snapCanvasPoint(project, point), snapCanvasPoint(project, point), 0), moved: false };
       return;
     }
     if (tool === 'boundary') {
@@ -212,7 +215,7 @@ export function createCanvasInteraction(context: () => InteractionContext) {
       // keeps boundaries from overlapping and keeps the tool from silently refusing a press.
       event.preventDefault();
       beginPointerSession(event);
-      drag.current = { kind: 'draw-boundary', pointerId: event.pointerId, start: point, rect: boundaryDrawRect(point, point, {}, project.gridSettings.snap ? project.gridSettings.spacing : 0), moved: false };
+      drag.current = { kind: 'draw-boundary', pointerId: event.pointerId, start: point, rect: boundaryDrawRect(snapCanvasPoint(project, point), snapCanvasPoint(project, point), {}, 0), moved: false };
       return;
     }
     if (tool === 'pointer') {
@@ -376,13 +379,13 @@ export function createCanvasInteraction(context: () => InteractionContext) {
     if (!active.moved && Math.hypot(point.x - pointerStart.x, point.y - pointerStart.y) * camera.zoom < 4) return;
     active.moved = true;
     if (active.kind === 'move-boundary' || active.kind === 'draw-boundary') {
-      const spacing = project.gridSettings.snap ? project.gridSettings.spacing : 0;
+      const spacing = 0;
       const moving = active.kind === 'move-boundary';
       const keys = { square: event.shiftKey, fromCentre: event.altKey };
-      const start = snapPoint(active.start, spacing);
+      const start = snapCanvasPoint(project, active.start);
       const rect = moving ? { ...active.origin, x: active.origin.x + point.x - active.start.x, y: active.origin.y + point.y - active.start.y }
         : boundaryDrawRect(start, point, keys, 0);
-      const fallback = moving ? { ...rect, ...snapPoint(rect, spacing) } : boundaryDrawRect(active.start, point, keys, spacing);
+      const fallback = moving ? { ...rect, ...snapCanvasPoint(project, rect, active.sizeId) } : boundaryDrawRect(snapCanvasPoint(project, active.start), snapCanvasPoint(project, point), keys, spacing);
       const snapped = snapBoundaryRect(rect, event.ctrlKey || event.metaKey ? [] : boundaries, 6 / camera.zoom, {
         fallback, excludeSizeId: moving ? active.sizeId : undefined,
         corner: moving ? undefined : { x: point.x < start.x ? 0 : 1, y: point.y < start.y ? 0 : 1 },
@@ -391,16 +394,18 @@ export function createCanvasInteraction(context: () => InteractionContext) {
       active.rect = snapped.rect; active.guides = snapped.guides;
     }
     else if (active.kind === 'draw-request-area') {
-      active.current = point;
+      const snapped = snapCanvasPoint(project, point, context().boundaryUnder(active.start)?.sizeId);
+      active.start = snapCanvasPoint(project, active.start, context().boundaryUnder(active.start)?.sizeId);
+      active.current = snapped;
       active.keys = { square: event.shiftKey, fromCentre: event.altKey };
       if (active.shape === 'freehand') {
         const last = active.points[active.points.length - 1];
         if (Math.hypot(point.x - last.x, point.y - last.y) * camera.zoom >= 2) active.points.push(point);
       }
     }
-    else if (active.kind === 'draw-note') active.rect = referenceNoteRect(active.start, point, project.gridSettings.snap ? project.gridSettings.spacing : 0);
+    else if (active.kind === 'draw-note') active.rect = referenceNoteRect(snapCanvasPoint(project, active.start), snapCanvasPoint(project, point), 0);
     else if (active.kind === 'draw-element') {
-      const endPoint = project.gridSettings.snap && !event.altKey ? snapPoint(point, project.gridSettings.spacing) : point;
+      const endPoint = !event.altKey ? snapCanvasPoint(project, point, active.sizeId) : point;
       if (active.line) {
         // A drawn line's rotation snaps to 15 degree steps while Shift is held.
         const end = event.shiftKey ? snappedLineEnd(active.start, endPoint, 15) : endPoint;
@@ -418,18 +423,25 @@ export function createCanvasInteraction(context: () => InteractionContext) {
       active.current = point;
     } else if (active.kind === 'move-elements') {
       active.axisLocked = event.shiftKey;
-      const delta = elementMoveDelta(active.entries, active.start, point, project.gridSettings.snap, active.axisLocked, project.gridSettings.spacing);
+      const { delta, guides } = snappedLayerMove(project, active.entries, active.start, point, camera.zoom, event.ctrlKey || event.metaKey, active.axisLocked, project.gridSettings.spacing);
+      active.delta = delta; active.guides = guides;
       const rects: Record<string, Rect> = {};
       for (const entry of active.entries) {
         const world = { ...entry.world, x: entry.world.x + delta.x, y: entry.world.y + delta.y };
         rects[entry.id] = elementLocalRect(world, entry.boundaryOrigin, entry.parentOrigin);
       }
       active.rects = rects;
+    } else if (active.kind === 'resize-selection') {
+      const end = { x: active.origin.x + (active.corner.includes('e') ? active.origin.width : active.corner.includes('w') ? 0 : active.origin.width / 2) + point.x - active.start.x,
+        y: active.origin.y + (active.corner.includes('s') ? active.origin.height : active.corner.includes('n') ? 0 : active.origin.height / 2) + point.y - active.start.y };
+      active.rect = resizedRectWithKeys(active.origin, active.corner, end, { ratio: true, fromCentre: event.altKey, spacing: project.gridSettings.spacing });
+      active.rects = proportionalSelectionRects(active.entries, active.origin, active.rect);
     } else if (active.kind === 'resize-element') {
-      const localPoint = elementLocalRect({ x: point.x, y: point.y, width: 0, height: 0 }, active.entry.boundaryOrigin, active.entry.parentOrigin);
+      const snapped = event.ctrlKey || event.metaKey ? point : snapCanvasPoint(project, point, active.entry.sizeId);
+      const localPoint = elementLocalRect({ x: snapped.x, y: snapped.y, width: 0, height: 0 }, active.entry.boundaryOrigin, active.entry.parentOrigin);
       // Images keep their ratio by default and Shift frees it; Alt resizes from the centre.
       const keepRatio = active.entry.element.kind === 'image' ? !event.shiftKey : event.shiftKey;
-      active.rect = resizedRectWithKeys(active.entry.rect, active.corner, localPoint, { snap: project.gridSettings.snap, ratio: keepRatio, fromCentre: event.altKey, spacing: project.gridSettings.spacing });
+      active.rect = resizedRectWithKeys(active.entry.rect, active.corner, localPoint, { snap: false, ratio: keepRatio, fromCentre: event.altKey, spacing: project.gridSettings.spacing });
     } else if (active.kind === 'draw-pointer') {
       active.current = point;
     } else if (active.kind === 'reattach-pointer') {
@@ -440,7 +452,8 @@ export function createCanvasInteraction(context: () => InteractionContext) {
       const delta = active.axisLocked ? axisLockedDelta(travel) : travel;
       const items: Record<string, Rect> = {};
       for (const target of active.targets) {
-        const moved = movedReferenceRect(target.origin, delta, project.gridSettings.snap ? project.gridSettings.spacing : 0);
+        const moved = movedReferenceRect(target.origin, delta, 0);
+        Object.assign(moved, snapCanvasPoint(project, moved));
         // Keep the locked axis on its exact starting value, grid snapping included.
         const rect = active.axisLocked
           ? { ...moved, x: delta.x === 0 ? target.origin.x : moved.x, y: delta.y === 0 ? target.origin.y : moved.y }
@@ -449,7 +462,7 @@ export function createCanvasInteraction(context: () => InteractionContext) {
         items[target.itemId] = rect;
       }
     } else if (active.kind === 'resize-reference') {
-      active.rect = resizedReferenceRect(active.origin, active.corner, point, project.gridSettings.snap ? project.gridSettings.spacing : 0);
+      active.rect = resizedReferenceRect(active.origin, active.corner, snapCanvasPoint(project, point), 0);
     }
     renderDrag(version => version + 1);
   }
@@ -520,7 +533,7 @@ export function createCanvasInteraction(context: () => InteractionContext) {
       void placeElement(active.elementKind, active.pageId, active.sizeId, active.parentId, active.parentOrigin, active.boundary, rect, picture, active.rotation).then(element => {
         const createdNow = createdElement.current;
         if (element && createdNow) {
-          if (active.elementKind === 'text') transitionText({ kind: 'open', session: { pageId: active.pageId, sizeId: active.sizeId, elementId: createdNow, autoWidth: element.style.sizing?.width === 'fit', created: true } });
+          if (active.elementKind === 'text') transitionText({ kind: 'open', session: { pageId: active.pageId, sizeId: active.sizeId, elementId: createdNow, autoWidth: element.style.sizing?.width === 'fit', created: true, allSizes: context().editingAllSizes(active.pageId) } });
           else { createdElement.current = null; transitionText({ kind: 'open', session: null }); }
           if (active.elementKind === 'image') setPendingImage(null);
           onTool('select');
@@ -533,6 +546,11 @@ export function createCanvasInteraction(context: () => InteractionContext) {
         if (active.duplicate) void duplicateElementMove(active, lastPointer.current ?? active.start, project.gridSettings.snap);
         else void commitElementMove(active, lastPointer.current ?? active.start, project.gridSettings.snap);
       }
+      return;
+    }
+    if (active.kind === 'resize-selection') {
+      if (!active.moved) return;
+      for (const [pageId, patches] of selectionResizePatches(active.entries, active.rects)) void updateElements(pageId, patches);
       return;
     }
     if (active.kind === 'resize-element') {

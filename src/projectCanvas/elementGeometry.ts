@@ -230,7 +230,7 @@ export function ratioResizedRect(rect: Rect, corner: ElementCorner, point: Point
   const free = resizedElementRect(rect, corner, point, snap, spacing);
   if (!rect.width || !rect.height) return free;
   const ratio = rect.width / rect.height;
-  const widthDrives = corner === 'n' || corner === 's' ? false : free.width / ratio >= free.height;
+  const widthDrives = corner === 'n' || corner === 's' ? false : corner === 'e' || corner === 'w' || free.width / ratio >= free.height;
   const width = widthDrives ? free.width : free.height * ratio;
   const height = widthDrives ? free.width / ratio : free.height;
   const left = corner === 'nw' || corner === 'w' || corner === 'sw';

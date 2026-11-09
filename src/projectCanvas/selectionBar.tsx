@@ -1,4 +1,4 @@
-import type { CSSProperties } from 'react';
+import { useLayoutEffect, useRef, useState, type CSSProperties } from 'react';
 import { Icon } from '../icons';
 import { withShortcut } from '../shortcuts';
 import type { SelectionAlign, SelectionDistribution } from './arrange';
@@ -49,15 +49,13 @@ const hex = (value: string) => {
  * The contextual bar for the current layer selection. It lives in screen pixels above the
  * selection, so it never scales with the canvas and never lands inside a boundary.
  */
-export function SelectionBar({ screen, viewWidth, fill, linked, linkable, hyperlink, scope, onFill, onAlign, onDistribute, count, onScope, onRequest, onLinkTo, onLink, onUnlink, onDuplicate, onDelete }: {
+export function SelectionBar({ screen, viewWidth, fill, linked, linkable, hyperlink, onFill, onAlign, onDistribute, count, onRequest, onLinkTo, onLink, onUnlink, onDuplicate, onDelete }: {
   screen: ScreenRect; viewWidth: number;
   fill: string; linked: boolean; linkable: boolean; hyperlink: boolean;
-  scope: EditScope | null;
   onFill: (value: string) => void;
   onAlign: (edge: SelectionAlign) => void;
   onDistribute: (direction: SelectionDistribution) => void;
   count: number;
-  onScope: (scope: EditScope) => void;
   onRequest: () => void;
   onLinkTo: () => void;
   onLink: () => void;
@@ -66,7 +64,21 @@ export function SelectionBar({ screen, viewWidth, fill, linked, linkable, hyperl
   onDelete: () => void;
 }) {
   // Enough room for the rounded bar above the layer; otherwise it drops underneath.
-  const below = screen.top < 52;
+  const bar = useRef<HTMLDivElement>(null);
+  const [below, setBelow] = useState(screen.top < 52);
+  useLayoutEffect(() => {
+    const node = bar.current;
+    if (!node) return;
+    const box = node.getBoundingClientRect();
+    const host = node.closest('.project-canvas')!.getBoundingClientRect();
+    const top = host.top + screen.top - 8 - box.height;
+    const bottom = top + box.height;
+    const overlap = [...node.closest('.project-canvas')!.querySelectorAll('.boundary-label')].some(label => {
+      const rect = label.getBoundingClientRect();
+      return box.left < rect.right && box.right > rect.left && top < rect.bottom && bottom > rect.top;
+    });
+    setBelow(top < host.top + 8 || overlap);
+  }, [screen.left, screen.top, screen.width, screen.height, viewWidth, count]);
   const half = Math.min(250, Math.max(0, viewWidth / 2 - 8));
   const centre = screen.left + screen.width / 2;
   const left = Math.min(Math.max(centre, half), Math.max(half, viewWidth - half));
@@ -74,7 +86,7 @@ export function SelectionBar({ screen, viewWidth, fill, linked, linkable, hyperl
     ? { left, top: screen.top + screen.height + 8, transform: 'translateX(-50%)' }
     : { left, top: screen.top - 8, transform: 'translate(-50%, -100%)' };
   const colour = hex(fill) ?? '#d9d9d9';
-  return <div className="floating-bar selection-bar" role="toolbar" aria-label="Selection actions" data-selection-bar
+  return <div ref={bar} className="floating-bar selection-bar" role="toolbar" aria-label="Selection actions" data-selection-bar
     style={position} onPointerDown={event => event.stopPropagation()} onDoubleClick={event => event.stopPropagation()}>
     <label className={`selection-fill${fill.trim() ? '' : ' is-empty'}`} title="Fill colour">
       <span className="selection-fill-swatch" style={fill.trim() ? { background: fill } : undefined} aria-hidden="true" />
@@ -95,8 +107,6 @@ export function SelectionBar({ screen, viewWidth, fill, linked, linkable, hyperl
         <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 2h12M2 14h12M5 6h6M5 10h6M8 2v12" /></svg>
       </button>
     </div>}
-    {scope && <><span className="floating-bar-divider" aria-hidden="true" />
-      <EditScopeChoice scope={scope} choose={onScope} /></>}
     <span className="floating-bar-divider" aria-hidden="true" />
     <button type="button" className="selection-action labeled" title={withShortcut('Request', 'askAI')} onClick={onRequest}>Request</button>
     <button type="button" className="selection-action" aria-label="Link to…" title="Link to…" disabled={!hyperlink} onClick={onLinkTo}><Icon name="link" /></button>

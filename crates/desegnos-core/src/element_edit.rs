@@ -231,7 +231,13 @@ impl Project {
             let cleared = cleared_fields(&patch);
             if let Some(owner) = self.override_owner_mut(&location) {
                 for over in owner.overrides.values_mut() {
-                    over.clear(cleared.0, cleared.1, cleared.2, cleared.3);
+                    over.clear(
+                        cleared.0,
+                        cleared.1,
+                        cleared.2,
+                        cleared.3,
+                        patch.text.is_some(),
+                    );
                 }
                 owner.overrides.retain(|_, over| !over.is_empty());
             }
@@ -1167,6 +1173,13 @@ fn sized_override(
     patch: &mut ElementPatch,
 ) -> Result<(ElementOverride, Option<bool>, Option<bool>)> {
     let mut over = ElementOverride::default();
+    if let Some(text) = patch.text.take() {
+        ensure(
+            text.chars().count() <= MAX_PROMPT_CHARS && !text.contains('\0'),
+            "Element text is limited to 16,384 characters.",
+        )?;
+        over.text = Some(text);
+    }
     if let Some(rect) = patch.rect.take() {
         validate_element_rect(&rect)?;
         over.rect = Some(rect);
@@ -1188,13 +1201,17 @@ fn merge_override(
     visible: Option<bool>,
     dismissed: Option<bool>,
 ) {
-    if over.rect.is_some()
+    if over.text.is_some()
+        || over.rect.is_some()
         || over.style.is_some()
         || over.layout.is_some()
         || visible.is_some()
         || dismissed.is_some()
     {
         entry.automatic = false;
+    }
+    if over.text.is_some() {
+        entry.text = over.text.clone();
     }
     if over.rect.is_some() {
         entry.rect = over.rect;
@@ -1219,7 +1236,7 @@ fn merge_override(
     }
 }
 
-/// A single-size patch changes that size's override; everything shared (text, kind, name,
+/// A single-size patch changes that size's override; everything shared (kind, name,
 /// children) still lands in the base model.
 pub(crate) fn apply_sized_patch(
     element: &mut Element,
@@ -1245,10 +1262,11 @@ pub(crate) fn apply_sized_patch(
         }
         SizeTarget::AllSizes => {
             let (rect, style, layout, visible) = cleared_fields(&patch);
+            let text = patch.text.is_some();
             patch.apply(element)?;
             let mut empty = Vec::new();
             for (size_id, over) in element.overrides.iter_mut() {
-                over.clear(rect, style, layout, visible);
+                over.clear(rect, style, layout, visible, text);
                 if over.is_empty() {
                     empty.push(*size_id);
                 }

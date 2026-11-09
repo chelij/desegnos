@@ -1,3 +1,5 @@
+import { selectionEntries } from './selectionGeometry';
+import { unionBounds } from './camera';
 import type { ProjectCanvasProps } from './interactionTypes';
 import { canvasBoxes } from './canvasView';
 import { screenRect } from './surface';
@@ -153,7 +155,7 @@ export function createMovingActions(context: () => MovingContext) {
 
   async function duplicateElementMove(active: MoveElementsDrag, point: Point, snap: boolean) {
     const { project, insertElements, duplicateRepeat, selectTargets } = context();
-    const delta = elementMoveDelta(active.entries, active.start, point, snap, active.axisLocked, project.gridSettings.spacing);
+    const delta = active.delta ?? elementMoveDelta(active.entries, active.start, point, snap, active.axisLocked, project.gridSettings.spacing);
     const groups = new Map<string, { pageId: string; parentId: string | null; index: number; sizeId: string | null; allSizes: boolean; elements: Element[]; targets: { pageId: string; elementId: string; sizeId: string | null }[] }>();
     for (const entry of active.entries) {
       const key = `${entry.pageId}\u0000${entry.parentId ?? ''}\u0000${entry.sizeId}\u0000${entry.allSizes}`;
@@ -182,7 +184,7 @@ export function createMovingActions(context: () => MovingContext) {
     const skip = new Set(active.entries.map(entry => entry.id));
     for (const entry of active.entries) for (const id of elementTreeIds(entry.element.children)) skip.add(id);
     const moves: ElementMove[] = [];
-    const delta = elementMoveDelta(active.entries, active.start, point, snap, active.axisLocked, project.gridSettings.spacing);
+    const delta = active.delta ?? elementMoveDelta(active.entries, active.start, point, snap, active.axisLocked, project.gridSettings.spacing);
     rememberRepeatMove(active.entries, delta);
     let converted = false;
     // Every entry is dropped at the same pointer position with the same excluded subtree.
@@ -228,6 +230,14 @@ export function createMovingActions(context: () => MovingContext) {
   function startElementResize(event: ReactPointerEvent<HTMLButtonElement>, elementId: string, corner: ElementCorner, sizeId: string | null) {
     const { surface, selection, project, boundaryRect, beginPointerSession, drag, worldPoint } = context();
     if (!surface.current) return;
+    const entries = selectionEntries(project, selection, boundaryRect);
+    if (entries.length > 1) {
+      event.preventDefault(); event.stopPropagation(); beginPointerSession(event);
+      const origin = unionBounds(entries.map(entry => entry.world));
+      drag.current = { kind: 'resize-selection', pointerId: event.pointerId, start: worldPoint(event), corner, entries, origin, rect: origin, rects: {}, moved: false };
+      surface.current.focus({ preventScroll: true });
+      return;
+    }
     const target = selection.find(isElementTarget);
     if (!target || target.elementId !== elementId) return;
     const page = project.pages.find(item => item.id === target.pageId);
@@ -288,7 +298,7 @@ export function createMovingActions(context: () => MovingContext) {
         const boundary = boundaryAt(boundaryList, centre(rect));
         const item = project.reference.find(entry => entry.id === target.itemId);
         if (boundary && item) {
-          await referenceToElement(target.itemId, boundary.pageId, pageRectFromCanvas(item.kind.kind === 'element' ? rect : clampedReferenceRect(rect, boundary.rect, project.gridSettings.snap ? project.gridSettings.spacing : 0), boundary.rect), boundary.sizeId);
+          await referenceToElement(target.itemId, boundary.pageId, pageRectFromCanvas(item.kind.kind === 'element' ? rect : clampedReferenceRect(rect, boundary.rect, 0), boundary.rect), boundary.sizeId);
         } else updateReference(target.itemId, { rect });
       }
     } finally { busy.current = false; }

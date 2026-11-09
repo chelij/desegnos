@@ -1,5 +1,8 @@
+import { canvasGrid } from './grid';
+import { sizeTarget } from './canvasTargets';
+import type { CanvasClipboard } from './canvasClipboard';
 import { shortcutFor } from '../shortcuts';
-import { selectionEntries as resolveSelectionEntries } from './selectionGeometry';
+import { proportionalSelectionRects, selectionResizePatches, selectionEntries as resolveSelectionEntries } from './selectionGeometry';
 import { createRequestTool, type RequestToolContext } from './requestTool';
 import { createPointerTool, type PointerToolContext } from './pointerTool';
 import { createDrawingActions, type DrawingContext, type TextEditing, type TextEditingEvent } from './drawing';
@@ -7,7 +10,7 @@ import { createMovingActions, type MovingContext } from './moving';
 import { createPasteDrop, type PasteDropContext } from './pasteDrop';
 import { createKeyboardActions, type KeyboardContext, type Painter, type PainterEvent } from './keyboardActions';
 import { createCanvasInteraction, type InteractionContext } from './interaction';
-import { ElementEntry, ClipboardEntry, PasteChoice, LinkDecision, Drag, DragInput, ProjectCanvasHandle, DuplicateRepeat, type CanvasHookProps, isElementTarget, targetKey } from './interactionTypes';
+import { elementTargetAt, ElementEntry, ClipboardEntry, PasteChoice, LinkDecision, Drag, DragInput, ProjectCanvasHandle, DuplicateRepeat, type CanvasHookProps, isElementTarget, targetKey } from './interactionTypes';
 import { canvasView } from './canvasView';
 import { useNativeDrop } from './useNativeDrop';
 import { useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
@@ -17,7 +20,7 @@ import { boundaryAt, boundaryNear, type Boundary } from './boundaryLayout';
 import { canvasTargetKey, selectedPointers, type CanvasTarget, type RequestBox } from './canvasTargets';
 import { dotGrid, fitCamera, textEditingCamera, unionBounds, viewportWorldRect, type CanvasCamera, type Point } from './camera';
 import { nearestEdgeAnchors } from './pointerGeometry';
-import { type ReferenceBox } from './referenceGeometry';
+import { resizedReferenceRect, type ReferenceCorner, type ReferenceBox } from './referenceGeometry';
 import type { Element, NamedView, Page, Project, Rect, ReferenceItem, RequestArea, RequestShape, RequestTarget } from '../types';
 import { onEditScope, type EditScope } from './selectionBar';
 import { elementBoxes, pointerWorld } from './pointerLayout';
@@ -31,7 +34,7 @@ import { linkedDefinition, resolveElements } from './links';
 import { usePasteDefault } from '../pastePreference';
 import { baseSizeId, hasManySizes, resolveForSize, sizeAtWidth } from './sizes';
 import { isPresenting, playIsActive } from './play';
-import { drawRectWithKeys, rectFromPoints } from './elementGeometry';
+import { resizedRectWithKeys, type ElementCorner, drawRectWithKeys, rectFromPoints } from './elementGeometry';
 import { findElementIn } from './elementFacts';
 import type { ForwardedRef } from 'react';
 
@@ -67,7 +70,7 @@ export function useProjectCanvas({
   } = createMovingActions(context);
   const {
     copyElements, pasteTarget, pasteElements, confirmPaste,
-    duplicateElements, pasteClipboard, paste, dropText,
+    duplicateElements, pasteSystemClipboard, pasteClipboard, paste, dropText,
   } = createPasteDrop(context);
   const {
     escapeCanvas, copyStyle, pasteStyle, paintFormat, applyPainterStyle,
@@ -94,7 +97,8 @@ export function useProjectCanvas({
   const lastPointer = useRef<Point | null>(null);
   const imagePicker = useRef<HTMLInputElement>(null);
   const clipboard = useRef<ClipboardEntry[]>([]);
-  // The marker these layers left on the system clipboard; null when it could not be written.
+  const canvasClipboard = useRef<CanvasClipboard | null>(null);
+  // Plain-text fallback for the current copy; null when the system clipboard write failed.
   const clipboardMark = useRef<string | null>(null);
   const pasteCount = useRef(0);
   const pasteMode = usePasteDefault();
@@ -136,7 +140,7 @@ export function useProjectCanvas({
     size.width = widthPreview.width;
     return { project: previewProject, boundaries: boundaries.map(boundary => boundary.sizeId === size.id ? { ...boundary, rect: { ...boundary.rect, width: size.width } } : boundary) };
   }, [project, boundaries, widthPreview]);
-  const { holdTool, heldKeyUp, camera, setCamera, panning, setPanning, spaceHeld, held, zoomHeld, touched, fit, zoomStep, zoomTo, worldPoint, currentCamera, animateTo, stopTransition } = useCanvasCamera(surface, boundaries, project.id);
+  const { holdTool, heldKeyUp, camera, setCamera, panning, setPanning, spaceHeld, held, zoomHeld, touched, fit, zoomStep, zoomTo, worldPoint, currentCamera, animateTo, stopTransition } = useCanvasCamera(surface, boundaries, project.id, overviewRects(boundaries, project.reference));
   // The minimap hides itself while the whole canvas fits; the shortcut can force it on or off.
   const [minimapPreference, setMinimapPreference] = useState<'auto' | 'on' | 'off'>('auto');
 
@@ -149,12 +153,12 @@ export function useProjectCanvas({
   }
   const moving = activeDrag?.kind === 'move-boundary' && activeDrag.moved ? activeDrag : null;
   const draft = activeDrag?.kind === 'draw-boundary' ? activeDrag.rect : null;
-  const boundaryGuides = activeDrag?.kind === 'move-boundary' || activeDrag?.kind === 'draw-boundary' ? activeDrag.guides ?? [] : [];
+  const boundaryGuides = activeDrag?.kind === 'move-boundary' || activeDrag?.kind === 'draw-boundary' || activeDrag?.kind === 'move-elements' ? activeDrag.guides ?? [] : [];
   const draftNote = activeDrag?.kind === 'draw-note' ? activeDrag.rect : null;
   const draftElement = activeDrag?.kind === 'draw-element' ? activeDrag : null;
   const marquee = activeDrag?.kind === 'marquee' && activeDrag.moved ? rectFromPoints(activeDrag.start, activeDrag.current) : null;
   const zoomRect = activeDrag?.kind === 'zoom-rect' ? rectFromPoints(activeDrag.start, activeDrag.current) : null;
-  const movingElements: Record<string, Rect> = activeDrag?.kind === 'move-elements' ? activeDrag.rects
+  const movingElements: Record<string, Rect> = activeDrag?.kind === 'move-elements' || activeDrag?.kind === 'resize-selection' ? activeDrag.rects
     : activeDrag?.kind === 'resize-element' && activeDrag.moved ? { [activeDrag.entry.id]: activeDrag.rect } : EMPTY_RECTS;
   const movingItems: Record<string, Rect> = activeDrag?.kind === 'move-selection' ? activeDrag.rects
     : activeDrag?.kind === 'resize-reference' && activeDrag.moved ? { [activeDrag.itemId]: activeDrag.rect } : EMPTY_RECTS;
@@ -200,6 +204,7 @@ export function useProjectCanvas({
     }
     renderDrag(version => version + 1);
   }
+  const [layerField, setLayerField] = useState<{ field: 'name' | 'url'; pageId: string; elementId: string; value: string } | null>(null);
   const [pendingImage, setPendingImage] = useState<{ uri: string; width: number; height: number; name: string } | null>(null);
   const [viewSize, setViewSize] = useState({ width: 0, height: 0 });
   const minimapRects = overviewRects(boundaries, project.reference);
@@ -214,7 +219,7 @@ export function useProjectCanvas({
   pasteHandler.current = pasteClipboard;
 
   useEffect(() => { onZoom(camera.zoom); }, [camera.zoom, onZoom]);
-  useEffect(() => { setPasteChoice(null); setLinkChoice(null); setPlaceholderChoice(null); }, [project.id]);
+  useEffect(() => { setPasteChoice(null); setLinkChoice(null); setPlaceholderChoice(null); setLayerField(null); }, [project.id]);
   // A repeat duplicate ends as soon as the selection changes any other way.
   const selectedElementKey = targetKey(selection.filter(isElementTarget));
   useEffect(() => {
@@ -322,11 +327,28 @@ export function useProjectCanvas({
       return true;
     }
     const heldAction = shortcutFor(event, false, false, 'held');
+    if (event.target instanceof HTMLElement && event.target.closest('button, a, input, select, [role="button"]')) return false;
     if (heldAction !== 'holdPan' && heldAction !== 'holdZoom') return false;
     event.preventDefault(); holdTool(heldAction); return true;
   }
 
-  useImperativeHandle(ref, () => ({ containsTarget: target => target instanceof Node && !!surface.current?.contains(target), handleKeyDown, handleKeyUp: heldKeyUp, focusCanvas: () => surface.current?.focus({ preventScroll: true }), fit: () => setPendingMove({ kind: 'fit' }), fitSelection, zoomStep, zoomTo, focusBoundary: pageId => setPendingMove({ kind: 'boundary', pageId }), armPointer, linkSelection, unlinkSelection, copyStyle, pasteStyle, paintFormat, currentCamera, goToView, canvasAction, startRequestOnSelection }));
+  function selectContextTarget(event: { target: EventTarget | null; clientX: number; clientY: number }) {
+    if (!(event.target instanceof globalThis.Element)) return;
+    const hit = elementTargetAt(project, selection, event.target);
+    const reference = event.target.closest<HTMLElement>('[data-reference]')?.dataset.reference;
+    const request = event.target.closest<HTMLElement>('[data-request]')?.dataset.request;
+    if (hit) {
+      if (!selection.some(target => target.kind === 'element' && target.pageId === hit.pageId && target.elementId === hit.elementId)) selectElement(hit.pageId, hit.elementId, hit.sizeId);
+    } else if (reference) { if (!selection.some(target => target.kind === 'reference' && target.itemId === reference)) selectReference(reference); }
+    else if (request) { if (!selection.some(target => target.kind === 'request' && target.requestId === request)) selectRequest(request); }
+    else {
+      const boundary = boundaryUnder(worldPoint(event));
+      if (boundary) selectBoundary(boundary.pageId, boundary.sizeId);
+    }
+    surface.current?.focus({ preventScroll: true });
+  }
+
+  useImperativeHandle(ref, () => ({ selectContextTarget, containsTarget: target => target instanceof Node && !!surface.current?.contains(target), handleKeyDown, handleKeyUp: heldKeyUp, focusCanvas: () => surface.current?.focus({ preventScroll: true }), fit: () => setPendingMove({ kind: 'fit' }), fitSelection, zoomStep, zoomTo, focusBoundary: pageId => setPendingMove({ kind: 'boundary', pageId }), armPointer, linkSelection, unlinkSelection, copyStyle, pasteStyle, paintFormat, currentCamera, goToView, canvasAction, startRequestOnSelection }));
 
   /** Double-click editing is the all-sizes mode: a layer drawn then belongs to every size. */
   const editingAllSizes = (pageId: string): boolean =>
@@ -361,6 +383,35 @@ export function useProjectCanvas({
   const requestBoxes = (): RequestBox[] => elementBoxes(project, boundaries, moving);
   const pointerWorldNow = () => pointerWorld(project, boundaries, moving, {}, movingItems);
 
+  function resizeSelectionKey(event: import('react').KeyboardEvent, corner: ElementCorner) {
+    if (!event.key.startsWith('Arrow')) return;
+    event.preventDefault(); event.stopPropagation();
+    const entries = elementEntries(selection);
+    if (!entries.length) return;
+    const before = unionBounds(entries.map(entry => entry.world));
+    const step = event.shiftKey ? 10 : 1;
+    const point = { x: before.x + (corner.includes('w') ? 0 : corner.includes('e') ? before.width : before.width / 2)
+      + (event.key === 'ArrowLeft' ? -step : event.key === 'ArrowRight' ? step : 0),
+      y: before.y + (corner.includes('n') ? 0 : corner.includes('s') ? before.height : before.height / 2)
+      + (event.key === 'ArrowUp' ? -step : event.key === 'ArrowDown' ? step : 0) };
+    const after = resizedRectWithKeys(before, corner, point, { spacing: 0 });
+    if (entries.length > 1 || entries[0].element.kind === 'image') {
+      if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') after.height = after.width * before.height / Math.max(1, before.width);
+      else after.width = after.height * before.width / Math.max(1, before.height);
+      if (corner.includes('w')) after.x = before.x + before.width - after.width;
+      if (corner.includes('n')) after.y = before.y + before.height - after.height;
+    }
+    for (const [pageId, patches] of selectionResizePatches(entries, proportionalSelectionRects(entries, before, after))) void updateElements(pageId, patches);
+  }
+  function resizeReferenceKey(event: import('react').KeyboardEvent, corner: ReferenceCorner, item: ReferenceItem) {
+    if (!event.key.startsWith('Arrow')) return;
+    event.preventDefault(); event.stopPropagation();
+    const step = event.shiftKey ? 10 : 1;
+    const point = { x: item.rect.x + (corner.includes('w') ? 0 : item.rect.width) + (event.key === 'ArrowLeft' ? -step : event.key === 'ArrowRight' ? step : 0),
+      y: item.rect.y + (corner.includes('n') ? 0 : item.rect.height) + (event.key === 'ArrowUp' ? -step : event.key === 'ArrowDown' ? step : 0) };
+    updateReference(item.id, { rect: resizedReferenceRect(item.rect, corner, point, 0) });
+  }
+
   function nextSelectionFor(target: CanvasTarget, additive: boolean): CanvasTarget[] {
     const key = canvasTargetKey(target);
     if (!additive) return [target];
@@ -381,8 +432,8 @@ export function useProjectCanvas({
     if (!element) return;
     const over = element.overrides?.[sizeId];
     const rect = over?.rect ?? element.rect;
-    transitionText({ kind: 'open', session: { pageId, sizeId, elementId, autoWidth: element.style.sizing?.width === 'fit' || rect.width === 0, created } });
-    selectElement(pageId, elementId, sizeId);
+    transitionText({ kind: 'open', session: { pageId, sizeId, elementId, autoWidth: element.style.sizing?.width === 'fit' || rect.width === 0, created, allSizes: editingAllSizes(pageId) } });
+    selectElement(pageId, elementId, editingAllSizes(pageId) ? null : sizeId);
     surface.current?.focus({ preventScroll: true });
   }
 
@@ -454,14 +505,14 @@ export function useProjectCanvas({
   shared.current = {
     addPointer, addReference, applyPainterStyle, attachToRequest, beginMove, beginPointerSession, boundaries, boundaryKind,
     boundaryNear: boundaryNearPress, boundaryRect, boundaryUnder, busy, camera, cancelDrag, cancelRequestDraft, clearSelection,
-    clipboard, clipboardMark, closeRequestArea, commitElementMove, commitMove, copyElements, createBoundary, createdElement,
+    canvasClipboard, clipboard, clipboardMark, closeRequestArea, commitElementMove, commitMove, copyElements, createBoundary, createdElement,
     createdItem, createdPointer, currentCamera, deleteBoundary, draftArea, drag, dragHandlers, dragSession,
     drawElementDrag, duplicateBurst, duplicateElementMove, duplicateElements, duplicateRepeat, editProject, editing, editingAllSizes,
     editingSizeId, elementEntries, elementRectAt, elementScreenRect, elementToReference, endpointAt, finishEditingText, focusRequest,
-    focused, focusedSize, generate, goToView, groupElements, held, imagePicker, insertElements,
+    editSelectionField, focused, focusedSize, generate, goToView, groupElements, held, imagePicker, insertElements,
     insertKind, insertionPoint, lastPointer, latest, linkChoice, linkElements, marqueeTargets, minimapVisible,
     moveElements, moving, movingItems, nextSelectionFor, onPlayExit, onTool, openPage, pageFor,
-    painter, painterArmed, pasteChoice, pasteCount, pasteElements, pasteLinked, pasteMode, pasteTarget,
+    painter, painterArmed, pasteChoice, pasteCount, pasteElements, pasteSystemClipboard, pasteLinked, pasteMode, pasteTarget,
     pendingImage, persistDraw, persistMove, placeElement, pointerSourceAt, pointerWorldNow, polygonDraft, project,
     referenceBoxes, referenceToElement, rememberRepeatMove, removeSelection, renderDrag, requestBoxes, requestDraft, requestEditorScreen,
     requestShape, requestTargetAt, savePlacements, saveView, selectBoundary, selectElement, selectPointer, selectReference,
@@ -481,11 +532,13 @@ export function useProjectCanvas({
       : activeDrag.end === 'from' ? nearestEdgeAnchors(target, { ...activeDrag.fixed, width: 0, height: 0 })
         : nearestEdgeAnchors({ ...activeDrag.fixed, width: 0, height: 0 }, target);
   }
-  const dots = dotGrid(camera, project.showGrid, project.gridSettings.spacing);
+  const grid = canvasGrid(project, focusedSize);
+  const dots = dotGrid(camera, project.showGrid, grid.x);
+  const verticalDots = dotGrid(camera, project.showGrid, grid.y);
   const dotStyle: CSSProperties | undefined = dots ? {
     backgroundImage: `radial-gradient(circle at 1px 1px, color-mix(in srgb, var(--canvas-dot) ${Math.round(dots.fade * 100)}%, transparent) 1px, transparent 1.5px)`,
-    backgroundSize: `${dots.size}px ${dots.size}px`,
-    backgroundPosition: `${dots.x}px ${dots.y}px`,
+    backgroundSize: `${dots.size}px ${verticalDots?.size ?? dots.size}px`,
+    backgroundPosition: `${dots.x + grid.origin.x * camera.zoom}px ${(verticalDots?.y ?? dots.y) + grid.origin.y * camera.zoom}px`,
   } : undefined;
   const selectedItem = soleReferenceItem();
   const selectedItemScreen = selectedItem ? screenRect(shownReference(selectedItem, movingItems), camera) : null;
@@ -515,8 +568,21 @@ export function useProjectCanvas({
   // Text, boxes and buttons can carry a hyperlink; the field lives in Properties.
   const selectionHyperlink = selectionEntries.length === 1
     && ['text', 'box', 'button'].includes(selectionEntries[0].element.kind);
+  function editSelectionField(field: 'name' | 'url') {
+    const target = selection.find(isElementTarget);
+    if (!target) return;
+    const element = findElementIn(pageFor(target.pageId, target.sizeId)?.elements ?? [], target.elementId);
+    if (element) setLayerField({ field, pageId: target.pageId, elementId: target.elementId, value: element[field] ?? '' });
+  }
+  function commitLayerField(value: string) {
+    if (!layerField) return;
+    const { field, pageId, elementId } = layerField;
+    setLayerField(null);
+    void updateElements(pageId, [{ id: elementId, [field]: value.trim() || null }]);
+    surface.current?.focus({ preventScroll: true });
+  }
   function focusElementLink() {
-    document.querySelector<HTMLInputElement>('[data-field="element-link"]')?.focus({ preventScroll: true });
+    editSelectionField('url');
   }
   // This size / All sizes appears only for a pure layer selection on one boundary with
   // more than one linked size; the selection itself shows which scope edits use.
@@ -601,7 +667,10 @@ export function useProjectCanvas({
     transitionText({ kind: 'finish' });
     createdElement.current = null;
     if (!text.trim() && (pending || editingElement?.kind === 'text')) {
-      if (!pending) removeElements([{ pageId: current.pageId, elementId: current.elementId }]);
+      if (!pending) {
+        if (current.allSizes) removeElements([{ pageId: current.pageId, elementId: current.elementId }]);
+        else await updateElements(current.pageId, [{ id: current.elementId, text: '', ...sizeTarget(current) }]);
+      }
       if (retainFocus) surface.current?.focus({ preventScroll: true });
       return;
     }
@@ -613,10 +682,10 @@ export function useProjectCanvas({
         return;
       }
     } else {
-      await updateElements(current.pageId, [{ id: current.elementId, text }]);
+      await updateElements(current.pageId, [{ id: current.elementId, text, ...sizeTarget(current) }]);
     }
     const page = project.pages.find(item => item.id === current.pageId);
-    if (retainFocus || pending) selectElement(current.pageId, current.elementId, page && hasManySizes(page) ? current.sizeId : null);
+    if (retainFocus || pending) selectElement(current.pageId, current.elementId, page && hasManySizes(page) && !current.allSizes ? current.sizeId : null);
     if (retainFocus) surface.current?.focus({ preventScroll: true });
   }
 
@@ -635,10 +704,10 @@ export function useProjectCanvas({
     selectionFill, selectionLinked, selectionLinkable, selectionHyperlink, focusElementLink, selectionScope, setSelectionFill, alignSelection, distributeSelection,
     setSelectionScope, startRequestOnSelection, linkSelection, unlinkSelection, duplicateElements,
     deleteSelectedLayers, minimapVisible, stopTransition, touched, setCamera, selectedPointerId, armedPointer,
-    startReattach, selectedElementTargets, startElementResize, editingElement, editingScreen,
+    resizeSelectionKey, resizeReferenceKey, startReattach, selectedElementTargets, startElementResize, editingElement, editingScreen,
     commitEditingText, finishEditingText, placeholderChoice, resolvePlaceholder, setPlaceholderChoice,
     submitRequestDraft, cancelRequestDraft, selectedItem, selectedItemScreen, createdItem, updateReference,
     startReferenceResize, pasteChoice, setPasteChoice, confirmPaste, linkChoice, linkCopies, setLinkChoice,
-    preview, previewRefresh, previewClose, dropNotice, setDropNotice,
+    layerField, setLayerField, commitLayerField, preview, previewRefresh, previewClose, dropNotice, setDropNotice,
   };
 }
