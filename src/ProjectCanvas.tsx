@@ -24,7 +24,7 @@ import { isPresenting, playIsActive } from './projectCanvas/play';
 export const ProjectCanvas = forwardRef<ProjectCanvasHandle, ProjectCanvasProps>(function ProjectCanvas({
   edits, editProject, project, openPage, createBoundary, saveView, selection, focused, selectBoundary, selectReference, selectPointer, selectElement, clearSelection,
   removeSelection, removeElements, deleteBoundary, elementToReference, referenceToElement, attachToRequest,
-  selectRequest, groupElements, ungroupElements, focusBehaviour, pointerStates, tool, insertKind, onTool, boundaryKind, requestShape, focusedSize, widthPreview, onZoom,
+  selectRequest, groupElements, ungroupElements, focusRequest, pointerStates, tool, insertKind, onTool, boundaryKind, requestShape, focusedSize, widthPreview, onZoom,
   play, onPlayBoundary, onPlayElement, onPlayExit, preview, previewClose, previewRefresh, generate,
 }, ref) {
   const [pointerFocus, setPointerFocus] = useState(false);
@@ -42,7 +42,7 @@ export const ProjectCanvas = forwardRef<ProjectCanvasHandle, ProjectCanvasProps>
     cancelRequestDraft, selectedItem, selectedItemScreen, createdItem, startReferenceResize, pasteChoice,
     setPasteChoice, confirmPaste, linkChoice, linkCopies, setLinkChoice, dropNotice,
     setDropNotice,
-  } = useProjectCanvas({ ...edits, editProject, project, openPage, createBoundary, saveView, selection, focused, selectBoundary, selectReference, selectPointer, selectElement, clearSelection, removeSelection, removeElements, deleteBoundary, elementToReference, referenceToElement, attachToRequest, selectRequest, groupElements, ungroupElements, focusBehaviour, pointerStates, tool, insertKind, onTool, boundaryKind, requestShape, focusedSize, widthPreview, onZoom, play, onPlayBoundary, onPlayElement, onPlayExit, preview, previewClose, previewRefresh, generate }, ref);
+  } = useProjectCanvas({ ...edits, editProject, project, openPage, createBoundary, saveView, selection, focused, selectBoundary, selectReference, selectPointer, selectElement, clearSelection, removeSelection, removeElements, deleteBoundary, elementToReference, referenceToElement, attachToRequest, selectRequest, groupElements, ungroupElements, focusRequest, pointerStates, tool, insertKind, onTool, boundaryKind, requestShape, focusedSize, widthPreview, onZoom, play, onPlayBoundary, onPlayElement, onPlayExit, preview, previewClose, previewRefresh, generate }, ref);
   const presenting = isPresenting(project, play);
   const draftRequest = requestDraft ? singleTargetRequest(project, requestDraft.targets) : null;
   const slides = project.pages;
@@ -91,7 +91,7 @@ export const ProjectCanvas = forwardRef<ProjectCanvasHandle, ProjectCanvasProps>
       changeKind={(pointerId, kind) => edits.updatePointer(pointerId, { kind })}
       autoFocusId={createdPointer.current} close={() => { createdPointer.current = null; surface.current?.focus({ preventScroll: true }); }} />
     <BehaviourBadges entries={behaviours} camera={camera} viewport={viewport} pointerStates={pointerStates} enabled={tool === 'select'}
-      onSelect={pointer => focusBehaviour(pointer.from)} />
+      onSelect={pointer => focusRequest(pointer.from)} />
     <BoundaryLabels project={project} boundaries={boundaries} moving={moving} draft={draft} draftKind={boundaryKind} focused={focused} focusedSize={focusedSize} selection={selection} camera={camera} openPage={openPage} />
     {selectionScreen && <SelectionBar screen={selectionScreen} viewWidth={viewSize.width} fill={selectionFill} linked={selectionLinked} linkable={selectionLinkable} hyperlink={selectionHyperlink} scope={selectionScope}
       onFill={setSelectionFill} onAlign={alignSelection} onDistribute={distributeSelection} count={selectedElementTargets.length} onScope={setSelectionScope} onRequest={() => { startRequestOnSelection(); }}

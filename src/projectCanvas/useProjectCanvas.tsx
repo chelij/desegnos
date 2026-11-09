@@ -45,7 +45,7 @@ export function useProjectCanvas({
   selectRequest,
   insertElements, updateElements, moveElements, groupElements, ungroupElements, linkElements, unlinkElements, pasteLinked,
   addPointer, updatePointer, pointerStates, tool, insertKind, onTool, boundaryKind, requestShape, focusedSize, widthPreview = null, onZoom,
-  play, onPlayBoundary, onPlayElement, onPlayExit, preview, previewClose, previewRefresh, focusBehaviour, generate,
+  play, onPlayBoundary, onPlayElement, onPlayExit, preview, previewClose, previewRefresh, focusRequest, generate,
 }: CanvasHookProps, ref: ForwardedRef<ProjectCanvasHandle>) {
 
   // Everything the canvas parts share. Filled in below once every piece exists; the parts only read it from event handlers.
@@ -443,7 +443,7 @@ export function useProjectCanvas({
     clipboard, clipboardMark, closeRequestArea, commitElementMove, commitMove, copyElements, createBoundary, createdElement,
     createdItem, createdPointer, currentCamera, deleteBoundary, draftArea, drag, dragHandlers, dragSession,
     drawElementDrag, duplicateBurst, duplicateElementMove, duplicateElements, duplicateRepeat, editProject, editing, editingAllSizes,
-    editingSizeId, elementEntries, elementRectAt, elementScreenRect, elementToReference, endpointAt, finishEditingText, focusBehaviour,
+    editingSizeId, elementEntries, elementRectAt, elementScreenRect, elementToReference, endpointAt, finishEditingText, focusRequest,
     focused, focusedSize, generate, goToView, groupElements, held, imagePicker, insertElements,
     insertKind, insertionPoint, lastPointer, latest, linkChoice, linkElements, marqueeTargets, minimapVisible,
     moveElements, moving, movingItems, nextSelectionFor, onPlayExit, onTool, openPage, pageFor,

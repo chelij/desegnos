@@ -23,7 +23,7 @@ export function CanvasWorkspace({ editor, project }: { editor: Editor; project: 
     requestToolShape, setRequestToolShape, armInsert, insertSignal, play, setPlay, playElement, exports, edits, mutate, pending, accept,
     setNotice, setError, setShowAiSettings, historyEpoch, compactHistory, canvasBoundaries, canvasSelection, canvasFocus, canvasFocusSize,
     widthPreview, selectCanvasBoundary, selectCanvasReference, selectCanvasPointer, selectCanvasRequest, selectCanvasElement, clearCanvasSelection,
-    removeCanvasSelection, elementToReference, referenceToElement, attachToRequest, deleteBoundary, focusCanvasBehaviour, pointerStateMap,
+    removeCanvasSelection, elementToReference, referenceToElement, attachToRequest, deleteBoundary, focusCanvasRequest, pointerStateMap,
     changeCanvasTool, reportCanvasZoom, createCanvasBoundary, addNamedViewAt, saveCurrentView, groupCanvasElements, ungroupCanvasElements,
     generation, generate, showGenerationStatus, openGeneration, editGenerationRequest, replyToGeneration, aiSettings, openPanel,
     updateCanvasPage, moveCanvasElementTo, removeLinkedDefinition, addProjectBoundary, views, addNamedView, renameNamedView, removeNamedView } = editor;
@@ -49,7 +49,7 @@ export function CanvasWorkspace({ editor, project }: { editor: Editor; project: 
             <SurfaceHost place="canvas" />
             <NoticeHost />
             {playIsActive(play) && !presenting && playingLabel && <div className="play-pill" role="status"><span className="play-pill-label">Playing {playingLabel}</span><button type="button" onClick={() => setPlay(idlePlay)}>Stop</button></div>}
-            <ProjectCanvas ref={canvasRef} edits={edits} editProject={mutate} project={project} openPage={id => selectCanvasBoundary(id)} createBoundary={createCanvasBoundary} saveView={(slot, camera) => slot === null ? addNamedViewAt(camera) : saveCurrentView(slot, camera)} selection={canvasSelection} focused={canvasFocus} focusedSize={canvasFocusSize} widthPreview={widthPreview} selectBoundary={selectCanvasBoundary} selectReference={selectCanvasReference} selectPointer={selectCanvasPointer} selectRequest={id => selectCanvasRequest(id)} clearSelection={clearCanvasSelection} removeSelection={removeCanvasSelection} elementToReference={elementToReference} referenceToElement={referenceToElement} attachToRequest={(requestId, files, links) => run(() => attachToRequest(requestId, files, links))} deleteBoundary={deleteBoundary} focusBehaviour={focusCanvasBehaviour} pointerStates={pointerStateMap} tool={canvasTool.kind} insertKind={canvasTool.kind === 'insert' ? canvasTool.insertKind : null} onTool={changeCanvasTool} boundaryKind={boundaryKind} requestShape={requestToolShape} onZoom={reportCanvasZoom}
+            <ProjectCanvas ref={canvasRef} edits={edits} editProject={mutate} project={project} openPage={id => selectCanvasBoundary(id)} createBoundary={createCanvasBoundary} saveView={(slot, camera) => slot === null ? addNamedViewAt(camera) : saveCurrentView(slot, camera)} selection={canvasSelection} focused={canvasFocus} focusedSize={canvasFocusSize} widthPreview={widthPreview} selectBoundary={selectCanvasBoundary} selectReference={selectCanvasReference} selectPointer={selectCanvasPointer} selectRequest={id => selectCanvasRequest(id)} clearSelection={clearCanvasSelection} removeSelection={removeCanvasSelection} elementToReference={elementToReference} referenceToElement={referenceToElement} attachToRequest={(requestId, files, links) => run(() => attachToRequest(requestId, files, links))} deleteBoundary={deleteBoundary} focusRequest={focusCanvasRequest} pointerStates={pointerStateMap} tool={canvasTool.kind} insertKind={canvasTool.kind === 'insert' ? canvasTool.insertKind : null} onTool={changeCanvasTool} boundaryKind={boundaryKind} requestShape={requestToolShape} onZoom={reportCanvasZoom}
               selectElement={selectCanvasElement} removeElements={items => removeCanvasSelection([], [], [], items)}
               groupElements={groupCanvasElements} ungroupElements={ungroupCanvasElements}
               play={play} onPlayBoundary={id => setPlay(current => ({ ...current, boundary: id }))} onPlayElement={playElement} onPlayExit={() => setPlay(idlePlay)}
@@ -60,7 +60,7 @@ export function CanvasWorkspace({ editor, project }: { editor: Editor; project: 
           <SurfaceHost place="panel" />
         </main>
       </div>
-      <EditorDock state={panels} actions={panelActions}
+      <EditorDock requestFocus={editor.requestFocus?.serial} state={panels} actions={panelActions}
         exportPanel={panel.kind === 'export'
           ? <ExportPanel openSettings={() => setShowAiSettings(true)} project={project} exports={exports} busy={pending > 0}
               selectBoundary={selectCanvasBoundary} setIncluded={(pageId, included) => updateCanvasPage(pageId, { included })}

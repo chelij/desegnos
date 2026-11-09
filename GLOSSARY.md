@@ -63,8 +63,8 @@ What each word means in Desegnos, and what it is called in the code. Concept det
 | **Pointer kind** | `reference` (default) reads the target as context only, drawn dashed and thin; `change` may read and change it, drawn solid with an arrowhead. | `Pointer.kind`, `PointerKind`, `pointer_grants_change` |
 | **Comment** | The pointer's instruction, written on the line. It is the spec. | `Pointer.comment` |
 | **Simple pointer** | Go to, show, hide, toggle or swap; runs visually in Play. | `Pointer.play` (`PlayAction`) |
-| **Behaviour** | What a layer or boundary does by itself, in plain words ("rotates to point at the mouse"). Set in Properties or by a request; the AI writes it as JavaScript at export, and Preview or Play runs it. Drawn as a badge, not a line. | change `Pointer` whose target is its own source, `Pointer::is_behaviour`, `isBehaviour`, `SetBehaviour` |
-| **Wired** | The last export built the pointer and its code still matches. Solid line. | `Pointer.wiring`, `ExportRecord.pointers`, `pointer_states_with_fingerprints` |
+| **Behaviour** | What a layer or boundary does by itself, in plain words ("rotates to point at the mouse"). Set by requests. Generate writes and caches its JavaScript; Preview and Export build only what is missing. Properties shows read-only text and state; Preview or Play runs it. Drawn as a badge, not a line. | change `Pointer` whose target is its own source, `Pointer::is_behaviour`, `isBehaviour`, `SetBehaviour` |
+| **Wired** | Generate or Export built the pointer and its cached code still matches. Solid line. | `Pointer.wiring`, `ExportRecord.pointers`, `pointer_states_with_fingerprints` |
 | **Needs exporting** | Comment is new or changed since the last export. Dashed line. | `PointerState::NeedsExporting`, `ExportRecord.pointers` |
 | **Fingerprint** | Hash of the code an export made for a pointer, used to spot outside changes. | `ExportRecord.pointers`, `pointer_fingerprints`, `wiring.fingerprint` |
 | **Link line** | Faint automatic line where an element links to another boundary. Not stored. | link lines in pointer geometry |
@@ -125,4 +125,4 @@ What each word means in Desegnos, and what it is called in the code. Concept det
 | **Frame** | Renamed Request. |
 | **Open in editor**, per-page editor | Everything is edited visually on the canvas. |
 | **Snapshot**, live boundary | The canvas draws elements, not code. Play and Preview export replace running in place. |
-| **Design / Split / Code** | No code exists before export. |
+| **Design / Split / Code** | Behaviour code is written and cached at Generate. |

@@ -129,6 +129,19 @@ impl Session {
         std::mem::take(&mut self.version_labels)
     }
 
+    /// Cache accepted code and wire its pointers without replacing the last output folder.
+    pub fn record_behaviours(&mut self, mut record: ExportRecord) -> Result<()> {
+        if let Some(mut previous) = self.project.last_export.clone() {
+            previous.pointers.extend(record.pointers);
+            previous.behaviours.extend(record.behaviours);
+            if self.project.last_export.as_ref() == Some(&previous) {
+                return Ok(());
+            }
+            record = previous;
+        }
+        self.record_export(record)
+    }
+
     pub fn record_export(&mut self, record: ExportRecord) -> Result<()> {
         let candidate = self
             .project

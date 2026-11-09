@@ -58,6 +58,11 @@ export function useEditor({ initialView }: { initialView?: WorkspaceView } = {})
   const { canvasSelection, canvasFocus, canvasFocusSize, setCanvasSelection, setCanvasFocus, setCanvasFocusSize, selectCanvasBoundary } = selection;
   const [canvasZoom, setCanvasZoom] = useState(1);
   const [panels, panelActions] = usePanelState();
+  function focusCanvasRequest(source: import('../types').PointerSource) {
+    if (panels.hidden) panelActions.toggleHidden();
+    panelActions.setCollapsed(false);
+    selection.focusCanvasRequest(source);
+  }
   const { panel, openPanel, closePanel, togglePanel } = useEditorPanel();
   const startData = useStartPageData({ queue, setError });
   const { recentProjects, refreshRecent, forgetRecent, appSettings, setAppSettings } = startData;
@@ -178,7 +183,7 @@ export function useEditor({ initialView }: { initialView?: WorkspaceView } = {})
     const { readiness } = await refreshAiSettings();
     if (!readiness.ready) { setShowAiSettings(true); throw new Error(readiness.blockedReason ?? 'Review your AI settings, then try again.'); }
   }, [refreshAiSettings, settleAiSettings]);
-  const flow = useGenerationFlow({ project, canGenerateFromBrief: !!view?.canGenerateFromBrief, canvasSelection, canvasBoundaries, queue, accept, mutate, requireAiReady, setNotice, setError, addFeedback: requestEdits.addFeedback });
+  const flow = useGenerationFlow({ project, canGenerateFromBrief: !!view?.canGenerateFromBrief, canvasSelection, canvasBoundaries, queue, accept, mutate, requireAiReady, setNotice, setError, addFeedback: requestEdits.addFeedback, buildBehaviours: exports.buildBehaviours });
   const { generation } = flow;
   generationJob.current = generation.job;
   useEffect(() => { closePanel('log'); }, [project?.id]);
@@ -250,7 +255,7 @@ export function useEditor({ initialView }: { initialView?: WorkspaceView } = {})
   const selectedBounds = project ? selectionBounds(project, canvasSelection) ?? (canvasSelection.length ? null : focusedBoundary?.rect ?? null) : null;
 
   return {
-    ...tool, ...selection, ...canvasEdits, ...startData, ...flow,
+    ...tool, ...selection, focusCanvasRequest, ...canvasEdits, ...startData, ...flow,
     actions, edits, exports, canvasRef, run, mutate, accept, save,
     view, project, pending, onStartPage, loading, load, error, setError, problemAction,
     panel, openPanel, closePanel, togglePanel, panels, panelActions, historyEpoch,

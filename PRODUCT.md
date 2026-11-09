@@ -4,7 +4,7 @@ Date: 2026-10-28. Owner decisions. Where this file and [RELEASE_PLAN.md](RELEASE
 
 ## What Desegnos is
 
-**A visual canvas with AI.** A desktop design tool where you place things exactly where you want them on an infinite canvas, by hand or by describing them. Everything stays visual while you work; export compiles real HTML/CSS from the model and can use AI for missing pointer behaviour, while slides and images export directly. You own the output files. See [CANVAS.md](CANVAS.md).
+**A visual canvas with AI.** A desktop design tool where you place things exactly where you want them on an infinite canvas, by hand or by describing them. Everything stays visual while you work; Generate writes and caches behaviour code, and export compiles real HTML/CSS and builds only missing behaviour, while slides and images export directly. You own the output files. See [CANVAS.md](CANVAS.md).
 
 ## What makes it different
 
@@ -13,7 +13,7 @@ Date: 2026-10-28. Owner decisions. Where this file and [RELEASE_PLAN.md](RELEASE
 What this means in practice:
 - **Placement fidelity is the core quality measure.** AI-made elements land in the request that asked for them, and exports keep elements where they were placed, at about that size, in that order and grouping. Precise mode honours this closely.
 - **One Page type for web output.** Website and App screen are templates, not different boundary types. Keep desktop, tablet, phone and custom sizes, with growing or fixed heights. Existing Screen projects retain their content and layout.
-- **Visual first.** Work happens on the canvas, not in code. Code exists only in exports, as ordinary files users can read and edit.
+- **Visual first.** Work happens on the canvas, not in code. Generate writes and caches behaviour code; export produces ordinary files users can read and edit and builds only missing behaviour.
 - **Changes are scoped.** A request changes only its selected or covered targets, and everything else stays as it was. Pointers are the explicit way to let a request reach further.
 - **The output is ordinary files** that open without Desegnos and are not locked to any host.
 

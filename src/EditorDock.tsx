@@ -26,8 +26,8 @@ const DOCK_ICONS: Record<string, IconName> = { history: 'history', export: 'exte
 /** Properties carries the most fields, so it starts taller than History and Layers. */
 const DEFAULT_PANEL_WEIGHTS: Record<string, number> = { history: 0.8, export: 0.9, properties: 1.6, layers: 1.1 };
 
-export function EditorDock({ state, actions, properties, layers, history, exportPanel }: {
-  state: PanelState; actions: PanelActions; properties: ReactNode; layers: ReactNode; history?: ReactNode; exportPanel?: ReactNode;
+export function EditorDock({ state, actions, properties, layers, history, exportPanel, requestFocus }: {
+  requestFocus?: number; state: PanelState; actions: PanelActions; properties: ReactNode; layers: ReactNode; history?: ReactNode; exportPanel?: ReactNode;
 }) {
   const panels = [
     ...(history ? [{ key: 'history', name: 'History', content: history }] : []),
@@ -37,6 +37,9 @@ export function EditorDock({ state, actions, properties, layers, history, export
   ];
   const [weights, setWeights] = useState<Record<string, number>>(readWeights);
   const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(readCollapsedPanels);
+  useEffect(() => {
+    if (requestFocus) setCollapsed(current => { const next = new Set(current); next.delete('properties'); return next; });
+  }, [requestFocus]);
   const nodes = useRef(new Map<string, HTMLElement>());
   useEffect(() => { writeJsonPreference(PANEL_WEIGHTS_KEY, weights); }, [weights]);
   useEffect(() => { writeJsonPreference(PANEL_COLLAPSED_KEY, [...collapsed]); }, [collapsed]);
