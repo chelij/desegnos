@@ -248,6 +248,19 @@ export function useProjectCanvas({
     surface.current?.focus({ preventScroll: true });
   }
 
+  const playCamera = useRef<{ projectId: string; camera: CanvasCamera } | null>(null);
+  useLayoutEffect(() => {
+    if (play.boundary && boundaries.some(boundary => boundary.pageId === play.boundary)) {
+      if (!playCamera.current || playCamera.current.projectId !== project.id) playCamera.current = { projectId: project.id, camera: currentCamera() };
+      stopTransition();
+      focusBoundary(play.boundary);
+    } else if (playCamera.current) {
+      const saved = playCamera.current;
+      playCamera.current = null;
+      if (saved.projectId === project.id) { stopTransition(); setCamera(saved.camera); }
+    }
+  }, [play.boundary, project.id]);
+
   // A move asked for by a command that also changes the project waits for the canvas to render it.
   const [pendingMove, setPendingMove] = useState<{ kind: 'fit' } | { kind: 'boundary'; pageId: string } | null>(null);
   useLayoutEffect(() => {

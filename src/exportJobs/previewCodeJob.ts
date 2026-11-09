@@ -15,6 +15,10 @@ export async function previewCodeJob(call: Call, project: Project, pageId: strin
     pageIds: [pageId], preview: true, buildBehaviours: options.aiConnected,
     background: options.background ?? false,
   });
+  if (options.current && !options.current()) {
+    await call('cancel_export', { jobId: job.jobId });
+    return job;
+  }
   await options.onJob?.(job);
   if (options.current && !options.current()) {
     await call('cancel_export', { jobId: job.jobId });
@@ -23,7 +27,7 @@ export async function previewCodeJob(call: Call, project: Project, pageId: strin
   if (job.status === 'prepared' && job.kind === 'code' && options.aiConnected
     && options.spendingLimitUsd !== null && job.estimateUsd <= options.spendingLimitUsd) {
     job = await call<ExportJobView>('start_export', { jobId: job.jobId });
-    await options.onJob?.(job);
+    if (!options.current || options.current()) await options.onJob?.(job);
   }
   return job;
 }

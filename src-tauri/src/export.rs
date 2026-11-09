@@ -306,7 +306,7 @@ impl ExportService {
     fn latest_for(&self, project_id: Uuid) -> Option<&ExportJob> {
         self.jobs
             .values()
-            .filter(|job| job.view.project_id == project_id && !job.background)
+            .filter(|job| job.view.project_id == project_id && !job.preview && !job.background)
             .max_by_key(|job| job.view.base_revision)
     }
 }
@@ -644,6 +644,11 @@ fn commit(
         let folder = preview_folder.ok_or("A preview needs its temporary folder.")?;
         let mut export = export_website(bundle);
         export.files.remove(desegnos_core::EXPORT_MANIFEST_FILE);
+        for (name, bytes) in &mut export.files {
+            if name.ends_with(".html") {
+                inject_preview_controls(bytes);
+            }
+        }
         preview_file = preview_page
             .filter(|file| !file.is_empty())
             .map(str::to_owned)
@@ -1055,6 +1060,17 @@ pub fn get_export_job(
     })
 }
 
+/// Only temporary preview pages carry editor keyboard and load signals.
+fn inject_preview_controls(bytes: &mut Vec<u8>) {
+    bytes.extend_from_slice(br#"<script>
+addEventListener('keydown', event => {
+  if (event.key === 'Escape') { event.preventDefault(); parent.postMessage('desegnos:preview-escape', '*'); }
+}, true);
+if (document.readyState === 'complete') parent.postMessage('desegnos:preview-ready', '*');
+else addEventListener('load', () => parent.postMessage('desegnos:preview-ready', '*'), { once: true });
+</script>"#);
+}
+
 /// Recompute pointer fingerprints from the last export's folder, so code changed outside a
 /// pointer shows as a clash. A missing or replaced folder simply reports no new fingerprints.
 #[derive(ts_rs::TS, Serialize)]
@@ -1321,6 +1337,86 @@ mod tests {
         Appearance, ExportBehaviour, ExportedPointer, Pointer, PointerKind, PointerSource,
         PointerTarget, Viewport, behaviour_fingerprint, plan_export,
     };
+
+    #[test]
+    fn restoring_export_status_ignores_newer_preview_jobs() {
+        let project = Project::new(
+            "Export".into(),
+            Viewport {
+                width: 800,
+                height: 600,
+            },
+            Appearance::Light,
+        )
+        .unwrap();
+        let mut service = ExportService {
+            active: crate::ai_job::ActiveJobs::new(Default::default()),
+            directory: PathBuf::new(),
+            jobs: BTreeMap::new(),
+            accepted: BTreeMap::new(),
+        };
+        let mut export_id = Uuid::nil();
+        for (revision, preview, background) in
+            [(1, false, false), (2, true, false), (3, true, true)]
+        {
+            let job_id = Uuid::new_v4();
+            if !preview {
+                export_id = job_id;
+            }
+            let plan = plan_export(&project, &[], job_id).unwrap();
+            service.jobs.insert(
+                job_id,
+                ExportJob {
+                    view: ExportJobView {
+                        job_id,
+                        project_id: project.id,
+                        base_revision: revision,
+                        kind: ExportKind::Code,
+                        status: JobStatus::Ready,
+                        message: String::new(),
+                        summary: String::new(),
+                        estimate_usd: 0.0,
+                        usage: None,
+                        attempts: Vec::new(),
+                        pages: Vec::new(),
+                        size_count: 0,
+                        pointer_count: 0,
+                        reused_behaviour_count: 0,
+                        warnings: Vec::new(),
+                        result: None,
+                        error: None,
+                        provider_error: None,
+                        provider: None,
+                    },
+                    plan,
+                    destination: None,
+                    preview,
+                    background,
+                    preview_folder: None,
+                    connection: None,
+                    mode: project.generation_mode,
+                    cancellation: CancellationToken::new(),
+                },
+            );
+        }
+        assert_eq!(
+            service.latest_for(project.id).unwrap().view.job_id,
+            export_id
+        );
+        service.jobs.remove(&export_id);
+        assert!(service.latest_for(project.id).is_none());
+    }
+
+    #[test]
+    fn preview_controls_preserve_html_and_forward_editor_signals() {
+        let mut page = b"<!doctype html><p>Preview</p>".to_vec();
+        super::inject_preview_controls(&mut page);
+        let html = String::from_utf8(page).unwrap();
+        assert!(html.starts_with("<!doctype html><p>Preview</p>"));
+        assert!(html.contains("desegnos:preview-escape"));
+        assert!(html.contains("desegnos:preview-ready"));
+        assert!(html.contains("}, true)"));
+    }
 
     #[test]
     fn preview_acceptance_reuses_code_but_respects_keep_comment() {

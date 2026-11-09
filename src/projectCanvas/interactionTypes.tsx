@@ -70,7 +70,7 @@ export const REQUEST_EDITOR_HEIGHT = 84;
 
 export type DragInput = Pick<PointerEvent, 'pointerId' | 'clientX' | 'clientY' | 'button' | 'shiftKey' | 'altKey' | 'ctrlKey' | 'metaKey'>;
 
-export type PreviewState = { pageId: string; url: string; stale: boolean };
+export type PreviewState = { pageId: string; url: string | null; stale: boolean };
 
 export type CanvasActionOptions = { key?: string; slot?: number; repeat?: boolean };
 
