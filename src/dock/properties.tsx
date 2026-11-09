@@ -58,10 +58,10 @@ export function BoundaryProperties({ page, commit, updateSize, adaptSize, addSiz
   const shownWidth = previewing ? widthPreview.width : selectedSize.width;
   return <div className="dock-form props boundary-props">
     <div className="dock-layer-title"><strong>{kindWord}</strong></div>
-    <PropsSection id="boundary-layout" title="Layout">
-      <CompactTextField label="Name" placeholder="Name" value={page.name} disabled={busy} valid={name => name.trim().length > 0} commit={name => commit({ name: name.trim() })} />
-      {hasPath && <CompactTextField prefix="URL" label="Path" placeholder="/path" value={page.path} disabled={busy} valid={path => path.trim().startsWith('/')} commit={path => commit({ path: path.trim() })} />}
-    </PropsSection>
+    <>
+      <CompactTextField label="Name" placeholder="Name" value={page.name} disabled={busy} constraint="Enter a name." valid={name => name.trim().length > 0} commit={name => commit({ name: name.trim() })} />
+      {hasPath && <CompactTextField prefix="URL" label="Path" placeholder="/path" value={page.path} disabled={busy} constraint="Start the path with /." valid={path => path.trim().startsWith('/')} commit={path => commit({ path: path.trim() })} />}
+    </>
     {setRequest && <RequestBox request={request ?? null} commit={setRequest} busy={busy} focus={requestFocus} />}
     {behaviour?.pointer && <PropsSection id="props-behaviour" title="Behaviour"><BehaviourNote {...behaviour} /></PropsSection>}
     {hasPath && minWidth < maxWidth && previewWidth && <PropsSection id="boundary-preview" title="Responsive preview">
@@ -80,9 +80,9 @@ export function BoundaryProperties({ page, commit, updateSize, adaptSize, addSiz
         {index === 0
           ? page.sizes.length > 1 && <span className="dock-size-tag">Base</span>
           : <span className="dock-size-name" title={labelForSize(size)}>{labelForSize(size)}</span>}
-        <CompactNumberField prefix="W" label={`Width of ${labelForSize(size)}`} min={1} max={MAX_VIEWPORT_SIDE} unit="px" value={size.width} disabled={busy} valid={width => wholeSize(width, 1, MAX_VIEWPORT_SIDE)}
+        <CompactNumberField prefix="W" label={`Width of ${labelForSize(size)}`} min={1} max={MAX_VIEWPORT_SIDE} unit="px" value={size.width} disabled={busy} constraint={`Enter a whole number from 1 to ${MAX_VIEWPORT_SIDE}.`} valid={width => wholeSize(width, 1, MAX_VIEWPORT_SIDE)}
           commit={width => { const value = Math.round(Number(width)); if (value >= 1 && value <= MAX_VIEWPORT_SIDE) updateSize(size.id, { width: value }); }} />
-        <CompactNumberField prefix="H" label={`Height of ${labelForSize(size)}`} min={1} max={MAX_VIEWPORT_SIDE} unit="px" value={size.height} disabled={busy} valid={height => wholeSize(height, 1, MAX_VIEWPORT_SIDE)}
+        <CompactNumberField prefix="H" label={`Height of ${labelForSize(size)}`} min={1} max={MAX_VIEWPORT_SIDE} unit="px" value={size.height} disabled={busy} constraint={`Enter a whole number from 1 to ${MAX_VIEWPORT_SIDE}.`} valid={height => wholeSize(height, 1, MAX_VIEWPORT_SIDE)}
           commit={height => { const value = Math.round(Number(height)); if (value >= 1 && value <= MAX_VIEWPORT_SIDE) updateSize(size.id, { height: value }); }} />
         <div className="dock-size-tail">
           {!presets && <select className="dock-kind" value={size.kind} disabled={busy} title="Height behaviour" aria-label={`Height behaviour of ${labelForSize(size)}`} onChange={event => updateSize(size.id, { kind: event.target.value as BoundaryKind })}>
@@ -107,8 +107,8 @@ export function BoundaryProperties({ page, commit, updateSize, adaptSize, addSiz
         {customOpen && !presets && <div className="boundary-add-row">{SIZE_PRESETS.map(preset => <button key={preset.preset} type="button" className="dock-action" disabled={busy}
           title={`${preset.width} × ${preset.height}`} onClick={() => { addSize(preset.preset); setCustomOpen(false); }}>Add {preset.label}</button>)}</div>}
         {customOpen && <div className="boundary-custom-row">
-          <CompactNumberField prefix="W" label="Custom width" min={1} max={MAX_VIEWPORT_SIDE} unit="px" value={customWidth} disabled={busy} valid={width => wholeSize(width, 1, MAX_VIEWPORT_SIDE)} commit={setCustomWidth} />
-          <CompactNumberField prefix="H" label="Custom height" min={1} max={MAX_VIEWPORT_SIDE} unit="px" value={customHeight} disabled={busy} valid={height => wholeSize(height, 1, MAX_VIEWPORT_SIDE)} commit={setCustomHeight} />
+          <CompactNumberField prefix="W" label="Custom width" min={1} max={MAX_VIEWPORT_SIDE} unit="px" value={customWidth} disabled={busy} constraint={`Enter a whole number from 1 to ${MAX_VIEWPORT_SIDE}.`} valid={width => wholeSize(width, 1, MAX_VIEWPORT_SIDE)} commit={setCustomWidth} />
+          <CompactNumberField prefix="H" label="Custom height" min={1} max={MAX_VIEWPORT_SIDE} unit="px" value={customHeight} disabled={busy} constraint={`Enter a whole number from 1 to ${MAX_VIEWPORT_SIDE}.`} valid={height => wholeSize(height, 1, MAX_VIEWPORT_SIDE)} commit={setCustomHeight} />
           <button type="button" className="dock-action" aria-label="Add custom size" title="Add custom size" disabled={busy || !customValid} onClick={() => addSize('custom', Math.round(Number(customWidth)), Math.round(Number(customHeight)))}>Add</button>
         </div>}
       </div>
@@ -132,7 +132,7 @@ export function ReferenceProperties({ item, update, remove, busy }: {
         onKeyDown={event => { if (event.key === 'Escape') { event.preventDefault(); flushDraft(); event.currentTarget.blur(); } }} />
     </label>}
     {item.kind.kind === 'link' && <>
-      <PropertyField label="Address" value={item.kind.url} disabled={busy} valid={validHttpUrl} commit={url => update({ url: url.trim() })} />
+      <PropertyField label="Address" value={item.kind.url} disabled={busy} constraint="Enter an http or https address without credentials." valid={validHttpUrl} commit={url => update({ url: url.trim() })} />
       <PropertyField label="Title" value={item.kind.title} disabled={busy} commit={title => update({ title })} />
     </>}
     {item.kind.kind === 'swatch' && <ColourField label="Colour" value={item.kind.color} disabled={busy} optional={false} commit={color => update({ color })} />}
@@ -148,7 +148,7 @@ export function ProjectProperties({ project, rename, setGrid, setGridSettings, b
 }) {
   return <div className="dock-form">
     <PropertyField label="Project" ariaLabel="Project name" maxLength={MAX_NAME_CHARS} value={project.name} disabled={busy}
-      valid={name => name.trim().length > 0} commit={name => rename(name.trim())} />
+      constraint="Enter a name." valid={name => name.trim().length > 0} commit={name => rename(name.trim())} />
     {save && <button type="button" className="dock-action" disabled={busy} onClick={save}>Save project…</button>}
     <div className="dock-checks">
       <label className="check-label"><input type="checkbox" checked={project.showGrid} disabled={busy} onChange={event => setGrid(event.target.checked)} />Dot grid</label>
