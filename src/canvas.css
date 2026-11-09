@@ -62,6 +62,7 @@
   border: 2px dashed var(--accent);
   background: color-mix(in srgb, var(--accent) 10%, transparent);
 }
+.project-canvas .boundary-guide { position: absolute; pointer-events: none; background: var(--accent); }
 .project-canvas .boundary-draft.screen { border-style: solid; }
 /* The minimap is screen chrome above the canvas bed, clear of the status bar and dock. */
 .project-canvas .project-minimap {
