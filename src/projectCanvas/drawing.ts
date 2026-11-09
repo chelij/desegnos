@@ -6,6 +6,7 @@ import type { Element, ElementKind, Project, Rect } from '../types';
 import { hasManySizes } from './sizes';
 import { elementLocalRect, findPageElement, snapPoint } from './elementGeometry';
 import { createElement, createTextElement, forBackground, withPickedColours, elementChildrenOf } from './elementGeometry';
+import { pictureDataUri } from '../pictureFile';
 import { DrawElementDrag, Drag, boxParentAt } from './interactionTypes';
 
 export type PendingText = { element: Element; pageId: string; parentId: string | null; index: number; sizeId: string | null; worldRect: Rect };
@@ -47,15 +48,12 @@ export function createDrawingActions(context: () => DrawingContext) {
   function chooseImage(file: File | undefined) {
     const { setPendingImage } = context();
     if (!file) return;
-    const reader = new FileReader();
-    reader.onload = () => {
-      const uri = String(reader.result);
+    void pictureDataUri(file).then(uri => {
       const image = new Image();
       image.onload = () => setPendingImage({ uri, width: image.naturalWidth || 320, height: image.naturalHeight || 200, name: file.name });
       image.onerror = () => setPendingImage({ uri, width: 320, height: 200, name: file.name });
       image.src = uri;
-    };
-    reader.readAsDataURL(file);
+    });
   }
 
   function insertionPoint(pageId: string, parentId: string | null) {

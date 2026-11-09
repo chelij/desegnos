@@ -36,6 +36,12 @@ fn read_picture(path: &Path) -> Result<Picture, &'static str> {
     if !path.is_file() {
         return Err("Drop a picture file onto an image on the page.");
     }
+    if path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"))
+    {
+        return read_svg(path);
+    }
     let mut file = File::open(path).map_err(|_| "The picture could not be opened.")?;
     let meta = file
         .metadata()
@@ -58,7 +64,7 @@ fn read_picture(path: &Path) -> Result<Picture, &'static str> {
     } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
         "image/webp"
     } else {
-        return Err("Choose a PNG, JPEG, WebP or GIF picture.");
+        return Err("Choose a PNG, JPEG, WebP, GIF or SVG picture.");
     };
     file.read_to_end(&mut bytes)
         .map_err(|_| "The picture could not be read.")?;
@@ -72,6 +78,31 @@ fn read_picture(path: &Path) -> Result<Picture, &'static str> {
         data: STANDARD.encode(bytes),
     })
 }
+/// The editor cleans editor metadata out of the SVG and the core validates it on insert.
+fn read_svg(path: &Path) -> Result<Picture, &'static str> {
+    let file = File::open(path).map_err(|_| "The picture could not be opened.")?;
+    let limit = desegnos_core::limits::MAX_REQUEST_FILE_BYTES;
+    let mut bytes = Vec::new();
+    file.take(limit as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "The picture could not be read.")?;
+    if bytes.len() > limit {
+        return Err("The SVG is too large.");
+    }
+    let text = std::str::from_utf8(&bytes).map_err(|_| "Choose a UTF-8 SVG picture.")?;
+    if !text.trim_start_matches('\u{feff}').trim_start().starts_with('<') {
+        return Err("Choose a PNG, JPEG, WebP, GIF or SVG picture.");
+    }
+    Ok(Picture {
+        name: path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("Picture")
+            .into(),
+        mime: "image/svg+xml",
+        data: STANDARD.encode(bytes),
+    })
+}
 fn read_request_file(path: &Path) -> Result<Picture, &'static str> {
     let name = path
         .file_name()
@@ -82,7 +113,7 @@ fn read_request_file(path: &Path) -> Result<Picture, &'static str> {
         .and_then(|ext| ext.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp") {
+    if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg") {
         return read_picture(path);
     }
     let mime = match ext.as_str() {
@@ -244,6 +275,11 @@ mod tests {
             STANDARD.decode(read_picture(&path).unwrap().data).unwrap(),
             large
         );
+        let svg = root.join("logo.SVG");
+        std::fs::write(&svg, "<svg xmlns=\"http://www.w3.org/2000/svg\"/>").unwrap();
+        assert_eq!(read_request_file(&svg).unwrap().mime, "image/svg+xml");
+        std::fs::write(&svg, "not a picture").unwrap();
+        assert!(read_picture(&svg).is_err());
         std::fs::write(&path, "not a picture").unwrap();
         assert!(read_picture(&path).is_err());
         assert!(read_picture(&root).is_err());

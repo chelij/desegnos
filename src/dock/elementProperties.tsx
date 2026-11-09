@@ -1,4 +1,5 @@
-import { MAX_EDITOR_COORDINATE, MAX_GRID_COLUMNS, MAX_FONT_WEIGHT, TEXT_SIZE_RANGE, IMAGE_MIME_TYPES } from '../generated/limits';
+import { MAX_EDITOR_COORDINATE, MAX_GRID_COLUMNS, MAX_FONT_WEIGHT, TEXT_SIZE_RANGE } from '../generated/limits';
+import { PICTURE_ACCEPT, pictureDataUri } from '../pictureFile';
 import { linkedDefinition } from '../projectCanvas/links';
 import { sizeTarget } from '../projectCanvas/canvasTargets';
 import { sharedElementValues } from '../projectCanvas/sharedElementValues';
@@ -263,9 +264,7 @@ export function ElementProperties({ project, page, sizeId, elements, busy, updat
   }
   function choosePicture(file: File | undefined) {
     if (!file || !single) return;
-    const reader = new FileReader();
-    reader.onload = () => setPictureUri(String(reader.result));
-    reader.readAsDataURL(file);
+    void pictureDataUri(file).then(setPictureUri);
   }
   useEffect(() => {
     if (!pictureUri || !single) return;
@@ -393,7 +392,7 @@ export function ElementProperties({ project, page, sizeId, elements, busy, updat
         {projectPictureUri(project, single.image) && <img className="dock-picture" src={projectPictureUri(project, single.image)!} alt="" />}
         <span className="dock-value">{pictureName(project, single.image)}</span>
         <button type="button" className="dock-action" disabled={busy} onClick={() => picture.current?.click()}>Replace</button>
-        <input ref={picture} type="file" hidden accept={IMAGE_MIME_TYPES.join(',')} onChange={event => { choosePicture(event.target.files?.[0]); event.target.value = ''; }} />
+        <input ref={picture} type="file" hidden accept={PICTURE_ACCEPT} onChange={event => { choosePicture(event.target.files?.[0]); event.target.value = ''; }} />
       </div>}
       {kind === 'embed' && single && <ProjectPageSelect label="Embed page…" project={project} value={single.url} disabled={busy} choose={commitUrl} />}
       {mediaKind && <CompactTextField label="Address" value={url ?? ''} disabled={busy} valid={kind === 'embed' ? validEmbedAddress : validHttpUrl} commit={value => update(elements.map(element => ({ id: element.id, url: value.trim() })))} />}

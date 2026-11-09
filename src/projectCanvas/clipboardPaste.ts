@@ -1,4 +1,5 @@
 import { ELEMENT_DEFAULTS, MAX_PASTED_IMAGE_WIDTH, PASTED_NOTE_WIDTH, PASTED_NOTE_HEIGHT } from '../generated/limits';
+import { pictureDataUri } from '../pictureFile';
 import type { Rect } from '../types';
 import type { Point } from './camera';
 
@@ -43,17 +44,13 @@ export type PastedImage = { uri: string; width: number; height: number; name: st
 
 export function readPastedImage(file: File): Promise<PastedImage | null> {
   return new Promise(resolve => {
-    const reader = new FileReader();
-    reader.onerror = () => resolve(null);
-    reader.onload = () => {
-      const uri = String(reader.result ?? '');
+    pictureDataUri(file).then(uri => {
       if (!uri.startsWith('data:image/')) { resolve(null); return; }
       const name = file.name || 'Pasted image';
       const image = new Image();
       image.onload = () => resolve({ uri, width: image.naturalWidth || ELEMENT_DEFAULTS.image.width, height: image.naturalHeight || ELEMENT_DEFAULTS.image.height, name });
       image.onerror = () => resolve({ uri, width: ELEMENT_DEFAULTS.image.width, height: ELEMENT_DEFAULTS.image.height, name });
       image.src = uri;
-    };
-    reader.readAsDataURL(file);
+    }, () => resolve(null));
   });
 }

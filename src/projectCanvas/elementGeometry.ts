@@ -92,7 +92,7 @@ function defaultStyle(kind: ElementKind): ElementStyle {
   const control = kind === 'input' || kind === 'textarea' || kind === 'select';
   return {
     fill: kind === 'box' || kind === 'ellipse' ? SHAPE_FILL
-      : kind === 'text' || kind === 'line' || kind === 'group' || kind === 'checkbox' || kind === 'radio' || kind === 'link' ? null : kind === 'code' ? '#f5f5f5' : SURFACE_COLOUR,
+      : kind === 'text' || kind === 'line' || kind === 'image' || kind === 'group' || kind === 'checkbox' || kind === 'radio' || kind === 'link' ? null : kind === 'code' ? '#f5f5f5' : SURFACE_COLOUR,
     stroke: { color: kind === 'text' || kind === 'group' ? null : kind === 'line' ? TEXT_COLOUR : BORDER_COLOUR, width: kind === 'line' ? 2 : control ? 1 : kind === 'box' ? 1 : 0 },
     radius: control ? 4 : 0,
     opacity: 1,
