@@ -72,12 +72,12 @@ function OpacityField({ value, disabled, commit }: { value: number | undefined; 
   </div>;
 }
 
-function LongTextField({ label, placeholder, value, commit, rows }: { label: string; placeholder?: string; value: string; commit: (value: string) => void; rows?: number }) {
-  const state = useFieldDraft(value, commit);
-  return <textarea className="props-textarea" value={state.draft} rows={rows ?? 3} maxLength={MAX_PROMPT_CHARS} aria-label={label} placeholder={placeholder ?? label}
+function LongTextField({ label, placeholder, value, commit, rows, valid, constraint }: { label: string; placeholder?: string; value: string; commit: (value: string) => void; rows?: number; valid?: (value: string) => boolean; constraint?: string }) {
+  const state = useFieldDraft(value, commit, valid, undefined, constraint);
+  return <div style={{ position: 'relative' }}><textarea {...state.validation} className="props-textarea" value={state.draft} rows={rows ?? 3} maxLength={MAX_PROMPT_CHARS} aria-label={label} placeholder={placeholder ?? label}
     onChange={event => state.setDraft(event.target.value)}
     onBlur={state.settle}
-    onKeyDown={fieldKeys(state.settle, state.cancel)} />;
+    onKeyDown={fieldKeys(state.settle, state.cancel)} />{state.feedback}</div>;
 }
 
 function CodeField({ language, source, commit }: { language: string; source: string; commit: (source: string) => void }) {
@@ -320,7 +320,7 @@ export function ElementProperties({ project, page, sizeId, elements, busy, updat
         choose={align => commitStyle(style => { style.textStyle.align = align; })} /></div>
       {kind === 'input' && <div className="props-choice"><ChoiceRow label="Input type" value={kindFields(elements[0]).inputType ?? 'text'} choices={inputTypes.map(type => [type, type[0].toUpperCase() + type.slice(1)] as [InputType, string])} disabled={busy}
         choose={input_type => update(elements.map(element => ({ id: element.id, input_type })))} /></div>}
-      {kind === 'select' && <LongTextField label="Options" placeholder="One option per line" rows={5} value={(kindFields(elements[0]).options ?? []).join('\n')}
+      {kind === 'select' && <LongTextField label="Options" valid={value => !!value.trim()} constraint="Enter at least one option." placeholder="One option per line" rows={5} value={(kindFields(elements[0]).options ?? []).join('\n')}
         commit={value => { const options = value.split('\n').map(option => option.trim()).filter(Boolean); if (options.length) update(elements.map(element => ({ id: element.id, options }))); }} />}
       <LongTextField label="Text" placeholder="Text" value={text ?? ''} commit={value => update(elements.map(element => ({ id: element.id, text: value })))} />
     </PropsSection>}
@@ -406,10 +406,10 @@ export function ElementProperties({ project, page, sizeId, elements, busy, updat
         <input ref={picture} type="file" hidden accept={PICTURE_ACCEPT} onChange={event => { choosePicture(event.target.files?.[0]); event.target.value = ''; }} />
       </div>}
       {kind === 'embed' && single && <ProjectPageSelect label="Embed page…" project={project} value={single.url} disabled={busy} choose={commitUrl} />}
-      {mediaKind && <CompactTextField label="Address" value={url ?? ''} disabled={busy} valid={kind === 'embed' ? validEmbedAddress : validHttpUrl} commit={value => update(elements.map(element => ({ id: element.id, url: value.trim() })))} />}
+      {mediaKind && <CompactTextField label="Address" value={url ?? ''} disabled={busy} constraint={kind === 'embed' ? 'Enter an http(s) address or a boundary path starting with /.' : 'Enter an http or https address without credentials.'} valid={kind === 'embed' ? validEmbedAddress : validHttpUrl} commit={value => update(elements.map(element => ({ id: element.id, url: value.trim() })))} />}
     </PropsSection>}
     {codeKind && single && <PropsSection id="props-code" title="Code">
-      <CompactTextField label="Language" value={kindFields(single).language ?? ''} disabled={busy} valid={value => value.trim().length > 0} commit={value => update([{ id: single.id, language: value.trim() }])} />
+      <CompactTextField label="Language" value={kindFields(single).language ?? ''} disabled={busy} constraint="Enter a language." valid={value => value.trim().length > 0} commit={value => update([{ id: single.id, language: value.trim() }])} />
       <CodeField language={kindFields(single).language ?? ''} source={kindFields(single).source ?? ''} commit={source => update([{ id: single.id, source }])} />
     </PropsSection>}
     {visual && <PropsSection id="props-shadow" title="Shadow">
@@ -425,7 +425,7 @@ export function ElementProperties({ project, page, sizeId, elements, busy, updat
         </div>
     </PropsSection>}
     {single && linked && <CompactTextField label="Linked element name" field="linked-name" value={linked.name} disabled={busy}
-      valid={name => name.trim().length > 0} commit={name => update([{ id: single.id, linked_name: name }])} />}
+      constraint="Enter a linked element name." valid={name => name.trim().length > 0} commit={name => update([{ id: single.id, linked_name: name }])} />}
     {(sharedLinkId || canLink || canUnlink || makeLinkable) && <div className="form-actions">
       {sharedLinkId
         ? <><span className="dock-hint" title="These layers share one linked element">Linked · {sharedLinked?.name ?? 'Linked element'}</span>
@@ -438,7 +438,7 @@ export function ElementProperties({ project, page, sizeId, elements, busy, updat
     {hyperlinkKind && single && <PropsSection id="props-link" title="Link">
       <ProjectPageSelect label="Link to…" project={project} value={single.url} disabled={busy} choose={commitUrl} />
       <CompactTextField label="Link address" field="element-link" placeholder="https://example.com or /page" value={single.url ?? ''}
-        disabled={busy} valid={validLink} commit={commitUrl} />
+        disabled={busy} constraint="Enter an http(s) address, a boundary path starting with /, or leave empty." valid={validLink} commit={commitUrl} />
       {single.url && <button type="button" className="dock-action" disabled={busy} onClick={() => commitUrl('')}>Remove link</button>}
     </PropsSection>}
     {single && behaviour && <PropsSection id="props-behaviour" title="Behaviour"><BehaviourNote {...behaviour} /></PropsSection>}

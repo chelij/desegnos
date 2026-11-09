@@ -8,17 +8,18 @@ export function validHttpUrl(value: string): boolean {
   try { const url = new URL(text); return (url.protocol === 'http:' || url.protocol === 'https:') && !!url.hostname && !url.username && !url.password; } catch { return false; }
 }
 
-export function PropertyField({ label, ariaLabel, value, commit, valid, type = 'text', min, max, maxLength, disabled, field }: {
+export function PropertyField({ label, ariaLabel, value, commit, valid, type = 'text', min, max, maxLength, disabled, field, constraint }: {
   label: string; ariaLabel?: string; value: string | number; commit: (value: string) => void;
-  valid?: (draft: string) => boolean;
+  valid?: (draft: string) => boolean; constraint?: string;
   type?: 'text' | 'number'; min?: number; max?: number; maxLength?: number; disabled?: boolean; field?: string;
 }) {
-  const state = useFieldDraft(value, commit, valid);
-  return <label className="dock-field">{label}
-    <input type={type} aria-label={ariaLabel} value={state.draft} disabled={disabled} min={min} max={max} maxLength={maxLength} spellCheck={false} data-field={field}
+  const state = useFieldDraft(value, commit, valid, undefined, constraint);
+  return <label className="dock-field" style={{ position: 'relative' }}>{label}
+    <input {...state.validation} type={type} aria-label={ariaLabel} value={state.draft} disabled={disabled} min={min} max={max} maxLength={maxLength} spellCheck={false} data-field={field}
       onChange={event => state.setDraft(event.target.value)}
       onBlur={state.settle}
       onKeyDown={fieldKeys(state.settle, state.cancel)} />
+    {state.feedback}
   </label>;
 }
 
