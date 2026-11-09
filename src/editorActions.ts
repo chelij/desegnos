@@ -3,7 +3,6 @@ import type { EditorTool } from './EditorTools';
 import type { MenuItem } from './Menus';
 import type { ProjectCanvasHandle } from './ProjectCanvas';
 import type { PanelActions } from './dock/panelState';
-import { playIsActive, type PlayState, idlePlay } from './projectCanvas/play';
 import type { EditorPanel, OpenPanel } from './session/editorPanel';
 import { actionKeys, actionLabel, bindingOf, TOOL_ACTIONS, viewSlot, type ActionId, type ShortcutAction } from './shortcuts';
 import type { CanvasTemplate, WorkspaceView } from './types';
@@ -17,8 +16,6 @@ type Context = {
   showStartPage: boolean;
   current: RefObject<WorkspaceView | null>;
   pending: number;
-  play: PlayState;
-  setPlay: Dispatch<SetStateAction<PlayState>>;
   openPanel: (panel: OpenPanel) => void;
   panel: EditorPanel;
   closePanel: (kind: EditorPanel['kind']) => void;
@@ -36,7 +33,6 @@ type Context = {
   previewSelectedBoundary: () => void;
   adaptSelectedSize: () => void;
   openExportPanel: (restore?: boolean) => void;
-  runExport: (previewPageId?: string | null) => Promise<void>;
   openInBrowser: () => Promise<void>;
   travel: (command: 'undo_project' | 'redo_project') => Promise<void>;
   save: (saveAs?: boolean) => Promise<WorkspaceView | null>;
@@ -72,10 +68,10 @@ export function createEditorActions(context: () => Context) {
     zoomReset: { run: () => canvas()?.zoomTo(1) },
     fitAll: { run: () => canvas()?.fit() },
     fitSelection: { run: () => canvas()?.fitSelection() },
-    play: { run: () => { const { play, setPlay, togglePlay } = context(); if (playIsActive(play)) setPlay(idlePlay); else togglePlay(); } },
+    play: { run: () => context().togglePlay() },
     adaptLayout: { run: () => context().adaptSelectedSize() },
     preview: { run: () => context().previewSelectedBoundary() },
-    export: { run: () => { if (context().panel.kind === 'export') { context().closePanel('export'); return; } context().openExportPanel(); return context().runExport(); } },
+    export: { run: () => { if (context().panel.kind === 'export') { context().closePanel('export'); return; } context().openExportPanel(); } },
     openInBrowser: { run: () => context().openInBrowser() },
     undo: { enabled: () => !!context().current.current?.canUndo, run: () => context().travel('undo_project') },
     redo: { enabled: () => !!context().current.current?.canRedo, run: () => context().travel('redo_project') },

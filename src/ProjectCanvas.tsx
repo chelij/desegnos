@@ -1,3 +1,4 @@
+import { PreviewOverlay } from './projectCanvas/previewOverlay';
 import { PICTURE_ACCEPT } from './pictureFile';
 import { layoutKind } from './projectCanvas/boundaryDefaults';
 import { boundaryVisible } from './projectCanvas/canvasView';
@@ -126,14 +127,7 @@ export const ProjectCanvas = forwardRef<ProjectCanvasHandle, ProjectCanvasProps>
     {linkChoice && <LinkChoiceRow screen={linkChoice.screen} copies={linkChoice.copies} error={linkChoice.error}
       pick={id => linkCopies(linkChoice.copies.map(copy => copy.id), id)}
       cancel={() => { setLinkChoice(null); surface.current?.focus({ preventScroll: true }); }} />}
-    {preview && <div className="preview-overlay" onPointerDown={event => event.stopPropagation()}>
-      <div className="preview-overlay-bar">
-        <span className="preview-overlay-title">Preview</span>
-        {preview.stale ? <><span className="preview-outdated">Preview is out of date</span><button type="button" className="dock-action" onClick={previewRefresh}>Refresh</button></> : null}
-        <button type="button" className="dock-action" onClick={previewClose}>Close (Esc)</button>
-      </div>
-      <iframe className="preview-overlay-frame" title="Preview export" src={preview.url} sandbox="allow-scripts allow-forms allow-popups allow-modals" />
-    </div>}
+    {preview && <PreviewOverlay key={preview.url} preview={preview} close={previewClose} refresh={previewRefresh} />}
     {dropNotice && <Notice key={dropNotice.id} variant={dropNotice.variant} message={dropNotice.message} dismiss={() => setDropNotice(null)} />}
   </div>;
 });

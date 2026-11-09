@@ -140,11 +140,13 @@ export function useEditor({ initialView }: { initialView?: WorkspaceView } = {})
   }
 
   function togglePlay(pageId?: string | null) {
+    if (!pageId && exports.playingPreview) { closePreview(); return; }
+    if (!pageId && playIsActive(play)) { setPlay(idlePlay); return; }
     const projectNow = current.current?.project;
     const target = pageId ?? canvasFocus ?? selectedElementPageId ?? projectNow?.pages[0]?.id ?? null;
     if (!target) { setNotice('Select a boundary to play.'); return; }
     // Behaviours only run as exported code, so starting Play hands this boundary to Preview.
-    if (!playIsActive(play) && projectNow && playShouldPreview(projectNow, target)) { setCanvasFocus(target); exports.previewBoundary(target); return; }
+    if (!playIsActive(play) && projectNow && playShouldPreview(projectNow, target)) { setCanvasFocus(target); exports.previewBoundary(target, true); return; }
     if (preview) closePreview();
     setPlay(current => current.boundary === target ? idlePlay : { ...idlePlay, boundary: target });
     setCanvasFocus(target);
@@ -201,10 +203,10 @@ export function useEditor({ initialView }: { initialView?: WorkspaceView } = {})
   }
 
   const actions = createEditorActions(() => ({
-    run, showStartPage, current, pending, play, setPlay, openPanel, panel, closePanel, setShowPalette, setShowStartPage, setShowAiSettings,
+    run, showStartPage, current, pending, openPanel, panel, closePanel, setShowPalette, setShowStartPage, setShowAiSettings,
     newUntitled, open, clearInsertKind: tool.clearInsertKind, bumpInsertSignal: tool.bumpInsertSignal, chooseTool: tool.chooseTool,
     panelActions, canvasRef, togglePlay, previewSelectedBoundary: exports.previewBoundary,
-    openExportPanel: exports.openPanel, runExport: exports.run, openInBrowser: exports.openInBrowser,
+    openExportPanel: exports.openPanel, openInBrowser: exports.openInBrowser,
     travel, save, saveCopy, closeProject, checkForUpdates, checkingForUpdates: updateState.kind === 'checking' || updateState.kind === 'installing',
     hasRecoveries: !!view?.recoveries.length,
     adaptSelectedSize: () => {
