@@ -554,7 +554,9 @@ fn declarations(element: &Element, parent: &ElementLayout, fonts: &mut Fonts) ->
     css.defaults = common_declarations(fonts);
     css.reset(
         "overflow",
-        if crate::element_style::clips_content(&element.kind) {
+        if !matches!(element.kind, ElementKind::Text)
+            && crate::element_style::clips_content(&element.kind)
+        {
             "hidden"
         } else {
             "visible"
@@ -576,7 +578,15 @@ fn declarations(element: &Element, parent: &ElementLayout, fonts: &mut Fonts) ->
     }
     css.set("width", width);
     css.set("height", height);
-    let sizing = &style.sizing;
+    // Text measurements are layout hints; browser glyph metrics must not clip a line.
+    // Keep Fill widths, but let other text widths hug content within the parent.
+    let mut sizing = style.sizing.clone();
+    if matches!(element.kind, ElementKind::Text) {
+        if sizing.width == crate::elements::SizingMode::Fixed {
+            sizing.width = crate::elements::SizingMode::Fit;
+        }
+        sizing.height = crate::elements::SizingMode::Fit;
+    }
     let main_fill = match parent {
         ElementLayout::Stack {
             direction: StackDirection::Row,
@@ -1926,6 +1936,61 @@ mod tests {
     }
 
     #[test]
+    fn linked_size_text_css_never_clips_to_measured_boxes() {
+        let mut project = dense_project(0);
+        let mut text = element(ElementKind::Text);
+        text.text = "Welcome to Nightfall".into();
+        text.style.sizing.width = crate::elements::SizingMode::Fit;
+        text.style.sizing.height = crate::elements::SizingMode::Fit;
+        for size in project.pages[0].sizes.iter().skip(1) {
+            let mut style = text.style.clone();
+            // Automatic adaptation persists fixed measurements in narrower sizes.
+            style.sizing.width = crate::elements::SizingMode::Fixed;
+            style.sizing.height = crate::elements::SizingMode::Fixed;
+            text.overrides.insert(
+                size.id,
+                ElementOverride {
+                    rect: Some(Rect {
+                        x: 20.0,
+                        y: 40.0,
+                        width: 185.0,
+                        height: 29.0,
+                    }),
+                    style: Some(style),
+                    automatic: true,
+                    ..Default::default()
+                },
+            );
+        }
+        project.pages[0].elements = vec![text.clone()];
+        for size in &project.pages[0].sizes {
+            let resolved = crate::elements::resolve_for_size(&project, &project.pages[0], size.id);
+            let css =
+                declarations(&resolved[0], &ElementLayout::Free, &mut Fonts::default()).block();
+            assert!(css.contains("width:max-content;height:auto;"), "{css}");
+            assert!(!css.contains("overflow:hidden;"), "{css}");
+            assert!(!css.contains("height:calc("), "{css}");
+        }
+        let bundle = direct_export_bundle(&project, &[]).unwrap();
+        let css = std::str::from_utf8(&bundle.files["index.css"]).unwrap();
+        let selector = format!(".{}{{", class(text.id));
+        for rule in css.lines().filter(|line| line.starts_with(&selector)) {
+            assert!(!rule.contains("overflow:hidden;"), "{rule}");
+            assert!(!rule.contains("height:calc("), "{rule}");
+        }
+        assert!(rule_of(css, text.id).contains("width:max-content;height:auto;"));
+
+        // Controls still use their intentional fixed boxes.
+        text.kind = ElementKind::Button;
+        text.style.sizing.width = crate::elements::SizingMode::Fixed;
+        text.style.sizing.height = crate::elements::SizingMode::Fixed;
+        let css = declarations(&text, &ElementLayout::Free, &mut Fonts::default()).block();
+        assert!(css.contains(&format!("width:{};", length(text.rect.width))));
+        assert!(css.contains(&format!("height:{};", length(text.rect.height))));
+        assert!(css.contains("overflow:hidden;"));
+    }
+
+    #[test]
     fn fit_text_css_caps_width_at_the_container_edge() {
         let mut element = crate::element_edit::empty_element(
             ElementKind::Text,
@@ -1974,8 +2039,12 @@ mod tests {
         );
         element.style.sizing.width = crate::elements::SizingMode::Fixed;
         let css = declarations(&element, &ElementLayout::Free, &mut fonts).block();
-        assert!(css.contains(&format!("width:{};", length(800.0))));
-        assert!(css.contains(&format!("max-width:{};", length(200.0))));
+        assert!(css.contains("width:max-content;"));
+        assert!(css.contains(&format!(
+            "max-width:min({}, max(0px, calc(100% - {})));",
+            length(200.0),
+            length(104.0)
+        )));
     }
 
     #[test]

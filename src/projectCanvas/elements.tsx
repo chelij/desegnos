@@ -31,9 +31,9 @@ function textStyle(element: Element): CSSProperties {
 
 /**
  * The rendering contract, canvas half: a layer clips its own content to its box unless it is a
- * box, group or line, which let content overflow. The renderer in desegnos-core does the same.
+ * box, group, line or plain text. Plain text uses content sizing, matching the web export.
  */
-const clipsContent = (kind: ElementKind) => kind !== 'box' && kind !== 'group' && kind !== 'line';
+const clipsContent = (kind: ElementKind) => kind !== 'box' && kind !== 'group' && kind !== 'line' && kind !== 'text';
 
 /**
  * Blur is a CSS blur radius, so the shadow's Gaussian standard deviation is half of it, which is
@@ -48,7 +48,10 @@ export function wrapperStyle(element: Element, flow: boolean, rect: Rect, parent
   const line = element.kind === 'line';
   const plain = element.kind === 'group';
   const autoText = (element.kind === 'text' || element.kind === 'button' || element.kind === 'link') && rect.width === 0;
-  const sizing = style.sizing;
+  // Keep measured text boxes from clipping when the browser's glyph metrics differ.
+  const sizing = element.kind === 'text'
+    ? { ...style.sizing, width: style.sizing?.width === 'fill' ? 'fill' : 'fit', height: 'fit' }
+    : style.sizing;
   const fitText = sizing?.width === 'fit' && isTextKind(element.kind);
   const availableWidth = flow ? '100%' : `max(0px, calc(100% - ${rect.x}px))`;
   const row = parentLayout?.kind === 'stack' && parentLayout.direction === 'row';
