@@ -470,3 +470,7 @@
 .boundary-preview-heading .dock-action { width: auto; }
 .boundary-preview-range { flex: none; width: calc(100% - 12px); margin: 0 6px; }
 .editor-shell.presenting .app-bar, .editor-shell.presenting .tool-strip, .editor-shell.presenting .editor-dock, .editor-shell.presenting .status-bar, .editor-shell.presenting .show-panels { display: none; }
+
+/* Property errors stay anchored to their field without shifting the dock. */
+input[aria-invalid="true"], .props-num:has(input[aria-invalid="true"]) { outline: 1px solid var(--danger); outline-offset: 1px; }
+.property-constraint { position: absolute; top: calc(100% + 4px); left: 0; z-index: 30; width: max-content; max-width: min(220px, 100%); padding: 4px 8px; border: 1px solid var(--danger); border-radius: var(--radius-sm); background: var(--surface-raised); color: var(--text); font-size: var(--text-xs); line-height: 1.4; white-space: normal; pointer-events: none; }

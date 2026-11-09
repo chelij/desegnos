@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react';
+import { useEffect, useId, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react';
 import { resolveNumberField, roundNumber } from './numberExpression';
 
 /** Display numbers rounded to at most two decimals; the full value survives untouched until edited. */
@@ -7,25 +7,41 @@ function shownNumber(value: number): string {
 }
 
 /** A field commits on Enter or blur and Escape puts the old value back. `resolve` turns the raw
- * draft (an expression, typed units) into the value to commit; returning null reverts. */
-export function useFieldDraft(value: string | number, commit: (value: string) => void, valid?: (draft: string) => boolean, resolve?: (draft: string) => string | null) {
+ * draft (an expression, typed units) into the value to commit; returning null keeps the draft invalid. */
+export function useFieldDraft(value: string | number, commit: (value: string) => void, valid?: (draft: string) => boolean, resolve?: (draft: string) => string | null, constraint = 'Enter a valid value.') {
   const [draft, setDraft] = useState(String(value));
   const cancelled = useRef(false);
-  useEffect(() => { setDraft(String(value)); }, [value]);
+  const [invalid, setInvalid] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+  const [showConstraint, setShowConstraint] = useState(false);
+  const errorId = useId();
+  useEffect(() => { setDraft(String(value)); setInvalid(false); setShowConstraint(false); }, [value]);
+  useEffect(() => {
+    if (!attempt) return;
+    setShowConstraint(true);
+    const timer = setTimeout(() => setShowConstraint(false), 2500);
+    return () => clearTimeout(timer);
+  }, [attempt]);
+  function changeDraft(next: string) { setDraft(next); setInvalid(false); setShowConstraint(false); }
   function settle() {
     if (cancelled.current) { cancelled.current = false; setDraft(String(value)); return; }
     // An unchanged draft never commits, so an inherited value outside a field's range stays as it is.
     if (draft === String(value)) return;
     const resolved = resolve ? resolve(draft) : draft;
-    if (resolved === null) { setDraft(String(value)); return; }
+    if (resolved === null || (valid && !valid(resolved))) {
+      setInvalid(true); setAttempt(attempt => attempt + 1); return;
+    }
+    setInvalid(false); setShowConstraint(false);
     if (resolved === String(value)) { if (resolved !== draft) setDraft(resolved); return; }
-    // Show the result the field will keep, including any clamping, before the edit is committed.
+    // Show the resolved expression before the edit is committed.
     if (resolved !== draft) setDraft(resolved);
-    if (!valid || valid(resolved)) commit(resolved); else setDraft(String(value));
+    commit(resolved);
   }
   return {
-    draft, setDraft, settle,
-    cancel: () => { cancelled.current = true; setDraft(String(value)); },
+    draft, setDraft: changeDraft, settle,
+    validation: { 'aria-invalid': invalid || undefined, 'aria-describedby': invalid && showConstraint ? errorId : undefined },
+    feedback: invalid && showConstraint ? <span id={errorId} className="property-constraint" role="alert">{constraint}</span> : null,
+    cancel: () => { cancelled.current = true; changeDraft(String(value)); },
   };
 }
 
@@ -40,18 +56,18 @@ export function fieldKeys(settle: () => void, cancel: () => void) {
 }
 
 /** A compact text input with no visible label; the placeholder names the field. */
-export function CompactTextField({ label, placeholder, value, commit, valid, disabled, field, prefix }: {
+export function CompactTextField({ label, placeholder, value, commit, valid, disabled, field, prefix, constraint }: {
   label: string; placeholder?: string; value: string; commit: (value: string) => void;
-  valid?: (draft: string) => boolean; disabled?: boolean; field?: string; prefix?: ReactNode;
+  valid?: (draft: string) => boolean; disabled?: boolean; field?: string; prefix?: ReactNode; constraint?: string;
 }) {
-  const state = useFieldDraft(value, commit, valid);
+  const state = useFieldDraft(value, commit, valid, undefined, constraint);
   const input = <input className={prefix ? undefined : 'props-input'} type="text" aria-label={label} placeholder={placeholder ?? label}
-    data-field={field} spellCheck={false} value={state.draft} disabled={disabled}
+    {...state.validation} data-field={field} spellCheck={false} value={state.draft} disabled={disabled}
     onChange={event => state.setDraft(event.target.value)} onBlur={state.settle}
     onKeyDown={fieldKeys(state.settle, state.cancel)} />;
-  if (!prefix) return input;
-  return <label className="props-num" title={label}>
-    <span className="props-num-prefix" aria-hidden="true">{prefix}</span>{input}
+  if (!prefix) return <div style={{ position: 'relative', minWidth: 0 }}>{input}{state.feedback}</div>;
+  return <label className="props-num" title={label} style={{ position: 'relative' }}>
+    <span className="props-num-prefix" aria-hidden="true">{prefix}</span>{input}{state.feedback}
   </label>;
 }
 
@@ -65,25 +81,30 @@ type Drag = { start: number; origin: number; value: number; moved: boolean };
  *
  * Typing also accepts arithmetic (`120*2`, `(10+5)*2`, `100/3`) and relative entries
  * (`+16`, `*2`, `/2`; subtraction is `+-8` because a leading `-` is an absolute number).
- * Units typed by habit (`24px`, `50%`) are ignored, results are clamped and rounded to two
- * decimals, and invalid input reverts without committing.
+ * Units typed by habit (`24px`, `50%`) are ignored, results are rounded to two
+ * decimals, and invalid input stays editable without committing.
  */
-export function CompactNumberField({ prefix, label, value, commit, valid, min, max, disabled, unit, field, optional, normalise, placeholder }: {
+export function CompactNumberField({ prefix, label, value, commit, valid, min, max, disabled, unit, field, optional, normalise, placeholder, constraint }: {
   prefix: ReactNode; label: string; value: string | number; commit: (value: string) => void;
   valid?: (draft: string) => boolean; min?: number; max?: number; disabled?: boolean; unit?: string; field?: string;
   /** Shown when the field has no single value, as "Mixed" does for a multi-selection. */
   placeholder?: string;
-  /** Optional fields may be cleared with an empty draft; every other field reverts. */
+  constraint?: string;
+  /** Optional fields may be cleared with an empty draft. */
   optional?: boolean;
-  /** Wrap a clamped result, for values such as an angle that has a natural range. */
+  /** Wrap a resolved result, for values such as an angle that has a natural range. */
   normalise?: (value: number) => number;
 }) {
   const formatted = typeof value === 'number' ? shownNumber(value) : value;
-  const state = useFieldDraft(formatted, commit, valid, draft => {
+  const state = useFieldDraft(formatted, commit, draft => {
+    if (!draft.trim()) return !!optional;
+    const number = Number(draft);
+    return Number.isFinite(number) && (min === undefined || number >= min) && (max === undefined || number <= max) && (!valid || valid(draft));
+  }, draft => {
     if (!draft.trim()) return optional ? '' : null;
-    const resolved = resolveNumberField(draft, formatted, min, max);
+    const resolved = resolveNumberField(draft, formatted);
     return resolved === null || !normalise ? resolved : String(roundNumber(normalise(Number(resolved))));
-  });
+  }, constraint ?? `Enter a number${min !== undefined && max !== undefined ? ` from ${min} to ${max}` : min !== undefined ? ` ≥ ${min}` : max !== undefined ? ` ≤ ${max}` : ''}.`);
   const input = useRef<HTMLInputElement>(null);
   const drag = useRef<Drag | null>(null);
   const [scrubbed, setScrubbed] = useState<string | null>(null);
@@ -124,14 +145,15 @@ export function CompactNumberField({ prefix, label, value, commit, valid, min, m
     setScrubbed(null);
   }
 
-  return <label className="props-num" title={label}>
+  return <label className="props-num" title={label} style={{ position: 'relative' }}>
     <span className="props-num-prefix is-scrubby" aria-hidden="true" data-scrub={label}
       onPointerDown={beginScrub} onPointerMove={scrub} onPointerUp={endScrub} onPointerCancel={cancelScrub}>{prefix}</span>
     <input ref={input} type="text" inputMode="decimal" aria-label={label} value={scrubbed ?? state.draft} placeholder={placeholder}
-      spellCheck={false} autoComplete="off" disabled={disabled} data-field={field}
+      {...state.validation} spellCheck={false} autoComplete="off" disabled={disabled} data-field={field}
       style={{ fontVariantNumeric: 'tabular-nums' }}
       onChange={event => state.setDraft(event.target.value)}
       onBlur={state.settle} onKeyDown={fieldKeys(state.settle, state.cancel)} />
+    {state.feedback}
     {unit && <span className="props-num-unit" aria-hidden="true">{unit}</span>}
   </label>;
 }
