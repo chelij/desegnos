@@ -86,8 +86,7 @@ function CodeField({ language, source, commit }: { language: string; source: str
   const tab = language === 'css' ? 'css' : language === 'html' ? 'html' : 'javascript';
   return <div className="dock-code">
     <CodeEditor key={tab} language={tab} label="Code block" text={text} projection={projection} hiddenMetadata={false} readOnly={false} active
-      marks={[]} query="" focusLine={null} change={value => setText(value)} cursor={() => {}} flush={() => { if (text !== source) commit(text); }}
-      saveProject={() => {}} find={() => {}} />
+      marks={[]} query="" focusLine={null} change={value => setText(value)} cursor={() => {}} flush={() => { if (text !== source) commit(text); }} />
   </div>;
 }
 
