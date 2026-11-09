@@ -166,8 +166,23 @@ try {
       element.style.sizing.maxWidth = 200;
       assert.equal(wrapperStyle(element, false, element.rect).maxWidth, 'min(200px, max(0px, calc(100% - 104px)))');
       element.style.sizing.width = 'fixed';
-      assert.equal(wrapperStyle(element, false, element.rect).width, 800);
-      assert.equal(wrapperStyle(element, false, element.rect).maxWidth, 200);
+      assert.equal(wrapperStyle(element, false, element.rect).width, kind === 'text' ? 'max-content' : 800);
+      assert.equal(wrapperStyle(element, false, element.rect).maxWidth, kind === 'text' ? 'min(200px, max(0px, calc(100% - 104px)))' : 200);
+    }
+  });
+
+  await test('plain text grows beyond measured heights in free and flow layouts', () => {
+    for (const flow of [false, true]) {
+      const element = makeElement('heading', { kind: 'text', rect: { x: 20, y: 0, width: 185, height: 29 } });
+      const style = wrapperStyle(element, flow, element.rect);
+      assert.equal(style.width, 'max-content');
+      assert.equal(style.height, 'auto');
+      assert.equal(style.overflow, undefined);
+      element.style.sizing = { width: 'fill', height: 'fixed' };
+      assert.equal(wrapperStyle(element, flow, element.rect).width, flow ? '100%' : 'calc(100% - 20px)');
+      element.kind = 'button';
+      assert.equal(wrapperStyle(element, flow, element.rect).height, 29);
+      assert.equal(wrapperStyle(element, flow, element.rect).overflow, 'hidden');
     }
   });
 
