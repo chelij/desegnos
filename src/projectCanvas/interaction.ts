@@ -15,7 +15,6 @@ import { shownReference } from './reference';
 import { type ScreenRect } from './surface';
 import { elementLocalRect, isTextKind } from './elementGeometry';
 import { playIsActive } from './play';
-import { behaviourFor, behaviourPointer } from './behaviours';
 import { elementTree, axisLockedDelta, drawRectWithKeys, rectFromPoints, resizedRectWithKeys, snappedLineEnd, snapPoint } from './elementGeometry';
 import { findElementIn } from './elementFacts';
 import {
@@ -96,7 +95,7 @@ export type InteractionContext = {
   selectTargets: (targets: { pageId: string; elementId: string; sizeId?: string | null; }[]) => void;
   endpointAt: (point: Point) => { endpoint: PointerSource | PointerTarget; rect: Rect; } | null;
   addPointer: (pointer: Pointer) => Promise<void>;
-  focusBehaviour: (source: PointerSource) => void;
+  focusRequest: (source: PointerSource) => void;
   createdPointer: import("react").RefObject<string | null>;
   setArmedPointer: import("react").Dispatch<import("react").SetStateAction<{ pointerId: string; end: 'from' | 'to'; } | null>>;
   selectPointer: (pointerId: string, additive?: boolean) => void;
@@ -562,13 +561,7 @@ export function createCanvasInteraction(context: () => InteractionContext) {
       const hit = endpointAt(lastPointer.current ?? active.current);
       if (!hit) return;
       if (samePointerEndpoint(active.source, hit.endpoint)) {
-        // Dropping a pointer back on its own layer or boundary describes that layer's behaviour.
-        const { project, addPointer, focusBehaviour, busy } = context();
-        const source = active.source;
-        const focus = () => focusBehaviour(source);
-        if (behaviourFor(project, source)) { focus(); return; }
-        busy.current = true;
-        void addPointer(behaviourPointer(source, '')).then(focus).finally(() => { busy.current = false; });
+        context().focusRequest(active.source);
         return;
       }
       const pointer: Pointer = { id: crypto.randomUUID(), from: active.source, to: hit.endpoint as PointerTarget, comment: '', kind: 'reference', wiring: null };

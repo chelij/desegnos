@@ -359,6 +359,108 @@ fn a_raw_newline_inside_a_comment_reply_string_is_repaired() {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn preview_behaviour_cache_wires_pointers_and_is_reused_without_ai() {
+    let (mut project, pointer_id) = webpage_project();
+    // A self-targeting change is the behaviour Generate applied.
+    let source = project.pointers[0].from.clone();
+    project.pointers[0].to = match source {
+        PointerSource::Element {
+            page_id,
+            element_id,
+            size_id,
+        } => PointerTarget::Element {
+            page_id,
+            element_id,
+            size_id,
+        },
+        PointerSource::Boundary { page_id, size_id } => {
+            PointerTarget::Boundary { page_id, size_id }
+        }
+    };
+    let plan = plan_export(&project, &[project.home_page_id], Uuid::new_v4()).unwrap();
+    let bundle =
+        desegnos_core::ai_export_bundle(&project, &plan, &reply(&plan, pointer_id)).unwrap();
+    let mut session = Session::new(project).unwrap();
+    let record = ExportRecord {
+        id: Uuid::new_v4(),
+        project_id: session.project().id,
+        version: 0,
+        destination: String::new(),
+        exported_at: "2026-11-09T00:00:00Z".into(),
+        pages: Vec::new(),
+        pointers: bundle.pointers.clone(),
+        behaviours: bundle.behaviours.clone(),
+    };
+    record.validate().unwrap();
+    let history = session.history().position;
+    session.record_behaviours(record.clone()).unwrap();
+    assert!(
+        session
+            .project()
+            .last_export
+            .as_ref()
+            .unwrap()
+            .destination
+            .is_empty()
+    );
+    // A cache has no output files to compare, even if a caller supplies unrelated fingerprints.
+    let unrelated = BTreeMap::from([(pointer_id, "f".repeat(64))]);
+    assert_eq!(
+        session
+            .project()
+            .pointer_states_with_fingerprints(&unrelated)[0]
+            .state,
+        desegnos_core::PointerState::Wired
+    );
+    assert_eq!(session.history().position, history);
+    assert_eq!(
+        session.project().pointer_states()[0].state,
+        desegnos_core::PointerState::Wired
+    );
+    assert!(session.project().pointers[0].wiring.is_some());
+    assert_eq!(
+        session.project().last_export.as_ref().unwrap().behaviours,
+        bundle.behaviours
+    );
+    assert_eq!(
+        plan_export(session.project(), &[], Uuid::new_v4())
+            .unwrap()
+            .request_count,
+        0
+    );
+    let revision = session.project().revision;
+    session.record_behaviours(record.clone()).unwrap();
+    assert_eq!(
+        session.project().revision,
+        revision,
+        "repeated acceptance is a no-op"
+    );
+
+    let mut exported = record.clone();
+    exported.destination = "/tmp/desegnos-real-export".into();
+    exported.version = 4;
+    exported.pages = bundle.pages.clone();
+    let mut missing_folder = exported.clone();
+    missing_folder.destination.clear();
+    assert!(
+        missing_folder.validate().is_err(),
+        "real exports still require an absolute folder"
+    );
+    session.record_export(exported).unwrap();
+    assert_eq!(
+        session
+            .project()
+            .pointer_states_with_fingerprints(&unrelated)[0]
+            .state,
+        desegnos_core::PointerState::CodeChanged
+    );
+    session.record_behaviours(record).unwrap();
+    let last = session.project().last_export.as_ref().unwrap();
+    assert_eq!(last.destination, "/tmp/desegnos-real-export");
+    assert_eq!(last.version, 4);
+}
+
+#[test]
 fn recording_an_export_does_not_add_an_undo_step_and_survives_undo() {
     let (project, pointer_id) = webpage_project();
     let page = project.home_page_id;

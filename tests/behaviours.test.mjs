@@ -5,7 +5,7 @@ import { compileModules } from './typescript.mjs';
 const modules = await compileModules(['src/projectCanvas/behaviours.ts']);
 try {
   const {
-    isBehaviour, behaviourFor, behaviourCommand, behaviourStateLabel, playShouldPreview,
+    isBehaviour, behaviourFor, behaviourStateLabel, playShouldPreview,
   } = await modules.load('projectCanvas/behaviours.js');
 
   const page = (id = 'home', output = 'webpage') => ({ id, output });
@@ -49,31 +49,11 @@ try {
     assert.equal(behaviourFor(project([]), boundarySource()), null);
   });
 
-  await test('typing, changing and clearing a behaviour is one add, update or remove', () => {
-    assert.equal(behaviourCommand(null, elementSource(), '   '), null);
-    const added = behaviourCommand(null, elementSource(), '  Follows the mouse  ');
-    assert.equal(added.type, 'add_pointer');
-    assert.equal(added.pointer.kind, 'change');
-    assert.equal(added.pointer.comment, 'Follows the mouse');
-    assert.deepEqual(added.pointer.from, elementSource());
-    assert.deepEqual(added.pointer.to, elementSource());
-    assert.equal(added.pointer.wiring, null);
-    assert.equal(typeof added.pointer.id, 'string');
-    assert.ok(added.pointer.id.length > 0);
-
-    assert.equal(behaviourCommand(pointer(), boundarySource(), 'Rotates to point at the mouse'), null);
-    const updated = behaviourCommand(pointer(), elementSource(), 'Fades in on scroll');
-    assert.deepEqual(updated, { type: 'update_pointer', pointer_id: 'behaviour', comment: 'Fades in on scroll' });
-    const removed = behaviourCommand(pointer(), elementSource(), '');
-    assert.deepEqual(removed, { type: 'remove_pointers', ids: ['behaviour'] });
-    assert.equal(behaviourCommand(null, elementSource(), ''), null);
-  });
-
-  await test('the dock says Built or Runs after Preview or Export and nothing for clashes', () => {
+  await test('the dock says Built or Not built yet and nothing for clashes', () => {
     assert.equal(behaviourStateLabel('wired'), 'Built');
-    assert.equal(behaviourStateLabel('needsExporting'), 'Runs after Preview or Export');
-    assert.equal(behaviourStateLabel('needsGenerating'), 'Runs after Preview or Export');
-    assert.equal(behaviourStateLabel('unwired'), 'Runs after Preview or Export');
+    assert.equal(behaviourStateLabel('needsExporting'), 'Not built yet');
+    assert.equal(behaviourStateLabel('needsGenerating'), 'Not built yet');
+    assert.equal(behaviourStateLabel('unwired'), 'Not built yet');
     for (const clash of ['codeChanged', 'contradicts', 'broken']) assert.equal(behaviourStateLabel(clash), '');
   });
 

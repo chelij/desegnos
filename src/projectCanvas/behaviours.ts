@@ -1,4 +1,4 @@
-import type { Command, Pointer, PointerSource, PointerStateKind, Project, Rect } from '../types';
+import type { Pointer, PointerSource, PointerStateKind, Project, Rect } from '../types';
 import { pointerEndpointRect, type PointerWorld } from './pointerGeometry';
 
 /** The two ends of a behaviour pointer are the same layer or boundary. */
@@ -18,30 +18,6 @@ export function isBehaviour(pointer: Pointer): boolean {
 /** The behaviour pointer that belongs to one layer or boundary, or null when it has none. */
 export function behaviourFor(project: Project, source: PointerSource): Pointer | null {
   return project.pointers.find(pointer => isBehaviour(pointer) && sameEndpoints(pointer.from, source)) ?? null;
-}
-
-/** One source's behaviour key, so the canvas, the dock and the pointer tool agree on identity. */
-export function behaviourSourceKey(source: PointerSource): string {
-  return source.kind === 'element' ? `element:${source.pageId}:${source.elementId}` : `boundary:${source.pageId}`;
-}
-
-function copySource(source: PointerSource): PointerSource {
-  return source.kind === 'element'
-    ? { kind: 'element', pageId: source.pageId, elementId: source.elementId, sizeId: source.sizeId ?? null }
-    : { kind: 'boundary', pageId: source.pageId, sizeId: source.sizeId ?? null };
-}
-
-/** A new behaviour pointer, created the way the Pointer tool creates its pointers. */
-export function behaviourPointer(source: PointerSource, comment: string): Pointer {
-  return { id: crypto.randomUUID(), from: copySource(source), to: copySource(source), comment, kind: 'change', wiring: null };
-}
-
-/** Typing, changing or clearing a behaviour as one edit: add, update or remove. */
-export function behaviourCommand(existing: Pointer | null, source: PointerSource, comment: string): Command | null {
-  const text = comment.trim();
-  if (!text) return existing ? { type: 'remove_pointers', ids: [existing.id] } : null;
-  if (!existing) return { type: 'add_pointer', pointer: behaviourPointer(source, text) };
-  return existing.comment === text ? null : { type: 'update_pointer', pointer_id: existing.id, comment: text };
 }
 
 /** Behaviour pointers draw as badges on their own layer or boundary, never as a line. */
@@ -67,7 +43,7 @@ export function behaviourLayerKeys(pointers: Pointer[]): Set<string> {
 /** The words the dock shows beside a behaviour, using the pointer's own state. */
 export function behaviourStateLabel(state: PointerStateKind): string {
   if (state === 'wired') return 'Built';
-  if (state === 'unwired' || state === 'needsGenerating' || state === 'needsExporting') return 'Runs after Preview or Export';
+  if (state === 'unwired' || state === 'needsGenerating' || state === 'needsExporting') return 'Not built yet';
   return '';
 }
 

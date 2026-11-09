@@ -1,5 +1,6 @@
+import { RequestBox, type RequestData } from './RequestBox';
 import { TEMPLATE_DEFAULTS } from '../generated/limits';
-import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { useState, type FormEvent } from 'react';
 import { Icon } from '../icons';
 import { CompactNumberField, CompactTextField } from '../CompactField';
 import { useDraftText } from '../DraftText';
@@ -19,7 +20,7 @@ function wholeSize(draft: string, min: number, max: number) {
   return Number.isInteger(value) && value >= min && value <= max;
 }
 
-export function BoundaryProperties({ page, commit, updateSize, adaptSize, addSize, removeSize, remove, busy, selectSize, selectedSizeId, widthPreview, previewWidth, behaviour }: {
+export function BoundaryProperties({ page, commit, updateSize, adaptSize, addSize, removeSize, remove, busy, selectSize, selectedSizeId, widthPreview, previewWidth, behaviour, request, setRequest, requestFocus }: {
   page: Page;
   selectSize: (sizeId: string) => void;
   selectedSizeId?: string | null;
@@ -33,6 +34,9 @@ export function BoundaryProperties({ page, commit, updateSize, adaptSize, addSiz
   remove: () => void;
   busy: boolean;
   behaviour?: BehaviourProperty;
+  request?: PendingRequest | null;
+  setRequest?: (data: RequestData) => void;
+  requestFocus?: number | null;
 }) {
   // People make slides, pages and images; 'boundary' is the app's word, not theirs.
   const kindWord = page.output === 'slide' ? 'Slide' : page.output === 'image' ? 'Image' : 'Page';
@@ -58,7 +62,8 @@ export function BoundaryProperties({ page, commit, updateSize, adaptSize, addSiz
       <CompactTextField label="Name" placeholder="Name" value={page.name} disabled={busy} valid={name => name.trim().length > 0} commit={name => commit({ name: name.trim() })} />
       {hasPath && <CompactTextField prefix="URL" label="Path" placeholder="/path" value={page.path} disabled={busy} valid={path => path.trim().startsWith('/')} commit={path => commit({ path: path.trim() })} />}
     </PropsSection>
-    {behaviour && <PropsSection id="props-behaviour" title="Behaviour"><BehaviourField {...behaviour} /></PropsSection>}
+    {setRequest && <RequestBox request={request ?? null} commit={setRequest} busy={busy} focus={requestFocus} />}
+    {behaviour?.pointer && <PropsSection id="props-behaviour" title="Behaviour"><BehaviourNote {...behaviour} /></PropsSection>}
     {hasPath && minWidth < maxWidth && previewWidth && <PropsSection id="boundary-preview" title="Responsive preview">
       <div className="boundary-preview-heading"><label htmlFor={`preview-width-${selectedSize.id}`}>Width</label><output htmlFor={`preview-width-${selectedSize.id}`}>{shownWidth} px</output>{previewing && <button type="button" className="dock-action" onClick={() => previewWidth(null)}>Reset</button>}</div>
       <input id={`preview-width-${selectedSize.id}`} className="props-range boundary-preview-range" type="range" aria-label="Preview width" min={minWidth} max={maxWidth} step={1} value={shownWidth} disabled={busy}
@@ -233,7 +238,6 @@ export type PointerClashActions = {
 
 export type BehaviourProperty = {
   project: Project; pointer: Pointer | null; state: PointerStateView | null;
-  commit: (comment: string) => void; focusToken: number | null;
   busy: boolean; aiConnected: boolean; actions?: PointerClashActions;
 };
 
@@ -265,29 +269,11 @@ function PointerClashNote({ pointer, project, state, busy, aiConnected, actions 
   return null;
 }
 
-export function BehaviourField({ project, pointer, state, commit, focusToken, busy, aiConnected, actions }: BehaviourProperty) {
-  const saved = pointer?.comment ?? '';
-  const [draft, setDraft] = useState(saved);
-  const field = useRef<HTMLTextAreaElement>(null);
-  useEffect(() => { setDraft(saved); }, [saved, pointer?.id]);
-  useEffect(() => { if (focusToken !== null) field.current?.focus({ preventScroll: true }); }, [focusToken]);
-  function save() {
-    const text = draft.trim();
-    if (text === saved.trim()) { setDraft(saved); return; }
-    commit(text);
-  }
+export function BehaviourNote({ project, pointer, state, busy, aiConnected, actions }: BehaviourProperty) {
+  if (!pointer) return null;
   const clash = !!pointer && (pointerBroken(pointer, project) || state?.state === 'codeChanged' || state?.state === 'contradicts');
   return <>
-    <label className="dock-field">
-      <textarea ref={field} data-behaviour-field aria-label="Behaviour" value={draft} rows={3} maxLength={MAX_PROMPT_CHARS} disabled={busy}
-        placeholder="Describe what it does, like follows the mouse"
-        onChange={event => setDraft(event.target.value)}
-        onBlur={save}
-        onKeyDown={event => {
-          if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) { event.preventDefault(); save(); }
-          else if (event.key === 'Escape') { event.preventDefault(); setDraft(saved); event.currentTarget.blur(); }
-        }} />
-    </label>
+    <p>{pointer.comment}</p>
     {pointer && (clash && actions
       ? <PointerClashNote pointer={pointer} project={project} state={state} busy={busy} aiConnected={aiConnected} actions={actions} />
       : <p className="dock-pointer-note">{behaviourStateLabel(state?.state ?? (pointer.wiring ? 'wired' : 'unwired'))}</p>)}

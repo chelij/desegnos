@@ -113,6 +113,7 @@ struct ExportJob {
     plan: ExportPlan,
     destination: Option<PathBuf>,
     preview: bool,
+    background: bool,
     preview_folder: Option<PathBuf>,
     /// The AI connection a send uses; a job rendered without AI has none.
     connection: Option<Connection>,
@@ -245,7 +246,7 @@ impl ExportService {
                 id: Uuid::new_v4(),
                 project_id: project.id,
                 version: 0,
-                destination: self.directory.to_string_lossy().into_owned(),
+                destination: String::new(),
                 exported_at: now(),
                 pages: Vec::new(),
                 pointers: BTreeMap::new(),
@@ -305,7 +306,7 @@ impl ExportService {
     fn latest_for(&self, project_id: Uuid) -> Option<&ExportJob> {
         self.jobs
             .values()
-            .filter(|job| job.view.project_id == project_id)
+            .filter(|job| job.view.project_id == project_id && !job.background)
             .max_by_key(|job| job.view.base_revision)
     }
 }
@@ -402,6 +403,7 @@ pub async fn prepare_export(
     page_ids: Option<Vec<Uuid>>,
     preview: bool,
     build_behaviours: Option<bool>,
+    background: Option<bool>,
 ) -> Result<ExportJobView, crate::native_error::NativeFailure> {
     crate::native_error::NativeErrorKind::Command
         .run_async(async {
@@ -413,6 +415,10 @@ pub async fn prepare_export(
                 }
                 project
             };
+            let background = background.unwrap_or(false);
+            if background && !preview {
+                return Err("Background code requires a preview page.".into());
+            }
             let page_ids = page_ids.unwrap_or_default();
             let preview_page_id = if preview {
                 if page_ids.len() != 1 {
@@ -434,8 +440,9 @@ pub async fn prepare_export(
                 None
             };
             // A preview writes every included boundary, so links from the chosen page keep working.
-            // AI pages render directly here: Preview never starts paid generation.
+            // Background jobs build only their own page and leave the visible preview alone.
             let export_page_ids = match preview_page_id {
+                Some(chosen) if background => vec![chosen],
                 Some(chosen) => desegnos_core::preview_page_ids(&project, chosen),
                 None => page_ids.clone(),
             };
@@ -453,10 +460,16 @@ pub async fn prepare_export(
             let (destination_path, preview_folder) = if preview {
                 let folder = {
                     let service = service.locked();
-                    service.prune_previews(None);
-                    service.new_preview_folder()?
+                    if background {
+                        service.directory.clone()
+                    } else {
+                        service.prune_previews(None);
+                        service.new_preview_folder()?
+                    }
                 };
-                site.locked().stop();
+                if !background {
+                    site.locked().stop();
+                }
                 (folder.clone(), Some(folder))
             } else {
                 let parent = destination.ok_or("Choose a destination folder before exporting.")?;
@@ -504,6 +517,7 @@ pub async fn prepare_export(
                     preview_folder.as_deref(),
                     preview,
                     preview_page.as_deref(),
+                    background,
                 )?;
                 service.locked().remember(&project, &bundle)?;
                 view.status = JobStatus::Ready;
@@ -529,6 +543,7 @@ pub async fn prepare_export(
                         plan,
                         destination: Some(destination_path),
                         preview,
+                        background,
                         preview_folder,
                         connection: None,
                         mode: project.generation_mode,
@@ -548,6 +563,7 @@ pub async fn prepare_export(
                     plan,
                     destination: Some(destination_path),
                     preview,
+                    background,
                     preview_folder,
                     connection: Some(connection),
                     mode: project.generation_mode,
@@ -598,7 +614,30 @@ fn commit(
     preview_folder: Option<&Path>,
     preview: bool,
     preview_page: Option<&str>,
+    background: bool,
 ) -> NativeResult<ExportResultView> {
+    if preview && !bundle.behaviours.is_empty() {
+        let record = ExportRecord {
+            id: Uuid::new_v4(),
+            project_id: project.id,
+            version: 0,
+            destination: String::new(),
+            exported_at: now(),
+            pages: Vec::new(),
+            pointers: bundle.pointers.clone(),
+            behaviours: bundle.behaviours.clone(),
+        };
+        workspace.locked().record_behaviours(record)?;
+    }
+    if background {
+        return Ok(ExportResultView {
+            label: "Behaviour written.".into(),
+            path: String::new(),
+            file_count: 0,
+            page_count: bundle.page_count(),
+            preview_url: None,
+        });
+    }
     // A preview opens the chosen page's own file: a page away from the root is not index.html.
     let mut preview_file = String::new();
     let (path, file_count) = if preview {
@@ -787,7 +826,7 @@ fn finish(
     plan: ExportPlan,
     result: Result<ProviderResponse, String>,
 ) -> NativeResult<ExportJobView> {
-    let (destination, preview, preview_folder, cancelled) = {
+    let (destination, preview, background, preview_folder, cancelled) = {
         let guard = service.locked();
         let job = guard
             .jobs
@@ -796,6 +835,7 @@ fn finish(
         (
             job.destination.clone(),
             job.preview,
+            job.background,
             job.preview_folder.clone(),
             job.cancellation.is_cancelled(),
         )
@@ -855,6 +895,7 @@ fn finish(
                                     preview_folder.as_deref(),
                                     preview,
                                     None,
+                                    background,
                                 ) {
                                     Ok(written) => {
                                         service.locked().remember(&project, &bundle)?;
@@ -962,6 +1003,7 @@ fn apply_comment(
     let record = project
         .last_export
         .as_ref()
+        .filter(|record| !record.destination.is_empty())
         .ok_or("Export once before rewriting a pointer comment.")?;
     let path = PathBuf::from(&record.destination);
     let files = read_export_folder(&path, MAX_CHECK_BYTES).map_err(message)?;
@@ -1044,6 +1086,13 @@ pub fn recheck_export(
                 readable: false,
             });
         };
+        if record.destination.is_empty() {
+            return Ok(ExportCheck {
+                states: project.pointer_states(),
+                last_export: Some(record),
+                readable: false,
+            });
+        }
         let path = PathBuf::from(&record.destination);
         match read_export_folder(&path, MAX_CHECK_BYTES) {
             Ok(files) => Ok(ExportCheck {
@@ -1085,6 +1134,7 @@ pub async fn keep_pointer_code(
             let record = project
                 .last_export
                 .clone()
+                .filter(|record| !record.destination.is_empty())
                 .ok_or("Export once before rewriting a pointer comment.")?;
             let files = read_export_folder(&PathBuf::from(&record.destination), MAX_CHECK_BYTES)
                 .map_err(message)?;
@@ -1132,6 +1182,7 @@ pub async fn keep_pointer_code(
                     plan,
                     destination: None,
                     preview: false,
+                    background: false,
                     preview_folder: None,
                     connection: Some(connection),
                     mode: project.generation_mode,
@@ -1172,6 +1223,7 @@ pub fn open_export_folder(
             project
                 .last_export
                 .clone()
+                .filter(|record| !record.destination.is_empty())
                 .ok_or("Export before opening the result folder.")?
         };
         if record.destination != path {
@@ -1208,6 +1260,7 @@ pub fn open_in_browser(
         let record = project
             .last_export
             .clone()
+            .filter(|record| !record.destination.is_empty())
             .ok_or("Export once before opening the result in a browser.")?;
         let path = PathBuf::from(&record.destination);
         if !path.is_dir() {

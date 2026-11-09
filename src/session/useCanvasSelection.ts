@@ -1,5 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { behaviourSourceKey } from '../projectCanvas/behaviours';
+import { useCallback, useEffect, useState } from 'react';
 import { toggleCanvasTarget, type CanvasTarget } from '../projectCanvas/canvasTargets';
 import { findElementIn } from '../projectCanvas/elementFacts';
 import type { PointerSource, Project } from '../types';
@@ -10,8 +9,7 @@ export function useCanvasSelection(project: Project | null) {
   const [canvasFocus, setCanvasFocus] = useState<string | null>(null);
   const [canvasFocusSize, setCanvasFocusSize] = useState<string | null>(null);
   const [widthPreview, setWidthPreview] = useState<{ sizeId: string; width: number } | null>(null);
-  const [behaviourFocus, setBehaviourFocus] = useState<{ source: string; token: number } | null>(null);
-  const behaviourToken = useRef(0);
+  const [requestFocus, setRequestFocus] = useState<{ source: PointerSource; serial: number } | null>(null);
 
   const selectCanvasBoundary = useCallback((pageId: string | null, sizeId?: string | null, additive = false) => {
     setCanvasFocus(pageId);
@@ -32,14 +30,14 @@ export function useCanvasSelection(project: Project | null) {
     setCanvasSelection(current => toggleCanvasTarget(current, { kind: 'request', requestId }, additive));
   }, []);
   const clearCanvasSelection = useCallback(() => setCanvasSelection([]), []);
-  // A behaviour badge or a pointer dropped on its own layer lands here: select it and open its field.
-  const focusCanvasBehaviour = useCallback((source: PointerSource) => {
+  // A badge or a self-drop selects its owner and focuses the request box.
+  const focusCanvasRequest = useCallback((source: PointerSource) => {
     if (source.kind === 'element') selectCanvasElement(source.pageId, source.elementId, source.sizeId ?? null);
     else selectCanvasBoundary(source.pageId, source.sizeId ?? null);
-    setBehaviourFocus({ source: behaviourSourceKey(source), token: ++behaviourToken.current });
+    setRequestFocus(value => ({ source, serial: (value?.serial ?? 0) + 1 }));
   }, [selectCanvasBoundary, selectCanvasElement]);
 
-  useEffect(() => { setCanvasSelection([]); setCanvasFocus(null); setCanvasFocusSize(null); }, [project?.id]);
+  useEffect(() => { setCanvasSelection([]); setCanvasFocus(null); setCanvasFocusSize(null); setRequestFocus(null); }, [project?.id]);
   useEffect(() => {
     const pages = project?.pages, reference = project?.reference ?? [], pointers = project?.pointers ?? [];
     setCanvasSelection(current => {
@@ -58,7 +56,7 @@ export function useCanvasSelection(project: Project | null) {
 
   return {
     canvasSelection, setCanvasSelection, canvasFocus, setCanvasFocus, canvasFocusSize, setCanvasFocusSize,
-    widthPreview, setWidthPreview, behaviourFocus,
+    widthPreview, setWidthPreview, requestFocus,
     selectCanvasBoundary, selectCanvasReference, selectCanvasElement, selectCanvasPointer, selectCanvasRequest,
-    clearCanvasSelection, focusCanvasBehaviour };
+    clearCanvasSelection, focusCanvasRequest };
 }

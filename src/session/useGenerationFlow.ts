@@ -9,7 +9,8 @@ import { baseSizeId } from '../projectCanvas/sizes';
 import type { Command, GenerationJobView, PendingRequest, Project, RequestArea, WorkspaceView } from '../types';
 
 /** Preparing, running and applying AI generations, and the checks that run before and after each native call. */
-export function useGenerationFlow({ project, canGenerateFromBrief, canvasSelection, canvasBoundaries, queue, accept, mutate, requireAiReady, setNotice, setError, addFeedback }: {
+export function useGenerationFlow({ project, canGenerateFromBrief, canvasSelection, canvasBoundaries, queue, accept, mutate, requireAiReady, setNotice, setError, addFeedback, buildBehaviours }: {
+  buildBehaviours: (workspace: WorkspaceView) => void;
   project: Project | null;
   canGenerateFromBrief: boolean;
   canvasSelection: CanvasTarget[];
@@ -43,7 +44,12 @@ export function useGenerationFlow({ project, canGenerateFromBrief, canvasSelecti
       return result;
     }, signal),
   }), [queued, accept, requireAiReady]);
-  const applied = useCallback((workspace: WorkspaceView) => { if (workspace.project?.latestGeneration) setNotice('Generated result applied.'); }, []);
+  const applied = useCallback((workspace: WorkspaceView) => {
+    if (workspace.project?.latestGeneration) {
+      setNotice('Generated result applied.');
+      buildBehaviours(workspace);
+    }
+  }, [buildBehaviours, setNotice]);
   const recorded = useCallback(() => queue(async () => {
     const refreshed = await native<WorkspaceView>('get_workspace');
     if (refreshed.project?.id === activeProjectId) accept(refreshed);

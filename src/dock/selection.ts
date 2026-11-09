@@ -24,6 +24,10 @@ export function propertySelection(project: Project | null, canvasSelection: Canv
   const selectedElementRequest = selectedElements.length === 1 && project
     ? project.requests.find(request => request.targets.length === 1 && request.targets[0].kind === 'element' && request.targets[0].id === selectedElements[0].id) ?? null
     : null;
+  const selectedBoundaryRequest = selectedBoundary && project
+    ? project.requests.find(request => request.targets.length === 1 && request.targets[0].kind === 'boundary'
+      && request.targets[0].page === selectedBoundary.id) ?? null
+    : null;
   const selectedPointerState = selectedPointer ? pointerStateMap[selectedPointer.id] ?? null : null;
-  return { selectedBoundary, selectedReferenceItem, selectedPointer, selectedRequest, selectedElementTargets, selectedElementPageId, selectedElements, selectedElementRequest, selectedPointerState };
+  return { selectedBoundary, selectedReferenceItem, selectedPointer, selectedRequest, selectedElementTargets, selectedElementPageId, selectedElements, selectedElementRequest, selectedBoundaryRequest, selectedPointerState };
 }

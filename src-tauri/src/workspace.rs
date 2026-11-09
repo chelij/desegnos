@@ -299,6 +299,13 @@ impl Workspace {
 
     /// Record a completed export so clashes compare against it. It is metadata about the
     /// design, not an edit, so it never adds an undo step.
+    pub(super) fn record_behaviours(
+        &mut self,
+        record: desegnos_core::ExportRecord,
+    ) -> NativeResult<()> {
+        self.with_session(|session| session.record_behaviours(record))
+    }
+
     pub(super) fn record_export(
         &mut self,
         record: desegnos_core::ExportRecord,

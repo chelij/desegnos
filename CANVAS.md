@@ -4,7 +4,7 @@ Date: 2026-10-27. The canvas format starts from scratch: old project files are n
 
 ## Idea
 
-One infinite canvas per project. Everything on it is visual: you place elements by hand or ask the AI to fill a request, and what you see is the design. Code exists only at export: the model compiles into website or app-screen HTML/CSS, and AI can supply missing pointer behaviour. Slides and images export directly. The bounds you draw decide what ships. Placement and control still win over AI convenience.
+One infinite canvas per project. Everything on it is visual: you place elements by hand or ask the AI to fill a request, and what you see is the design. Generate writes and caches behaviour code; export compiles website or app-screen HTML/CSS and writes only behaviour still missing. Slides and images export directly. The bounds you draw decide what ships. Placement and control still win over AI convenience.
 
 ## Primitives
 
@@ -30,7 +30,7 @@ One infinite canvas per project. Everything on it is visual: you place elements 
 
 - An element is any visual item that can have children: box, text, ellipse, line, image, button, input and other controls, video, embed, and code blocks carried into the export. Boxes hold children and lay them out freely, in a stack (row or column, gap, padding) or in a grid.
 - Elements carry visual properties only: position, size, fill, stroke, radius, shadow, opacity, text style, image, layout. No HTML, CSS or JavaScript lives on the canvas.
-- A layer or boundary can carry a **behaviour**: what it does by itself, in plain words, such as "rotates to point at the mouse" or "text scrolls left forever". It is a change pointer from the layer to itself, drawn as a badge. A request can set it when the canvas cannot show what was asked (motion, timers, hover, data, games). The AI writes it as JavaScript at export; it may change anything on its page.
+- A layer or boundary can carry a **behaviour**: what it does by itself, in plain words, such as "rotates to point at the mouse" or "text scrolls left forever". It is a change pointer from the layer to itself, drawn as a badge. A request can set it when the canvas cannot show what was asked (motion, timers, hover, data, games). Requests are its only input. Generate writes and caches its JavaScript in the background within the spending limit; Preview and Export build anything still missing. Properties shows its text and state read-only. It may change anything on its page.
 - A layer is one element or a collection of elements (a group). Each layer carries its AI request history and context (attachments, reference items, pointers touching it), shown in Properties under the layer's own settings.
 - Users add elements by hand; the AI request box is the fallback for anything they would rather describe. Common elements sit in the tool strip; Insert lists every kind.
 - The Request tool works like a pointer by default: the cursor is an arrow, clicking anything targets it (Shift-click adds more, click again removes), and a request box appears beside the targets to type in. Enter sends it to the pending requests; Escape cancels.
@@ -77,7 +77,7 @@ Each export records a fingerprint of the code it made for every pointer. A point
 | Slide | PDF (deck) | Desegnos, directly | Order and transition |
 | Image | PNG or SVG | Desegnos, directly | Variant |
 
-For websites and app screens, export compiles the resolved element tree and linked-size overrides into ordinary HTML/CSS. Missing change-pointer behaviours can be sent as frozen AI requests for marked JavaScript. Existing accepted behaviour can be reused. This path is implemented; responsive appearance and interaction quality still need the finished-example gate below. App-screen output is web files, not a native application package.
+For websites and app screens, export compiles the resolved element tree and linked-size overrides into ordinary HTML/CSS. Generate writes and caches change-pointer JavaScript. Export reuses it and builds only what is still missing. This path is implemented; responsive appearance and interaction quality still need the finished-example gate below. App-screen output is web files, not a native application package.
 
 ## Layout and sizes
 
@@ -96,7 +96,7 @@ For websites and app screens, export compiles the resolved element tree and link
 
 - The canvas draws elements directly. There are no snapshots of code and no per-page editor; everything is edited on the canvas.
 - **Play** (Shift+Space on a boundary): the boundary becomes clickable and simple pointers run visually. A web boundary with behaviours or other change pointers opens Preview instead, since only exported code runs them. In slide decks, Play presents one slide at a time, starting from the selected slide or the first; arrows, Space and Page Up/Down navigate. Escape stops.
-- **Preview export**: exports the focused webpage/app-screen boundary in the background. When AI is connected and behaviours are missing, it prepares the AI request and waits for Send, like Export; without AI it names the unbuilt behaviours. It runs the real result in place over the boundary, in a sandbox. It shows the last preview until the design changes; Escape returns to the design.
+- **Preview export**: exports the focused webpage/app-screen boundary in the background. When AI is connected and behaviours are missing, it starts the code job within the spending limit and otherwise waits for Send; without AI it names the unbuilt behaviours. It runs the real result in place over the boundary, in a sandbox. It shows the last preview until the design changes; Escape returns to the design.
 - Web exports set CSS `color-scheme` on `:root` and a matching meta tag. AI behaviour requests judge light/dark suitability from the boundary background and content colours; direct exports and invalid AI values use background luminance.
 - **Open in browser** serves the last export for a final check in a real browser.
 - **Minimap**: a small overview in the bottom-right corner draws every boundary and reference item with the visible viewport on top; click or drag it to move the view. It hides while the whole canvas fits on screen; Shift+M shows or hides it.
@@ -172,7 +172,7 @@ The active tool decides what a click does, as in Photoshop. Each tool has its ow
 
 - Boundary `index` holds layers for the chat background, portrait, project shelf and project viewer.
 - Each project page (solopong, papan, sheets-ribbon…) is its own boundary nearby.
-- Pointer shelf → viewer: "clicking a project opens it here". It works in Play by swapping the viewer's content, and becomes real code at export.
+- Pointer shelf → viewer: "clicking a project opens it here". It works in Play by swapping the viewer's content, and Generate writes and caches its code.
 - Reference beside it: sites and images the AI can draw from.
 
 ## Capability status

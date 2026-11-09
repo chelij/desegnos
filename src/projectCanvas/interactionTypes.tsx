@@ -104,8 +104,8 @@ export type ProjectCanvasProps = {
   attachToRequest: (requestId: string, files: File[], links: string[]) => void;
   groupElements: (pageId: string, ids: string[]) => Promise<string | null>;
   ungroupElements: (pageId: string, id: string) => Promise<string[]>;
-  /** Selects the layer or boundary behind a behaviour and puts the caret in its Behaviour field. */
-  focusBehaviour: (source: PointerSource) => void;
+  /** Selects a layer or boundary and focuses its request box in Properties. */
+  focusRequest: (source: PointerSource) => void;
   pointerStates: Record<string, PointerStateView>;
   tool: ProjectTool; insertKind: ElementKind | null; onTool: (tool: ProjectTool) => void;
   boundaryKind: BoundaryToolKind; requestShape: RequestToolShape; focusedSize: string | null;

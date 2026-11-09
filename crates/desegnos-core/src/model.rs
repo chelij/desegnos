@@ -804,7 +804,7 @@ pub struct ExportRecord {
     pub project_id: Uuid,
     /// The project database version the export was written from.
     pub version: i64,
-    /// The absolute export folder.
+    /// The absolute export folder, or empty when only behaviour code has been cached.
     pub destination: String,
     pub exported_at: String,
     pub pages: Vec<ExportedPage>,
@@ -826,8 +826,9 @@ impl ExportRecord {
         ensure(
             self.destination.len() <= MAX_EXPORT_DESTINATION
                 && (!self.destination.contains('\0'))
-                && std::path::Path::new(&self.destination).is_absolute(),
-            "An export destination must be an absolute folder path.",
+                && (std::path::Path::new(&self.destination).is_absolute()
+                    || (self.destination.is_empty() && self.pages.is_empty() && self.version == 0)),
+            "An export destination must be absolute, or empty for a behaviour-only cache.",
         )?;
         validate_text(&self.exported_at, "Export time", 64, true)?;
         ensure(

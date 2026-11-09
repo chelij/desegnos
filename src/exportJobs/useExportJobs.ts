@@ -1,3 +1,4 @@
+import { createBehaviourWriter, previewCodeJob } from './previewCodeJob';
 import { errorValue, type ErrorValue } from '../errorMessage.js';
 import { readJsonPreference, writeJsonPreference } from '../preferences';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -20,7 +21,7 @@ type Context = {
   panels: import("../dock/panelState").PanelState;
   panelActions: import("../dock/panelState").PanelActions;
   accept: (next: WorkspaceView) => void;
-  setNotice: (message: string, undo?: () => void) => void;
+  setNotice: (message: string, undo?: () => void, key?: string) => void;
   settle: () => Promise<void>;
   setError: import("react").Dispatch<import("react").SetStateAction<ErrorValue>>;
   setOpenFailure: import("react").Dispatch<import("react").SetStateAction<{ message: string; url: string; } | null>>;
@@ -40,6 +41,16 @@ const readExportFolders = (): Record<string, string> => readJsonPreference(EXPOR
   : Object.fromEntries(Object.entries(raw).filter((entry): entry is [string, string] => typeof entry[1] === 'string')));
 
 export function useExportJobs(context: Context) {
+  const latest = useRef(context);
+  latest.current = context;
+  const behaviourWriter = useRef<ReturnType<typeof createBehaviourWriter> | null>(null);
+  if (!behaviourWriter.current) behaviourWriter.current = createBehaviourWriter(native, () => ({
+    ...latest.current, project: latest.current.current.current?.project ?? null,
+    setNotice: message => latest.current.setNotice(message, undefined, 'behaviour'),
+  }));
+  const buildBehaviours = useCallback((workspace: WorkspaceView) => {
+    if (workspace.project) void behaviourWriter.current!(workspace);
+  }, []);
   const { current, view, panel, setPlay, openPanel, closePanel } = context;
   const [exportFolders, setExportFolders] = useState<Record<string, string>>(readExportFolders);
   const projectId = view?.project?.id ?? null;
@@ -128,17 +139,18 @@ export function useExportJobs(context: Context) {
     setExportFolders(current => ({ ...current, [project.id]: trimmed.replace(/[\\/]+$/, '') || trimmed }));
   }
 
-  async function refreshWorkspace() {
-    const { accept } = context;
-    try { accept(await native<WorkspaceView>('get_workspace')); } catch (error) { setExportError(errorMessage(error)); }
-  }
-
-  function showJobResult(job: ExportJobView, previewPageId?: string | null) {
-    const { current, setNotice } = context;
-    if (job.status === 'ready') void refreshWorkspace();
+  async function showJobResult(job: ExportJobView, previewPageId?: string | null) {
+    const { current, accept, setNotice } = context;
+    let revision = current.current?.project?.revision ?? null;
+    if (job.status === 'ready') {
+      const workspace = await native<WorkspaceView>('get_workspace');
+      if (workspace.project?.id !== job.projectId) return;
+      accept(workspace);
+      revision = workspace.project.revision;
+    }
     if (job.result?.previewUrl) {
       const pageId = previewPageId ?? job.pages[0]?.pageId ?? null;
-      if (pageId) { setPreview({ pageId, url: job.result.previewUrl, revision: current.current?.project?.revision ?? null }); }
+      if (pageId) setPreview({ pageId, url: job.result.previewUrl, revision });
     }
     if (job.status === 'ready' && !job.result?.previewUrl) setNotice(job.message);
   }
@@ -152,20 +164,24 @@ export function useExportJobs(context: Context) {
     if (!previewPageId && !destination) { await chooseExportDestination(); return; }
     setExportError(''); openPanel({ kind: 'export' }); setExportSending(false); setExportJob(null);
     try {
-      const job = await native<ExportJobView>('prepare_export', {
-        projectId: project.id, revision: project.revision,
-        destination,
-        pageIds: previewPageId ? [previewPageId] : null,
-        preview: !!previewPageId,
-        // A preview asks the AI only for behaviours it cannot otherwise show, and still waits for Send.
-        buildBehaviours: !!previewPageId && aiConnected });
-      setExportJob(job);
-      showJobResult(job, previewPageId);
-      // Pressing Preview is the go-ahead: start the behaviour code straight away when it fits
-      // the spending limit. Anything else waits on the panel's button as before.
-      if (previewPageId && job.status === 'prepared' && job.kind === 'code' && aiConnected
-        && spendingLimitUsd !== null && job.estimateUsd <= spendingLimitUsd) await sendExport(job);
+      if (previewPageId) {
+        setExportSending(true);
+        await previewCodeJob(native, project, previewPageId, {
+          aiConnected, spendingLimitUsd,
+          onJob: async job => {
+            setExportJob(job); await showJobResult(job, previewPageId);
+            if (job.status === 'failed' || job.status === 'cancelled') setExportError(job.message);
+          },
+        });
+      } else {
+        const job = await native<ExportJobView>('prepare_export', {
+          projectId: project.id, revision: project.revision, destination,
+          pageIds: null, preview: false, buildBehaviours: false,
+        });
+        setExportJob(job); await showJobResult(job);
+      }
     } catch (error) { setExportError(errorMessage(error)); }
+    finally { setExportSending(false); }
   }
 
   async function sendExport(prepared: ExportJobView | null = null) {
@@ -176,7 +192,7 @@ export function useExportJobs(context: Context) {
     try {
       const job = await native<ExportJobView>('start_export', { jobId: target.jobId });
       setExportJob(job);
-      showJobResult(job);
+      await showJobResult(job);
       if (job.status === 'failed' || job.status === 'cancelled') setExportError(job.message);
     } catch (error) { setExportError(errorMessage(error)); }
     finally { setExportSending(false); }
@@ -255,7 +271,7 @@ export function useExportJobs(context: Context) {
     checkedStates, checkedProject, preview,
     openPanel: openExportPanel, chooseDestination: chooseExportDestination, setDestination: setExportDestination,
     /** Exports the included boundaries, or previews one page when given its id. */
-    run: runExport, send: sendExport, cancel: cancelExport,
+    buildBehaviours, run: runExport, send: sendExport, cancel: cancelExport,
     openFolder: openExportFolder, openInBrowser, keepPointerCode, forgetPointer: forgetExportPointer,
     previewBoundary: previewSelectedBoundary, closePreview, refreshPreview };
 }

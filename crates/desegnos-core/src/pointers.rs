@@ -344,11 +344,12 @@ impl Project {
                 let classified =
                     pointer.play_comment == pointer.comment && !pointer.comment.trim().is_empty();
                 let recorded = exported.and_then(|record| record.pointers.get(&pointer.id));
-                let code_changed = recorded.is_some_and(|recorded| {
-                    current
-                        .get(&pointer.id)
-                        .is_some_and(|fingerprint| fingerprint != &recorded.fingerprint)
-                });
+                let code_changed = exported.is_some_and(|record| !record.destination.is_empty())
+                    && recorded.is_some_and(|recorded| {
+                        current
+                            .get(&pointer.id)
+                            .is_some_and(|fingerprint| fingerprint != &recorded.fingerprint)
+                    });
                 let needs_exporting = (pointer.is_behaviour() || exported.is_some()) && {
                     !pointer.comment.trim().is_empty()
                         && recorded.is_none_or(|recorded| recorded.comment != pointer.comment)

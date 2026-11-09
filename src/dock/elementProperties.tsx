@@ -1,3 +1,4 @@
+import { RequestBox } from './RequestBox';
 import { MAX_EDITOR_COORDINATE, MAX_GRID_COLUMNS, MAX_FONT_WEIGHT, TEXT_SIZE_RANGE } from '../generated/limits';
 import { PICTURE_ACCEPT, pictureDataUri } from '../pictureFile';
 import { linkedDefinition } from '../projectCanvas/links';
@@ -13,7 +14,7 @@ import { CompactNumberField, CompactTextField, fieldKeys, useFieldDraft } from '
 import { normalizeAngle } from '../numberExpression';
 import { ChoiceRow, validHttpUrl } from './controls';
 import { PropsSection } from './sections';
-import { BehaviourField, type BehaviourProperty } from './properties';
+import { BehaviourNote, type BehaviourProperty } from './properties';
 import { Icon } from '../icons';
 import { projectCodeSource } from '../editorHtml';
 import type { Element, ElementPadding, ElementPatch, ElementStyle, InputType, Page, PendingRequest, Project, Rect, RequestAttachment } from '../types';
@@ -90,8 +91,8 @@ function CodeField({ language, source, commit }: { language: string; source: str
   </div>;
 }
 
-function RequestArea({ element, project, request, setRequest, error }: {
-  element: Element; project: Project; request: PendingRequest | null;
+function RequestArea({ element, project, request, setRequest, error, busy, requestFocus }: {
+  element: Element; project: Project; request: PendingRequest | null; busy: boolean; requestFocus?: number | null;
   setRequest: (data: { text: string; attachments: RequestAttachment[] } | null) => void;
   error: (message: string) => void;
 }) {
@@ -114,6 +115,7 @@ function RequestArea({ element, project, request, setRequest, error }: {
     void attach([], [text]);
   }
   return <div className="dock-form dock-layer-meta">
+    <RequestBox request={request} commit={setRequest} busy={busy} focus={requestFocus} />
     {element.meta.requests.length > 0 && <div className="dock-history">
       <span className="dock-field-label">Past requests</span>
       {[...element.meta.requests].reverse().map(item => <details key={item.id} className="dock-history-entry">
@@ -174,7 +176,7 @@ function PaddingFields({ uniform, sides, disabled, change }: {
   </>;
 }
 
-export function ElementProperties({ project, page, sizeId, elements, busy, update, rename, link, unlink, canLink, canUnlink, request, setRequest, error, styleCommand, behaviour }: {
+export function ElementProperties({ project, page, sizeId, elements, busy, update, rename, link, unlink, canLink, canUnlink, request, setRequest, error, styleCommand, behaviour, requestFocus }: {
   styleCommand?: (command: import('../types').Command) => Promise<unknown>;
   behaviour?: BehaviourProperty;
   project: Project; page: Page; sizeId: string | null; elements: Element[]; busy: boolean;
@@ -182,6 +184,7 @@ export function ElementProperties({ project, page, sizeId, elements, busy, updat
   rename: (name: string | null) => Promise<void>;
   link: () => void; unlink: () => void; canLink: boolean; canUnlink: boolean;
   request: PendingRequest | null;
+  requestFocus?: number | null;
   setRequest: (data: { text: string; attachments: RequestAttachment[] } | null) => void;
   error: (message: string) => void;
 }) {
@@ -375,7 +378,7 @@ export function ElementProperties({ project, page, sizeId, elements, busy, updat
         disabled={busy} valid={validLink} commit={commitUrl} />
       {single.url && <button type="button" className="dock-action" disabled={busy} onClick={() => commitUrl('')}>Remove link</button>}
     </PropsSection>}
-    {single && behaviour && <PropsSection id="props-behaviour" title="Behaviour"><BehaviourField {...behaviour} /></PropsSection>}
+    {single && behaviour && <PropsSection id="props-behaviour" title="Behaviour"><BehaviourNote {...behaviour} /></PropsSection>}
     {visual && <PropsSection id="props-appearance" title="Appearance">
       {kind !== 'line' && <div className="props-colour-style"><ColourField label="Fill" value={fill ?? ''} mixed={mixed(fill)} disabled={busy} commit={value => { rememberColour('fill', value.trim() || null); commitStyle(style => { style.fill = value.trim() || null; style.references = { ...style.references, fill: null }; }); }} />{picker('fill')}</div>}
       <div className="props-stroke">
@@ -437,7 +440,7 @@ export function ElementProperties({ project, page, sizeId, elements, busy, updat
             commit={value => commitStyle(style => { style.shadow.blur = Number(value); })} />
         </div>
     </PropsSection>}
-    {single && <RequestArea element={single} project={project} request={request} setRequest={setRequest} error={error} />}
+    {single && <RequestArea element={single} project={project} request={request} setRequest={setRequest} error={error} busy={busy} requestFocus={requestFocus} />}
     {!single && <p className="dock-hint">{elements.map(element => elementKindLabel(element)).filter((label, index, all) => all.indexOf(label) === index).join(', ')}</p>}
   </div>;
 }
