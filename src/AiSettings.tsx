@@ -100,19 +100,18 @@ export function AiSettings({ current, refresh, update, manageUsage, pollingError
     event.preventDefault(); if (!settings) return;
     if (!view) return;
     if (view.authentication === 'apiKey' && key.trim()) {
-      const entered = key; setKey('');
+      const entered = key;
       const credential = await action('set_ai_key', { key: entered, storage });
       if (!credential?.credential.configured) { if (credential) setFeedback({ kind: 'error', message: credential.credential.vaultError ?? 'The key could not be connected.' }); return; }
-      setReplacingKey(false);
+      setKey(''); setReplacingKey(false);
     }
     const value = await action('save_ai_settings', { settings });
     if (value) { receive(value, true); if (!value.configurationError) setFeedback({ kind: 'status', message: 'AI settings saved.' }); }
   }
   async function connectServer(event: FormEvent) {
     event.preventDefault(); if (!view) return;
-    setKey(''); setReplacingKey(false);
     const value = await action('save_ai_settings', { settings: { ...view.settings, endpoint: endpoint ?? view.settings.endpoint ?? (view.provider === 'local' ? DEFAULT_LOCAL_ENDPOINT : '') }, connectionOnly: true });
-    if (value) { receive(value, true); setEndpoint(null); }
+    if (value) { receive(value, true); setEndpoint(null); if (!value.configurationError) { setKey(''); setReplacingKey(false); } }
   }
   function setPrice(field: 'inputUsdPerMillion' | 'outputUsdPerMillion' | 'requestUsd' | 'imageUsd', text: string) {
     setSettings(current => current ? { ...current, pricing: {
@@ -121,17 +120,17 @@ export function AiSettings({ current, refresh, update, manageUsage, pollingError
   }
   async function saveKey(event: FormEvent) {
     event.preventDefault();
-    const entered = key; setKey('');
+    const entered = key;
     const value = await action('set_ai_key', { key: entered, storage });
     if (value) {
       if (!value.credential.configured) setFeedback({ kind: 'error', message: value.credential.vaultError ?? 'The key was not configured.' });
-      else { setReplacingKey(false); setFeedback({ kind: 'status', message: 'Key connected.' }); }
+      else { setKey(''); setReplacingKey(false); setFeedback({ kind: 'status', message: 'Key connected.' }); }
     }
   }
   async function connectImageKey() {
-    const entered = imageKey; setImageKey('');
+    const entered = imageKey;
     const value = await action('set_ai_key', { image: true, key: entered, storage: imageStorage });
-    if (value?.imageKey.configured) setShowImageKey(false);
+    if (value?.imageKey.configured) { setImageKey(''); setShowImageKey(false); }
   }
   async function removeKey() {
     setKey('');
