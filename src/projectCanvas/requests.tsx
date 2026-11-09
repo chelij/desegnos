@@ -225,24 +225,29 @@ function RequestOutline({ shape, inverse, draft }: { shape: RequestShape; invers
 }
 
 /** The request box: native screen pixels beside the targets, never inside the transformed layer. */
-export function RequestBoxEditor({ screen, text, ask, submit, close }: {
+export function RequestBoxEditor({ screen, text, submit, close }: {
   screen: { left: number; top: number; width: number; height: number }; text: string;
-  ask?: (text: string) => void;
-  submit: (text: string) => void; close: () => void;
+  submit: (text: string) => Promise<boolean>; close: () => void;
 }) {
   const [draft, setDraft] = useState(text);
   const area = useRef<HTMLTextAreaElement>(null);
   useEffect(() => { area.current?.focus({ preventScroll: true }); area.current?.select(); }, []);
-  const send = ask ?? submit;
+  const [saving, setSaving] = useState(false);
+  async function send() {
+    if (saving || !draft.trim()) return;
+    setSaving(true);
+    try { if (!await submit(draft)) area.current?.focus({ preventScroll: true }); } finally { setSaving(false); }
+  }
   return <div className="request-box-editor" style={{ left: screen.left, top: screen.top, width: screen.width, minHeight: screen.height }} onPointerDown={event => event.stopPropagation()}>
-    <textarea ref={area} aria-label="Describe the request" maxLength={MAX_PROMPT_CHARS} value={draft} placeholder="What should happen here?" spellCheck
+    <textarea ref={area} aria-label="Describe the request" maxLength={MAX_PROMPT_CHARS} value={draft} placeholder="What should happen here?" spellCheck readOnly={saving}
       onChange={event => setDraft(event.target.value)}
       onKeyDown={event => {
+        if (event.nativeEvent.isComposing) return;
         if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); close(); return; }
-        if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); event.stopPropagation(); send(draft); }
+        if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); event.stopPropagation(); void send(); }
       }} />
     <div className="request-box-actions">
-      <button type="button" className="dock-action primary" disabled={!draft.trim()} onClick={() => send(draft)}>Request</button>
+      <button type="button" className="dock-action primary" disabled={saving || !draft.trim()} onClick={() => void send()}>Save</button>
     </div>
   </div>;
 }

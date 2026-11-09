@@ -17,6 +17,9 @@ const elementRequest = (page: Project['pages'][number] | undefined, pageId: stri
   id: crypto.randomUUID(), text, attachments, requestedAt: new Date().toISOString(),
   targets: [{ kind: 'element', page: pageId, size: page && page.sizes.length > 1 ? baseSizeId(page) : null, id: elementId }], area: null });
 
+export type FeedbackTarget = { pageId: string; elementId: string; request?: never } | { pageId: string; request: PendingRequest; elementId?: never };
+export type FeedbackResult = { elementIds: string[]; boundary: boolean };
+
 /** Requests attached to single layers: their text, their attachments and the Feedback reply. */
 export function useRequestEdits({ current, mutate, edits, setError, setNotice, setCanvasSelection }: {
   current: RefObject<WorkspaceView | null>;
@@ -56,7 +59,7 @@ export function useRequestEdits({ current, mutate, edits, setError, setNotice, s
     if (!project || !page || !findElementIn(page.elements, elementId)) throw new Error('This layer is no longer in the project.');
     const existing = requestTargetingElement(project, elementId);
     const request = existing ? { ...existing, text: prompt } : elementRequest(page, pageId, elementId, prompt, []);
-    await mutate(existing ? { type: 'update_request', request } : { type: 'add_request', request });
+    if (!await mutate(existing ? { type: 'update_request', request } : { type: 'add_request', request })) throw new Error('The reply could not be saved.');
   }
 
   const attachToRequest = useCallback(async (requestId: string, files: File[], links: string[]) => {
@@ -67,19 +70,31 @@ export function useRequestEdits({ current, mutate, edits, setError, setNotice, s
     if (problems.length) setError(problems.join(' ')); else setNotice('Attached to the request.');
   }, [mutate]);
 
-  /** Appends the user's feedback to the prompt of each reply target and returns the layers that were updated. */
-  async function addFeedback(targets: { pageId: string; elementId: string }[], text: string): Promise<string[]> {
+  /** Restores consumed boundary requests or updates layer requests before sending feedback. */
+  async function addFeedback(targets: FeedbackTarget[], text: string): Promise<FeedbackResult> {
     const elementIds: string[] = [];
+    let saved = false, boundary = false;
     for (const target of targets) {
       const project = current.current?.project;
       const page = project?.pages.find(page => page.id === target.pageId);
+      if (!project || !page) continue;
+      if (target.request) {
+        const snapshot = target.request;
+        const existing = project.requests.find(request => request.id === snapshot.id);
+        const request = existing ?? snapshot;
+        const prompt = request.text.trim();
+        if (!await mutate({ type: existing ? 'update_request' : 'add_request', request: { ...request, text: prompt ? `${prompt}\n\nFeedback: ${text}` : `Feedback: ${text}` } })) throw new Error('The reply could not be saved.');
+        saved = true; boundary = true;
+        continue;
+      }
       const element = page && findElementIn(page.elements, target.elementId);
       if (!project || !element) continue;
       const prompt = requestTargetingElement(project, element.id)?.text.trim() ?? '';
       await setElementPrompt(target.pageId, target.elementId, prompt ? `${prompt}\n\nFeedback: ${text}` : `Feedback: ${text}`);
-      elementIds.push(target.elementId);
+      elementIds.push(target.elementId); saved = true;
     }
-    return elementIds;
+    if (!saved) throw new Error('Those requests are no longer in the project.');
+    return { elementIds, boundary };
   }
 
   return { setCanvasElementRequest, attachToRequest, addFeedback };

@@ -53,7 +53,7 @@ export function useProjectCanvas({
   const context = () => shared.current!;
   const {
     requestTargetAt, requestEditorScreen, closeRequestArea, startRequestOnSelection,
-    startRequestFromShape, submitRequestDraft, askRequestDraft, cancelRequestDraft,
+    startRequestFromShape, submitRequestDraft, cancelRequestDraft,
   } = createRequestTool(context);
   const {
     armPointer, endpointAt, pointerSourceAt, startReattach,
@@ -300,7 +300,7 @@ export function useProjectCanvas({
     setCamera(fitCamera({ x: left, y: top, width: right - left, height: bottom - top }, { width: box.width, height: box.height }));
   }
 
-  function handleKeyDown(event: KeyboardEvent): boolean {
+  function handleKeyDown(event: KeyboardEvent, deferSelection = false): boolean {
     if (pasteChoice || linkChoice || event.isComposing) return false;
     const presenting = isPresenting(project, play);
     const presentationAction = presenting ? shortcutFor(event, false, false, 'presentation') : null;
@@ -316,9 +316,9 @@ export function useProjectCanvas({
     }
     if (isTextField(event.target)) return false;
     if (event.key === 'Escape') {
-      event.preventDefault();
       if (preview) previewClose();
-      else escapeCanvas();
+      else if (!escapeCanvas(deferSelection)) return false;
+      event.preventDefault();
       return true;
     }
     const heldAction = shortcutFor(event, false, false, 'held');
@@ -637,7 +637,7 @@ export function useProjectCanvas({
     deleteSelectedLayers, minimapVisible, stopTransition, touched, setCamera, selectedPointerId, armedPointer,
     startReattach, selectedElementTargets, startElementResize, editingElement, editingScreen,
     commitEditingText, finishEditingText, placeholderChoice, resolvePlaceholder, setPlaceholderChoice,
-    submitRequestDraft, askRequestDraft, cancelRequestDraft, selectedItem, selectedItemScreen, createdItem, updateReference,
+    submitRequestDraft, cancelRequestDraft, selectedItem, selectedItemScreen, createdItem, updateReference,
     startReferenceResize, pasteChoice, setPasteChoice, confirmPaste, linkChoice, linkCopies, setLinkChoice,
     preview, previewRefresh, previewClose, dropNotice, setDropNotice,
   };
