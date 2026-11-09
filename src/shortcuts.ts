@@ -70,7 +70,7 @@ const bindings: Omit<Binding, "display">[] = [
   { action: 'renameLayer', label: 'Rename selected layer', group: 'Edit', keys: [{ key: 'F2', shift: false }] },
 
   { action: 'bold', label: 'Toggle bold', group: 'Edit', keys: [mod('b')], inText: true },
-  { action: 'italic', label: 'Toggle italic', group: 'Edit', keys: [mod('i')], inText: true },
+  { action: 'italic', label: 'Toggle italic', group: 'Edit', keys: [mod('i')], inText: true, textOnly: true },
   { action: 'fontSizeUp', label: 'Increase font size', group: 'Edit', keys: [{ code: 'Period', mod: true, shift: true }, modShift('>')] },
   { action: 'fontSizeDown', label: 'Decrease font size', group: 'Edit', keys: [{ code: 'Comma', mod: true, shift: true }, modShift('<')] },
   { action: 'opacity100', canvasOnly: true, label: 'Opacity 100%', group: 'Edit', keys: [plain('0')] },

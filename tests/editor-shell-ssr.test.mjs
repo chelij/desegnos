@@ -77,7 +77,7 @@ try {
       project: { ...project, pages: [page] }, busy: false, exports: { destination: null, job: null, sending: false, error: '' },
       selectBoundary: noop, setIncluded: noop, setOutput: noop, close: noop,
     }));
-    assert.match(html, /<option value="webpage" selected="">Page<\/option>/);
+    assert.match(html, /<option value="webpage" selected="">HTML<\/option>/);
     assert.doesNotMatch(html, /<option value="appScreen"/);
     assert.match(html, />Preview<\/button>/);
     assert.equal(page.output, 'webpage');
