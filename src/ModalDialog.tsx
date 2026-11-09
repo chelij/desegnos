@@ -5,18 +5,18 @@ import { NoticeHost, NoticeProvider } from './ProblemBanner';
 /**
  * A blocking question or account settings popup. Canvas editing stays in panels or inline.
  */
-export function ModalDialog({ title, close, children, className = '', showClose = false }: { title: string; close: () => void; children: ReactNode; className?: string; showClose?: boolean }) {
+export function ModalDialog({ title, close, children, className = '', showClose = false, open = true }: { title: string; close: () => void; children: ReactNode; className?: string; showClose?: boolean; open?: boolean }) {
   const ref = useRef<HTMLDialogElement>(null);
   useLayoutEffect(() => {
     const dialog = ref.current;
-    if (!dialog) return;
+    if (!dialog || !open) return;
     const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     dialog.showModal();
     // A field to type in comes first, then the primary action; a selector list would take whichever is first in the DOM.
     (dialog.querySelector<HTMLElement>('input:not([type="hidden"]):not(:disabled), textarea:not(:disabled)')
       ?? dialog.querySelector<HTMLElement>('.primary') ?? dialog.querySelector<HTMLElement>('button'))?.focus({ preventScroll: true });
     return () => { dialog.close(); if (opener?.isConnected) opener.focus({ preventScroll: true }); };
-  }, []);
+  }, [open]);
   // Keys stay inside the dialog so canvas shortcuts such as Delete never act behind it.
   return <dialog ref={ref} className={`modal-dialog ${className}`.trim()} aria-label={title}
     onCancel={event => { event.preventDefault(); close(); }}

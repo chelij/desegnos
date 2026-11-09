@@ -78,21 +78,21 @@ export function useEditor({ initialView }: { initialView?: WorkspaceView } = {})
   const saveState = useRef<SaveState>(saving);
   function transitionSave(next: SaveState) { saveState.current = next; setSaving(next); }
   const generationJob = useRef<GenerationJobView | null>(null);
-  const { closeRequest, setCloseRequest, confirmExit } = useWindowClose({ settle, current, generation: generationJob, aiAuthentication: aiCurrent, setError });
-
-  const { updateState, dismissUpdate, checkForUpdates, installUpdate, openRelease } = useUpdateCheck(setOpenFailure, confirmExit);
-
   const selectedElementPageId = propertySelection(project, canvasSelection, canvasFocus, {}).selectedElementPageId;
   const exports = useExportJobs({ current, panels, panelActions, accept, setNotice, settle, setError, setOpenFailure, openPanel, closePanel, mutate, canvasFocus, selectedElementPageId, play, setPlay, view, panel, aiConnected: aiReady(aiSettings, null), spendingLimitUsd: aiSettings?.settings.spendingLimitUsd ?? null });
   const { preview, closePreview, checkedStates, checkedProject } = exports;
 
   const {
     chooseSaveConflict, closeUntitledSave, saveUntitledProject, save,
-    closeProject, switchProjectTab, closeProjectTab, open, openRecent, newUntitled,
+    closeProject, switchProjectTab, closeProjectTab, saveAll, discardAll, open, openRecent, newUntitled,
     recover, dismissRecoveries, travel, saveCopy, compactHistory } = createProjectCommands({
     setPendingRecovery, setError, saveState, transitionSave, current, panels, panelActions, settle, queue, accept, setNotice, refreshRecent,
     setReplacement, setCanvasSelection, setCanvasFocus, setShowStartPage,
     setConfirmation, resolvedTheme, closePanel, setHistoryEpoch });
+
+  const { closeRequest, setCloseRequest, confirmExit } = useWindowClose({ saveAll, discardAll, settle, current, generation: generationJob, aiAuthentication: aiCurrent, setError });
+
+  const { updateState, dismissUpdate, checkForUpdates, installUpdate, openRelease } = useUpdateCheck(setOpenFailure, confirmExit);
 
   const { createCanvasBoundary, addProjectBoundary, updateCanvasPage, updateCanvasPageSize, addCanvasPageSize } = useBoundaryCommands(current, mutate, canvasRef, selectCanvasBoundary);
   const canvasEdits = useCanvasEdits({ current, mutate, edits, run, setNotice, travel, canvasRef, setCanvasSelection, setCanvasFocus, setCanvasFocusSize });

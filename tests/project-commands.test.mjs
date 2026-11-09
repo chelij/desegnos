@@ -117,6 +117,59 @@ try {
     });
   }
 
+  await test('closing a dirty background tab uses the active Save/Discard/Cancel question', async () => {
+    const { state, env, closeProjectTab } = setup();
+    const tabs = [{ id: 'front', dirty: false }, { id: 'back', dirty: true }];
+    env.current.current = { project: { id: 'front' }, openProjects: tabs };
+    env.accept = workspace => { env.current.current = workspace; };
+    env.setCanvasSelection = env.setCanvasFocus = () => {};
+    env.setReplacement = replacement => { state.replacement = replacement; };
+    state.respond = command => {
+      assert.equal(command, 'switch_project');
+      return { project: { id: 'back' }, openProjects: tabs, dirty: true };
+    };
+    await closeProjectTab('back');
+    assert.equal(state.replacement.label, 'close this project');
+    assert.deepEqual(state.calls.map(call => call.command), ['switch_project']);
+  });
+  for (const cancelled of [false, true]) await test(`save all ${cancelled ? 'stops on cancellation' : 'saves all dirty tabs'} and restores the original tab`, async () => {
+    const { state, env, saveAll } = setup();
+    const tabs = [{ id: 'front', dirty: false }, { id: 'one', dirty: true }, { id: 'two', dirty: true }];
+    const workspace = id => ({ project: { id }, openProjects: tabs, dirty: tabs.find(tab => tab.id === id).dirty, anyDirty: tabs.some(tab => tab.dirty) });
+    env.current.current = workspace('front');
+    env.accept = next => { env.current.current = next; };
+    env.setCanvasSelection = env.setCanvasFocus = () => {};
+    state.respond = (command, args) => {
+      if (command === 'switch_project') return workspace(args.projectId);
+      assert.equal(command, 'save_project_checked');
+      if (cancelled) return { status: 'cancelled' };
+      const id = env.current.current.project.id;
+      tabs.find(tab => tab.id === id).dirty = false;
+      return { status: 'saved', workspace: workspace(id) };
+    };
+    assert.equal(await saveAll(), !cancelled);
+    assert.equal(env.current.current.project.id, 'front');
+    assert.equal(state.calls.filter(call => call.command === 'save_project_checked').length, cancelled ? 1 : 2);
+    assert.equal(tabs.find(tab => tab.id === 'two').dirty, cancelled);
+  });
+  await test('discard all explicitly discards each dirty project without touching clean tabs', async () => {
+    const { state, env, discardAll } = setup();
+    const tabs = [{ id: 'clean', dirty: false }, { id: 'dirty', dirty: true }];
+    env.current.current = { project: { id: 'clean' }, openProjects: tabs };
+    state.result = { project: { id: 'clean' }, openProjects: [tabs[0]] };
+    await discardAll();
+    assert.deepEqual(state.calls, [{ command: 'close_project', args: { projectId: 'dirty', discard: true } }]);
+  });
+  await test('clicking the active project tab on Home returns to its canvas', async () => {
+    const { state, env, switchProjectTab } = setup();
+    env.current.current = { project: { id: 'front' } };
+    const visibility = [];
+    env.setShowStartPage = value => visibility.push(value);
+    await switchProjectTab('front');
+    assert.deepEqual(visibility, [false]);
+    assert.deepEqual(state.calls, []);
+  });
+
   await test('concurrent named saves share one request and a failed save can be retried', async () => {
     const { state, save } = setup();
     state.failure = new Error('Disk unavailable');
