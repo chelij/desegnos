@@ -1,3 +1,4 @@
+import { useProjectDraft } from './session/useProjectDraft';
 import { errorValue, type ErrorValue } from './errorMessage.js';
 import { Notice } from './ProblemBanner.js';
 import { userError, generationError } from './userErrors.js';
@@ -32,7 +33,7 @@ export function GenerationLog({ job: currentJob, operation, error, project, cont
   const [past, setPast] = useState<GenerationJobView | null>(null);
   const [historyError, setHistoryError] = useState<ErrorValue>('');
   const [loadingPast, setLoadingPast] = useState(false);
-  const [replyText, setReplyText] = useState('');
+  const [replyText, setReplyText] = useProjectDraft(project.id, 'aiReply', '');
   const [replyError, setReplyError] = useState<ErrorValue>('');
   const [replySending, setReplySending] = useState(false);
   const replyBox = useRef<HTMLTextAreaElement>(null);
@@ -141,6 +142,7 @@ export function GenerationLog({ job: currentJob, operation, error, project, cont
           {job.usage && <p className="log-meta token-footer">{job.usage.inputTokens.toLocaleString()} tokens sent · {job.usage.outputTokens.toLocaleString()} received</p>}
           {!working && targets.length > 0 && <div className="log-reply">
             <textarea ref={replyBox} rows={1} value={replyText} aria-label="Reply to the AI" placeholder="Reply to the AI…" maxLength={MAX_PROMPT_CHARS} onChange={event => setReplyText(event.target.value)} onKeyDown={event => { if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) { event.preventDefault(); void sendReply(); } }} />
+            <button type="button" disabled={replySending || !replyText} onClick={() => setReplyText('')}>Discard draft</button>
             <button type="button" className="primary" disabled={busy || replySending || !replyText.trim()} onClick={() => void sendReply()}>Send</button>
           </div>}
           {replyError && <Notice variant="error" message={userError(replyError)} dismiss={() => setReplyError('')} />}
