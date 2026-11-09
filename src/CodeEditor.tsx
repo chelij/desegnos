@@ -3,7 +3,7 @@ import { Annotation, ChangeSet, Compartment, EditorState, StateEffect, StateFiel
 import { Decoration, drawSelection, EditorView, highlightActiveLineGutter, keymap, lineNumbers, type DecorationSet } from '@codemirror/view';
 import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands';
 import { bracketMatching, HighlightStyle, indentOnInput, indentUnit, syntaxHighlighting } from '@codemirror/language';
-import { search, SearchQuery, searchKeymap, setSearchQuery } from '@codemirror/search';
+import { openSearchPanel, search, SearchQuery, searchKeymap, setSearchQuery } from '@codemirror/search';
 import { html } from '@codemirror/lang-html';
 import { css } from '@codemirror/lang-css';
 import { javascript } from '@codemirror/lang-javascript';
@@ -40,7 +40,7 @@ const colours = HighlightStyle.define([
 export const CodeEditor = forwardRef<CodeEditorHandle, {
   language: Tab; label: string; text: string; projection: HtmlProjection; hiddenMetadata: boolean; readOnly: boolean; active: boolean;
   marks: CodeLineMark[]; query: string; focusLine: number | null;
-  change: (text: string, projection: HtmlProjection) => void; cursor: (offset: number) => void; flush: () => void; saveProject: () => void; find: () => void;
+  change: (text: string, projection: HtmlProjection) => void; cursor: (offset: number) => void; flush: () => void; saveProject?: () => void; find?: () => void;
 }>(function CodeEditor(props, ref) {
   const host = useRef<HTMLDivElement>(null);
   const editor = useRef<EditorView | null>(null);
@@ -59,8 +59,9 @@ export const CodeEditor = forwardRef<CodeEditorHandle, {
       editable.current.of([EditorState.readOnly.of(current.readOnly), EditorView.editable.of(!current.readOnly)]),
       EditorView.contentAttributes.of({ 'aria-label': current.label, role: 'textbox', 'aria-multiline': 'true', spellcheck: 'false', 'data-testid': `source-editor-${current.language}` }),
       keymap.of([
-        { key: 'Mod-s', run: () => { latest.current.saveProject(); return true; }, stopPropagation: true },
-        { key: 'Mod-f', run: () => { latest.current.find(); return true; }, stopPropagation: true },
+        // Without a local Save handler, flush first and let the project shortcut handle it.
+        { key: 'Mod-s', run: () => { latest.current.flush(); if (!latest.current.saveProject) return false; latest.current.saveProject(); return true; }, stopPropagation: true },
+        { key: 'Mod-f', run: view => { if (latest.current.find) latest.current.find(); else openSearchPanel(view); return true; }, stopPropagation: true },
         indentWithTab, ...historyKeymap, ...defaultKeymap, ...searchKeymap,
       ]),
       EditorView.domEventHandlers({ blur: () => { latest.current.flush(); } }),
