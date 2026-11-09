@@ -72,11 +72,11 @@ type BoundarySnapOptions = {
 };
 
 /** Match unsnapped geometry first; use the grid fallback independently on unmatched axes. */
-export function snapBoundaryRect(rect: Rect, boundaries: Boundary[], threshold: number, options: BoundarySnapOptions = {}) {
+export function snapBoundaryRect(rect: Rect, boundaries: { sizeId: string; rect: Rect }[], threshold: number, options: BoundarySnapOptions = {}) {
   const candidates = boundaries.filter(item => item.sizeId !== options.excludeSizeId);
   const result = { ...(options.fallback ?? rect) };
   const offsets: { x: number | null; y: number | null } = { x: null, y: null };
-  const matches: { axis: 'x' | 'y'; value: number; boundaries: Boundary[] }[] = [];
+  const matches: { axis: 'x' | 'y'; value: number; boundaries: { sizeId: string; rect: Rect }[] }[] = [];
   for (const axis of ['x', 'y'] as const) {
     const dimension = axis === 'x' ? 'width' : 'height';
     const edges = options.corner ? [options.corner[axis]] : [0, 0.5, 1];

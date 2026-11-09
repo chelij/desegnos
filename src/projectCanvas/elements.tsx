@@ -317,8 +317,9 @@ function projectMeasuredSelection(rows: MeasuredSelection[], from: CanvasCamera,
 }
 
 /** Selection lives in screen pixels above the transformed layer. */
-export function ElementSelectionOverlay({ surface, project, selection, camera, version, onResizeStart }: {
+export function ElementSelectionOverlay({ surface, project, selection, camera, version, onResizeStart, onResizeKey }: {
   surface: { current: HTMLDivElement | null }; project: Project; selection: ElementTarget[]; camera: CanvasCamera; version: string;
+  onResizeKey: (event: import('react').KeyboardEvent, corner: ElementCorner) => void;
   onResizeStart: (event: ReactPointerEvent<HTMLButtonElement>, elementId: string, corner: ElementCorner, sizeId: string | null) => void;
 }) {
   const [measured, setMeasured] = useState<{ rows: MeasuredSelection[]; camera: CanvasCamera } | null>(null);
@@ -344,16 +345,22 @@ export function ElementSelectionOverlay({ surface, project, selection, camera, v
   }, [surface]);
   const rects = measured ? projectMeasuredSelection(measured.rows, measured.camera, camera) : [];
   if (!selection.length) return null;
-  const editable = selection.length === 1 ? rects.find(row => !row.inherited) ?? rects[0] ?? null : null;
+  const primary = rects.filter(row => selection.some(target => target.elementId === row.elementId
+    && row.sizeId === (target.sizeId ?? project.pages.find(page => page.id === target.pageId)?.sizes[0].id)));
+  const left = Math.min(...primary.map(row => row.rect.left)), top = Math.min(...primary.map(row => row.rect.top));
+  const shared = primary.length ? { left, top, width: Math.max(...primary.map(row => row.rect.left + row.rect.width)) - left,
+    height: Math.max(...primary.map(row => row.rect.top + row.rect.height)) - top } : null;
+  const editable = selection.length === 1 ? rects.find(row => !row.inherited) ?? rects[0] ?? null : shared ? { rect: shared } : null;
   return <>
-    {rects.map(row => <div key={`${row.elementId}:${row.sizeId}`} className={`element-selection-box${row.inherited ? ' inherited' : ''}`}
+    {selection.length > 1 && shared && <div className="element-selection-box" style={{ left: shared.left, top: shared.top, width: shared.width, height: shared.height }} />}
+    {(selection.length > 1 ? rects.filter(row => row.inherited) : rects).map(row => <div key={`${row.elementId}:${row.sizeId}`} className={`element-selection-box${row.inherited ? ' inherited' : ''}`}
       style={{ left: row.rect.left, top: row.rect.top, width: row.rect.width, height: row.rect.height }} />)}
-    {editable && selection.length === 1 && ELEMENT_CORNERS.map(corner => {
+    {editable && ELEMENT_CORNERS.map(corner => {
       const rect = editable.rect;
       const x = corner === 'nw' || corner === 'w' || corner === 'sw' ? rect.left : corner === 'ne' || corner === 'e' || corner === 'se' ? rect.left + rect.width : rect.left + rect.width / 2;
       const y = corner === 'nw' || corner === 'n' || corner === 'ne' ? rect.top : corner === 'sw' || corner === 's' || corner === 'se' ? rect.top + rect.height : rect.top + rect.height / 2;
       return <button key={corner} type="button" className={`element-handle ${corner}`} data-element-handle={corner} aria-label={`Resize ${corner}`} title="Drag to resize"
-        style={{ left: x - 4, top: y - 4 }} onPointerDown={event => onResizeStart(event, selection[0].elementId, corner, selection[0].sizeId)} />;
+        style={{ left: x - 4, top: y - 4 }} onKeyDown={event => onResizeKey(event, corner)} onPointerDown={event => onResizeStart(event, selection[0].elementId, corner, selection[0].sizeId)} />;
     })}
   </>;
 }

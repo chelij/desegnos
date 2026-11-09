@@ -1,3 +1,5 @@
+import { useLayoutEffect, useState } from 'react';
+import { ContextMenu, type MenuItem } from './Menus';
 import { CanvasLayers } from './dock/layers';
 import { ExportPanel } from './dock/exportPanel';
 import { HistoryPanel } from './dock/historyPanel';
@@ -19,7 +21,7 @@ import type { Project } from './types';
 /** The tool strip, the canvas with its log, and the dock of panels beside it. */
 export function CanvasWorkspace({ editor, project }: { editor: Editor; project: Project }) {
   const {
-    actions, run, view, panel, closePanel, panels, panelActions, canvasRef, canvasTool, chooseTool, canvasZoom, boundaryKind, setBoundaryKind,
+    actions, run, view, panel, closePanel, panels, panelActions, canvasRef, canvasTool, chooseTool, boundaryKind, setBoundaryKind,
     requestToolShape, setRequestToolShape, armInsert, insertSignal, play, setPlay, playElement, exports, edits, mutate, pending, accept,
     setNotice, setError, setShowAiSettings, historyEpoch, compactHistory, canvasBoundaries, canvasSelection, canvasFocus, canvasFocusSize,
     widthPreview, selectCanvasBoundary, selectCanvasReference, selectCanvasPointer, selectCanvasRequest, selectCanvasElement, clearCanvasSelection,
@@ -27,6 +29,11 @@ export function CanvasWorkspace({ editor, project }: { editor: Editor; project: 
     changeCanvasTool, reportCanvasZoom, createCanvasBoundary, addNamedViewAt, saveCurrentView, groupCanvasElements, ungroupCanvasElements,
     generation, generate, showGenerationStatus, openGeneration, editGenerationRequest, replyToGeneration, aiSettings, openPanel,
     updateCanvasPage, moveCanvasElementTo, removeLinkedDefinition, addProjectBoundary, views, addNamedView, renameNamedView, removeNamedView } = editor;
+  const [contextPoint, setContextPoint] = useState<{ x: number; y: number } | null>(null);
+  const [contextItems, setContextItems] = useState<MenuItem[]>([]);
+  useLayoutEffect(() => {
+    if (contextPoint) setContextItems((['cut', 'copy', 'paste', 'duplicate', 'delete', 'group', 'ungroup', 'forward', 'backward', 'renameLayer', 'selectAll'] as const).map(action => actions.menuItem(action)));
+  }, [contextPoint, canvasSelection, canvasFocus]);
   const presenting = isPresenting(project, play);
   const playingPage = playIsActive(play) ? project.pages.find(page => page.id === play.boundary) ?? null : null;
   const playingSize = playingPage ? playingPage.sizes.find(size => size.id === canvasFocusSize) ?? playingPage.sizes[0] ?? null : null;
@@ -34,11 +41,20 @@ export function CanvasWorkspace({ editor, project }: { editor: Editor; project: 
   const openImport = () => actions.perform('importContext');
   const openBrief = () => openPanel({ kind: 'notes', section: 'decisions' });
   return <>
-    <div className="editor-body">
+    {contextPoint && <ContextMenu key={`${contextPoint.x}:${contextPoint.y}`} {...contextPoint} items={contextItems} close={() => setContextPoint(null)} />}
+    <div className="editor-body" onContextMenu={event => {
+      if (!(event.target instanceof Element) || event.target.closest('input, textarea, [contenteditable="true"]')) return;
+      const canvas = event.target.closest('.project-canvas');
+      const row = event.target.closest<HTMLElement>('.dock-tree-row');
+      const item = event.target.closest('.dock-tree li')?.querySelector<HTMLButtonElement>(':scope > .dock-tree-select');
+      if (!canvas && !row && !item) return;
+      event.preventDefault();
+      if (canvas) canvasRef.current?.selectContextTarget(event);
+      else if (row && !row.dataset.selected) row.querySelector<HTMLButtonElement>('.dock-tree-select')?.click();
+      else if (item && item.getAttribute('aria-pressed') !== 'true') item.click();
+      setContextPoint({ x: event.clientX, y: event.clientY });
+    }}>
       {!panels.hidden && <ToolStrip tool={canvasTool.kind} onTool={chooseTool}
-        zoom={canvasZoom}
-        perform={actions.perform}
-        onZoom={value => canvasRef.current?.zoomTo(value)}
         boundaryKind={boundaryKind} onBoundaryKind={setBoundaryKind}
         requestShape={requestToolShape} onRequestShape={setRequestToolShape}
         onInsert={armInsert} insertSignal={insertSignal} />}

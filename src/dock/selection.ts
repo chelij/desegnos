@@ -17,7 +17,7 @@ export function propertySelection(project: Project | null, canvasSelection: Canv
   const selectedElementPageId = selectedElementTargets.length && selectedElementTargets.every(target => target.pageId === selectedElementTargets[0].pageId) ? selectedElementTargets[0].pageId : null;
   const selectedElements = selectedElementPageId && project
     ? selectedElementTargets.flatMap(target => {
-      const element = findPageElement(project, target.pageId, target.elementId);
+      const element = findPageElement(project, target.pageId, target.elementId, target.sizeId);
       return element ? [element] : [];
     })
     : [];

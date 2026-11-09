@@ -34,14 +34,14 @@ export const ProjectCanvas = forwardRef<ProjectCanvasHandle, ProjectCanvasProps>
     openPlaceholder, viewport, inverse, boundaries, requestDraft, draftArea, movingItems, draftNote, draft, boundaryGuides,
     draftElement, marquee, zoomRect, entries, autoLinks, behaviours, pointerDraft, selectedPointerIds, choosePointer,
     createdPointer, selectionScreen, viewSize, selectionFill, selectionLinked,
-    selectionLinkable, selectionHyperlink, focusElementLink, selectionScope, setSelectionFill, alignSelection, distributeSelection, setSelectionScope,
+    selectionLinkable, selectionHyperlink, focusElementLink, setSelectionFill, alignSelection, distributeSelection,
     startRequestOnSelection, linkSelection, unlinkSelection, duplicateElements, deleteSelectedLayers,
     minimapVisible, stopTransition, touched, setCamera, selectedPointerId, armedPointer, startReattach,
-    selectedElementTargets, startElementResize, editingElement, editingScreen, commitEditingText,
+    resizeSelectionKey, resizeReferenceKey, selectedElementTargets, startElementResize, editingElement, editingScreen, commitEditingText,
     placeholderChoice, resolvePlaceholder, setPlaceholderChoice, submitRequestDraft, askRequestDraft,
     cancelRequestDraft, selectedItem, selectedItemScreen, createdItem, startReferenceResize, pasteChoice,
     setPasteChoice, confirmPaste, linkChoice, linkCopies, setLinkChoice, dropNotice,
-    setDropNotice,
+    setDropNotice, layerField, setLayerField, commitLayerField,
   } = useProjectCanvas({ ...edits, editProject, project, openPage, createBoundary, saveView, selection, focused, selectBoundary, selectReference, selectPointer, selectElement, clearSelection, removeSelection, removeElements, deleteBoundary, elementToReference, referenceToElement, attachToRequest, selectRequest, groupElements, ungroupElements, focusRequest, pointerStates, tool, insertKind, onTool, boundaryKind, requestShape, focusedSize, widthPreview, onZoom, play, onPlayBoundary, onPlayElement, onPlayExit, preview, previewClose, previewRefresh, generate }, ref);
   const presenting = isPresenting(project, play);
   const draftRequest = requestDraft ? singleTargetRequest(project, requestDraft.targets) : null;
@@ -70,6 +70,7 @@ export const ProjectCanvas = forwardRef<ProjectCanvasHandle, ProjectCanvasProps>
     onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) setPointerFocus(false); }}
     onPointerDown={pointerDown} onKeyDown={keyDown} onDoubleClickCapture={doubleClick} onPaste={paste}
     onDragOver={event => { if (!isTextField(event.target)) event.preventDefault(); }} onDrop={dropText}>
+    {!project.pages.length && ['rect', 'ellipse', 'line', 'insert'].includes(tool) && <div className="canvas-empty-draw" role="status">Draw a page first</div>}
     <input ref={imagePicker} type="file" hidden accept={PICTURE_ACCEPT} onChange={event => { chooseImage(event.target.files?.[0]); event.target.value = ''; }} />
     <div className="project-canvas-layer" style={{ transform: `translate(${camera.x}px, ${camera.y}px) scale(${camera.zoom})`, '--canvas-zoom': camera.zoom } as CSSProperties}>
       <BoundaryLayer project={scrubbed.project} boundaries={scrubbed.boundaries} focused={focused} focusedSize={focusedSize} selection={selection}
@@ -95,15 +96,21 @@ export const ProjectCanvas = forwardRef<ProjectCanvasHandle, ProjectCanvasProps>
     <BehaviourBadges entries={behaviours} camera={camera} viewport={viewport} pointerStates={pointerStates} enabled={tool === 'select'}
       onSelect={pointer => focusRequest(pointer.from)} />
     <BoundaryLabels project={project} boundaries={boundaries} moving={moving} draft={draft} draftKind={boundaryKind} focused={focused} focusedSize={focusedSize} selection={selection} camera={camera} openPage={openPage} />
-    {selectionScreen && <SelectionBar screen={selectionScreen} viewWidth={viewSize.width} fill={selectionFill} linked={selectionLinked} linkable={selectionLinkable} hyperlink={selectionHyperlink} scope={selectionScope}
-      onFill={setSelectionFill} onAlign={alignSelection} onDistribute={distributeSelection} count={selectedElementTargets.length} onScope={setSelectionScope} onRequest={() => { startRequestOnSelection(); }}
+    {layerField && <form className="floating-bar selection-field" style={{ left: Math.max(8, Math.min(selectionScreen?.left ?? 24, viewSize.width - 328)), top: Math.max(8, Math.min((selectionScreen?.top ?? 24) + (selectionScreen?.height ?? 0) + 48, viewSize.height - 48)) }}
+      onPointerDown={event => event.stopPropagation()} onSubmit={event => { event.preventDefault(); const input = event.currentTarget.elements.namedItem('value') as HTMLInputElement; commitLayerField(input.value); }}>
+      <input key={`${layerField.elementId}:${layerField.field}`} name="value" autoFocus aria-label={layerField.field === 'name' ? 'Layer name' : 'Link to'} defaultValue={layerField.value}
+        onFocus={event => event.currentTarget.select()} onKeyDown={event => { event.stopPropagation(); if (event.key === 'Escape') { event.preventDefault(); setLayerField(null); surface.current?.focus({ preventScroll: true }); } }} />
+      <button type="submit">Save</button>
+    </form>}
+    {selectionScreen && <SelectionBar screen={selectionScreen} viewWidth={viewSize.width} fill={selectionFill} linked={selectionLinked} linkable={selectionLinkable} hyperlink={selectionHyperlink}
+      onFill={setSelectionFill} onAlign={alignSelection} onDistribute={distributeSelection} count={selectedElementTargets.length} onRequest={() => { startRequestOnSelection(); }}
       onLinkTo={focusElementLink} onLink={linkSelection} onUnlink={unlinkSelection} onDuplicate={duplicateElements} onDelete={deleteSelectedLayers} />}
     {minimapVisible && <Minimap boundaries={boundaries} reference={project.reference} camera={camera} viewSize={viewSize}
       move={next => { stopTransition(); touched.current = true; setCamera(next); }} />}
     <PointerHandles entries={entries} camera={camera} selectedId={selectedPointerId} armed={armedPointer} onStart={startReattach} />
     {!editing && <ElementSelectionOverlay surface={surface} project={project} selection={selectedElementTargets} camera={camera}
       version={scrubbed.boundaries.filter(boundary => boundaryVisible(moving?.sizeId === boundary.sizeId ? moving.rect : boundary.rect, viewport, 200 / camera.zoom)).map(boundary => boundary.sizeId).join(',') + '|'
-        + Object.entries(movingElements).map(([id, rect]) => `${id}:${rect.x},${rect.y},${rect.width},${rect.height}`).join('|')} onResizeStart={startElementResize} />}
+        + Object.entries(movingElements).map(([id, rect]) => `${id}:${rect.x},${rect.y},${rect.width},${rect.height}`).join('|')} onResizeStart={startElementResize} onResizeKey={resizeSelectionKey} />}
     {editing && editingElement && editingScreen && <ElementTextEditor key={`${editing.elementId}:${editing.created}`} element={editingElement} screen={editingScreen} zoom={camera.zoom}
       autoWidth={editing.autoWidth} autoFocus onCommit={commitEditingText} />}
     {placeholderChoice && <PlaceholderChoiceRow screen={placeholderChoice.screen}
@@ -117,7 +124,7 @@ export const ProjectCanvas = forwardRef<ProjectCanvasHandle, ProjectCanvasProps>
     {selectedItem && selectedItemScreen && <>
       {CORNERS.map(corner => <button key={corner} type="button" data-reference-corner={corner} className={`canvas-grip reference-grip ${corner}`} aria-label={`Resize reference item ${corner}`} title="Drag to resize"
         style={{ left: selectedItemScreen.left + (corner === 'ne' || corner === 'se' ? selectedItemScreen.width : 0) - 5, top: selectedItemScreen.top + (corner === 'sw' || corner === 'se' ? selectedItemScreen.height : 0) - 5 }}
-        onPointerDown={event => startReferenceResize(event, corner, selectedItem)} />)}
+        onKeyDown={event => resizeReferenceKey(event, corner, selectedItem)} onPointerDown={event => startReferenceResize(event, corner, selectedItem)} />)}
     </>}
     {pasteChoice && <PasteChoiceRow screen={pasteChoice.screen} value={pasteChoice.value} useDefault={pasteChoice.useDefault}
       change={value => setPasteChoice(current => current ? { ...current, value } : current)}

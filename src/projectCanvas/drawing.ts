@@ -1,17 +1,18 @@
+import { snapCanvasPoint } from './grid';
 import { type BoundaryToolKind, boundaryDefaults } from './boundaryDefaults';
 import { type PointerEvent as ReactPointerEvent } from 'react';
 import type { Boundary } from './boundaryLayout';
 import type { Point } from './camera';
 import type { Element, ElementKind, Project, Rect } from '../types';
 import { hasManySizes } from './sizes';
-import { elementLocalRect, findPageElement, snapPoint } from './elementGeometry';
+import { elementLocalRect, findPageElement } from './elementGeometry';
 import { createElement, createTextElement, forBackground, withPickedColours, elementChildrenOf } from './elementGeometry';
 import { pictureDataUri } from '../pictureFile';
 import { DrawElementDrag, Drag, boxParentAt } from './interactionTypes';
 
 export type PendingText = { element: Element; pageId: string; parentId: string | null; index: number; sizeId: string | null; worldRect: Rect };
 
-export type TextSession = { pageId: string; sizeId: string; elementId: string; autoWidth: boolean; created: boolean };
+export type TextSession = { pageId: string; sizeId: string; elementId: string; autoWidth: boolean; created: boolean; allSizes?: boolean };
 export type TextEditing =
   | { kind: 'idle' }
   | { kind: 'pending'; draft: PendingText }
@@ -99,7 +100,7 @@ export function createDrawingActions(context: () => DrawingContext) {
     event.preventDefault();
     beginPointerSession(event);
     const pointerStart = point;
-    point = project.gridSettings.snap && !event.altKey ? snapPoint(point, project.gridSettings.spacing) : point;
+    point = !event.altKey ? snapCanvasPoint(project, point, boundary.sizeId) : point;
     const rect = { ...point, width: 0, height: 0 };
     drag.current = { kind: 'draw-element', pointerId: event.pointerId, start: point, pointerStart, pageId: boundary.pageId, sizeId: boundary.sizeId, parentId, parentOrigin, boundary: boundary.rect, rect, elementKind: kind, line, rotation: 0, moved: false };
     return drag.current;
@@ -107,7 +108,7 @@ export function createDrawingActions(context: () => DrawingContext) {
 
   async function persistDraw(rect: Rect, clicked = false) {
     const { busy, boundaryKind, createBoundary, selectBoundary, onTool } = context();
-    if (clicked) rect = boundaryDefaults(context().project, boundaryKind);
+    if (clicked) rect = { ...boundaryDefaults(context().project, boundaryKind), x: rect.x, y: rect.y };
     busy.current = true;
     try {
       const pageId = await createBoundary(rect, boundaryKind);

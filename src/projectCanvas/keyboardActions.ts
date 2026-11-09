@@ -27,6 +27,7 @@ export type Painter =
 export type PainterEvent = { kind: 'copy'; style: import('../types').ElementStyle } | { kind: 'arm' | 'disarm' };
 
 export type KeyboardContext = {
+  editSelectionField: (field: 'name' | 'url') => void;
   editProject: ProjectCanvasProps['editProject'];
   createBoundary: ProjectCanvasProps['createBoundary'];
   drag: { current: Drag | null; };
@@ -68,6 +69,7 @@ export type KeyboardContext = {
   startRequestOnSelection: () => boolean;
   onTool: (tool: ProjectTool) => void;
   startRequestFromShape: () => boolean;
+  pasteSystemClipboard: (alwaysAsk?: boolean) => Promise<void>;
   copyElements: () => void;
   pasteElements: (alwaysAsk?: boolean) => void;
   duplicateElements: () => void;
@@ -77,6 +79,7 @@ export type KeyboardContext = {
   currentCamera: () => CanvasCamera;
   goToView: (view: NamedView) => void;
   closeRequestArea: (input: Rect | Point[], kind: 'rect' | 'ellipse' | 'polygon' | 'freehand') => void;
+  startEditingElement: (pageId: string, elementId: string, sizeId: string, created: boolean) => void;
   openPage: (pageId: string) => void;
 };
 
@@ -244,17 +247,16 @@ export function createKeyboardActions(context: () => KeyboardContext) {
 
   function setSelectionFill(value: string) {
     const { selection, project, updateElements } = context();
-    const groups = new Map<string, { id: string; style: Element['style'] }[]>();
+    const groups = new Map<string, ElementPatch[]>();
     for (const target of selection.filter(isElementTarget)) {
-      const element = findPageElement(project, target.pageId, target.elementId);
+      const element = findPageElement(project, target.pageId, target.elementId, target.sizeId);
       if (!element) continue;
-      const list = groups.get(target.pageId) ?? [];
-      if (!list.some(item => item.id === element.id)) list.push({ id: element.id, style: structuredClone(element.style) });
-      groups.set(target.pageId, list);
+      const style = structuredClone(element.style);
+      style.fill = value;
+      style.references = { ...style.references, fill: null };
+      groups.set(target.pageId, [...(groups.get(target.pageId) ?? []), { id: element.id, style, ...sizeTarget(target) }]);
     }
-    for (const [pageId, items] of groups) {
-      void updateElements(pageId, items.map(item => ({ id: item.id, style: { ...item.style, fill: value } })));
-    }
+    for (const [pageId, patches] of groups) void updateElements(pageId, patches);
   }
 
   function deleteSelectedLayers() {
@@ -362,8 +364,9 @@ export function createKeyboardActions(context: () => KeyboardContext) {
   add(['distributeHorizontal', 'distributeVertical'], () => elements().length >= 3,
     action => distributeSelection(action === 'distributeHorizontal' ? 'horizontal' : 'vertical'));
   add(['flipHorizontal', 'flipVertical', 'toggleHidden', 'toggleLocked', ...Object.keys(OPACITIES) as ShortcutAction[]], hasElements, selectionStyleAction);
-  add(['bold', 'italic'], () => !!context().editing, selectionStyleAction);
+  add(['bold', 'italic'], () => !!context().editing || elements().some(target => findPageElement(context().project, target.pageId, target.elementId, target.sizeId)?.kind === 'text'), selectionStyleAction);
   add(['fontSizeUp', 'fontSizeDown'], () => !context().editing && elements().some(target => findPageElement(context().project, target.pageId, target.elementId)?.kind === 'text'), selectionStyleAction);
+  add(['renameLayer'], () => elements().length === 1, () => context().editSelectionField('name'));
   add(['stack'], samePage, stackSelection);
   add(['delete'], () => context().selection.length > 0 || !!context().focused, () => {
     const { selection, focused, focusedSize, deleteBoundary } = context();
@@ -374,12 +377,12 @@ export function createKeyboardActions(context: () => KeyboardContext) {
   add(['link'], hasElements, linkSelection);
   add(['unlink'], hasElements, unlinkSelection);
   add(['selectAll'], () => true, selectAllSiblings);
-  add(['copy'], hasElements, () => context().copyElements());
-  add(['cut'], hasElements, () => { context().copyElements(); deleteSelectedLayers(); });
-  add(['paste', 'pasteChoice'], () => context().clipboard.current.length > 0 && context().pasteTarget() !== null,
-    action => context().pasteElements(action === 'pasteChoice'));
-  add(['duplicate'], () => hasElements() || (!!context().focused && !context().selection.length), () => {
-    if (hasElements()) { context().duplicateElements(); return; }
+  const hasCopyable = () => context().selection.some(target => ['element', 'reference', 'request'].includes(target.kind));
+  add(['copy'], hasCopyable, () => context().copyElements());
+  add(['cut'], hasCopyable, () => { context().copyElements(); deleteSelectedLayers(); });
+  add(['paste', 'pasteChoice'], () => true, action => { void context().pasteSystemClipboard(action === 'pasteChoice'); });
+  add(['duplicate'], () => hasCopyable() || (!!context().focused && !context().selection.length), () => {
+    if (hasCopyable()) { context().duplicateElements(); return; }
     const { project, focused, createBoundary, selectBoundary } = context();
     const page = project.pages.find(page => page.id === focused);
     if (!page) return;
@@ -398,8 +401,13 @@ export function createKeyboardActions(context: () => KeyboardContext) {
   add(['forward', 'front', 'backward', 'back'], hasElements, action => arrangeElements(action as ArrangeOperation));
   add(['selectChild'], () => {
     const target = elements()[0];
-    return !!target && elementChildrenOf(context().project, target.pageId, target.elementId).length > 0;
-  }, () => focusElement('child'));
+    return !!target && (findPageElement(context().project, target.pageId, target.elementId, target.sizeId)?.kind === 'text' || elementChildrenOf(context().project, target.pageId, target.elementId).length > 0);
+  }, () => {
+    const target = elements()[0];
+    const page = context().project.pages.find(page => page.id === target.pageId)!;
+    if (findPageElement(context().project, target.pageId, target.elementId, target.sizeId)?.kind === 'text') context().startEditingElement(target.pageId, target.elementId, target.sizeId ?? page.sizes[0].id, false);
+    else focusElement('child');
+  });
   add(['selectParent'], hasElements, () => focusElement('parent'));
   add(['nudge', 'nudgeFar'], hasElements, (action, options) => {
     const key = options.key ?? 'ArrowRight', step = action === 'nudgeFar' ? 10 : 1;
