@@ -101,8 +101,9 @@ export function useBoundaryCommands(current: import('react').RefObject<Workspace
       const page = project.pages.find(item => item.id === pageId);
       if (!page) return null;
       const last = page.sizes.at(-1)!;
-      const dimensions = SIZE_PRESETS.find(item => item.preset === preset)
-        ?? { label: sizeLabel(Math.round(width)), width: Math.round(width), height: Math.round(height) };
+      const found = SIZE_PRESETS.find(item => item.preset === preset);
+      const dimensions = found ? { label: found.label, width: found.width, height: found.height }
+        : { label: sizeLabel(Math.round(width)), width: Math.round(width), height: Math.round(height) };
       // A linked size of the same width already covers this preset: focus it instead of adding a
       // duplicate. The base size is never a match; a small base can still gain a phone size.
       const existing = preset !== 'custom' && page.sizes.slice(1).find(size => size.width === dimensions.width);
