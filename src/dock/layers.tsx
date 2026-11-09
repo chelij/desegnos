@@ -128,13 +128,13 @@ export function CanvasLayers({ project, boundaries, selection, focused, selectBo
   const shownPointers = pointers.filter(pointer => matches(pointerLabel(pointer, project)));
   const shownLinked = linked.filter(definition => matches(definition.name));
   const shownReference = [...project.reference].sort((first, second) => first.rect.y - second.rect.y || first.rect.x - second.rect.x).filter(item => matches(referenceLabel(item)));
-  return <ul className="dock-tree">
-    <li className="dock-search">
+  return <><div className="layers-controls">
+    <div className="dock-search">
       <input className="dock-search-input" type="search" aria-label="Search layers" placeholder="Search layers" value={query}
         onChange={event => setQuery(event.target.value)}
         onKeyDown={event => { if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); setQuery(''); } }} />
-    </li>
-    <li><button type="button" className="dock-action" onClick={addBoundary}><Icon name="plus" />Add {boundaryKindLabel(projectKind(project)).toLowerCase()}</button></li>
+    </div>
+    <button type="button" className="dock-action" onClick={addBoundary}><Icon name="plus" />Add {boundaryKindLabel(projectKind(project)).toLowerCase()}</button></div><ul className="dock-tree">
     <li><StylesSection project={project} command={styleCommand} /></li>
     <LayerGroup section="views" title="Views" add={addView} addLabel="Save the current view">
       {views.length > 0 && views.map(view => <ViewRow key={view.id} view={view} jump={() => jumpToView(view)} rename={name => renameView(view, name)} remove={() => removeView(view)} />)}
@@ -192,5 +192,5 @@ export function CanvasLayers({ project, boundaries, selection, focused, selectBo
         <button type="button" className="icon-button sm dock-row-toggle" aria-label={`Delete ${pointerLabel(pointer, project)}`} title="Delete pointer" onClick={() => removePointer(pointer.id)}><Icon name="trash" size={13} /></button>
       </li>)}
     </LayerGroup>}
-  </ul>;
+  </ul></>;
 }

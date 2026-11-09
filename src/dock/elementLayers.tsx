@@ -295,7 +295,8 @@ export function ElementLayers({ project, pageId, sizeId, elements, selection, se
     const node = list.current, scroll = node?.closest<HTMLElement>('.dock-panel-body');
     if (!node || !scroll) return;
     const top = node.getBoundingClientRect().top - scroll.getBoundingClientRect().top + index * LAYER_ROW_HEIGHT;
-    if (top < 0) scroll.scrollTop += top;
+    const controlsHeight = scroll.querySelector<HTMLElement>('.layers-controls')?.offsetHeight ?? 0;
+    if (top < controlsHeight) scroll.scrollTop += top - controlsHeight;
     else if (top + LAYER_ROW_HEIGHT > scroll.clientHeight) scroll.scrollTop += top + LAYER_ROW_HEIGHT - scroll.clientHeight;
     setViewport({ top: scroll.getBoundingClientRect().top - node.getBoundingClientRect().top, height: scroll.clientHeight });
   }, []);
