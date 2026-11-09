@@ -1,4 +1,5 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import { useFieldDraft } from '../CompactField';
 import { Icon } from '../icons';
 import { useFontFamilies } from './fonts';
 
@@ -8,7 +9,8 @@ export function FontField({ label, value, commit, disabled }: {
 }) {
   const families = useFontFamilies();
   const id = useId();
-  const [draft, setDraft] = useState(value);
+  const state = useFieldDraft(value, commit, value => !!value.trim(), value => value.trim(), 'Enter a font family.');
+  const { draft, setDraft } = state;
   const [open, setOpen] = useState(false);
   // Opening lists every font; only typing filters, so the current family never hides the list.
   const [query, setQuery] = useState('');
@@ -17,7 +19,6 @@ export function FontField({ label, value, commit, disabled }: {
   const list = useRef<HTMLUListElement>(null);
   // Choosing a row commits once; the blur that follows must not commit it again.
   const choosing = useRef(false);
-  useEffect(() => { setDraft(value); }, [value]);
   const filtered = useMemo(() => {
     const needle = query.trim().toLowerCase();
     return needle ? families.filter(name => name.toLowerCase().includes(needle)) : families;
@@ -30,9 +31,7 @@ export function FontField({ label, value, commit, disabled }: {
 
   function settle() {
     if (choosing.current) { choosing.current = false; return; }
-    const next = draft.trim();
-    if (!next) { setDraft(value); return; }
-    if (next !== value) commit(next);
+    state.settle();
   }
   function choose(name: string) {
     choosing.current = true;
@@ -43,10 +42,10 @@ export function FontField({ label, value, commit, disabled }: {
     input.current?.blur();
   }
 
-  return <div className="dock-field">
+  return <div className="dock-field" style={{ position: 'relative' }}>
     <span className="dock-field-label">{label}</span>
     <div className="font-field">
-      <input ref={input} className="props-input" type="text" role="combobox" autoComplete="off" spellCheck={false}
+      <input {...state.validation} ref={input} className="props-input" type="text" role="combobox" autoComplete="off" spellCheck={false}
         aria-label={label} aria-expanded={open} aria-controls={`${id}-list`} aria-autocomplete="list"
         aria-activedescendant={open && active >= 0 ? `${id}-${active}` : undefined}
         disabled={disabled} value={draft}
@@ -66,7 +65,7 @@ export function FontField({ label, value, commit, disabled }: {
             else { setOpen(false); settle(); event.currentTarget.blur(); }
           } else if (event.key === 'Escape') {
             event.preventDefault();
-            setOpen(false); setDraft(value); event.currentTarget.blur();
+            setOpen(false); state.cancel(); event.currentTarget.blur();
           } else if (event.key === 'Tab') {
             setOpen(false);
           }
@@ -84,5 +83,6 @@ export function FontField({ label, value, commit, disabled }: {
         {filtered.length === 0 && <li className="font-field-empty">No matching fonts</li>}
       </ul>}
     </div>
+    {state.feedback}
   </div>;
 }
