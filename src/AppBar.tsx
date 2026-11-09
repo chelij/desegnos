@@ -14,7 +14,7 @@ export function AppBar({ editor }: { editor: Editor }) {
     actions, run, project, view, onStartPage, menuItems, resolvedTheme, setTheme, panel, openPanel, togglePanel, panels, panelActions,
     switchProjectTab, closeProjectTab, play, aiConnected, showAiSettings, setShowAiSettings, generation, working, nothingToGenerate, generate } = editor;
   const previewAvailable = !onStartPage && !!project && projectHasPreviewPages(project);
-  const playing = playIsActive(play);
+  const playing = playIsActive(play) || editor.exports.playingPreview;
   return <header className="app-bar"><div className="wordmark" aria-label="Desegnos"><img className="brand-light" src={brandLight} alt="" /><img className="brand-dark" src={brandDark} alt="" /><span className="sr-only">Desegnos</span></div>
     {!onStartPage && project && !!view?.openProjects?.length && <nav className="project-tabs" aria-label="Open projects">
       {view.openProjects.map((entry, index) => <div className={entry.active ? 'project-tab active' : 'project-tab'} key={entry.id}>
