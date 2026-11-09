@@ -6,7 +6,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 
 const modules = await compileModules(['src/ProblemBanner.tsx', 'src/noticeSummary.ts']);
 try {
-  const { Notice, NoticeRow, firstNotice } = await modules.load('ProblemBanner.js');
+  const { Notice, NoticeRow, firstNotice, expiresAutomatically } = await modules.load('ProblemBanner.js');
   for (const variant of ['success', 'info', 'warning', 'error']) {
     await test(`${variant} has one message, a full-text tooltip, two actions and an accessible dismiss`, () => {
       const message = 'A long message that must remain on one line when the available space is tight.';
@@ -47,6 +47,13 @@ try {
     const row = NoticeRow({ message: 'Update', action: { label: 'Undo', onClick: () => calls.push('undo') }, secondaryAction: { label: 'Details', onClick: () => calls.push('details') }, dismiss: () => calls.push('dismiss') });
     for (const button of row.props.children[1].props.children) button.props.onClick();
     assert.deepEqual(calls, ['undo', 'details', 'dismiss']);
+  });
+  await test('actionable errors stay until resolved or explicitly dismissed', () => {
+    const action = { label: 'Retry', onClick() {} };
+    assert.equal(expiresAutomatically({ variant: 'error' }), true);
+    assert.equal(expiresAutomatically({ variant: 'error', action }), false);
+    assert.equal(expiresAutomatically({ variant: 'error', secondaryAction: action }), false);
+    assert.equal(expiresAutomatically({ variant: 'warning' }), false);
   });
   await test('queue selects errors, warnings, results and then info in FIFO order', () => {
     const entries = [{ variant: 'info', message: 'First' }, { variant: 'success', priority: 'result', message: 'Result' }, { variant: 'warning', message: 'Warning' }, { variant: 'error', message: 'Error' }, { variant: 'info', message: 'Second' }];

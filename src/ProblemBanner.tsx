@@ -73,16 +73,20 @@ export function NoticeProvider({ children }: { children: ReactNode }) {
 
 const ERROR_NOTICE_LIFETIME = 10_000;
 
-/** Errors clear themselves after a while, but pointing at or focusing one keeps it open. */
+export function expiresAutomatically(notice: NoticeKind): boolean {
+  return notice.variant === 'error' && !notice.action && !notice.secondaryAction;
+}
+
+/** Errors without an action clear after a while; hovering or focusing pauses them. */
 function DismissibleNoticeRow(props: NoticeProps) {
   const [held, setHeld] = useState(false);
   const close = useRef(props.dismiss);
   close.current = props.dismiss;
   useEffect(() => {
-    if (props.variant !== 'error' || held || !close.current) return;
+    if (!expiresAutomatically(props) || held || !close.current) return;
     const timer = setTimeout(() => close.current?.(), ERROR_NOTICE_LIFETIME);
     return () => clearTimeout(timer);
-  }, [props.variant, held]);
+  }, [props.variant, props.action, props.secondaryAction, held]);
   return <NoticeRow {...props} onPointerEnter={() => setHeld(true)} onPointerLeave={() => setHeld(false)}
     onMouseEnter={() => setHeld(true)} onMouseLeave={() => setHeld(false)}
     onFocus={() => setHeld(true)} onBlur={() => setHeld(false)} />;
