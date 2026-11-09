@@ -21,10 +21,10 @@ const STATUS_LABELS: Record<string, string> = {
 };
 
 /** The inline export panel the dock shows when Export is chosen. No modal dialog. */
-export function ExportPanel({ project, exports, busy, selectBoundary, setIncluded, setOutput, close, openSettings }: {
+export function ExportPanel({ project, exports, busy, selectBoundary, setIncluded, setOutput, openSettings }: {
   project: Project; exports: ExportJobs; busy: boolean;
   selectBoundary: (pageId: string) => void; setIncluded: (pageId: string, included: boolean) => void; setOutput: (pageId: string, output: OutputType) => void;
-  close: () => void; openSettings: () => void;
+  openSettings: () => void;
 }) {
   const { destination, job, sending, error, setDestination, openFolder } = exports;
   // Every action reports its own failure in the panel; a rejection needs no further handling.
@@ -42,10 +42,6 @@ export function ExportPanel({ project, exports, busy, selectBoundary, setInclude
   useEffect(() => { setFolder(destination ?? ''); }, [destination]);
   const commitFolder = () => { if (folder.trim() && folder.trim() !== destination) setDestination(folder); };
   return <div className="dock-form export-panel">
-    <div className="export-panel-heading">
-      <span className="dock-field-label">Export</span>
-      <button type="button" className="dock-action" onClick={close}>Close</button>
-    </div>
     <div className="export-panel-list" role="group" aria-label="Export boundaries">
       {boundaries.map(page => <div key={page.id} className="export-panel-row">
         <input type="checkbox" aria-label={`Include ${page.name} in export`} checked={page.included} disabled={busy || running} onChange={event => setIncluded(page.id, event.target.checked)} />

@@ -5,14 +5,15 @@ import { clampDockWidth, MIN_PANEL_HEIGHT, type PanelState, type PanelActions } 
 import { readJsonPreference, stringList, writeJsonPreference } from './preferences';
 const PANEL_WEIGHTS_KEY = 'desegnos.dock-panel-weights';
 const PANEL_COLLAPSED_KEY = 'desegnos.dock-panel-collapsed';
-function DockSection({ name, open, toggle, children, grow, register, fitContent }: {
-  name: string; open: boolean; toggle: () => void; children: ReactNode;
+function DockSection({ name, open, toggle, close, children, grow, register, fitContent }: {
+  name: string; open: boolean; toggle: () => void; close?: () => void; children: ReactNode;
   grow: number; register: (node: HTMLElement | null) => void; fitContent?: boolean;
 }) {
   return <section ref={register} className={`dock-panel${open ? '' : ' is-collapsed'}${fitContent ? ' is-fit-content' : ''}`} aria-label={name} style={open && !fitContent ? { flexGrow: grow } : undefined}>
     <header className="dock-panel-header">
       <h2>{name}</h2>
       <button type="button" className="icon-button sm" aria-expanded={open} aria-label={`${open ? 'Collapse' : 'Expand'} ${name.toLowerCase()}`} title={open ? `Collapse ${name}` : `Expand ${name}`} onClick={toggle}><Icon name="chevron-right" className={open ? 'expanded' : undefined} /></button>
+      {close && <button type="button" className="icon-button sm" aria-label={`Close ${name.toLowerCase()}`} title={`Close ${name}`} onClick={close}><Icon name="close" /></button>}
     </header>
     {open && <div className="dock-panel-body">{children}</div>}
   </section>;
@@ -26,12 +27,13 @@ const DOCK_ICONS: Record<string, IconName> = { history: 'history', export: 'exte
 /** Properties carries the most fields, so it starts taller than History and Layers. */
 const DEFAULT_PANEL_WEIGHTS: Record<string, number> = { history: 0.8, export: 0.9, properties: 1.6, layers: 1.1 };
 
-export function EditorDock({ state, actions, properties, layers, history, exportPanel, requestFocus }: {
+export function EditorDock({ state, actions, properties, layers, history, exportPanel, closePanel, requestFocus }: {
   requestFocus?: number; state: PanelState; actions: PanelActions; properties: ReactNode; layers: ReactNode; history?: ReactNode; exportPanel?: ReactNode;
+  closePanel: (kind: 'history' | 'export') => void;
 }) {
   const panels = [
-    ...(history ? [{ key: 'history', name: 'History', content: history }] : []),
-    ...(exportPanel ? [{ key: 'export', name: 'Export', content: exportPanel, fitContent: true }] : []),
+    ...(history ? [{ key: 'history', name: 'History', content: history, close: () => closePanel('history') }] : []),
+    ...(exportPanel ? [{ key: 'export', name: 'Export', content: exportPanel, fitContent: true, close: () => closePanel('export') }] : []),
     { key: 'properties', name: 'Properties', content: properties },
     { key: 'layers', name: 'Layers', content: layers },
   ];
@@ -111,7 +113,7 @@ export function EditorDock({ state, actions, properties, layers, history, export
         return <Fragment key={panel.key}>
           {previous && open && !collapsed.has(previous.key) && <div className="dock-splitter" role="separator" aria-orientation="horizontal"
             aria-label={`Resize ${previous.name} and ${panel.name}`} onPointerDown={event => startPanelResize(event, index)} />}
-          <DockSection name={panel.name} open={open} toggle={() => togglePanel(panel.key)} grow={weights[panel.key] ?? DEFAULT_PANEL_WEIGHTS[panel.key] ?? 1} fitContent={panel.fitContent}
+          <DockSection name={panel.name} open={open} toggle={() => togglePanel(panel.key)} close={'close' in panel ? panel.close : undefined} grow={weights[panel.key] ?? DEFAULT_PANEL_WEIGHTS[panel.key] ?? 1} fitContent={panel.fitContent}
             register={node => { if (node) nodes.current.set(panel.key, node); else nodes.current.delete(panel.key); }}>{panel.content}</DockSection>
         </Fragment>;
       })}

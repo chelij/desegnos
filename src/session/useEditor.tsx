@@ -201,7 +201,7 @@ export function useEditor({ initialView }: { initialView?: WorkspaceView } = {})
   }
 
   const actions = createEditorActions(() => ({
-    run, showStartPage, current, pending, play, setPlay, openPanel, setShowPalette, setShowStartPage, setShowAiSettings,
+    run, showStartPage, current, pending, play, setPlay, openPanel, panel, closePanel, setShowPalette, setShowStartPage, setShowAiSettings,
     newUntitled, open, clearInsertKind: tool.clearInsertKind, bumpInsertSignal: tool.bumpInsertSignal, chooseTool: tool.chooseTool,
     panelActions, canvasRef, togglePlay, previewSelectedBoundary: exports.previewBoundary,
     openExportPanel: exports.openPanel, runExport: exports.run, openInBrowser: exports.openInBrowser,
