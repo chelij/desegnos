@@ -234,7 +234,8 @@ export function useEditor({ initialView }: { initialView?: WorkspaceView } = {})
       if (!onStartPage && canvasRef.current?.handleKeyDown(event, generation.canStop)) return;
       if (event.key === 'Escape' && !event.isComposing && generation.canStop) { event.preventDefault(); void generation.cancel(); return; }
       const canvasText = event.target instanceof HTMLElement && event.target.classList.contains('element-text-editor');
-      const action = shortcutFor(event, editingText, canvasText, undefined, canvasRef.current?.containsTarget(event.target) ?? false);
+      const textSelected = !!canvasRef.current?.canvasAction('italic')?.enabled();
+      const action = shortcutFor(event, editingText, canvasText, undefined, canvasRef.current?.containsTarget(event.target) ?? false, textSelected);
       if (action) actions.perform(action, event);
     };
     const release = (event: KeyboardEvent) => canvasRef.current?.handleKeyUp(event);

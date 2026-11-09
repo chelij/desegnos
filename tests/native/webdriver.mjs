@@ -91,7 +91,11 @@ export class WebDriver {
     return this.find(value, using);
   }
   async click(value, using = 'css selector') {
-    await this.command('POST', `/element/${await this.ready(value, using)}/click`, {});
+    // A surface can re-render between finding and clicking (the preview overlay finishing its load); find it again.
+    for (let attempt = 0; ; attempt++) {
+      try { await this.command('POST', `/element/${await this.ready(value, using)}/click`, {}); return; }
+      catch (error) { if (attempt >= 2 || !/stale element reference/.test(String(error.message))) throw error; }
+    }
   }
   async menu(path, rootAriaLabel = 'Editor menu') {
     if (!Array.isArray(path) || !path.length) throw new Error('A menu action needs its visible item path');

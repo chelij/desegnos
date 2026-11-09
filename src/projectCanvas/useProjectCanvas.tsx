@@ -334,6 +334,8 @@ export function useProjectCanvas({
 
   function selectContextTarget(event: { target: EventTarget | null; clientX: number; clientY: number }) {
     if (!(event.target instanceof globalThis.Element)) return;
+    // The selection outline and handles sit over small layers; right-clicking them keeps the selection.
+    if (event.target.closest('.element-selection-box, [data-element-handle]')) { surface.current?.focus({ preventScroll: true }); return; }
     const hit = elementTargetAt(project, selection, event.target);
     const reference = event.target.closest<HTMLElement>('[data-reference]')?.dataset.reference;
     const request = event.target.closest<HTMLElement>('[data-request]')?.dataset.request;

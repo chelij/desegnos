@@ -568,7 +568,8 @@ try {
           if (seen.has(key)) continue;
           seen.add(key);
           // Text-layer editing and everything else are separate contexts, as in shortcutFor.
-          for (const active of [other => !other.scope && other.inText, other => !other.scope && !other.textOnly]) {
+          // A text layer selected (or not) is a third split: textLayer bindings yield to others without one.
+          for (const active of [other => !other.scope && other.inText, other => !other.scope && !other.textOnly && !other.textLayer, other => !other.scope && !other.textOnly && !other.yieldsToText]) {
             const fired = shortcuts.KEYMAP.filter(other => active(other) && other.keys.some(candidate => matches(candidate, event)));
             if (new Set(fired.map(other => other.action)).size > 1) {
               conflicts.push(`${key} → ${fired.map(other => other.action).join(', ')}`);
@@ -587,6 +588,9 @@ try {
     assert.equal(shortcuts.shortcutFor(event({ ctrlKey: true }), true), null, 'text fields keep Ctrl+K');
     assert.equal(shortcuts.shortcutFor(event({ ctrlKey: true, key: 's', code: 'KeyS' }), true), 'save', 'save works in text fields');
     assert.equal(shortcuts.shortcutFor(event({ ctrlKey: true, defaultPrevented: true }), false), null);
+    const ctrlI = event({ ctrlKey: true, key: 'i', code: 'KeyI' });
+    assert.equal(shortcuts.shortcutFor(ctrlI, false), 'insert', 'Ctrl+I inserts with no text layer selected');
+    assert.equal(shortcuts.shortcutFor(ctrlI, false, false, undefined, true, true), 'italic', 'Ctrl+I italicises a selected text layer');
     assert.equal(shortcuts.shortcutFor(event({ ctrlKey: true, isComposing: true }), false), null);
     assert.equal(shortcuts.shortcutFor(event({ key: 'Enter', code: 'Enter' }), false), 'selectChild');
     assert.equal(shortcuts.shortcutFor(event({ key: 'Enter', code: 'Enter', shiftKey: true }), false), 'selectParent');

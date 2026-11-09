@@ -25,6 +25,9 @@ try {
   });
   await test('untyped wording never decides native actions', () => {
     assert.equal(userError('network connection failed'), 'network connection failed');
+    const original = console.error; console.error = () => {};
+    try { assert.equal(userError('invalid args `command` for command `edit_project`: unknown field `preset`'), "That change couldn't be applied. Try again."); }
+    finally { console.error = original; }
     assert.equal(needsAiSettings('API key expired'), false);
     assert.equal(needsAiSettings({ kind: 'aiSettings', message: 'New wording' }), true);
     assert.equal(needsAiSettings('network timeout'), false);
