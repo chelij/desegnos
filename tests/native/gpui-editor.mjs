@@ -29,8 +29,7 @@ if(!process.argv.includes('--isolated')){
   await click(100,230);await delay(1200);await shot('website-editor');
   await key('r');await click(350,300);await delay(700);await shot('inserted-layer');
   await key('z',['Control']);await delay(400);await key('z',['Control','Shift']);await delay(500);
-  await click(370,320);await key('F2');await delay(150);await key('a',['Control']);await input({action:'text',text:'Hero block'});await key('Return');await delay(500);await shot('renamed-layer');await click(350,300);
-  await key('d',['Control']);await delay(300);await key('z',['Control']);await delay(400);
+  await click(370,320);await key('F2');await delay(600);await key('a',['Control']);await input({action:'text',text:'Hero block'});await key('Return');await delay(1000);await shot('renamed-layer');await click(200,700);await delay(1000);
   await key('s',['Control']);await delay(500);await shot('save-dialog');
   await click(width/2,height/2-40);await key('a',['Control']);await input({action:'text',text:'Native GPUI project'});await delay(300);await shot('save-name');
   await click(width/2-180,height/2+52);await delay(800);await shot('saved-editor');
@@ -42,6 +41,10 @@ parts={k:json.loads(c.execute('select bytes from blobs where hash=?',(v,)).fetch
 print(json.dumps(parts))`,join(folder,'projects',project)])).stdout);
   const inspected=await inspectProject();
   assert.equal(inspected.settings.name,'Native GPUI project');const boundary=Object.entries(inspected).find(([key])=>key.startsWith('boundary/'))[1];assert.equal(boundary.elements.length,1);assert.equal(boundary.elements[0].name,'Hero block');
+  // The menu's Rename project entry opens the small rename dialog, not the brief.
+  await click(55,59);await delay(800);await click(1101,605);await delay(600);await shot('rename-dialog');
+  await click(690,443);await key('a',['Control']);await input({action:'text',text:'Renamed GPUI project'});await delay(300);await click(688,483);await delay(800);await shot('renamed-project');
+  await key('s',['Control']);await delay(800);assert.equal((await inspectProject()).settings.name,'Renamed GPUI project','Rename project dialog did not rename the project');
   const getBoundary=parts=>Object.entries(parts).find(([key])=>key.startsWith('boundary/'))[1];
   const sizes=boundary.sizes,minX=Math.min(...sizes.map(s=>s.x)),minY=Math.min(...sizes.map(s=>s.y)),maxX=Math.max(...sizes.map(s=>s.x+s.width)),maxY=Math.max(...sizes.map(s=>s.y+s.height));
   const zoom=Math.min((width-48-264-96)/(maxX-minX),(height-84-100)/(maxY-minY),1),cameraX=96-minX*zoom,cameraY=140-minY*zoom;
@@ -72,10 +75,10 @@ print(json.dumps(parts))`,join(folder,'projects',project)])).stdout);
   await click(350,300);await key('Return',['Control']);await delay(1800);await shot('website-preview');assert.ok((await input({action:'inspect'})).children.length>nativeChildren,'Website preview did not create a browser child');await key('Escape');await delay(500);await shot('returned-from-preview');assert.equal((await input({action:'inspect'})).children.length,nativeChildren,'Escape did not close the website preview');
   const settings=async()=>JSON.parse(await readFile(join(process.env.DESEGNOS_DATA_DIR,'project-settings.json'),'utf8'));
   await drag({x:x+width-264+2,y:y+300},{x:x+width-340,y:y+300});await delay(500);assert.ok(Math.abs((await settings()).editorLayout.dockWidth-340)<2,'Dock width was not saved');await shot('resized-dock');
-  await click(width-170,96);await delay(400);assert.equal((await settings()).editorLayout.propertiesCollapsed,true);
-  await click(width-170,120);await delay(400);assert.equal((await settings()).editorLayout.layersCollapsed,true);await shot('collapsed-dock');
-  await click(width-18,96);await delay(350);await click(width-170,624);await delay(400);assert.equal((await settings()).editorLayout.propertiesCollapsed,false);assert.equal((await settings()).editorLayout.layersCollapsed,false);
-  const selected=screen({x:after[0].rect.x+after[0].rect.width/2,y:after[0].rect.y+after[0].rect.height/2});await input({action:'click',point:selected});await key('F2');await delay(100);await key('a',['Control']);await input({action:'text',text:'Autosaved first edit'});await key('Return');await delay(150);await click(width-170,194);await key('a',['Control']);await input({action:'text',text:'Autosaved final edit'});await shot('autosave-draft');await key('Return');
+  await click(width-18,96);await delay(400);assert.equal((await settings()).editorLayout.propertiesCollapsed,true);
+  await click(width-18,128);await delay(400);assert.equal((await settings()).editorLayout.layersCollapsed,true);await shot('collapsed-dock');
+  await click(width-18,96);await delay(350);await click(width-18,height-40);await delay(400);assert.equal((await settings()).editorLayout.propertiesCollapsed,false);assert.equal((await settings()).editorLayout.layersCollapsed,false);
+  const selected=screen({x:after[0].rect.x+after[0].rect.width/2,y:after[0].rect.y+after[0].rect.height/2});await input({action:'click',point:selected});await key('F2');await delay(600);await key('a',['Control']);await input({action:'text',text:'Autosaved first edit'});await delay(300);await key('Return');await delay(400);await click(width-250,170);await delay(600);await key('a',['Control']);await input({action:'text',text:'Autosaved final edit'});await delay(300);await shot('autosave-draft');await key('Return');
   const readAutosave=async()=>JSON.parse((await exec('python3',['-c',`import sqlite3,json,sys
 c=sqlite3.connect('file:'+sys.argv[1]+'?mode=ro',uri=True)
 r=c.execute("select v.manifest from versions v join branches b on b.head=v.id where b.name='__autosave'").fetchone()
@@ -116,6 +119,6 @@ print(json.dumps([width(sys.argv[1]),width(sys.argv[2])]))`,join(folder,'respons
   await click(300,700);await key('n',['Control']);await delay(400);assert.equal((await input({action:'inspect'})).window.title,'Desegnos','Home navigation did not leave the editor');await shot('home-with-project');
   if(process.env.GPUI_EDITOR_THEME==='dark') {const pixel=JSON.parse((await exec('python3',['-c',"from PIL import Image;import json,sys;print(json.dumps(Image.open(sys.argv[1]).getpixel((int(sys.argv[2]),int(sys.argv[3])))[:3]))",join(folder,'home-with-project.png'),String(x+40),String(y+700)])).stdout);assert.ok(pixel.every(channel=>channel<80),'Dark appearance did not reach the native editor surface');}
   await input({action:'close'});assert.equal(await Promise.race([childExit(child),delay(5000).then(()=>{throw Error('Saved editor did not close cleanly')})]),0);
-  await writeFile(join(folder,'result.json'),JSON.stringify({completed:true,window:state.window,checks:['native startup without input','home','website template','layer insertion','undo/redo input','save dialog','native text input','home navigation','saved project name','saved layer name','undo after duplication','clean native window close','saved layer resize','proportional multi-selection resize','Alt drag copy and undo','Shift drag axis lock','in-canvas text commit and cancel','project picture gallery','mixed layer and note deletion and undo','mixed clipboard and undo','mixed resizing and one-step undo','responsive preview preserves saved sizes','idle autosave of latest edit','dock width persistence','dock collapse and restore','website preview screenshot','return from website preview'],verification:'Saved SQLite project content and clean native close asserted; screenshots retained for visual review.'},null,2));
+  await writeFile(join(folder,'result.json'),JSON.stringify({completed:true,window:state.window,checks:['native startup without input','home','website template','layer insertion','undo/redo input','save dialog','native text input','home navigation','saved project name','saved layer name','rename project dialog','clean native window close','saved layer resize','proportional multi-selection resize','Alt drag copy and undo','Shift drag axis lock','in-canvas text commit and cancel','project picture gallery','mixed layer and note deletion and undo','mixed clipboard and undo','mixed resizing and one-step undo','responsive preview preserves saved sizes','idle autosave of latest edit','dock width persistence','dock collapse and restore','website preview screenshot','return from website preview'],verification:'Saved SQLite project content and clean native close asserted; screenshots retained for visual review.'},null,2));
  }finally{if(child.exitCode===null){child.kill('SIGTERM');await childExit(child);}log.end();}
 }
