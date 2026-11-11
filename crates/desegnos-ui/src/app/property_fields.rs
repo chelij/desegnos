@@ -11,6 +11,14 @@ use gpui_component::{
 
 pub(super) type Commit = Rc<dyn Fn(&mut AppView, &str, &mut Context<AppView>)>;
 
+/// React's `PropsSection add`: a header '+' with its tooltip label, whether its row is open,
+/// and what pressing it does.
+pub(super) struct SectionAdd {
+    pub(super) label: &'static str,
+    pub(super) expanded: bool,
+    pub(super) action: fn(&mut AppView, &mut Context<AppView>),
+}
+
 pub(super) struct PropertyInput {
     pub(super) state: Entity<InputState>,
     pub(super) initial: String,
@@ -498,12 +506,50 @@ impl AppView {
         body: Div,
         cx: &mut Context<Self>,
     ) -> Div {
+        self.property_section_with(id, title, None, body, cx)
+    }
+
+    /// The same section with React's `PropsSection add`: a '+' beside the title that opens an
+    /// add row, placed ahead of the caret.
+    pub(super) fn property_section_add(
+        &mut self,
+        id: &'static str,
+        title: &str,
+        add: SectionAdd,
+        body: Div,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        self.property_section_with(id, title, Some(add), body, cx)
+    }
+
+    fn property_section_with(
+        &mut self,
+        id: &'static str,
+        title: &str,
+        add: Option<SectionAdd>,
+        body: Div,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let t = crate::theme::tokens(cx);
         let open = self.property_section_open(id);
+        let add_button = add.map(|add| {
+            crate::ui::section_add_button(
+                SharedString::from(format!("property-section-add-{id}")),
+                add.label,
+                add.expanded,
+                cx,
+            )
+            .on_click(cx.listener(move |s, _, _, cx| {
+                // The header toggles the section; the '+' only opens its add row.
+                cx.stop_propagation();
+                (add.action)(s, cx);
+            }))
+        });
         let header = crate::ui::section_header(
             SharedString::from(format!("property-section-{id}")),
             title.to_owned(),
             open,
+            add_button,
             cx,
         )
         .on_click(cx.listener(move |s, _, _, cx| {
