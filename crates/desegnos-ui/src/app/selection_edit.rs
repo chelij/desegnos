@@ -103,6 +103,34 @@ impl AppView {
             self.execute(Command::NudgeElements { moves, dx, dy }, cx);
         }
     }
+    /// Delete removes the focused boundary when no layer, reference, pointer or request is selected.
+    pub(super) fn delete_focused_boundary(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some((page_id, size_id)) = self.boundary else {
+            return false;
+        };
+        let Ok(page) = self.session.project().page(page_id) else {
+            return false;
+        };
+        let remove_size = page.sizes.first().map(|size| size.id) != Some(size_id);
+        self.execute(
+            Command::DeleteItems {
+                elements: vec![],
+                reference_ids: vec![],
+                pointer_ids: vec![],
+                request_ids: vec![],
+                page_ids: if remove_size { vec![] } else { vec![page_id] },
+                size_ids: if remove_size {
+                    vec![(page_id, size_id)]
+                } else {
+                    vec![]
+                },
+                linked_ids: vec![],
+            },
+            cx,
+        );
+        self.boundary = None;
+        true
+    }
     pub(super) fn delete_selection(&mut self, cx: &mut Context<Self>) {
         let mut items = self.selected_items.clone();
         if let Some(id) = self.reference {
@@ -142,6 +170,14 @@ impl AppView {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect::<Vec<_>>();
+        if ids.is_empty()
+            && reference_ids.is_empty()
+            && pointer_ids.is_empty()
+            && request_ids.is_empty()
+        {
+            self.delete_focused_boundary(cx);
+            return;
+        }
         if !ids.is_empty()
             || !reference_ids.is_empty()
             || !pointer_ids.is_empty()

@@ -1,6 +1,38 @@
 use super::*;
+use gpui_component::slider::{Slider, SliderEvent, SliderState};
+
+const MINIMAP_WIDTH: f64 = 180.;
+const MINIMAP_HEIGHT: f64 = 120.;
+const MINIMAP_PADDING: f64 = 8.;
+const MIN_ZOOM: f64 = 0.001;
+const MAX_ZOOM: f64 = 4.;
+
+fn zoom_from_slider(value: f64) -> f64 {
+    let fraction = (value / 1000.).clamp(0., 1.);
+    (MIN_ZOOM * (MAX_ZOOM / MIN_ZOOM).powf(fraction) * 1e6).round() / 1e6
+}
+
+fn slider_from_zoom(zoom: f64) -> f32 {
+    let bounded = zoom.clamp(MIN_ZOOM, MAX_ZOOM);
+    (1000. * (bounded / MIN_ZOOM).ln() / (MAX_ZOOM / MIN_ZOOM).ln()).round() as f32
+}
+
+fn union(rects: impl IntoIterator<Item = Rect>) -> Option<Rect> {
+    transform::bounds_rects(rects)
+}
 
 impl AppView {
+    /// The canvas viewport in window pixels, beside the tool strip and the dock.
+    pub(super) fn canvas_view(&self, window: &Window) -> (f64, f64) {
+        (
+            (f64::from(window.viewport_size().width) - LEFT - self.right_inset()).max(100.),
+            (f64::from(window.viewport_size().height) - TOP - 24.).max(100.),
+        )
+    }
+    fn canvas_centre(&self, window: &Window) -> (f64, f64) {
+        let (width, height) = self.canvas_view(window);
+        (LEFT + width / 2., TOP + height / 2.)
+    }
     pub(super) fn zoom_step(&mut self, action: &str, window: &Window) {
         const LEVELS: [f64; 10] = [0.1, 0.25, 0.5, 0.75, 1., 1.25, 1.5, 2., 3., 4.];
         let before = self.camera[2];
@@ -16,11 +48,88 @@ impl AppView {
                 .unwrap_or(0.1),
             _ => 1.,
         };
-        let x = (f64::from(window.viewport_size().width) - self.right_inset() + LEFT) / 2.;
-        let y = (f64::from(window.viewport_size().height) + TOP - 24.) / 2.;
+        self.zoom_to(after, window);
+    }
+    /// Zoom around the canvas centre, as the zoom slider and the zoom keys do.
+    pub(super) fn zoom_to(&mut self, zoom: f64, window: &Window) {
+        let before = self.camera[2];
+        let after = zoom.clamp(MIN_ZOOM, MAX_ZOOM);
+        let (x, y) = self.canvas_centre(window);
         self.camera[0] = x - (x - self.camera[0]) * after / before;
         self.camera[1] = y - (y - self.camera[1]) * after / before;
         self.camera[2] = after;
+    }
+    /// Frame a world rectangle without padding, as the zoom rectangle does.
+    pub(super) fn fit_rect(&mut self, rect: Rect, window: &Window) {
+        let (width, height) = self.canvas_view(window);
+        let zoom = (width / rect.width.max(1.))
+            .min(height / rect.height.max(1.))
+            .clamp(MIN_ZOOM, MAX_ZOOM);
+        self.camera = [
+            LEFT + (width - rect.width * zoom) / 2. - rect.x * zoom,
+            TOP + (height - rect.height * zoom) / 2. - rect.y * zoom,
+            zoom,
+        ];
+    }
+    /// The dashed rectangle of a zoom drag, in canvas pixels.
+    pub(super) fn zoom_rect(&self) -> Option<(f64, f64, f64, f64)> {
+        let drag = self.drag.as_ref().filter(|d| d.zoom)?;
+        if drag.dx.abs() < 2. && drag.dy.abs() < 2. {
+            return None;
+        }
+        Some((
+            f64::from(drag.start.x) - LEFT + drag.dx.min(0.),
+            f64::from(drag.start.y) - TOP + drag.dy.min(0.),
+            drag.dx.abs(),
+            drag.dy.abs(),
+        ))
+    }
+    /// Zooming with Z: a drag frames the rectangle, a plain click steps in (Alt steps out).
+    pub(super) fn finish_zoom(&mut self, drag: &Drag, window: &Window) {
+        let wide = drag.dx.abs() >= 4. && drag.dy.abs() >= 4.;
+        if wide {
+            let rect = Rect {
+                x: (f64::from(drag.start.x) - drag.camera[0]) / drag.camera[2],
+                y: (f64::from(drag.start.y) - drag.camera[1]) / drag.camera[2],
+                width: drag.dx.abs() / drag.camera[2],
+                height: drag.dy.abs() / drag.camera[2],
+            };
+            let rect = Rect {
+                x: if drag.dx < 0. {
+                    rect.x - rect.width
+                } else {
+                    rect.x
+                },
+                y: if drag.dy < 0. {
+                    rect.y - rect.height
+                } else {
+                    rect.y
+                },
+                ..rect
+            };
+            self.fit_rect(rect, window);
+            return;
+        }
+        let before = self.camera[2];
+        let after = if drag.modifiers.alt {
+            [0.1, 0.25, 0.5, 0.75, 1., 1.25, 1.5, 2., 3., 4.]
+                .into_iter()
+                .rev()
+                .find(|z| *z < before - 0.0001)
+                .unwrap_or(MIN_ZOOM)
+        } else {
+            [0.1, 0.25, 0.5, 0.75, 1., 1.25, 1.5, 2., 3., 4.]
+                .into_iter()
+                .find(|z| *z > before + 0.0001)
+                .unwrap_or(MAX_ZOOM)
+        };
+        let x = f64::from(drag.start.x);
+        let y = f64::from(drag.start.y);
+        self.camera = [
+            x - (x - drag.camera[0]) * after / before,
+            y - (y - drag.camera[1]) * after / before,
+            after,
+        ];
     }
     pub(super) fn right_inset(&self) -> f64 {
         if self.panels_hidden {
@@ -146,65 +255,461 @@ impl AppView {
             cx,
         ))
     }
+
+    /// Pointers whose instruction clashes with another, or whose generated code drifted.
+    fn clash_pointers(&self) -> Vec<Uuid> {
+        self.workspace["pointerStates"]
+            .as_array()
+            .map(|states| {
+                states
+                    .iter()
+                    .filter(|state| {
+                        matches!(
+                            state["state"].as_str(),
+                            Some("contradicts" | "broken" | "codeChanged")
+                        )
+                    })
+                    .filter_map(|state| serde_json::from_value(state["id"].clone()).ok())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+    fn select_next_clash(&mut self, cx: &mut Context<Self>) {
+        let ids = self.clash_pointers();
+        if ids.is_empty() {
+            return;
+        }
+        let current = self
+            .selected_items
+            .iter()
+            .find_map(|item| match item {
+                CanvasItem::Pointer(id) => Some(*id),
+                _ => None,
+            })
+            .filter(|_| self.selected_items.len() == 1 && self.selection().is_empty());
+        let index = current
+            .and_then(|id| ids.iter().position(|candidate| *candidate == id))
+            .map(|index| index + 1)
+            .unwrap_or(0);
+        let next = ids[index % ids.len()];
+        self.selected = None;
+        self.additional.clear();
+        self.boundary = None;
+        self.reference = None;
+        self.selected_items.clear();
+        self.selected_items.insert(CanvasItem::Pointer(next));
+        self.pointer = Some(next);
+        cx.notify();
+    }
+    fn selection_count(&self) -> usize {
+        self.selection().len()
+            + self
+                .selected_items
+                .iter()
+                .filter(|item| !matches!(item, CanvasItem::Pointer(_) | CanvasItem::Request(_)))
+                .count()
+            + usize::from(self.reference.is_some() && self.selected_items.is_empty())
+            + usize::from(self.pointer.is_some() && self.selected_items.is_empty())
+    }
+    fn status_button(
+        &self,
+        id: &'static str,
+        label: String,
+        action: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        div()
+            .id(id)
+            .h(px(20.))
+            .px(px(6.))
+            .flex()
+            .items_center()
+            .rounded(px(4.))
+            .text_xs()
+            .text_color(chrome_color(0x666666, cx))
+            .cursor_pointer()
+            .hover(|d| d.bg(chrome_color(0xf0f0f0, cx)))
+            .child(label)
+            .on_click(cx.listener(move |s, _, w, cx| action(s, w, cx)))
+    }
+    fn status_chip(
+        &self,
+        id: &'static str,
+        tone: u32,
+        label: String,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let dark = gpui_component::Theme::global(cx).is_dark();
+        let (background, border, text) = match (tone, dark) {
+            (1, false) => (0xfff7e0, 0xf0d090, 0x8a5a00),
+            (1, true) => (0x3a2f14, 0x6b5a2a, 0xffcc66),
+            (2, false) => (0xe7f6ec, 0x8fd0a4, 0x166534),
+            (2, true) => (0x1d3324, 0x2f5a3c, 0x8fd0a4),
+            (_, false) => (0xf0f0f0, 0xe6e6e6, 0x666666),
+            (_, true) => (0x303030, 0x484848, 0xb0b0b0),
+        };
+        div()
+            .id(id)
+            .h(px(20.))
+            .px(px(8.))
+            .flex()
+            .items_center()
+            .rounded_full()
+            .border_1()
+            .border_color(chrome_color(border, cx))
+            .bg(chrome_color(background, cx))
+            .text_xs()
+            .text_color(chrome_color(text, cx))
+            .child(label)
+    }
+
+    pub(super) fn render_status(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let zoom = self.camera[2];
+        let count = self.selection_count();
+        let mut left = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .min_w(px(0.))
+            .overflow_hidden();
+        if count > 1 {
+            left = left.child(div().child(format!("{count} selected")));
+        }
+        if let Some(bounds) = self.selection_bounds().or_else(|| {
+            self.boundary.and_then(|(page, size)| {
+                self.session
+                    .project()
+                    .page(page)
+                    .ok()
+                    .and_then(|p| p.size(size))
+                    .map(|s| Rect {
+                        x: s.x,
+                        y: s.y,
+                        width: s.width as f64,
+                        height: s.height as f64,
+                    })
+            })
+        }) {
+            left = left.child(
+                div()
+                    .flex()
+                    .items_baseline()
+                    .gap_2()
+                    .text_color(chrome_color(0x1e1e1e, cx))
+                    .child(format!(
+                        "{} × {}",
+                        bounds.width.round() as i64,
+                        bounds.height.round() as i64
+                    ))
+                    .child(div().text_color(chrome_color(0x666666, cx)).child(format!(
+                        "X {} · Y {}",
+                        bounds.x.round() as i64,
+                        bounds.y.round() as i64
+                    ))),
+            );
+        }
+        let mut actions = div()
+            .flex()
+            .items_center()
+            .flex_shrink_0()
+            .gap_1()
+            .ml_auto();
+        let clashes = self.clash_pointers();
+        if !clashes.is_empty() {
+            let label = format!(
+                "{} clash{}",
+                clashes.len(),
+                if clashes.len() == 1 { "" } else { "es" }
+            );
+            let chip = self
+                .status_chip("status-clashes", 1, label, cx)
+                .cursor_pointer()
+                .on_click(cx.listener(|s, _, _, cx| s.select_next_clash(cx)));
+            actions = actions.child(chip);
+        }
+        let slider = match &self.zoom_slider {
+            Some(state) => state.clone(),
+            None => {
+                let state = cx.new(|_| {
+                    SliderState::new()
+                        .min(0.)
+                        .max(1000.)
+                        .step(1.)
+                        .default_value(slider_from_zoom(zoom))
+                });
+                cx.subscribe_in(&state, window, |s, _, event: &SliderEvent, window, cx| {
+                    let SliderEvent::Change(value) = event;
+                    s.zoom_to(zoom_from_slider(f64::from(value.start())), window);
+                    cx.notify();
+                })
+                .detach();
+                self.zoom_slider = Some(state.clone());
+                state
+            }
+        };
+        let shown = slider_from_zoom(zoom);
+        if slider.read(cx).value().start() != shown {
+            slider.update(cx, |state, cx| state.set_value(shown, window, cx));
+        }
+        actions = actions
+            .child(self.status_button(
+                "status-fit",
+                "Fit".into(),
+                |s, w, cx| {
+                    s.fit(w);
+                    cx.notify();
+                },
+                cx,
+            ))
+            .child(Slider::new(&slider).horizontal().w(px(84.)))
+            .child(self.status_button(
+                "status-zoom",
+                format!("{}%", (zoom * 100.).round()),
+                |s, w, cx| {
+                    s.zoom_step("zoomReset", w);
+                    cx.notify();
+                },
+                cx,
+            ));
+        let grid = self.session.project().grid_settings;
+        let unit = match grid.unit {
+            desegnos_core::GridUnit::Percent => "%",
+            _ => " px",
+        };
+        let grid_label = format!(
+            "{}{} grid{}",
+            grid.spacing,
+            unit,
+            if grid.snap { " · Snap" } else { "" }
+        );
+        actions = actions.child(self.status_button(
+            "status-grid",
+            grid_label,
+            |s, _, cx| s.show_panel("grid", cx),
+            cx,
+        ));
+        let (tone, label) =
+            if self.native_busy || !self.pending.is_empty() || !self.native_queue.is_empty() {
+                (0, "Saving locally…")
+            } else if self.workspace["dirty"] == true {
+                (1, "Unsaved")
+            } else {
+                (2, "Saved")
+            };
+        actions = actions.child(self.status_chip("status-save", tone, label.into(), cx));
+        div()
+            .absolute()
+            .bottom_0()
+            .left_0()
+            .w_full()
+            .h(px(24.))
+            .px_3()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .overflow_hidden()
+            .bg(chrome_color(0xffffff, cx))
+            .border_t_1()
+            .border_color(chrome_color(0xd4d4d4, cx))
+            .text_xs()
+            .text_color(chrome_color(0x666666, cx))
+            .child(left)
+            .child(actions)
+    }
+
+    /// The overview map: boundaries and reference items under the viewport box.
     pub(super) fn render_minimap(&self, window: &Window, cx: &Context<Self>) -> Stateful<Div> {
-        let boundaries = self
-            .session
-            .project()
+        let project = self.canvas_project();
+        let rects = project
             .pages
             .iter()
-            .flat_map(|p| p.sizes.iter())
+            .flat_map(|page| {
+                page.sizes.iter().map(|size| Rect {
+                    x: size.x,
+                    y: size.y,
+                    width: size.width as f64,
+                    height: size.height as f64,
+                })
+            })
+            .chain(project.reference.iter().map(|item| item.rect))
             .collect::<Vec<_>>();
-        let x = boundaries.iter().map(|s| s.x).fold(0., f64::min);
-        let y = boundaries.iter().map(|s| s.y).fold(0., f64::min);
-        let width = boundaries
-            .iter()
-            .map(|s| s.x + s.width as f64)
-            .fold(1., f64::max)
-            - x;
-        let height = boundaries
-            .iter()
-            .map(|s| s.y + s.height as f64)
-            .fold(1., f64::max)
-            - y;
-        let scale = (160. / width).min(100. / height);
-        let left = f64::from(window.viewport_size().width) - self.right_inset() - 184.;
-        let top = f64::from(window.viewport_size().height) - 148.;
+        let [x, y, zoom] = self.camera;
+        let (view_width, view_height) = self.canvas_view(window);
+        let viewport_world = Rect {
+            x: (LEFT - x) / zoom,
+            y: (TOP - y) / zoom,
+            width: view_width / zoom,
+            height: view_height / zoom,
+        };
+        let world = union(rects.iter().copied()).unwrap_or(viewport_world);
+        let scale = ((MINIMAP_WIDTH - MINIMAP_PADDING * 2.) / world.width.max(1.))
+            .min((MINIMAP_HEIGHT - MINIMAP_PADDING * 2.) / world.height.max(1.));
+        let origin_x = (MINIMAP_WIDTH - world.width * scale) / 2. - world.x * scale;
+        let origin_y = (MINIMAP_HEIGHT - world.height * scale) / 2. - world.y * scale;
+        let place = move |rect: Rect| {
+            (
+                (rect.x * scale + origin_x) as f32,
+                (rect.y * scale + origin_y) as f32,
+                (rect.width * scale).max(1.) as f32,
+                (rect.height * scale).max(1.) as f32,
+            )
+        };
+        let left =
+            f64::from(window.viewport_size().width) - self.right_inset() - 12. - MINIMAP_WIDTH;
+        let top = f64::from(window.viewport_size().height) - 24. - 12. - MINIMAP_HEIGHT;
         let mut map = div()
             .id("minimap")
             .absolute()
             .left(px(left as f32))
             .top(px(top as f32))
-            .w(px(176.))
-            .h(px(116.))
-            .p_2()
-            .bg(chrome_color(0xffffff, cx))
+            .w(px(MINIMAP_WIDTH as f32))
+            .h(px(MINIMAP_HEIGHT as f32))
+            .overflow_hidden()
+            .rounded(px(8.))
             .border_1()
-            .border_color(chrome_color(0xd4d4d4, cx));
-        for s in boundaries {
+            .border_color(chrome_color(0xd4d4d4, cx))
+            .bg(chrome_color(0xffffff, cx))
+            .shadow_md()
+            .cursor_pointer();
+        for page in &project.pages {
+            for size in &page.sizes {
+                let (x, y, width, height) = place(Rect {
+                    x: size.x,
+                    y: size.y,
+                    width: size.width as f64,
+                    height: size.height as f64,
+                });
+                map = map.child(
+                    div()
+                        .absolute()
+                        .left(px(x))
+                        .top(px(y))
+                        .w(px(width))
+                        .h(px(height))
+                        .bg(chrome_color(0xd9d9d9, cx))
+                        .border_1()
+                        .border_color(chrome_color(0xb3b3b3, cx)),
+                );
+            }
+        }
+        for item in &project.reference {
+            let (x, y, width, height) = place(item.rect);
             map = map.child(
                 div()
                     .absolute()
-                    .left(px((8. + (s.x - x) * scale) as f32))
-                    .top(px((8. + (s.y - y) * scale) as f32))
-                    .w(px((s.width as f64 * scale).max(1.) as f32))
-                    .h(px((s.height as f64 * scale).max(1.) as f32))
-                    .bg(chrome_color(0xe0e0e0, cx))
-                    .border_1()
-                    .border_color(chrome_color(0x999999, cx)),
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(width))
+                    .h(px(height))
+                    .bg(chrome_color(0xb3b3b3, cx)),
             );
         }
-        map.on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |s, e: &MouseDownEvent, w, cx| {
-                let world_x = x + (f64::from(e.position.x) - left - 8.) / scale;
-                let world_y = y + (f64::from(e.position.y) - top - 8.) / scale;
-                s.camera[0] = (f64::from(w.viewport_size().width) - s.right_inset() + LEFT) / 2.
-                    - world_x * s.camera[2];
-                s.camera[1] =
-                    (f64::from(w.viewport_size().height) + TOP - 24.) / 2. - world_y * s.camera[2];
+        let (x, y, width, height) = place(viewport_world);
+        map = map
+            .child(
+                div()
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(width.max(2.)))
+                    .h(px(height.max(2.)))
+                    .rounded(px(1.))
+                    .bg(rgba(0x0d99ff24))
+                    .border_1()
+                    .border_color(rgb(0x0d99ff)),
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |s, e: &MouseDownEvent, w, cx| {
+                    s.minimap_drag = true;
+                    s.minimap_move_to(
+                        f64::from(e.position.x - px(left as f32)),
+                        f64::from(e.position.y - px(top as f32)),
+                        w,
+                    );
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
+            .on_mouse_move(cx.listener(move |s, e: &MouseMoveEvent, w, cx| {
+                if !s.minimap_drag {
+                    return;
+                }
+                s.minimap_move_to(
+                    f64::from(e.position.x - px(left as f32)),
+                    f64::from(e.position.y - px(top as f32)),
+                    w,
+                );
                 cx.stop_propagation();
                 cx.notify();
-            }),
-        )
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|s, _, _, cx| {
+                    s.minimap_drag = false;
+                    cx.notify();
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|s, _, _, cx| {
+                    s.minimap_drag = false;
+                    cx.notify();
+                }),
+            )
+            .on_scroll_wheel(cx.listener(|_, _, _, cx| cx.stop_propagation()));
+        map
+    }
+    /// Centre the view on a point given in minimap pixels.
+    fn minimap_move_to(&mut self, x: f64, y: f64, window: &Window) {
+        let project = self.canvas_project();
+        let rects = project
+            .pages
+            .iter()
+            .flat_map(|page| {
+                page.sizes.iter().map(|size| Rect {
+                    x: size.x,
+                    y: size.y,
+                    width: size.width as f64,
+                    height: size.height as f64,
+                })
+            })
+            .chain(project.reference.iter().map(|item| item.rect))
+            .collect::<Vec<_>>();
+        let [camera_x, camera_y, zoom] = self.camera;
+        let (view_width, view_height) = self.canvas_view(window);
+        let viewport_world = Rect {
+            x: (LEFT - camera_x) / zoom,
+            y: (TOP - camera_y) / zoom,
+            width: view_width / zoom,
+            height: view_height / zoom,
+        };
+        let world = union(rects).unwrap_or(viewport_world);
+        let scale = ((MINIMAP_WIDTH - MINIMAP_PADDING * 2.) / world.width.max(1.))
+            .min((MINIMAP_HEIGHT - MINIMAP_PADDING * 2.) / world.height.max(1.));
+        let origin_x = (MINIMAP_WIDTH - world.width * scale) / 2. - world.x * scale;
+        let origin_y = (MINIMAP_HEIGHT - world.height * scale) / 2. - world.y * scale;
+        let point = ((x - origin_x) / scale, (y - origin_y) / scale);
+        self.camera[0] = LEFT + view_width / 2. - point.0 * zoom;
+        self.camera[1] = TOP + view_height / 2. - point.1 * zoom;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{slider_from_zoom, zoom_from_slider};
+
+    #[test]
+    fn the_zoom_slider_maps_the_camera_zoom_logarithmically() {
+        assert_eq!(zoom_from_slider(0.), 0.001);
+        assert_eq!(zoom_from_slider(1000.), 4.);
+        assert!((zoom_from_slider(500.) - 0.063246).abs() < 1e-6);
+        assert_eq!(slider_from_zoom(1.), 833.);
+        assert_eq!(slider_from_zoom(4.), 1000.);
+        for value in [0., 250., 500., 700., 1000.] {
+            let round_trip = slider_from_zoom(zoom_from_slider(value));
+            assert!((round_trip - value as f32).abs() <= 1.5);
+        }
     }
 }
