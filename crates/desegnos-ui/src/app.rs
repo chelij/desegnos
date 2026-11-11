@@ -204,7 +204,7 @@ pub struct AppView {
     panels_hidden: bool,
     dock_layout: dock::Layout,
     dock_drag: Option<dock::Resize>,
-    minimap: bool,
+    minimap_preference: &'static str,
     boundary: Option<(Uuid, Uuid)>,
     reference: Option<Uuid>,
     pointer: Option<Uuid>,
@@ -315,7 +315,7 @@ impl AppView {
             panels_hidden: false,
             dock_layout: dock::Layout::default(),
             dock_drag: None,
-            minimap: false,
+            minimap_preference: "auto",
             boundary: None,
             reference: None,
             pointer: None,
@@ -1602,7 +1602,7 @@ impl Render for AppView {
                     ),
             );
         }
-        if self.minimap {
+        if self.minimap_visible(window) {
             root = root.child(self.render_minimap(window, cx));
         }
         if let Some(pill) = self.render_play_pill(window, cx) {

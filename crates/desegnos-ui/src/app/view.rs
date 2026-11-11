@@ -4,6 +4,8 @@ use gpui_component::slider::{Slider, SliderEvent, SliderState};
 const MINIMAP_WIDTH: f64 = 180.;
 const MINIMAP_HEIGHT: f64 = 120.;
 const MINIMAP_PADDING: f64 = 8.;
+/// Content this close to the viewport edge still counts as fitting.
+const MINIMAP_FIT_TOLERANCE: f64 = 1.;
 const MIN_ZOOM: f64 = 0.001;
 const MAX_ZOOM: f64 = 4.;
 
@@ -574,10 +576,10 @@ impl AppView {
             .child(actions)
     }
 
-    /// The overview map: boundaries and reference items under the viewport box.
-    pub(super) fn render_minimap(&self, window: &Window, cx: &Context<Self>) -> Stateful<Div> {
+    /// Boundaries and reference items: everything the overview draws besides the viewport box.
+    fn minimap_rects(&self) -> Vec<Rect> {
         let project = self.canvas_project();
-        let rects = project
+        project
             .pages
             .iter()
             .flat_map(|page| {
@@ -589,7 +591,39 @@ impl AppView {
                 })
             })
             .chain(project.reference.iter().map(|item| item.rect))
-            .collect::<Vec<_>>();
+            .collect()
+    }
+    /// True when the whole canvas already fits on screen, so the overview adds nothing.
+    fn content_fits_viewport(&self, view_width: f64, view_height: f64) -> bool {
+        let Some(content) = union(self.minimap_rects()) else {
+            return true;
+        };
+        let [x, y, zoom] = self.camera;
+        let viewport = Rect {
+            x: (LEFT - x) / zoom,
+            y: (TOP - y) / zoom,
+            width: view_width / zoom,
+            height: view_height / zoom,
+        };
+        content.x >= viewport.x - MINIMAP_FIT_TOLERANCE
+            && content.y >= viewport.y - MINIMAP_FIT_TOLERANCE
+            && content.x + content.width <= viewport.x + viewport.width + MINIMAP_FIT_TOLERANCE
+            && content.y + content.height <= viewport.y + viewport.height + MINIMAP_FIT_TOLERANCE
+    }
+    /// The overview hides itself while the whole canvas fits; the shortcut can force it on or off.
+    pub(super) fn minimap_visible(&self, window: &Window) -> bool {
+        let (view_width, view_height) = self.canvas_view(window);
+        view_width >= 1.
+            && match self.minimap_preference {
+                "on" => true,
+                "off" => false,
+                _ => !self.content_fits_viewport(view_width, view_height),
+            }
+    }
+    /// The overview map: boundaries and reference items under the viewport box.
+    pub(super) fn render_minimap(&self, window: &Window, cx: &Context<Self>) -> Stateful<Div> {
+        let project = self.canvas_project();
+        let rects = self.minimap_rects();
         let [x, y, zoom] = self.camera;
         let (view_width, view_height) = self.canvas_view(window);
         let viewport_world = Rect {
@@ -719,20 +753,7 @@ impl AppView {
     }
     /// Centre the view on a point given in minimap pixels.
     fn minimap_move_to(&mut self, x: f64, y: f64, window: &Window) {
-        let project = self.canvas_project();
-        let rects = project
-            .pages
-            .iter()
-            .flat_map(|page| {
-                page.sizes.iter().map(|size| Rect {
-                    x: size.x,
-                    y: size.y,
-                    width: size.width as f64,
-                    height: size.height as f64,
-                })
-            })
-            .chain(project.reference.iter().map(|item| item.rect))
-            .collect::<Vec<_>>();
+        let rects = self.minimap_rects();
         let [camera_x, camera_y, zoom] = self.camera;
         let (view_width, view_height) = self.canvas_view(window);
         let viewport_world = Rect {
