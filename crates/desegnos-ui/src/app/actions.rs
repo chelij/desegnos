@@ -433,7 +433,13 @@ impl AppView {
             "previousSlide" => self.slide(-1, window, cx),
             "exitPresentation" => self.toggle_play(window, cx),
             "hidePanels" => self.panels_hidden = !self.panels_hidden,
-            "minimap" => self.minimap = !self.minimap,
+            "minimap" => {
+                self.minimap_preference = if self.minimap_visible(window) {
+                    "off"
+                } else {
+                    "on"
+                };
+            }
             "saveView" => self.save_view(key, cx),
             "goToView" => self.go_to_view(key, cx),
             "open" => self.open(window, cx),
