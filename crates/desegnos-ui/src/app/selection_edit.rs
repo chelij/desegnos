@@ -230,19 +230,7 @@ impl AppView {
                     cx,
                 );
             }
-            "ungroup" => {
-                for h in selection {
-                    if h.element.kind == ElementKind::Group {
-                        self.execute(
-                            Command::UngroupElements {
-                                page_id: h.page,
-                                id: h.element.id,
-                            },
-                            cx,
-                        );
-                    }
-                }
-            }
+            "ungroup" => self.ungroup_selection(cx),
             "link" => self.show_panel("link", cx),
             "unlink" => self.execute(Command::UnlinkElements { ids }, cx),
             "alignLeft"
@@ -306,6 +294,119 @@ impl AppView {
                     self.execute(Command::UpdateElements { page_id, patches }, cx);
                 }
             }
+        }
+    }
+    /// Ctrl+G leaves its new group selected, as React's group action does, so the next
+    /// Ctrl+Shift+G can take it apart again. The group only exists once the edit lands.
+    pub(super) fn select_group_after_edit(&mut self, page: Uuid, ids: &Value) {
+        let Some(size) = self
+            .selected
+            .filter(|(selected, _, _)| *selected == page)
+            .map(|(_, _, size)| size)
+            .or_else(|| {
+                self.additional
+                    .iter()
+                    .find(|(selected, _, _)| *selected == page)
+                    .map(|(_, _, size)| *size)
+            })
+        else {
+            return;
+        };
+        let grouped = ids
+            .as_array()
+            .map(|ids| {
+                ids.iter()
+                    .filter_map(|id| id.as_str().and_then(|id| Uuid::parse_str(id).ok()))
+                    .collect::<BTreeSet<_>>()
+            })
+            .unwrap_or_default();
+        if grouped.is_empty() {
+            return;
+        }
+        let group = self
+            .hits
+            .iter()
+            .find(|hit| {
+                hit.page == page
+                    && hit.size == size
+                    && hit.element.kind == ElementKind::Group
+                    && hit.element.children.len() == grouped.len()
+                    && hit
+                        .element
+                        .children
+                        .iter()
+                        .all(|child| grouped.contains(&child.id))
+            })
+            .map(|hit| (hit.page, hit.element.id, hit.size));
+        if let Some((page, id, size)) = group {
+            self.selected = Some((page, id, size));
+            self.additional.clear();
+            self.boundary = None;
+            self.reference = None;
+            self.pointer = None;
+        }
+    }
+    /// The group Ungroup acts on: a selected group, or the group whose children are all
+    /// selected. Both end with its children selected, like React's ungroup action.
+    pub(super) fn ungroup_target(&self) -> Option<(Uuid, Uuid, Uuid)> {
+        let selection = self.selection();
+        let first = selection.first()?;
+        if selection
+            .iter()
+            .any(|hit| hit.page != first.page || hit.size != first.size)
+        {
+            return None;
+        }
+        if selection.len() == 1 && first.element.kind == ElementKind::Group {
+            return Some((first.page, first.element.id, first.size));
+        }
+        let parent = first.parent?;
+        if !selection.iter().all(|hit| hit.parent == Some(parent)) {
+            return None;
+        }
+        let grouped = selection
+            .iter()
+            .map(|hit| hit.element.id)
+            .collect::<BTreeSet<_>>();
+        self.hits
+            .iter()
+            .find(|hit| {
+                hit.page == first.page
+                    && hit.size == first.size
+                    && hit.element.id == parent
+                    && hit.element.kind == ElementKind::Group
+                    && hit.element.children.len() == grouped.len()
+                    && hit
+                        .element
+                        .children
+                        .iter()
+                        .all(|child| grouped.contains(&child.id))
+            })
+            .map(|hit| (hit.page, hit.element.id, hit.size))
+    }
+    fn ungroup_selection(&mut self, cx: &mut Context<Self>) {
+        let Some((page, id, size)) = self.ungroup_target() else {
+            return;
+        };
+        let children = self
+            .hits
+            .iter()
+            .find(|hit| hit.page == page && hit.size == size && hit.element.id == id)
+            .map(|hit| {
+                hit.element
+                    .children
+                    .iter()
+                    .map(|child| child.id)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        self.execute(Command::UngroupElements { page_id: page, id }, cx);
+        if let Some((first, rest)) = children.split_first() {
+            self.selected = Some((page, *first, size));
+            self.additional = rest.iter().map(|id| (page, *id, size)).collect();
+            self.boundary = None;
+            self.reference = None;
+            self.pointer = None;
         }
     }
     fn arrange_selection(&mut self, operation: &str, cx: &mut Context<Self>) {
