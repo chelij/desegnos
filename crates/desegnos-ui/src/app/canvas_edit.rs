@@ -44,6 +44,7 @@ impl AppView {
             return;
         }
         self.context_menu = None;
+        self.paste_choice = None;
         if self.width_preview.take().is_some() {
             self.refresh();
             cx.notify();
