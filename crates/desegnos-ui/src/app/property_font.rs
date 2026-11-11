@@ -103,16 +103,18 @@ impl AppView {
             .and_then(Value::as_bool)
             .unwrap_or(false);
         let toggle_state = state.clone();
+        let t = crate::theme::tokens(cx);
         let mut column = div()
             .w_full()
             .min_w(px(0.))
             .flex()
             .flex_col()
-            .gap_1()
+            .gap(px(crate::theme::SPACE_3))
             .child(
                 div()
-                    .text_xs()
-                    .text_color(chrome_color(0x666666, cx))
+                    .text_size(px(crate::theme::TEXT_XS))
+                    .font_weight(crate::theme::WEIGHT_REGULAR)
+                    .text_color(t.muted)
                     .child("Font"),
             );
         let row = div()
@@ -120,28 +122,39 @@ impl AppView {
             .min_w(px(0.))
             .flex()
             .items_center()
-            .gap_1()
+            .gap(px(crate::theme::SPACE_2))
             .child(
                 div()
                     .flex_1()
                     .min_w(px(0.))
-                    .child(Input::new(&state).small().w_full()),
+                    .child(
+                        Input::new(&state)
+                            .small()
+                            .h(px(crate::theme::PROPS_FIELD))
+                            .w_full()
+                            .rounded(px(crate::theme::RADIUS_SM))
+                            .border_color(t.border)
+                            .bg(t.surface_raised)
+                            .text_size(px(crate::theme::TEXT_SM)),
+                    ),
             )
             .child(
                 div()
                     .id(SharedString::from(format!("{key}-toggle")))
                     .flex_none()
                     .w(px(24.))
-                    .h(px(26.))
+                    .h(px(crate::theme::PROPS_FIELD))
+                    .min_h(px(crate::theme::PROPS_FIELD))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .rounded_sm()
+                    .rounded(px(crate::theme::RADIUS_SM))
+                    .border_1()
+                    .border_color(t.border)
+                    .bg(t.surface_raised)
                     .cursor_pointer()
-                    .text_xs()
-                    .text_color(chrome_color(0x666666, cx))
-                    .hover(|style| style.bg(chrome_color(0xe6e6e6, cx)))
-                    .child(if open { "▾" } else { "▸" })
+                    .hover(move |style| style.bg(t.surface_muted))
+                    .child(icon("chevron-down", 12., t.muted))
                     .on_click(cx.listener({
                         let open_key = open_key.clone();
                         let search_key = search_key.clone();
@@ -192,19 +205,26 @@ impl AppView {
             if !query.is_empty() {
                 fonts.retain(|family| family.to_ascii_lowercase().contains(&query));
             }
-            column = column
-                .child(row)
-                .child(Input::new(&search).small().w_full());
+            column = column.child(row).child(
+                Input::new(&search)
+                    .small()
+                    .h(px(crate::theme::PROPS_FIELD))
+                    .w_full()
+                    .rounded(px(crate::theme::RADIUS_SM))
+                    .border_color(t.border)
+                    .bg(t.surface_raised)
+                    .text_size(px(crate::theme::TEXT_SM)),
+            );
             let mut list = div()
                 .id(SharedString::from(format!("{key}-fonts")))
                 .w_full()
                 .max_h(px(220.))
                 .overflow_y_scroll()
-                .rounded_sm()
+                .rounded(px(crate::theme::RADIUS_SM))
                 .border_1()
-                .border_color(chrome_color(0xd4d4d4, cx))
-                .bg(chrome_color(0xffffff, cx))
-                .p_1()
+                .border_color(t.border)
+                .bg(t.surface_raised)
+                .p(px(crate::theme::SPACE_1))
                 .flex()
                 .flex_col();
             let empty = fonts.is_empty();
@@ -217,12 +237,13 @@ impl AppView {
                     div()
                         .id(SharedString::from(format!("{key}-font-{name}")))
                         .w_full()
-                        .px_2()
-                        .py_1()
-                        .rounded_xs()
-                        .text_xs()
+                        .px(px(crate::theme::SPACE_3))
+                        .py(px(5.))
+                        .rounded(px(crate::theme::RADIUS_XS))
+                        .text_size(px(crate::theme::TEXT_SM))
+                        .text_color(t.text)
                         .cursor_pointer()
-                        .hover(|style| style.bg(chrome_color(0xe6e6e6, cx)))
+                        .hover(move |style| style.bg(t.surface_muted))
                         .child(name.clone())
                         .on_click(cx.listener(move |s, _, window, cx| {
                             state.update(cx, |input, cx| input.set_value(name.clone(), window, cx));
@@ -235,10 +256,10 @@ impl AppView {
             if empty {
                 list = list.child(
                     div()
-                        .px_2()
-                        .py_1()
-                        .text_xs()
-                        .text_color(chrome_color(0x666666, cx))
+                        .px(px(crate::theme::SPACE_3))
+                        .py(px(6.))
+                        .text_size(px(crate::theme::TEXT_XS))
+                        .text_color(t.muted)
                         .child("No matching fonts"),
                 );
             }
@@ -259,8 +280,8 @@ impl AppView {
         }
         Some(
             div()
-                .text_xs()
-                .text_color(chrome_color(0x666666, cx))
+                .text_size(px(crate::theme::TEXT_XS))
+                .text_color(crate::theme::tokens(cx).muted)
                 .child("Not installed — using Archivo"),
         )
     }

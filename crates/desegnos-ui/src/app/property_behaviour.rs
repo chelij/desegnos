@@ -68,7 +68,12 @@ pub(super) fn behaviour_state_label(state: Option<PointerState>) -> &'static str
 }
 
 fn action_row(actions: Vec<AnyElement>) -> Div {
-    let mut row = div().w_full().flex().items_center().gap_1();
+    let mut row = div()
+        .w_full()
+        .flex()
+        .items_center()
+        .flex_wrap()
+        .gap(px(crate::theme::SPACE_4));
     for action in actions {
         row = row.child(action);
     }
@@ -78,14 +83,14 @@ fn action_row(actions: Vec<AnyElement>) -> Div {
 fn quiet_action(id: &str, label: &str, cx: &App) -> AnyElement {
     div()
         .id(SharedString::from(id.to_owned()))
-        .h(px(26.))
-        .px_2()
+        .h(px(crate::theme::PROPS_FIELD))
+        .px(px(crate::theme::SPACE_4))
         .flex()
         .items_center()
-        .rounded_sm()
+        .rounded(px(crate::theme::RADIUS_SM))
         .border_1()
-        .border_color(chrome_color(0xd4d4d4, cx))
-        .text_xs()
+        .border_color(crate::theme::tokens(cx).border)
+        .text_size(px(crate::theme::TEXT_XS))
         .opacity(0.4)
         .child(label.to_owned())
         .into_any_element()
@@ -130,7 +135,7 @@ impl AppView {
                 note = note.child(
                     div()
                         .text_xs()
-                        .text_color(chrome_color(0x666666, cx))
+                        .text_color(crate::theme::tokens(cx).muted)
                         .child(label),
                 );
             }
@@ -145,33 +150,23 @@ impl AppView {
                     if start_missing { "start" } else { "target" }
                 )));
                 let from = pointer.from.clone();
-                let reattach = self
-                    .button(
-                        "behaviour-reattach",
-                        "Reattach",
-                        move |s, _, cx| {
-                            s.flush_properties(cx);
-                            s.pointer_start = Some(from.clone());
-                            s.tool = "pointer";
-                            s.pointer = None;
-                            s.selected = None;
-                            s.additional.clear();
-                            s.selected_items.clear();
-                            cx.notify();
-                        },
-                        cx,
-                    )
+                let reattach = crate::ui::dock_action("behaviour-reattach", "Reattach", cx)
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        s.flush_properties(cx);
+                        s.pointer_start = Some(from.clone());
+                        s.tool = "pointer";
+                        s.pointer = None;
+                        s.selected = None;
+                        s.additional.clear();
+                        s.selected_items.clear();
+                        cx.notify();
+                    }))
                     .into_any_element();
-                let remove = self
-                    .button(
-                        "behaviour-remove",
-                        "Remove",
-                        move |s, _, cx| {
-                            s.execute(Command::RemovePointers { ids: vec![id] }, cx);
-                            s.pointer = None;
-                        },
-                        cx,
-                    )
+                let remove = crate::ui::dock_action("behaviour-remove", "Remove", cx)
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        s.execute(Command::RemovePointers { ids: vec![id] }, cx);
+                        s.pointer = None;
+                    }))
                     .into_any_element();
                 note = note.child(action_row(vec![reattach, remove]));
             }
@@ -181,41 +176,32 @@ impl AppView {
                     state.state,
                     PointerState::CodeChanged | PointerState::NeedsExporting
                 );
-                let keep_comment = self
-                    .button(
-                        "behaviour-keep-comment",
-                        "Keep comment",
-                        move |s, _, cx| {
-                            s.execute(
-                                if export {
-                                    Command::ForgetExportPointer { pointer_id: id }
-                                } else {
-                                    Command::SetPointerWiring {
-                                        pointer_id: id,
-                                        wiring: None,
-                                        comment: None,
-                                    }
-                                },
-                                cx,
-                            )
-                        },
-                        cx,
-                    )
+                let keep_comment = crate::ui::dock_action("behaviour-keep-comment", "Keep comment", cx)
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        s.execute(
+                            if export {
+                                Command::ForgetExportPointer { pointer_id: id }
+                            } else {
+                                Command::SetPointerWiring {
+                                    pointer_id: id,
+                                    wiring: None,
+                                    comment: None,
+                                }
+                            },
+                            cx,
+                        )
+                    }))
                     .into_any_element();
                 let keep_code = if ai_connected {
-                    self.button(
-                        "behaviour-keep-code",
-                        "Keep code",
-                        move |s, _, cx| {
+                    crate::ui::dock_action("behaviour-keep-code", "Keep code", cx)
+                        .on_click(cx.listener(move |s, _, _, cx| {
                             s.invoke(
                                 "keep_pointer_code",
                                 json!({"projectId":s.session.project().id,"pointerId":id}),
                                 cx,
                             )
-                        },
-                        cx,
-                    )
-                    .into_any_element()
+                        }))
+                        .into_any_element()
                 } else {
                     quiet_action("behaviour-keep-code", "Keep code", cx)
                 };
@@ -224,7 +210,7 @@ impl AppView {
                     note = note.child(
                         div()
                             .text_xs()
-                            .text_color(chrome_color(0x666666, cx))
+                            .text_color(crate::theme::tokens(cx).muted)
                             .child("Connect AI to rewrite the comment from the code."),
                     );
                 }
@@ -249,43 +235,41 @@ impl AppView {
                         })
                 });
                 let keep_this = match other {
-                    Some(other) => self
-                        .button(
-                            "behaviour-keep-this",
-                            "Keep this one",
-                            move |s, _, cx| {
-                                s.execute(
-                                    Command::ResolvePointerClash {
-                                        keep: id,
-                                        drop: vec![other],
-                                        merged_comment: None,
-                                    },
-                                    cx,
-                                );
+                    Some(other) => crate::ui::dock_action(
+                        "behaviour-keep-this",
+                        "Keep this one",
+                        cx,
+                    )
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        s.execute(
+                            Command::ResolvePointerClash {
+                                keep: id,
+                                drop: vec![other],
+                                merged_comment: None,
                             },
                             cx,
-                        )
-                        .into_any_element(),
+                        );
+                    }))
+                    .into_any_element(),
                     None => quiet_action("behaviour-keep-this", "Keep this one", cx),
                 };
                 let merge = match (other, merged) {
-                    (Some(other), Some(comment)) => self
-                        .button(
-                            "behaviour-merge",
-                            "Merge",
-                            move |s, _, cx| {
-                                s.execute(
-                                    Command::ResolvePointerClash {
-                                        keep: id,
-                                        drop: vec![other],
-                                        merged_comment: Some(comment.clone()),
-                                    },
-                                    cx,
-                                );
+                    (Some(other), Some(comment)) => crate::ui::dock_action(
+                        "behaviour-merge",
+                        "Merge",
+                        cx,
+                    )
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        s.execute(
+                            Command::ResolvePointerClash {
+                                keep: id,
+                                drop: vec![other],
+                                merged_comment: Some(comment.clone()),
                             },
                             cx,
-                        )
-                        .into_any_element(),
+                        );
+                    }))
+                    .into_any_element(),
                     _ => quiet_action("behaviour-merge", "Merge", cx),
                 };
                 note = note.child(action_row(vec![keep_this, merge]));
