@@ -5,7 +5,7 @@
 use super::*;
 use gpui_component::{
     input::{Input, InputEvent, InputState},
-    select::{Select, SelectEvent},
+    select::SelectEvent,
     slider::{SliderEvent, SliderState},
 };
 
@@ -205,42 +205,13 @@ impl AppView {
             window,
             cx,
         );
-        let mut row = div()
-            .h(px(26.))
-            .w_full()
-            .min_w(px(0.))
-            .flex()
-            .items_center()
-            .gap_1()
-            .px_1()
-            .rounded_sm()
-            .border_1()
-            .border_color(chrome_color(0xd4d4d4, cx))
-            .bg(chrome_color(0xffffff, cx))
-            .child(
-                div()
-                    .flex_none()
-                    .min_w(px(10.))
-                    .text_xs()
-                    .text_color(chrome_color(0x666666, cx))
-                    .child(prefix.to_owned()),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .child(Input::new(&state).appearance(false).h(px(24.))),
-            );
-        if let Some(unit) = unit {
-            row = row.child(
-                div()
-                    .flex_none()
-                    .text_xs()
-                    .text_color(chrome_color(0x666666, cx))
-                    .child(unit.to_owned()),
-            );
-        }
-        row
+        div().w_full().child(crate::ui::prefixed_field(
+            SharedString::from(format!("field-{key}")),
+            prefix.to_owned(),
+            unit,
+            &state,
+            cx,
+        ))
     }
 
     /// A segmented row of mutually exclusive choices with a muted label on the left.
@@ -440,11 +411,7 @@ impl AppView {
             })
             .detach();
         }
-        let mut select = Select::new(&state).small();
-        if let Some(width) = width {
-            select = select.w(width);
-        }
-        div().flex_none().child(select)
+        div().flex_none().child(crate::ui::select(&state, width))
     }
 
     /// A collapsible Properties section: muted title with a caret on the right.
@@ -456,39 +423,16 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> Div {
         let open = self.property_section_open(id);
-        let header = div()
-            .w_full()
-            .flex()
-            .items_center()
-            .gap_1()
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .text_xs()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(chrome_color(0x666666, cx))
-                    .child(title.to_owned()),
-            )
-            .child(
-                div()
-                    .id(SharedString::from(format!("property-section-{id}")))
-                    .w(px(18.))
-                    .h(px(18.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded_xs()
-                    .cursor_pointer()
-                    .text_xs()
-                    .text_color(chrome_color(0x666666, cx))
-                    .hover(|style| style.bg(chrome_color(0xe6e6e6, cx)))
-                    .child(if open { "▾" } else { "▸" })
-                    .on_click(cx.listener(move |s, _, _, cx| {
-                        s.toggle_section(id);
-                        cx.notify();
-                    })),
-            );
+        let header = crate::ui::section_header(
+            SharedString::from(format!("property-section-{id}")),
+            title.to_owned(),
+            open,
+            cx,
+        )
+        .on_click(cx.listener(move |s, _, _, cx| {
+            s.toggle_section(id);
+            cx.notify();
+        }));
         let mut section = div()
             .w_full()
             .flex()

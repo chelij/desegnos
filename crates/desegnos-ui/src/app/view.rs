@@ -339,28 +339,13 @@ impl AppView {
         label: String,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
-        let dark = gpui_component::Theme::global(cx).is_dark();
-        let (background, border, text) = match (tone, dark) {
-            (1, false) => (0xfff7e0, 0xf0d090, 0x8a5a00),
-            (1, true) => (0x3a2f14, 0x6b5a2a, 0xffcc66),
-            (2, false) => (0xe7f6ec, 0x8fd0a4, 0x166534),
-            (2, true) => (0x1d3324, 0x2f5a3c, 0x8fd0a4),
-            (_, false) => (0xf0f0f0, 0xe6e6e6, 0x666666),
-            (_, true) => (0x303030, 0x484848, 0xb0b0b0),
+        let tone = match tone {
+            1 => crate::ui::ChipTone::Warning,
+            2 => crate::ui::ChipTone::Success,
+            3 => crate::ui::ChipTone::Info,
+            _ => crate::ui::ChipTone::Neutral,
         };
-        div()
-            .id(id)
-            .h(px(20.))
-            .px(px(8.))
-            .flex()
-            .items_center()
-            .rounded_full()
-            .border_1()
-            .border_color(chrome_color(border, cx))
-            .bg(chrome_color(background, cx))
-            .text_xs()
-            .text_color(chrome_color(text, cx))
-            .child(label)
+        crate::ui::chip(id, label, tone, cx)
     }
 
     pub(super) fn render_status(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
@@ -490,7 +475,7 @@ impl AppView {
         ));
         let (tone, label) =
             if self.native_busy || !self.pending.is_empty() || !self.native_queue.is_empty() {
-                (0, "Saving locally…")
+                (3, "Saving locally…")
             } else if self.workspace["dirty"] == true {
                 (1, "Unsaved")
             } else {
@@ -511,7 +496,7 @@ impl AppView {
             .overflow_hidden()
             .bg(chrome_color(0xffffff, cx))
             .border_t_1()
-            .border_color(chrome_color(0xd4d4d4, cx))
+            .border_color(crate::theme::tokens(cx).border_soft)
             .text_xs()
             .text_color(chrome_color(0x666666, cx))
             .child(left)

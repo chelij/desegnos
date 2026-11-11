@@ -26,13 +26,13 @@ if(!process.argv.includes('--isolated')){
   let state;const deadline=Date.now()+30000;while(!state&&Date.now()<deadline){assert.equal(child.exitCode,null,'Editor exited during startup');try{if(process.env.GPUI_EDITOR_WRAPPER==='1'){const children=(await readFile(`/proc/${child.pid}/task/${child.pid}/children`,'utf8')).trim().split(/\s+/).filter(Boolean);if(!children.length)throw Error('Waiting for editor child');editorPid=Number(children[0]);}state=await input({action:'inspect'});}catch{await delay(200);}}
   assert.ok(state,'Editor did not open a native window');await delay(1500);await shot('home-before-input');
   const {x,y,width,height}=state.window;const click=(dx,dy)=>input({action:'click',point:{x:x+dx,y:y+dy}});const key=(key,modifiers=[])=>input({action:'key',key:key.length===1?key.toUpperCase():key,modifiers});
-  await click(100,230);await delay(1200);await shot('website-editor');
+  await click(567,190);await delay(1200);await shot('website-editor');
   await key('r');await click(350,300);await delay(700);await shot('inserted-layer');
   await key('z',['Control']);await delay(400);await key('z',['Control','Shift']);await delay(500);
   await click(370,320);await key('F2');await delay(600);await key('a',['Control']);await input({action:'text',text:'Hero block'});await key('Return');await delay(1000);await shot('renamed-layer');await click(200,700);await delay(1000);
   await key('s',['Control']);await delay(500);await shot('save-dialog');
-  await click(width/2,height/2-40);await key('a',['Control']);await input({action:'text',text:'Native GPUI project'});await delay(300);await shot('save-name');
-  await click(width/2-180,height/2+52);await delay(800);await shot('saved-editor');
+  await click(width/2,height/2-27);await key('a',['Control']);await input({action:'text',text:'Native GPUI project'});await delay(2500);await shot('save-name');
+  await click(width/2,height/2+40);await delay(2500);await shot('saved-editor');
   const files=await readdir(join(folder,'projects'),{recursive:true});const project=files.find(f=>f.endsWith('.desegnos'));assert.ok(project,'Save did not produce a project file');
   const inspectProject=async()=>JSON.parse((await exec('python3',['-c',`import sys,sqlite3,json
 c=sqlite3.connect('file:'+sys.argv[1]+'?mode=ro',uri=True)
@@ -42,12 +42,12 @@ print(json.dumps(parts))`,join(folder,'projects',project)])).stdout);
   const inspected=await inspectProject();
   assert.equal(inspected.settings.name,'Native GPUI project');const boundary=Object.entries(inspected).find(([key])=>key.startsWith('boundary/'))[1];assert.equal(boundary.elements.length,1);assert.equal(boundary.elements[0].name,'Hero block');
   // The menu's Rename project entry opens the small rename dialog, not the brief.
-  await click(55,59);await delay(800);await click(1101,605);await delay(600);await shot('rename-dialog');
-  await click(690,443);await key('a',['Control']);await input({action:'text',text:'Renamed GPUI project'});await delay(300);await click(688,483);await delay(800);await shot('renamed-project');
+  await delay(1500);await click(705,22);await delay(800);await click(1101,465);await delay(600);await shot('rename-dialog');
+  await click(690,443);await key('a',['Control']);await input({action:'text',text:'Renamed GPUI project'});await delay(900);await click(688,483);await delay(2500);await shot('renamed-project');
   await key('s',['Control']);await delay(800);assert.equal((await inspectProject()).settings.name,'Renamed GPUI project','Rename project dialog did not rename the project');
   const getBoundary=parts=>Object.entries(parts).find(([key])=>key.startsWith('boundary/'))[1];
   const sizes=boundary.sizes,minX=Math.min(...sizes.map(s=>s.x)),minY=Math.min(...sizes.map(s=>s.y)),maxX=Math.max(...sizes.map(s=>s.x+s.width)),maxY=Math.max(...sizes.map(s=>s.y+s.height));
-  const zoom=Math.min((width-48-264-96)/(maxX-minX),(height-84-100)/(maxY-minY),1),cameraX=96-minX*zoom,cameraY=140-minY*zoom;
+  const zoom=Math.min((width-264-96)/(maxX-minX),(height-44-100)/(maxY-minY),1),cameraX=48-minX*zoom,cameraY=100-minY*zoom;
   const screen=r=>({x:Math.round(x+cameraX+r.x*zoom),y:Math.round(y+cameraY+r.y*zoom)});
   const drag=async(from,to)=>input({action:'drag',from,to});
   const first=boundary.elements[0].rect;const centre=screen({x:first.x+first.width/2,y:first.y+first.height/2});await input({action:'click',point:centre});await delay(150);let corner=screen({x:first.x+first.width,y:first.y+first.height});
@@ -75,10 +75,10 @@ print(json.dumps(parts))`,join(folder,'projects',project)])).stdout);
   await click(350,300);await key('Return',['Control']);await delay(1800);await shot('website-preview');assert.ok((await input({action:'inspect'})).children.length>nativeChildren,'Website preview did not create a browser child');await key('Escape');await delay(500);await shot('returned-from-preview');assert.equal((await input({action:'inspect'})).children.length,nativeChildren,'Escape did not close the website preview');
   const settings=async()=>JSON.parse(await readFile(join(process.env.DESEGNOS_DATA_DIR,'project-settings.json'),'utf8'));
   await drag({x:x+width-264+2,y:y+300},{x:x+width-340,y:y+300});await delay(500);assert.ok(Math.abs((await settings()).editorLayout.dockWidth-340)<2,'Dock width was not saved');await shot('resized-dock');
-  await click(width-18,96);await delay(400);assert.equal((await settings()).editorLayout.propertiesCollapsed,true);
-  await click(width-18,128);await delay(400);assert.equal((await settings()).editorLayout.layersCollapsed,true);await shot('collapsed-dock');
-  await click(width-18,96);await delay(350);await click(width-18,height-40);await delay(400);assert.equal((await settings()).editorLayout.propertiesCollapsed,false);assert.equal((await settings()).editorLayout.layersCollapsed,false);
-  const selected=screen({x:after[0].rect.x+after[0].rect.width/2,y:after[0].rect.y+after[0].rect.height/2});await input({action:'click',point:selected});await key('F2');await delay(600);await key('a',['Control']);await input({action:'text',text:'Autosaved first edit'});await delay(300);await key('Return');await delay(400);await click(width-250,170);await delay(600);await key('a',['Control']);await input({action:'text',text:'Autosaved final edit'});await delay(300);await shot('autosave-draft');await key('Return');
+  await click(width-18,68);await delay(400);assert.equal((await settings()).editorLayout.propertiesCollapsed,true);
+  await click(width-18,92);await delay(400);assert.equal((await settings()).editorLayout.layersCollapsed,true);await shot('collapsed-dock');
+  await click(width-18,68);await delay(350);await click(width-18,height-40);await delay(400);assert.equal((await settings()).editorLayout.propertiesCollapsed,false);assert.equal((await settings()).editorLayout.layersCollapsed,false);
+  const selected=screen({x:after[0].rect.x+after[0].rect.width/2,y:after[0].rect.y+after[0].rect.height/2});await input({action:'click',point:selected});await key('F2');await delay(600);await key('a',['Control']);await input({action:'text',text:'Autosaved first edit'});await delay(300);await key('Return');await delay(400);await click(width-250,116);await delay(600);await key('a',['Control']);await input({action:'text',text:'Autosaved final edit'});await delay(300);await shot('autosave-draft');await key('Return');
   const readAutosave=async()=>JSON.parse((await exec('python3',['-c',`import sqlite3,json,sys
 c=sqlite3.connect('file:'+sys.argv[1]+'?mode=ro',uri=True)
 r=c.execute("select v.manifest from versions v join branches b on b.head=v.id where b.name='__autosave'").fetchone()
@@ -105,7 +105,7 @@ m=json.loads(r[0]) if r else {};print(json.dumps([json.loads(c.execute('select b
   const mixedBefore=await inspectProject(),mixedText=getBoundary(mixedBefore).elements.find(e=>e.id===textLayer.id),mixedNote=mixedBefore.reference[0];const mixedBounds=union([mixedText,mixedNote]);const mixedCorner=screen({x:mixedBounds.x+mixedBounds.width,y:mixedBounds.y+mixedBounds.height});await drag(mixedCorner,{x:mixedCorner.x+30,y:mixedCorner.y+20});await delay(500);await key('s',['Control']);await delay(500);
   const mixedResized=await inspectProject();assert.ok(mixedResized.reference[0].rect.width>mixedNote.rect.width,'Mixed resize lost the note');assert.ok(getBoundary(mixedResized).elements.find(e=>e.id===textLayer.id).rect.width>mixedText.rect.width,'Mixed resize lost the layer');await shot('resized-mixed-selection');
   await key('z',['Control']);await delay(400);await key('s',['Control']);await delay(500);const mixedUndone=await inspectProject();assert.deepEqual(mixedUndone.reference[0].rect,mixedNote.rect,'Mixed resize did not undo the note in one step');assert.deepEqual(getBoundary(mixedUndone).elements.find(e=>e.id===textLayer.id).rect,mixedText.rect,'Mixed resize did not undo the layer in one step');
-  await click(250,350);await shot('responsive-before');await click(width-170,163);await delay(500);await shot('responsive-width');
+  await click(250,350);await shot('responsive-before');await click(width-170,123);await delay(500);await shot('responsive-width');
   const widths=JSON.parse((await exec('python3',['-c',`from PIL import Image
 import json,sys
 x,y=int(sys.argv[3])+100,int(sys.argv[4])+180
@@ -115,7 +115,7 @@ def width(path):
  return right-x
 print(json.dumps([width(sys.argv[1]),width(sys.argv[2])]))`,join(folder,'responsive-before.png'),join(folder,'responsive-width.png'),String(x),String(y)])).stdout);assert.ok(widths[1]<widths[0]-30,'Responsive slider did not change the visible boundary width');
   await key('Escape');await key('s',['Control']);await delay(400);assert.deepEqual(getBoundary(await inspectProject()).sizes.map(s=>s.width),getBoundary(restored).sizes.map(s=>s.width),'Responsive preview changed the saved sizes');
-  await click(250,350);await key('i',['Control']);await delay(250);await click(width-270,130);await delay(350);await shot('picture-gallery');await key('Escape');
+  await click(250,350);await key('i',['Control']);await delay(250);await click(width-270,90);await delay(350);await shot('picture-gallery');await key('Escape');
   await click(300,700);await key('n',['Control']);await delay(400);assert.equal((await input({action:'inspect'})).window.title,'Desegnos','Home navigation did not leave the editor');await shot('home-with-project');
   if(process.env.GPUI_EDITOR_THEME==='dark') {const pixel=JSON.parse((await exec('python3',['-c',"from PIL import Image;import json,sys;print(json.dumps(Image.open(sys.argv[1]).getpixel((int(sys.argv[2]),int(sys.argv[3])))[:3]))",join(folder,'home-with-project.png'),String(x+40),String(y+700)])).stdout);assert.ok(pixel.every(channel=>channel<80),'Dark appearance did not reach the native editor surface');}
   await input({action:'close'});assert.equal(await Promise.race([childExit(child),delay(5000).then(()=>{throw Error('Saved editor did not close cleanly')})]),0);

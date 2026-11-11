@@ -340,6 +340,7 @@ impl AppView {
             .rounded_md()
             .bg(chrome_color(0xffffff, cx))
             .text_color(chrome_color(0x1e1e1e, cx))
+            .shadow(crate::theme::tokens(cx).shadow_1())
             .child(self.button(
                 "previous-slide",
                 "Previous",
