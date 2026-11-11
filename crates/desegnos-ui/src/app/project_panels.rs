@@ -7,6 +7,36 @@ use gpui_component::{
     select::{Select, SelectEvent},
 };
 
+/// How long ago a version was saved, in the words History has always used.
+fn edited_ago(created_at: i64, now: i64) -> String {
+    let elapsed = now - created_at;
+    if elapsed < 0 {
+        return "just now".into();
+    }
+    let minutes = elapsed / 60_000;
+    if minutes < 1 {
+        return "just now".into();
+    }
+    if minutes < 60 {
+        return format!("{minutes} min ago");
+    }
+    let hours = minutes / 60;
+    if hours < 24 {
+        return format!("{hours} hr ago");
+    }
+    let days = hours / 24;
+    if days < 7 {
+        return format!("{days} day{} ago", if days == 1 { "" } else { "s" });
+    }
+    chrono::DateTime::from_timestamp_millis(created_at)
+        .map(|date| {
+            date.with_timezone(&chrono::Local)
+                .format("%b %-d")
+                .to_string()
+        })
+        .unwrap_or_else(|| "just now".into())
+}
+
 impl AppView {
     pub(super) fn history_panel(
         &mut self,
@@ -14,129 +44,430 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
+        const HISTORY_COMMANDS: [&str; 7] = [
+            "get_project_history",
+            "restore_version",
+            "switch_alternative",
+            "create_alternative",
+            "rename_alternative",
+            "delete_alternative",
+            "compact_history",
+        ];
         let history = self
             .cache
             .get("get_project_history")
             .cloned()
-            .unwrap_or_default();
-        if history.is_null() {
-            return content.child("Save this project to start version history.");
+            .unwrap_or(Value::Null);
+        let busy = self
+            .pending
+            .iter()
+            .any(|pending| HISTORY_COMMANDS.contains(&pending.command.as_str()))
+            || self
+                .native_queue
+                .iter()
+                .any(|(name, _, _)| HISTORY_COMMANDS.contains(&name.as_str()));
+        let mode = self
+            .cache
+            .get("history-mode")
+            .cloned()
+            .unwrap_or_else(|| json!({"kind": "idle"}));
+        let branches = history["branches"].as_array().cloned().unwrap_or_default();
+        let current = history["branch"].as_str().unwrap_or_default().to_owned();
+        let items = branches
+            .iter()
+            .map(|branch| {
+                let name = branch["name"].as_str().unwrap_or_default().to_owned();
+                let label = if branch["primary"] == true {
+                    format!("{name} (main)")
+                } else {
+                    name.clone()
+                };
+                crate::widgets::ChoiceOption {
+                    label,
+                    value: name,
+                }
+            })
+            .collect::<Vec<_>>();
+        let (state, fresh) = self
+            .fields
+            .labelled_choice("history-branch", items, &current, window, cx);
+        if fresh {
+            let current = current.clone();
+            cx.subscribe_in(&state, window, move |s, _, event, _, cx| {
+                if let SelectEvent::Confirm(Some(branch)) = event
+                    && *branch != current
+                {
+                    s.invoke("switch_alternative", json!({ "branch": branch }), cx);
+                }
+            })
+            .detach();
         }
-        content = content.child(div().font_weight(FontWeight::BOLD).child("Alternatives"));
-        for branch in history["branches"].as_array().cloned().unwrap_or_default() {
-            let name = branch["name"].as_str().unwrap_or_default().to_owned();
-            let select = name.clone();
-            let remove = name.clone();
-            let mut row = div().flex().gap_2().items_center().child(self.button(
-                &format!("branch-{name}"),
-                &format!(
-                    "{name}{}",
-                    if branch["current"] == true {
-                        " ✓"
-                    } else {
-                        ""
-                    }
+        content = content.child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .text_size(px(12.))
+                .font_weight(FontWeight::MEDIUM)
+                .child("Alternative")
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(Select::new(&state).w_full()),
                 ),
-                move |s, _, cx| s.invoke("switch_alternative", json!({"branch":select}), cx),
-                cx,
-            ));
-            if branch["primary"] != true && branch["current"] != true {
-                row = row.child(self.button(
-                    &format!("delete-branch-{name}"),
-                    "Delete",
-                    move |s, _, cx| {
-                        s.modal = Some(Modal::Confirm {
-                            title: format!("Delete alternative {remove}?"),
-                            command: "delete_alternative".into(),
-                            args: json!({"name":remove}),
-                        });
-                        cx.notify();
-                    },
-                    cx,
-                ));
-            }
-            content = content.child(row);
-        }
-        content = content
-            .child(self.fields.input(
-                "alternative-name",
-                "Alternative name",
+        );
+        if !self.fields.contains("history-name") {
+            let input = self.fields.state(
+                "history-name",
                 "",
                 FieldMode::Single,
                 window,
                 cx,
-            ))
-            .child(self.button(
-                "create-alternative",
-                "Create alternative",
-                |s, _, cx| {
-                    let name = s.fields.value("alternative-name", cx);
-                    s.invoke("create_alternative", json!({"name":name}), cx);
-                },
-                cx,
-            ));
-        let from = history["branch"].clone();
-        content = content
-            .child(self.button(
-                "rename-alternative",
-                "Rename current alternative",
-                move |s, _, cx| {
-                    let to = s.fields.value("alternative-name", cx);
-                    s.invoke("rename_alternative", json!({"from":from,"to":to}), cx);
-                },
-                cx,
-            ))
-            .child(
-                div()
-                    .mt_3()
-                    .font_weight(FontWeight::BOLD)
-                    .child("Saved versions"),
             );
-        for version in history["versions"].as_array().cloned().unwrap_or_default() {
-            let id = version["id"].clone();
-            let mut row = div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(div().flex_1().child(format!(
-                    "{}{}",
-                    version["label"].as_str().unwrap_or("Saved version"),
-                    if version["head"] == true {
-                        " · Current"
-                    } else {
-                        ""
+            input.update(cx, |input, cx| {
+                input.set_placeholder("Alternative name", window, cx)
+            });
+            cx.subscribe_in(&input, window, |s, input, event, _, cx| {
+                if !matches!(event, InputEvent::PressEnter { secondary: false }) {
+                    return;
+                }
+                let name = input.read(cx).value().trim().to_owned();
+                if name.is_empty() {
+                    return;
+                }
+                let mode = s
+                    .cache
+                    .get("history-mode")
+                    .cloned()
+                    .unwrap_or_else(|| json!({"kind": "idle"}));
+                match mode["kind"].as_str() {
+                    Some("creating") => {
+                        s.invoke("create_alternative", json!({ "name": name }), cx)
                     }
-                )));
-            if version["head"] != true {
-                row = row.child(self.button(
-                    &format!("restore-{id}"),
-                    "Restore",
-                    move |s, _, cx| {
-                        s.modal = Some(Modal::Confirm {
-                            title: "Restore this version? Your current work is saved first.".into(),
-                            command: "restore_version".into(),
-                            args: json!({"version":id}),
-                        });
-                        cx.notify();
-                    },
-                    cx,
-                ));
-            }
-            content = content.child(row);
-        }
-        content.child(self.button(
-            "compact-history",
-            "Compact old history",
-            |s, _, cx| {
-                s.modal = Some(Modal::Confirm {
-                    title: "Compact old history? Recent versions and alternatives are kept.".into(),
-                    command: "compact_history".into(),
-                    args: json!({}),
-                });
+                    Some("renaming") => s.invoke(
+                        "rename_alternative",
+                        json!({ "from": mode["branch"], "to": name }),
+                        cx,
+                    ),
+                    _ => return,
+                }
+                s.cache.remove("history-mode");
+                s.fields.reset("history-name");
                 cx.notify();
-            },
-            cx,
-        ))
+            })
+            .detach();
+        }
+        let draft = self.fields.value("history-name", cx);
+        let draft_ok = !busy && !draft.trim().is_empty();
+        let creating = mode["kind"] == "creating";
+        if creating {
+            let mut create = Button::new("history-create")
+                .small()
+                .primary()
+                .label("Create");
+            if !draft_ok {
+                create = create.disabled(true);
+            } else {
+                create = create.on_click(cx.listener(|s, _, _, cx| {
+                    let name = s.fields.value("history-name", cx).trim().to_owned();
+                    s.invoke("create_alternative", json!({ "name": name }), cx);
+                    s.cache.remove("history-mode");
+                    s.fields.reset("history-name");
+                    cx.notify();
+                }));
+            }
+            content = content.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(120.))
+                            .child(
+                                Input::new(&self.fields.state(
+                                    "history-name",
+                                    "",
+                                    FieldMode::Single,
+                                    window,
+                                    cx,
+                                ))
+
+                            ),
+                    )
+                    .child(create)
+                    .child(Button::new("history-create-cancel").small().ghost().label("Cancel").on_click(
+                        cx.listener(|s, _, _, cx| {
+                            s.cache.remove("history-mode");
+                            s.fields.reset("history-name");
+                            cx.notify();
+                        }),
+                    )),
+            );
+        } else {
+            let mut create = Button::new("history-new-alternative")
+                .small()
+                .ghost()
+                .label("New alternative");
+            if busy || history.is_null() {
+                create = create.disabled(true);
+            } else {
+                create = create.on_click(cx.listener(|s, _, _, cx| {
+                    s.cache.insert("history-mode".into(), json!({"kind": "creating"}));
+                    s.fields.reset("history-name");
+                    cx.notify();
+                }));
+            }
+            content = content.child(create);
+        }
+        let mut compact = Button::new("history-compact")
+            .small()
+            .ghost()
+            .label("Compact history");
+        if busy || history.is_null() {
+            compact = compact.disabled(true);
+        } else {
+            compact = compact.on_click(cx.listener(|s, _, _, cx| {
+                s.invoke("compact_history", json!({}), cx);
+            }));
+        }
+        content = content.child(compact);
+        let alternatives = branches
+            .iter()
+            .filter(|branch| branch["primary"] != true)
+            .cloned()
+            .collect::<Vec<_>>();
+        if !alternatives.is_empty() {
+            let mut list = div().flex().flex_col().gap_1().w_full();
+            for branch in alternatives {
+                let name = branch["name"].as_str().unwrap_or_default().to_owned();
+                let row = div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .p_2()
+                    .w_full()
+                    .border_1()
+                    .border_color(chrome_color(0xd4d4d4, cx))
+                    .rounded_md();
+                let row = if mode["kind"] == "renaming" && mode["branch"] == json!(name) {
+                    let rename = name.clone();
+                    let mut rename_button = Button::new("history-rename-apply")
+                        .small()
+                        .primary()
+                        .label("Rename");
+                    if !draft_ok {
+                        rename_button = rename_button.disabled(true);
+                    } else {
+                        rename_button = rename_button.on_click(cx.listener(move |s, _, _, cx| {
+                            let to = s.fields.value("history-name", cx).trim().to_owned();
+                            s.invoke(
+                                "rename_alternative",
+                                json!({ "from": rename, "to": to }),
+                                cx,
+                            );
+                            s.cache.remove("history-mode");
+                            s.fields.reset("history-name");
+                            cx.notify();
+                        }));
+                    }
+                    row.child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                Input::new(&self.fields.state(
+                                    "history-name",
+                                    "",
+                                    FieldMode::Single,
+                                    window,
+                                    cx,
+                                ))
+
+                            )
+                            .child(rename_button)
+                            .child(Button::new("history-rename-cancel").small().ghost().label("Cancel").on_click(
+                                cx.listener(|s, _, _, cx| {
+                                    s.cache.remove("history-mode");
+                                    s.fields.reset("history-name");
+                                    cx.notify();
+                                }),
+                            )),
+                    )
+                } else if mode["kind"] == "deleting" && mode["branch"] == json!(name) {
+                    let mut delete = Button::new("history-delete-apply")
+                        .small()
+                        .danger()
+                        .label("Delete");
+                    if busy {
+                        delete = delete.disabled(true);
+                    } else {
+                        let branch = name.clone();
+                        delete = delete.on_click(cx.listener(move |s, _, _, cx| {
+                            s.invoke(
+                                "delete_alternative",
+                                json!({ "name": branch }),
+                                cx,
+                            );
+                            s.cache.remove("history-mode");
+                            cx.notify();
+                        }));
+                    }
+                    row.child(
+                        div()
+                            .text_xs()
+                            .text_color(chrome_color(0x666666, cx))
+                            .child(format!("Delete “{name}” and its versions?")),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(delete)
+                            .child(Button::new("history-delete-cancel").small().ghost().label("Cancel").on_click(
+                                cx.listener(|s, _, _, cx| {
+                                    s.cache.remove("history-mode");
+                                    cx.notify();
+                                }),
+                            )),
+                    )
+                } else {
+                    let rename = name.clone();
+                    let remove = name.clone();
+                    row.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(12.))
+                                    .child(name.clone()),
+                            )
+                            .child({
+                                let mut button = Button::new("history-rename")
+                                    .small()
+                                    .ghost()
+                                    .label("Rename");
+                                if busy {
+                                    button = button.disabled(true);
+                                } else {
+                                    button = button.on_click(cx.listener(move |s, _, _, cx| {
+                                        s.cache.insert(
+                                            "history-mode".into(),
+                                            json!({"kind": "renaming", "branch": rename}),
+                                        );
+                                        s.fields.reset("history-name");
+                                        cx.notify();
+                                    }));
+                                }
+                                button
+                            })
+                            .child({
+                                let mut button = Button::new("history-delete")
+                                    .small()
+                                    .ghost()
+                                    .label("Delete");
+                                if busy {
+                                    button = button.disabled(true);
+                                } else {
+                                    button = button.on_click(cx.listener(move |s, _, _, cx| {
+                                        s.cache.insert(
+                                            "history-mode".into(),
+                                            json!({"kind": "deleting", "branch": remove}),
+                                        );
+                                        cx.notify();
+                                    }));
+                                }
+                                button
+                            }),
+                    )
+                };
+                list = list.child(row);
+            }
+            content = content.child(list);
+        }
+        let versions = history["versions"].as_array().cloned().unwrap_or_default();
+        if versions.is_empty() {
+            content = content.child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(chrome_color(0x666666, cx))
+                    .child("Saving the project adds the first version here."),
+            );
+        } else {
+            let now = chrono::Local::now().timestamp_millis();
+            let mut list = div().flex().flex_col().gap_1().w_full();
+            for version in versions {
+                let head = version["head"] == true;
+                let label = version["label"]
+                    .as_str()
+                    .filter(|label| !label.is_empty())
+                    .unwrap_or("Saved")
+                    .to_owned();
+                let time = format!(
+                    "{}{}",
+                    edited_ago(version["createdAt"].as_i64().unwrap_or_default(), now),
+                    if head { " · Current" } else { "" }
+                );
+                let mut row = div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .p_2()
+                    .w_full()
+                    .border_1()
+                    .border_color(chrome_color(if head { 0x0d99ff } else { 0xd4d4d4 }, cx))
+                    .rounded_md()
+                    .bg(chrome_color(0xffffff, cx))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(label),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(chrome_color(0x666666, cx))
+                                    .child(time),
+                            ),
+                    );
+                if !head {
+                    let id = version["id"].clone();
+                    let mut restore = Button::new("history-restore")
+                        .small()
+                        .ghost()
+                        .label("Restore");
+                    if busy {
+                        restore = restore.disabled(true);
+                    } else {
+                        restore = restore.on_click(cx.listener(move |s, _, _, cx| {
+                            s.invoke("restore_version", json!({ "version": id }), cx);
+                        }));
+                    }
+                    row = row.child(restore);
+                }
+                list = list.child(row);
+            }
+            content = content.child(list);
+        }
+        content
     }
 
     pub(super) fn settings_panel(
@@ -1504,7 +1835,8 @@ fn needs_ai_settings(kind: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        counted, decode_scope, encode_scope, is_folder_path, money, needs_ai_settings, thousands,
+        counted, decode_scope, edited_ago, encode_scope, is_folder_path, money, needs_ai_settings,
+        thousands,
     };
     use desegnos_core::Scope;
     use uuid::Uuid;
@@ -1566,5 +1898,17 @@ mod tests {
             Some(Scope::Element(id))
         );
         assert_eq!(decode_scope("elsewhere:1".into()), None);
+    }
+
+    #[test]
+    fn versions_read_as_relative_times() {
+        let now = 1_700_000_000_000;
+        assert_eq!(edited_ago(now + 5_000, now), "just now");
+        assert_eq!(edited_ago(now - 30_000, now), "just now");
+        assert_eq!(edited_ago(now - 60_000 * 5, now), "5 min ago");
+        assert_eq!(edited_ago(now - 60_000 * 60 * 2, now), "2 hr ago");
+        assert_eq!(edited_ago(now - 60_000 * 60 * 24, now), "1 day ago");
+        assert_eq!(edited_ago(now - 60_000 * 60 * 24 * 3, now), "3 days ago");
+        assert!(!edited_ago(now - 60_000 * 60 * 24 * 40, now).is_empty());
     }
 }

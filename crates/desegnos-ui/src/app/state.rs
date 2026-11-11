@@ -692,10 +692,13 @@ impl AppView {
                 .insert("identity-selection".into(), value.clone());
         }
         if name == "get_app_settings"
-            && let Some(layout) = value
+            && let Some(mut layout) = value
                 .get("editorLayout")
                 .and_then(|v| serde_json::from_value::<super::dock::Layout>(v.clone()).ok())
         {
+            // Section heights and open History/Export survive the reload the host answers with.
+            layout.weights = std::mem::take(&mut self.dock_layout.weights);
+            layout.panels = std::mem::take(&mut self.dock_layout.panels);
             self.dock_layout = layout;
         }
         if matches!(
