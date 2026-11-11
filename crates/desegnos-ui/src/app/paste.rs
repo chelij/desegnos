@@ -26,6 +26,23 @@ fn parse_paste_mode(value: &Value) -> Option<PasteMode> {
     }
 }
 
+/// Each copied layer's boundary origin, as React's `boundaryOrigin` records it, so a paste
+/// can localise the copy against the boundary it came from.
+pub(super) fn clipboard_origins(data: &Value) -> Vec<Option<(f64, f64)>> {
+    data.get("origins")
+        .and_then(Value::as_array)
+        .map(|origins| {
+            origins
+                .iter()
+                .map(|origin| -> Option<(f64, f64)> {
+                    let pair = origin.as_array()?;
+                    Some((pair.first()?.as_f64()?, pair.get(1)?.as_f64()?))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// The inline paste choice Ctrl+Shift+V opens at the pointer.
 pub(super) struct PasteChoice {
     /// Where the row sits, in window pixels.
@@ -81,7 +98,7 @@ impl AppView {
 
     /// Enter and the primary button paste with the chosen mode, and keep that mode as the
     /// plain-paste default when the checkbox asked for it.
-    pub(super) fn confirm_paste_choice(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn confirm_paste_choice(&mut self, window: &Window, cx: &mut Context<Self>) {
         let Some(choice) = self.paste_choice.take() else {
             return;
         };
@@ -94,9 +111,10 @@ impl AppView {
             self.save_paste_default(cx);
         }
         if choice.linked {
-            self.paste_linked(cx);
+            let target = self.paste_target(window);
+            self.paste_linked(target, cx);
         } else {
-            self.paste(false, cx);
+            self.paste(false, window, cx);
         }
         cx.notify();
     }
@@ -205,7 +223,7 @@ impl AppView {
                 .text_size(px(crate::theme::TEXT_SM))
                 .text_color(t.accent_on)
                 .cursor_pointer()
-                .on_click(cx.listener(|s, _, _, cx| s.confirm_paste_choice(cx)))
+                .on_click(cx.listener(|s, _, w, cx| s.confirm_paste_choice(w, cx)))
                 .child("Paste"),
         )
         .into_any_element()
@@ -213,10 +231,54 @@ impl AppView {
 }
 
 impl AppView {
+    /// Each paste after a copy steps the copies another 16 canvas pixels, as React's
+    /// `pasteCount` does; copying starts the run again.
+    pub(super) fn paste_offset(&mut self) -> f64 {
+        self.paste_count += 1;
+        16. * self.paste_count as f64
+    }
+
+    /// React's `pasteTarget`: the selected layer's boundary, else the boundary in focus,
+    /// else the boundary under the pointer, else the project's first boundary.
+    pub(super) fn paste_target(&self, window: &Window) -> Option<(Uuid, Uuid)> {
+        let project = self.session.project();
+        let has = |page: Uuid, size: Uuid| {
+            project
+                .page(page)
+                .ok()
+                .is_some_and(|page| page.size(size).is_some())
+        };
+        if let Some((page, _, size)) = self.selected
+            && has(page, size)
+        {
+            return Some((page, size));
+        }
+        if let Some((page, size)) = self.boundary
+            && has(page, size)
+        {
+            return Some((page, size));
+        }
+        let [x, y, zoom] = self.camera;
+        let mouse = window.mouse_position();
+        let point = (
+            (f64::from(mouse.x) - x) / zoom,
+            (f64::from(mouse.y) - y) / zoom,
+        );
+        self.boundary_at(point.0, point.1)
+            .map(|(page, size)| (page, size.id))
+            .or_else(|| {
+                project
+                    .pages
+                    .first()
+                    .and_then(|page| page.sizes.first().map(|size| (page.id, size.id)))
+            })
+    }
+
     pub(super) fn paste_canvas_data(
         &mut self,
         data: Value,
         duplicate: bool,
+        target: Option<(Uuid, Uuid)>,
         cx: &mut Context<Self>,
     ) {
         let parsed = (|| -> Result<_, serde_json::Error> {
@@ -239,54 +301,24 @@ impl AppView {
                 return;
             }
         };
-        let target = self
-            .selected
-            .map(|(p, _, s)| (p, s))
-            .or(self.boundary)
-            .or_else(|| {
-                self.session
-                    .project()
-                    .pages
-                    .first()
-                    .and_then(|p| p.sizes.first().map(|s| (p.id, s.id)))
-            });
         if !elements.is_empty() && target.is_none() {
             self.error = Some("Add a boundary before pasting layers.".into());
             cx.notify();
             return;
         }
-        let boundary = target.and_then(|(p, s)| self.session.project().page(p).ok()?.size(s));
-        let mut left = f64::INFINITY;
-        let mut top = f64::INFINITY;
-        for rect in elements
-            .iter()
-            .map(|e| e.rect)
-            .chain(reference.iter().map(|r| r.rect))
-            .chain(
-                requests
-                    .iter()
-                    .filter_map(|r| r.area.as_ref().map(|a| a.shape.bounds())),
-            )
-        {
-            left = left.min(rect.x);
-            top = top.min(rect.y);
-        }
-        if !left.is_finite() {
-            left = 0.;
-            top = 0.;
-        }
-        let origin = if duplicate {
-            (left + 16., top + 16.)
-        } else if let Some(size) = boundary {
-            (size.x + 40., size.y + 40.)
+        let boundary = target
+            .and_then(|(p, s)| self.session.project().page(p).ok()?.size(s))
+            .cloned();
+        // Copies land 16px right and down from their originals, another 16px per paste;
+        // a duplicate is one step. References and requests always take one step.
+        let step = if duplicate || elements.is_empty() {
+            16.
         } else {
-            (
-                (200. - self.camera[0]) / self.camera[2],
-                (200. - self.camera[1]) / self.camera[2],
-            )
+            self.paste_offset()
         };
-        let delta = (origin.0 - left, origin.1 - top);
+        let extras = 16.;
         let cross_project = data["projectId"] != json!(self.session.project().id);
+        let origins = clipboard_origins(&data);
         let mut ids = BTreeMap::new();
         fn renew(element: &mut Element, ids: &mut BTreeMap<Uuid, Uuid>, cross_project: bool) {
             let source = element.id;
@@ -300,10 +332,20 @@ impl AppView {
             }
         }
         let mut selected = BTreeSet::new();
-        for element in &mut elements {
+        for (index, element) in elements.iter_mut().enumerate() {
             renew(element, &mut ids, cross_project);
-            element.rect.x += delta.0 - boundary.map_or(0., |s| s.x);
-            element.rect.y += delta.1 - boundary.map_or(0., |s| s.y);
+            // The copy is localised against the boundary it came from, as React's
+            // `boundaryOrigin` does, so it keeps its place when the target differs. A
+            // duplicate only steps the layers inside the boundary they already sit in.
+            let source = if duplicate {
+                None
+            } else {
+                origins.get(index).copied().flatten()
+            }
+            .or_else(|| boundary.as_ref().map(|size| (size.x, size.y)))
+            .unwrap_or((0., 0.));
+            element.rect.x += step - source.0;
+            element.rect.y += step - source.1;
             if let Some((page, size)) = target {
                 selected.insert((page, element.id, size));
             }
@@ -313,8 +355,8 @@ impl AppView {
             let source = item.id;
             item.id = Uuid::new_v4();
             ids.insert(source, item.id);
-            item.rect.x += delta.0;
-            item.rect.y += delta.1;
+            item.rect.x += extras;
+            item.rect.y += extras;
             if let ReferenceKind::Element { element, size } = &mut item.kind {
                 renew(element, &mut ids, cross_project);
                 if cross_project {
@@ -354,13 +396,13 @@ impl AppView {
                 // Areas are stored in canvas coordinates, including when associated with a size.
                 match &mut area.shape {
                     RequestShape::Rect { rect } | RequestShape::Ellipse { rect } => {
-                        rect.x += delta.0;
-                        rect.y += delta.1;
+                        rect.x += extras;
+                        rect.y += extras;
                     }
                     RequestShape::Polygon { points } | RequestShape::Freehand { points } => {
                         for point in points {
-                            point.x += delta.0;
-                            point.y += delta.1;
+                            point.x += extras;
+                            point.y += extras;
                         }
                     }
                 }
