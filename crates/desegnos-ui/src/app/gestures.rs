@@ -149,16 +149,7 @@ impl AppView {
             let (moves, reference) =
                 super::boundary_layout::place(self.session.project(), Uuid::nil(), &size);
             let name = super::layers::next_boundary_name(self.session.project(), prefix);
-            let path = super::layers::suggested_page_path(
-                &name,
-                &self
-                    .session
-                    .project()
-                    .pages
-                    .iter()
-                    .map(|page| page.path.clone())
-                    .collect::<Vec<_>>(),
-            );
+            let path = super::layers::new_page_path(self.session.project(), &name);
             self.execute(
                 Command::CreateBoundary {
                     page: desegnos_core::Page {

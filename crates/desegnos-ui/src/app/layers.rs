@@ -251,6 +251,22 @@ pub(super) fn next_boundary_name(project: &Project, prefix: &str) -> String {
     format!("{prefix} {}", numbers + 1)
 }
 
+/// The path a new boundary takes: the first boundary of an empty project is the home route.
+pub(super) fn new_page_path(project: &Project, name: &str) -> String {
+    if project.pages.is_empty() {
+        "/".into()
+    } else {
+        suggested_page_path(
+            name,
+            &project
+                .pages
+                .iter()
+                .map(|page| page.path.clone())
+                .collect::<Vec<_>>(),
+        )
+    }
+}
+
 pub(super) fn suggested_page_path(name: &str, paths: &[String]) -> String {
     const RESERVED: [&str; 20] = [
         "assets", "src", "node_modules", "con", "prn", "aux", "nul", "com1", "com2", "com3",
@@ -637,7 +653,7 @@ impl AppView {
         };
         let (moves, reference) = super::boundary_layout::place(project, Uuid::nil(), &size);
         let name = next_boundary_name(project, prefix);
-        let path = suggested_page_path(&name, &project.pages.iter().map(|p| p.path.clone()).collect::<Vec<_>>());
+        let path = new_page_path(project, &name);
         self.execute(
             Command::CreateBoundary {
                 page: desegnos_core::Page {
