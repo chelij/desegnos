@@ -264,7 +264,9 @@ impl AppView {
             hits: vec![],
             surfaces: vec![],
             tiles: BTreeMap::new(),
-            camera: [80., 100., 0.5],
+            // A blank project has nothing to frame: 100% with the world origin at the
+            // top-left of the canvas area, as the React canvas starts.
+            camera: [LEFT, TOP, 1.],
             selected: None,
             additional: BTreeSet::new(),
             selected_items: BTreeSet::new(),
