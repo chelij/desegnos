@@ -1,31 +1,98 @@
 use super::*;
 use desegnos_core::{PendingRequest, ReferenceItem, ReferenceKind, RequestShape, RequestTarget};
 
+/// How plain Ctrl/Cmd+V pastes. Unset means Unlinked; the explicit choice shortcut
+/// (Ctrl/Cmd+Shift+V) always asks, as the React app's `desegnos.paste-mode` does.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PasteMode {
+    Linked,
+    Unlinked,
+}
+
+impl PasteMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            PasteMode::Linked => "linked",
+            PasteMode::Unlinked => "unlinked",
+        }
+    }
+}
+
+fn parse_paste_mode(value: &Value) -> Option<PasteMode> {
+    match value.as_str()? {
+        "linked" => Some(PasteMode::Linked),
+        "unlinked" => Some(PasteMode::Unlinked),
+        _ => None,
+    }
+}
+
 /// The inline paste choice Ctrl+Shift+V opens at the pointer.
 pub(super) struct PasteChoice {
     /// Where the row sits, in window pixels.
     pub(super) at: Point<Pixels>,
     pub(super) linked: bool,
-    /// React keeps this as the plain-paste default in local storage; the port has no
-    /// preference store, so the toggle is presented without being remembered.
+    /// Whether confirming also makes this mode the plain-paste default.
     pub(super) use_default: bool,
 }
 
 impl AppView {
+    /// The host settings keep the plain-paste choice, as the React app keeps it in its
+    /// `desegnos.paste-mode` preference; no saved value means Unlinked.
+    pub(super) fn load_paste_default(&mut self, value: &Value) {
+        self.paste_default = value.get("pasteMode").and_then(parse_paste_mode);
+    }
+
+    fn save_paste_default(&mut self, cx: &mut Context<Self>) {
+        let value = self
+            .paste_default
+            .map_or(Value::Null, |mode| json!(mode.as_str()));
+        self.invoke("set_paste_mode", json!({"value":value}), cx);
+    }
+
+    /// Plain Ctrl/Cmd+V only links while the saved choice says so.
+    pub(super) fn pastes_linked_by_default(&self) -> bool {
+        self.paste_default == Some(PasteMode::Linked)
+    }
+
+    /// The copied layers are still this window's clipboard and still exist in this project,
+    /// which is React's `live` check before a plain linked paste.
+    pub(super) fn clipboard_is_live(&self, data: &Value) -> bool {
+        data["projectId"] == json!(self.session.project().id)
+            && self
+                .cache
+                .get("clipboard")
+                .is_some_and(|cached| cached["marker"] == data["marker"])
+            && data["sources"].as_array().is_some_and(|sources| {
+                sources.iter().all(|id| {
+                    serde_json::from_value::<Uuid>(id.clone())
+                        .is_ok_and(|id| self.session.project().element(id).is_some())
+                })
+            })
+    }
+
     pub(super) fn open_paste_choice(&mut self, window: &Window, cx: &mut Context<Self>) {
         self.paste_choice = Some(PasteChoice {
             at: window.mouse_position(),
-            linked: false,
+            linked: self.pastes_linked_by_default(),
             use_default: false,
         });
         cx.notify();
     }
 
-    /// Enter and the primary button paste with the chosen mode.
+    /// Enter and the primary button paste with the chosen mode, and keep that mode as the
+    /// plain-paste default when the checkbox asked for it.
     pub(super) fn confirm_paste_choice(&mut self, cx: &mut Context<Self>) {
         let Some(choice) = self.paste_choice.take() else {
             return;
         };
+        if choice.use_default {
+            self.paste_default = Some(if choice.linked {
+                PasteMode::Linked
+            } else {
+                PasteMode::Unlinked
+            });
+            self.save_paste_default(cx);
+        }
         if choice.linked {
             self.paste_linked(cx);
         } else {

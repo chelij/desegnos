@@ -283,7 +283,13 @@ impl AppView {
                     .flatten()
             });
         if let Some(data) = data {
-            self.paste_canvas_data(data, duplicate, cx);
+            // A plain paste follows the saved choice only while the copied layers are still
+            // this project's; anything else pastes independent copies.
+            if !duplicate && self.pastes_linked_by_default() && self.clipboard_is_live(&data) {
+                self.paste_linked(cx);
+            } else {
+                self.paste_canvas_data(data, duplicate, cx);
+            }
             return;
         }
         if !text.trim().is_empty() {
