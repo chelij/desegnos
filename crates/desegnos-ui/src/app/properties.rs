@@ -361,10 +361,10 @@ impl AppView {
             .h(px(self.dock_layout.properties_height as f32))
             .flex_shrink_0()
             .overflow_y_scroll()
-            .p_3()
+            .p(px(crate::theme::SPACE_5))
             .flex()
             .flex_col()
-            .gap_2();
+            .gap(px(crate::theme::PROPS_ROW));
         let item_ids = self
             .selected_references()
             .iter()
@@ -379,20 +379,19 @@ impl AppView {
             .map(|r| r.id)
             .collect::<Vec<_>>();
         if !item_ids.is_empty() && !request_ids.is_empty() {
-            body = body.child(self.button(
+            body = body.child(div().w_full().flex().child(crate::ui::dock_action(
                 "attach-selected-context",
                 "Attach references to requests",
-                move |s, _, cx| {
-                    s.execute(
-                        Command::AttachReferenceContext {
-                            request_ids: request_ids.clone(),
-                            item_ids: item_ids.clone(),
-                        },
-                        cx,
-                    );
-                },
                 cx,
-            ));
+            ).on_click(cx.listener(move |s, _, _, cx| {
+                s.execute(
+                    Command::AttachReferenceContext {
+                        request_ids: request_ids.clone(),
+                        item_ids: item_ids.clone(),
+                    },
+                    cx,
+                );
+            }))));
         }
         if self.reference.is_some() {
             return self.reference_properties(body, window, cx);
@@ -406,16 +405,57 @@ impl AppView {
         let hits = self.selection();
         if hits.is_empty() {
             let project = self.session.project();
-            body = body.child(project.name.clone()).child(format!(
-                "{} boundaries",
-                project.pages.iter().map(|p| p.sizes.len()).sum::<usize>()
-            ));
-            return body.child(self.button(
-                "project-properties",
-                "Project settings",
-                |s, _, cx| s.show_panel("project", cx),
+            let name = project.name.clone();
+            let untitled = self.workspace["untitled"] == true;
+            let show_grid = project.show_grid;
+            let snap = project.grid_settings.snap;
+            body = body.child(self.field_labeled_text(
+                "property-project-name",
+                "Project",
+                Some(&name),
+                "Project",
+                move |s, text, cx| {
+                    let name = text.trim().to_owned();
+                    if name.is_empty() || name == s.session.project().name {
+                        return;
+                    }
+                    s.execute(Command::RenameProject { name }, cx);
+                },
+                window,
                 cx,
             ));
+            if untitled {
+                body = body.child(
+                    div().w_full().flex().child(
+                        crate::ui::dock_action("property-save-project", "Save project…", cx)
+                            .on_click(cx.listener(|s, _, _, cx| s.save(cx))),
+                    ),
+                );
+            }
+            let mut checks = div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(crate::theme::SPACE_3))
+                .child(self.field_check(
+                    "property-dot-grid",
+                    "Dot grid",
+                    show_grid,
+                    move |s, cx| s.execute(Command::SetGrid { enabled: !show_grid }, cx),
+                    cx,
+                ));
+            checks = checks.child(self.field_check(
+                "property-snap",
+                "Snap",
+                snap,
+                move |s, cx| {
+                    let mut settings = s.session.project().grid_settings.clone();
+                    settings.snap = !snap;
+                    s.execute(Command::SetGridSettings { settings }, cx);
+                },
+                cx,
+            ));
+            return body.child(checks);
         }
         self.element_properties(body, hits, window, cx)
     }
@@ -444,12 +484,18 @@ impl AppView {
             .map(|page| page.sizes.len())
             .unwrap_or(1);
 
-        let mut title = div().w_full().flex().items_center().flex_wrap().gap_2();
+        let mut title = div()
+            .w_full()
+            .flex()
+            .items_center()
+            .flex_wrap()
+            .gap(px(crate::theme::SPACE_3));
         title = title.child(
             div()
                 .flex_1()
                 .min_w(px(0.))
-                .font_weight(FontWeight::BOLD)
+                .text_size(px(crate::theme::TEXT_SM))
+                .font_weight(crate::theme::WEIGHT_BOLD)
                 .child(match &single {
                     Some(hit) => hit.element.label(),
                     None => format!("{} layers", hits.len()),
@@ -458,8 +504,8 @@ impl AppView {
         if let Some(hit) = &single {
             title = title.child(
                 div()
-                    .text_xs()
-                    .text_color(chrome_color(0x666666, cx))
+                    .text_size(px(crate::theme::TEXT_XS))
+                    .text_color(crate::theme::tokens(cx).muted)
                     .child(kind_label(&hit.element)),
             );
         }
@@ -617,8 +663,8 @@ impl AppView {
             }
             body = body.child(
                 div()
-                    .text_xs()
-                    .text_color(chrome_color(0x666666, cx))
+                    .text_size(px(crate::theme::TEXT_SM))
+                    .text_color(crate::theme::tokens(cx).muted)
                     .child(labels.join(", ")),
             );
         }
@@ -634,7 +680,7 @@ impl AppView {
     ) -> Div {
         let targets = hits.to_vec();
         let text_style = shared(hits, |e| e.style.text_style.clone());
-        let mut body = div().w_full().flex().flex_col().gap_2();
+        let mut body = div().w_full().flex().flex_col().gap(px(crate::theme::PROPS_ROW));
         body = body.child(self.style_picker(
             "property-text-style",
             "Text style",
@@ -667,7 +713,7 @@ impl AppView {
         {
             body = body.child(notice);
         }
-        let mut grid = div().grid().grid_cols(2).gap_2().w_full();
+        let mut grid = div().grid().grid_cols(2).gap(px(crate::theme::PROPS_ROW)).w_full();
         grid = grid.child(self.field_number(
             "property-text-size",
             "S",
@@ -773,7 +819,7 @@ impl AppView {
                 .w_full()
                 .flex()
                 .items_center()
-                .gap_2()
+                .gap(px(crate::theme::SPACE_2))
                 .child(div().flex_1().min_w(px(0.)).child(colour))
                 .child(self.style_picker(
                     "property-text-colour-style",
@@ -906,8 +952,8 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> Div {
         let targets = hits.to_vec();
-        let mut body = div().w_full().flex().flex_col().gap_2();
-        let mut grid = div().grid().grid_cols(2).gap_2().w_full();
+        let mut body = div().w_full().flex().flex_col().gap(px(crate::theme::PROPS_ROW));
+        let mut grid = div().grid().grid_cols(2).gap(px(crate::theme::PROPS_ROW)).w_full();
         grid = grid.child(self.field_number(
             "property-x",
             "X",
@@ -962,7 +1008,7 @@ impl AppView {
                     element.rect.height
                 }
             });
-            let mut cell = div().flex().items_center().gap_1().min_w(px(0.));
+            let mut cell = div().flex().items_center().gap(px(crate::theme::SPACE_1)).min_w(px(0.));
             cell = cell.child(div().flex_1().min_w(px(0.)).child(self.field_number(
                 if width {
                     "property-width"
@@ -1016,7 +1062,7 @@ impl AppView {
                     } else {
                         "property-sizing-height"
                     },
-                    Some(px(55.)),
+                    Some(px(32.)),
                     sizing,
                     &[("fixed", "Fixed"), ("fit", "Hug"), ("fill", "Fill")],
                     {
@@ -1067,28 +1113,23 @@ impl AppView {
                 .get("property-limits-open")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            body = body.child(self.button(
+            body = body.child(div().w_full().flex().child(crate::ui::dock_action(
                 "property-limits",
-                if open {
-                    "Min / max ▾"
-                } else {
-                    "Min / max ▸"
-                },
-                |s, _, cx| {
-                    let open = s
-                        .cache
-                        .get("property-limits-open")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
-                    s.cache.insert("property-limits-open".into(), json!(!open));
-                    cx.notify();
-                },
+                "Min / max",
                 cx,
-            ));
+            ).on_click(cx.listener(|s, _, _, cx| {
+                let open = s
+                    .cache
+                    .get("property-limits-open")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                s.cache.insert("property-limits-open".into(), json!(!open));
+                cx.notify();
+            }))));
             if open {
                 let target = hit.clone();
                 let sizing = target.element.style.sizing.clone();
-                let mut limits = div().grid().grid_cols(2).gap_2().w_full();
+                let mut limits = div().grid().grid_cols(2).gap(px(crate::theme::PROPS_ROW)).w_full();
                 for (key, prefix, value) in [
                     ("minWidth", "Min", sizing.min_width),
                     ("maxWidth", "Max", sizing.max_width),
@@ -1366,7 +1407,7 @@ impl AppView {
                     ));
                 }
                 Some(ElementLayout::Grid { columns, gap, .. }) => {
-                    let mut grid = div().grid().grid_cols(2).gap_2().w_full();
+                    let mut grid = div().grid().grid_cols(2).gap(px(crate::theme::PROPS_ROW)).w_full();
                     grid = grid.child(self.field_number(
                         "property-columns",
                         "C",
@@ -1451,7 +1492,7 @@ impl AppView {
             .get("property-padding-open")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let mut body = div().w_full().flex().flex_col().gap_2();
+        let mut body = div().w_full().flex().flex_col().gap(px(crate::theme::PROPS_ROW));
         let commit = {
             let targets = targets.to_vec();
             move |s: &mut AppView, text: &str, cx: &mut Context<AppView>| {
@@ -1477,21 +1518,28 @@ impl AppView {
             window,
             cx,
         )));
+        let t = crate::theme::tokens(cx);
         row = row.child(
             div()
                 .id("property-padding-toggle")
                 .flex_none()
-                .w(px(22.))
-                .h(px(22.))
+                .w(px(crate::theme::CONTROL_SM))
+                .h(px(crate::theme::CONTROL_SM))
+                .min_h(px(crate::theme::CONTROL_SM))
                 .flex()
                 .items_center()
                 .justify_center()
-                .rounded_sm()
+                .rounded(px(crate::theme::RADIUS_SM))
+                .border_1()
+                .border_color(t.border)
+                .bg(t.surface_raised)
                 .cursor_pointer()
-                .text_xs()
-                .text_color(chrome_color(0x666666, cx))
-                .hover(|style| style.bg(chrome_color(0xe6e6e6, cx)))
-                .child(if expanded { "▾" } else { "▸" })
+                .hover(move |style| style.bg(t.surface_muted))
+                .child(if expanded {
+                    icon("chevron-down", 12., t.muted)
+                } else {
+                    icon("chevron-right", 12., t.muted)
+                })
                 .on_click(cx.listener(|s, _, _, cx| {
                     let open = s
                         .cache
@@ -1504,7 +1552,7 @@ impl AppView {
         );
         body = body.child(row);
         if expanded {
-            let mut grid = div().grid().grid_cols(2).gap_2().w_full();
+            let mut grid = div().grid().grid_cols(2).gap(px(crate::theme::PROPS_ROW)).w_full();
             for (side, index, prefix) in [
                 ("top", 0usize, "T"),
                 ("right", 1, "R"),
@@ -1582,7 +1630,7 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> Div {
         let targets = hits.to_vec();
-        let mut body = div().w_full().flex().flex_col().gap_2();
+        let mut body = div().w_full().flex().flex_col().gap(px(crate::theme::PROPS_ROW));
         let fill = shared(hits, |e| e.style.fill.clone());
         let stroke_colour = shared(hits, |e| e.style.stroke.color.clone());
         let stroke_width = shared(hits, |e| e.style.stroke.width);
@@ -1610,9 +1658,10 @@ impl AppView {
             body = body.child(
                 div()
                     .w_full()
+                    .min_w(px(0.))
                     .flex()
                     .items_center()
-                    .gap_2()
+                    .gap(px(crate::theme::SPACE_2))
                     .child(div().flex_1().min_w(px(0.)).child(colour))
                     .child(self.style_picker(
                         "property-fill-style",
@@ -1646,24 +1695,32 @@ impl AppView {
             window,
             cx,
         );
-        body = body.child(
-            div()
-                .w_full()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(div().flex_1().min_w(px(0.)).child(stroke))
-                .child(self.style_picker(
-                    "property-stroke-style",
-                    "Stroke style",
-                    false,
-                    "stroke",
-                    shared(hits, |e| e.style.references.stroke).flatten(),
-                    &targets,
-                    window,
-                    cx,
-                )),
-        );
+        let mut stroke_row = div()
+            .w_full()
+            .min_w(px(0.))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(crate::theme::PROPS_ROW))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(180.))
+                    .flex()
+                    .items_center()
+                    .gap(px(crate::theme::SPACE_2))
+                    .child(stroke)
+                    .child(self.style_picker(
+                        "property-stroke-style",
+                        "Stroke style",
+                        false,
+                        "stroke",
+                        shared(hits, |e| e.style.references.stroke).flatten(),
+                        &targets,
+                        window,
+                        cx,
+                    )),
+            );
         let stroke_kind = kind
             .cloned()
             .unwrap_or_else(|| hits[0].element.kind.clone());
@@ -1676,33 +1733,36 @@ impl AppView {
             || stroke_present
             || (stroke_kind != ElementKind::Text && stroke_width.unwrap_or(0.) > 0.);
         if shows_width {
-            body = body.child(self.field_number(
-                "property-stroke-width",
-                "W",
-                Some("px"),
-                stroke_width,
-                "Mixed",
-                {
-                    let targets = targets.clone();
-                    move |s: &mut AppView, text: &str, cx| {
-                        let Some(value) = bounded(text, 0., f64::MAX) else {
-                            return;
-                        };
-                        s.patch_style(&targets, cx, move |style| style.stroke.width = value);
-                    }
-                },
-                window,
-                cx,
-            ));
+            stroke_row = stroke_row.child(
+                div().flex_none().w(px(96.)).child(self.field_number_icon(
+                    "property-stroke-width",
+                    "line-weight",
+                    Some("px"),
+                    stroke_width,
+                    "Mixed",
+                    {
+                        let targets = targets.clone();
+                        move |s: &mut AppView, text: &str, cx| {
+                            let Some(value) = bounded(text, 0., f64::MAX) else {
+                                return;
+                            };
+                            s.patch_style(&targets, cx, move |style| style.stroke.width = value);
+                        }
+                    },
+                    window,
+                    cx,
+                )),
+            );
         }
+        body = body.child(stroke_row);
         let radius = shared(hits, |e| e.style.radius);
         let shows_radius = multi
             || kind.is_some_and(|kind| !matches!(kind, ElementKind::Text | ElementKind::Line))
             || radius.unwrap_or(0.) > 0.;
         if shows_radius {
-            body = body.child(self.field_number(
+            body = body.child(self.field_number_icon(
                 "property-radius",
-                "R",
+                "corner-radius",
                 Some("px"),
                 radius,
                 "Mixed",
@@ -1737,9 +1797,10 @@ impl AppView {
         body = body.child(
             div()
                 .w_full()
+                .min_w(px(0.))
                 .flex()
                 .items_center()
-                .gap_2()
+                .gap(px(crate::theme::PROPS_ROW))
                 .child(div().flex_none().w(px(92.)).child(self.field_number(
                     "property-opacity",
                     "O",
@@ -1765,7 +1826,14 @@ impl AppView {
                     div()
                         .flex_1()
                         .min_w(px(0.))
-                        .child(Slider::new(&slider).horizontal()),
+                        .child(
+                    Slider::new(&slider)
+                        .horizontal()
+                        .w_full()
+                        .h(px(crate::theme::PROPS_FIELD))
+                        .bg(crate::theme::tokens(cx).border)
+                        .text_color(crate::theme::tokens(cx).accent),
+                ),
                 ),
         );
         body
@@ -1780,11 +1848,15 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> Div {
         let targets = hits.to_vec();
-        let mut body = div().w_full().flex().flex_col().gap_2();
+        let mut body = div().w_full().flex().flex_col().gap(px(crate::theme::PROPS_ROW));
         if *kind == ElementKind::Image
             && let Some(hit) = single
         {
-            let mut row = div().w_full().flex().items_center().gap_2();
+            let mut row = div()
+                .w_full()
+                .flex()
+                .items_center()
+                .gap(px(crate::theme::SPACE_3));
             let name = match hit.element.image {
                 Some(id) => {
                     if let Some(image) = self.picture_thumbnail(id, cx) {
@@ -1793,9 +1865,9 @@ impl AppView {
                                 .flex_none()
                                 .w(px(32.))
                                 .h(px(32.))
-                                .rounded_xs()
+                                .rounded(px(crate::theme::RADIUS_XS))
                                 .border_1()
-                                .border_color(chrome_color(0xd4d4d4, cx))
+                                .border_color(crate::theme::tokens(cx).border)
                                 .overflow_hidden()
                                 .child(img(image).size_full().object_fit(ObjectFit::Cover)),
                         );
@@ -1809,16 +1881,14 @@ impl AppView {
                     .flex_1()
                     .min_w(px(0.))
                     .truncate()
-                    .text_xs()
-                    .text_color(chrome_color(0x666666, cx))
+                    .text_size(px(crate::theme::TEXT_SM))
+                    .text_color(crate::theme::tokens(cx).muted)
                     .child(name),
             );
-            row = row.child(self.button(
-                "property-replace-picture",
-                "Replace",
-                |s, _, cx| s.replace_image(cx),
-                cx,
-            ));
+            row = row.child(
+                crate::ui::dock_action("property-replace-picture", "Replace", cx)
+                    .on_click(cx.listener(|s, _, _, cx| s.replace_image(cx))),
+            );
             body = body.child(row);
         }
         if *kind == ElementKind::Embed
@@ -1890,7 +1960,7 @@ impl AppView {
     }
 
     fn code_section(&mut self, hit: &Hit, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        let mut body = div().w_full().flex().flex_col().gap_2();
+        let mut body = div().w_full().flex().flex_col().gap(px(crate::theme::PROPS_ROW));
         let language = match &hit.element.kind {
             ElementKind::Code { language, .. } => language.clone(),
             _ => String::new(),
@@ -1942,7 +2012,7 @@ impl AppView {
 
     fn shadow_section(&mut self, hits: &[Hit], window: &mut Window, cx: &mut Context<Self>) -> Div {
         let targets = hits.to_vec();
-        let mut body = div().w_full().flex().flex_col().gap_2();
+        let mut body = div().w_full().flex().flex_col().gap(px(crate::theme::PROPS_ROW));
         let shadow = shared(hits, |e| e.style.shadow.clone());
         let colour = shared(hits, |e| e.style.shadow.color.clone());
         body = body.child(self.colour_field(
@@ -1964,7 +2034,7 @@ impl AppView {
             window,
             cx,
         ));
-        let mut grid = div().grid().grid_cols(2).gap_2().w_full();
+        let mut grid = div().grid().grid_cols(2).gap(px(crate::theme::PROPS_ROW)).w_full();
         for (key, prefix, value, axis) in [
             ("x", "X", shadow.as_ref().map(|shadow| shadow.x), 0),
             ("y", "Y", shadow.as_ref().map(|shadow| shadow.y), 1),
@@ -2002,7 +2072,7 @@ impl AppView {
 
     fn link_section(&mut self, hit: &Hit, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let target = hit.clone();
-        let mut body = div().w_full().flex().flex_col().gap_2();
+        let mut body = div().w_full().flex().flex_col().gap(px(crate::theme::PROPS_ROW));
         body = body.child(self.project_page_select(
             "property-link-page",
             "Link to…",
@@ -2049,20 +2119,19 @@ impl AppView {
         ));
         if hit.element.url.is_some() {
             let target = hit.clone();
-            body = body.child(self.button(
+            body = body.child(div().w_full().flex().child(crate::ui::dock_action(
                 "property-remove-link",
                 "Remove link",
-                move |s, _, cx| {
-                    s.patch_targets(std::slice::from_ref(&target), false, cx, |hit| {
-                        ElementPatch {
-                            id: hit.element.id,
-                            url: Some(None),
-                            ..Default::default()
-                        }
-                    });
-                },
                 cx,
-            ));
+            ).on_click(cx.listener(move |s, _, _, cx| {
+                s.patch_targets(std::slice::from_ref(&target), false, cx, |hit| {
+                    ElementPatch {
+                        id: hit.element.id,
+                        url: Some(None),
+                        ..Default::default()
+                    }
+                });
+            }))));
         }
         body
     }
@@ -2104,21 +2173,28 @@ impl AppView {
             })
             .detach();
         }
+        let t = crate::theme::tokens(cx);
         div()
             .w_full()
             .flex()
             .flex_col()
-            .gap_1()
+            .gap(px(crate::theme::SPACE_3))
             .child(
                 div()
-                    .text_xs()
-                    .text_color(chrome_color(0x666666, cx))
+                    .text_size(px(crate::theme::TEXT_XS))
+                    .font_weight(crate::theme::WEIGHT_REGULAR)
+                    .text_color(t.muted)
                     .child(label.to_owned()),
             )
             .child(
                 gpui_component::select::Select::new(&state)
                     .small()
+                    .h(px(crate::theme::CONTROL_MD))
                     .placeholder("Project page…")
+                    .rounded(px(crate::theme::RADIUS_SM))
+                    .border_color(t.border)
+                    .bg(t.surface_raised)
+                    .text_size(px(crate::theme::TEXT_SM))
                     .w_full(),
             )
     }
@@ -2162,7 +2238,12 @@ impl AppView {
         if shared_link.is_none() && !can_link && !can_unlink && !make_linkable {
             return None;
         }
-        let mut row = div().w_full().flex().items_center().flex_wrap().gap_2();
+        let mut row = div()
+            .w_full()
+            .flex()
+            .items_center()
+            .flex_wrap()
+            .gap(px(crate::theme::SPACE_3));
         if let Some(id) = shared_link {
             let name = project
                 .linked
@@ -2171,16 +2252,14 @@ impl AppView {
                 .unwrap_or_else(|| "Linked element".into());
             row = row.child(
                 div()
-                    .text_xs()
-                    .text_color(chrome_color(0x666666, cx))
+                    .text_size(px(crate::theme::TEXT_SM))
+                    .text_color(crate::theme::tokens(cx).muted)
                     .child(format!("Linked · {name}")),
             );
-            row = row.child(self.button(
-                "property-unlink",
-                "Unlink",
-                |s, _, cx| s.edit_selection("unlink", cx),
-                cx,
-            ));
+            row = row.child(
+                crate::ui::dock_action("property-unlink", "Unlink", cx)
+                    .on_click(cx.listener(|s, _, _, cx| s.edit_selection("unlink", cx))),
+            );
             return Some(row);
         }
         if can_link || make_linkable {
@@ -2189,20 +2268,16 @@ impl AppView {
             } else {
                 "Create linked element".to_owned()
             };
-            row = row.child(self.button(
-                "property-link",
-                &label,
-                |s, _, cx| s.edit_selection("link", cx),
-                cx,
-            ));
+            row = row.child(
+                crate::ui::dock_action("property-link", &label, cx)
+                    .on_click(cx.listener(|s, _, _, cx| s.edit_selection("link", cx))),
+            );
         }
         if can_unlink {
-            row = row.child(self.button(
-                "property-unlink",
-                "Unlink",
-                |s, _, cx| s.edit_selection("unlink", cx),
-                cx,
-            ));
+            row = row.child(
+                crate::ui::dock_action("property-unlink", "Unlink", cx)
+                    .on_click(cx.listener(|s, _, _, cx| s.edit_selection("unlink", cx))),
+            );
         }
         Some(row)
     }

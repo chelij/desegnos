@@ -32,12 +32,19 @@ pub const TEXT_SM: f32 = 12.;
 pub const TEXT_MD: f32 = 13.;
 pub const TEXT_LG: f32 = 15.;
 
+pub const WEIGHT_REGULAR: FontWeight = FontWeight::NORMAL;
 pub const WEIGHT_MEDIUM: FontWeight = FontWeight::MEDIUM;
 pub const WEIGHT_SEMIBOLD: FontWeight = FontWeight::SEMIBOLD;
+pub const WEIGHT_BOLD: FontWeight = FontWeight::BOLD;
 
 pub const CONTROL_SM: f32 = 24.;
 pub const CONTROL_MD: f32 = 28.;
+pub const CONTROL_LG: f32 = 32.;
 pub const ICON_MD: f32 = 16.;
+
+/// `.props`: the row gap and control height every Properties section uses.
+pub const PROPS_ROW: f32 = SPACE_4;
+pub const PROPS_FIELD: f32 = 26.;
 
 /// The single-row chrome height shared by the app bar and the canvas origin.
 pub const APP_BAR_HEIGHT: f32 = 44.;
@@ -73,6 +80,8 @@ pub struct Tokens {
     pub surface_muted: Rgba,
     pub surface_sunken: Rgba,
     pub surface_header: Rgba,
+    /// `--control-track`: the segmented-control bed.
+    pub control_track: Rgba,
     pub canvas_bed: Rgba,
     pub text: Rgba,
     pub muted: Rgba,
@@ -102,6 +111,8 @@ pub struct Tokens {
     pub start_dot: Rgba,
     /// `color-mix(in srgb, var(--accent) 32%, transparent)`, as the start rail current row.
     pub accent_mix_32: Rgba,
+    /// `color-mix(in srgb, var(--accent) 45%, transparent)`, the dock resizer's hover fill.
+    pub accent_mix_45: Rgba,
 }
 
 impl Tokens {
@@ -176,6 +187,7 @@ pub static LIGHT: LazyLock<Tokens> = LazyLock::new(|| {
     let warning = rgb(0x8a5a00);
     let danger = rgb(0xb3261e);
     let accent_mix_32 = alpha(accent, 0.32);
+    let accent_mix_45 = alpha(accent, 0.45);
     Tokens {
         background: rgb(0xf5f5f5),
         surface,
@@ -183,6 +195,7 @@ pub static LIGHT: LazyLock<Tokens> = LazyLock::new(|| {
         surface_muted: rgb(0xf0f0f0),
         surface_sunken: rgb(0xe6e6e6),
         surface_header: surface,
+        control_track: rgb(0xf0f0f0),
         canvas_bed: rgb(0xf5f5f5),
         text: rgb(0x1e1e1e),
         muted: rgb(0x666666),
@@ -211,6 +224,7 @@ pub static LIGHT: LazyLock<Tokens> = LazyLock::new(|| {
         start_rail: rgb(0xf0f0f0),
         start_dot: alpha(rgb(0xe6e6e6), 0.3),
         accent_mix_32,
+        accent_mix_45,
     }
 });
 
@@ -222,6 +236,7 @@ pub static DARK: LazyLock<Tokens> = LazyLock::new(|| {
     let warning = rgb(0xe5c26a);
     let danger = rgb(0xffb0b0);
     let accent_mix_32 = alpha(accent, 0.32);
+    let accent_mix_45 = alpha(accent, 0.45);
     Tokens {
         background: rgb(0x1e1e1e),
         surface: rgb(0x2c2c2c),
@@ -229,6 +244,7 @@ pub static DARK: LazyLock<Tokens> = LazyLock::new(|| {
         surface_muted: rgb(0x3f3f3f),
         surface_sunken: rgb(0x1e1e1e),
         surface_header: rgb(0x2c2c2c),
+        control_track: rgb(0x1e1e1e),
         canvas_bed: rgb(0x1e1e1e),
         text: rgb(0xe6e6e6),
         muted: rgb(0xb3b3b3),
@@ -257,6 +273,7 @@ pub static DARK: LazyLock<Tokens> = LazyLock::new(|| {
         start_rail: rgb(0x1e1e1e),
         start_dot: alpha(rgb(0x383838), 0.45),
         accent_mix_32,
+        accent_mix_45,
     }
 });
 
