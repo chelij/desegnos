@@ -169,8 +169,8 @@ impl AppView {
             .h(px(theme::APP_BAR_HEIGHT))
             .flex()
             .items_center()
-            .gap(px(theme::SPACE_5))
-            .px(px(theme::SPACE_5))
+            .gap(px(theme::SPACE_3))
+            .px(px(theme::SPACE_4))
             .overflow_hidden()
             .bg(t.surface)
             .border_b_1()
@@ -272,14 +272,26 @@ impl AppView {
             bar = bar.child(tabs);
         }
         let menu = ui::button("bar-menu", "Menu", cx)
+            .relative()
             .child(icon("chevron-down", 12., t.muted))
+            .child(
+                gpui::canvas(
+                    {
+                        let bounds = self.menu_bounds.clone();
+                        move |painted: Bounds<Pixels>, _, _| bounds.set(painted)
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
+            )
             .tooltip(ui::tip("Editor menu"));
-        let menu = if self.panel == Some("menu") {
-            ui::active(menu, cx)
-        } else {
-            menu
-        };
-        bar = bar.child(menu.on_click(cx.listener(|s, _, _, cx| s.toggle_panel("menu", cx))));
+        bar = bar.child(menu.on_click(cx.listener(|s, _, _, cx| {
+            s.menu_sub = None;
+            s.toggle_panel("menu", cx);
+        })));
         let mut actions = div()
             .flex()
             .flex_none()
@@ -389,8 +401,9 @@ impl AppView {
         }
         if !ai_connected {
             actions = actions.child(
-                ui::ghost_button("bar-connect-ai", "Connect AI", cx)
-                    .px(px(theme::SPACE_6))
+                ui::button("bar-connect-ai", "Connect AI", cx)
+                    .px(px(theme::SPACE_4))
+                    .border_color(rgba(0x00000000))
                     .tooltip(ui::tip("Connect AI to generate"))
                     .on_click(cx.listener(|s, _, _, cx| s.show_panel("ai", cx))),
             );
@@ -730,7 +743,7 @@ impl AppView {
             MenuAction::CloseProject => self.close_tab(self.session.project().id.to_string(), cx),
             MenuAction::RenameProject => {
                 self.fields.reset("rename-project");
-                self.modal = Some(Modal::RenameProject);
+                self.show_panel("rename", cx);
             }
             MenuAction::OpenRecent(path) => {
                 self.invoke("open_recent_project", json!({"path":path}), cx)
@@ -764,78 +777,228 @@ impl AppView {
         cx.notify();
     }
 
-    pub(super) fn menu_panel(
+    /// `.editor-menu`: the dropdown under the Menu button, its submenus opening beside it.
+    pub(super) fn render_menu_dropdown(
         &self,
-        content: Stateful<Div>,
-        window: &mut Window,
+        window: &Window,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
-        self.render_menu_entries(self.menu_entries(), 0, content, window, cx)
+        let bounds = self.menu_bounds.get();
+        let height = f32::from(window.viewport_size().height);
+        // The button's own 12px padding sits inside the captured box.
+        let left = (f32::from(bounds.left()) - 12.).max(8.);
+        let top = f32::from(bounds.bottom()) + 4.;
+        let scrim = div()
+            .id("menu-scrim")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|s, _, _, cx| {
+                    s.panel = None;
+                    s.menu_sub = None;
+                    cx.notify();
+                }),
+            );
+        let entries = self.menu_entries();
+        let panel = self.menu_level(
+            &entries,
+            left,
+            top,
+            height,
+            None,
+            cx,
+        );
+        let mut root = scrim.child(panel);
+        if let Some(sub) = self.menu_sub.as_deref()
+            && let Some((entry, y)) = find_submenu(&entries, sub, top)
+        {
+            let sub_left = left + f32::from(self.menu_width.get()) + 2.;
+            root = root.child(self.menu_level(
+                &entry.children,
+                sub_left,
+                y,
+                height,
+                Some(entry.label.clone()),
+                cx,
+            ));
+        }
+        root
     }
-    fn render_menu_entries(
+
+    fn menu_level(
         &self,
-        entries: Vec<MenuEntry>,
-        depth: usize,
-        mut content: Stateful<Div>,
-        window: &mut Window,
+        entries: &[MenuEntry],
+        left: f32,
+        top: f32,
+        viewport: f32,
+        submenu_of: Option<String>,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
-        for entry in entries {
+        let t = crate::theme::tokens(cx);
+        let id = match &submenu_of {
+            Some(label) => SharedString::from(format!("editor-menu-{label}")),
+            None => SharedString::from("editor-menu"),
+        };
+        let mut panel = div()
+            .id(id)
+            .absolute()
+            .left(px(left))
+            .top(px(top))
+            .min_w(px(220.))
+            .max_h(px((viewport - 16.).max(80.)))
+            .flex()
+            .flex_col()
+            .gap(px(1.))
+            .p(px(4.))
+            .overflow_y_scroll()
+            .rounded(px(crate::theme::RADIUS_LG))
+            .border_1()
+            .border_color(t.border)
+            .bg(t.surface_raised)
+            .text_color(t.text)
+            .shadow(t.shadow_2())
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                gpui::canvas(
+                    {
+                        let width = self.menu_width.clone();
+                        move |painted: Bounds<Pixels>, _, _| width.set(painted.size.width)
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
+            );
+        for entry in entries.iter() {
             if entry.separator {
-                content = content.child(
+                panel = panel.child(
                     div()
-                        .my_1()
+                        .my(px(8.))
+                        .mx(px(6.))
                         .h(px(1.))
                         .w_full()
-                        .bg(chrome_color(0xe6e6e6, cx)),
+                        .bg(t.border_soft),
                 );
                 continue;
             }
-            if !entry.children.is_empty() {
-                content = content.child(
+            // A third level has no room for another flyout, so its rows open inline.
+            if submenu_of.is_some() && !entry.children.is_empty() {
+                panel = panel.child(
                     div()
-                        .mt_2()
-                        .font_weight(FontWeight::BOLD)
+                        .mt(px(crate::theme::SPACE_2))
+                        .px(px(crate::theme::SPACE_4))
+                        .py(px(crate::theme::SPACE_1))
+                        .text_size(px(crate::theme::TEXT_XS))
+                        .font_weight(crate::theme::WEIGHT_SEMIBOLD)
+                        .text_color(t.muted)
                         .child(entry.label.clone()),
                 );
-                content =
-                    self.render_menu_entries(entry.children, depth + 1, content, window, cx);
+                for child in entry.children.iter() {
+                    if child.separator {
+                        panel = panel.child(
+                            div()
+                                .my(px(crate::theme::SPACE_4))
+                                .mx(px(6.))
+                                .h(px(1.))
+                                .w_full()
+                                .bg(t.border_soft),
+                        );
+                    } else {
+                        panel = panel.child(self.menu_row(child, cx));
+                    }
+                }
                 continue;
             }
-            let label = format!(
-                "{}{}{}",
-                "  ".repeat(depth),
-                if entry.checked { "✓ " } else { "" },
-                entry.label
-            );
-            let label = if entry.shortcut.is_empty() {
-                label
-            } else {
-                format!("{label}    {}", entry.shortcut)
-            };
-            let action = entry.action.clone();
-            if entry.disabled {
-                if action.is_some() {
-                    content = content.child(
-                        Button::new(SharedString::from(entry.id.clone()))
-                            .disabled(true)
-                            .label(label)
-                            .ghost()
-                            .small()
-                            .tooltip("This command is unavailable right now."),
-                    );
-                }
-            } else if let Some(action) = action {
-                content = content.child(self.button(
-                    &entry.id,
-                    &label,
-                    move |s, w, cx| s.run_menu(action.clone(), w, cx),
-                    cx,
-                ));
-            }
+            panel = panel.child(self.menu_row(entry, cx));
         }
-        let _ = window;
-        content
+        panel
+    }
+
+    fn menu_row(&self, entry: &MenuEntry, cx: &Context<Self>) -> Stateful<Div> {
+        let t = crate::theme::tokens(cx);
+        let row_id = SharedString::from(format!("menu-row-{}", entry.id));
+        let mut row = div()
+            .id(row_id)
+            .h(px(crate::theme::CONTROL_MD))
+            .min_h(px(crate::theme::CONTROL_MD))
+            .w_full()
+            .flex()
+            .items_center()
+            .gap(px(crate::theme::SPACE_3))
+            .px(px(crate::theme::SPACE_4))
+            .rounded(px(crate::theme::RADIUS_SM))
+            .border_1()
+            .border_color(rgba(0x00000000))
+            .bg(rgba(0x00000000))
+            .text_size(px(crate::theme::TEXT_SM))
+            .text_color(t.text)
+            .child(
+                div()
+                    .w(px(16.))
+                    .h(px(16.))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(if entry.checked {
+                        icon("check", 14., t.accent).into_any_element()
+                    } else {
+                        div().into_any_element()
+                    }),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .child(entry.label.clone()),
+            );
+        if !entry.shortcut.is_empty() {
+            row = row.child(
+                div()
+                    .ml(px(crate::theme::SPACE_7))
+                    .flex_none()
+                    .text_size(px(crate::theme::TEXT_XS))
+                    .text_color(t.muted)
+                    .child(entry.shortcut.clone()),
+            );
+        }
+        if !entry.children.is_empty() {
+            row = row.child(icon("chevron-right", 14., t.muted));
+        }
+        if entry.disabled {
+            return row.opacity(0.4);
+        }
+        if !entry.children.is_empty() {
+            let opened = self.menu_sub.as_deref() == Some(entry.id.as_str());
+            if opened {
+                row = row.bg(t.selected);
+            }
+            let submenu = entry.id.clone();
+            return row
+                .cursor_pointer()
+                .hover(move |d| d.bg(t.selected))
+                .on_click(cx.listener(move |s, _, _, cx| {
+                    s.menu_sub = Some(submenu.clone());
+                    cx.notify();
+                }));
+        }
+        if let Some(action) = entry.action.clone() {
+            row = row
+                .cursor_pointer()
+                .hover(move |d| d.bg(t.selected))
+                .active(move |d| d.bg(t.accent_tint))
+                .on_click(cx.listener(move |s, _, w, cx| {
+                    s.menu_sub = None;
+                    s.run_menu(action.clone(), w, cx);
+                }));
+        }
+        row
     }
 }
 
@@ -911,6 +1074,21 @@ fn checked_menu_item(
         checked,
         ..menu_item(id, label, action, disabled)
     }
+}
+/// The open submenu's entry and its row offset, so the flyout lines up with its parent.
+fn find_submenu(entries: &[MenuEntry], id: &str, top: f32) -> Option<(MenuEntry, f32)> {
+    let mut y = top + 4.;
+    for entry in entries {
+        if entry.separator {
+            y += 18.;
+            continue;
+        }
+        if entry.id == id {
+            return Some((entry.clone(), y));
+        }
+        y += crate::theme::CONTROL_MD + 1.;
+    }
+    None
 }
 fn separator(id: &str) -> MenuEntry {
     MenuEntry {

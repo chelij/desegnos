@@ -115,7 +115,12 @@ impl AppView {
                             .flex()
                             .flex_col()
                             .gap_1()
-                            .child(div().font_weight(FontWeight::BOLD).child(topic.to_string()))
+                            .child(
+                        div()
+                            .text_size(px(crate::theme::TEXT_SM))
+                            .font_weight(crate::theme::WEIGHT_SEMIBOLD)
+                            .child(topic.to_string()),
+                    )
                             .child(
                                 div()
                                     .text_size(px(11.))
@@ -133,7 +138,7 @@ impl AppView {
             );
         }
         content = content
-            .child(div().font_weight(FontWeight::BOLD).child("Colours"))
+            .child(crate::ui::h3("Colours", cx))
             .child(colours);
         if !found.colours.is_empty() {
             let mut list = div().flex().flex_col().gap_2();
@@ -200,11 +205,7 @@ impl AppView {
             }
             content = content
                 .child(
-                    div()
-                        .mt_2()
-                        .text_size(px(11.))
-                        .text_color(muted)
-                        .child("USED IN BOUNDARIES"),
+                    div().mt(px(crate::theme::SPACE_4)).child(crate::ui::section_label("Used in boundaries", cx)),
                 )
                 .child(list);
         }
@@ -271,20 +272,20 @@ impl AppView {
                     .flex()
                     .flex_col()
                     .gap_2()
-                    .child(div().font_weight(FontWeight::BOLD).child(topic.to_string()))
+                    .child(
+                        div()
+                            .text_size(px(crate::theme::TEXT_SM))
+                            .font_weight(crate::theme::WEIGHT_SEMIBOLD)
+                            .child(topic.to_string()),
+                    )
                     .child(Select::new(&state).w_full())
                     .child(sample),
             );
         }
         content = content
-            .child(div().mt_2().font_weight(FontWeight::BOLD).child("Fonts"))
+            .child(crate::ui::h3("Fonts", cx))
             .child(fonts);
-        content = content.child(
-            div()
-                .mt_2()
-                .font_weight(FontWeight::BOLD)
-                .child("How your canvas looks now"),
-        );
+        content = content.child(crate::ui::h3("How your canvas looks now", cx));
         if found.colours.is_empty() && found.fonts.is_empty() {
             content = content.child(
                 div()

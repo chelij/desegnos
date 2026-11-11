@@ -22,7 +22,7 @@ impl AppView {
             ))
             .child(self.button(
                 "read-website",
-                "Read website",
+                "Read",
                 |s, _, cx| {
                     let url = s.fields.value("import-url", cx);
                     s.invoke(
@@ -36,7 +36,7 @@ impl AppView {
         for (kind, label) in [
             ("folder", "Choose folder…"),
             ("zip", "Choose ZIP…"),
-            ("file", "Choose file…"),
+            ("file", "Choose HTML files…"),
         ] {
             content = content.child(self.button(
                 &format!("import-{kind}"),
@@ -64,28 +64,35 @@ impl AppView {
                 .font_weight(FontWeight::BOLD)
                 .child(source["name"].as_str().unwrap_or("Source").to_owned()),
         );
+        let mut chosen = 0;
         for page in source["pages"].as_array().cloned().unwrap_or_default() {
             let route = page["route"].as_str().unwrap_or_default().to_owned();
             let key = format!("import-page-{route}");
             let enabled = self.cache.get(&key) != Some(&json!(false));
-            content = content.child(self.button(
-                &format!("pick-{key}"),
-                &format!(
-                    "{} {}",
-                    if enabled { "✓" } else { "○" },
-                    page["title"].as_str().unwrap_or(&route)
-                ),
-                move |s, _, cx| {
+            if enabled {
+                chosen += 1;
+            }
+            content = content.child(
+                crate::ui::check_row(
+                    SharedString::from(format!("pick-{key}")),
+                    page["title"].as_str().unwrap_or(&route).to_owned(),
+                    enabled,
+                    cx,
+                )
+                .on_click(cx.listener(move |s, _, _, cx| {
                     s.cache.insert(key.clone(), json!(!enabled));
                     cx.notify();
-                },
-                cx,
-            ));
+                })),
+            );
         }
         content = content
             .child(self.button(
                 "render-import",
-                "Import selected pages",
+                &if chosen == 1 {
+                    "Import page".to_owned()
+                } else {
+                    format!("Import {chosen} pages")
+                },
                 |s, _, cx| s.start_website_capture(cx),
                 cx,
             ))
@@ -101,7 +108,12 @@ impl AppView {
                 cx,
             ));
         if let Some(message) = self.cache.get("import-progress").and_then(Value::as_str) {
-            content = content.child(message.to_owned());
+            content = content.child(
+                div()
+                    .text_size(px(crate::theme::TEXT_SM))
+                    .text_color(chrome_color(0x666666, cx))
+                    .child(message.to_owned()),
+            );
         }
         for warning in source["skipped"].as_array().cloned().unwrap_or_default() {
             if let Some(text) = warning.as_str() {
@@ -113,27 +125,25 @@ impl AppView {
             let source_id = identity["id"].clone();
             content = content.child(
                 div()
-                    .mt_3()
-                    .font_weight(FontWeight::BOLD)
-                    .child("Brand context"),
+                    .mt(px(crate::theme::SPACE_6))
+                    .child(crate::ui::h3("Brand and content", cx)),
             );
             for file in identity["files"].as_array().cloned().unwrap_or_default() {
                 let id = file["id"].clone();
                 let key = format!("identity-file-{id}");
                 let selected = self.cache.get(&key) != Some(&json!(false));
-                content = content.child(self.button(
-                    &key.clone(),
-                    &format!(
-                        "{} {}",
-                        if selected { "✓" } else { "○" },
-                        file["name"].as_str().unwrap_or("File")
-                    ),
-                    move |s, _, cx| {
+                content = content.child(
+                    crate::ui::check_row(
+                        SharedString::from(key.clone()),
+                        file["name"].as_str().unwrap_or("File").to_owned(),
+                        selected,
+                        cx,
+                    )
+                    .on_click(cx.listener(move |s, _, _, cx| {
                         s.cache.insert(key.clone(), json!(!selected));
                         cx.notify();
-                    },
-                    cx,
-                ));
+                    })),
+                );
             }
             let id = source_id.clone();
             content = content.child(self.button(
@@ -209,22 +219,22 @@ impl AppView {
                 {
                     let key = format!("finding-{index}");
                     let enabled = self.cache.get(&key) != Some(&json!(false));
-                    content = content.child(self.button(
-                        &key.clone(),
-                        &format!(
-                                "{} {}",
-                                if enabled { "✓" } else { "○" },
-                                finding["value"]
-                                    .as_str()
-                                    .or_else(|| finding["text"].as_str())
-                                    .unwrap_or("Brand finding")
-                            ),
-                        move |s, _, cx| {
+                    content = content.child(
+                        crate::ui::check_row(
+                            SharedString::from(key.clone()),
+                            finding["value"]
+                                .as_str()
+                                .or_else(|| finding["text"].as_str())
+                                .unwrap_or("Brand finding")
+                                .to_owned(),
+                            enabled,
+                            cx,
+                        )
+                        .on_click(cx.listener(move |s, _, _, cx| {
                             s.cache.insert(key.clone(), json!(!enabled));
                             cx.notify();
-                        },
-                        cx,
-                    ));
+                        })),
+                    );
                 }
                 content = self.identity_review(content, &analysis, cx);
             } else {

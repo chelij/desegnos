@@ -131,14 +131,30 @@ impl AppView {
             after,
         ];
     }
+    /// The width of the open surface column, which sits between the canvas and the dock.
+    pub(super) fn side_panel_width(&self) -> f64 {
+        match self.panel {
+            Some(panel) if !matches!(panel, "menu" | "palette" | "ai" | "history" | "export") => 400.,
+            _ => 0.,
+        }
+    }
+    /// Where the surface column's right edge sits: beside the dock, or the window on Home.
+    pub(super) fn panel_right(&self) -> f64 {
+        if self.home {
+            0.
+        } else {
+            self.right_inset() - self.side_panel_width()
+        }
+    }
     pub(super) fn right_inset(&self) -> f64 {
-        if self.panels_hidden {
+        let dock = if self.panels_hidden {
             0.
         } else if self.dock_layout.properties_collapsed && self.dock_layout.layers_collapsed {
             36.
         } else {
             self.dock_layout.dock_width
-        }
+        };
+        dock + self.side_panel_width()
     }
     pub(super) fn key_up(&mut self, event: &KeyUpEvent, _: &mut Window, cx: &mut Context<Self>) {
         match event.keystroke.key.as_str() {
@@ -315,22 +331,40 @@ impl AppView {
         &self,
         id: &'static str,
         label: String,
+        width: Option<f32>,
+        align_end: bool,
         action: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
-        div()
+        let t = crate::theme::tokens(cx);
+        let mut button = div()
             .id(id)
             .h(px(20.))
-            .px(px(6.))
+            .min_h(px(20.))
             .flex()
             .items_center()
-            .rounded(px(4.))
-            .text_xs()
-            .text_color(chrome_color(0x666666, cx))
+            .justify_center()
+            .px(px(crate::theme::SPACE_2))
+            .rounded(px(crate::theme::RADIUS_SM))
+            .border_1()
+            .border_color(rgba(0x00000000))
+            .bg(rgba(0x00000000))
+            .text_size(px(crate::theme::TEXT_XS))
+            .font_weight(FontWeight::NORMAL)
+            .text_color(t.muted)
+            .whitespace_nowrap()
             .cursor_pointer()
-            .hover(|d| d.bg(chrome_color(0xf0f0f0, cx)))
+            .hover(move |d| d.bg(t.surface_muted).text_color(t.text))
+            .active(move |d| d.bg(t.surface_sunken))
             .child(label)
-            .on_click(cx.listener(move |s, _, w, cx| action(s, w, cx)))
+            .on_click(cx.listener(move |s, _, w, cx| action(s, w, cx)));
+        if let Some(width) = width {
+            button = button.min_w(px(width));
+        }
+        if align_end {
+            button = button.justify_end();
+        }
+        button
     }
     fn status_chip(
         &self,
@@ -349,14 +383,17 @@ impl AppView {
     }
 
     pub(super) fn render_status(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let t = crate::theme::tokens(cx);
         let zoom = self.camera[2];
         let count = self.selection_count();
         let mut left = div()
             .flex()
-            .items_center()
-            .gap_2()
+            .items_baseline()
+            .gap(px(crate::theme::SPACE_4))
             .min_w(px(0.))
-            .overflow_hidden();
+            .flex_1()
+            .overflow_hidden()
+            .whitespace_nowrap();
         if count > 1 {
             left = left.child(div().child(format!("{count} selected")));
         }
@@ -379,14 +416,14 @@ impl AppView {
                 div()
                     .flex()
                     .items_baseline()
-                    .gap_2()
-                    .text_color(chrome_color(0x1e1e1e, cx))
+                    .gap(px(crate::theme::SPACE_4))
+                    .text_color(t.text)
                     .child(format!(
                         "{} × {}",
                         bounds.width.round() as i64,
                         bounds.height.round() as i64
                     ))
-                    .child(div().text_color(chrome_color(0x666666, cx)).child(format!(
+                    .child(div().text_color(t.muted).child(format!(
                         "X {} · Y {}",
                         bounds.x.round() as i64,
                         bounds.y.round() as i64
@@ -397,7 +434,8 @@ impl AppView {
             .flex()
             .items_center()
             .flex_shrink_0()
-            .gap_1()
+            .flex_wrap()
+            .gap(px(crate::theme::SPACE_2))
             .ml_auto();
         let clashes = self.clash_pointers();
         if !clashes.is_empty() {
@@ -409,6 +447,7 @@ impl AppView {
             let chip = self
                 .status_chip("status-clashes", 1, label, cx)
                 .cursor_pointer()
+                .tooltip(crate::ui::tip("Select the next pointer clash"))
                 .on_click(cx.listener(|s, _, _, cx| s.select_next_clash(cx)));
             actions = actions.child(chip);
         }
@@ -436,26 +475,53 @@ impl AppView {
         if slider.read(cx).value().start() != shown {
             slider.update(cx, |state, cx| state.set_value(shown, window, cx));
         }
-        actions = actions
-            .child(self.status_button(
-                "status-fit",
-                "Fit".into(),
-                |s, w, cx| {
-                    s.fit(w);
-                    cx.notify();
-                },
-                cx,
-            ))
-            .child(Slider::new(&slider).horizontal().w(px(84.)))
-            .child(self.status_button(
-                "status-zoom",
-                format!("{}%", (zoom * 100.).round()),
-                |s, w, cx| {
-                    s.zoom_step("zoomReset", w);
-                    cx.notify();
-                },
-                cx,
-            ));
+        let zoom_group = div()
+            .flex()
+            .items_center()
+            .flex_none()
+            .gap(px(crate::theme::SPACE_1))
+            .child(
+                self.status_button(
+                    "status-fit",
+                    "Fit".into(),
+                    None,
+                    false,
+                    |s, w, cx| {
+                        s.fit(w);
+                        cx.notify();
+                    },
+                    cx,
+                )
+                .tooltip(crate::ui::tip(format!(
+                    "Fit all boundaries · {}",
+                    super::actions::shortcut_label("fitAll")
+                ))),
+            )
+            .child(
+                Slider::new(&slider)
+                    .horizontal()
+                    .w(px(84.))
+                    .bg(t.accent)
+                    .text_color(rgb(0xffffff)),
+            )
+            .child(
+                self.status_button(
+                    "status-zoom",
+                    format!("{}%", (zoom * 100.).round()),
+                    Some(44.),
+                    true,
+                    |s, w, cx| {
+                        s.zoom_step("zoomReset", w);
+                        cx.notify();
+                    },
+                    cx,
+                )
+                .tooltip(crate::ui::tip(format!(
+                    "Zoom to 100% · {}",
+                    super::actions::shortcut_label("zoomReset")
+                ))),
+            );
+        actions = actions.child(zoom_group);
         let grid = self.session.project().grid_settings;
         let unit = match grid.unit {
             desegnos_core::GridUnit::Percent => "%",
@@ -467,12 +533,17 @@ impl AppView {
             unit,
             if grid.snap { " · Snap" } else { "" }
         );
-        actions = actions.child(self.status_button(
-            "status-grid",
-            grid_label,
-            |s, _, cx| s.show_panel("grid", cx),
-            cx,
-        ));
+        actions = actions.child(
+            self.status_button(
+                "status-grid",
+                grid_label,
+                None,
+                false,
+                |s, _, cx| s.show_panel("grid", cx),
+                cx,
+            )
+            .tooltip(crate::ui::tip("Grid settings")),
+        );
         let (tone, label) =
             if self.native_busy || !self.pending.is_empty() || !self.native_queue.is_empty() {
                 (3, "Saving locally…")
@@ -487,18 +558,19 @@ impl AppView {
             .bottom_0()
             .left_0()
             .w_full()
-            .h(px(24.))
-            .px_3()
+            .h(px(crate::theme::STATUS_BAR_HEIGHT))
+            .min_h(px(crate::theme::STATUS_BAR_HEIGHT))
+            .px(px(crate::theme::SPACE_5))
             .flex()
             .items_center()
             .justify_between()
-            .gap_3()
+            .gap(px(crate::theme::SPACE_5))
             .overflow_hidden()
-            .bg(chrome_color(0xffffff, cx))
+            .bg(t.surface)
             .border_t_1()
-            .border_color(crate::theme::tokens(cx).border_soft)
-            .text_xs()
-            .text_color(chrome_color(0x666666, cx))
+            .border_color(t.border_soft)
+            .text_size(px(crate::theme::TEXT_XS))
+            .text_color(t.muted)
             .child(left)
             .child(actions)
     }

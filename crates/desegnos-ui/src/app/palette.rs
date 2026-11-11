@@ -259,43 +259,50 @@ impl AppView {
         let results = self.palette_results(cx);
         let active = self.palette_active_index(&results);
         let query = self.fields.value("command-search", cx);
+        let t = crate::theme::tokens(cx);
         let mut list = div()
             .id("palette-list")
             .flex_1()
+            .min_h(px(0.))
             .flex()
             .flex_col()
-            .gap_1()
-            .p_2()
+            .gap(px(1.))
+            .p(px(crate::theme::SPACE_2))
             .overflow_y_scroll();
         for (index, command) in results.iter().enumerate() {
             let id = SharedString::from(format!("palette-row-{index}"));
+            let selected = index == active.unwrap_or(usize::MAX);
             let mut row = div()
                 .id(id)
-                .h(px(32.))
+                .h(px(crate::theme::CONTROL_MD))
+                .min_h(px(crate::theme::CONTROL_MD))
                 .flex()
                 .items_center()
-                .gap_2()
-                .px_2()
-                .rounded_sm()
-                .text_size(px(13.))
+                .gap(px(crate::theme::SPACE_4))
+                .px(px(crate::theme::SPACE_4))
+                .rounded(px(crate::theme::RADIUS_SM))
+                .text_size(px(crate::theme::TEXT_SM))
+                .text_color(t.text)
                 .child(
                     div()
                         .flex_1()
                         .min_w(px(0.))
-                        .overflow_hidden()
+                        .truncate()
+                        .whitespace_nowrap()
                         .child(command.label.clone()),
                 );
             if !command.keys.is_empty() {
                 row = row.child(
                     div()
                         .flex_none()
-                        .text_size(px(11.))
-                        .text_color(chrome_color(0x666666, cx))
+                        .text_size(px(crate::theme::TEXT_XS))
+                        .text_color(t.muted)
+                        .whitespace_nowrap()
                         .child(command.keys.clone()),
                 );
             }
-            if index == active.unwrap_or(usize::MAX) {
-                row = row.bg(chrome_color(0xe9e9e9, cx));
+            if selected {
+                row = row.bg(t.selected);
             }
             if command.disabled {
                 row = row.opacity(0.4);
@@ -328,9 +335,9 @@ impl AppView {
         if results.is_empty() {
             list = list.child(
                 div()
-                    .p_2()
-                    .text_size(px(13.))
-                    .text_color(chrome_color(0x666666, cx))
+                    .p(px(crate::theme::SPACE_4))
+                    .text_size(px(crate::theme::TEXT_SM))
+                    .text_color(t.muted)
                     .child(format!("No commands match “{}”", query.trim())),
             );
         }
@@ -340,25 +347,44 @@ impl AppView {
             .flex()
             .justify_center()
             .items_start()
-            .pt(px((TOP + 12.) as f32))
+            .pt(px((TOP + crate::theme::SPACE_3 as f64) as f32))
+            .px(px(crate::theme::SPACE_4))
+            .on_mouse_down(MouseButton::Left, cx.listener(|s, _, _, cx| {
+                if s.panel == Some("palette") {
+                    s.panel = None;
+                    cx.notify();
+                }
+            }))
             .child(
                 div()
-                    .w(px(560.))
-                    .max_h(px(460.))
+                    .w_full()
+                    .max_w(px(560.))
+                    .max_h(px((f32::from(window.viewport_size().height) * 0.6).min(460.)))
                     .flex()
                     .flex_col()
                     .overflow_hidden()
-                    .rounded_md()
+                    .rounded(px(crate::theme::RADIUS_XL))
                     .border_1()
-                    .border_color(chrome_color(0xd4d4d4, cx))
-                    .bg(chrome_color(0xffffff, cx))
+                    .border_color(t.border)
+                    .bg(t.surface_raised)
+                    .shadow(t.shadow_2())
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
                         div()
-                            .h(px(44.))
-                            .px_3()
+                            .flex_none()
+                            .h(px(crate::theme::CONTROL_LG))
+                            .min_h(px(crate::theme::CONTROL_LG))
                             .flex()
                             .items_center()
-                            .child(Input::new(&input).w_full()),
+                            .px(px(crate::theme::SPACE_5))
+                            .border_b_1()
+                            .border_color(t.border_soft)
+                            .child(
+                                Input::new(&input)
+                                    .appearance(false)
+                                    .h(px(crate::theme::CONTROL_SM - 2.))
+                                    .w_full(),
+                            ),
                     )
                     .child(list),
             )
