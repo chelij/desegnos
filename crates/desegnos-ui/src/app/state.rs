@@ -405,6 +405,63 @@ impl AppView {
         }
         self.prune_notices(cx);
     }
+    /// What an undoable removal announces, named from the project as it was before the edit.
+    fn removal_message(&self, command: &Value) -> Option<String> {
+        let project = self.session.project();
+        let id = |value: &Value| value.as_str().and_then(|id| Uuid::parse_str(id).ok());
+        let count = |key: &str| command[key].as_array().map_or(0, Vec::len);
+        match command["type"].as_str()? {
+            "delete_items" => {
+                if let Some(linked) = id(&command["linked_ids"][0])
+                    .and_then(|id| project.linked.get(&id))
+                {
+                    return Some(format!("Removed {}.", linked.name));
+                }
+                // A linked size names its boundary too, as React does for a size's removal.
+                if let Some(page) = id(&command["size_ids"][0][0])
+                    .and_then(|id| project.page(id).ok())
+                {
+                    return Some(match id(&command["size_ids"][0][1])
+                        .and_then(|id| page.size(id))
+                    {
+                        Some(size) => format!("Removed {} · {}.", page.name, size.label),
+                        None => format!("Removed {}.", page.name),
+                    });
+                }
+                if let Some(page) = id(&command["page_ids"][0])
+                    .and_then(|id| project.page(id).ok())
+                {
+                    return Some(format!("Removed {}.", page.name));
+                }
+                let removed = count("elements")
+                    + count("reference_ids")
+                    + count("pointer_ids")
+                    + count("request_ids");
+                (removed > 0).then(|| {
+                    format!(
+                        "{removed} {} deleted.",
+                        if removed == 1 { "item" } else { "items" }
+                    )
+                })
+            }
+            "delete_page" => {
+                let page = project.page(id(&command["page_id"])?).ok()?;
+                Some(format!("Removed {}.", page.name))
+            }
+            "remove_page_size" => {
+                let page = project.page(id(&command["page_id"])?).ok()?;
+                let size = page.size(id(&command["size_id"])?)?;
+                Some(format!("Removed the {} size.", size.label))
+            }
+            "remove_linked_definition" => Some(
+                match id(&command["id"]).and_then(|id| project.linked.get(&id)) {
+                    Some(linked) => format!("Removed {}.", linked.name),
+                    None => "Removed this linked element.".into(),
+                },
+            ),
+            _ => None,
+        }
+    }
     fn receive(&mut self, name: &str, args: Value, value: Value, cx: &mut Context<Self>) {
         if name == "install_update" {
             self.modal = Some(Modal::UpdateInstalled);
@@ -426,8 +483,11 @@ impl AppView {
                 cx,
             );
         }
-        if name == "edit_project" && args["command"]["type"] == "delete_items" {
-            self.set_notice("Deleted selection.", true, cx);
+        if name == "edit_project" {
+            let removal = self.removal_message(&args["command"]);
+            if let Some(message) = removal {
+                self.set_notice(&message, true, cx);
+            }
         }
         if name == "edit_project"
             && args["command"]["type"] == "rename_project"
