@@ -757,6 +757,7 @@ impl AppView {
         }
         if name == "get_app_settings" {
             self.load_recent_commands(&value);
+            self.load_paste_default(&value);
         }
         if matches!(
             name,

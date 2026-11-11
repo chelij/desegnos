@@ -19,6 +19,8 @@ struct Settings {
     editor_layout: Option<EditorLayout>,
     /// The command palette's recent commands, newest first.
     recent_commands: Option<Vec<String>>,
+    /// How plain Ctrl/Cmd+V pastes; a missing choice means Unlinked.
+    paste_mode: Option<PasteMode>,
 }
 
 #[derive(ts_rs::TS, Serialize)]
@@ -36,6 +38,15 @@ pub enum EditorTheme {
     System,
     Light,
     Dark,
+}
+
+/// How plain Ctrl/Cmd+V pastes. Unset means Unlinked; Ctrl+Shift+V always asks.
+#[derive(ts_rs::TS, Clone, Copy, Default, Serialize, Deserialize, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub enum PasteMode {
+    Linked,
+    #[default]
+    Unlinked,
 }
 
 #[derive(ts_rs::TS, Clone, Serialize, Deserialize)]
@@ -79,6 +90,8 @@ pub struct AppSettingsView {
     #[ts(optional)]
     editor_layout: Option<EditorLayout>,
     recent_commands: Vec<String>,
+    #[ts(optional)]
+    paste_mode: Option<PasteMode>,
 }
 
 impl From<Settings> for AppSettingsView {
@@ -88,6 +101,7 @@ impl From<Settings> for AppSettingsView {
             editor_theme: Some(settings.editor_theme.unwrap_or_default()),
             editor_layout: Some(settings.editor_layout.unwrap_or_default()),
             recent_commands: settings.recent_commands.unwrap_or_default(),
+            paste_mode: settings.paste_mode,
         }
     }
 }
@@ -250,6 +264,20 @@ pub fn set_recent_commands(
 }
 
 #[tauri::command]
+pub fn set_paste_mode(
+    state: State<'_, Mutex<crate::workspace::Workspace>>,
+    value: PasteMode,
+) -> Result<AppSettingsView, crate::native_error::NativeFailure> {
+    crate::native_error::NativeErrorKind::Command.run(|| -> Result<AppSettingsView, String> {
+        let state = state.locked();
+        let settings = update_settings(state.directory(), |settings| {
+            settings.paste_mode = Some(value);
+        })?;
+        Ok(settings.into())
+    })
+}
+
+#[tauri::command]
 pub async fn pick_project_location(
     app: AppHandle,
 ) -> Result<Option<PathBuf>, crate::native_error::NativeFailure> {
@@ -328,6 +356,7 @@ mod tests {
                 editor_theme: None,
                 editor_layout: None,
                 recent_commands: None,
+                paste_mode: None,
             })
             .unwrap(),
         )

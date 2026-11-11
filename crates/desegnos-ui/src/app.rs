@@ -249,6 +249,8 @@ pub struct AppView {
     context_menu: Option<Point<Pixels>>,
     /// The inline linked-or-independent choice Ctrl+Shift+V opens at the pointer.
     paste_choice: Option<paste::PasteChoice>,
+    /// The saved plain-paste choice, loaded from the app settings; unset means Unlinked.
+    paste_default: Option<paste::PasteMode>,
     fill_picker: Option<Entity<gpui_component::color_picker::ColorPickerState>>,
     zoom_slider: Option<Entity<gpui_component::slider::SliderState>>,
     layer_field: Option<(Uuid, Uuid, Uuid)>,
@@ -350,6 +352,7 @@ impl AppView {
             redo_group: 0,
             context_menu: None,
             paste_choice: None,
+            paste_default: None,
             fill_picker: None,
             zoom_slider: None,
             layer_field: None,
