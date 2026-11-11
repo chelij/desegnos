@@ -37,6 +37,7 @@ pub const WEIGHT_SEMIBOLD: FontWeight = FontWeight::SEMIBOLD;
 
 pub const CONTROL_SM: f32 = 24.;
 pub const CONTROL_MD: f32 = 28.;
+pub const CONTROL_LG: f32 = 32.;
 pub const ICON_MD: f32 = 16.;
 
 /// The single-row chrome height shared by the app bar and the canvas origin.
@@ -81,6 +82,8 @@ pub struct Tokens {
     pub border_soft: Rgba,
     pub accent: Rgba,
     pub accent_ink: Rgba,
+    /// `--control-track`, the trough behind a segmented control.
+    pub control_track: Rgba,
     pub accent_strong: Rgba,
     pub accent_strong_hover: Rgba,
     pub accent_strong_press: Rgba,
@@ -102,6 +105,8 @@ pub struct Tokens {
     pub start_dot: Rgba,
     /// `color-mix(in srgb, var(--accent) 32%, transparent)`, as the start rail current row.
     pub accent_mix_32: Rgba,
+    /// `color-mix(in srgb, var(--accent) 40%, transparent)`, as the info notice border.
+    pub accent_mix_40: Rgba,
 }
 
 impl Tokens {
@@ -191,6 +196,7 @@ pub static LIGHT: LazyLock<Tokens> = LazyLock::new(|| {
         border_soft: rgb(0xe6e6e6),
         accent,
         accent_ink: rgb(0x0a65b6),
+        control_track: rgb(0xf0f0f0),
         accent_strong: rgb(0x0a65b6),
         accent_strong_hover: rgb(0x095a9f),
         accent_strong_press: rgb(0x084d8a),
@@ -211,6 +217,7 @@ pub static LIGHT: LazyLock<Tokens> = LazyLock::new(|| {
         start_rail: rgb(0xf0f0f0),
         start_dot: alpha(rgb(0xe6e6e6), 0.3),
         accent_mix_32,
+        accent_mix_40: alpha(accent, 0.4),
     }
 });
 
@@ -237,6 +244,7 @@ pub static DARK: LazyLock<Tokens> = LazyLock::new(|| {
         border_soft: rgb(0x383838),
         accent,
         accent_ink: rgb(0x6cb6ff),
+        control_track: rgb(0x1e1e1e),
         accent_strong: rgb(0x0d99ff),
         accent_strong_hover: rgb(0x38a9ff),
         accent_strong_press: rgb(0x0a86e0),
@@ -257,6 +265,7 @@ pub static DARK: LazyLock<Tokens> = LazyLock::new(|| {
         start_rail: rgb(0x1e1e1e),
         start_dot: alpha(rgb(0x383838), 0.45),
         accent_mix_32,
+        accent_mix_40: alpha(accent, 0.4),
     }
 });
 

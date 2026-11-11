@@ -4,8 +4,8 @@
 use crate::{
     icons::icon,
     theme::{
-        CONTROL_MD, CONTROL_SM, ICON_MD, RADIUS_PILL, RADIUS_SM, SPACE_1, SPACE_2, SPACE_3,
-        SPACE_4, SPACE_5, TEXT_SM, TEXT_XS, WEIGHT_MEDIUM,
+        CONTROL_MD, CONTROL_SM, ICON_MD, RADIUS_MD, RADIUS_PILL, RADIUS_SM, RADIUS_XS, SPACE_1,
+        SPACE_2, SPACE_3, SPACE_4, SPACE_5, TEXT_MD, TEXT_SM, TEXT_XS, WEIGHT_MEDIUM,
         WEIGHT_SEMIBOLD, tokens,
     },
     widgets::{ChoiceOption, ChoiceState},
@@ -66,7 +66,7 @@ pub fn labeled_icon(
 ) -> Stateful<Div> {
     let t = tokens(cx);
     hoverable(control(id, cx), cx)
-        .px(px(SPACE_5))
+        .px(px(SPACE_3))
         .child(icon(name, ICON_MD, t.text))
         .child(
             div()
@@ -324,3 +324,211 @@ pub fn chip(
         .child(label.into())
 }
 
+
+/// `.close-button` in a surface header: 24px, no border or fill until it is hovered.
+pub fn close_button(id: impl Into<SharedString>, cx: &App) -> Stateful<Div> {
+    let t = tokens(cx);
+    div()
+        .id(id.into())
+        .w(px(CONTROL_SM))
+        .h(px(CONTROL_SM))
+        .min_h(px(CONTROL_SM))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(RADIUS_SM))
+        .border_1()
+        .border_color(rgba(0x00000000))
+        .bg(rgba(0x00000000))
+        .text_color(t.muted)
+        .cursor_pointer()
+        .hover(move |d| d.bg(t.surface_muted).text_color(t.text))
+        .child(icon("close", ICON_MD, t.muted))
+}
+
+/// `input.ai-switch`: the 36×20 pill toggle from `ui.css`.
+pub fn switch(id: impl Into<SharedString>, on: bool, disabled: bool, cx: &App) -> Stateful<Div> {
+    let t = tokens(cx);
+    let knob = div()
+        .absolute()
+        .top(px(2.))
+        .left(px(if on { 18. } else { 2. }))
+        .w(px(14.))
+        .h(px(14.))
+        .rounded_full()
+        .bg(if on { t.accent_on } else { t.muted });
+    let switch = div()
+        .id(id.into())
+        .relative()
+        .flex_none()
+        .w(px(36.))
+        .h(px(20.))
+        .min_h(px(20.))
+        .rounded(px(RADIUS_PILL))
+        .border_1()
+        .border_color(if on { t.accent } else { t.border })
+        .bg(if on { t.accent } else { t.surface_muted })
+        .cursor_pointer()
+        .child(knob);
+    if disabled { switch.opacity(0.4).cursor_default() } else { switch }
+}
+
+/// `input`, `textarea` and `select`: a 28px bordered field with 8px inset text.
+pub fn field(id: impl Into<SharedString>, state: &Entity<InputState>, cx: &App) -> Stateful<Div> {
+    let t = tokens(cx);
+    div()
+        .id(id.into())
+        .h(px(CONTROL_MD))
+        .min_h(px(CONTROL_MD))
+        .w_full()
+        .min_w(px(0.))
+        .flex()
+        .items_center()
+        .px(px(SPACE_4))
+        .rounded(px(RADIUS_SM))
+        .border_1()
+        .border_color(t.border)
+        .bg(t.surface_raised)
+        .hover(move |d| d.border_color(t.text))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .child(Input::new(state).appearance(false).h(px(CONTROL_SM - 2.))),
+        )
+}
+
+/// A `label` with the 11px medium caption above its control.
+pub fn labeled(id: impl Into<SharedString>, caption: impl Into<SharedString>, control: impl IntoElement) -> Stateful<Div> {
+    div()
+        .id(id.into())
+        .w_full()
+        .min_w(px(0.))
+        .flex()
+        .flex_col()
+        .gap(px(SPACE_3))
+        .child(
+            div()
+                .text_size(px(TEXT_XS))
+                .font_weight(WEIGHT_MEDIUM)
+                .child(caption.into()),
+        )
+        .child(control)
+}
+
+/// `.tabs button`: a 28px tab with a 2px accent underline when selected.
+pub fn tab(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    selected: bool,
+    cx: &App,
+) -> Stateful<Div> {
+    let t = tokens(cx);
+    div()
+        .id(id.into())
+        .h(px(CONTROL_MD))
+        .min_h(px(CONTROL_MD))
+        .flex()
+        .items_center()
+        .px(px(SPACE_4))
+        .border_b_2()
+        .border_color(if selected { t.accent } else { rgba(0x00000000) })
+        .text_size(px(TEXT_SM))
+        .font_weight(WEIGHT_MEDIUM)
+        .text_color(if selected { t.accent_ink } else { t.muted })
+        .whitespace_nowrap()
+        .cursor_pointer()
+        .hover(move |d| d.bg(t.surface_muted).text_color(t.text))
+        .child(label.into())
+}
+
+/// `input[type="checkbox"]`: a 14px box that fills with the accent when checked.
+pub fn checkbox(checked: bool, cx: &App) -> Div {
+    let t = tokens(cx);
+    div()
+        .w(px(14.))
+        .h(px(14.))
+        .min_h(px(14.))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(RADIUS_XS))
+        .border_1()
+        .border_color(if checked { t.accent } else { t.border })
+        .bg(if checked { t.accent } else { t.surface_raised })
+        .child(if checked {
+            icon("check", 10., t.accent_on).into_any_element()
+        } else {
+            div().into_any_element()
+        })
+}
+
+/// `label.check-label`: a checkbox and its 12px caption in one clickable row.
+pub fn check_row(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    checked: bool,
+    cx: &App,
+) -> Stateful<Div> {
+    let t = tokens(cx);
+    div()
+        .id(id.into())
+        .flex()
+        .items_center()
+        .gap(px(SPACE_4))
+        .text_size(px(TEXT_SM))
+        .text_color(t.text)
+        .cursor_pointer()
+        .child(checkbox(checked, cx))
+        .child(label.into())
+}
+
+/// `h3`: the 13px semibold section heading inside a surface.
+pub fn h3(label: impl Into<SharedString>, cx: &App) -> Div {
+    let t = tokens(cx);
+    div()
+        .text_size(px(TEXT_MD))
+        .font_weight(WEIGHT_SEMIBOLD)
+        .text_color(t.text)
+        .child(label.into())
+}
+
+/// `.notes-section > h3` and `.style-guide h4`: an 11px semibold muted section label.
+pub fn section_label(label: impl Into<SharedString>, cx: &App) -> Div {
+    let t = tokens(cx);
+    div()
+        .text_size(px(TEXT_XS))
+        .font_weight(WEIGHT_SEMIBOLD)
+        .text_color(t.muted)
+        .child(label.into())
+}
+
+/// `.badge`: the small outlined tag beside a record heading.
+pub fn badge(label: impl Into<SharedString>, cx: &App) -> Div {
+    let t = tokens(cx);
+    div()
+        .px(px(5.))
+        .py(px(1.))
+        .rounded(px(RADIUS_XS))
+        .border_1()
+        .border_color(t.border)
+        .text_size(px(TEXT_XS))
+        .text_color(t.text)
+        .child(label.into())
+}
+
+/// `.note-record`: a bordered card on the editor background.
+pub fn card(child: impl IntoElement, cx: &App) -> Div {
+    let t = tokens(cx);
+    div()
+        .w_full()
+        .min_w(px(0.))
+        .p(px(SPACE_5))
+        .rounded(px(RADIUS_MD))
+        .border_1()
+        .border_color(t.border_soft)
+        .bg(t.background)
+        .child(child)
+}

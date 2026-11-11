@@ -24,22 +24,23 @@ impl AppView {
             );
         }
         if let Some(modal) = self.modal.clone() {
-            let mut dialog = div()
-                .w(px(520.))
-                .max_h(px(720.))
-                .p_5()
+            let t = crate::theme::tokens(cx);
+            let title: String;
+            let mut body = div()
                 .flex()
                 .flex_col()
-                .gap_4()
-                .bg(chrome_color(0xffffff, cx))
-                .border_1()
-                .border_color(chrome_color(0xd4d4d4, cx))
-                .rounded_md()
-                .shadow(crate::theme::tokens(cx).shadow_3());
+                .gap(px(crate::theme::SPACE_5))
+                .min_w(px(0.));
+            let mut actions = div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_end()
+                .gap(px(crate::theme::SPACE_3));
             match modal {
                 Modal::Save => {
-                    dialog = dialog
-                        .child("Save project")
+                    title = "Save project".into();
+                    body = body
                         .child(self.fields.input(
                             "save-name",
                             "Name",
@@ -56,43 +57,26 @@ impl AppView {
                                 s.invoke("pick_project_save_path", json!({"name":name}), cx);
                             },
                             cx,
-                        ))
-                        .child(self.button("save-named", "Save", |s, _, cx| s.save_named(cx), cx));
-                }
-                Modal::RenameProject => {
-                    dialog = dialog
-                        .child("Rename project")
-                        .child(self.fields.input(
-                            "rename-project",
-                            "Project name",
-                            self.session.project().name.clone(),
-                            FieldMode::Single,
-                            window,
-                            cx,
-                        ))
-                        .child(self.button(
-                            "rename-project-submit",
-                            "Rename project",
-                            |s, _, cx| {
-                                let name = s.fields.value("rename-project", cx).trim().to_owned();
-                                if !name.is_empty() {
-                                    s.execute(Command::RenameProject { name }, cx);
-                                }
-                            },
-                            cx,
                         ));
+                    actions = actions.child(self.button(
+                        "save-named",
+                        "Save",
+                        |s, _, cx| s.save_named(cx),
+                        cx,
+                    ));
                 }
                 Modal::SaveConflict(conflict) => {
-                    dialog = dialog.child("The project file changed").child(
+                    title = "Save conflict".into();
+                    body = body.child(
                         conflict["message"]
                             .as_str()
                             .unwrap_or("Choose how to save.")
                             .to_owned(),
                     );
                     let token = conflict["token"].clone();
-                    dialog = dialog.child(self.button(
+                    actions = actions.child(self.button(
                         "save-conflict-copy",
-                        "Save a copy",
+                        "Save as copy",
                         move |s, _, cx| {
                             s.invoke(
                                 "resolve_save_conflict",
@@ -104,18 +88,17 @@ impl AppView {
                     ));
                     if conflict["canReplace"] == true {
                         let token = conflict["token"].clone();
-                        dialog = dialog.child(self.button(
+                        actions = actions.child(crate::ui::button(
                             "save-conflict-replace",
-                            "Replace file",
-                            move |s, _, cx| {
-                                s.invoke(
-                                    "resolve_save_conflict",
-                                    json!({"token":token,"choice":"replace"}),
-                                    cx,
-                                )
-                            },
+                            "Replace it",
                             cx,
-                        ));
+                        ).on_click(cx.listener(move |s, _, _, cx| {
+                            s.invoke(
+                                "resolve_save_conflict",
+                                json!({"token":token,"choice":"replace"}),
+                                cx,
+                            )
+                        })));
                     }
                 }
                 Modal::Quit => {
@@ -127,7 +110,12 @@ impl AppView {
                             .get("update-progress")
                             .cloned()
                             .unwrap_or_default();
-                        dialog = dialog.child(if progress["installing"] == true {
+                        title = if updating {
+                            "Installing update".into()
+                        } else {
+                            "Updating Desegnos".into()
+                        };
+                        body = body.child(if progress["installing"] == true {
                             "Installing update…".to_owned()
                         } else if let Some(percent) = progress["percent"].as_u64() {
                             format!("Downloading update… {percent}%")
@@ -135,13 +123,13 @@ impl AppView {
                             "Downloading update…".to_owned()
                         });
                     } else {
-                        dialog = dialog
-                            .child(if updating {
-                                "Install update and restart?"
-                            } else {
-                                "Close Desegnos?"
-                            })
-                            .child("Your open projects can be saved or kept for recovery.")
+                        title = if updating {
+                            "Install update and restart?".into()
+                        } else {
+                            "Close Desegnos?".into()
+                        };
+                        body = body.child("Your open projects can be saved or kept for recovery.");
+                        actions = actions
                             .child(self.button(
                                 "save-all-close",
                                 if updating {
@@ -156,24 +144,24 @@ impl AppView {
                                 },
                                 cx,
                             ))
-                            .child(self.button(
+                            .child(crate::ui::button(
                                 "close-with-recovery",
                                 if updating {
                                     "Install and keep recovery"
                                 } else {
                                     "Close and keep recovery"
                                 },
-                                |s, _, cx| {
-                                    s.flush_properties(cx);
-                                    s.cache.insert("quit-after-flush".into(), json!(true));
-                                    s.invoke("get_workspace", json!({}), cx);
-                                },
                                 cx,
-                            ));
+                            ).on_click(cx.listener(|s, _, _, cx| {
+                                s.flush_properties(cx);
+                                s.cache.insert("quit-after-flush".into(), json!(true));
+                                s.invoke("get_workspace", json!({}), cx);
+                            })));
                     }
                 }
                 Modal::UpdateInstalled => {
-                    dialog = dialog.child("Update installed").child(self.button(
+                    title = "Update installed".into();
+                    actions = actions.child(self.button(
                         "restart-updated-editor",
                         "Restart Desegnos",
                         |s, _, cx| s.restart_updated_editor(cx),
@@ -182,8 +170,8 @@ impl AppView {
                 }
                 Modal::CloseProject(id) => {
                     let save_id = id.clone();
-                    dialog = dialog
-                        .child("Save changes before closing?")
+                    title = "Save changes before closing?".into();
+                    actions = actions
                         .child(self.button(
                             "save-close-project",
                             "Save and close",
@@ -197,68 +185,65 @@ impl AppView {
                             },
                             cx,
                         ))
-                        .child(self.button(
-                            "discard-project",
-                            "Discard",
-                            move |s, _, cx| {
+                        .child(crate::ui::button("discard-project", "Discard", cx)
+                            .text_color(t.danger)
+                            .on_click(cx.listener(move |s, _, _, cx| {
                                 s.invoke(
                                     "close_project",
                                     json!({"projectId":id,"discard":true}),
                                     cx,
                                 )
-                            },
-                            cx,
-                        ));
+                            })));
                 }
                 Modal::GenerationReview => {
                     let job = self.cache.get("generation").cloned().unwrap_or_default();
                     let id = job["jobId"].clone();
-                    dialog = dialog
-                        .child("Generate design")
-                        .child(format!(
-                            "Estimated cost: ${:.4}",
-                            job["estimateUsd"].as_f64().unwrap_or(0.)
-                        ))
-                        .child(self.button(
-                            "start-generation",
-                            "Generate",
-                            move |s, _, cx| {
-                                if let Some(retry) = s.cache.remove("retry-generation") {
-                                    s.invoke("retry_generation", json!({"jobId":retry}), cx);
-                                } else {
-                                    s.invoke("start_generation", json!({"jobId":id}), cx);
-                                }
-                            },
-                            cx,
-                        ));
+                    title = "Generate design".into();
+                    body = body.child(format!(
+                        "Estimated cost: ${:.4}",
+                        job["estimateUsd"].as_f64().unwrap_or(0.)
+                    ));
+                    actions = actions.child(self.button(
+                        "start-generation",
+                        "Generate",
+                        move |s, _, cx| {
+                            if let Some(retry) = s.cache.remove("retry-generation") {
+                                s.invoke("retry_generation", json!({"jobId":retry}), cx);
+                            } else {
+                                s.invoke("start_generation", json!({"jobId":id}), cx);
+                            }
+                        },
+                        cx,
+                    ));
                 }
                 Modal::ExportReview => {
                     let job = self.cache.get("export").cloned().unwrap_or_default();
                     let id = job["jobId"].clone();
-                    dialog = dialog
-                        .child(if job["kind"] == "comment" {
-                            "Update comment from code"
-                        } else {
-                            "Build export"
-                        })
+                    title = if job["kind"] == "comment" {
+                        "Update comment from code".to_owned()
+                    } else {
+                        "Build export".to_owned()
+                    };
+                    body = body
                         .child(job["message"].as_str().unwrap_or("").to_owned())
                         .child(format!(
                             "Estimated cost: ${:.4}",
                             job["estimateUsd"].as_f64().unwrap_or(0.)
-                        ))
-                        .child(self.button(
-                            "start-export",
-                            "Continue",
-                            move |s, _, cx| s.invoke("start_export", json!({"jobId":id}), cx),
-                            cx,
                         ));
+                    actions = actions.child(self.button(
+                        "start-export",
+                        "Continue",
+                        move |s, _, cx| s.invoke("start_export", json!({"jobId":id}), cx),
+                        cx,
+                    ));
                 }
                 Modal::Confirm {
-                    title,
+                    title: heading,
                     command,
                     args,
                 } => {
-                    dialog = dialog.child(title).child(self.button(
+                    title = heading;
+                    actions = actions.child(self.button(
                         "confirm-operation",
                         "Continue",
                         move |s, _, cx| {
@@ -272,7 +257,7 @@ impl AppView {
             if !matches!(self.modal, Some(Modal::UpdateInstalled))
                 && !self.pending.iter().any(|p| p.command == "install_update")
             {
-                dialog = dialog.child(self.button(
+                actions = actions.child(self.button(
                     "cancel-dialog",
                     "Cancel",
                     |s, _, cx| {
@@ -289,11 +274,41 @@ impl AppView {
                     cx,
                 ));
             }
+            let dialog = div()
+                .w(px(420.))
+                .max_w(px(f32::from(window.viewport_size().width) - 32.))
+                .max_h(px(f32::from(window.viewport_size().height) - 48.))
+                .p(px(crate::theme::SPACE_6))
+                .flex()
+                .flex_col()
+                .gap(px(crate::theme::SPACE_3))
+                .bg(t.surface_raised)
+                .border_1()
+                .border_color(t.border)
+                .rounded(px(crate::theme::RADIUS_LG))
+                .shadow(t.shadow_3())
+                .child(if title.is_empty() {
+                    div().into_any_element()
+                } else {
+                    div()
+                        .text_size(px(crate::theme::TEXT_LG))
+                        .font_weight(crate::theme::WEIGHT_SEMIBOLD)
+                        .child(title)
+                        .into_any_element()
+                })
+                .child(
+                    div()
+                        .text_size(px(crate::theme::TEXT_SM))
+                        .line_height(px(19.))
+                        .text_color(t.text)
+                        .child(body),
+                )
+                .child(actions);
             root = root.child(
                 div()
                     .absolute()
                     .inset_0()
-                    .bg(rgba(0x00000055))
+                    .bg(rgba(0x00000073))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -559,59 +574,83 @@ impl AppView {
     }
     fn notice_row(&self, notice: &Notice, cx: &Context<Self>) -> Stateful<Div> {
         let t = crate::theme::tokens(cx);
-        let (background, border, text) = match notice.variant {
+        let toast = notice.toast();
+        let (background, border, strong) = match notice.variant {
             NoticeVariant::Error => (t.danger_tint, t.notice_error_border, t.danger),
-            NoticeVariant::Warning => (
-                t.warning_tint,
-                t.notice_warning_border,
-                t.warning,
-            ),
-            NoticeVariant::Info => (t.accent_tint, t.accent_mix_32, t.text),
+            NoticeVariant::Warning => (t.warning_tint, t.notice_warning_border, t.warning),
+            NoticeVariant::Info => (t.accent_tint, t.accent_mix_40, t.accent_ink),
         };
         let id = notice.id;
-        let mut actions = div().flex().items_center().gap_2().flex_none();
+        let mut actions = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(crate::theme::SPACE_3))
+            .ml_auto()
+            .whitespace_nowrap();
         if notice.undo {
             let action = NoticeActionKind::Undo;
             actions = actions.child(
-                Button::new(SharedString::from(format!("notice-undo-{id}")))
-                    .label("Undo")
-                    .small()
-                    .primary()
-                    .on_click(cx.listener(move |s, _, _, cx| {
-                        s.run_notice_action(id, action.clone(), cx)
-                    })),
+                notice_button(
+                    SharedString::from(format!("notice-undo-{id}")),
+                    "Undo",
+                    true,
+                    cx,
+                )
+                .on_click(cx.listener(move |s, _, _, cx| {
+                    s.run_notice_action(id, action.clone(), cx)
+                })),
             );
         }
         if let Some(action) = &notice.action {
             let kind = action.kind.clone();
-            actions = actions.child(
-                Button::new(SharedString::from(format!("notice-action-{id}")))
-                    .label(action.label.clone())
-                    .small()
-                    .primary()
-                    .disabled(action.disabled)
-                    .on_click(cx.listener(move |s, _, _, cx| {
-                        s.run_notice_action(id, kind.clone(), cx)
-                    })),
+            let button = notice_button(
+                SharedString::from(format!("notice-action-{id}")),
+                &action.label,
+                true,
+                cx,
             );
+            actions = actions.child(if action.disabled {
+                crate::ui::disabled(button)
+            } else {
+                button.on_click(cx.listener(move |s, _, _, cx| {
+                    s.run_notice_action(id, kind.clone(), cx)
+                }))
+            });
         }
         if let Some(action) = &notice.secondary {
             let kind = action.kind.clone();
-            actions = actions.child(
-                Button::new(SharedString::from(format!("notice-secondary-{id}")))
-                    .label(action.label.clone())
-                    .small()
-                    .disabled(action.disabled)
-                    .on_click(cx.listener(move |s, _, _, cx| {
-                        s.run_notice_action(id, kind.clone(), cx)
-                    })),
+            let button = notice_button(
+                SharedString::from(format!("notice-secondary-{id}")),
+                &action.label,
+                false,
+                cx,
             );
+            actions = actions.child(if action.disabled {
+                crate::ui::disabled(button)
+            } else {
+                button.on_click(cx.listener(move |s, _, _, cx| {
+                    s.run_notice_action(id, kind.clone(), cx)
+                }))
+            });
         }
-        if notice.show_dismiss && !notice.toast() {
+        if notice.show_dismiss && !toast {
             actions = actions.child(
-                Button::new(SharedString::from(format!("notice-dismiss-{id}")))
-                    .label("×")
-                    .small()
+                div()
+                    .id(SharedString::from(format!("notice-dismiss-{id}")))
+                    .w(px(crate::theme::CONTROL_SM))
+                    .h(px(crate::theme::CONTROL_SM))
+                    .min_h(px(crate::theme::CONTROL_SM))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(crate::theme::RADIUS_SM))
+                    .border_1()
+                    .border_color(rgba(0x00000000))
+                    .cursor_pointer()
+                    .hover(move |d| d.bg(t.surface_muted))
+                    .child(icon("close", 16., t.text))
                     .on_click(cx.listener(move |s, _, _, cx| {
                         s.dismiss_notice(id);
                         if id == u64::MAX - 4 {
@@ -638,35 +677,48 @@ impl AppView {
             .flex_1()
             .min_w(px(0.))
             .flex()
-            .flex_col()
-            .gap_1();
+            .items_baseline()
+            .gap(px(crate::theme::SPACE_4))
+            .px(px(crate::theme::SPACE_3))
+            .overflow_hidden()
+            .whitespace_nowrap();
         if let Some(title) = &notice.title {
             copy = copy.child(
                 div()
-                    .font_weight(FontWeight::BOLD)
+                    .flex_none()
+                    .min_w(px(0.))
+                    .truncate()
+                    .font_weight(crate::theme::WEIGHT_SEMIBOLD)
+                    .text_color(strong)
                     .child(title.clone()),
             );
         }
-        copy = copy.child(div().child(notice.message.clone()));
+        copy = copy.child(
+            div()
+                .min_w(px(0.))
+                .truncate()
+                .child(notice.message.clone()),
+        );
+        let row = div()
+            .flex()
+            .items_center()
+            .gap(px(crate::theme::SPACE_5))
+            .child(copy)
+            .child(actions);
         let mut column = div()
-            .w_full()
             .flex()
             .flex_col()
-            .gap_2()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .child(copy)
-                    .child(actions),
-            );
+            .gap(px(crate::theme::SPACE_2))
+            .child(row);
         if let Some((summary, body)) = &notice.details {
             column = column.child(
                 div()
                     .id(SharedString::from(format!("notice-details-{id}")))
+                    .w_full()
+                    .flex_none()
                     .cursor_pointer()
-                    .text_size(px(12.))
+                    .text_size(px(crate::theme::TEXT_SM))
+                    .font_weight(crate::theme::WEIGHT_MEDIUM)
                     .child(format!(
                         "{} {}",
                         if self.crash_details { "▾" } else { "▸" },
@@ -683,33 +735,48 @@ impl AppView {
                         .id(SharedString::from(format!("notice-details-body-{id}")))
                         .max_h(px(180.))
                         .overflow_y_scroll()
-                        .p_2()
-                        .rounded_sm()
-                        .bg(chrome_color(0xf5f5f5, cx))
-                        .text_size(px(11.))
+                        .p(px(crate::theme::SPACE_4))
+                        .rounded(px(crate::theme::RADIUS_MD))
+                        .bg(t.surface)
+                        .text_size(px(crate::theme::TEXT_XS))
+                        .font_family(crate::theme::FONT_MONO)
                         .child(body.clone()),
                 );
             }
         }
         div()
             .id(SharedString::from(format!("notice-{id}")))
-            .w_full()
+            .min_w(px(0.))
             .flex()
-            .flex_col()
-            .gap_2()
-            .p_3()
-            .rounded_md()
+            .child(column)
+            .min_h(px(if toast {
+                crate::theme::CONTROL_MD
+            } else {
+                48.
+            }))
+            .when(toast, |d| {
+                d.py(px(crate::theme::SPACE_1))
+                    .pl(px(crate::theme::SPACE_1))
+                    .pr(px(crate::theme::SPACE_2))
+                    .rounded(px(crate::theme::RADIUS_LG))
+            })
+            .when(!toast, |d| {
+                d.py(px(crate::theme::SPACE_4))
+                    .px(px(crate::theme::SPACE_5))
+                    .rounded(px(crate::theme::RADIUS_XL))
+            })
             .border_1()
             .border_color(border)
             .bg(background)
-            .text_color(text)
+            .text_size(px(crate::theme::TEXT_MD))
+            .text_color(t.text)
+            .shadow(t.shadow_2())
             .on_hover(cx.listener(|s, hovered, _, cx| {
                 if s.notice_hovered != *hovered {
                     s.notice_hovered = *hovered;
                     cx.notify();
                 }
             }))
-            .child(column)
     }
     fn render_notices(&self, cx: &Context<Self>) -> Div {
         let notices = self.notice_list();
@@ -721,16 +788,15 @@ impl AppView {
         if let Some(notice) = top {
             return div()
                 .absolute()
-                .top(px((TOP + 8.) as f32))
+                .top(px(TOP as f32 + crate::theme::SPACE_3))
                 .left_0()
                 .w_full()
-                .px_3()
                 .flex()
                 .justify_center()
                 .child(
                     div()
-                        .w_full()
                         .max_w(px(760.))
+                        .flex()
                         .child(self.notice_row(&notice, cx)),
                 );
         }
@@ -742,24 +808,23 @@ impl AppView {
         if toasts.len() > 3 {
             toasts.drain(..toasts.len() - 3);
         }
-        toasts.reverse();
         if toasts.is_empty() {
             return div();
         }
         let mut stack = div()
             .absolute()
-            .bottom(px(32.))
+            .bottom(px(96.))
             .left_0()
             .w_full()
             .flex()
             .flex_col()
             .items_center()
-            .gap_2();
+            .gap(px(crate::theme::SPACE_2));
         for notice in toasts {
             stack = stack.child(
                 div()
-                    .w_full()
                     .max_w(px(480.))
+                    .flex()
                     .child(self.notice_row(&notice, cx)),
             );
         }
@@ -770,73 +835,59 @@ impl AppView {
         panel: &'static str,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
+    ) -> AnyElement {
+        if panel == "menu" {
+            return self.render_menu_dropdown(window, cx).into_any_element();
+        }
+        if panel == "ai" {
+            return self.render_ai_settings(window, cx).into_any_element();
+        }
+        let t = crate::theme::tokens(cx);
+        let header = self.surface_header(
+            match panel {
+                "style" => "Style guide",
+                "generation" => "AI conversation",
+                "history" => "History",
+                "export" => "Export",
+                "request" => "Request",
+                "import" => "Import",
+                "project" => "Project brief",
+                "grid" => "Grid settings",
+                "rules" => "Design rules",
+                "settings" => "Settings",
+                "help" => "Keyboard shortcuts",
+                "updates" => "Updates",
+                "layout" => "Layout",
+                "styles" => "Styles",
+                "palette" => "Commands",
+                "edit" => "Edit and arrange",
+                "views" => "Saved views",
+                "insert" => "Insert",
+                "assets" => "Project pictures",
+                "paste" => "Paste",
+                "rename" => "Rename project",
+                _ => "Desegnos",
+            },
+            cx,
+        );
         let mut body = div()
-            .id("workspace-panel")
-            .absolute()
-            .right(px(12.))
-            .top(px(52.))
-            .bottom(px(36.))
-            .w(px(520.))
-            .bg(chrome_color(0xffffff, cx))
-            .border_1()
-            .border_color(chrome_color(0xd4d4d4, cx))
-            .rounded_md()
+            .flex_1()
+            .min_h(px(0.))
             .flex()
             .flex_col()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(
-                div()
-                    .px_4()
-                    .py_3()
-                    .flex()
-                    .items_center()
-                    .bg(crate::theme::tokens(cx).surface_header)
-                    .child(match panel {
-                        "ai" => "AI settings",
-                        "style" => "Style guide",
-                        "generation" => "AI conversation",
-                        "history" => "History",
-                        "menu" => "Menu",
-                        "export" => "Export",
-                        "request" => "Request",
-                        "import" => "Import",
-                        "project" => "Project brief",
-                        "grid" => "Grid",
-                        "rules" => "Design rules",
-                        "settings" => "Settings",
-                        "help" => "Keyboard shortcuts",
-                        "updates" => "Updates",
-                        "layout" => "Layout",
-                        "styles" => "Styles",
-                        "palette" => "Commands",
-                        "edit" => "Edit and arrange",
-                        "views" => "Saved views",
-                        "insert" => "Insert",
-                        "assets" => "Project pictures",
-                        "paste" => "Paste",
-                        _ => "Desegnos",
-                    })
-                    .child(div().flex_1())
-                    .child(self.button(
-                        "close-panel",
-                        "Close",
-                        |s, _, cx| {
-                            s.panel = None;
-                            cx.notify();
-                        },
-                        cx,
-                    )),
-            );
+            .overflow_hidden();
+        if panel == "project" {
+            body = body.child(self.brief_tabs(cx));
+        }
         let mut content = div()
             .id("panel-scroll")
             .flex_1()
+            .min_h(px(0.))
             .overflow_y_scroll()
-            .p_4()
+            .p(px(crate::theme::SPACE_6))
             .flex()
             .flex_col()
-            .gap_3();
+            .gap(px(crate::theme::SPACE_6));
         match panel {
             "ai" => {
                 content = self.ai_panel(content, window, cx);
@@ -872,20 +923,112 @@ impl AppView {
             "grid" => content = self.grid_panel(content, window, cx),
             "rules" => content = self.rules_panel(content, window, cx),
             "edit" => content = self.edit_panel(content, cx),
-            "menu" => content = self.menu_panel(content, window, cx),
             "history" => content = self.history_panel(content, window, cx),
             "settings" => content = self.settings_panel(content, window, cx),
             "project" => content = self.project_panel(content, window, cx),
             "export" => content = self.export_panel(content, window, cx),
             "style" => content = self.style_guide_panel(content, window, cx),
             "help" => {
-                for binding in self.available_bindings() {
-                    content = content.child(format!(
-                        "{}   {}",
-                        binding["display"].as_str().unwrap_or_default(),
-                        binding["label"].as_str().unwrap_or_default()
-                    ));
+                let t = crate::theme::tokens(cx);
+                let bindings = self.available_bindings();
+                for group in [
+                    "Tools",
+                    "Edit",
+                    "Arrange",
+                    "Selection",
+                    "View",
+                    "Run",
+                    "File",
+                    "Help",
+                ] {
+                    let items = bindings
+                        .iter()
+                        .filter(|binding| binding["group"] == group)
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    if items.is_empty() {
+                        continue;
+                    }
+                    let mut section = div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .mb(px(crate::theme::SPACE_2))
+                                .text_size(px(crate::theme::TEXT_XS))
+                                .font_weight(crate::theme::WEIGHT_SEMIBOLD)
+                                .text_color(t.muted)
+                                .child(group.to_owned()),
+                        );
+                    for binding in items {
+                        section = section.child(
+                            div()
+                                .py(px(crate::theme::SPACE_4))
+                                .border_b_1()
+                                .border_color(t.border_soft)
+                                .child(
+                                    div()
+                                        .text_size(px(crate::theme::TEXT_SM))
+                                        .font_weight(crate::theme::WEIGHT_SEMIBOLD)
+                                        .child(
+                                            binding["label"]
+                                                .as_str()
+                                                .unwrap_or_default()
+                                                .to_owned(),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .mt(px(crate::theme::SPACE_1))
+                                        .text_size(px(crate::theme::TEXT_SM))
+                                        .line_height(px(17.))
+                                        .text_color(t.muted)
+                                        .child(
+                                            binding["display"]
+                                                .as_str()
+                                                .unwrap_or_default()
+                                                .to_owned(),
+                                        ),
+                                ),
+                        );
+                    }
+                    content = content.child(section);
                 }
+                content = content.child(
+                    div()
+                        .text_size(px(crate::theme::TEXT_SM))
+                        .line_height(px(17.))
+                        .text_color(t.muted)
+                        .child("Hold Space while dragging to pan. Alt+drag duplicates the selected layers. Escape stops Play, closes a preview, or cancels the current gesture."),
+                );
+            }
+            "rename" => {
+                content = content
+                    .child(self.fields.input(
+                        "rename-project",
+                        "Project name",
+                        self.session.project().name.clone(),
+                        FieldMode::Single,
+                        window,
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .child(crate::ui::primary_button(
+                                "rename-project-submit",
+                                "Rename project",
+                                cx,
+                            )
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                let name = s.fields.value("rename-project", cx).trim().to_owned();
+                                if !name.is_empty() {
+                                    s.execute(Command::RenameProject { name }, cx);
+                                }
+                            }))),
+                    );
             }
             "updates" => {
                 let update = self
@@ -940,7 +1083,131 @@ impl AppView {
             _ => {}
         }
         body = body.child(content);
-        body
+        div()
+            .id("workspace-panel")
+            .absolute()
+            .right(px(self.panel_right() as f32))
+            .top(px(TOP as f32))
+            .bottom(px(if self.home {
+                0.
+            } else {
+                crate::theme::STATUS_BAR_HEIGHT
+            }))
+            .w(px(400.))
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .bg(t.surface)
+            .border_l_1()
+            .border_color(t.border)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(header)
+            .child(body)
+            .into_any_element()
+    }
+
+    /// The 36px surface header from `.generation-log > header`: title plus the close button.
+    fn surface_header(&self, title: &str, cx: &Context<Self>) -> Div {
+        let t = crate::theme::tokens(cx);
+        div()
+            .h(px(36.))
+            .min_h(px(36.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(crate::theme::SPACE_4))
+            .px(px(crate::theme::SPACE_4))
+            .border_b_1()
+            .border_color(t.border_soft)
+            .bg(t.surface_header)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .truncate()
+                    .text_size(px(crate::theme::TEXT_MD))
+                    .font_weight(crate::theme::WEIGHT_SEMIBOLD)
+                    .text_color(t.text)
+                    .child(title.to_owned()),
+            )
+            .child(
+                crate::ui::close_button("close-panel", cx).on_click(cx.listener(
+                    |s, _, _, cx| {
+                        s.panel = None;
+                        cx.notify();
+                    },
+                )),
+            )
+    }
+
+    /// `.ai-settings-dialog`: a 480px modal with a sticky header over its own scroll.
+    fn render_ai_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let t = crate::theme::tokens(cx);
+        let mut content = div()
+            .id("ai-settings-scroll")
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_y_scroll()
+            .p(px(crate::theme::SPACE_5))
+            .flex()
+            .flex_col()
+            .gap(px(crate::theme::SPACE_5));
+        content = self.ai_panel(content, window, cx);
+        let header = div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(crate::theme::SPACE_4))
+            .p(px(crate::theme::SPACE_5))
+            .border_b_1()
+            .border_color(t.border_soft)
+            .bg(t.surface_raised)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .text_size(px(crate::theme::TEXT_LG))
+                    .font_weight(crate::theme::WEIGHT_SEMIBOLD)
+                    .text_color(t.text)
+                    .child("AI settings"),
+            )
+            .child(
+                crate::ui::close_button("close-ai-settings", cx).on_click(cx.listener(
+                    |s, _, _, cx| {
+                        s.panel = None;
+                        cx.notify();
+                    },
+                )),
+            );
+        div()
+            .absolute()
+            .inset_0()
+            .bg(rgba(0x00000073))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .w(px(480.))
+                    .max_w(px(f32::from(window.viewport_size().width) - 32.))
+                    .max_h(px(f32::from(window.viewport_size().height) - 48.))
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .bg(t.surface_raised)
+                    .border_1()
+                    .border_color(t.border)
+                    .rounded(px(crate::theme::RADIUS_LG))
+                    .shadow(t.shadow_3())
+                    .child(header)
+                    .child(content),
+            )
+            .into_any_element()
     }
     fn ai_panel(
         &mut self,
@@ -949,5 +1216,46 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         self.ai_settings_panel(content, window, cx)
+    }
+}
+
+/// `.notice .notice-actions button`: 28px, 8px inset, the primary reads in accent-strong.
+fn notice_button(
+    id: SharedString,
+    label: &str,
+    primary: bool,
+    cx: &Context<AppView>,
+) -> Stateful<Div> {
+    let t = crate::theme::tokens(cx);
+    let button = div()
+        .id(id)
+        .h(px(crate::theme::CONTROL_MD))
+        .min_h(px(crate::theme::CONTROL_MD))
+        .flex()
+        .items_center()
+        .justify_center()
+        .px(px(crate::theme::SPACE_4))
+        .rounded(px(crate::theme::RADIUS_SM))
+        .border_1()
+        .text_size(px(crate::theme::TEXT_SM))
+        .font_weight(crate::theme::WEIGHT_MEDIUM)
+        .whitespace_nowrap()
+        .cursor_pointer()
+        .child(label.to_owned());
+    if primary {
+        button
+            .border_color(t.accent_strong)
+            .bg(t.accent_strong)
+            .text_color(t.accent_on)
+            .hover(move |d| {
+                d.bg(t.accent_strong_hover)
+                    .border_color(t.accent_strong_hover)
+            })
+    } else {
+        button
+            .border_color(t.border)
+            .bg(t.surface_raised)
+            .text_color(t.text)
+            .hover(move |d| d.bg(t.surface_muted))
     }
 }
