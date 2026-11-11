@@ -589,6 +589,84 @@ impl AppView {
         ))
     }
 
+    fn add_page_size(
+        &mut self,
+        page_id: Uuid,
+        label: String,
+        width: u32,
+        height: u32,
+        cx: &mut Context<Self>,
+    ) {
+        let Ok(page) = self.session.project().page(page_id) else {
+            return;
+        };
+        let Some(last) = page.sizes.last().cloned() else {
+            return;
+        };
+        let size = PageSize {
+            id: Uuid::new_v4(),
+            label,
+            width,
+            height,
+            kind: last.kind,
+            x: last.x + last.width as f64 + desegnos_core::TEMPLATE_GAP as f64,
+            y: last.y,
+        };
+        let (moves, reference) =
+            super::boundary_layout::place(self.session.project(), page_id, &size);
+        self.execute(
+            Command::AddPageSize {
+                page_id,
+                size,
+                moves,
+                reference,
+            },
+            cx,
+        );
+    }
+
+    /// A linked size's height behaviour, keeping "Grow" or "Fixed" legible in the field.
+    fn boundary_kind_select(
+        &mut self,
+        key: &str,
+        value: &str,
+        choose: impl Fn(&mut AppView, &str, &mut Context<AppView>) + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let (state, fresh) = self.fields.labelled_choice(
+            key,
+            vec![
+                crate::widgets::ChoiceOption {
+                    label: "Grow".into(),
+                    value: "page".into(),
+                },
+                crate::widgets::ChoiceOption {
+                    label: "Fixed".into(),
+                    value: "screen".into(),
+                },
+            ],
+            value,
+            window,
+            cx,
+        );
+        if fresh {
+            cx.subscribe_in(
+                &state,
+                window,
+                move |s, _, event, _, cx| {
+                    if let gpui_component::select::SelectEvent::Confirm(Some(value)) = event {
+                        choose(s, value, cx);
+                    }
+                },
+            )
+            .detach();
+        }
+        div()
+            .flex_none()
+            .child(crate::ui::props_select(&state, Some(px(72.)), cx))
+    }
+
     pub(super) fn boundary_properties(
         &mut self,
         mut body: Stateful<Div>,
@@ -605,20 +683,66 @@ impl AppView {
         let Some(size) = page.size(size_id).cloned() else {
             return body;
         };
-        body = self.responsive_width(body, &page, &size, window, cx);
-        for (key, label, value) in [
-            ("boundary-name", "Name", page.name.clone()),
-            ("boundary-path", "Path", page.path.clone()),
-            ("boundary-background", "Background", page.background.clone()),
-            ("boundary-width", "Width", size.width.to_string()),
-            ("boundary-height", "Height", size.height.to_string()),
-        ] {
-            body = body.child(self.fields.input(
-                &format!("{key}-{size_id}"),
-                label,
-                value,
+        let t = crate::theme::tokens(cx);
+        // People make pages, slides and images; "boundary" is the app's word, not theirs.
+        let kind_word = match page.output {
+            desegnos_core::OutputType::Slide => "Slide",
+            desegnos_core::OutputType::Image => "Image",
+            desegnos_core::OutputType::Webpage => "Page",
+        };
+        body = body.child(
+            div()
+                .w_full()
+                .text_size(px(crate::theme::TEXT_SM))
+                .font_weight(crate::theme::WEIGHT_BOLD)
+                .child(kind_word.to_owned()),
+        );
+        let name_now = page.name.clone();
+        body = body.child(self.field_text(
+            &format!("boundary-name-{page_id}"),
+            Some(&page.name),
+            "Name",
+            move |s, text, cx| {
+                let name = text.trim();
+                if name.is_empty() || name == name_now {
+                    return;
+                }
+                s.invoke(
+                    "__page",
+                    json!({"pageId": page_id, "values": {"name": name}}),
+                    cx,
+                );
+            },
+            window,
+            cx,
+        ));
+        // Slugs belong to web pages; slides and images ship with their own names.
+        if page.output == desegnos_core::OutputType::Webpage {
+            let state = self.property_state(
+                &format!("boundary-path-{page_id}"),
+                &page.path,
+                "/path",
                 FieldMode::Single,
+                true,
+                Rc::new(move |s, text, cx| {
+                    let path = text.trim();
+                    if !path.starts_with('/') {
+                        return;
+                    }
+                    s.invoke(
+                        "__page",
+                        json!({"pageId": page_id, "values": {"path": path}}),
+                        cx,
+                    );
+                }),
                 window,
+                cx,
+            );
+            body = body.child(crate::ui::prefixed_field(
+                SharedString::from(format!("field-boundary-path-{page_id}")),
+                "URL",
+                None,
+                &state,
                 cx,
             ));
         }
@@ -637,288 +761,436 @@ impl AppView {
             page_id,
             size_id: None,
         };
-        if let Some(note) = self.behaviour_note(&source, cx)
-            && self.property_section_open("props-behaviour")
-        {
-            body = body.child(
-                div()
-                    .pt_2()
-                    .border_t_1()
-                    .border_color(chrome_color(0xe6e6e6, cx))
-                    .child(note),
-            );
+        if let Some(note) = self.behaviour_note(&source, cx) {
+            body = body.child(self.property_section("props-behaviour", "Behaviour", note, cx));
         }
-        body = body.child(self.button(
-            "save-boundary",
-            "Apply",
-            move |s, _, cx| {
-                let name = s.fields.value(&format!("boundary-name-{size_id}"), cx);
-                let path = s.fields.value(&format!("boundary-path-{size_id}"), cx);
-                let background = s
-                    .fields
-                    .value(&format!("boundary-background-{size_id}"), cx);
-                let dimensions = s
-                    .fields
-                    .value(&format!("boundary-width-{size_id}"), cx)
-                    .parse::<u32>()
-                    .ok()
-                    .zip(
-                        s.fields
-                            .value(&format!("boundary-height-{size_id}"), cx)
-                            .parse::<u32>()
-                            .ok(),
-                    );
-                let Some((width, height)) = dimensions else {
-                    s.error = Some("Enter whole pixel dimensions.".into());
-                    cx.notify();
-                    return;
-                };
-                s.invoke("__page", json!({"pageId":page_id,"values":{"name":name,"path":path,"background":background}}), cx);
-                let Some(mut resized) = s
-                    .session
-                    .project()
-                    .page(page_id)
-                    .ok()
-                    .and_then(|p| p.size(size_id))
-                    .cloned()
-                else {
-                    return;
-                };
-                resized.width = width;
-                resized.height = height;
-                let (moves, reference) =
-                    super::boundary_layout::place(s.session.project(), page_id, &resized);
-                s.execute(
-                    Command::UpdatePageSize {
-                        page_id,
-                        size_id,
-                        label: None,
-                        width: Some(width),
-                        height: Some(height),
-                        kind: None,
-                        moves,
-                        reference,
-                    },
-                    cx,
-                );
-            },
+        let (preview_min, preview_max) = page.sizes.iter().fold(
+            (size.width, size.width),
+            |(min, max), linked| (min.min(linked.width), max.max(linked.width)),
+        );
+        let preview = self.responsive_width(
+            div()
+                .id("boundary-preview-body")
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(crate::theme::SPACE_3)),
+            &page,
+            &size,
+            window,
             cx,
-        ));
-        let included = page.included;
-        body = body.child(self.button(
-            "boundary-included",
-            if included {
-                "✓ Include in export"
-            } else {
-                "Include in export"
-            },
-            move |s, _, cx| {
+        );
+        if page.output == desegnos_core::OutputType::Webpage && preview_min < preview_max {
+            body = body.child(self.property_section(
+                "boundary-preview",
+                "Responsive preview",
+                div().w_full().child(preview),
+                cx,
+            ));
+        }
+
+        let colour = self.colour_field(
+            &format!("boundary-background-{page_id}"),
+            "Background",
+            Some(page.background.as_str()),
+            false,
+            "#ffffff",
+            false,
+            "boundary-background",
+            move |s, value, cx| {
+                let Some(value) = value else {
+                    return;
+                };
                 s.invoke(
                     "__page",
-                    json!({"pageId":page_id,"values":{"included":!included}}),
+                    json!({"pageId": page_id, "values": {"background": value}}),
                     cx,
                 );
             },
+            window,
             cx,
-        ));
-        for (key, label, value) in [
-            ("custom-size-label", "Linked size name", "Custom".to_owned()),
-            ("custom-size-width", "Width", size.width.to_string()),
-            ("custom-size-height", "Height", size.height.to_string()),
-        ] {
-            body = body.child(self.fields.input(
-                &format!("{key}-{size_id}"),
-                label,
-                value,
-                FieldMode::Single,
-                window,
-                cx,
-            ));
-        }
-        body = body.child(self.button(
-            "add-custom-size",
-            "Add linked size",
-            move |s, _, cx| {
-                let width = s
-                    .fields
-                    .value(&format!("custom-size-width-{size_id}"), cx)
-                    .parse::<u32>()
-                    .ok();
-                let height = s
-                    .fields
-                    .value(&format!("custom-size-height-{size_id}"), cx)
-                    .parse::<u32>()
-                    .ok();
-                let (Some(width), Some(height)) = (width, height) else {
-                    s.error = Some("Enter whole pixel dimensions.".into());
-                    cx.notify();
-                    return;
-                };
-                let Ok(page) = s.session.project().page(page_id) else {
-                    return;
-                };
-                let size = PageSize {
-                    id: Uuid::new_v4(),
-                    label: s.fields.value(&format!("custom-size-label-{size_id}"), cx),
-                    width,
-                    height,
-                    kind: BoundaryKind::Screen,
-                    x: page
-                        .sizes
-                        .iter()
-                        .map(|s| s.x + s.width as f64)
-                        .fold(0., f64::max)
-                        + desegnos_core::TEMPLATE_GAP as f64,
-                    y: page.sizes.first().map_or(0., |s| s.y),
-                };
-                let (moves, reference) =
-                    super::boundary_layout::place(s.session.project(), page_id, &size);
-                s.execute(
-                    Command::AddPageSize {
-                        page_id,
-                        size,
-                        moves,
-                        reference,
-                    },
-                    cx,
-                );
-            },
-            cx,
-        ));
-        for linked in &self
-            .session
-            .project()
-            .page(page_id)
-            .map(|p| p.sizes.clone())
-            .unwrap_or_default()
+        );
+        let current = super::property_colour::colour_hex(&page.background);
+        let mut swatches = div()
+            .w_full()
+            .flex()
+            .items_center()
+            .gap(px(crate::theme::SPACE_2));
+        for (index, (preset, name)) in [
+            (0xffffff_u32, "White"),
+            (0xf7f7f5, "Off-white"),
+            (0xe9e9e9, "Light grey"),
+            (0x1f1f1f, "Dark grey"),
+            (0x121212, "Near-black"),
+            (0x000000, "Black"),
+        ]
+        .into_iter()
+        .enumerate()
         {
-            let id = linked.id;
-            body = body.child(self.button(
-                &format!("select-size-{id}"),
-                &format!("{} · {} × {}", linked.label, linked.width, linked.height),
-                move |s, _, cx| {
-                    s.boundary = Some((page_id, id));
-                    s.selected = None;
-                    cx.notify();
-                },
-                cx,
-            ));
+            let hex = format!("#{preset:06x}");
+            let selected = current.as_deref() == Some(hex.as_str());
+            swatches = swatches.child(
+                div()
+                    .id(SharedString::from(format!("boundary-background-{index}")))
+                    .flex_none()
+                    .w(px(crate::theme::PROPS_FIELD))
+                    .h(px(crate::theme::PROPS_FIELD))
+                    .rounded(px(crate::theme::RADIUS_SM))
+                    .border_2()
+                    .border_color(if selected { t.accent } else { t.border })
+                    .bg(rgb(preset))
+                    .cursor_pointer()
+                    .tooltip(crate::ui::tip(name))
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        s.invoke(
+                            "__page",
+                            json!({"pageId": page_id, "values": {"background": hex.clone()}}),
+                            cx,
+                        );
+                    })),
+            );
         }
-        for (width, height, label) in [
-            (390, 844, "Add phone size"),
-            (820, 1180, "Add tablet size"),
-            (1440, 900, "Add desktop size"),
-        ] {
-            body = body.child(self.button(
-                &format!("add-size-{width}"),
-                label,
-                move |s, _, cx| {
+        body = body.child(self.property_section(
+            "boundary-background",
+            "Background",
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(crate::theme::PROPS_ROW))
+                .child(colour)
+                .child(swatches),
+            cx,
+        ));
+
+        let base_id = page.base_size_id();
+        let base_width = page.sizes.first().map_or(size.width, |first| first.width);
+        let mut sizes = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(crate::theme::PROPS_ROW));
+        for linked in page.sizes.clone() {
+            let linked_id = linked.id;
+            let is_base = linked_id == base_id;
+            let label = if is_base {
+                (page.sizes.len() > 1).then(|| "Base".to_owned())
+            } else {
+                Some(linked.label.clone())
+            };
+            let mut label_row = div()
+                .flex_1()
+                .min_w(px(0.))
+                .truncate()
+                .text_size(px(crate::theme::TEXT_XS))
+                .text_color(if is_base { t.muted } else { t.text });
+            if let Some(label) = &label {
+                label_row = label_row.child(label.clone());
+            }
+            let mut head = div()
+                .w_full()
+                .flex()
+                .items_center()
+                .gap(px(crate::theme::SPACE_2))
+                .child(label_row)
+                .child(self.boundary_kind_select(
+                    &format!("boundary-kind-{linked_id}"),
+                    if linked.kind == BoundaryKind::Page {
+                        "page"
+                    } else {
+                        "screen"
+                    },
+                    move |s, value, cx| {
+                        let kind = if value == "page" {
+                            BoundaryKind::Page
+                        } else {
+                            BoundaryKind::Screen
+                        };
+                        let Ok(page) = s.session.project().page(page_id) else {
+                            return;
+                        };
+                        let Some(mut resized) = page.size(linked_id).cloned() else {
+                            return;
+                        };
+                        if resized.kind == kind {
+                            return;
+                        }
+                        resized.kind = kind;
+                        let (moves, reference) =
+                            super::boundary_layout::place(s.session.project(), page_id, &resized);
+                        s.execute(
+                            Command::UpdatePageSize {
+                                page_id,
+                                size_id: linked_id,
+                                label: None,
+                                width: None,
+                                height: None,
+                                kind: Some(kind),
+                                moves,
+                                reference,
+                            },
+                            cx,
+                        );
+                    },
+                    window,
+                    cx,
+                ));
+            if !is_base {
+                let name = label.clone().unwrap_or_else(|| linked.label.clone());
+                head = head.child(
+                    crate::ui::icon_button_sm(
+                        SharedString::from(format!("boundary-remove-size-{linked_id}")),
+                        "trash",
+                        cx,
+                    )
+                    .tooltip(crate::ui::tip(format!("Remove {name} size")))
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        s.execute(
+                            Command::RemovePageSize {
+                                page_id,
+                                size_id: linked_id,
+                            },
+                            cx,
+                        );
+                        s.boundary = None;
+                        cx.notify();
+                    })),
+                );
+            }
+            let mut pair = div()
+                .w_full()
+                .grid()
+                .grid_cols(2)
+                .gap(px(crate::theme::SPACE_2));
+            pair = pair.child(self.field_number(
+                &format!("boundary-width-{linked_id}"),
+                "W",
+                Some("px"),
+                Some(f64::from(linked.width)),
+                "W",
+                move |s, text, cx| {
+                    let Ok(width) = text.trim().parse::<u32>() else {
+                        return;
+                    };
+                    if !(1..=desegnos_core::limits::MAX_VIEWPORT_SIDE).contains(&width) {
+                        return;
+                    }
                     let Ok(page) = s.session.project().page(page_id) else {
                         return;
                     };
-                    let x = page
-                        .sizes
-                        .iter()
-                        .map(|v| v.x + v.width as f64)
-                        .fold(f64::NEG_INFINITY, f64::max)
-                        + desegnos_core::TEMPLATE_GAP as f64;
-                    let y = page.sizes.first().map(|v| v.y).unwrap_or(0.);
-                    let size = PageSize {
-                        id: Uuid::new_v4(),
-                        label: desegnos_core::size_label(width).into(),
-                        width,
-                        height,
-                        kind: BoundaryKind::Screen,
-                        x,
-                        y,
+                    let Some(mut resized) = page.size(linked_id).cloned() else {
+                        return;
                     };
+                    if resized.width == width {
+                        return;
+                    }
+                    resized.width = width;
                     let (moves, reference) =
-                        super::boundary_layout::place(s.session.project(), page_id, &size);
+                        super::boundary_layout::place(s.session.project(), page_id, &resized);
                     s.execute(
-                        Command::AddPageSize {
+                        Command::UpdatePageSize {
                             page_id,
-                            size,
+                            size_id: linked_id,
+                            label: None,
+                            width: Some(width),
+                            height: None,
+                            kind: None,
                             moves,
                             reference,
                         },
                         cx,
                     );
                 },
+                window,
                 cx,
             ));
-        }
-        for (output, label) in [
-            (desegnos_core::OutputType::Webpage, "Export as webpage"),
-            (desegnos_core::OutputType::Slide, "Export as slide"),
-            (desegnos_core::OutputType::Image, "Export as image"),
-        ] {
-            body = body.child(self.button(
-                &format!("output-{label}"),
-                label,
-                move |s, _, cx| s.execute(Command::SetPageOutput { page_id, output }, cx),
-                cx,
-            ));
-        }
-        for (kind, label) in [
-            (BoundaryKind::Page, "Growing page"),
-            (BoundaryKind::Screen, "Fixed screen"),
-        ] {
-            body = body.child(self.button(
-                &format!("boundary-kind-{label}"),
-                label,
-                move |s, _, cx| {
+            pair = pair.child(self.field_number(
+                &format!("boundary-height-{linked_id}"),
+                "H",
+                Some("px"),
+                Some(f64::from(linked.height)),
+                "H",
+                move |s, text, cx| {
+                    let Ok(height) = text.trim().parse::<u32>() else {
+                        return;
+                    };
+                    if !(1..=desegnos_core::limits::MAX_VIEWPORT_SIDE).contains(&height) {
+                        return;
+                    }
+                    let Ok(page) = s.session.project().page(page_id) else {
+                        return;
+                    };
+                    let Some(mut resized) = page.size(linked_id).cloned() else {
+                        return;
+                    };
+                    if resized.height == height {
+                        return;
+                    }
+                    resized.height = height;
+                    let (moves, reference) =
+                        super::boundary_layout::place(s.session.project(), page_id, &resized);
                     s.execute(
                         Command::UpdatePageSize {
                             page_id,
-                            size_id,
+                            size_id: linked_id,
                             label: None,
                             width: None,
-                            height: None,
-                            kind: Some(kind),
-                            moves: vec![],
-                            reference: vec![],
+                            height: Some(height),
+                            kind: None,
+                            moves,
+                            reference,
                         },
                         cx,
-                    )
+                    );
                 },
+                window,
                 cx,
             ));
+            sizes = sizes.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(crate::theme::SPACE_2))
+                    .child(head)
+                    .child(pair),
+            );
         }
-        body = body.child(self.button(
-            "adapt-size",
-            "Adapt this size",
-            move |s, _, cx| s.execute(Command::AdaptSize { page_id, size_id }, cx),
-            cx,
-        ));
-        if self
-            .session
-            .project()
-            .page(page_id)
-            .is_ok_and(|p| p.base_size_id() != size_id)
-        {
-            body = body.child(self.button(
-                "remove-size",
-                "Remove linked size",
-                move |s, _, cx| {
-                    s.execute(Command::RemovePageSize { page_id, size_id }, cx);
-                    s.boundary = None;
-                },
-                cx,
+        if size.width < base_width {
+            sizes = sizes.child(div().w_full().flex().child(
+                crate::ui::dock_action("boundary-adapt-size", "Adapt layout", cx).on_click(
+                    cx.listener(move |s, _, _, cx| {
+                        s.execute(Command::AdaptSize { page_id, size_id }, cx);
+                    }),
+                ),
             ));
         }
-        body.child(self.button(
-            "delete-boundary",
-            "Delete boundary",
-            move |s, _, cx| {
+        let selected_label = size.label.to_ascii_lowercase();
+        let selected_width = size.width;
+        let mut presets = div()
+            .w_full()
+            .flex()
+            .items_center()
+            .gap(px(crate::theme::SPACE_2));
+        for preset in [
+            desegnos_core::SizePreset::Phone,
+            desegnos_core::SizePreset::Tablet,
+            desegnos_core::SizePreset::Desktop,
+        ] {
+            let (label, width, height) = preset.dimensions(0, 0);
+            let pressed = selected_label == label.to_ascii_lowercase() || selected_width == width;
+            // A linked size of the same width already covers this preset: focus it instead.
+            let existing = page
+                .sizes
+                .iter()
+                .find(|candidate| {
+                    candidate.label.eq_ignore_ascii_case(&label) || candidate.width == width
+                })
+                .map(|candidate| candidate.id);
+            let mut button = crate::ui::dock_action(
+                SharedString::from(format!("boundary-preset-{label}")),
+                label.clone(),
+                cx,
+            )
+            .tooltip(crate::ui::tip(format!("{width} × {height}")));
+            if pressed {
+                button = crate::ui::active(button, cx);
+            }
+            presets = presets.child(button.on_click(cx.listener(move |s, _, _, cx| {
+                match existing {
+                    Some(existing) => {
+                        s.boundary = Some((page_id, existing));
+                        s.selected = None;
+                        cx.notify();
+                    }
+                    None => s.add_page_size(page_id, label.clone(), width, height, cx),
+                }
+            })));
+        }
+        sizes = sizes.child(presets);
+        let width_key = format!("custom-size-width-{size_id}");
+        let height_key = format!("custom-size-height-{size_id}");
+        let width_state = self
+            .fields
+            .state(&width_key, "1280", FieldMode::Single, window, cx);
+        let height_state = self
+            .fields
+            .state(&height_key, "800", FieldMode::Single, window, cx);
+        let whole = |text: &str| {
+            text.trim()
+                .parse::<u32>()
+                .ok()
+                .is_some_and(|value| (1..=desegnos_core::limits::MAX_VIEWPORT_SIDE).contains(&value))
+        };
+        let custom_valid =
+            whole(&self.fields.value(&width_key, cx)) && whole(&self.fields.value(&height_key, cx));
+        let mut custom = div()
+            .w_full()
+            .grid()
+            .grid_cols(3)
+            .gap(px(crate::theme::SPACE_2))
+            .child(crate::ui::prefixed_field(
+                SharedString::from(format!("field-{width_key}")),
+                "W",
+                Some("px"),
+                &width_state,
+                cx,
+            ))
+            .child(crate::ui::prefixed_field(
+                SharedString::from(format!("field-{height_key}")),
+                "H",
+                Some("px"),
+                &height_state,
+                cx,
+            ));
+        let add = crate::ui::dock_action("boundary-add-custom-size", "Add", cx);
+        custom = custom.child(if custom_valid {
+            add.on_click(cx.listener(move |s, _, _, cx| {
+                let (Some(width), Some(height)) = (
+                    s.fields.value(&width_key, cx).trim().parse::<u32>().ok(),
+                    s.fields
+                        .value(&height_key, cx)
+                        .trim()
+                        .parse::<u32>()
+                        .ok(),
+                ) else {
+                    s.error = Some("Enter whole pixel dimensions.".into());
+                    cx.notify();
+                    return;
+                };
+                s.add_page_size(
+                    page_id,
+                    desegnos_core::size_label(width).to_owned(),
+                    width,
+                    height,
+                    cx,
+                );
+            }))
+        } else {
+            crate::ui::disabled(add)
+        });
+        sizes = sizes.child(custom);
+        body = body.child(self.property_section("boundary-sizes", "Sizes", sizes, cx));
+
+        body = body.child(div().w_full().flex().child(
+            crate::ui::dock_action(
+                "boundary-delete",
+                format!("Delete {}", kind_word.to_lowercase()),
+                cx,
+            )
+            .text_color(t.danger)
+            .border_color(rgba(0x00000000))
+            .bg(rgba(0x00000000))
+            .on_click(cx.listener(move |s, _, _, cx| {
                 s.modal = Some(Modal::Confirm {
                     title: "Delete this boundary and its linked sizes?".into(),
                     command: "edit_project".into(),
                     args: json!({"command":Command::DeletePage{page_id}}),
                 });
                 cx.notify();
-            },
-            cx,
-        ))
+            })),
+        ));
+        body
     }
 
     pub(super) fn pick_image(&mut self, cx: &mut Context<Self>) {
