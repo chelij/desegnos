@@ -1,5 +1,5 @@
 use super::*;
-use desegnos_core::{BoundaryKind, PageSize, ReferenceItem, ReferenceKind, RequestShape};
+use desegnos_core::{BoundaryKind, OutputType, PageSize, ReferenceItem, ReferenceKind, RequestShape};
 
 impl AppView {
     pub(super) fn begin_item_drag(&mut self, e: &MouseDownEvent, item: DragItem) {
@@ -113,26 +113,50 @@ impl AppView {
         let mut rect = super::transform::drawn(drag);
         let (x, y) = (rect.x, rect.y);
         if tool == "boundary" {
+            let (prefix, output, kind, default_width, default_height) = match self.boundary_kind {
+                "slide" => ("Slide", OutputType::Slide, BoundaryKind::Screen, 1920., 1080.),
+                "image" => ("Image", OutputType::Image, BoundaryKind::Screen, 1080., 1080.),
+                _ => ("Page", OutputType::Webpage, BoundaryKind::Page, 1440., 900.),
+            };
             if click {
-                rect.width = 1440.;
-                rect.height = 900.;
+                rect.width = default_width;
+                rect.height = default_height;
             }
             let size = PageSize {
                 id: Uuid::new_v4(),
                 label: desegnos_core::size_label(rect.width as u32).into(),
                 width: rect.width.round().clamp(1., 40000.) as u32,
                 height: rect.height.round().clamp(1., 40000.) as u32,
-                kind: BoundaryKind::Page,
+                kind,
                 x: rect.x,
                 y: rect.y,
             };
             let (moves, reference) =
                 super::boundary_layout::place(self.session.project(), Uuid::nil(), &size);
+            let name = super::layers::next_boundary_name(self.session.project(), prefix);
+            let path = super::layers::suggested_page_path(
+                &name,
+                &self
+                    .session
+                    .project()
+                    .pages
+                    .iter()
+                    .map(|page| page.path.clone())
+                    .collect::<Vec<_>>(),
+            );
             self.execute(
-                Command::AddCanvasPage {
-                    name: format!("Page {}", self.session.project().pages.len() + 1),
-                    path: format!("/page-{}", &Uuid::new_v4().simple().to_string()[..8]),
-                    size,
+                Command::CreateBoundary {
+                    page: desegnos_core::Page {
+                        id: Uuid::new_v4(),
+                        name,
+                        path,
+                        included: true,
+                        output,
+                        sizes: vec![size],
+                        background: "#ffffff".into(),
+                        elements: vec![],
+                    },
+                    after_page_id: None,
                     moves,
                     reference,
                 },

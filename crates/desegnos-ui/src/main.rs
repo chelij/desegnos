@@ -1,7 +1,11 @@
 //! Desegnos's native GPUI frontend.
 mod app;
+mod assets;
 mod backend;
+mod icons;
 mod platform;
+mod theme;
+mod ui;
 mod widgets;
 use gpui::*;
 use gpui_component::Root;
@@ -10,9 +14,10 @@ fn main() -> anyhow::Result<()> {
     platform::init()?;
     let backend = backend::Backend::start()?;
     Application::new()
-        .with_assets(gpui_component_assets::Assets)
+        .with_assets(assets::Assets)
         .run(move |cx| {
             gpui_component::init(cx);
+            theme::load_fonts(cx);
             cx.on_window_closed(|cx| {
                 if cx.windows().is_empty() {
                     cx.spawn(async move |cx| {

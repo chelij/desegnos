@@ -7,6 +7,7 @@ use desegnos_core::{
     Appearance, CanvasTemplate, Command, Element, ElementKind, ElementPatch, Project, Rect,
     Session, empty_element,
 };
+use crate::icons::icon;
 use gpui::{prelude::*, *};
 use gpui_component::{
     Disableable as _, Sizable as _, WindowExt as _,
@@ -24,9 +25,9 @@ use std::{
     time::{Duration, Instant},
 };
 use uuid::Uuid;
-const LEFT: f64 = 48.;
+const LEFT: f64 = 0.;
 const RIGHT: f64 = 264.;
-const TOP: f64 = 84.;
+const TOP: f64 = crate::theme::APP_BAR_HEIGHT as f64;
 #[derive(Clone)]
 struct Surface {
     page: Uuid,
@@ -170,6 +171,8 @@ pub struct AppView {
     selected_items: BTreeSet<CanvasItem>,
     collapsed_layers: BTreeSet<Uuid>,
     tool: &'static str,
+    boundary_kind: &'static str,
+    tool_menu: Option<(&'static str, f32)>,
     edit_all_sizes: bool,
     focus_text: bool,
     focus_name: bool,
@@ -263,10 +266,12 @@ impl AppView {
             selected_items: BTreeSet::new(),
             collapsed_layers: BTreeSet::new(),
             tool: "select",
+            boundary_kind: "page",
+            tool_menu: None,
             edit_all_sizes: false,
             focus_text: false,
             focus_name: false,
-            request_shape: "rect",
+            request_shape: "pick",
             polygon_points: vec![],
             request_cursor: None,
             paint_format: false,
@@ -672,6 +677,430 @@ impl AppView {
             .on_click(cx.listener(move |s, _, w, cx| action(s, w, cx)))
     }
 }
+impl AppView {
+    fn active_shape(&self) -> &'static str {
+        if matches!(self.tool, "rectangle" | "ellipse" | "line") {
+            self.tool
+        } else {
+            match self
+                .cache
+                .get("remembered-shape")
+                .and_then(Value::as_str)
+            {
+                Some("ellipse") => "ellipse",
+                Some("line") => "line",
+                _ => "rectangle",
+            }
+        }
+    }
+
+    fn shape_icon(shape: &str) -> &'static str {
+        match shape {
+            "ellipse" => "tool-ellipse",
+            "line" => "tool-line",
+            _ => "tool-rect",
+        }
+    }
+
+    fn boundary_icon(&self) -> &'static str {
+        match self.boundary_kind {
+            "slide" => "rectangle",
+            "image" => "image",
+            _ => "canvas",
+        }
+    }
+
+    fn request_icon(&self) -> &'static str {
+        match self.request_shape {
+            "rect" => "tool-rect",
+            "ellipse" => "tool-ellipse",
+            "polygon" => "tool-polygon",
+            "freehand" => "tool-freehand",
+            _ => "tool-pick",
+        }
+    }
+
+    fn strip_button(&self, id: &'static str, icon_name: &str, active: bool, cx: &Context<Self>) -> Stateful<Div> {
+        let t = crate::theme::tokens(cx);
+        div()
+            .id(id)
+            .relative()
+            .w(px(32.))
+            .h(px(32.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(crate::theme::RADIUS_SM))
+            .border_1()
+            .border_color(if active { t.accent } else { rgba(0x00000000) })
+            .bg(if active { t.selected } else { rgba(0x00000000) })
+            .text_color(t.text)
+            .cursor_pointer()
+            .hover(move |d| d.bg(if active { t.selected } else { t.surface_muted }))
+            .active(move |d| d.bg(t.surface_sunken))
+            .child(icon(icon_name, 16., t.text))
+    }
+
+    fn strip_flyout(&self, id: &'static str, icon_name: &str, cx: &Context<Self>) -> Stateful<Div> {
+        let t = crate::theme::tokens(cx);
+        div()
+            .id(id)
+            .absolute()
+            .right(px(-3.))
+            .bottom(px(-3.))
+            .w(px(17.))
+            .h(px(17.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(4.))
+            .border_1()
+            .border_color(t.border_soft)
+            .bg(t.surface_raised)
+            .text_color(t.muted)
+            .cursor_pointer()
+            .hover(move |d| d.bg(t.surface_muted).text_color(t.text))
+            .child(icon(icon_name, 12., t.muted))
+    }
+
+    /// The floating tool card from `src/EditorTools.tsx`.
+    pub(super) fn render_tool_strip(&self, window: &Window, cx: &Context<Self>) -> Stateful<Div> {
+        let t = crate::theme::tokens(cx);
+        let shape = self.active_shape();
+        let max_height = f64::from(window.viewport_size().height)
+            - TOP
+            - crate::theme::STATUS_BAR_HEIGHT as f64
+            - 16.;
+        let mut card = div()
+            .id("tool-strip")
+            .absolute()
+            .left(px(crate::theme::SPACE_4))
+            .top(px(TOP as f32 + crate::theme::SPACE_4))
+            .w(px(44.))
+            .max_h(px(max_height as f32))
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(crate::theme::SPACE_1))
+            .pt(px(crate::theme::SPACE_2))
+            .pb(px(crate::theme::SPACE_3))
+            .border_1()
+            .border_color(t.border)
+            .rounded(px(crate::theme::RADIUS_XL))
+            .bg(t.surface)
+            .shadow(t.shadow_2())
+            .overflow_y_scroll();
+        card = card.child(
+            self.strip_button("tool-select", "tool-select", self.tool == "select", cx)
+                .tooltip(crate::ui::tip("Select · V"))
+                .on_click(cx.listener(|s, _, _, cx| {
+                    s.tool = "select";
+                    cx.notify();
+                })),
+        );
+        let boundary_top = TOP as f32 + crate::theme::SPACE_4 + crate::theme::SPACE_2 + 34.;
+        card = card.child(
+            div()
+                .relative()
+                .child(
+                    self.strip_button(
+                        "tool-boundary",
+                        "tool-boundary",
+                        self.tool == "boundary",
+                        cx,
+                    )
+                    .tooltip(crate::ui::tip(format!(
+                        "Boundary · B · {}",
+                        match self.boundary_kind {
+                            "slide" => "Slide",
+                            "image" => "Image",
+                            _ => "Page",
+                        }
+                    )))
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        s.tool = "boundary";
+                        cx.notify();
+                    })),
+                )
+                .child(
+                    self.strip_flyout("tool-boundary-flyout", self.boundary_icon(), cx)
+                        .tooltip(crate::ui::tip(format!(
+                            "Boundary kind · {}",
+                            match self.boundary_kind {
+                                "slide" => "Slide",
+                                "image" => "Image",
+                                _ => "Page",
+                            }
+                        )))
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            s.tool_menu = Some(("boundary", boundary_top));
+                            cx.notify();
+                        })),
+                ),
+        );
+        let request_top = boundary_top + 34.;
+        card = card.child(
+            div()
+                .relative()
+                .child(
+                    self.strip_button("tool-request", "tool-request", self.tool == "request", cx)
+                        .tooltip(crate::ui::tip("Request · F"))
+                        .on_click(cx.listener(|s, _, _, cx| {
+                            s.tool = "request";
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    self.strip_flyout("tool-request-flyout", self.request_icon(), cx)
+                        .tooltip(crate::ui::tip(format!(
+                            "Request area shape · {}",
+                            match self.request_shape {
+                                "rect" => "Rectangle",
+                                "ellipse" => "Ellipse",
+                                "polygon" => "Polygon",
+                                "freehand" => "Freehand",
+                                _ => "Pick",
+                            }
+                        )))
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            s.tool_menu = Some(("request", request_top));
+                            cx.notify();
+                        })),
+                ),
+        );
+        card = card.child(
+            self.strip_button("tool-text", "tool-text", self.tool == "text", cx)
+                .tooltip(crate::ui::tip("Text · T"))
+                .on_click(cx.listener(|s, _, _, cx| {
+                    s.tool = "text";
+                    cx.notify();
+                })),
+        );
+        let shape_top = request_top + 34.;
+        card = card.child(
+            div()
+                .relative()
+                .child(
+                    self.strip_button(
+                        "tool-shape",
+                        Self::shape_icon(shape),
+                        matches!(self.tool, "rectangle" | "ellipse" | "line"),
+                        cx,
+                    )
+                    .tooltip(crate::ui::tip(format!(
+                        "{} · {}",
+                        match shape {
+                            "ellipse" => "Ellipse",
+                            "line" => "Line",
+                            _ => "Rectangle",
+                        },
+                        match shape {
+                            "ellipse" => "O",
+                            "line" => "L",
+                            _ => "R",
+                        }
+                    )))
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        s.tool = shape;
+                        s.cache
+                            .insert("remembered-shape".into(), json!(shape));
+                        cx.notify();
+                    })),
+                )
+                .child(
+                    div()
+                        .id("tool-shape-flyout")
+                        .absolute()
+                        .right(px(-3.))
+                        .bottom(px(-3.))
+                        .w(px(16.))
+                        .h(px(16.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_br(px(3.))
+                        .border_1()
+                        .border_color(t.border_soft)
+                        .bg(t.surface_raised)
+                        .cursor_pointer()
+                        .hover(move |d| d.bg(t.surface_muted))
+                        .child(icon("tool-caret", 8., t.muted))
+                        .tooltip(crate::ui::tip(format!(
+                            "Shape tools · {}",
+                            match shape {
+                                "ellipse" => "Ellipse",
+                                "line" => "Line",
+                                _ => "Rectangle",
+                            }
+                        )))
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            s.tool_menu = Some(("shape", shape_top));
+                            cx.notify();
+                        })),
+                ),
+        );
+        card = card.child(
+            self.strip_button("tool-image", "tool-image", false, cx)
+                .tooltip(crate::ui::tip("Image · Ctrl+Shift+I"))
+                .on_click(cx.listener(|s, _, _, cx| s.pick_image(cx))),
+        );
+        card = card.child(
+            self.strip_button("tool-insert", "insert", self.panel == Some("insert"), cx)
+                .tooltip(crate::ui::tip("Insert · Ctrl+I"))
+                .on_click(cx.listener(|s, _, _, cx| s.show_panel("insert", cx))),
+        );
+        for (tool, id, name, title) in [
+            ("pointer", "tool-pointer", "tool-pointer", "Pointer · P"),
+            ("note", "tool-note", "tool-note", "Note · N"),
+            ("pan", "tool-pan", "tool-pan", "Pan · H"),
+        ] {
+            card = card.child(
+                self.strip_button(id, name, self.tool == tool, cx)
+                    .tooltip(crate::ui::tip(title))
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        s.tool = tool;
+                        cx.notify();
+                    })),
+            );
+        }
+        card
+    }
+
+    /// The shape, boundary and request flyouts, anchored to their tool slot.
+    pub(super) fn render_tool_menu(&self, cx: &Context<Self>) -> Option<Stateful<Div>> {
+        let (kind, top) = self.tool_menu?;
+        let t = crate::theme::tokens(cx);
+        let mut popup = div()
+            .id("tool-menu")
+            .absolute()
+            .left(px(58.))
+            .top(px(top))
+            .w(px(190.))
+            .flex()
+            .flex_col()
+            .gap(px(1.))
+            .p(px(crate::theme::SPACE_2))
+            .border_1()
+            .border_color(t.border)
+            .rounded(px(crate::theme::RADIUS_LG))
+            .bg(t.surface_raised)
+            .shadow(t.shadow_2())
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+        let items: Vec<(&'static str, &'static str, bool)> = match kind {
+            "boundary" => vec![
+                ("page", "Page", self.boundary_kind == "page"),
+                ("slide", "Slide", self.boundary_kind == "slide"),
+                ("image", "Image", self.boundary_kind == "image"),
+            ],
+            "request" => vec![
+                ("pick", "Pick", self.request_shape == "pick"),
+                ("rect", "Rectangle", self.request_shape == "rect"),
+                ("ellipse", "Ellipse", self.request_shape == "ellipse"),
+                ("polygon", "Polygon", self.request_shape == "polygon"),
+                ("freehand", "Freehand", self.request_shape == "freehand"),
+            ],
+            _ => vec![
+                ("rectangle", "Rectangle", self.active_shape() == "rectangle"),
+                ("ellipse", "Ellipse", self.active_shape() == "ellipse"),
+                ("line", "Line", self.active_shape() == "line"),
+            ],
+        };
+        for (value, label, checked) in items {
+            let icon_name = match (kind, value) {
+                ("boundary", "page") => "canvas",
+                ("boundary", "slide") => "rectangle",
+                ("boundary", "image") => "image",
+                ("request", "pick") => "tool-pick",
+                ("request", "rect") => "tool-rect",
+                ("request", "ellipse") => "tool-ellipse",
+                ("request", "polygon") => "tool-polygon",
+                ("request", "freehand") => "tool-freehand",
+                ("shape", "ellipse") => "tool-ellipse",
+                ("shape", "line") => "tool-line",
+                _ => "tool-rect",
+            };
+            let row = div()
+                .id(SharedString::from(format!("tool-menu-{kind}-{value}")))
+                .h(px(crate::theme::CONTROL_MD))
+                .min_h(px(crate::theme::CONTROL_MD))
+                .w_full()
+                .flex()
+                .items_center()
+                .gap(px(crate::theme::SPACE_3))
+                .px(px(crate::theme::SPACE_2))
+                .rounded(px(crate::theme::RADIUS_SM))
+                .text_size(px(crate::theme::TEXT_SM))
+                .text_color(t.text)
+                .cursor_pointer()
+                .hover(move |d| d.bg(t.surface_muted))
+                .child(
+                    div()
+                        .w(px(14.))
+                        .flex_none()
+                        .flex()
+                        .justify_center()
+                        .child(if checked {
+                            icon("check", 14., t.accent).into_any_element()
+                        } else {
+                            div().w(px(14.)).h(px(14.)).into_any_element()
+                        }),
+                )
+                .child(icon(icon_name, 14., t.text))
+                .child(div().flex_1().min_w(px(0.)).truncate().child(label))
+                .on_click(cx.listener(move |s, _, _, cx| {
+                    match kind {
+                        "boundary" => {
+                            s.boundary_kind = match value {
+                                "slide" => "slide",
+                                "image" => "image",
+                                _ => "page",
+                            };
+                            s.tool = "boundary";
+                        }
+                        "request" => {
+                            s.request_shape = match value {
+                                "rect" => "rect",
+                                "ellipse" => "ellipse",
+                                "polygon" => "polygon",
+                                "freehand" => "freehand",
+                                _ => "pick",
+                            };
+                            s.tool = "request";
+                        }
+                        _ => {
+                            s.tool = match value {
+                                "ellipse" => "ellipse",
+                                "line" => "line",
+                                _ => "rectangle",
+                            };
+                            s.cache.insert("remembered-shape".into(), json!(value));
+                        }
+                    }
+                    s.tool_menu = None;
+                    cx.notify();
+                }));
+            popup = popup.child(row);
+        }
+        Some(
+            div()
+                .id("tool-menu-scrim")
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|s, _, _, cx| {
+                        s.tool_menu = None;
+                        cx.notify();
+                    }),
+                )
+                .child(popup),
+        )
+    }
+
+}
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mode = match self
@@ -685,6 +1114,7 @@ impl Render for AppView {
         };
         if gpui_component::Theme::global(cx).mode != mode {
             gpui_component::Theme::change(mode, Some(window), cx);
+            crate::theme::apply_fonts(cx);
         }
         self.dock_layout.dock_width = self.dock_layout.dock_width.clamp(
             200.,
@@ -735,7 +1165,7 @@ impl Render for AppView {
             .bg(chrome_color(0xf5f5f5, cx))
             .text_size(px(12.))
             .text_color(chrome_color(0x1e1e1e, cx))
-            .font_family("Liberation Sans")
+            .font_family(crate::theme::FONT_UI)
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
             .on_key_up(cx.listener(Self::key_up))
@@ -807,7 +1237,7 @@ impl Render for AppView {
                             .absolute()
                             .left(px((x - LEFT + size.x * z) as f32))
                             .top(px((y - TOP + size.y * z - 22.) as f32))
-                            .text_color(chrome_color(0x666666, cx))
+                            .text_color(crate::theme::tokens(cx).faint)
                             .id(SharedString::from(format!("boundary-label-{}", size.id)))
                             .cursor_pointer()
                             .child(format!("{} · {}", p.name, size.label))
@@ -1049,105 +1479,25 @@ impl Render for AppView {
             );
         }
         root = root.child(self.render_header(cx));
-        let mut tools = div()
-            .absolute()
-            .left_0()
-            .top(px(TOP as f32))
-            .bottom(px(24.))
-            .w(px(LEFT as f32))
-            .bg(chrome_color(0xf0f0f0, cx))
-            .border_r_1()
-            .border_color(chrome_color(0xd4d4d4, cx))
-            .flex()
-            .flex_col()
-            .items_center()
-            .gap_2()
-            .pt_3();
-        for (tool, label) in [
-            ("select", "V"),
-            ("boundary", "B"),
-            ("request", "F"),
-            ("text", "T"),
-            ("rectangle", "R"),
-            ("ellipse", "O"),
-            ("line", "L"),
-            ("pointer", "P"),
-            ("note", "N"),
-            ("image", "Img"),
-            ("insert", "+"),
-            ("pan", "H"),
-        ] {
-            tools = tools.child(
-                div()
-                    .id(tool)
-                    .w(px(32.))
-                    .h(px(32.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded_sm()
-                    .bg(chrome_color(
-                        if self.tool == tool {
-                            0xdbeefe
-                        } else {
-                            0xf0f0f0
-                        },
-                        cx,
-                    ))
-                    .cursor_pointer()
-                    .child(label)
-                    .on_click(cx.listener(move |s, _, _, cx| {
-                        if tool == "insert" {
-                            s.show_panel("insert", cx);
-                            return;
-                        }
-                        if tool == "image" {
-                            s.pick_image(cx);
-                            return;
-                        }
-                        s.tool = tool;
-                        cx.notify();
-                    })),
-            );
+        if !self.panels_hidden {
+            root = root.child(self.render_tool_strip(window, cx));
+            if let Some(menu) = self.render_tool_menu(cx) {
+                root = root.child(menu);
+            }
         }
-        tools = tools
-            .child(div().flex_1())
-            .child(self.button(
-                "toggle-dock",
-                "Panels",
-                |s, _, cx| {
-                    s.panels_hidden = !s.panels_hidden;
-                    cx.notify();
-                },
-                cx,
-            ))
-            .child(self.button(
-                "fit",
-                "Fit",
-                |s, w, cx| {
-                    s.fit(w);
-                    cx.notify();
-                },
-                cx,
-            ));
-        root = root.child(tools);
         if !self.panels_hidden {
             root = root.child(self.render_dock(window, cx));
         } else {
             root = root.child(
                 div()
                     .absolute()
-                    .right(px(12.))
-                    .top(px((TOP + 12.) as f32))
-                    .child(self.button(
-                        "restore-panels",
-                        "Show panels",
-                        |s, _, cx| {
-                            s.panels_hidden = false;
-                            cx.notify();
-                        },
-                        cx,
-                    )),
+                    .left(px(10.))
+                    .top(px((TOP + 10.) as f32))
+                    .child(
+                        crate::ui::button("restore-panels", "Show panels", cx)
+                            .shadow(crate::theme::tokens(cx).shadow_2())
+                            .tooltip(crate::ui::tip("Show panels")),
+                    ),
             );
         }
         if self.minimap {
@@ -1229,6 +1579,7 @@ mod responsive;
 mod rules;
 mod selection_edit;
 mod selection_items;
+mod start;
 mod state;
 mod style_guide;
 mod styles;
@@ -1238,21 +1589,22 @@ mod view;
 
 /// The neutral editor palette follows appearance; project artwork retains its own colours.
 fn chrome_color(light: u32, cx: &App) -> Rgba {
-    if !gpui_component::Theme::global(cx).is_dark() {
-        return rgb(light);
+    let t = crate::theme::tokens(cx);
+    match light {
+        0xffffff => t.surface,
+        0xf5f5f5 => t.background,
+        0xf0f0f0 => t.surface_muted,
+        0xe6e6e6 | 0xe0e0e0 | 0xe9e9e9 => t.surface_sunken,
+        0xd4d4d4 => t.border,
+        0xd9d9d9 => t.border_soft,
+        0xdbeefe => t.selected,
+        0x999999 | 0xb3b3b3 => t.faint,
+        0x666666 => t.muted,
+        0x1e1e1e | 0x222222 => t.text,
+        0x9a2424 => t.danger,
+        0xffeeee => t.danger_tint,
+        0x7a2fd6 => t.annotation,
+        _ => rgb(light),
     }
-    rgb(match light {
-        0xffffff => 0x242424,
-        0xf5f5f5 => 0x181818,
-        0xf0f0f0 => 0x303030,
-        0xe6e6e6 | 0xe0e0e0 | 0xe9e9e9 => 0x383838,
-        0xd4d4d4 => 0x484848,
-        0xdbeefe => 0x24465c,
-        0x999999 => 0xa0a0a0,
-        0x666666 => 0xb0b0b0,
-        0x1e1e1e | 0x222222 => 0xeeeeee,
-        0x9a2424 => 0xff9999,
-        0xffeeee => 0x482727,
-        _ => light,
-    })
 }
+

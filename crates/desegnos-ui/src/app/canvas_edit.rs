@@ -1094,7 +1094,7 @@ impl AppView {
                         .border_color(if focused {
                             rgb(0x0d99ff)
                         } else {
-                            rgb(0x7a2fd6)
+                            crate::theme::tokens(cx).annotation
                         })
                         .rounded(px(2.))
                         .track_focus(&handle)

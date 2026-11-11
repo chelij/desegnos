@@ -1,154 +1,5 @@
 use super::*;
 impl AppView {
-    pub(super) fn render_home(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        let mut body = div()
-            .size_full()
-            .relative()
-            .flex()
-            .flex_col()
-            .bg(chrome_color(0xf5f5f5, cx))
-            .text_color(chrome_color(0x1e1e1e, cx))
-            .text_size(px(13.))
-            .font_family("Liberation Sans")
-            .track_focus(&self.focus)
-            .on_key_down(cx.listener(Self::key))
-            .on_key_up(cx.listener(Self::key_up));
-        body = body.child(self.render_header(cx));
-        body = body.child(div().h(px(TOP as f32)).flex_none());
-        let mut content = div()
-            .id("home-content")
-            .flex_1()
-            .overflow_y_scroll()
-            .p_6()
-            .flex()
-            .flex_col()
-            .gap_6()
-            .child(
-                div()
-                    .text_size(px(24.))
-                    .font_weight(FontWeight::BOLD)
-                    .child("New project"),
-            );
-        let mut templates = div().flex().gap_4();
-        for (template, label) in [
-            (CanvasTemplate::Website, "Website"),
-            (CanvasTemplate::AppScreen, "App screen"),
-            (CanvasTemplate::SlideDeck, "Slide deck"),
-            (CanvasTemplate::SocialImage, "Social image"),
-        ] {
-            templates = templates.child(
-                div()
-                    .id(SharedString::from(format!("new-{label}")))
-                    .w(px(190.))
-                    .h(px(126.))
-                    .p_4()
-                    .bg(chrome_color(0xffffff, cx))
-                    .border_1()
-                    .border_color(chrome_color(0xd4d4d4, cx))
-                    .rounded_md()
-                    .flex()
-                    .items_end()
-                    .cursor_pointer()
-                    .hover(|d| d.border_color(rgb(0x0d99ff)))
-                    .child(label)
-                    .on_click(cx.listener(move |s, _, _, cx| s.new_project(template, cx))),
-            );
-        }
-        content = content.child(templates).child(self.button(
-            "new-blank",
-            "Blank canvas",
-            |s, _, cx| s.new_project(CanvasTemplate::Blank, cx),
-            cx,
-        ));
-        let recoveries = self.workspace["recoveries"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
-        for recovery in recoveries {
-            let id = recovery["projectId"].clone();
-            let discard_id = id.clone();
-            let name = recovery["name"].as_str().unwrap_or("Untitled").to_owned();
-            content = content.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .child(format!("Recover {name}"))
-                    .child(self.button(
-                        &format!("dismiss-recovery-{discard_id}"),
-                        "Discard",
-                        move |s, _, cx| {
-                            s.modal = Some(Modal::Confirm {
-                                title: "Discard this recovered draft?".into(),
-                                command: "dismiss_recovery".into(),
-                                args: json!({"projectId":discard_id}),
-                            });
-                            cx.notify();
-                        },
-                        cx,
-                    ))
-                    .child(self.button(
-                        &format!("recover-{id}"),
-                        "Recover",
-                        move |s, _, cx| s.invoke("recover_project", json!({"projectId":id}), cx),
-                        cx,
-                    )),
-            );
-        }
-        content = content.child(
-            div()
-                .text_size(px(18.))
-                .font_weight(FontWeight::BOLD)
-                .child("Recent projects"),
-        );
-        let recent = self
-            .cache
-            .get("get_recent_projects")
-            .and_then(|v| v["projects"].as_array())
-            .cloned()
-            .unwrap_or_default();
-        for project in recent {
-            let path = project["path"].clone();
-            let title = project["name"].as_str().unwrap_or("Untitled").to_owned();
-            let pinned = project["pinned"].as_bool().unwrap_or(false);
-            let pinpath = path.clone();
-            let forget_path = path.clone();
-            content = content.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .child(self.button(
-                        &format!("recent-{path}"),
-                        &title,
-                        move |s, _, cx| s.invoke("open_recent_project", json!({"path":path}), cx),
-                        cx,
-                    ))
-                    .child(self.button(
-                        &format!("forget-{forget_path}"),
-                        "Forget",
-                        move |s, _, cx| {
-                            s.invoke("forget_recent_project", json!({"path":forget_path}), cx)
-                        },
-                        cx,
-                    ))
-                    .child(self.button(
-                        &format!("pin-{pinpath}"),
-                        if pinned { "Unpin" } else { "Pin" },
-                        move |s, _, cx| {
-                            s.invoke(
-                                "set_recent_project_pin",
-                                json!({"path":pinpath,"pinned":!pinned}),
-                                cx,
-                            )
-                        },
-                        cx,
-                    )),
-            );
-        }
-        body = body.child(content);
-        self.render_overlay(body, window, cx)
-    }
     pub(super) fn render_overlay(
         &mut self,
         root: Div,
@@ -162,6 +13,16 @@ impl AppView {
         } else if let Some(panel) = self.panel {
             root = root.child(self.render_panel(panel, window, cx));
         }
+        // The native picker's blocker sits under our own dialogs so the dialogs stay usable.
+        if self.choosing_file() {
+            root = root.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .bg(rgba(0x00000022))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()),
+            );
+        }
         if let Some(modal) = self.modal.clone() {
             let mut dialog = div()
                 .w(px(520.))
@@ -173,7 +34,8 @@ impl AppView {
                 .bg(chrome_color(0xffffff, cx))
                 .border_1()
                 .border_color(chrome_color(0xd4d4d4, cx))
-                .rounded_md();
+                .rounded_md()
+                .shadow(crate::theme::tokens(cx).shadow_3());
             match modal {
                 Modal::Save => {
                     dialog = dialog
@@ -453,15 +315,6 @@ impl AppView {
                     .child(dialog),
             );
         }
-        if self.choosing_file() {
-            root = root.child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .bg(rgba(0x00000022))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()),
-            );
-        }
         root
     }
     fn error_action(&self) -> Option<NoticeAction> {
@@ -705,10 +558,15 @@ impl AppView {
         cx.notify();
     }
     fn notice_row(&self, notice: &Notice, cx: &Context<Self>) -> Stateful<Div> {
-        let (background, border) = match notice.variant {
-            NoticeVariant::Error => (0xffeeee, 0xd4d4d4),
-            NoticeVariant::Warning => (0xffffff, 0xd4d4d4),
-            NoticeVariant::Info => (0xdbeefe, 0xd4d4d4),
+        let t = crate::theme::tokens(cx);
+        let (background, border, text) = match notice.variant {
+            NoticeVariant::Error => (t.danger_tint, t.notice_error_border, t.danger),
+            NoticeVariant::Warning => (
+                t.warning_tint,
+                t.notice_warning_border,
+                t.warning,
+            ),
+            NoticeVariant::Info => (t.accent_tint, t.accent_mix_32, t.text),
         };
         let id = notice.id;
         let mut actions = div().flex().items_center().gap_2().flex_none();
@@ -842,16 +700,9 @@ impl AppView {
             .p_3()
             .rounded_md()
             .border_1()
-            .border_color(chrome_color(border, cx))
-            .bg(chrome_color(background, cx))
-            .text_color(chrome_color(
-                if matches!(notice.variant, NoticeVariant::Error) {
-                    0x9a2424
-                } else {
-                    0x1e1e1e
-                },
-                cx,
-            ))
+            .border_color(border)
+            .bg(background)
+            .text_color(text)
             .on_hover(cx.listener(|s, hovered, _, cx| {
                 if s.notice_hovered != *hovered {
                     s.notice_hovered = *hovered;
@@ -941,6 +792,7 @@ impl AppView {
                     .py_3()
                     .flex()
                     .items_center()
+                    .bg(crate::theme::tokens(cx).surface_header)
                     .child(match panel {
                         "ai" => "AI settings",
                         "style" => "Style guide",

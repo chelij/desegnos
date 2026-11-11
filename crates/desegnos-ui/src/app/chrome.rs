@@ -1,4 +1,9 @@
 use super::*;
+use crate::{
+    icons::icon,
+    theme,
+    ui,
+};
 
 impl AppView {
     pub(super) fn choosing_file(&self) -> bool {
@@ -74,182 +79,372 @@ impl AppView {
         self.invoke("prepare_export", json!({"projectId":project.id,"revision":project.revision,"preview":false,"destination":destination}), cx);
     }
 
-    pub(super) fn render_header(&self, cx: &Context<Self>) -> Div {
-        let on_start = self.home || self.workspace["project"].is_null();
-        let mut tabs = div()
-            .h(px(40.))
+    fn ai_connected(&self) -> bool {
+        self.cache
+            .get("ai")
+            .is_some_and(|ai| ai["credential"]["configured"] == true)
+    }
+
+    fn preview_available(&self) -> bool {
+        self.session
+            .project()
+            .pages
+            .iter()
+            .any(|page| page.output == desegnos_core::OutputType::Webpage)
+    }
+
+    fn generation_job(&self) -> Value {
+        self.cache.get("generation").cloned().unwrap_or(Value::Null)
+    }
+
+    fn generation_can_stop(&self) -> bool {
+        matches!(
+            self.generation_job()["status"].as_str(),
+            Some("prepared" | "generating" | "ready" | "applying")
+        ) || self.pending.iter().any(|p| {
+            matches!(
+                p.command.as_str(),
+                "prepare_generation" | "start_generation" | "retry_generation"
+            )
+        })
+    }
+
+    fn nothing_to_generate(&self) -> bool {
+        !(self.workspace["canGenerateFromBrief"] == true
+            || self
+                .session
+                .project()
+                .requests
+                .iter()
+                .any(|r| !r.text.trim().is_empty()))
+    }
+
+    fn toggle_panel(&mut self, panel: &'static str, cx: &mut Context<Self>) {
+        if self.panel == Some(panel) {
+            self.panel = None;
+            cx.notify();
+        } else {
+            if matches!(panel, "history" | "export") {
+                self.panels_hidden = false;
+            }
+            self.show_panel(panel, cx);
+        }
+    }
+
+    fn wordmark(&self, cx: &Context<Self>) -> Div {
+        let t = theme::tokens(cx);
+        let dark = gpui_component::Theme::global(cx).is_dark();
+        div()
+            .flex_none()
+            .px(px(theme::SPACE_1))
             .flex()
             .items_center()
-            .gap_1()
-            .px_2()
-            .border_b_1()
-            .border_color(chrome_color(0xe6e6e6, cx))
-            .child(self.button(
-                "home",
-                "desegnos",
-                |s, _, cx| {
-                    s.flush_properties(cx);
-                    s.hold_pan = false;
-                    s.hold_zoom = false;
-                    s.cache.remove("playing-preview");
-                    s.play = None;
-                    s.home = true;
-                    s.web = None;
-                    s.preview_url = None;
-                    cx.notify();
-                },
-                cx,
-            ));
-        for tab in self.workspace["openProjects"]
+            .child(
+                svg()
+                    .path(if dark {
+                        "icons/desegnos-wordmark-dark.svg"
+                    } else {
+                        "icons/desegnos-wordmark-light.svg"
+                    })
+                    .w(px(108.4))
+                    .h(px(22.))
+                    .text_color(t.text),
+            )
+    }
+
+    /// The single 44px app bar from `src/AppBar.tsx`.
+    pub(super) fn render_header(&self, cx: &Context<Self>) -> Div {
+        let t = theme::tokens(cx);
+        let on_start = self.home || self.workspace["project"].is_null();
+        let project_open = self.workspace["project"].is_object();
+        let open_projects = self.workspace["openProjects"]
             .as_array()
             .cloned()
-            .unwrap_or_default()
-        {
-            let id = tab["id"].as_str().unwrap_or_default().to_owned();
-            let switch = id.clone();
-            let label = format!(
-                "{}{}",
-                tab["name"].as_str().unwrap_or("Untitled"),
-                if tab["dirty"] == true { " •" } else { "" }
-            );
-            tabs = tabs.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .rounded_sm()
-                    .bg(chrome_color(
-                        if tab["active"] == true {
-                            0xe9e9e9
-                        } else {
-                            0xffffff
-                        },
-                        cx,
-                    ))
-                    .child(self.button(
-                        &format!("tab-{id}"),
-                        &label,
-                        move |s, _, cx| {
-                            s.flush_properties(cx);
-                            s.home = false;
-                            s.invoke("switch_project", json!({"projectId":switch}), cx);
-                        },
-                        cx,
-                    ))
-                    .child(self.button(
-                        &format!("close-tab-{id}"),
-                        "×",
-                        move |s, _, cx| s.close_tab(id.clone(), cx),
-                        cx,
-                    )),
-            );
-        }
-        tabs = tabs.child(self.button(
-            "add-project",
-            "+",
-            |s, _, cx| {
-                s.home = true;
-                cx.notify();
-            },
-            cx,
-        ));
-        let dark = gpui_component::Theme::global(cx).is_dark();
-        let mut commands = div()
-            .h(px(44.))
-            .flex()
-            .items_center()
-            .px_2()
-            .gap_1()
-            .child(self.button("menu", "Menu", |s, _, cx| s.show_panel("menu", cx), cx));
-        if on_start {
-            commands = commands.child(div().flex_1()).child(self.button(
-                "theme-toggle",
-                if dark { "Light mode" } else { "Dark mode" },
-                move |s, _, cx| {
-                    s.invoke(
-                        "set_editor_theme",
-                        json!({"value":if dark {"light"} else {"dark"}}),
-                        cx,
-                    )
-                },
-                cx,
-            ));
-            if self.workspace["project"].is_object() {
-                commands = commands.child(self.button(
-                    "home-import",
-                    "Import",
-                    |s, _, cx| s.show_panel("import", cx),
-                    cx,
-                ));
-            }
-        } else {
-            commands = commands
-                .child(self.button("save", "Save", |s, _, cx| s.save(cx), cx))
-                .child(self.button(
-                    "undo",
-                    "Undo",
-                    |s, _, cx| s.undo(cx),
-                    cx,
-                ))
-                .child(self.button(
-                    "redo",
-                    "Redo",
-                    |s, _, cx| s.redo(cx),
-                    cx,
-                ))
-                .child(self.button(
-                    "history",
-                    "History",
-                    |s, _, cx| s.show_panel("history", cx),
-                    cx,
-                ))
-                .child(div().flex_1())
-                .child(self.button("ai-settings", "AI", |s, _, cx| s.show_panel("ai", cx), cx))
-                .child(self.button(
-                    "generation",
-                    "Generate",
-                    |s, _, cx| s.prepare_generation(cx),
-                    cx,
-                ))
-                .child(self.button(
-                    "export",
-                    "Export",
-                    |s, _, cx| s.show_panel("export", cx),
-                    cx,
-                ))
-                .child(self.button(
-                    "play",
-                    if self.play.is_some() || self.cache.contains_key("playing-preview") {
-                        "Stop"
-                    } else {
-                        "Play"
-                    },
-                    |s, w, cx| s.toggle_play(w, cx),
-                    cx,
-                ))
-                .child(self.button(
-                    "preview",
-                    if self.preview_open() {
-                        "Close preview"
-                    } else {
-                        "Preview"
-                    },
-                    |s, w, cx| s.preview(w, cx),
-                    cx,
-                ));
-        }
-        div()
+            .unwrap_or_default();
+        let mut bar = div()
             .absolute()
             .top_0()
             .left_0()
             .w_full()
-            .h(px(TOP as f32))
-            .bg(chrome_color(0xffffff, cx))
-            .border_b_1()
-            .border_color(chrome_color(0xd4d4d4, cx))
+            .h(px(theme::APP_BAR_HEIGHT))
             .flex()
-            .flex_col()
-            .child(tabs)
-            .child(commands)
+            .items_center()
+            .gap(px(theme::SPACE_5))
+            .px(px(theme::SPACE_5))
+            .overflow_hidden()
+            .bg(t.surface)
+            .border_b_1()
+            .border_color(t.border_soft)
+            .font_family(theme::FONT_UI)
+            .text_size(px(theme::TEXT_SM))
+            .text_color(t.text)
+            .child(self.wordmark(cx));
+        if !open_projects.is_empty() {
+            let mut tabs = div()
+                .id("project-tabs")
+                .flex()
+                .items_center()
+                .gap(px(2.))
+                .flex_1()
+                .min_w(px(0.))
+                .overflow_x_scroll();
+            for (index, tab) in open_projects.iter().enumerate() {
+                let id = tab["id"].as_str().unwrap_or_default().to_owned();
+                let name = tab["name"].as_str().unwrap_or("Untitled").to_owned();
+                let active = tab["active"] == true;
+                let dirty = tab["dirty"] == true;
+                let group = SharedString::from(format!("project-tab-{id}"));
+                let switch = id.clone();
+                let close = id.clone();
+                let mut row = div()
+                    .id(SharedString::from(format!("tab-{id}")))
+                    .group(group.clone())
+                    .h(px(theme::CONTROL_MD))
+                    .flex_none()
+                    .min_w(px(0.))
+                    .flex()
+                    .items_center()
+                    .rounded(px(theme::RADIUS_SM))
+                    .border_1()
+                    .border_color(if active { t.border } else { rgba(0x00000000) })
+                    .bg(if active { t.surface_raised } else { rgba(0x00000000) })
+                    .hover(move |d| {
+                        d.bg(if active {
+                            t.surface_raised
+                        } else {
+                            t.surface_muted
+                        })
+                    })
+                    .active(move |d| d.bg(t.surface_sunken));
+                let mut label = div()
+                    .id(SharedString::from(format!("tab-name-{id}")))
+                    .h_full()
+                    .min_w(px(0.))
+                    .max_w(px(180.))
+                    .flex()
+                    .items_center()
+                    .gap(px(theme::SPACE_2))
+                    .pl(px(theme::SPACE_3))
+                    .pr(px(theme::SPACE_2))
+                    .cursor_pointer()
+                    .child(
+                        div()
+                            .w(px(8.))
+                            .h(px(8.))
+                            .flex_none()
+                            .rounded_full()
+                            .bg(theme::project_colour(index)),
+                    )
+                    .child(
+                        div()
+                            .min_w(px(0.))
+                            .truncate()
+                            .child(name.clone()),
+                    );
+                if dirty {
+                    label = label.child(
+                        div()
+                            .w(px(6.))
+                            .h(px(6.))
+                            .flex_none()
+                            .rounded_full()
+                            .bg(t.accent),
+                    );
+                }
+                row = row
+                    .child(label.on_click(cx.listener(move |s, _, _, cx| {
+                        s.flush_properties(cx);
+                        s.home = false;
+                        s.invoke("switch_project", json!({"projectId":switch}), cx);
+                    })))
+                    .child(
+                        ui::icon_button_sm(
+                            SharedString::from(format!("close-tab-{id}")),
+                            "close",
+                            cx,
+                        )
+                        .group_hover(group, |d| d.opacity(1.))
+                        .opacity(if active { 1. } else { 0.65 })
+                        .on_click(cx.listener(move |s, _, _, cx| s.close_tab(close.clone(), cx))),
+                    );
+                tabs = tabs.child(row);
+            }
+            bar = bar.child(tabs);
+        }
+        let menu = ui::button("bar-menu", "Menu", cx)
+            .child(icon("chevron-down", 12., t.muted))
+            .tooltip(ui::tip("Editor menu"));
+        let menu = if self.panel == Some("menu") {
+            ui::active(menu, cx)
+        } else {
+            menu
+        };
+        bar = bar.child(menu.on_click(cx.listener(|s, _, _, cx| s.toggle_panel("menu", cx))));
+        let mut actions = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(theme::SPACE_1))
+            .ml_auto();
+        let dark = gpui_component::Theme::global(cx).is_dark();
+        if on_start || !project_open {
+            actions = actions.child(
+                ui::tinted_icon_button(
+                    "bar-theme",
+                    if dark { "sun" } else { "moon" },
+                    t.muted,
+                    cx,
+                )
+                    .tooltip(ui::tip(if dark { "Light mode" } else { "Dark mode" }))
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        s.invoke(
+                            "set_editor_theme",
+                            json!({"value":if dark {"light"} else {"dark"}}),
+                            cx,
+                        );
+                    })),
+            );
+        }
+        let ai_connected = self.ai_connected();
+        if project_open {
+            let import = ui::labeled_icon("bar-import", "folder", "Import", cx);
+            let import = if self.panel == Some("import") {
+                ui::active(import, cx)
+            } else {
+                import
+            };
+            actions = actions.child(
+                import
+                    .tooltip(ui::tip("Import"))
+                    .on_click(cx.listener(|s, _, _, cx| s.toggle_panel("import", cx))),
+            );
+        }
+        if !on_start && project_open {
+            let can_undo = self.workspace["canUndo"] == true && !self.native_busy;
+            let can_redo = self.workspace["canRedo"] == true && !self.native_busy;
+            let undo = ui::icon_button("bar-undo", "undo", cx).tooltip(ui::tip("Undo"));
+            let undo = if can_undo { undo } else { ui::disabled(undo) };
+            let undo = if can_undo {
+                undo.on_click(cx.listener(|s, _, _, cx| s.undo(cx)))
+            } else {
+                undo
+            };
+            let redo = ui::icon_button("bar-redo", "redo", cx).tooltip(ui::tip("Redo"));
+            let redo = if can_redo { redo } else { ui::disabled(redo) };
+            let redo = if can_redo {
+                redo.on_click(cx.listener(|s, _, _, cx| s.redo(cx)))
+            } else {
+                redo
+            };
+            let history = ui::icon_button("bar-history", "history", cx)
+                .tooltip(ui::tip("History and alternatives"));
+            let history = if self.panel == Some("history") {
+                ui::active(history, cx)
+            } else {
+                history
+            };
+            actions = actions
+                .child(undo)
+                .child(redo)
+                .child(history.on_click(
+                    cx.listener(|s, _, _, cx| s.toggle_panel("history", cx)),
+                ));
+            let playing = self.play.is_some() || self.cache.contains_key("playing-preview");
+            let play = ui::labeled_icon(
+                "bar-play",
+                if playing { "stop" } else { "play" },
+                if playing { "Stop" } else { "Play" },
+                cx,
+            )
+            .tooltip(ui::tip(if playing { "Stop Play" } else { "Play" }));
+            let play = if playing {
+                ui::active(play, cx)
+            } else {
+                play
+            };
+            actions = actions
+                .child(play.on_click(cx.listener(|s, _, w, cx| s.toggle_play(w, cx))));
+        }
+        if !on_start && project_open && self.preview_available() {
+            let preview = ui::labeled_icon("bar-preview", "monitor", "Preview", cx)
+                .tooltip(ui::tip("Preview export"));
+            let preview = if self.preview_open() {
+                ui::active(preview, cx)
+            } else {
+                preview
+            };
+            actions = actions
+                .child(preview.on_click(cx.listener(|s, _, w, cx| s.preview(w, cx))));
+        }
+        if !on_start && project_open {
+            let export = ui::labeled_icon("bar-export", "download", "Export", cx)
+                .tooltip(ui::tip("Export"));
+            let export = if self.panel == Some("export") {
+                ui::active(export, cx)
+            } else {
+                export
+            };
+            actions =
+                actions.child(export.on_click(cx.listener(|s, _, _, cx| s.show_panel("export", cx))));
+        }
+        if !ai_connected {
+            actions = actions.child(
+                ui::ghost_button("bar-connect-ai", "Connect AI", cx)
+                    .px(px(theme::SPACE_6))
+                    .tooltip(ui::tip("Connect AI to generate"))
+                    .on_click(cx.listener(|s, _, _, cx| s.show_panel("ai", cx))),
+            );
+        }
+        let job = self.generation_job();
+        if (!job.is_null() || self.working())
+            && self.panel != Some("generation")
+            && !on_start
+            && project_open
+        {
+            actions = actions.child(
+                ui::icon_button("bar-ai-log", "note", cx)
+                    .tooltip(ui::tip("AI conversation"))
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        s.show_panel("generation", cx)
+                    })),
+            );
+        }
+        if !on_start && project_open {
+            if self.generation_can_stop() {
+                let stop = ui::button("bar-stop", "Stop", cx)
+                    .tooltip(ui::tip("Stop generation (Esc)"));
+                actions = actions.child(stop.on_click(cx.listener(|s, _, _, cx| {
+                    let id = s.generation_job()["jobId"].clone();
+                    if id.is_null() {
+                        s.panel = None;
+                        cx.notify();
+                    } else {
+                        s.invoke("cancel_generation", json!({"jobId":id}), cx);
+                    }
+                })));
+            } else {
+                let disabled = self.nothing_to_generate() || self.working();
+                let tooltip = if self.nothing_to_generate() {
+                    "Describe at least one request first."
+                } else if self.working() {
+                    "Wait for the current generation to finish."
+                } else if !ai_connected {
+                    "Connect AI to generate"
+                } else {
+                    "Generate the described changes"
+                };
+                let generate = ui::primary_button("bar-generate", "Generate", cx)
+                    .tooltip(ui::tip(tooltip));
+                actions = actions.child(if disabled {
+                    ui::disabled(generate)
+                } else if !ai_connected {
+                    generate.on_click(cx.listener(|s, _, _, cx| s.show_panel("ai", cx)))
+                } else {
+                    generate.on_click(cx.listener(|s, _, _, cx| s.prepare_generation(cx)))
+                });
+            }
+        }
+        bar.child(actions)
     }
 
     pub(super) fn menu_entries(&self) -> Vec<MenuEntry> {

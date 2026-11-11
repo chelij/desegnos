@@ -238,7 +238,7 @@ fn project_kind(project: &Project) -> (&'static str, OutputType, BoundaryKind, (
     }
 }
 
-fn next_boundary_name(project: &Project, prefix: &str) -> String {
+pub(super) fn next_boundary_name(project: &Project, prefix: &str) -> String {
     let numbers = project
         .pages
         .iter()
@@ -249,7 +249,7 @@ fn next_boundary_name(project: &Project, prefix: &str) -> String {
     format!("{prefix} {}", numbers + 1)
 }
 
-fn suggested_page_path(name: &str, paths: &[String]) -> String {
+pub(super) fn suggested_page_path(name: &str, paths: &[String]) -> String {
     const RESERVED: [&str; 20] = [
         "assets", "src", "node_modules", "con", "prn", "aux", "nul", "com1", "com2", "com3",
         "com4", "com5", "com6", "com7", "com8", "com9", "lpt1", "lpt2", "lpt3", "lpt4",
@@ -1500,7 +1500,7 @@ impl AppView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_color(chrome_color(0x7a2fd6, cx))
+                    .text_color(crate::theme::tokens(cx).annotation)
                     .child("</>"),
             );
         }
