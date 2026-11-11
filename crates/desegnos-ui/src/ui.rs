@@ -304,11 +304,13 @@ pub fn prefixed_icon_field(
     row
 }
 
-/// `.dock-section-head`: an 18px row holding a muted 11px title and an 18px chevron toggle.
+/// `.dock-section-head`: an 18px row holding a muted 11px title, an optional '+' add
+/// button and an 18px chevron toggle.
 pub fn section_header(
     id: impl Into<SharedString>,
     title: impl Into<SharedString>,
     open: bool,
+    add: Option<Stateful<Div>>,
     cx: &App,
 ) -> Stateful<Div> {
     let t = tokens(cx);
@@ -317,7 +319,7 @@ pub fn section_header(
     } else {
         icon("chevron-right", 12., t.muted)
     };
-    div()
+    let mut head = div()
         .id(id.into())
         .w_full()
         .min_h(px(18.))
@@ -334,19 +336,45 @@ pub fn section_header(
                 .font_weight(WEIGHT_MEDIUM)
                 .text_color(t.muted)
                 .child(title.into()),
-        )
-        .child(
-            div()
-                .w(px(18.))
-                .h(px(18.))
-                .flex_none()
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(2.))
-                .hover(move |d| d.bg(t.surface_muted))
-                .child(chevron),
-        )
+        );
+    if let Some(add) = add {
+        head = head.child(add);
+    }
+    head.child(
+        div()
+            .w(px(18.))
+            .h(px(18.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(2.))
+            .hover(move |d| d.bg(t.surface_muted))
+            .child(chevron),
+    )
+}
+
+/// `.dock-section-add`: the 18px '+' beside a section title that opens its add row.
+pub fn section_add_button(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    expanded: bool,
+    cx: &App,
+) -> Stateful<Div> {
+    let t = tokens(cx);
+    div()
+        .id(id.into())
+        .w(px(18.))
+        .h(px(18.))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(2.))
+        .cursor_pointer()
+        .hover(move |d| d.bg(t.surface_muted))
+        .tooltip(tip(label))
+        .child(icon("plus", 12., if expanded { t.text } else { t.muted }))
 }
 
 /// A `button.icon-button.sm` as the dock panel headers use it: a bordered 24px square.

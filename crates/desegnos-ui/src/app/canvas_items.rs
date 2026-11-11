@@ -589,6 +589,24 @@ impl AppView {
         ))
     }
 
+    /// React keeps the Sizes add row closed until its header '+' is pressed.
+    fn size_add_open(&self) -> bool {
+        self.cache
+            .get("boundary-size-add")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    }
+
+    fn set_size_add(&mut self, open: bool, cx: &mut Context<Self>) {
+        self.cache.insert("boundary-size-add".into(), json!(open));
+        cx.notify();
+    }
+
+    fn toggle_size_add(&mut self, cx: &mut Context<Self>) {
+        let open = !self.size_add_open();
+        self.set_size_add(open, cx);
+    }
+
     fn add_page_size(
         &mut self,
         page_id: Uuid,
@@ -1108,69 +1126,105 @@ impl AppView {
             })));
         }
         sizes = sizes.child(presets);
-        let width_key = format!("custom-size-width-{size_id}");
-        let height_key = format!("custom-size-height-{size_id}");
-        let width_state = self
-            .fields
-            .state(&width_key, "1280", FieldMode::Single, window, cx);
-        let height_state = self
-            .fields
-            .state(&height_key, "800", FieldMode::Single, window, cx);
-        let whole = |text: &str| {
-            text.trim()
-                .parse::<u32>()
-                .ok()
-                .is_some_and(|value| (1..=desegnos_core::limits::MAX_VIEWPORT_SIDE).contains(&value))
-        };
-        let custom_valid =
-            whole(&self.fields.value(&width_key, cx)) && whole(&self.fields.value(&height_key, cx));
-        let mut custom = div()
-            .w_full()
-            .grid()
-            .grid_cols(3)
-            .gap(px(crate::theme::SPACE_2))
-            .child(crate::ui::prefixed_field(
-                SharedString::from(format!("field-{width_key}")),
-                "W",
-                Some("px"),
-                &width_state,
-                cx,
-            ))
-            .child(crate::ui::prefixed_field(
-                SharedString::from(format!("field-{height_key}")),
-                "H",
-                Some("px"),
-                &height_state,
-                cx,
-            ));
-        let add = crate::ui::dock_action("boundary-add-custom-size", "Add", cx);
-        custom = custom.child(if custom_valid {
-            add.on_click(cx.listener(move |s, _, _, cx| {
-                let (Some(width), Some(height)) = (
-                    s.fields.value(&width_key, cx).trim().parse::<u32>().ok(),
-                    s.fields
-                        .value(&height_key, cx)
-                        .trim()
-                        .parse::<u32>()
-                        .ok(),
-                ) else {
-                    s.error = Some("Enter whole pixel dimensions.".into());
-                    cx.notify();
-                    return;
-                };
-                s.add_page_size(
-                    page_id,
-                    desegnos_core::size_label(width).to_owned(),
-                    width,
-                    height,
-                    cx,
+        // React keeps the add row behind the header '+': pressing it reveals the preset buttons
+        // and the custom size fields together.
+        let adding = self.size_add_open();
+        if adding {
+            let mut add_presets = div()
+                .w_full()
+                .flex()
+                .items_center()
+                .gap(px(crate::theme::SPACE_2));
+            for preset in [
+                desegnos_core::SizePreset::Phone,
+                desegnos_core::SizePreset::Tablet,
+                desegnos_core::SizePreset::Desktop,
+            ] {
+                let (label, width, height) = preset.dimensions(0, 0);
+                add_presets = add_presets.child(
+                    crate::ui::dock_action(
+                        SharedString::from(format!("boundary-add-size-{label}")),
+                        format!("Add {label}"),
+                        cx,
+                    )
+                    .tooltip(crate::ui::tip(format!("{width} × {height}")))
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        s.add_page_size(page_id, label.clone(), width, height, cx);
+                        s.set_size_add(false, cx);
+                    })),
                 );
-            }))
-        } else {
-            crate::ui::disabled(add)
-        });
-        sizes = sizes.child(custom);
-        body = body.child(self.property_section("boundary-sizes", "Sizes", sizes, cx));
+            }
+            sizes = sizes.child(add_presets);
+            let width_key = format!("custom-size-width-{size_id}");
+            let height_key = format!("custom-size-height-{size_id}");
+            let width_state = self
+                .fields
+                .state(&width_key, "1280", FieldMode::Single, window, cx);
+            let height_state = self
+                .fields
+                .state(&height_key, "800", FieldMode::Single, window, cx);
+            let whole = |text: &str| {
+                text.trim().parse::<u32>().ok().is_some_and(|value| {
+                    (1..=desegnos_core::limits::MAX_VIEWPORT_SIDE).contains(&value)
+                })
+            };
+            let custom_valid = whole(&self.fields.value(&width_key, cx))
+                && whole(&self.fields.value(&height_key, cx));
+            let mut custom = div()
+                .w_full()
+                .grid()
+                .grid_cols(3)
+                .gap(px(crate::theme::SPACE_2))
+                .child(crate::ui::prefixed_field(
+                    SharedString::from(format!("field-{width_key}")),
+                    "W",
+                    Some("px"),
+                    &width_state,
+                    cx,
+                ))
+                .child(crate::ui::prefixed_field(
+                    SharedString::from(format!("field-{height_key}")),
+                    "H",
+                    Some("px"),
+                    &height_state,
+                    cx,
+                ));
+            let add = crate::ui::dock_action("boundary-add-custom-size", "Add", cx)
+                .tooltip(crate::ui::tip("Add custom size"));
+            custom = custom.child(if custom_valid {
+                add.on_click(cx.listener(move |s, _, _, cx| {
+                    let (Some(width), Some(height)) = (
+                        s.fields.value(&width_key, cx).trim().parse::<u32>().ok(),
+                        s.fields.value(&height_key, cx).trim().parse::<u32>().ok(),
+                    ) else {
+                        s.error = Some("Enter whole pixel dimensions.".into());
+                        cx.notify();
+                        return;
+                    };
+                    s.add_page_size(
+                        page_id,
+                        desegnos_core::size_label(width).to_owned(),
+                        width,
+                        height,
+                        cx,
+                    );
+                }))
+            } else {
+                crate::ui::disabled(add)
+            });
+            sizes = sizes.child(custom);
+        }
+        body = body.child(self.property_section_add(
+            "boundary-sizes",
+            "Sizes",
+            property_fields::SectionAdd {
+                label: "Add a linked size",
+                expanded: adding,
+                action: Self::toggle_size_add,
+            },
+            sizes,
+            cx,
+        ));
 
         body = body.child(div().w_full().flex().child(
             crate::ui::dock_action(
