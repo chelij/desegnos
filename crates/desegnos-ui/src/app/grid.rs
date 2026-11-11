@@ -295,6 +295,7 @@ impl AppView {
 
     pub(super) fn render_grid(&self) -> impl IntoElement {
         let camera = self.camera;
+        let cache = self.grid_image.clone();
         let (gx, gy, ox, oy) = self.grid_axes(
             self.selected
                 .map(|(_, _, s)| s)
@@ -307,42 +308,139 @@ impl AppView {
                 if !visible {
                     return;
                 }
-                let dot_colour = crate::theme::tokens(cx).canvas_dot;
-                let (width, height) = (f64::from(bounds.size.width), f64::from(bounds.size.height));
                 let [x, y, z] = camera;
-                let (mut columns, mut rows) = (Vec::new(), Vec::new());
-                for (axis, spacing, origin, offset, extent) in [
-                    (&mut columns, gx, ox, x - LEFT, width),
-                    (&mut rows, gy, oy, y - TOP, height),
-                ] {
-                    let step = spacing * z;
-                    if step < 4. {
-                        continue;
-                    }
-                    let mut position = (offset + origin * z).rem_euclid(step);
-                    while position <= extent {
-                        axis.push(position as f32);
-                        position += step;
-                    }
+                let (step_x, step_y) = (gx * z, gy * z);
+                // Dots closer together than 4px are noise.
+                if step_x < 4. || step_y < 4. {
+                    return;
                 }
-                // `radial-gradient(circle at 1px 1px, var(--canvas-dot) 1px, transparent 1.5px)`:
-                // a 1px-radius dot on every intersection.
-                const RADIUS: f32 = 1.;
-                for &column in &columns {
-                    for &row in &rows {
-                        let dot = Bounds::new(
-                            point(
-                                bounds.origin.x + px(column - RADIUS),
-                                bounds.origin.y + px(row - RADIUS),
-                            ),
-                            size(px(RADIUS * 2.), px(RADIUS * 2.)),
-                        );
-                        window.paint_quad(gpui::fill(dot, dot_colour).corner_radii(px(RADIUS)));
+                let scale = window.scale_factor();
+                let factor = f64::from(scale);
+                let colour = crate::theme::tokens(cx).canvas_dot;
+                let (width, height) = (f64::from(bounds.size.width), f64::from(bounds.size.height));
+                let key = GridKey {
+                    step_x: (step_x * factor) as f32,
+                    step_y: (step_y * factor) as f32,
+                    width: (width * factor).ceil() as u32,
+                    height: (height * factor).ceil() as u32,
+                    colour: [
+                        (colour.r * 255.).round() as u8,
+                        (colour.g * 255.).round() as u8,
+                        (colour.b * 255.).round() as u8,
+                        (colour.a * 255.).round() as u8,
+                    ],
+                    scale,
+                };
+                let mut cached = cache.borrow_mut();
+                if cached.as_ref().map(|grid| &grid.key) != Some(&key) {
+                    if let Some(old) = cached.take() {
+                        let _ = window.drop_image(old.image);
                     }
+                    *cached = Some(GridImage::new(key));
                 }
+                let Some(grid) = cached.as_ref() else {
+                    return;
+                };
+                let bitmap = grid.image.size(0);
+                let image = grid.image.clone();
+                drop(cached);
+                // The bitmap holds one grid step more than the canvas on every side, so
+                // shifting it back by that step plus the pan phase keeps every edge covered.
+                let phase_x = (x - LEFT + ox * z).rem_euclid(step_x);
+                let phase_y = (y - TOP + oy * z).rem_euclid(step_y);
+                let target = Bounds::new(
+                    point(
+                        bounds.origin.x + px((phase_x - step_x) as f32),
+                        bounds.origin.y + px((phase_y - step_y) as f32),
+                    ),
+                    size(
+                        px(bitmap.width.0 as f32 / scale),
+                        px(bitmap.height.0 as f32 / scale),
+                    ),
+                );
+                window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                    let _ = window.paint_image(target, Corners::default(), image, 0, false);
+                });
             },
         )
         .absolute()
         .size_full()
+    }
+}
+
+/// The dot grid's bitmap, with the values it was rasterised for.
+pub(super) struct GridImage {
+    key: GridKey,
+    image: Arc<gpui::RenderImage>,
+}
+
+impl GridImage {
+    fn new(key: GridKey) -> Self {
+        let frame = key.rasterise();
+        Self {
+            image: Arc::new(gpui::RenderImage::new([frame])),
+            key,
+        }
+    }
+}
+
+/// What changes the grid's pixels: the canvas' size and scale, so the bitmap is exactly the
+/// area it covers, the step each axis is drawn at, and the dot's colour.
+#[derive(PartialEq)]
+struct GridKey {
+    step_x: f32,
+    step_y: f32,
+    width: u32,
+    height: u32,
+    colour: [u8; 4],
+    scale: f32,
+}
+
+impl GridKey {
+    /// The pattern as an RGBA bitmap, one grid step larger than the canvas on each side so
+    /// the pan phase can shift it without uncovering an edge. `RenderImage` reads BGRA, so
+    /// the red and blue channels swap on the way in.
+    fn rasterise(&self) -> image::Frame {
+        // `radial-gradient(circle at 1px 1px, var(--canvas-dot) 1px, transparent 1.5px)`:
+        // a dot solid out to a 1px radius, fading to nothing at 1.5px, in logical pixels.
+        const RADIUS: f32 = 1.;
+        const FADE: f32 = 1.5;
+        let [r, g, b, a] = self.colour;
+        let reach = (FADE * self.scale).ceil() as i32;
+        let (step_x, step_y) = (self.step_x.max(1.), self.step_y.max(1.));
+        let (width, height) = (
+            self.width as i32 + step_x.ceil() as i32 + reach + 2,
+            self.height as i32 + step_y.ceil() as i32 + reach + 2,
+        );
+        // One dot's coverage depends only on the offset from its centre, so it is built
+        // once per colour and scale and stamped onto the bitmap at every intersection.
+        let span = (2 * reach + 1) as usize;
+        let mut dot = Vec::with_capacity(span * span);
+        for index in 0..span * span {
+            let (dx, dy) = ((index % span) as i32 - reach, (index / span) as i32 - reach);
+            let distance = (dx as f32).hypot(dy as f32) / self.scale;
+            let coverage = ((FADE - distance) / (FADE - RADIUS)).clamp(0., 1.);
+            dot.push([b, g, r, (f32::from(a) * coverage).round() as u8]);
+        }
+        let mut bitmap = image::RgbaImage::new(width as u32, height as u32);
+        let mut y = 0.;
+        while y < height as f32 {
+            let mut x = 0.;
+            while x < width as f32 {
+                let (cx, cy) = (x.round() as i32, y.round() as i32);
+                for (index, pixel) in dot.iter().enumerate() {
+                    let (ax, ay) = (
+                        cx + (index % span) as i32 - reach,
+                        cy + (index / span) as i32 - reach,
+                    );
+                    if pixel[3] > 0 && ax >= 0 && ay >= 0 && ax < width && ay < height {
+                        bitmap.put_pixel(ax as u32, ay as u32, image::Rgba(*pixel));
+                    }
+                }
+                x += step_x;
+            }
+            y += step_y;
+        }
+        image::Frame::new(bitmap)
     }
 }
