@@ -121,20 +121,32 @@ impl AppView {
             cx.notify();
             return;
         }
-        let mut targets = self
-            .selection()
-            .iter()
-            .map(|h| RequestTarget::Element {
-                page: h.page,
-                size: Some(h.size),
-                id: h.element.id,
-            })
-            .collect::<Vec<_>>();
-        if let Some(covered) = self
+        let existing = self
             .cache
-            .get("request-targets")
+            .get("editing-request")
             .cloned()
-            .and_then(|v| serde_json::from_value::<Vec<RequestTarget>>(v).ok())
+            .and_then(|v| serde_json::from_value::<PendingRequest>(v).ok());
+        // An open draft is exactly what its outlines show, so it decides the scope: the targets a
+        // shift-click added must survive the queue even when the cache is behind.
+        let draft = self.request_draft.clone().filter(|_| existing.is_none());
+        let mut targets = match &draft {
+            Some(draft) => draft.targets.clone(),
+            None => self
+                .selection()
+                .iter()
+                .map(|h| RequestTarget::Element {
+                    page: h.page,
+                    size: Some(h.size),
+                    id: h.element.id,
+                })
+                .collect::<Vec<_>>(),
+        };
+        if targets.is_empty()
+            && let Some(covered) = self
+                .cache
+                .get("request-targets")
+                .cloned()
+                .and_then(|v| serde_json::from_value::<Vec<RequestTarget>>(v).ok())
         {
             targets = covered;
         }
@@ -146,27 +158,26 @@ impl AppView {
                 size: Some(size),
             });
         }
+        let area = match &draft {
+            Some(draft) => draft.area.clone(),
+            None => self
+                .cache
+                .get("request-area")
+                .cloned()
+                .and_then(|v| serde_json::from_value(v).ok()),
+        };
         let attachments = self
             .cache
             .get("request-attachments")
             .cloned()
             .and_then(|v| serde_json::from_value(v).ok())
             .unwrap_or_default();
-        let existing = self
-            .cache
-            .get("editing-request")
-            .cloned()
-            .and_then(|v| serde_json::from_value::<PendingRequest>(v).ok());
         let request = PendingRequest {
             id: existing.as_ref().map(|r| r.id).unwrap_or_else(Uuid::new_v4),
             text: text.clone(),
             attachments,
             targets,
-            area: self
-                .cache
-                .get("request-area")
-                .cloned()
-                .and_then(|v| serde_json::from_value(v).ok()),
+            area,
             requested_at: existing
                 .as_ref()
                 .map(|r| r.requested_at.clone())
@@ -222,9 +233,12 @@ impl AppView {
             return;
         }
         self.request_draft = Some(RequestDraft {
-            targets,
+            targets: targets.clone(),
             area: None,
         });
+        // Queueing reads the cache, so the draft's own scope is kept there from the start.
+        self.cache.insert("request-targets".into(), json!(targets));
+        self.cache.remove("request-area");
         self.fields.reset("request-draft");
         cx.notify();
     }
@@ -236,25 +250,43 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(draft) = self.request_draft.as_mut() else {
-            return;
-        };
-        match draft.targets.iter().position(|existing| *existing == target) {
+        let mut targets = self
+            .request_draft
+            .as_ref()
+            .map(|draft| draft.targets.clone())
+            .unwrap_or_default();
+        // A shift-click with no draft open starts one on that target, as the reference does.
+        let opened = self.request_draft.is_none();
+        let area = self
+            .request_draft
+            .as_ref()
+            .and_then(|draft| draft.area.clone());
+        match targets.iter().position(|existing| *existing == target) {
             Some(index) => {
-                draft.targets.remove(index);
+                targets.remove(index);
             }
-            None => draft.targets.push(target),
+            None => targets.push(target),
         }
-        let targets = draft.targets.clone();
-        if targets.is_empty() {
+        if targets.is_empty() && area.is_none() {
             // The last target went: the draft has nothing left to ask about.
             self.request_draft = None;
             self.cache.remove("request-targets");
+            self.cache.remove("request-area");
             self.fields.reset("request-draft");
             window.focus(&self.focus);
             cx.notify();
             return;
         }
+        if opened {
+            // A fresh draft asks about new work, never about a request opened for editing.
+            self.cache.remove("editing-request");
+            self.cache.remove("request-area");
+            self.fields.reset("request-draft");
+        }
+        self.request_draft = Some(RequestDraft {
+            targets: targets.clone(),
+            area,
+        });
         self.cache.insert("request-targets".into(), json!(targets));
         // Queueing reads this cache, and the field keeps the text the user already typed.
         if self.fields.contains("request-draft") {
