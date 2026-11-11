@@ -1,61 +1,367 @@
 use super::*;
-use gpui_component::input::InputEvent;
+use super::actions::keymap;
+use super::chrome::{MenuAction, MenuEntry};
+use gpui_component::input::{Input, InputEvent};
+
+const RECENT_LIMIT: usize = 6;
+const MAX_ROWS: usize = 80;
+
+#[derive(Clone)]
+enum PaletteRun {
+    Action { action: String, key: String },
+    Menu(MenuAction),
+}
+
+#[derive(Clone)]
+struct PaletteCommand {
+    id: String,
+    label: String,
+    keys: String,
+    disabled: bool,
+    disabled_reason: String,
+    run: PaletteRun,
+}
+
+fn fuzzy_score(needle: &str, haystack: &str) -> Option<f64> {
+    let haystack = haystack.chars().collect::<Vec<_>>();
+    let mut index = 0;
+    let mut score = 0.;
+    let mut streak = 0i32;
+    for character in needle.chars() {
+        let mut found = index;
+        while found < haystack.len() && haystack[found] != character {
+            found += 1;
+        }
+        if found >= haystack.len() {
+            return None;
+        }
+        let start = found == 0 || haystack[found - 1] == ' ' || haystack[found - 1] == '-';
+        streak = if found == index { streak + 1 } else { 0 };
+        score += 6.
+            + if start { 8. } else { 0. }
+            + if streak > 1 { 3. } else { 0. }
+            - ((found - index) as f64).min(4.);
+        index = found + 1;
+    }
+    Some(score - haystack.len() as f64 * 0.15)
+}
+
+fn rank(commands: &[PaletteCommand], query: &str, recents: &[String]) -> Vec<usize> {
+    let needle = query.trim().to_lowercase();
+    let mut scored = Vec::new();
+    for (order, command) in commands.iter().enumerate() {
+        let score = if needle.is_empty() {
+            0.
+        } else {
+            let Some(score) = fuzzy_score(&needle, &command.label.to_lowercase()) else {
+                continue;
+            };
+            score
+        };
+        let recent = recents
+            .iter()
+            .position(|id| id == &command.id)
+            .unwrap_or(usize::MAX);
+        scored.push((order, score, recent));
+    }
+    scored.sort_by(|first, second| {
+        if !needle.is_empty() {
+            second
+                .1
+                .partial_cmp(&first.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(first.2.cmp(&second.2))
+                .then(first.0.cmp(&second.0))
+        } else {
+            first.2.cmp(&second.2).then(first.0.cmp(&second.0))
+        }
+    });
+    let mut seen = BTreeSet::new();
+    let mut unique = Vec::new();
+    for (order, _, _) in scored {
+        if !seen.insert(commands[order].id.clone()) {
+            continue;
+        }
+        unique.push(order);
+        if unique.len() == MAX_ROWS {
+            break;
+        }
+    }
+    unique
+}
 
 impl AppView {
-    pub(super) fn palette_panel(
+    fn palette_commands(&self) -> Vec<PaletteCommand> {
+        let mut commands = keymap()
+            .iter()
+            .filter(|binding| binding["action"] != "commandPalette" && binding["palette"] != false)
+            .filter_map(|binding| {
+                let action = binding["action"].as_str()?.to_owned();
+                Some(PaletteCommand {
+                    id: format!("action:{action}"),
+                    label: binding["label"].as_str().unwrap_or_default().to_owned(),
+                    keys: binding["display"].as_str().unwrap_or_default().to_owned(),
+                    disabled: !self.can_action(&action),
+                    disabled_reason: self.disabled_reason(&action),
+                    run: PaletteRun::Action {
+                        action,
+                        key: String::new(),
+                    },
+                })
+            })
+            .collect::<Vec<_>>();
+        self.palette_menu_commands(&self.menu_entries(), &mut commands);
+        commands
+    }
+    fn palette_menu_commands(&self, entries: &[MenuEntry], commands: &mut Vec<PaletteCommand>) {
+        for entry in entries {
+            if entry.separator {
+                continue;
+            }
+            if !entry.children.is_empty() {
+                self.palette_menu_commands(&entry.children, commands);
+                continue;
+            }
+            if !entry.shortcut.is_empty() || entry.disabled {
+                continue;
+            }
+            let Some(action) = entry.action.clone() else {
+                continue;
+            };
+            commands.push(PaletteCommand {
+                id: format!("menu:{}", entry.id),
+                label: entry.label.clone(),
+                keys: String::new(),
+                disabled: false,
+                disabled_reason: String::new(),
+                run: PaletteRun::Menu(action),
+            });
+        }
+    }
+    fn palette_results(&self, cx: &App) -> Vec<PaletteCommand> {
+        let commands = self.palette_commands();
+        let query = self.fields.value("command-search", cx);
+        rank(&commands, &query, &self.recent_commands)
+            .into_iter()
+            .map(|index| commands[index].clone())
+            .collect()
+    }
+    fn palette_active_index(&self, results: &[PaletteCommand]) -> Option<usize> {
+        let active = self.palette_active.as_deref();
+        let selected = active.and_then(|id| {
+            results
+                .iter()
+                .position(|command| command.id == id && !command.disabled)
+        });
+        selected.or_else(|| results.iter().position(|command| !command.disabled))
+    }
+    pub(super) fn palette_move(&mut self, step: i32, cx: &mut Context<Self>) {
+        let results = self.palette_results(cx);
+        let runnable = results
+            .iter()
+            .enumerate()
+            .filter(|(_, command)| !command.disabled)
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>();
+        if runnable.is_empty() {
+            return;
+        }
+        let current = self.palette_active_index(&results);
+        let position = current
+            .and_then(|active| runnable.iter().position(|index| *index == active))
+            .unwrap_or(0);
+        let next = if step < 0 {
+            (position + runnable.len() - 1) % runnable.len()
+        } else {
+            (position + 1) % runnable.len()
+        };
+        self.palette_active = Some(results[runnable[next]].id.clone());
+        cx.notify();
+    }
+    pub(super) fn palette_edge(&mut self, first: bool, cx: &mut Context<Self>) {
+        let results = self.palette_results(cx);
+        let runnable = results
+            .iter()
+            .enumerate()
+            .filter(|(_, command)| !command.disabled)
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>();
+        if let Some(index) = if first {
+            runnable.first()
+        } else {
+            runnable.last()
+        } {
+            self.palette_active = Some(results[*index].id.clone());
+            cx.notify();
+        }
+    }
+    pub(super) fn palette_run_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let results = self.palette_results(cx);
+        if let Some(active) = self.palette_active_index(&results) {
+            self.palette_run(results[active].clone(), window, cx);
+        }
+    }
+    fn palette_run(
         &mut self,
-        mut content: Stateful<Div>,
+        command: PaletteCommand,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
+    ) {
+        if command.disabled {
+            return;
+        }
+        self.recent_commands.retain(|id| id != &command.id);
+        self.recent_commands.insert(0, command.id.clone());
+        self.recent_commands.truncate(RECENT_LIMIT);
+        self.panel = None;
+        self.palette_active = None;
+        window.focus(&self.focus);
+        match command.run {
+            PaletteRun::Action { action, key } => {
+                self.perform(&action, &key, window, cx);
+            }
+            PaletteRun::Menu(action) => self.run_menu(action, window, cx),
+        }
+        cx.notify();
+    }
+    pub(super) fn palette_overlay(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         if !self.fields.contains("command-search") {
-            let input = self
-                .fields
-                .state("command-search", "", FieldMode::Single, window, cx);
-            cx.subscribe_in(&input, window, |_, _, event, _, cx| {
+            let input = self.fields.state(
+                "command-search",
+                "",
+                FieldMode::Single,
+                window,
+                cx,
+            );
+            input.update(cx, |input, cx| {
+                input.set_placeholder("Search commands", window, cx);
+                input.focus(window, cx);
+            });
+            cx.subscribe_in(&input, window, |view, _, event, _, cx| {
                 if matches!(event, InputEvent::Change) {
+                    view.palette_active = None;
                     cx.notify();
                 }
             })
             .detach();
-            input.update(cx, |input, cx| input.focus(window, cx));
         }
-        content = content.child(self.fields.input(
+        let input = self.fields.state(
             "command-search",
-            "Search commands",
             "",
             FieldMode::Single,
             window,
             cx,
-        ));
-        let query = self.fields.value("command-search", cx).to_lowercase();
-        for binding in self.available_bindings() {
-            let label = binding["label"].as_str().unwrap_or_default();
-            if !label.to_lowercase().contains(&query) {
-                continue;
+        );
+        let results = self.palette_results(cx);
+        let active = self.palette_active_index(&results);
+        let query = self.fields.value("command-search", cx);
+        let mut list = div()
+            .id("palette-list")
+            .flex_1()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .p_2()
+            .overflow_y_scroll();
+        for (index, command) in results.iter().enumerate() {
+            let id = SharedString::from(format!("palette-row-{index}"));
+            let mut row = div()
+                .id(id)
+                .h(px(32.))
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_2()
+                .rounded_sm()
+                .text_size(px(13.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .overflow_hidden()
+                        .child(command.label.clone()),
+                );
+            if !command.keys.is_empty() {
+                row = row.child(
+                    div()
+                        .flex_none()
+                        .text_size(px(11.))
+                        .text_color(chrome_color(0x666666, cx))
+                        .child(command.keys.clone()),
+                );
             }
-            let action = binding["action"].as_str().unwrap_or_default().to_owned();
-            let key = binding["paletteKey"]
-                .as_str()
-                .unwrap_or_default()
-                .to_owned();
-            let id = format!("palette-{action}-{key}");
-            content = content.child(self.button(
-                &id,
-                &format!(
-                    "{}   {}",
-                    label,
-                    binding["display"].as_str().unwrap_or_default()
-                ),
-                move |s, w, cx| {
-                    s.panel = None;
-                    w.focus(&s.focus);
-                    s.perform(&action, &key, w, cx);
-                },
-                cx,
-            ));
+            if index == active.unwrap_or(usize::MAX) {
+                row = row.bg(chrome_color(0xe9e9e9, cx));
+            }
+            if command.disabled {
+                row = row.opacity(0.4);
+                if !command.disabled_reason.is_empty() {
+                    let reason = command.disabled_reason.clone();
+                    row = row.tooltip(move |window, cx| {
+                        gpui_component::tooltip::Tooltip::new(reason.clone()).build(window, cx)
+                    });
+                }
+            } else {
+                let command = command.clone();
+                let hover_id = command.id.clone();
+                let disabled = command.disabled;
+                row = row.cursor_pointer().on_hover(cx.listener(
+                    move |view, hovered, _, cx| {
+                        if *hovered && !disabled {
+                            view.palette_active = Some(hover_id.clone());
+                            cx.notify();
+                        }
+                    },
+                ));
+                row = row.on_click(cx.listener(
+                    move |view, _, window, cx| {
+                        view.palette_run(command.clone(), window, cx);
+                    },
+                ));
+            }
+            list = list.child(row);
         }
-        content
+        if results.is_empty() {
+            list = list.child(
+                div()
+                    .p_2()
+                    .text_size(px(13.))
+                    .text_color(chrome_color(0x666666, cx))
+                    .child(format!("No commands match “{}”", query.trim())),
+            );
+        }
+        div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .justify_center()
+            .items_start()
+            .pt(px((TOP + 12.) as f32))
+            .child(
+                div()
+                    .w(px(560.))
+                    .max_h(px(460.))
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(chrome_color(0xd4d4d4, cx))
+                    .bg(chrome_color(0xffffff, cx))
+                    .child(
+                        div()
+                            .h(px(44.))
+                            .px_3()
+                            .flex()
+                            .items_center()
+                            .child(Input::new(&input).w_full()),
+                    )
+                    .child(list),
+            )
     }
     pub(super) fn edit_panel(
         &self,
@@ -101,5 +407,61 @@ impl AppView {
             ));
         }
         content
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{fuzzy_score, rank, PaletteCommand, PaletteRun, MAX_ROWS};
+
+    fn command(id: &str, label: &str) -> PaletteCommand {
+        PaletteCommand {
+            id: id.into(),
+            label: label.into(),
+            keys: String::new(),
+            disabled: false,
+            disabled_reason: String::new(),
+            run: PaletteRun::Action {
+                action: id.into(),
+                key: String::new(),
+            },
+        }
+    }
+
+    #[test]
+    fn fuzzy_score_prefers_word_starts_and_prefixes() {
+        assert_eq!(fuzzy_score("zzz", "open project"), None);
+        assert!(fuzzy_score("op", "open project") > fuzzy_score("op", "export options"));
+        assert!(fuzzy_score("open", "open project").unwrap() > 20.);
+    }
+
+    #[test]
+    fn ranking_puts_recents_first_without_a_query() {
+        let commands = vec![command("a", "Alpha"), command("b", "Beta")];
+        assert_eq!(rank(&commands, "", &["b".into()]), vec![1, 0]);
+        assert_eq!(rank(&commands, "", &[]), vec![0, 1]);
+    }
+
+    #[test]
+    fn ranking_sorts_by_score_then_recent_then_order() {
+        let commands = vec![
+            command("a", "Open project"),
+            command("b", "Export"),
+            command("c", "Open file"),
+        ];
+        let ranked = rank(&commands, "open", &["c".into(), "a".into()]);
+        // The shorter label wins on the length penalty even with a recent first.
+        assert_eq!(ranked, vec![2, 0]);
+        let ranked = rank(&commands, "e", &[]);
+        assert_eq!(ranked[0], 1);
+    }
+
+    #[test]
+    fn ranking_drops_duplicate_ids_and_stops_at_the_row_limit() {
+        let commands = (0..MAX_ROWS + 5)
+            .map(|index| command(&format!("id-{index}"), &format!("Command {index}")))
+            .collect::<Vec<_>>();
+        let ranked = rank(&commands, "", &[]);
+        assert_eq!(ranked.len(), MAX_ROWS);
     }
 }

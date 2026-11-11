@@ -3,6 +3,7 @@ impl AppView {
     pub(super) fn render_home(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let mut body = div()
             .size_full()
+            .relative()
             .flex()
             .flex_col()
             .bg(chrome_color(0xf5f5f5, cx))
@@ -12,52 +13,8 @@ impl AppView {
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
             .on_key_up(cx.listener(Self::key_up));
-        body = body.child(
-            div()
-                .h(px(56.))
-                .px_6()
-                .bg(chrome_color(0xffffff, cx))
-                .border_b_1()
-                .border_color(chrome_color(0xe6e6e6, cx))
-                .flex()
-                .items_center()
-                .gap_4()
-                .child(
-                    div()
-                        .text_size(px(20.))
-                        .font_weight(FontWeight::BOLD)
-                        .child("desegnos"),
-                )
-                .child(div().flex_1())
-                .child(self.button(
-                    "home-ai",
-                    "AI settings",
-                    |s, _, cx| {
-                        s.panel = Some("ai");
-                        cx.notify();
-                    },
-                    cx,
-                ))
-                .child(self.button(
-                    "home-settings",
-                    "Settings",
-                    |s, _, cx| s.show_panel("settings", cx),
-                    cx,
-                ))
-                .child(self.button("home-open", "Open project…", |s, w, cx| s.open(w, cx), cx)),
-        );
-        if self.workspace["project"].is_object() {
-            body = body.child(self.button(
-                "back-to-canvas",
-                "Back to canvas",
-                |s, w, cx| {
-                    s.home = false;
-                    w.focus(&s.focus);
-                    cx.notify();
-                },
-                cx,
-            ));
-        }
+        body = body.child(self.render_header(cx));
+        body = body.child(div().h(px(TOP as f32)).flex_none());
         let mut content = div()
             .id("home-content")
             .flex_1()
@@ -199,29 +156,10 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> Div {
         let mut root = root;
-        if let Some(error) = &self.error {
-            root = root.child(
-                div()
-                    .absolute()
-                    .bottom(px(28.))
-                    .left(px(60.))
-                    .right(px(280.))
-                    .p_3()
-                    .bg(chrome_color(0xffeeee, cx))
-                    .text_color(chrome_color(0x9a2424, cx))
-                    .child(error.clone())
-                    .child(self.button(
-                        "dismiss-error",
-                        "Dismiss",
-                        |s, _, cx| {
-                            s.error = None;
-                            cx.notify();
-                        },
-                        cx,
-                    )),
-            );
-        }
-        if let Some(panel) = self.panel {
+        root = root.child(self.render_notices(cx));
+        if self.panel == Some("palette") {
+            root = root.child(self.palette_overlay(window, cx));
+        } else if let Some(panel) = self.panel {
             root = root.child(self.render_panel(panel, window, cx));
         }
         if let Some(modal) = self.modal.clone() {
@@ -488,6 +426,457 @@ impl AppView {
         }
         root
     }
+    fn error_action(&self) -> Option<NoticeAction> {
+        let (message, kind) = self.error_kind.as_ref()?;
+        if self.error.as_deref() != Some(message.as_str()) {
+            return None;
+        }
+        match kind.as_str() {
+            "aiSettings" => Some(NoticeAction {
+                label: "AI settings".into(),
+                kind: NoticeActionKind::AiSettings,
+                disabled: false,
+            }),
+            "saveLocation" => Some(NoticeAction {
+                label: "Choose another location".into(),
+                kind: NoticeActionKind::ChooseLocation,
+                disabled: self.native_busy || !self.pending.is_empty(),
+            }),
+            _ => None,
+        }
+    }
+    fn notice_list(&self) -> Vec<Notice> {
+        let mut notices = self.notices.clone();
+        if let Some(error) = &self.error {
+            notices.push(Notice {
+                id: u64::MAX - 4,
+                variant: NoticeVariant::Error,
+                title: None,
+                message: error.clone(),
+                action: self.error_action(),
+                secondary: None,
+                undo: false,
+                show_dismiss: true,
+                priority: false,
+                details: None,
+                created: self.error_at,
+            });
+        }
+        if let Some(failure) = &self.open_failure {
+            notices.push(Notice {
+                id: u64::MAX - 3,
+                variant: NoticeVariant::Warning,
+                title: Some("Couldn't open your browser".into()),
+                message: failure.message.clone(),
+                action: Some(NoticeAction {
+                    label: "Copy link".into(),
+                    kind: NoticeActionKind::CopyLink(failure.url.clone()),
+                    disabled: false,
+                }),
+                secondary: None,
+                undo: false,
+                show_dismiss: true,
+                priority: false,
+                details: None,
+                created: Instant::now(),
+            });
+        }
+        if let Some(failure) = &self.crash_failure {
+            notices.push(Notice {
+                id: u64::MAX - 2,
+                variant: NoticeVariant::Warning,
+                title: Some("Couldn't open your browser".into()),
+                message: failure.url.clone(),
+                action: Some(NoticeAction {
+                    label: "Copy link".into(),
+                    kind: NoticeActionKind::CopyLink(failure.url.clone()),
+                    disabled: false,
+                }),
+                secondary: None,
+                undo: false,
+                show_dismiss: true,
+                priority: false,
+                details: None,
+                created: Instant::now(),
+            });
+        }
+        let crash = self
+            .cache
+            .get("pending_crash_report")
+            .cloned()
+            .unwrap_or_default();
+        if crash.is_object() {
+            notices.push(Notice {
+                id: u64::MAX - 1,
+                variant: NoticeVariant::Info,
+                title: None,
+                message: "Desegnos closed unexpectedly last time.".into(),
+                action: Some(NoticeAction {
+                    label: "Report on GitHub".into(),
+                    kind: NoticeActionKind::ReportCrash,
+                    disabled: false,
+                }),
+                secondary: Some(NoticeAction {
+                    label: "Dismiss".into(),
+                    kind: NoticeActionKind::DismissCrash,
+                    disabled: false,
+                }),
+                undo: false,
+                show_dismiss: false,
+                priority: false,
+                details: Some((
+                    "What's included".into(),
+                    crash["body"].as_str().unwrap_or_default().to_owned(),
+                )),
+                created: Instant::now(),
+            });
+        }
+        if let Some(recovery) = self.workspace["recoveryError"].as_str()
+            && !self
+                .dismissed_recovery
+                .contains(&format!("error:{recovery}"))
+        {
+            notices.push(Notice {
+                id: u64::MAX,
+                variant: NoticeVariant::Error,
+                title: None,
+                message: recovery.to_owned(),
+                action: None,
+                secondary: None,
+                undo: false,
+                show_dismiss: true,
+                priority: false,
+                details: None,
+                created: self.recovery_at,
+            });
+        }
+        notices
+    }
+    pub(super) fn prune_notices(&mut self, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        let mut changed = false;
+        match &self.error {
+            Some(message) if self.error_seen.as_deref() != Some(message.as_str()) => {
+                self.error_seen = Some(message.clone());
+                self.error_at = now;
+            }
+            None => {
+                self.error_seen = None;
+            }
+            _ => {}
+        }
+        if self.error.is_some()
+            && !self.notice_hovered
+            && self.error_action().is_none()
+            && self.error_at.elapsed() > Duration::from_secs(10)
+        {
+            self.error = None;
+            self.error_seen = None;
+            self.error_kind = None;
+            changed = true;
+        }
+        let recovery = self.workspace["recoveryError"].as_str().map(str::to_owned);
+        match &recovery {
+            Some(message) if self.recovery_seen.as_deref() != Some(message.as_str()) => {
+                self.recovery_seen = Some(message.clone());
+                self.recovery_at = now;
+            }
+            None => {
+                self.recovery_seen = None;
+            }
+            _ => {}
+        }
+        if let Some(message) = recovery
+            && !self.notice_hovered
+            && self.recovery_at.elapsed() > Duration::from_secs(10)
+            && !self
+                .dismissed_recovery
+                .contains(&format!("error:{message}"))
+        {
+            self.dismissed_recovery.insert(format!("error:{message}"));
+            changed = true;
+        }
+        let before = self.notices.len();
+        if !self.notice_hovered {
+            self.notices
+                .retain(|notice| notice.created.elapsed() < Duration::from_secs(4));
+        }
+        if self.notices.len() != before {
+            changed = true;
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+    pub(super) fn set_notice(&mut self, message: &str, undo: bool, cx: &mut Context<Self>) {
+        self.next_notice += 1;
+        let id = self.next_notice;
+        self.notices.retain(|notice| notice.message != message);
+        self.notices.push(Notice {
+            id,
+            variant: NoticeVariant::Info,
+            title: None,
+            message: message.into(),
+            action: None,
+            secondary: None,
+            undo,
+            show_dismiss: false,
+            priority: false,
+            details: None,
+            created: Instant::now(),
+        });
+        cx.notify();
+    }
+    fn dismiss_notice(&mut self, id: u64) {
+        self.notices.retain(|notice| notice.id != id);
+    }
+    fn run_notice_action(
+        &mut self,
+        id: u64,
+        action: NoticeActionKind,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            NoticeActionKind::AiSettings => {
+                self.error = None;
+                self.error_seen = None;
+                self.error_kind = None;
+                self.panel = Some("ai");
+            }
+            NoticeActionKind::ChooseLocation => {
+                self.error = None;
+                self.error_seen = None;
+                self.error_kind = None;
+                self.save_as(cx);
+            }
+            NoticeActionKind::CopyLink(url) => {
+                self.cache.insert("copy-link".into(), json!(true));
+                self.invoke("copy_text", json!({"text":url}), cx);
+            }
+            NoticeActionKind::ReportCrash => {
+                self.invoke("open_crash_report", json!({}), cx);
+            }
+            NoticeActionKind::DismissCrash => {
+                self.invoke("dismiss_crash_report", json!({}), cx);
+            }
+            NoticeActionKind::Undo => {
+                self.dismiss_notice(id);
+                self.invoke("undo_project", json!({}), cx);
+            }
+        }
+        cx.notify();
+    }
+    fn notice_row(&self, notice: &Notice, cx: &Context<Self>) -> Stateful<Div> {
+        let (background, border) = match notice.variant {
+            NoticeVariant::Error => (0xffeeee, 0xd4d4d4),
+            NoticeVariant::Warning => (0xffffff, 0xd4d4d4),
+            NoticeVariant::Info => (0xdbeefe, 0xd4d4d4),
+        };
+        let id = notice.id;
+        let mut actions = div().flex().items_center().gap_2().flex_none();
+        if notice.undo {
+            let action = NoticeActionKind::Undo;
+            actions = actions.child(
+                Button::new(SharedString::from(format!("notice-undo-{id}")))
+                    .label("Undo")
+                    .small()
+                    .primary()
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        s.run_notice_action(id, action.clone(), cx)
+                    })),
+            );
+        }
+        if let Some(action) = &notice.action {
+            let kind = action.kind.clone();
+            actions = actions.child(
+                Button::new(SharedString::from(format!("notice-action-{id}")))
+                    .label(action.label.clone())
+                    .small()
+                    .primary()
+                    .disabled(action.disabled)
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        s.run_notice_action(id, kind.clone(), cx)
+                    })),
+            );
+        }
+        if let Some(action) = &notice.secondary {
+            let kind = action.kind.clone();
+            actions = actions.child(
+                Button::new(SharedString::from(format!("notice-secondary-{id}")))
+                    .label(action.label.clone())
+                    .small()
+                    .disabled(action.disabled)
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        s.run_notice_action(id, kind.clone(), cx)
+                    })),
+            );
+        }
+        if notice.show_dismiss && !notice.toast() {
+            actions = actions.child(
+                Button::new(SharedString::from(format!("notice-dismiss-{id}")))
+                    .label("×")
+                    .small()
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        s.dismiss_notice(id);
+                        if id == u64::MAX - 4 {
+                            s.error = None;
+                            s.error_seen = None;
+                            s.error_kind = None;
+                        }
+                        if id == u64::MAX - 3 {
+                            s.open_failure = None;
+                        }
+                        if id == u64::MAX - 2 {
+                            s.crash_failure = None;
+                        }
+                        if id == u64::MAX {
+                            if let Some(message) = s.workspace["recoveryError"].as_str() {
+                                s.dismissed_recovery
+                                    .insert(format!("error:{message}"));
+                            }
+                        }
+                        cx.notify();
+                    })),
+            );
+        }
+        let mut copy = div()
+            .flex_1()
+            .min_w(px(0.))
+            .flex()
+            .flex_col()
+            .gap_1();
+        if let Some(title) = &notice.title {
+            copy = copy.child(
+                div()
+                    .font_weight(FontWeight::BOLD)
+                    .child(title.clone()),
+            );
+        }
+        copy = copy.child(div().child(notice.message.clone()));
+        let mut column = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(copy)
+                    .child(actions),
+            );
+        if let Some((summary, body)) = &notice.details {
+            column = column.child(
+                div()
+                    .id(SharedString::from(format!("notice-details-{id}")))
+                    .cursor_pointer()
+                    .text_size(px(12.))
+                    .child(format!(
+                        "{} {}",
+                        if self.crash_details { "▾" } else { "▸" },
+                        summary
+                    ))
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        s.crash_details = !s.crash_details;
+                        cx.notify();
+                    })),
+            );
+            if self.crash_details {
+                column = column.child(
+                    div()
+                        .id(SharedString::from(format!("notice-details-body-{id}")))
+                        .max_h(px(180.))
+                        .overflow_y_scroll()
+                        .p_2()
+                        .rounded_sm()
+                        .bg(chrome_color(0xf5f5f5, cx))
+                        .text_size(px(11.))
+                        .child(body.clone()),
+                );
+            }
+        }
+        div()
+            .id(SharedString::from(format!("notice-{id}")))
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .rounded_md()
+            .border_1()
+            .border_color(chrome_color(border, cx))
+            .bg(chrome_color(background, cx))
+            .text_color(chrome_color(
+                if matches!(notice.variant, NoticeVariant::Error) {
+                    0x9a2424
+                } else {
+                    0x1e1e1e
+                },
+                cx,
+            ))
+            .on_hover(cx.listener(|s, hovered, _, cx| {
+                if s.notice_hovered != *hovered {
+                    s.notice_hovered = *hovered;
+                    cx.notify();
+                }
+            }))
+            .child(column)
+    }
+    fn render_notices(&self, cx: &Context<Self>) -> Div {
+        let notices = self.notice_list();
+        let top = notices
+            .iter()
+            .filter(|notice| !notice.toast())
+            .max_by_key(|notice| notice.rank())
+            .cloned();
+        if let Some(notice) = top {
+            return div()
+                .absolute()
+                .top(px((TOP + 8.) as f32))
+                .left_0()
+                .w_full()
+                .px_3()
+                .flex()
+                .justify_center()
+                .child(
+                    div()
+                        .w_full()
+                        .max_w(px(760.))
+                        .child(self.notice_row(&notice, cx)),
+                );
+        }
+        let mut toasts = notices
+            .iter()
+            .filter(|notice| notice.toast())
+            .cloned()
+            .collect::<Vec<_>>();
+        if toasts.len() > 3 {
+            toasts.drain(..toasts.len() - 3);
+        }
+        toasts.reverse();
+        if toasts.is_empty() {
+            return div();
+        }
+        let mut stack = div()
+            .absolute()
+            .bottom(px(32.))
+            .left_0()
+            .w_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap_2();
+        for notice in toasts {
+            stack = stack.child(
+                div()
+                    .w_full()
+                    .max_w(px(480.))
+                    .child(self.notice_row(&notice, cx)),
+            );
+        }
+        stack
+    }
     fn render_panel(
         &mut self,
         panel: &'static str,
@@ -590,9 +979,8 @@ impl AppView {
             "styles" => content = self.styles_panel(content, window, cx),
             "grid" => content = self.grid_panel(content, window, cx),
             "rules" => content = self.rules_panel(content, window, cx),
-            "palette" => content = self.palette_panel(content, window, cx),
             "edit" => content = self.edit_panel(content, cx),
-            "menu" => content = self.menu_panel(content, cx),
+            "menu" => content = self.menu_panel(content, window, cx),
             "history" => content = self.history_panel(content, window, cx),
             "settings" => content = self.settings_panel(content, window, cx),
             "project" => content = self.project_panel(content, window, cx),
