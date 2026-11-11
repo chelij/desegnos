@@ -1,10 +1,31 @@
 use super::*;
+use crate::theme::{RADIUS_XS, SPACE_1, SPACE_3, TEXT_XS, WEIGHT_MEDIUM, tokens};
 use desegnos_core::{RequestShape, RequestTarget};
 
 fn outline(shape: &RequestShape, camera: [f64; 3]) -> Option<gpui::Path<Pixels>> {
+    let path = PathBuilder::stroke(px(1.)).dash_array(&[px(5.), px(3.)]);
+    trace(shape, camera, path).build().ok()
+}
+
+/// The request's outline geometry, in screen pixels, for a translucent fill.
+fn area(shape: &RequestShape, camera: [f64; 3]) -> Option<gpui::Path<Pixels>> {
+    trace(shape, camera, PathBuilder::fill()).build().ok()
+}
+
+/// `color-mix(in srgb, var(--annotation) 68%, var(--text))`, the marker border.
+fn border_color(annotation: Rgba, text: Rgba) -> Rgba {
+    let mix = |fg: f32, bg: f32| fg * 0.68 + bg * 0.32;
+    Rgba {
+        r: mix(annotation.r, text.r),
+        g: mix(annotation.g, text.g),
+        b: mix(annotation.b, text.b),
+        a: 1.,
+    }
+}
+
+fn trace(shape: &RequestShape, camera: [f64; 3], mut path: PathBuilder) -> PathBuilder {
     let [x, y, z] = camera;
     let p = |x0: f64, y0: f64| point(px((x + x0 * z) as f32), px((y + y0 * z) as f32));
-    let mut path = PathBuilder::stroke(px(1.)).dash_array(&[px(5.), px(3.)]);
     match shape {
         RequestShape::Rect { rect: r } => {
             path.move_to(p(r.x, r.y));
@@ -49,7 +70,7 @@ fn outline(shape: &RequestShape, camera: [f64; 3]) -> Option<gpui::Path<Pixels>>
         }
     }
     path.close();
-    path.build().ok()
+    path
 }
 impl AppView {
     /// The world rectangle a request target covers, when it is on screen.
@@ -107,6 +128,7 @@ impl AppView {
     }
     pub(super) fn render_requests(&self, cx: &Context<Self>) -> Div {
         let [x, y, z] = self.camera;
+        let t = tokens(cx);
         let mut root = div().absolute().inset_0();
         let mut shapes = vec![];
         for request in &self.session.project().requests {
@@ -132,10 +154,7 @@ impl AppView {
                 .lines()
                 .next()
                 .filter(|s| !s.is_empty())
-                .unwrap_or("Request")
-                .chars()
-                .take(36)
-                .collect::<String>();
+                .unwrap_or("Request");
             if selected && request.area.is_some() {
                 root = root.child(
                     div()
@@ -161,37 +180,51 @@ impl AppView {
                     );
                 }
             }
-            root = root.child(
-                div()
-                    .id(SharedString::from(format!("request-marker-{id}")))
-                    .absolute()
-                    .left(px((x - LEFT + rect.x * z) as f32))
-                    .top(px((y - TOP + rect.y * z - 26.) as f32))
-                    .bg(rgb(0xf1eafa))
-                    .text_color(rgb(0x3b2a5b))
-                    .rounded_sm()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .border_1()
-                    .border_color(if selected {
-                        rgb(0x0d99ff)
+            let marker = div()
+                .id(SharedString::from(format!("request-marker-{id}")))
+                .absolute()
+                .left(px((x - LEFT + rect.x * z) as f32))
+                .top(px((y - TOP + rect.y * z - 20.) as f32))
+                .max_w(px((rect.width.max(80.) * z) as f32))
+                .px(px(SPACE_3))
+                .py(px(SPACE_1))
+                .border_1()
+                .border_color(if selected {
+                    t.annotation
+                } else {
+                    border_color(t.annotation, t.text)
+                })
+                .rounded(px(RADIUS_XS))
+                .bg(Rgba {
+                    a: 0.88,
+                    ..t.canvas_bed
+                })
+                .text_color(t.text)
+                .text_size(px(TEXT_XS))
+                .font_weight(WEIGHT_MEDIUM)
+                .cursor_pointer()
+                .hover(move |d| d.border_color(t.annotation))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |s, _, w, cx| {
+                    if w.modifiers().shift {
+                        s.select_item(CanvasItem::Request(id), true);
+                        cx.notify();
                     } else {
-                        rgb(0xf1eafa)
-                    })
-                    .child(self.button(
-                        &format!("request-edit-{id}"),
-                        &format!("ƒ {label}"),
-                        move |s, w, cx| {
-                            if w.modifiers().shift {
-                                s.select_item(CanvasItem::Request(id), true);
-                                cx.notify();
-                            } else {
-                                s.select_item(CanvasItem::Request(id), false);
-                                s.edit_request(id, cx);
-                            }
-                        },
-                        cx,
-                    )),
-            );
+                        s.select_item(CanvasItem::Request(id), false);
+                        s.edit_request(id, cx);
+                    }
+                }))
+                .child(
+                    div()
+                        .min_w(px(0.))
+                        .truncate()
+                        .child(SharedString::new(label)),
+                );
+            root = root.child(if selected {
+                marker
+            } else {
+                marker.border_dashed()
+            });
         }
         if let Some(draft) = &self.request_draft {
             // The draft outlines its drawn area, or the targets a click picked.
@@ -227,16 +260,27 @@ impl AppView {
                 _ => RequestShape::Rect { rect },
             });
         }
+        let fills = shapes
+            .iter()
+            .filter_map(|s| area(s, self.camera))
+            .collect::<Vec<_>>();
         let paths = shapes
             .iter()
             .filter_map(|s| outline(s, self.camera))
             .collect::<Vec<_>>();
+        let fill = Rgba {
+            a: 0.06,
+            ..t.annotation
+        };
         root.child(
             gpui::canvas(
                 |_, _, _| {},
                 move |_, _, w, _| {
+                    for path in fills {
+                        w.paint_path(path, fill);
+                    }
                     for path in paths {
-                        w.paint_path(path, rgb(0x8366cc));
+                        w.paint_path(path, t.annotation);
                     }
                 },
             )
