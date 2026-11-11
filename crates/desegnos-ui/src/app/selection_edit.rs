@@ -1,5 +1,5 @@
 use super::*;
-use desegnos_core::ElementMove;
+use desegnos_core::{ElementMove, PendingRequest, ReferenceItem, RequestArea};
 
 impl AppView {
     pub(super) fn reorder_selection(&mut self, operation: &str, cx: &mut Context<Self>) {
@@ -80,28 +80,33 @@ impl AppView {
     pub(super) fn location(&self, hit: &Hit) -> Option<(Option<Uuid>, usize)> {
         Some((hit.parent, hit.index))
     }
-    fn element_move(&self, hit: &Hit, rect: Rect) -> Option<ElementMove> {
-        let (parent, index) = self.location(hit)?;
-        Some(ElementMove {
-            id: hit.element.id,
-            to_page_id: hit.page,
-            to_parent_id: parent,
-            index,
-            rect,
-            size_id: Some(hit.size),
-            all_sizes: false,
-        })
-    }
     pub(super) fn nudge(&mut self, dx: f64, dy: f64, cx: &mut Context<Self>) {
-        let moves = self
-            .selection()
-            .iter()
-            .filter(|h| h.editable)
-            .filter_map(|h| self.element_move(h, h.element.rect))
-            .collect::<Vec<_>>();
-        if !moves.is_empty() {
-            self.execute(Command::NudgeElements { moves, dx, dy }, cx);
+        if dx == 0. && dy == 0. {
+            return;
         }
+        let items = self.top_level_edit_items();
+        let mut pages = BTreeMap::new();
+        let mut reference = vec![];
+        let mut requests = vec![];
+        for item in &items {
+            if !item.movable() {
+                continue;
+            }
+            let rect = item.rect();
+            self.apply_edit_item(
+                item,
+                Rect {
+                    x: rect.x + dx,
+                    y: rect.y + dy,
+                    ..rect
+                },
+                &mut pages,
+                &mut reference,
+                &mut requests,
+            );
+        }
+        let commands = self.edit_commands(pages, reference, requests);
+        self.execute_edit_commands(commands, cx);
     }
     pub(super) fn delete_selection(&mut self, cx: &mut Context<Self>) {
         let mut items = self.selected_items.clone();
@@ -268,118 +273,374 @@ impl AppView {
         }
     }
     fn arrange_selection(&mut self, operation: &str, cx: &mut Context<Self>) {
-        let mut groups: BTreeMap<(Uuid, Uuid), Vec<Hit>> = BTreeMap::new();
-        for h in self.selection() {
-            groups.entry((h.page, h.size)).or_default().push(h);
+        let items = self.top_level_edit_items();
+        let movable = items
+            .iter()
+            .filter(|item| item.movable())
+            .collect::<Vec<_>>();
+        if movable.is_empty() {
+            return;
         }
-        let mut moves = vec![];
-        for ((page, size), mut hits) in groups {
-            let horizontal = operation == "distributeHorizontal";
-            if operation.starts_with("distribute") {
-                if hits.len() < 3 {
-                    continue;
-                }
-                hits.sort_by(|a, b| {
-                    if horizontal {
-                        a.rect.x.total_cmp(&b.rect.x)
-                    } else {
-                        a.rect.y.total_cmp(&b.rect.y)
-                    }
-                });
-                let last = hits.last().unwrap();
-                let start = if horizontal {
-                    hits[0].rect.x
-                } else {
-                    hits[0].rect.y
-                };
-                let end = if horizontal {
-                    last.rect.x + last.rect.width
-                } else {
-                    last.rect.y + last.rect.height
-                };
-                let length = hits
-                    .iter()
-                    .map(|h| {
-                        if horizontal {
-                            h.rect.width
-                        } else {
-                            h.rect.height
-                        }
-                    })
-                    .sum::<f64>();
-                let gap = (end - start - length) / (hits.len() - 1) as f64;
-                let mut cursor = start;
-                for h in hits {
-                    let mut rect = h.element.rect;
-                    if horizontal {
-                        rect.x += cursor - h.rect.x;
-                        cursor += h.rect.width + gap;
-                    } else {
-                        rect.y += cursor - h.rect.y;
-                        cursor += h.rect.height + gap;
-                    }
-                    if let Some(m) = self.element_move(&h, rect) {
-                        moves.push(m);
-                    }
-                }
-                continue;
+        let mut pages = BTreeMap::new();
+        let mut reference = vec![];
+        let mut requests = vec![];
+        if operation.starts_with("distribute") {
+            let rects = movable.iter().map(|item| item.rect()).collect::<Vec<_>>();
+            for (index, target) in
+                transform::distributed(&rects, operation == "distributeHorizontal")
+            {
+                self.apply_edit_item(
+                    movable[index],
+                    target,
+                    &mut pages,
+                    &mut reference,
+                    &mut requests,
+                );
             }
-            let bounds = if hits.len() == 1 {
-                let Some(size) = self
-                    .session
-                    .project()
-                    .page(page)
-                    .ok()
-                    .and_then(|p| p.sizes.iter().find(|s| s.id == size))
-                else {
-                    continue;
-                };
-                Rect {
-                    x: size.x,
-                    y: size.y,
-                    width: size.width as f64,
-                    height: size.height as f64,
-                }
+        } else {
+            let bounds = transform::bounds_rects(items.iter().map(EditItem::rect));
+            let target = if items.len() == 1 {
+                self.container_for(&items[0])
+                    .or(bounds)
+                    .unwrap_or_else(|| items[0].rect())
             } else {
-                let x = hits.iter().map(|h| h.rect.x).fold(f64::INFINITY, f64::min);
-                let y = hits.iter().map(|h| h.rect.y).fold(f64::INFINITY, f64::min);
-                Rect {
-                    x,
-                    y,
-                    width: hits
-                        .iter()
-                        .map(|h| h.rect.x + h.rect.width)
-                        .fold(f64::NEG_INFINITY, f64::max)
-                        - x,
-                    height: hits
-                        .iter()
-                        .map(|h| h.rect.y + h.rect.height)
-                        .fold(f64::NEG_INFINITY, f64::max)
-                        - y,
-                }
+                let Some(bounds) = bounds else {
+                    return;
+                };
+                bounds
             };
-            for h in hits {
-                let mut rect = h.element.rect;
-                match operation {
-                    "alignLeft" => rect.x += bounds.x - h.rect.x,
-                    "alignCentre" => {
-                        rect.x += bounds.x + (bounds.width - h.rect.width) / 2. - h.rect.x
+            for item in movable {
+                let rect = transform::aligned_rect(item.rect(), target, operation);
+                self.apply_edit_item(item, rect, &mut pages, &mut reference, &mut requests);
+            }
+        }
+        let commands = self.edit_commands(pages, reference, requests);
+        self.execute_edit_commands(commands, cx);
+    }
+
+    /// Every selected canvas item, as one editable set.
+    fn selection_edit_items(&self) -> Vec<EditItem> {
+        let mut items = self
+            .selection()
+            .into_iter()
+            .map(|hit| EditItem::Element(Box::new(hit)))
+            .collect::<Vec<_>>();
+        items.extend(
+            self.selected_references()
+                .into_iter()
+                .map(EditItem::Reference),
+        );
+        for item in &self.selected_items {
+            match item {
+                CanvasItem::Request(id) => {
+                    if let Some(request) = self
+                        .session
+                        .project()
+                        .requests
+                        .iter()
+                        .find(|request| request.id == *id && request.area.is_some())
+                    {
+                        items.push(EditItem::Request(request.clone()));
                     }
-                    "alignRight" => rect.x += bounds.x + bounds.width - h.rect.width - h.rect.x,
-                    "alignTop" => rect.y += bounds.y - h.rect.y,
-                    "alignMiddle" => {
-                        rect.y += bounds.y + (bounds.height - h.rect.height) / 2. - h.rect.y
-                    }
-                    "alignBottom" => rect.y += bounds.y + bounds.height - h.rect.height - h.rect.y,
-                    _ => {}
                 }
-                if let Some(m) = self.element_move(&h, rect) {
-                    moves.push(m);
+                CanvasItem::Pointer(id) => {
+                    if let Some(pointer) = self
+                        .session
+                        .project()
+                        .pointers
+                        .iter()
+                        .find(|pointer| pointer.id == *id)
+                        && let Some((from, to)) = self.pointer_points(pointer)
+                    {
+                        items.push(EditItem::Pointer(Rect {
+                            x: from.x.min(to.x),
+                            y: from.y.min(to.y),
+                            width: (to.x - from.x).abs(),
+                            height: (to.y - from.y).abs(),
+                        }));
+                    }
+                }
+                CanvasItem::Reference(_) => {}
+            }
+        }
+        items
+    }
+
+    fn top_level_edit_items(&self) -> Vec<EditItem> {
+        let items = self.selection_edit_items();
+        let elements = items
+            .iter()
+            .filter_map(|item| match item {
+                EditItem::Element(hit) => {
+                    Some((hit.page, hit.size, hit.element.clone()))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        items
+            .into_iter()
+            .filter(|item| match item {
+                EditItem::Element(hit) => !elements.iter().any(|(page, size, element)| {
+                    *page == hit.page
+                        && *size == hit.size
+                        && element.id != hit.element.id
+                        && transform::contains(element, hit.element.id)
+                }),
+                _ => true,
+            })
+            .collect()
+    }
+
+    fn container_for(&self, item: &EditItem) -> Option<Rect> {
+        let (page, size) = match item {
+            EditItem::Element(hit) => (hit.page, Some(hit.size)),
+            EditItem::Request(request) => {
+                let area = request.area.as_ref()?;
+                (area.page?, area.size)
+            }
+            _ => return None,
+        };
+        let page = self.session.project().page(page).ok()?;
+        let size = match size {
+            Some(size) => page.size(size),
+            None => page.sizes.first(),
+        }?;
+        Some(Rect {
+            x: size.x,
+            y: size.y,
+            width: size.width as f64,
+            height: size.height as f64,
+        })
+    }
+
+    fn apply_edit_item(
+        &self,
+        item: &EditItem,
+        target: Rect,
+        pages: &mut BTreeMap<Uuid, Vec<ElementPatch>>,
+        reference: &mut Vec<(Uuid, Rect)>,
+        requests: &mut Vec<PendingRequest>,
+    ) {
+        match item {
+            EditItem::Element(hit) => {
+                if !hit.editable || target == hit.rect {
+                    return;
+                }
+                let dx = target.x - hit.rect.x;
+                let dy = target.y - hit.rect.y;
+                pages.entry(hit.page).or_default().push(ElementPatch {
+                    id: hit.element.id,
+                    rect: Some(Rect {
+                        x: hit.element.rect.x + dx,
+                        y: hit.element.rect.y + dy,
+                        ..hit.element.rect
+                    }),
+                    size_id: Some(hit.size),
+                    ..Default::default()
+                });
+            }
+            EditItem::Reference(item) => {
+                if target != item.rect {
+                    reference.push((item.id, target));
+                }
+            }
+            EditItem::Request(request) => {
+                let Some(area) = &request.area else {
+                    return;
+                };
+                let before = area.shape.bounds();
+                if target == before {
+                    return;
+                }
+                let mut request = request.clone();
+                request.area = Some(RequestArea {
+                    shape: super::request_geometry::translated(
+                        &area.shape,
+                        target.x - before.x,
+                        target.y - before.y,
+                    ),
+                    ..area.clone()
+                });
+                requests.push(request);
+            }
+            EditItem::Pointer(_) => {}
+        }
+    }
+
+    fn edit_commands(
+        &self,
+        mut pages: BTreeMap<Uuid, Vec<ElementPatch>>,
+        mut reference: Vec<(Uuid, Rect)>,
+        requests: Vec<PendingRequest>,
+    ) -> Vec<Command> {
+        let mut commands = vec![];
+        if !pages.is_empty() || !reference.is_empty() {
+            commands.push(Command::TransformCanvas {
+                elements: std::mem::take(&mut pages).into_iter().collect(),
+                reference: std::mem::take(&mut reference),
+            });
+        }
+        commands.extend(
+            requests
+                .into_iter()
+                .map(|request| Command::UpdateRequest { request }),
+        );
+        commands
+    }
+
+    fn execute_edit_commands(&mut self, commands: Vec<Command>, cx: &mut Context<Self>) -> bool {
+        if commands.is_empty() {
+            return false;
+        }
+        let mut preview = self.session.project().clone();
+        for command in &commands {
+            match preview.apply(preview.revision, command.clone()) {
+                Ok(next) => preview = next,
+                Err(error) => {
+                    self.error = Some(error.to_string());
+                    cx.notify();
+                    return false;
                 }
             }
         }
-        if !moves.is_empty() {
-            self.execute(Command::MoveElements { moves }, cx);
+        let steps = commands.len();
+        // Clear any typing burst first so this gesture cannot merge into an earlier edit.
+        self.invoke("end_history_step", json!({}), cx);
+        if steps > 1 {
+            // Every command is its own history step, so one gesture can undo exactly what it
+            // queued. A single command keeps the normal history.
+            self.grouping = true;
+            for command in commands {
+                self.execute(command, cx);
+            }
+            self.grouping = false;
+            self.history_group = steps;
+            self.redo_group = 0;
+        } else if let Some(command) = commands.into_iter().next() {
+            self.execute(command, cx);
         }
+        true
+    }
+
+    /// Undo one gesture, however many host commands it queued.
+    pub(super) fn undo(&mut self, cx: &mut Context<Self>) {
+        let steps = self.history_group.max(1);
+        let grouped = steps > 1;
+        self.history_group = 0;
+        self.redo_group = if grouped { steps } else { 0 };
+        self.grouping = grouped;
+        for _ in 0..steps {
+            self.invoke("undo_project", json!({}), cx);
+        }
+        self.grouping = false;
+    }
+
+    /// Redo the same gesture as one action.
+    pub(super) fn redo(&mut self, cx: &mut Context<Self>) {
+        let steps = self.redo_group.max(1);
+        let grouped = steps > 1;
+        self.history_group = if grouped { steps } else { 0 };
+        self.redo_group = 0;
+        self.grouping = grouped;
+        for _ in 0..steps {
+            self.invoke("redo_project", json!({}), cx);
+        }
+        self.grouping = false;
+    }
+}
+
+#[derive(Clone)]
+enum EditItem {
+    Element(Box<Hit>),
+    Reference(ReferenceItem),
+    Request(PendingRequest),
+    Pointer(Rect),
+}
+
+impl EditItem {
+    fn rect(&self) -> Rect {
+        match self {
+            Self::Element(hit) => hit.rect,
+            Self::Reference(item) => item.rect,
+            Self::Request(request) => request
+                .area
+                .as_ref()
+                .map(|area| area.shape.bounds())
+                .unwrap_or(Rect {
+                    x: 0.,
+                    y: 0.,
+                    width: 1.,
+                    height: 1.,
+                }),
+            Self::Pointer(rect) => *rect,
+        }
+    }
+    fn movable(&self) -> bool {
+        match self {
+            Self::Element(hit) => hit.editable,
+            Self::Pointer(_) => false,
+            Self::Reference(_) | Self::Request(_) => true,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::EditItem;
+    use desegnos_core::{PendingRequest, Rect, ReferenceItem, ReferenceKind, RequestArea, RequestShape};
+
+    fn request(rect: Rect) -> PendingRequest {
+        PendingRequest {
+            id: uuid::Uuid::new_v4(),
+            text: "Move this".into(),
+            attachments: vec![],
+            targets: vec![],
+            area: Some(RequestArea {
+                page: None,
+                size: None,
+                shape: RequestShape::Rect { rect },
+            }),
+            requested_at: "2026-01-01T00:00:00Z".into(),
+            boundary_retry_order: vec![],
+        }
+    }
+
+    #[test]
+    fn mixed_items_share_bounds_and_only_real_geometry_moves() {
+        let reference = ReferenceItem {
+            id: uuid::Uuid::new_v4(),
+            rect: Rect {
+                x: 0.,
+                y: 0.,
+                width: 10.,
+                height: 10.,
+            },
+            kind: ReferenceKind::Note { text: "".into() },
+        };
+        let area = Rect {
+            x: 50.,
+            y: 20.,
+            width: 20.,
+            height: 20.,
+        };
+        let items = [
+            EditItem::Reference(reference),
+            EditItem::Request(request(area)),
+            EditItem::Pointer(Rect {
+                x: 10.,
+                y: 40.,
+                width: 0.,
+                height: 0.,
+            }),
+        ];
+        let bounds = super::transform::bounds_rects(items.iter().map(EditItem::rect)).unwrap();
+        assert_eq!(
+            (bounds.x, bounds.y, bounds.width, bounds.height),
+            (0., 0., 70., 40.)
+        );
+        assert!(items[0].movable());
+        assert!(items[1].movable());
+        assert!(!items[2].movable(), "a pointer follows its endpoints");
+        assert_eq!(items[1].rect(), area);
     }
 }

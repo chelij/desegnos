@@ -121,6 +121,7 @@ impl AppView {
                 height: 1.,
             });
             let id = request.id;
+            let selected = self.selected_items.contains(&CanvasItem::Request(id));
             let label = request
                 .text
                 .lines()
@@ -130,6 +131,31 @@ impl AppView {
                 .chars()
                 .take(36)
                 .collect::<String>();
+            if selected && request.area.is_some() {
+                root = root.child(
+                    div()
+                        .absolute()
+                        .left(px((x - LEFT + rect.x * z) as f32))
+                        .top(px((y - TOP + rect.y * z) as f32))
+                        .w(px((rect.width * z) as f32))
+                        .h(px((rect.height * z) as f32))
+                        .border_1()
+                        .border_color(rgb(0x0d99ff)),
+                );
+                for (hx, hy) in [(0., 0.), (1., 0.), (0., 1.), (1., 1.)] {
+                    root = root.child(
+                        div()
+                            .absolute()
+                            .left(px((x - LEFT + (rect.x + rect.width * hx) * z - 3.) as f32))
+                            .top(px((y - TOP + (rect.y + rect.height * hy) * z - 3.) as f32))
+                            .w(px(6.))
+                            .h(px(6.))
+                            .bg(rgb(0xffffff))
+                            .border_1()
+                            .border_color(rgb(0x0d99ff)),
+                    );
+                }
+            }
             root = root.child(
                 div()
                     .id(SharedString::from(format!("request-marker-{id}")))
@@ -141,7 +167,7 @@ impl AppView {
                     .rounded_sm()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .border_1()
-                    .border_color(if self.selected_items.contains(&CanvasItem::Request(id)) {
+                    .border_color(if selected {
                         rgb(0x0d99ff)
                     } else {
                         rgb(0xf1eafa)

@@ -324,6 +324,13 @@ async function runIsolated() {
       const entries = await readdir(crashDirectory).catch(error => { if (error.code === 'ENOENT') return []; throw error; });
       assert.deepEqual(crashReportNames(entries), [], `A crash report was written during: ${label}`);
     };
+    // DESEGNOS_SMOKE_SHOTS=1 keeps a numbered screenshot per step and open surface, for visual comparison.
+    let shots = 0;
+    const shot = async name => {
+      if (!process.env.DESEGNOS_SMOKE_SHOTS) return;
+      await mkdir(join(evidence, 'shots'), { recursive: true });
+      await writeFile(join(evidence, 'shots', `${String(++shots).padStart(2, '0')}-${name.replace(/[^a-z0-9]+/gi, '-').slice(0, 60)}.png`), Buffer.from(await driver.screenshot(), 'base64'));
+    };
     async function step(name, action) {
       const result = { name, passed: false, startedAt: new Date().toISOString() };
       report.steps.push(result);
@@ -332,6 +339,7 @@ async function runIsolated() {
         await healthy(name);
         result.passed = true;
         console.log(`PASS ${name}`);
+        await shot(name);
       } catch (error) {
         result.error = error.stack;
         try { await healthy(name); } catch (healthError) { result.healthError = healthError.stack; }
@@ -689,6 +697,7 @@ async function runIsolated() {
           return;
         }
         await openSurface(surface);
+        await shot(`${surface.name} open`);
         if (surface.close) {
           await driver.click(surface.close, surface.closeUsing);
           await stayClosed(`${surface.name} Close`);

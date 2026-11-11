@@ -85,6 +85,26 @@ impl AppView {
                 title: None,
                 color: None,
             }],
+            DragItem::RequestArea(id, area) | DragItem::RequestResize(id, area, _) => {
+                let shape = match item {
+                    DragItem::RequestResize(_, _, corner) => super::request_geometry::resized(
+                        &area.shape,
+                        *corner,
+                        (dx, dy),
+                        drag.modifiers.shift,
+                        drag.modifiers.alt,
+                    ),
+                    _ => super::request_geometry::translated(&area.shape, dx, dy),
+                };
+                let Some(mut request) = self.request_with_area(*id) else {
+                    return vec![];
+                };
+                request.area = Some(desegnos_core::RequestArea {
+                    shape,
+                    ..area.clone()
+                });
+                vec![Command::UpdateRequest { request }]
+            }
             DragItem::Draw(_) => vec![],
         }
     }

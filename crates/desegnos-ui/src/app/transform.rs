@@ -83,6 +83,80 @@ pub(super) fn aligned(
     ((delta[0], delta[1]), guides)
 }
 
+/// The rectangle an alignment edge asks for, relative to a target box.
+pub(super) fn aligned_rect(rect: Rect, bounds: Rect, operation: &str) -> Rect {
+    let mut rect = rect;
+    match operation {
+        "alignLeft" => rect.x = bounds.x,
+        "alignCentre" => rect.x = bounds.x + (bounds.width - rect.width) / 2.,
+        "alignRight" => rect.x = bounds.x + bounds.width - rect.width,
+        "alignTop" => rect.y = bounds.y,
+        "alignMiddle" => rect.y = bounds.y + (bounds.height - rect.height) / 2.,
+        "alignBottom" => rect.y = bounds.y + bounds.height - rect.height,
+        _ => {}
+    }
+    rect
+}
+
+/// Equal edge-to-edge gaps for the rectangles between the two outermost ones.
+pub(super) fn distributed(rects: &[Rect], horizontal: bool) -> Vec<(usize, Rect)> {
+    if rects.len() < 3 {
+        return vec![];
+    }
+    let mut order = (0..rects.len()).collect::<Vec<_>>();
+    order.sort_by(|a, b| {
+        let (a, b) = (rects[*a], rects[*b]);
+        if horizontal {
+            a.x.total_cmp(&b.x)
+        } else {
+            a.y.total_cmp(&b.y)
+        }
+    });
+    let first = rects[order[0]];
+    let last = rects[order[rects.len() - 1]];
+    let (start, end, length) = if horizontal {
+        (
+            first.x,
+            last.x + last.width,
+            rects.iter().map(|rect| rect.width).sum::<f64>(),
+        )
+    } else {
+        (
+            first.y,
+            last.y + last.height,
+            rects.iter().map(|rect| rect.height).sum::<f64>(),
+        )
+    };
+    let gap = (end - start - length) / (rects.len() - 1) as f64;
+    let mut cursor = if horizontal {
+        first.x + first.width + gap
+    } else {
+        first.y + first.height + gap
+    };
+    let mut moved = vec![];
+    for index in &order[1..order.len() - 1] {
+        let rect = rects[*index];
+        let target = if horizontal {
+            Rect {
+                x: cursor,
+                ..rect
+            }
+        } else {
+            Rect {
+                y: cursor,
+                ..rect
+            }
+        };
+        if horizontal {
+            cursor += rect.width + gap;
+        } else {
+            cursor += rect.height + gap;
+        }
+        moved.push((*index, target));
+    }
+    moved
+}
+
 pub(super) fn bounds(hits: &[Hit]) -> Option<Rect> {
     bounds_rects(hits.iter().map(|hit| hit.rect))
 }
@@ -203,7 +277,7 @@ pub(super) fn drawn_line(drag: &Drag) -> (Rect, f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{aligned, renew_copy, resized};
+    use super::{aligned, aligned_rect, distributed, renew_copy, resized};
     use desegnos_core::Rect;
     #[test]
     fn guides_snap_the_whole_selection_and_respect_locked_axes() {
@@ -229,6 +303,55 @@ mod tests {
             aligned(bounds, (70., 80.), &[target], 6., (false, false)),
             ((70., 80.), [None, None])
         );
+    }
+
+    #[test]
+    fn alignment_edges_place_every_rectangle_inside_the_same_box() {
+        let bounds = Rect {
+            x: 10.,
+            y: 20.,
+            width: 100.,
+            height: 80.,
+        };
+        let rect = Rect {
+            x: 40.,
+            y: 50.,
+            width: 20.,
+            height: 10.,
+        };
+        assert_eq!(aligned_rect(rect, bounds, "alignLeft").x, 10.);
+        assert_eq!(aligned_rect(rect, bounds, "alignCentre").x, 50.);
+        assert_eq!(aligned_rect(rect, bounds, "alignRight").x, 90.);
+        assert_eq!(aligned_rect(rect, bounds, "alignTop").y, 20.);
+        assert_eq!(aligned_rect(rect, bounds, "alignMiddle").y, 55.);
+        assert_eq!(aligned_rect(rect, bounds, "alignBottom").y, 90.);
+        assert_eq!(aligned_rect(rect, bounds, "unknown"), rect);
+    }
+
+    #[test]
+    fn distribution_keeps_the_outer_items_and_equalises_the_gaps() {
+        let rects = [
+            Rect {
+                x: 0.,
+                y: 0.,
+                width: 10.,
+                height: 10.,
+            },
+            Rect {
+                x: 20.,
+                y: 0.,
+                width: 10.,
+                height: 10.,
+            },
+            Rect {
+                x: 100.,
+                y: 0.,
+                width: 10.,
+                height: 10.,
+            },
+        ];
+        assert_eq!(distributed(&rects, true), vec![(1, Rect { x: 50., ..rects[1] })]);
+        assert_eq!(distributed(&rects[..2], true), vec![]);
     }
 
     #[test]

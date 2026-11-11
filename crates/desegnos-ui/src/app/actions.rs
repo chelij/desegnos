@@ -252,8 +252,8 @@ impl AppView {
             "save" => self.save(cx),
             "saveAs" => self.save_as(cx),
             "closeProject" => self.close_tab(self.session.project().id.to_string(), cx),
-            "undo" => self.invoke("undo_project", json!({}), cx),
-            "redo" => self.invoke("redo_project", json!({}), cx),
+            "undo" => self.undo(cx),
+            "redo" => self.redo(cx),
             "preview" => self.preview(window, cx),
             "export" => self.show_panel("export", cx),
             "askAI" => {

@@ -51,6 +51,8 @@ enum DragItem {
     Boundary(Uuid, desegnos_core::PageSize),
     BoundaryResize(Uuid, desegnos_core::PageSize),
     Reference(desegnos_core::ReferenceItem),
+    RequestArea(Uuid, desegnos_core::RequestArea),
+    RequestResize(Uuid, desegnos_core::RequestArea, (i8, i8)),
     Draw(&'static str),
 }
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -82,6 +84,7 @@ struct Pending {
     command: String,
     args: Value,
     project: Option<Uuid>,
+    started: Instant,
     reply: Receiver<Result<Value, Value>>,
 }
 #[derive(Clone)]
@@ -162,6 +165,11 @@ pub struct AppView {
     width_preview: Option<(Uuid, Uuid, u32)>,
     width_slider: Option<responsive::WidthSlider>,
     allow_close: bool,
+    usage: usage::Usage,
+    usage_flushed: Instant,
+    grouping: bool,
+    history_group: usize,
+    redo_group: usize,
 }
 impl AppView {
     pub fn new(backend: Backend, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -228,7 +236,13 @@ impl AppView {
             width_preview: None,
             width_slider: None,
             allow_close: false,
+            usage: usage::Usage::default(),
+            usage_flushed: Instant::now(),
+            grouping: false,
+            history_group: 0,
+            redo_group: 0,
         };
+        app.usage.start(usage::now_ms());
         window.focus(&app.focus);
         let entity = cx.entity().downgrade();
         window.on_window_should_close(cx, move |_, cx| {
@@ -237,6 +251,7 @@ impl AppView {
                     if !app.allow_close {
                         app.flush_properties(cx);
                     }
+                    app.flush_usage(cx);
                     if !app.allow_close
                         && (app.workspace["anyDirty"].as_bool().unwrap_or(false) || app.working())
                     {
@@ -1100,6 +1115,7 @@ mod selection_items;
 mod state;
 mod styles;
 mod transform;
+mod usage;
 mod view;
 
 /// The neutral editor palette follows appearance; project artwork retains its own colours.
