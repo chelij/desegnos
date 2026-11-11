@@ -668,6 +668,9 @@ impl AppView {
             let h = (f64::from(window.viewport_size().height) - TOP - 100.).max(100.);
             let z = (w / (x1 - x0)).min(h / (y1 - y0)).min(1.);
             self.camera = [LEFT + 48. - x0 * z, TOP + 56. - y0 * z, z];
+        } else {
+            // Nothing to frame: the React canvas starts every empty project at 100%.
+            self.camera = [LEFT, TOP, 1.];
         }
     }
     fn button(
