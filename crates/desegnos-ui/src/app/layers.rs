@@ -221,7 +221,9 @@ fn behaviour_keys(project: &Project) -> BTreeSet<(Uuid, Uuid)> {
     keys
 }
 
-fn boundary_label(page: &desegnos_core::Page, size: &PageSize) -> String {
+/// A boundary is named after its page; the size is only extra information when the page has
+/// more than one. The canvas label and the layer row must agree, as in the React canvas.
+pub(super) fn boundary_label(page: &desegnos_core::Page, size: &PageSize) -> String {
     if page.sizes.len() > 1 {
         format!("{} · {}", page.name, size.label)
     } else {

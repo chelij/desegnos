@@ -1289,7 +1289,7 @@ impl Render for AppView {
                             .text_color(crate::theme::tokens(cx).faint)
                             .id(SharedString::from(format!("boundary-label-{}", size.id)))
                             .cursor_pointer()
-                            .child(format!("{} · {}", p.name, size.label))
+                            .child(layers::boundary_label(p, size))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |s, e: &MouseDownEvent, w, cx| {
