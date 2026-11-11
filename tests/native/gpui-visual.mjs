@@ -117,12 +117,13 @@ const TEXT_FIELD = {x: 1260, y: 408};          // text layer's multiline "Text" 
 const FILL_FIELD = {x: 1212, y: 220};          // fill row once the properties body is scrolled to the end
 const BOUNDARY_LABEL = {x: 90, y: 49};       // the label above the first page boundary
 const SECOND_PAGE_LABEL = {x: 826, y: 49};     // the second page's label, above its boundary
-const ADD_PHONE = {x: 1159, y: 434};           // "Add phone size" with the boundary panel at the end
+const SIZES_PLUS = {x: 1338, y: 375};         // Sizes header's "Add a linked size"
+const ADD_PHONE = {x: 1172, y: 434};           // "Add phone size" with the boundary panel at the end
 const GRID_BUTTON = {x: 1242, y: 888};         // status bar's "8 px grid" button
 const HISTORY_BUTTON = {x: 966, y: 22};        // app bar clock, with the Preview button present
 const DOCK_CLOSE = {x: 1361, y: 60};           // dock section's close cross
 const LAYERS = {boundary: {x: 1200, y: 711}, top: {x: 1200, y: 744}};
-const SAVE = {name: {x: 670, y: 430}, submit: {x: 690, y: 490}};
+const SAVE = {name: {x: 690, y: 439}, submit: {x: 784, y: 510}};
 const RECENT_ROW = {x: 300, y: 392};
 
 // Canvas points, all inside the first page boundary (300,180)-(900,620).
@@ -435,6 +436,10 @@ try {
     await delay(800);
     await wheel(PROPERTIES.x, PROPERTIES.y, 20);
     await delay(600);
+    await click(SIZES_PLUS.x, SIZES_PLUS.y);
+    await delay(600);
+    await wheel(PROPERTIES.x, PROPERTIES.y, 20);
+    await delay(500);
     await click(ADD_PHONE.x, ADD_PHONE.y);
     await delay(1600);
   });
