@@ -101,7 +101,7 @@ fn request_target_label(project: &Project, target: &RequestTarget) -> String {
         RequestTarget::Boundary { page, .. } => project
             .page(*page)
             .map(|page| page.name.clone())
-            .unwrap_or_else(|| "Boundary".into()),
+            .unwrap_or_else(|_| "Boundary".into()),
         RequestTarget::Reference { id } => project
             .reference
             .iter()
