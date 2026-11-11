@@ -355,7 +355,7 @@ impl AppView {
             "recoverUnsaved" => !self.recoveries().is_empty(),
             "checkUpdates" => !self.pending.iter().any(|p| p.command == "check_for_updates"),
             "group" | "stack" => self.selection().len() >= 2,
-            "ungroup" => self.selection().len() == 1,
+            "ungroup" => self.ungroup_target().is_some(),
             "distributeHorizontal" | "distributeVertical" => self.selection().len() >= 3,
             "bold" | "italic" => self
                 .hit()
