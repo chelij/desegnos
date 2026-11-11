@@ -842,6 +842,7 @@ impl AppView {
                 self.asset_thumbnails.clear();
                 self.asset_loading = 0;
                 self.inline_text = None;
+                self.request_draft = None;
                 self.width_preview = None;
                 self.width_slider = None;
                 self.fields.reset("asset-search");

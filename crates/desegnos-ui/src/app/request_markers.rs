@@ -52,6 +52,50 @@ fn outline(shape: &RequestShape, camera: [f64; 3]) -> Option<gpui::Path<Pixels>>
     path.build().ok()
 }
 impl AppView {
+    /// The world rectangle a request target covers, when it is on screen.
+    pub(super) fn request_target_rect(&self, target: &RequestTarget) -> Option<Rect> {
+        match target {
+            RequestTarget::Element { page, size, id } => self
+                .hits
+                .iter()
+                .find(|h| {
+                    h.page == *page && h.element.id == *id && size.is_none_or(|s| s == h.size)
+                })
+                .map(|h| h.rect),
+            RequestTarget::Boundary { page, size } => self
+                .session
+                .project()
+                .page(*page)
+                .ok()
+                .and_then(|p| p.sizes.iter().find(|s| size.is_none_or(|id| s.id == id)))
+                .map(|s| Rect {
+                    x: s.x,
+                    y: s.y,
+                    width: s.width as f64,
+                    height: s.height as f64,
+                }),
+            RequestTarget::Reference { id } => self
+                .session
+                .project()
+                .reference
+                .iter()
+                .find(|r| r.id == *id)
+                .map(|r| r.rect),
+            RequestTarget::Pointer { id } => self
+                .session
+                .project()
+                .pointers
+                .iter()
+                .find(|p| p.id == *id)
+                .and_then(|p| self.pointer_points(p))
+                .map(|(a, b)| Rect {
+                    x: (a.x + b.x) / 2.,
+                    y: (a.y + b.y) / 2.,
+                    width: 1.,
+                    height: 1.,
+                }),
+        }
+    }
     pub(super) fn finish_polygon(&mut self, cx: &mut Context<Self>) {
         if self.polygon_points.len() < 3 {
             return;
@@ -70,49 +114,10 @@ impl AppView {
                 shapes.push(area.shape.clone());
                 Some(area.shape.bounds())
             } else {
-                request.targets.iter().find_map(|target| match target {
-                    RequestTarget::Element { page, size, id } => self
-                        .hits
-                        .iter()
-                        .find(|h| {
-                            h.page == *page
-                                && h.element.id == *id
-                                && size.is_none_or(|s| s == h.size)
-                        })
-                        .map(|h| h.rect),
-                    RequestTarget::Boundary { page, size } => self
-                        .session
-                        .project()
-                        .page(*page)
-                        .ok()
-                        .and_then(|p| p.sizes.iter().find(|s| size.is_none_or(|id| s.id == id)))
-                        .map(|s| Rect {
-                            x: s.x,
-                            y: s.y,
-                            width: s.width as f64,
-                            height: s.height as f64,
-                        }),
-                    RequestTarget::Reference { id } => self
-                        .session
-                        .project()
-                        .reference
-                        .iter()
-                        .find(|r| r.id == *id)
-                        .map(|r| r.rect),
-                    RequestTarget::Pointer { id } => self
-                        .session
-                        .project()
-                        .pointers
-                        .iter()
-                        .find(|p| p.id == *id)
-                        .and_then(|p| self.pointer_points(p))
-                        .map(|(a, b)| Rect {
-                            x: (a.x + b.x) / 2.,
-                            y: (a.y + b.y) / 2.,
-                            width: 1.,
-                            height: 1.,
-                        }),
-                })
+                request
+                    .targets
+                    .iter()
+                    .find_map(|target| self.request_target_rect(target))
             }
             .unwrap_or(Rect {
                 x: 0.,
@@ -187,6 +192,19 @@ impl AppView {
                         cx,
                     )),
             );
+        }
+        if let Some(draft) = &self.request_draft {
+            // The draft outlines its drawn area, or the targets a click picked.
+            match &draft.area {
+                Some(area) => shapes.push(area.shape.clone()),
+                None => {
+                    for target in &draft.targets {
+                        if let Some(rect) = self.request_target_rect(target) {
+                            shapes.push(RequestShape::Rect { rect });
+                        }
+                    }
+                }
+            }
         }
         if !self.polygon_points.is_empty() {
             let mut points = self.polygon_points.clone();

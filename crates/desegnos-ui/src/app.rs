@@ -79,6 +79,12 @@ struct Drag {
     dx: f64,
     dy: f64,
 }
+/// The request tool's inline draft: what it targets and the area drawn for it.
+#[derive(Clone)]
+struct RequestDraft {
+    targets: Vec<desegnos_core::RequestTarget>,
+    area: Option<desegnos_core::RequestArea>,
+}
 struct Pending {
     command: String,
     args: Value,
@@ -238,6 +244,7 @@ pub struct AppView {
     asset_thumbnails: BTreeMap<Uuid, Option<Arc<Image>>>,
     asset_loading: usize,
     inline_text: Option<(Uuid, Uuid, Uuid)>,
+    request_draft: Option<RequestDraft>,
     width_preview: Option<(Uuid, Uuid, u32)>,
     width_slider: Option<responsive::WidthSlider>,
     allow_close: bool,
@@ -342,6 +349,7 @@ impl AppView {
             asset_thumbnails: BTreeMap::new(),
             asset_loading: 0,
             inline_text: None,
+            request_draft: None,
             width_preview: None,
             width_slider: None,
             allow_close: false,
@@ -1482,6 +1490,9 @@ impl Render for AppView {
             .child(self.render_canvas_items(window, cx))
             .child(self.render_requests(cx))
             .child(self.render_selection_chrome(window, cx));
+        if let Some(editor) = self.request_draft_editor(window, cx) {
+            canvas = canvas.child(editor);
+        }
         root = root.child(canvas);
         if self.preview_open() {
             let t = crate::theme::tokens(cx);

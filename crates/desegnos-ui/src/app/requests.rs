@@ -1,5 +1,6 @@
 use super::*;
 use desegnos_core::{PendingRequest, RequestTarget};
+use gpui_component::input::{Input, InputEvent};
 
 impl AppView {
     fn attach_files(&mut self, cx: &mut Context<Self>) {
@@ -113,6 +114,188 @@ impl AppView {
         self.cache.insert("editing-request".into(), json!(request));
         self.show_panel("request", cx);
     }
+    /// Queue a request from the text the user wrote, then close the inline draft.
+    pub(super) fn queue_request(&mut self, text: String, cx: &mut Context<Self>) {
+        if text.trim().is_empty() {
+            self.error = Some("Write a request first.".into());
+            cx.notify();
+            return;
+        }
+        let mut targets = self
+            .selection()
+            .iter()
+            .map(|h| RequestTarget::Element {
+                page: h.page,
+                size: Some(h.size),
+                id: h.element.id,
+            })
+            .collect::<Vec<_>>();
+        if let Some(covered) = self
+            .cache
+            .get("request-targets")
+            .cloned()
+            .and_then(|v| serde_json::from_value::<Vec<RequestTarget>>(v).ok())
+        {
+            targets = covered;
+        }
+        if targets.is_empty()
+            && let Some((page, size)) = self.boundary
+        {
+            targets.push(RequestTarget::Boundary {
+                page,
+                size: Some(size),
+            });
+        }
+        let attachments = self
+            .cache
+            .get("request-attachments")
+            .cloned()
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
+        let existing = self
+            .cache
+            .get("editing-request")
+            .cloned()
+            .and_then(|v| serde_json::from_value::<PendingRequest>(v).ok());
+        let request = PendingRequest {
+            id: existing.as_ref().map(|r| r.id).unwrap_or_else(Uuid::new_v4),
+            text: text.clone(),
+            attachments,
+            targets,
+            area: self
+                .cache
+                .get("request-area")
+                .cloned()
+                .and_then(|v| serde_json::from_value(v).ok()),
+            requested_at: existing
+                .as_ref()
+                .map(|r| r.requested_at.clone())
+                .unwrap_or_else(|| {
+                    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+                }),
+            boundary_retry_order: existing
+                .as_ref()
+                .map(|r| r.boundary_retry_order.clone())
+                .unwrap_or_default(),
+        };
+        self.cache.insert(
+            "submitted-request".into(),
+            json!({"id":request.id,"text":text}),
+        );
+        self.execute(
+            if existing.is_some() {
+                Command::UpdateRequest { request }
+            } else {
+                Command::AddRequest { request }
+            },
+            cx,
+        );
+        self.request_draft = None;
+    }
+    /// Start the request tool's inline draft for the current selection or boundary.
+    pub(super) fn begin_request_on_selection(&mut self, cx: &mut Context<Self>) {
+        let mut targets = self
+            .selection()
+            .iter()
+            .map(|h| RequestTarget::Element {
+                page: h.page,
+                size: Some(h.size),
+                id: h.element.id,
+            })
+            .collect::<Vec<_>>();
+        if targets.is_empty()
+            && let Some((page, size)) = self.boundary
+        {
+            targets.push(RequestTarget::Boundary {
+                page,
+                size: Some(size),
+            });
+        }
+        if targets.is_empty() {
+            return;
+        }
+        self.request_draft = Some(RequestDraft {
+            targets,
+            area: None,
+        });
+        self.fields.reset("request-draft");
+        cx.notify();
+    }
+    /// The draft's purple-bordered text box, anchored at the area's top-left corner.
+    pub(super) fn request_draft_editor(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let draft = self.request_draft.clone()?;
+        let bounds = draft
+            .area
+            .as_ref()
+            .map(|area| area.shape.bounds())
+            .or_else(|| {
+                draft
+                    .targets
+                    .iter()
+                    .find_map(|target| self.request_target_rect(target))
+            })
+            .or_else(|| {
+                let (page, size) = self.boundary?;
+                let page = self.session.project().page(page).ok()?;
+                let size = page.sizes.iter().find(|s| s.id == size)?;
+                Some(Rect {
+                    x: size.x,
+                    y: size.y,
+                    width: size.width as f64,
+                    height: size.height as f64,
+                })
+            })?;
+        let key = "request-draft";
+        let fresh = !self.fields.contains(key);
+        let input = self
+            .fields
+            .state(key, "", FieldMode::Single, window, cx);
+        if fresh {
+            cx.subscribe_in(&input, window, |s, input, event, window, cx| {
+                if s.request_draft.is_none() {
+                    return;
+                }
+                match event {
+                    InputEvent::PressEnter { secondary: false } => {
+                        let text = input.read(cx).value().to_string();
+                        s.queue_request(text, cx);
+                        if s.request_draft.is_none() {
+                            s.fields.reset("request-draft");
+                            window.focus(&s.focus);
+                        }
+                        cx.notify();
+                    }
+                    InputEvent::Blur => {
+                        s.request_draft = None;
+                        s.fields.reset("request-draft");
+                        cx.notify();
+                    }
+                    _ => {}
+                }
+            })
+            .detach();
+            input.update(cx, |input, cx| input.focus(window, cx));
+        }
+        let [x, y, zoom] = self.camera;
+        Some(
+            div()
+                .absolute()
+                .left(px((x - LEFT + bounds.x * zoom) as f32))
+                .top(px((y - TOP + bounds.y * zoom) as f32))
+                .w(px(240.))
+                .bg(chrome_color(0xffffff, cx))
+                .border_1()
+                .border_color(rgb(0x8366cc))
+                .rounded(px(4.))
+                .p(px(4.))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(Input::new(&input).appearance(false).w_full()),
+        )
+    }
     pub(super) fn request_panel(
         &mut self,
         mut content: Stateful<Div>,
@@ -168,81 +351,7 @@ impl AppView {
                 "Queue request",
                 |s, _, cx| {
                     let text = s.fields.value("request-text", cx);
-                    if text.trim().is_empty() {
-                        s.error = Some("Write a request first.".into());
-                        cx.notify();
-                        return;
-                    }
-                    let mut targets = s
-                        .selection()
-                        .iter()
-                        .map(|h| RequestTarget::Element {
-                            page: h.page,
-                            size: Some(h.size),
-                            id: h.element.id,
-                        })
-                        .collect::<Vec<_>>();
-                    if let Some(covered) = s
-                        .cache
-                        .get("request-targets")
-                        .cloned()
-                        .and_then(|v| serde_json::from_value::<Vec<RequestTarget>>(v).ok())
-                    {
-                        targets = covered;
-                    }
-                    if targets.is_empty()
-                        && let Some((page, size)) = s.boundary
-                    {
-                        targets.push(RequestTarget::Boundary {
-                            page,
-                            size: Some(size),
-                        });
-                    }
-                    let attachments = s
-                        .cache
-                        .get("request-attachments")
-                        .cloned()
-                        .and_then(|v| serde_json::from_value(v).ok())
-                        .unwrap_or_default();
-                    let existing = s
-                        .cache
-                        .get("editing-request")
-                        .cloned()
-                        .and_then(|v| serde_json::from_value::<PendingRequest>(v).ok());
-                    let request = PendingRequest {
-                        id: existing.as_ref().map(|r| r.id).unwrap_or_else(Uuid::new_v4),
-                        text: text.clone(),
-                        attachments,
-                        targets,
-                        area: s
-                            .cache
-                            .get("request-area")
-                            .cloned()
-                            .and_then(|v| serde_json::from_value(v).ok()),
-                        requested_at: existing
-                            .as_ref()
-                            .map(|r| r.requested_at.clone())
-                            .unwrap_or_else(|| {
-                                chrono::Utc::now()
-                                    .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
-                            }),
-                        boundary_retry_order: existing
-                            .as_ref()
-                            .map(|r| r.boundary_retry_order.clone())
-                            .unwrap_or_default(),
-                    };
-                    s.cache.insert(
-                        "submitted-request".into(),
-                        json!({"id":request.id,"text":text}),
-                    );
-                    s.execute(
-                        if existing.is_some() {
-                            Command::UpdateRequest { request }
-                        } else {
-                            Command::AddRequest { request }
-                        },
-                        cx,
-                    );
+                    s.queue_request(text, cx);
                 },
                 cx,
             ))
