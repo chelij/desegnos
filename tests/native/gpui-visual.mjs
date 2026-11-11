@@ -115,8 +115,8 @@ const PANEL = {close: {x: 1331, y: 71}, text: {x: 1100, y: 192}, action: {x: 110
 const PROPERTIES = {x: 1240, y: 300};          // middle of the Properties dock body (scroll target)
 const TEXT_FIELD = {x: 1260, y: 408};          // text layer's multiline "Text" field
 const FILL_FIELD = {x: 1200, y: 140};          // fill row once the properties body is scrolled to the end
-const BOUNDARY_LABEL = {x: 300, y: 160};       // the label above the first page boundary
-const SECOND_PAGE_LABEL = {x: 280, y: 641};     // the second page's label, above its boundary
+const BOUNDARY_LABEL = {x: 90, y: 49};       // the label above the first page boundary
+const SECOND_PAGE_LABEL = {x: 826, y: 49};     // the second page's label, above its boundary
 const ADD_PHONE = {x: 1240, y: 300};           // "Add phone size" with the boundary panel at the end
 const GRID_BUTTON = {x: 1242, y: 888};         // status bar's "8 px grid" button
 const HISTORY_BUTTON = {x: 924, y: 22};        // app bar clock, with the Preview button present
@@ -126,15 +126,15 @@ const SAVE = {name: {x: 670, y: 430}, submit: {x: 690, y: 490}};
 const RECENT_ROW = {x: 300, y: 392};
 
 // Canvas points, all inside the first page boundary (300,180)-(900,620).
-const PAGE = {from: {x: 300, y: 180}, to: {x: 900, y: 620}};
-const PAGE_TWO = {from: {x: 280, y: 650}, to: {x: 600, y: 860}};
-const RECT = {from: {x: 340, y: 240}, to: {x: 640, y: 380}};
-const ELLIPSE = {from: {x: 660, y: 260}, to: {x: 840, y: 400}};
-const LINE = {from: {x: 660, y: 450}, to: {x: 860, y: 500}};
-const TEXT_POINT = {x: 360, y: 500};
-const REQUEST_AREA = {from: {x: 648, y: 248}, to: {x: 852, y: 412}};
-const MOVE = {from: {x: 420, y: 540}, to: {x: 480, y: 560}};
-const SECOND_RECT = {from: {x: 340, y: 430}, to: {x: 540, y: 520}};
+const PAGE = {from: {x: 74, y: 59}, to: {x: 554, y: 483}};
+const PAGE_TWO = {from: {x: 810, y: 60}, to: {x: 1090, y: 204}};
+const RECT = {from: {x: 114, y: 289}, to: {x: 374, y: 359}};
+const ELLIPSE = {from: {x: 404, y: 119}, to: {x: 524, y: 219}};
+const LINE = {from: {x: 404, y: 289}, to: {x: 524, y: 319}};
+const TEXT_POINT = {x: 124, y: 413};
+const REQUEST_AREA = {from: {x: 396, y: 111}, to: {x: 532, y: 227}};
+const MOVE = {from: {x: 170, y: 425}, to: {x: 230, y: 445}};
+const SECOND_RECT = {from: {x: 114, y: 129}, to: {x: 274, y: 209}};
 const DRAW_RECT_BUTTON = {x: 890, y: 110};     // request panel's "Draw rectangle" shape button
 const PASTE_INDEPENDENT = {x: 1108, y: 146};   // paste panel's second choice
 
@@ -219,6 +219,12 @@ const debugShot = async label => {
 // Run one React smoke state: act, settle, capture the cropped window, then move on.
 async function step(file, action, after) {
   try {
+    // Diagnosis aid: DESEGNOS_ABORT_AT=12 aborts the app before that step so a core dump shows where it is.
+    if (process.env.DESEGNOS_ABORT_AT && file.startsWith(process.env.DESEGNOS_ABORT_AT)) {
+      process.kill(app.pid, 'SIGABRT');
+      await delay(4000);
+      process.exit(3);
+    }
     await action();
     await delay(350);
     await shot(file);
@@ -343,44 +349,27 @@ try {
   });
 
   await step('12-Request-picks-two-layers-takes-typed-text-and-queues-a-pendi.png', async () => {
-    await type('v');
+    await type('f');
     await delay(250);
-    await click(490, 310);
+    await click(244, 324);
     await delay(400);
     await click(MOVE.from.x, MOVE.from.y, {modifiers: ['Shift']});
-    await delay(400);
-    await key('K', ['Control']);
-    await delay(900);
-    await click(PANEL.text.x, PANEL.text.y);
-    await delay(300);
+    await delay(600);
     await type('Make these two layers one card');
     await delay(300);
-    await click(PANEL.action.x, PANEL.action.y);
-    await delay(2000);
-    await click(PANEL.close.x, PANEL.close.y);
-    await delay(500);
-    // A canvas interaction refreshes the target outlines the queued request just added.
-    await clickAway();
-    await delay(1200);
+    await key('Return');
+    await delay(1500);
   });
 
   await step('13-A-request-rectangle-drawn-over-a-layer-targets-it.png', async () => {
-    await click(750, 330);
-    await delay(400);
-    await key('K', ['Control']);
-    await delay(800);
-    await click(DRAW_RECT_BUTTON.x, DRAW_RECT_BUTTON.y);
-    await delay(500);
+    await type('f');
+    await delay(250);
     await drag(REQUEST_AREA);
-    await delay(1000);
-    await click(PANEL.text.x, PANEL.text.y);
-    await delay(300);
+    await delay(800);
     await type('Turn this ellipse into a badge');
     await delay(300);
-    await click(PANEL.action.x, PANEL.action.y);
+    await key('Return');
     await delay(1300);
-    await click(PANEL.close.x, PANEL.close.y);
-    await delay(700);
   });
 
   await step('14-Select-the-text-layer-by-clicking-the-Select-button-and-move.png', async () => {
@@ -439,7 +428,7 @@ try {
     await delay(300);
     await key('V', ['Control', 'Shift']);
     await delay(900);
-    await click(PASTE_INDEPENDENT.x, PASTE_INDEPENDENT.y);
+    await key('Return');
     await delay(1000);
   });
 
