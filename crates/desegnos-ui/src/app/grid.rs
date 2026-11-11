@@ -36,56 +36,63 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
+        let t = crate::theme::tokens(cx);
         let project = self.session.project();
         let visible = project.show_grid;
         let settings = project.grid_settings;
-        content = content.child(self.button(
-            "grid-visible",
-            if visible {
-                "✓ Show grid"
-            } else {
-                "Show grid"
-            },
-            move |s, _, cx| s.execute(Command::SetGrid { enabled: !visible }, cx),
-            cx,
-        ));
-        content = content.child(self.button(
-            "grid-snap",
-            if settings.snap {
-                "✓ Snap to grid"
-            } else {
-                "Snap to grid"
-            },
-            move |s, _, cx| {
-                s.execute(
-                    Command::SetGridSettings {
-                        settings: GridSettings {
-                            snap: !settings.snap,
-                            ..settings
-                        },
-                    },
-                    cx,
-                )
-            },
-            cx,
-        ));
-        content = content.child(self.fields.input(
+        content = content.child(
+            crate::ui::check_row("grid-visible", "Show grid", visible, cx).on_click(cx.listener(
+                move |s, _, _, cx| s.execute(Command::SetGrid { enabled: !visible }, cx),
+            )),
+        );
+        let spacing = self.fields.state(
             "grid-spacing",
-            "Spacing",
             settings.spacing.to_string(),
             FieldMode::Single,
             window,
             cx,
-        ));
+        );
+        let mut units = div()
+            .flex()
+            .gap(px(1.))
+            .p(px(1.))
+            .rounded(px(crate::theme::RADIUS_SM))
+            .border_1()
+            .border_color(t.border)
+            .bg(t.control_track);
         for (unit, label) in [
             (GridUnit::Pixels, "Pixels"),
-            (GridUnit::Percent, "Percent of boundary"),
+            (GridUnit::Percent, "Percent"),
         ] {
-            let label = format!("{}{label}", if settings.unit == unit { "✓ " } else { "" });
-            content = content.child(self.button(
-                &format!("grid-unit-{unit:?}"),
-                &label,
-                move |s, _, cx| {
+            let selected = settings.unit == unit;
+            let cell = div()
+                .id(SharedString::from(format!("grid-unit-{unit:?}")))
+                .flex_1()
+                .h(px(crate::theme::CONTROL_MD - 4.))
+                .min_h(px(crate::theme::CONTROL_MD - 4.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(crate::theme::RADIUS_SM))
+                .border_1()
+                .border_color(if selected { t.border } else { rgba(0x00000000) })
+                .bg(if selected {
+                    t.surface_raised
+                } else {
+                    rgba(0x00000000)
+                })
+                .text_size(px(crate::theme::TEXT_SM))
+                .font_weight(if selected {
+                    crate::theme::WEIGHT_SEMIBOLD
+                } else {
+                    crate::theme::WEIGHT_MEDIUM
+                })
+                .text_color(if selected { t.accent_ink } else { t.muted })
+                .whitespace_nowrap()
+                .cursor_pointer()
+                .hover(move |d| d.text_color(t.text))
+                .child(label)
+                .on_click(cx.listener(move |s, _, _, cx| {
                     let Ok(spacing) = s.fields.value("grid-spacing", cx).parse::<f64>() else {
                         s.error = Some("Enter valid grid spacing.".into());
                         cx.notify();
@@ -101,32 +108,75 @@ impl AppView {
                         },
                         cx,
                     );
-                },
-                cx,
-            ));
+                }));
+            units = units.child(cell);
         }
-        content.child(self.button(
-            "apply-grid",
-            "Apply spacing",
-            move |s, _, cx| {
-                let Ok(spacing) = s.fields.value("grid-spacing", cx).parse::<f64>() else {
-                    s.error = Some("Enter valid grid spacing.".into());
-                    cx.notify();
-                    return;
-                };
+        content = content.child(
+            div()
+                .w_full()
+                .flex()
+                .items_end()
+                .gap(px(crate::theme::SPACE_5))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .child(crate::ui::labeled(
+                            "grid-spacing-label",
+                            "Grid spacing",
+                            crate::ui::field("grid-spacing-input", &spacing, cx),
+                        )),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .child(crate::ui::labeled("grid-unit-label", "Unit", units)),
+                ),
+        );
+        content = content.child(
+            crate::ui::check_row(
+                "grid-snap",
+                "Snap requests to the grid",
+                settings.snap,
+                cx,
+            )
+            .on_click(cx.listener(move |s, _, _, cx| {
                 s.execute(
                     Command::SetGridSettings {
                         settings: GridSettings {
-                            spacing,
+                            snap: !settings.snap,
                             ..settings
                         },
                     },
                     cx,
-                );
-            },
-            cx,
-        ))
+                )
+            })),
+        );
+        content.child(
+            div().flex().justify_start().child(
+                crate::ui::primary_button("apply-grid", "Save grid settings", cx).on_click(
+                    cx.listener(move |s, _, _, cx| {
+                        let Ok(spacing) = s.fields.value("grid-spacing", cx).parse::<f64>() else {
+                            s.error = Some("Enter valid grid spacing.".into());
+                            cx.notify();
+                            return;
+                        };
+                        s.execute(
+                            Command::SetGridSettings {
+                                settings: GridSettings {
+                                    spacing,
+                                    ..settings
+                                },
+                            },
+                            cx,
+                        );
+                    }),
+                ),
+            ),
+        )
     }
+
     pub(super) fn render_grid(&self) -> impl IntoElement {
         let camera = self.camera;
         let (gx, gy, ox, oy) = self.grid_axes(

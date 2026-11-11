@@ -2,7 +2,6 @@ use super::*;
 use crate::widgets::ChoiceOption;
 use desegnos_core::Scope;
 use gpui_component::{
-    button::Button,
     input::{Input, InputEvent},
     select::{Select, SelectEvent},
 };
@@ -1048,6 +1047,47 @@ impl AppView {
     }
 
     /// The project brief: overview, editable brief, rules and exceptions.
+    /// `.dossier-navigation`: the four brief tabs above the notes.
+    pub(super) fn brief_tabs(&self, cx: &Context<Self>) -> Div {
+        let t = crate::theme::tokens(cx);
+        let tab = self
+            .cache
+            .get("brief-tab")
+            .and_then(Value::as_str)
+            .unwrap_or("overview")
+            .to_owned();
+        let mut nav = div()
+            .flex_none()
+            .w_full()
+            .flex()
+            .flex_wrap()
+            .gap(px(2.))
+            .pt(px(crate::theme::SPACE_4))
+            .px(px(crate::theme::SPACE_5))
+            .border_b_1()
+            .border_color(t.border_soft);
+        for (id, label) in [
+            ("overview", "Overview"),
+            ("brief", "Brief"),
+            ("decisions", "Rules"),
+            ("exceptions", "Exceptions"),
+        ] {
+            nav = nav.child(
+                crate::ui::tab(
+                    SharedString::from(format!("brief-tab-{id}")),
+                    label,
+                    tab == id,
+                    cx,
+                )
+                .on_click(cx.listener(move |s, _, _, cx| {
+                    s.cache.insert("brief-tab".into(), json!(id));
+                    cx.notify();
+                })),
+            );
+        }
+        nav
+    }
+
     pub(super) fn project_panel(
         &mut self,
         mut content: Stateful<Div>,
@@ -1060,43 +1100,6 @@ impl AppView {
             .and_then(Value::as_str)
             .unwrap_or("overview")
             .to_owned();
-        let mut nav = div()
-            .flex()
-            .gap_1()
-            .border_b_1()
-            .border_color(chrome_color(0xe6e6e6, cx));
-        for (id, label) in [
-            ("overview", "Overview"),
-            ("brief", "Brief"),
-            ("decisions", "Rules"),
-            ("exceptions", "Exceptions"),
-        ] {
-            let selected = tab == id;
-            nav = nav.child(
-                div()
-                    .id(SharedString::from(format!("brief-tab-{id}")))
-                    .px_2()
-                    .py_1()
-                    .cursor_pointer()
-                    .border_b_2()
-                    .border_color(if selected {
-                        rgb(0x0d99ff)
-                    } else {
-                        rgba(0x00000000)
-                    })
-                    .text_color(if selected {
-                        chrome_color(0x1e1e1e, cx)
-                    } else {
-                        chrome_color(0x666666, cx)
-                    })
-                    .child(label)
-                    .on_click(cx.listener(move |s, _, _, cx| {
-                        s.cache.insert("brief-tab".into(), json!(id));
-                        cx.notify();
-                    })),
-            );
-        }
-        content = content.child(nav);
         let project = self.session.project().clone();
         let muted = chrome_color(0x666666, cx);
         match tab.as_str() {
@@ -1151,40 +1154,37 @@ impl AppView {
                     let is_editing = editing
                         .as_str()
                         .is_some_and(|value| value == id.to_string());
-                    let mut record = div()
+                    let record = div()
                         .flex()
                         .flex_col()
-                        .gap_1()
+                        .gap(px(crate::theme::SPACE_1))
                         .child(
                             div()
                                 .flex()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .font_weight(FontWeight::BOLD)
-                                        .child(decision.topic.clone()),
-                                )
+                                .items_baseline()
+                                .justify_between()
+                                .gap(px(crate::theme::SPACE_5))
+                                .child(crate::ui::h3(decision.topic.clone(), cx))
                                 .child(if decision.protected {
-                                    div()
-                                        .px_1()
-                                        .rounded_sm()
-                                        .bg(chrome_color(0xe6e6e6, cx))
-                                        .text_size(px(10.))
-                                        .child("Fixed")
+                                    crate::ui::badge("Fixed", cx).into_any_element()
                                 } else {
-                                    div()
+                                    div().into_any_element()
                                 }),
                         )
                         .child(div().child(decision.value.clone()))
                         .child(
                             div()
-                                .text_size(px(11.))
+                                .text_size(px(crate::theme::TEXT_SM))
                                 .text_color(muted)
                                 .child(scope_label(&project, &decision.scope)),
                         );
+                    let mut actions = div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(crate::theme::SPACE_4));
                     if !is_editing {
-                        record = record.child(self.panel_button(
+                        actions = actions.child(self.panel_button(
                             &format!("brief-rule-edit-{id}"),
                             "Edit rule",
                             false,
@@ -1193,20 +1193,23 @@ impl AppView {
                             cx,
                         ));
                     }
-                    record = record.child(self.panel_button(
-                        &format!("brief-rule-remove-{id}"),
-                        "Remove rule",
-                        false,
-                        false,
-                        move |s, _, cx| {
+                    actions = actions.child(
+                        crate::ui::ghost_button(
+                            format!("brief-rule-remove-{id}"),
+                            "Remove rule",
+                            cx,
+                        )
+                        .border_color(rgba(0x00000000))
+                        .bg(rgba(0x00000000))
+                        .text_color(crate::theme::tokens(cx).danger)
+                        .on_click(cx.listener(move |s, _, _, cx| {
                             if s.cache.get("brief-rule-edit") == Some(&json!(id.to_string())) {
                                 s.discard_brief_rule(cx);
                             }
                             s.execute(Command::RemoveDecision { decision_id: id }, cx);
-                        },
-                        cx,
-                    ));
-                    list = list.child(record);
+                        })),
+                    );
+                    list = list.child(crate::ui::card(record.child(actions), cx));
                 }
                 content = content.child(list).child(self.brief_rule_form(window, cx));
             }
@@ -1217,37 +1220,48 @@ impl AppView {
                 }
                 for exception in &project.exceptions {
                     let id = exception.id;
-                    list = list.child(
+                    list = list.child(crate::ui::card(
                         div()
                             .flex()
                             .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::BOLD)
-                                    .child(exception.rule.clone()),
-                            )
+                            .gap(px(crate::theme::SPACE_1))
+                            .child(crate::ui::h3(exception.rule.clone(), cx))
                             .child(div().child(exception.reason.clone()))
                             .child(
                                 div()
-                                    .text_size(px(11.))
+                                    .text_size(px(crate::theme::TEXT_SM))
                                     .text_color(muted)
                                     .child(scope_label(&project, &exception.scope)),
                             )
-                            .child(self.panel_button(
-                                &format!("brief-exception-remove-{id}"),
-                                "Remove exception",
-                                false,
-                                false,
-                                move |s, _, cx| {
-                                    s.execute(Command::RemoveException { exception_id: id }, cx)
-                                },
-                                cx,
-                            )),
-                    );
+                            .child(
+                                crate::ui::ghost_button(
+                                    format!("brief-exception-remove-{id}"),
+                                    "Remove exception",
+                                    cx,
+                                )
+                                .border_color(rgba(0x00000000))
+                                .bg(rgba(0x00000000))
+                                .text_color(crate::theme::tokens(cx).danger)
+                                .on_click(cx.listener(move |s, _, _, cx| {
+                                    s.execute(
+                                        Command::RemoveException { exception_id: id },
+                                        cx,
+                                    )
+                                })),
+                            ),
+                        cx,
+                    ));
                 }
-                content = content
-                    .child(list)
+                let entry = div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(crate::theme::SPACE_5))
+                    .mt(px(crate::theme::SPACE_6))
+                    .pt(px(crate::theme::SPACE_6))
+                    .border_t_1()
+                    .border_color(chrome_color(0xe6e6e6, cx))
+                    .child(crate::ui::section_label("Add an exception", cx))
                     .child(self.fields.input(
                         "brief-exception-rule",
                         "Which rule?",
@@ -1263,15 +1277,15 @@ impl AppView {
                         FieldMode::Multiline,
                         window,
                         cx,
+                    ))
+                    .child(self.scope_field(
+                        "brief-exception-scope",
+                        Scope::Project,
+                        false,
+                        window,
+                        cx,
                     ));
-                content = content.child(self.scope_field(
-                    "brief-exception-scope",
-                    Scope::Project,
-                    false,
-                    window,
-                    cx,
-                ));
-                content = content.child(self.panel_button(
+                content = content.child(list).child(entry.child(self.panel_button(
                     "brief-exception-add",
                     "Add exception",
                     true,
@@ -1300,7 +1314,7 @@ impl AppView {
                         );
                     },
                     cx,
-                ));
+                )));
             }
             _ => {
                 let brief = [
@@ -1317,16 +1331,26 @@ impl AppView {
                     let mut summary = div()
                         .flex()
                         .flex_col()
-                        .gap_2()
-                        .child(div().font_weight(FontWeight::BOLD).child("Project brief"));
+                        .gap(px(crate::theme::SPACE_3))
+                        .child(crate::ui::section_label("Project brief", cx));
                     for (label, value) in brief {
                         summary = summary.child(
                             div()
                                 .flex()
                                 .flex_col()
-                                .gap_1()
-                                .child(div().text_size(px(11.)).text_color(muted).child(label))
-                                .child(div().child(value)),
+                                .gap(px(crate::theme::SPACE_1))
+                                .child(
+                                    div()
+                                        .text_size(px(crate::theme::TEXT_XS))
+                                        .font_weight(crate::theme::WEIGHT_MEDIUM)
+                                        .text_color(muted)
+                                        .child(label),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(crate::theme::TEXT_SM))
+                                        .child(value),
+                                ),
                         );
                     }
                     overview = overview.child(summary);
@@ -1336,26 +1360,28 @@ impl AppView {
                         div()
                             .flex()
                             .flex_col()
-                            .gap_1()
-                            .child(div().font_weight(FontWeight::BOLD).child("Imported brand"))
+                            .gap(px(crate::theme::SPACE_1))
+                            .child(crate::ui::section_label("Imported brand", cx))
                             .child(div().child(identity.summary.clone()))
                             .child(
                                 div()
-                                    .text_size(px(11.))
+                                    .text_size(px(crate::theme::TEXT_SM))
+                                    .line_height(px(17.))
                                     .text_color(muted)
                                     .child(format!("From {}", identity.source_name)),
                             ),
                     );
                 }
                 if project.latest_generation.is_some() {
-                    overview = overview.child(self.panel_button(
-                        "review-latest-generation",
-                        "Latest generation · AI conversation ›",
-                        false,
-                        false,
-                        |s, _, cx| s.show_panel("generation", cx),
-                        cx,
-                    ));
+                    overview = overview.child(
+                        crate::ui::button(
+                            "review-latest-generation",
+                            "Latest generation · AI conversation",
+                            cx,
+                        )
+                        .child(crate::icons::icon("chevron-right", 14., muted))
+                        .on_click(cx.listener(|s, _, _, cx| s.show_panel("generation", cx))),
+                    );
                 }
                 if project.latest_generation.is_none()
                     && project.imported_identity.is_none()
@@ -1531,25 +1557,38 @@ impl AppView {
             .and_then(Value::as_bool)
             .or_else(|| decision.as_ref().map(|decision| decision.protected))
             .unwrap_or(false);
-        let mut form = div().flex().flex_col().gap_2().mt_3().child(
-            div()
-                .font_weight(FontWeight::BOLD)
-                .child(if decision.is_some() {
+        let mut form = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(crate::theme::SPACE_5))
+            .mt(px(crate::theme::SPACE_6))
+            .pt(px(crate::theme::SPACE_6))
+            .border_t_1()
+            .border_color(chrome_color(0xe6e6e6, cx))
+            .child(crate::ui::section_label(
+                if decision.is_some() {
                     "Edit rule"
                 } else {
                     "Add a rule"
-                }),
-        );
+                },
+                cx,
+            ));
         // A rule is identified by its topic, so an edited rule keeps its own.
         form = match &decision {
             Some(decision) => form
                 .child(
                     div()
-                        .text_size(px(11.))
+                        .text_size(px(crate::theme::TEXT_XS))
+                        .font_weight(crate::theme::WEIGHT_MEDIUM)
                         .text_color(chrome_color(0x666666, cx))
                         .child("Topic"),
                 )
-                .child(div().child(decision.topic.clone())),
+                .child(
+                    div()
+                        .text_size(px(crate::theme::TEXT_SM))
+                        .child(decision.topic.clone()),
+                ),
             None => form.child(self.fields.input(
                 "brief-rule-topic",
                 "Topic",
@@ -1597,7 +1636,9 @@ impl AppView {
         form = form.child(
             div()
                 .flex()
-                .gap_2()
+                .flex_wrap()
+                .items_center()
+                .gap(px(crate::theme::SPACE_4))
                 .child(self.panel_button(
                     "brief-rule-discard",
                     "Discard draft",
@@ -1666,27 +1707,8 @@ impl AppView {
     ) -> Stateful<Div> {
         let mut box_ = div()
             .id(SharedString::from(id.to_owned()))
-            .w(px(14.))
-            .h(px(14.))
             .flex_shrink_0()
-            .rounded_sm()
-            .border_1()
-            .border_color(if checked {
-                rgb(0x0d99ff)
-            } else {
-                chrome_color(0x999999, cx)
-            })
-            .bg(if checked {
-                rgb(0x0d99ff)
-            } else {
-                chrome_color(0xffffff, cx)
-            })
-            .text_color(rgb(0xffffff))
-            .text_size(px(10.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(if checked { "✓" } else { "" });
+            .child(crate::ui::checkbox(checked, cx));
         if !disabled {
             box_ = box_
                 .cursor_pointer()
@@ -1695,7 +1717,7 @@ impl AppView {
         box_
     }
 
-    /// A dock button that can read as the panel's main action.
+    /// A panel button that can read as the surface's main action.
     pub(super) fn panel_button(
         &self,
         id: &str,
@@ -1704,17 +1726,17 @@ impl AppView {
         disabled: bool,
         action: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
         cx: &Context<Self>,
-    ) -> Button {
-        let button = Button::new(SharedString::from(id.to_owned()))
-            .label(label.to_owned())
-            .small()
-            .disabled(disabled);
+    ) -> Stateful<Div> {
         let button = if primary {
-            button.primary()
+            crate::ui::primary_button(id.to_owned(), label.to_owned(), cx)
         } else {
-            button.ghost()
+            crate::ui::button(id.to_owned(), label.to_owned(), cx)
         };
-        button.on_click(cx.listener(move |s, _, window, cx| action(s, window, cx)))
+        if disabled {
+            crate::ui::disabled(button)
+        } else {
+            button.on_click(cx.listener(move |s, _, window, cx| action(s, window, cx)))
+        }
     }
 }
 

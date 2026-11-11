@@ -10,12 +10,11 @@ use desegnos_core::{
 use crate::icons::icon;
 use gpui::{prelude::*, *};
 use gpui_component::{
-    Disableable as _, Sizable as _, WindowExt as _,
-    button::{Button, ButtonVariants as _},
+    Sizable as _, WindowExt as _,
 };
 use serde_json::{Value, json};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet, VecDeque},
     rc::Rc,
     sync::{
@@ -146,7 +145,6 @@ struct OpenFailure {
 #[derive(Clone)]
 enum Modal {
     Save,
-    RenameProject,
     SaveConflict(Value),
     Quit,
     UpdateInstalled,
@@ -220,6 +218,12 @@ pub struct AppView {
     cache: BTreeMap<String, Value>,
     home: bool,
     panel: Option<&'static str>,
+    /// The Menu button's painted bounds, so its dropdown lands under it.
+    menu_bounds: Rc<Cell<Bounds<Pixels>>>,
+    /// The painted width of the menu panel, so a submenu opens past its right edge.
+    menu_width: Rc<Cell<Pixels>>,
+    /// The menu's open submenu, by entry id.
+    menu_sub: Option<String>,
     modal: Option<Modal>,
     fields: Fields,
     property_fields: property_fields::PropertyFields,
@@ -315,6 +319,9 @@ impl AppView {
             cache: BTreeMap::new(),
             home: true,
             panel: None,
+            menu_bounds: Rc::new(Cell::new(Bounds::default())),
+            menu_width: Rc::new(Cell::new(px(220.))),
+            menu_sub: None,
             modal: None,
             fields: Fields::default(),
             property_fields: property_fields::PropertyFields::default(),
@@ -475,13 +482,15 @@ impl AppView {
         self.invoke("close_preview", json!({}), cx);
         cx.notify();
     }
+    /// The native preview page fills the overlay's content area, below its 36px bar.
     fn preview_bounds(&self, window: &Window) -> wry::Rect {
+        const BAR: f64 = 36.;
         wry::Rect {
-            position: wry::dpi::LogicalPosition::new(LEFT + 16., TOP + 48.).into(),
+            position: wry::dpi::LogicalPosition::new(LEFT + 13., TOP + 12. + BAR).into(),
             size: wry::dpi::LogicalSize::new(
-                (f64::from(window.viewport_size().width) - LEFT - self.right_inset() - 32.)
+                (f64::from(window.viewport_size().width) - LEFT - self.right_inset() - 26.)
                     .max(100.),
-                (f64::from(window.viewport_size().height) - TOP - 88.).max(100.),
+                (f64::from(window.viewport_size().height) - TOP - 24. - BAR - 2.).max(100.),
             )
             .into(),
         }
@@ -633,7 +642,7 @@ impl AppView {
         label: &str,
         action: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
         cx: &Context<Self>,
-    ) -> Button {
+    ) -> Stateful<Div> {
         let disabled = match id {
             "generation" => {
                 !(self.workspace["canGenerateFromBrief"] == true
@@ -669,12 +678,12 @@ impl AppView {
             }
             _ => false,
         };
-        Button::new(SharedString::from(id.to_owned()))
-            .disabled(disabled)
-            .label(label.to_owned())
-            .ghost()
-            .small()
-            .on_click(cx.listener(move |s, _, w, cx| action(s, w, cx)))
+        let button = crate::ui::button(id.to_owned(), label.to_owned(), cx);
+        if disabled {
+            crate::ui::disabled(button)
+        } else {
+            button.on_click(cx.listener(move |s, _, w, cx| action(s, w, cx)))
+        }
     }
 }
 impl AppView {
@@ -1110,7 +1119,10 @@ impl Render for AppView {
         {
             Some("light") => gpui_component::ThemeMode::Light,
             Some("dark") => gpui_component::ThemeMode::Dark,
-            _ => window.appearance().into(),
+            Some("system") => window.appearance().into(),
+            // The saved preference arrives with the first workspace reply; until then the
+            // editor opens light, as the reference app's initial state does.
+            _ => gpui_component::ThemeMode::Light,
         };
         if gpui_component::Theme::global(cx).mode != mode {
             gpui_component::Theme::change(mode, Some(window), cx);
@@ -1446,36 +1458,70 @@ impl Render for AppView {
             .child(self.render_selection_chrome(window, cx));
         root = root.child(canvas);
         if self.web.is_some() {
+            let t = crate::theme::tokens(cx);
             root = root.child(
                 div()
                     .absolute()
-                    .left(px((LEFT + 16.) as f32))
-                    .top(px((TOP + 10.) as f32))
+                    .left(px((LEFT + 12.) as f32))
+                    .top(px((TOP + 12.) as f32))
+                    .right(px((self.right_inset() + 12.) as f32))
+                    .bottom(px(12.))
                     .flex()
-                    .gap_2()
-                    .child(self.button(
-                        "reload-preview",
-                        "Reload",
-                        |s, _, cx| {
-                            if let Some(web) = &s.web
-                                && let Err(error) = web.reload()
-                            {
-                                s.error = Some(error.to_string());
-                                cx.notify();
-                            }
-                        },
-                        cx,
-                    ))
-                    .child(self.button(
-                        "preview-in-browser",
-                        "Open in browser",
-                        |s, _, cx| {
-                            if let Some(url) = s.preview_url.clone() {
-                                s.invoke("open_preview_link", json!({"url":url}), cx);
-                            }
-                        },
-                        cx,
-                    )),
+                    .flex_col()
+                    .overflow_hidden()
+                    .rounded(px(crate::theme::RADIUS_LG))
+                    .border_1()
+                    .border_color(t.border)
+                    .bg(t.surface_raised)
+                    .shadow(t.shadow_2())
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap(px(crate::theme::SPACE_2))
+                            .px(px(crate::theme::SPACE_4))
+                            .py(px(3.))
+                            .border_b_1()
+                            .border_color(t.border_soft)
+                            .bg(t.surface)
+                            .child(
+                                div()
+                                    .text_size(px(crate::theme::TEXT_XS))
+                                    .font_weight(crate::theme::WEIGHT_MEDIUM)
+                                    .child("Preview"),
+                            )
+                            .child(div().flex_1())
+                            .child(self.button(
+                                "reload-preview",
+                                "Reload",
+                                |s, _, cx| {
+                                    if let Some(web) = &s.web
+                                        && let Err(error) = web.reload()
+                                    {
+                                        s.error = Some(error.to_string());
+                                        cx.notify();
+                                    }
+                                },
+                                cx,
+                            ))
+                            .child(self.button(
+                                "preview-in-browser",
+                                "Open in browser",
+                                |s, _, cx| {
+                                    if let Some(url) = s.preview_url.clone() {
+                                        s.invoke("open_preview_link", json!({"url":url}), cx);
+                                    }
+                                },
+                                cx,
+                            ))
+                            .child(self.button(
+                                "close-preview",
+                                "Close (Esc)",
+                                |s, _, cx| s.dismiss_preview(cx),
+                                cx,
+                            )),
+                    ),
             );
         }
         root = root.child(self.render_header(cx));
@@ -1502,6 +1548,9 @@ impl Render for AppView {
         }
         if self.minimap {
             root = root.child(self.render_minimap(window, cx));
+        }
+        if let Some(pill) = self.render_play_pill(window, cx) {
+            root = root.child(pill);
         }
         root = root.child(self.render_activity(cx));
         let mut root = root.child(self.render_status(window, cx));

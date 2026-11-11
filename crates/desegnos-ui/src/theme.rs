@@ -113,6 +113,8 @@ pub struct Tokens {
     pub accent_mix_32: Rgba,
     /// `color-mix(in srgb, var(--accent) 45%, transparent)`, the dock resizer's hover fill.
     pub accent_mix_45: Rgba,
+    /// `color-mix(in srgb, var(--accent) 40%, transparent)`, as the info notice border.
+    pub accent_mix_40: Rgba,
 }
 
 impl Tokens {
@@ -225,6 +227,7 @@ pub static LIGHT: LazyLock<Tokens> = LazyLock::new(|| {
         start_dot: alpha(rgb(0xe6e6e6), 0.3),
         accent_mix_32,
         accent_mix_45,
+        accent_mix_40: alpha(accent, 0.4),
     }
 });
 
@@ -274,6 +277,7 @@ pub static DARK: LazyLock<Tokens> = LazyLock::new(|| {
         start_dot: alpha(rgb(0x383838), 0.45),
         accent_mix_32,
         accent_mix_45,
+        accent_mix_40: alpha(accent, 0.4),
     }
 });
 
