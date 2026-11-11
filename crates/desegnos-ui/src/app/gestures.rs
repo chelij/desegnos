@@ -269,7 +269,12 @@ impl AppView {
             let mut element = empty_element(kind.clone(), rect);
             element.rotation = rotation;
             if kind == ElementKind::Text {
-                element.style.text_style.size = super::inline_text::CANVAS_TEXT_SIZE;
+                let output = target
+                    .as_ref()
+                    .and_then(|(page, _)| self.session.project().page(*page).ok())
+                    .map(|p| p.output)
+                    .unwrap_or_default();
+                element.style.text_style.size = new_text_size(output);
             } else if kind == ElementKind::Line {
                 element.style.stroke.color = Some("#222222".into());
                 element.style.stroke.width = 2.;

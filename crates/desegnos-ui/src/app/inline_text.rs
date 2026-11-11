@@ -1,10 +1,6 @@
 use super::*;
 use gpui_component::input::{Input, InputEvent};
 
-/// The text size a new text layer starts with, as the Text tool places it; the same 20px the
-/// React canvas gives a new text layer on a webpage.
-pub(super) const CANVAS_TEXT_SIZE: f64 = 20.;
-
 impl AppView {
     /// A Text-tool press starts a draft where it landed: the layer only exists once committed.
     pub(super) fn begin_text_draft(
@@ -58,7 +54,13 @@ impl AppView {
             },
         );
         element.text = text;
-        element.style.text_style.size = CANVAS_TEXT_SIZE;
+        element.style.text_style.size = new_text_size(
+            self.session
+                .project()
+                .page(draft.page)
+                .map(|p| p.output)
+                .unwrap_or_default(),
+        );
         // The core measures Hug text after the insert, so the box hugs what was typed.
         element.style.sizing.width = if draft.hugs {
             desegnos_core::SizingMode::Fit
@@ -133,7 +135,13 @@ impl AppView {
         }
         let text = input.read(cx).value().to_string();
         let [x, y, zoom] = self.camera;
-        let font_size = CANVAS_TEXT_SIZE * zoom;
+        let output = self
+            .session
+            .project()
+            .page(draft.page)
+            .map(|p| p.output)
+            .unwrap_or_default();
+        let font_size = new_text_size(output) * zoom;
         let colour = crate::theme::tokens(cx).text;
         // The core measures a text layer the same way, so the draft box is the box it becomes.
         let width = if !draft.hugs {

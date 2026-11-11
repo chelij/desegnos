@@ -4,8 +4,8 @@ use crate::{
     widgets::{FieldMode, Fields},
 };
 use desegnos_core::{
-    Appearance, CanvasTemplate, Command, Element, ElementKind, ElementPatch, Project, Rect,
-    Session, empty_element,
+    Appearance, CanvasTemplate, Command, Element, ElementKind, ElementPatch, OutputType, Project,
+    Rect, Session, empty_element,
 };
 use crate::icons::icon;
 use gpui::{prelude::*, *};
@@ -1642,6 +1642,16 @@ fn color(value: &str) -> Hsla {
         })
         .unwrap_or(rgb(0x222222))
         .into()
+}
+
+/// The text size a new text layer starts with, by what its boundary ships as: the React canvas
+/// gives a webpage 20, a slide 48, and an image 40, from the Text tool or the Insert panel.
+fn new_text_size(output: OutputType) -> f64 {
+    match output {
+        OutputType::Webpage => 20.,
+        OutputType::Slide => 48.,
+        OutputType::Image => 40.,
+    }
 }
 
 mod actions;
