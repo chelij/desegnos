@@ -104,7 +104,7 @@ impl AppView {
             .unwrap_or(false);
         let toggle_state = state.clone();
         let t = crate::theme::tokens(cx);
-        let mut column = div()
+        let column = div()
             .w_full()
             .min_w(px(0.))
             .flex()
@@ -173,6 +173,11 @@ impl AppView {
                         }
                     })),
             );
+        let field = div()
+            .relative()
+            .w_full()
+            .min_w(px(0.))
+            .child(row);
         if open {
             let fresh_search = !self.property_fields.inputs.contains_key(&search_key);
             let search = self.property_state(
@@ -205,26 +210,11 @@ impl AppView {
             if !query.is_empty() {
                 fonts.retain(|family| family.to_ascii_lowercase().contains(&query));
             }
-            column = column.child(row).child(
-                Input::new(&search)
-                    .small()
-                    .h(px(crate::theme::PROPS_FIELD))
-                    .w_full()
-                    .rounded(px(crate::theme::RADIUS_SM))
-                    .border_color(t.border)
-                    .bg(t.surface_raised)
-                    .text_size(px(crate::theme::TEXT_SM)),
-            );
             let mut list = div()
                 .id(SharedString::from(format!("{key}-fonts")))
                 .w_full()
                 .max_h(px(220.))
                 .overflow_y_scroll()
-                .rounded(px(crate::theme::RADIUS_SM))
-                .border_1()
-                .border_color(t.border)
-                .bg(t.surface_raised)
-                .p(px(crate::theme::SPACE_1))
                 .flex()
                 .flex_col();
             let empty = fonts.is_empty();
@@ -263,10 +253,38 @@ impl AppView {
                         .child("No matching fonts"),
                 );
             }
-            column = column.child(list);
-            return column;
+            let popover = div()
+                .w_full()
+                .min_w(px(0.))
+                .flex()
+                .flex_col()
+                .gap(px(crate::theme::SPACE_1))
+                .p(px(crate::theme::SPACE_1))
+                .rounded(px(crate::theme::RADIUS_SM))
+                .border_1()
+                .border_color(t.border)
+                .bg(t.surface_raised)
+                .shadow(t.shadow_2())
+                .child(
+                    Input::new(&search)
+                        .small()
+                        .h(px(crate::theme::PROPS_FIELD))
+                        .w_full()
+                        .rounded(px(crate::theme::RADIUS_SM))
+                        .border_color(t.border)
+                        .bg(t.surface_raised)
+                        .text_size(px(crate::theme::TEXT_SM)),
+                )
+                .child(list);
+            return column.child(field).child(deferred(
+                anchored()
+                    .anchor(Corner::TopLeft)
+                    .position_mode(AnchoredPositionMode::Local)
+                    .position(point(px(0.), px(crate::theme::PROPS_FIELD + 4.)))
+                    .child(popover),
+            ));
         }
-        column.child(row)
+        column.child(field)
     }
 
     /// A family the project names but this machine cannot draw reads in Archivo instead.
