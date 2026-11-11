@@ -99,7 +99,6 @@ enum Modal {
         args: Value,
     },
 }
-type PropertyBinding = ((Uuid, Uuid, Uuid), &'static str, Value);
 pub struct AppView {
     session: Session,
     display_project: Option<Project>,
@@ -146,8 +145,7 @@ pub struct AppView {
     panel: Option<&'static str>,
     modal: Option<Modal>,
     fields: Fields,
-    property_bindings: BTreeMap<String, PropertyBinding>,
-    property_target: Option<(Uuid, Uuid, Uuid)>,
+    property_fields: property_fields::PropertyFields,
     native_queue: VecDeque<(String, Value, Option<Uuid>)>,
     native_busy: bool,
     last_poll: Instant,
@@ -212,8 +210,7 @@ impl AppView {
             panel: None,
             modal: None,
             fields: Fields::default(),
-            property_bindings: BTreeMap::new(),
-            property_target: None,
+            property_fields: property_fields::PropertyFields::default(),
             native_queue: VecDeque::new(),
             native_busy: false,
             last_poll: Instant::now(),
@@ -1090,6 +1087,12 @@ mod play;
 mod pointer_panel;
 mod project_panels;
 mod properties;
+mod property_behaviour;
+mod property_code;
+mod property_colour;
+mod property_fields;
+mod property_font;
+mod property_request;
 mod request_geometry;
 mod request_markers;
 mod requests;
