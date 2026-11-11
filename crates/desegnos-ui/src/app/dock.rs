@@ -311,7 +311,9 @@ impl AppView {
             }))
             .overflow_hidden()
             .when(narrow, |d| {
-                d.items_center().pt(px(crate::theme::SPACE_5))
+                d.items_center()
+                    .gap(px(crate::theme::SPACE_1))
+                    .pt(px(crate::theme::SPACE_3))
             })
             .bg(t.surface)
             .border_l_1()
@@ -319,18 +321,20 @@ impl AppView {
             .flex()
             .flex_col();
         if narrow {
-            for (key, label, icon_name) in [
-                ("history", "History", "history"),
-                ("export", "Export", "external"),
-                ("properties", "Properties", "properties"),
-                ("layers", "Layers", "layers"),
-            ] {
+            // The rail mirrors the web dock: one icon per section the editor actually has, so
+            // History and Export only appear while they are open in the dock.
+            for (key, name, _) in panels {
+                let icon_name = match key {
+                    "history" => "history",
+                    "export" => "external",
+                    _ => "properties",
+                };
                 dock = dock.child(
                     div()
                         .id(SharedString::from(format!("dock-show-{key}")))
                         .w(px(32.))
                         .h(px(32.))
-                        .mb(px(crate::theme::SPACE_1))
+                        .min_h(px(32.))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -339,7 +343,7 @@ impl AppView {
                         .text_color(t.text)
                         .hover(move |d| d.bg(t.surface_muted))
                         .child(icon(icon_name, crate::theme::ICON_MD, t.text))
-                        .tooltip(crate::ui::tip(label))
+                        .tooltip(crate::ui::tip(name))
                         .on_click(cx.listener(move |s, _, _, cx| {
                             s.dock_layout.set_open(key, true);
                             s.dock_layout.dock_width = s.dock_layout.dock_width.max(RIGHT);
