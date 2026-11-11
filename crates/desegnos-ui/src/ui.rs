@@ -196,6 +196,14 @@ pub fn disabled(control: Stateful<Div>) -> Stateful<Div> {
     control.opacity(0.4).cursor_default()
 }
 
+/// A borderless `Input` filling one row of the dock at `height` with 12px text.
+///
+/// `Input` has an inherent `h()` that only sizes multi-line fields and shadows `Styled::h`,
+/// so a single-line field has to be sized through the style refinement instead.
+fn row_input(state: &Entity<InputState>, height: f32) -> Input {
+    Styled::h(Input::new(state).appearance(false), px(height)).text_size(px(TEXT_SM))
+}
+
 /// A field with an inline prefix label, as used for `X`, `Y`, `W` and `H`.
 pub fn prefixed_field(
     key: impl Into<SharedString>,
@@ -232,7 +240,7 @@ pub fn prefixed_field(
             div()
                 .flex_1()
                 .min_w(px(0.))
-                .child(Input::new(state).appearance(false).h(px(CONTROL_SM - 2.))),
+                .child(row_input(state, PROPS_FIELD - 2.)),
         );
     if let Some(unit) = unit {
         row = row.child(
@@ -282,7 +290,7 @@ pub fn prefixed_icon_field(
             div()
                 .flex_1()
                 .min_w(px(0.))
-                .child(Input::new(state).appearance(false).h(px(CONTROL_SM - 2.))),
+                .child(row_input(state, PROPS_FIELD - 2.)),
         );
     if let Some(unit) = unit {
         row = row.child(
@@ -360,18 +368,13 @@ pub fn dock_icon_button(
         .child(icon(name, ICON_MD, t.muted))
 }
 
-/// `.dock-action`: the compact 26px bordered button inside Properties and Layers.
+/// `button`: the 28px bordered button the dock actions use, 12px text and 12px inset.
 pub fn dock_action(
     id: impl Into<SharedString>,
     label: impl Into<SharedString>,
     cx: &App,
 ) -> Stateful<Div> {
-    hoverable(control(id, cx), cx)
-        .h(px(PROPS_FIELD))
-        .min_h(px(PROPS_FIELD))
-        .px(px(SPACE_4))
-        .text_size(px(TEXT_XS))
-        .child(label.into())
+    hoverable(control(id, cx), cx).child(label.into())
 }
 
 /// `.history-action`: a borderless accent link on the left of its row.
@@ -402,17 +405,16 @@ pub fn field_input(
     cx: &App,
 ) -> gpui_component::input::Input {
     let t = tokens(cx);
-    Input::new(state)
-        .small()
-        .h(px(PROPS_FIELD))
+    Styled::h(Input::new(state).small(), px(CONTROL_MD))
         .w_full()
+        .px(px(SPACE_4))
         .rounded(px(RADIUS_SM))
         .border_color(t.border)
         .bg(t.surface_raised)
         .text_size(px(TEXT_SM))
 }
 
-/// A bordered select sized like the property fields beside it.
+/// `select`: a bordered 28px select with 8px inset text.
 pub fn props_select(
     state: &Entity<ChoiceState>,
     width: Option<Pixels>,
@@ -421,7 +423,8 @@ pub fn props_select(
     let t = tokens(cx);
     let mut select = Select::new(state)
         .small()
-        .h(px(PROPS_FIELD))
+        .h(px(CONTROL_MD))
+        .px(px(SPACE_4))
         .rounded(px(RADIUS_SM))
         .border_color(t.border)
         .bg(t.surface_raised)
@@ -658,7 +661,7 @@ pub fn field(id: impl Into<SharedString>, state: &Entity<InputState>, cx: &App) 
             div()
                 .flex_1()
                 .min_w(px(0.))
-                .child(Input::new(state).appearance(false).h(px(CONTROL_SM - 2.))),
+                .child(row_input(state, CONTROL_MD - 2.)),
         )
 }
 
