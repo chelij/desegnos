@@ -65,8 +65,6 @@ impl AppView {
             .p(px(theme::SPACE_3))
             .relative()
             .bg(t.canvas_bed)
-            .text_color(t.muted)
-            .group_hover(group, move |d| d.text_color(t.text))
             .child(
                 gpui::canvas(
                     |_, _, _| {},
@@ -95,7 +93,16 @@ impl AppView {
                 .left_0()
                 .size_full(),
             )
-            .child(svg().path(preview_asset(kind)).w_full().h_full())
+            // `Svg` paints only when its own style carries a colour, so the outline
+            // gets the tile's line colour here instead of inheriting it.
+            .child(
+                svg()
+                    .path(preview_asset(kind))
+                    .w_full()
+                    .h_full()
+                    .text_color(t.muted)
+                    .group_hover(group, move |d| d.text_color(t.text)),
+            )
     }
 
     fn start_tile(
