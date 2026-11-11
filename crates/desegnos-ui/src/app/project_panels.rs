@@ -53,6 +53,7 @@ impl AppView {
             "delete_alternative",
             "compact_history",
         ];
+        let t = crate::theme::tokens(cx);
         let history = self
             .cache
             .get("get_project_history")
@@ -104,17 +105,26 @@ impl AppView {
         }
         content = content.child(
             div()
+                .w_full()
                 .flex()
+                .flex_col()
                 .items_center()
-                .gap_2()
-                .text_size(px(12.))
-                .font_weight(FontWeight::MEDIUM)
+                .gap(px(crate::theme::SPACE_3))
+                .text_size(px(crate::theme::TEXT_SM))
+                .font_weight(crate::theme::WEIGHT_MEDIUM)
+                .text_color(t.text)
                 .child("Alternative")
                 .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(Select::new(&state).w_full()),
+                    div().w_full().min_w(px(0.)).child(
+                        Select::new(&state)
+                            .small()
+                            .h(px(crate::theme::CONTROL_MD))
+                            .w_full()
+                            .rounded(px(crate::theme::RADIUS_SM))
+                            .border_color(t.border)
+                            .bg(t.surface_raised)
+                            .text_size(px(crate::theme::TEXT_SM)),
+                    ),
                 ),
         );
         if !self.fields.contains("history-name") {
@@ -158,16 +168,25 @@ impl AppView {
             })
             .detach();
         }
+        let history_name = self
+            .fields
+            .state("history-name", "", FieldMode::Single, window, cx);
+        let name_input = || {
+            Input::new(&history_name)
+                .small()
+                .h(px(crate::theme::CONTROL_SM))
+                .rounded(px(crate::theme::RADIUS_SM))
+                .border_color(t.border)
+                .bg(t.surface_raised)
+                .text_size(px(crate::theme::TEXT_SM))
+        };
         let draft = self.fields.value("history-name", cx);
         let draft_ok = !busy && !draft.trim().is_empty();
         let creating = mode["kind"] == "creating";
         if creating {
-            let mut create = Button::new("history-create")
-                .small()
-                .primary()
-                .label("Create");
+            let mut create = crate::ui::primary_small("history-create", "Create", cx);
             if !draft_ok {
-                create = create.disabled(true);
+                create = crate::ui::disabled(create);
             } else {
                 create = create.on_click(cx.listener(|s, _, _, cx| {
                     let name = s.fields.value("history-name", cx).trim().to_owned();
@@ -179,41 +198,29 @@ impl AppView {
             }
             content = content.child(
                 div()
+                    .w_full()
                     .flex()
                     .flex_wrap()
                     .items_center()
-                    .gap_1()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(120.))
-                            .child(
-                                Input::new(&self.fields.state(
-                                    "history-name",
-                                    "",
-                                    FieldMode::Single,
-                                    window,
-                                    cx,
-                                ))
-
-                            ),
-                    )
+                    .gap(px(crate::theme::SPACE_2))
+                    .child(div().flex_1().min_w(px(120.)).child(name_input()))
                     .child(create)
-                    .child(Button::new("history-create-cancel").small().ghost().label("Cancel").on_click(
-                        cx.listener(|s, _, _, cx| {
-                            s.cache.remove("history-mode");
-                            s.fields.reset("history-name");
-                            cx.notify();
-                        }),
-                    )),
+                    .child(
+                        crate::ui::dock_action("history-create-cancel", "Cancel", cx)
+                            .h(px(crate::theme::CONTROL_SM))
+                            .min_h(px(crate::theme::CONTROL_SM))
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                s.cache.remove("history-mode");
+                                s.fields.reset("history-name");
+                                cx.notify();
+                            })),
+                    ),
             );
         } else {
-            let mut create = Button::new("history-new-alternative")
-                .small()
-                .ghost()
-                .label("New alternative");
+            let mut create =
+                crate::ui::dock_link_action("history-new-alternative", "New alternative", cx);
             if busy || history.is_null() {
-                create = create.disabled(true);
+                create = crate::ui::disabled(create);
             } else {
                 create = create.on_click(cx.listener(|s, _, _, cx| {
                     s.cache.insert("history-mode".into(), json!({"kind": "creating"}));
@@ -223,12 +230,9 @@ impl AppView {
             }
             content = content.child(create);
         }
-        let mut compact = Button::new("history-compact")
-            .small()
-            .ghost()
-            .label("Compact history");
+        let mut compact = crate::ui::dock_link_action("history-compact", "Compact history", cx);
         if busy || history.is_null() {
-            compact = compact.disabled(true);
+            compact = crate::ui::disabled(compact);
         } else {
             compact = compact.on_click(cx.listener(|s, _, _, cx| {
                 s.invoke("compact_history", json!({}), cx);
@@ -241,26 +245,29 @@ impl AppView {
             .cloned()
             .collect::<Vec<_>>();
         if !alternatives.is_empty() {
-            let mut list = div().flex().flex_col().gap_1().w_full();
+            let mut list = div()
+                .flex()
+                .flex_col()
+                .gap(px(crate::theme::SPACE_1))
+                .w_full();
             for branch in alternatives {
                 let name = branch["name"].as_str().unwrap_or_default().to_owned();
                 let row = div()
                     .flex()
                     .flex_col()
-                    .gap_1()
-                    .p_2()
+                    .gap(px(crate::theme::SPACE_2))
+                    .px(px(crate::theme::SPACE_3))
+                    .py(px(crate::theme::SPACE_2))
                     .w_full()
                     .border_1()
-                    .border_color(chrome_color(0xd4d4d4, cx))
-                    .rounded_md();
+                    .border_color(t.border_soft)
+                    .rounded(px(crate::theme::RADIUS_MD));
                 let row = if mode["kind"] == "renaming" && mode["branch"] == json!(name) {
                     let rename = name.clone();
-                    let mut rename_button = Button::new("history-rename-apply")
-                        .small()
-                        .primary()
-                        .label("Rename");
+                    let mut rename_button =
+                        crate::ui::primary_small("history-rename-apply", "Rename", cx);
                     if !draft_ok {
-                        rename_button = rename_button.disabled(true);
+                        rename_button = crate::ui::disabled(rename_button);
                     } else {
                         rename_button = rename_button.on_click(cx.listener(move |s, _, _, cx| {
                             let to = s.fields.value("history-name", cx).trim().to_owned();
@@ -279,116 +286,99 @@ impl AppView {
                             .flex()
                             .flex_wrap()
                             .items_center()
-                            .gap_1()
-                            .child(
-                                Input::new(&self.fields.state(
-                                    "history-name",
-                                    "",
-                                    FieldMode::Single,
-                                    window,
-                                    cx,
-                                ))
-
-                            )
+                            .gap(px(crate::theme::SPACE_2))
+                            .child(div().flex_1().min_w(px(120.)).child(name_input()))
                             .child(rename_button)
-                            .child(Button::new("history-rename-cancel").small().ghost().label("Cancel").on_click(
-                                cx.listener(|s, _, _, cx| {
-                                    s.cache.remove("history-mode");
-                                    s.fields.reset("history-name");
-                                    cx.notify();
-                                }),
-                            )),
+                            .child(
+                                crate::ui::dock_action("history-rename-cancel", "Cancel", cx)
+                                    .h(px(crate::theme::CONTROL_SM))
+                                    .min_h(px(crate::theme::CONTROL_SM))
+                                    .on_click(cx.listener(|s, _, _, cx| {
+                                        s.cache.remove("history-mode");
+                                        s.fields.reset("history-name");
+                                        cx.notify();
+                                    })),
+                            ),
                     )
                 } else if mode["kind"] == "deleting" && mode["branch"] == json!(name) {
-                    let mut delete = Button::new("history-delete-apply")
-                        .small()
-                        .danger()
-                        .label("Delete");
+                    let mut delete = crate::ui::danger_small("history-delete-apply", "Delete", cx);
                     if busy {
-                        delete = delete.disabled(true);
+                        delete = crate::ui::disabled(delete);
                     } else {
                         let branch = name.clone();
                         delete = delete.on_click(cx.listener(move |s, _, _, cx| {
-                            s.invoke(
-                                "delete_alternative",
-                                json!({ "name": branch }),
-                                cx,
-                            );
+                            s.invoke("delete_alternative", json!({ "name": branch }), cx);
                             s.cache.remove("history-mode");
                             cx.notify();
                         }));
                     }
                     row.child(
                         div()
-                            .text_xs()
-                            .text_color(chrome_color(0x666666, cx))
+                            .text_size(px(crate::theme::TEXT_XS))
+                            .text_color(t.muted)
                             .child(format!("Delete “{name}” and its versions?")),
                     )
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap_1()
+                            .gap(px(crate::theme::SPACE_2))
                             .child(delete)
-                            .child(Button::new("history-delete-cancel").small().ghost().label("Cancel").on_click(
-                                cx.listener(|s, _, _, cx| {
-                                    s.cache.remove("history-mode");
-                                    cx.notify();
-                                }),
-                            )),
+                            .child(
+                                crate::ui::dock_action("history-delete-cancel", "Cancel", cx)
+                                    .h(px(crate::theme::CONTROL_SM))
+                                    .min_h(px(crate::theme::CONTROL_SM))
+                                    .on_click(cx.listener(|s, _, _, cx| {
+                                        s.cache.remove("history-mode");
+                                        cx.notify();
+                                    })),
+                            ),
                     )
                 } else {
                     let rename = name.clone();
                     let remove = name.clone();
+                    let mut rename_button =
+                        crate::ui::dock_link_action("history-rename", "Rename", cx);
+                    if busy {
+                        rename_button = crate::ui::disabled(rename_button);
+                    } else {
+                        rename_button = rename_button.on_click(cx.listener(move |s, _, _, cx| {
+                            s.cache.insert(
+                                "history-mode".into(),
+                                json!({"kind": "renaming", "branch": rename}),
+                            );
+                            s.fields.reset("history-name");
+                            cx.notify();
+                        }));
+                    }
+                    let mut delete_button =
+                        crate::ui::dock_link_action("history-delete", "Delete", cx);
+                    if busy {
+                        delete_button = crate::ui::disabled(delete_button);
+                    } else {
+                        delete_button = delete_button.on_click(cx.listener(move |s, _, _, cx| {
+                            s.cache.insert(
+                                "history-mode".into(),
+                                json!({"kind": "deleting", "branch": remove}),
+                            );
+                            cx.notify();
+                        }));
+                    }
                     row.child(
                         div()
                             .flex()
                             .items_center()
-                            .gap_2()
+                            .gap(px(crate::theme::SPACE_2))
                             .child(
                                 div()
                                     .flex_1()
-                                    .min_w_0()
-                                    .text_size(px(12.))
+                                    .min_w(px(0.))
+                                    .text_size(px(crate::theme::TEXT_SM))
+                                    .text_color(t.text)
                                     .child(name.clone()),
                             )
-                            .child({
-                                let mut button = Button::new("history-rename")
-                                    .small()
-                                    .ghost()
-                                    .label("Rename");
-                                if busy {
-                                    button = button.disabled(true);
-                                } else {
-                                    button = button.on_click(cx.listener(move |s, _, _, cx| {
-                                        s.cache.insert(
-                                            "history-mode".into(),
-                                            json!({"kind": "renaming", "branch": rename}),
-                                        );
-                                        s.fields.reset("history-name");
-                                        cx.notify();
-                                    }));
-                                }
-                                button
-                            })
-                            .child({
-                                let mut button = Button::new("history-delete")
-                                    .small()
-                                    .ghost()
-                                    .label("Delete");
-                                if busy {
-                                    button = button.disabled(true);
-                                } else {
-                                    button = button.on_click(cx.listener(move |s, _, _, cx| {
-                                        s.cache.insert(
-                                            "history-mode".into(),
-                                            json!({"kind": "deleting", "branch": remove}),
-                                        );
-                                        cx.notify();
-                                    }));
-                                }
-                                button
-                            }),
+                            .child(rename_button)
+                            .child(delete_button),
                     )
                 };
                 list = list.child(row);
@@ -399,13 +389,17 @@ impl AppView {
         if versions.is_empty() {
             content = content.child(
                 div()
-                    .text_size(px(12.))
-                    .text_color(chrome_color(0x666666, cx))
+                    .text_size(px(crate::theme::TEXT_SM))
+                    .text_color(t.muted)
                     .child("Saving the project adds the first version here."),
             );
         } else {
             let now = chrono::Local::now().timestamp_millis();
-            let mut list = div().flex().flex_col().gap_1().w_full();
+            let mut list = div()
+                .flex()
+                .flex_col()
+                .gap(px(crate::theme::SPACE_2))
+                .w_full();
             for version in versions {
                 let head = version["head"] == true;
                 let label = version["label"]
@@ -422,40 +416,43 @@ impl AppView {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap_2()
-                    .p_2()
+                    .gap(px(crate::theme::SPACE_3))
+                    .px(px(crate::theme::SPACE_3))
+                    .py(px(crate::theme::SPACE_3))
                     .w_full()
                     .border_1()
-                    .border_color(chrome_color(if head { 0x0d99ff } else { 0xd4d4d4 }, cx))
-                    .rounded_md()
-                    .bg(chrome_color(0xffffff, cx))
+                    .border_color(if head { t.accent } else { t.border_soft })
+                    .rounded(px(crate::theme::RADIUS_MD))
+                    .bg(t.surface)
                     .child(
                         div()
                             .flex()
                             .flex_col()
-                            .gap_1()
-                            .min_w_0()
+                            .gap(px(2.))
+                            .min_w(px(0.))
                             .child(
                                 div()
-                                    .text_size(px(12.))
-                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_size(px(crate::theme::TEXT_SM))
+                                    .font_weight(crate::theme::WEIGHT_MEDIUM)
+                                    .text_color(t.text)
                                     .child(label),
                             )
                             .child(
                                 div()
-                                    .text_xs()
-                                    .text_color(chrome_color(0x666666, cx))
+                                    .text_size(px(crate::theme::TEXT_XS))
+                                    .text_color(t.muted)
                                     .child(time),
                             ),
                     );
                 if !head {
                     let id = version["id"].clone();
-                    let mut restore = Button::new("history-restore")
-                        .small()
-                        .ghost()
-                        .label("Restore");
+                    let mut restore = crate::ui::button("history-restore", "Restore", cx)
+                        .h(px(crate::theme::CONTROL_SM))
+                        .min_h(px(crate::theme::CONTROL_SM))
+                        .px(px(crate::theme::SPACE_4))
+                        .text_size(px(crate::theme::TEXT_XS));
                     if busy {
-                        restore = restore.disabled(true);
+                        restore = crate::ui::disabled(restore);
                     } else {
                         restore = restore.on_click(cx.listener(move |s, _, _, cx| {
                             s.invoke("restore_version", json!({ "version": id }), cx);
@@ -603,7 +600,8 @@ impl AppView {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_owned();
-        let mut rows = div().flex().flex_col().gap_1();
+        let t = crate::theme::tokens(cx);
+        let mut rows = div().flex().flex_col().gap(px(2.)).w_full();
         for page in &project.pages {
             let page_id = page.id;
             let included = page.included;
@@ -645,9 +643,11 @@ impl AppView {
                 .detach();
             }
             let mut row = div()
+                .w_full()
                 .flex()
                 .items_center()
-                .gap_2()
+                .gap(px(crate::theme::SPACE_2))
+                .py(px(2.))
                 .child(self.check_box(
                     &format!("export-include-{page_id}"),
                     included,
@@ -661,42 +661,62 @@ impl AppView {
                     },
                     cx,
                 ))
-                .child(div().flex_1().min_w(px(0.)).child(self.panel_button(
-                    &format!("export-name-{page_id}"),
-                    &name,
-                    false,
-                    false,
-                    move |s, _, cx| {
-                        if let Some(size) = size {
-                            s.boundary = Some((page_id, size));
-                        }
-                        s.selected = None;
-                        cx.notify();
-                    },
-                    cx,
-                )))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("export-name-{page_id}")))
+                                .flex()
+                                .items_center()
+                                .overflow_hidden()
+                                .truncate()
+                                .text_size(px(crate::theme::TEXT_SM))
+                                .text_color(crate::theme::tokens(cx).text)
+                                .cursor_pointer()
+                                .child(name.clone())
+                                .on_click(cx.listener(move |s, _, _, cx| {
+                                    if let Some(size) = size {
+                                        s.boundary = Some((page_id, size));
+                                    }
+                                    s.selected = None;
+                                    cx.notify();
+                                })),
+                        ),
+                )
                 .child(
                     div()
                         .w(px(84.))
-                        .child(Select::new(&state).w_full().disabled(exporting)),
+                        .flex_none()
+                        .child(
+                            Select::new(&state)
+                                .small()
+                                .h(px(crate::theme::CONTROL_MD))
+                                .w_full()
+                                .rounded(px(crate::theme::RADIUS_SM))
+                                .border_color(crate::theme::tokens(cx).border)
+                                .bg(crate::theme::tokens(cx).surface_raised)
+                                .disabled(exporting),
+                        ),
                 );
             if output == desegnos_core::OutputType::Webpage
                 && let Some(size) = size
             {
-                row = row.child(self.panel_button(
-                    &format!("export-preview-{page_id}"),
-                    "Preview",
-                    false,
-                    exporting,
-                    move |s, window, cx| {
+                let mut preview =
+                    crate::ui::button(&format!("export-preview-{page_id}"), "Preview", cx);
+                preview = if exporting {
+                    crate::ui::disabled(preview)
+                } else {
+                    preview.on_click(cx.listener(move |s, _, window, cx| {
                         s.boundary = Some((page_id, size));
                         s.selected = None;
                         s.additional.clear();
                         s.selected_items.clear();
                         s.preview(window, cx);
-                    },
-                    cx,
-                ));
+                    }))
+                };
+                row = row.child(preview);
             }
             rows = rows.child(row);
         }
@@ -731,33 +751,36 @@ impl AppView {
         content = content
             .child(
                 div()
+                    .w_full()
                     .flex()
                     .flex_col()
-                    .gap_1()
+                    .gap(px(crate::theme::SPACE_3))
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .text_size(px(11.))
-                            .text_color(chrome_color(0x666666, cx))
-                            .child("Folder")
-                            .child(if destination.is_empty() {
-                                "Choose a folder"
-                            } else {
-                                ""
-                            }),
+                            .text_size(px(crate::theme::TEXT_XS))
+                            .font_weight(crate::theme::WEIGHT_REGULAR)
+                            .text_color(t.muted)
+                            .child("Folder"),
                     )
-                    .child(Input::new(&folder).w_full()),
+                    .child(
+                        Input::new(&folder)
+                            .small()
+                            .h(px(crate::theme::CONTROL_MD))
+                            .w_full()
+                            .rounded(px(crate::theme::RADIUS_SM))
+                            .border_color(t.border)
+                            .bg(t.surface_raised)
+                            .text_size(px(crate::theme::TEXT_SM)),
+                    ),
             )
-            .child(self.panel_button(
-                "export-pick-folder",
-                "Choose folder…",
-                false,
-                exporting,
-                |s, _, cx| s.invoke("pick_export_destination", json!({}), cx),
-                cx,
-            ));
+            .child(
+                div().flex().child(
+                    crate::ui::button("export-pick-folder", "Choose folder…", cx)
+                        .on_click(cx.listener(|s, _, _, cx| {
+                            s.invoke("pick_export_destination", json!({}), cx)
+                        })),
+                ),
+            );
         if !job.is_null() {
             let writing = prepared && sending && !preview_busy;
             let mut headline = div().flex().items_center().gap_1().child(
@@ -774,16 +797,18 @@ impl AppView {
             let mut card = div()
                 .flex()
                 .flex_col()
-                .gap_1()
-                .p_2()
+                .gap(px(2.))
+                .p(px(crate::theme::SPACE_2))
+                .w_full()
                 .border_1()
-                .border_color(chrome_color(0xe6e6e6, cx))
-                .rounded_sm()
+                .border_color(t.border_soft)
+                .rounded(px(crate::theme::RADIUS_SM))
+                .text_size(px(crate::theme::TEXT_SM))
                 .child(headline);
             if !writing {
                 card = card.child(
                     div()
-                        .text_color(chrome_color(0x666666, cx))
+                        .text_color(t.muted)
                         .child(job["message"].as_str().unwrap_or_default().to_owned()),
                 );
             }
@@ -804,14 +829,14 @@ impl AppView {
                         counted(reused, "behaviour", "behaviours")
                     ));
                 }
-                card = card.child(div().text_color(chrome_color(0x666666, cx)).child(line));
+                card = card.child(div().text_color(t.muted).child(line));
             }
             if let Some(summary) = job["summary"].as_str().filter(|text| !text.is_empty()) {
                 card = card
                     .child(div().font_weight(FontWeight::BOLD).child("AI notes"))
                     .child(
                         div()
-                            .text_color(chrome_color(0x666666, cx))
+                            .text_color(t.muted)
                             .child(summary.to_owned()),
                     );
             }
@@ -824,7 +849,7 @@ impl AppView {
                 if attempts > 1 {
                     line.push_str(&format!(" · {attempts} attempts"));
                 }
-                card = card.child(div().text_color(chrome_color(0x666666, cx)).child(line));
+                card = card.child(div().text_color(t.muted).child(line));
             }
             let pages = job["pages"].as_array().cloned().unwrap_or_default();
             if !pages.is_empty() {
@@ -841,7 +866,7 @@ impl AppView {
                         .unwrap_or_else(|| page["output"].as_str().unwrap_or_default());
                     files = files.child(
                         div()
-                            .text_color(chrome_color(0x666666, cx))
+                            .text_color(t.muted)
                             .child(format!("{name} → {file}")),
                     );
                 }
@@ -851,64 +876,71 @@ impl AppView {
                 if let Some(text) = warning.as_str() {
                     card = card.child(
                         div()
-                            .text_size(px(11.))
-                            .text_color(rgb(0x9a6b00))
+                            .text_size(px(crate::theme::TEXT_XS))
+                            .text_color(t.warning)
                             .child(text.to_owned()),
                     );
                 }
             }
             if job["result"].is_object() {
                 let path = job["result"]["path"].clone();
+                let browser = crate::ui::button("export-in-browser", "Open in browser", cx);
+                let browser = if exporting {
+                    crate::ui::disabled(browser)
+                } else {
+                    browser.on_click(cx.listener(|s, _, _, cx| {
+                        s.invoke(
+                            "open_in_browser",
+                            json!({"projectId":s.session.project().id}),
+                            cx,
+                        );
+                    }))
+                };
                 card = card.child(
                     div()
                         .flex()
-                        .gap_2()
-                        .child(self.panel_button(
-                            "open-export-folder",
-                            "Open folder",
-                            false,
-                            false,
-                            move |s, _, cx| {
-                                s.invoke(
-                                    "open_export_folder",
-                                    json!({"projectId":s.session.project().id,"path":path}),
-                                    cx,
-                                )
-                            },
-                            cx,
-                        ))
-                        .child(self.panel_button(
-                            "export-in-browser",
-                            "Open in browser",
-                            false,
-                            exporting,
-                            |s, _, cx| {
-                                s.invoke(
-                                    "open_in_browser",
-                                    json!({"projectId":s.session.project().id}),
-                                    cx,
-                                );
-                            },
-                            cx,
-                        )),
+                        .flex_wrap()
+                        .gap(px(crate::theme::SPACE_2))
+                        .child(
+                            crate::ui::button("open-export-folder", "Open folder", cx).on_click(
+                                cx.listener(move |s, _, _, cx| {
+                                    s.invoke(
+                                        "open_export_folder",
+                                        json!({"projectId":s.session.project().id,"path":path}),
+                                        cx,
+                                    )
+                                }),
+                            ),
+                        )
+                        .child(browser),
                 );
             }
             content = content.child(card);
         }
         let included_any = project.pages.iter().any(|page| page.included);
-        let mut actions = div().flex().flex_wrap().gap_2();
+        let mut actions = div()
+            .w_full()
+            .flex()
+            .flex_wrap()
+            .gap(px(crate::theme::SPACE_2))
+            .pt(px(crate::theme::SPACE_3))
+            .border_t_1()
+            .border_color(t.border_soft);
         if !sending {
             let label = if prepared {
                 "Start a new export"
             } else {
                 "Export"
             };
-            actions = actions.child(self.panel_button(
-                "export-start",
-                label,
-                !prepared,
-                exporting || destination.is_empty() || !included_any,
-                |s, _, cx| {
+            let start = if prepared {
+                crate::ui::button("export-start", label, cx)
+            } else {
+                crate::ui::primary_button("export-start", label, cx)
+            };
+            let start = if exporting || destination.is_empty() || !included_any {
+                crate::ui::disabled(start)
+            } else {
+                start.on_click(cx.listener(|s, _, _, cx| {
                     s.cache.remove("export");
                     s.modal = None;
                     if s.cache
@@ -920,12 +952,12 @@ impl AppView {
                     } else {
                         s.prepare_export(cx);
                     }
-                },
-                cx,
-            ));
+                }))
+            };
+            actions = actions.child(start);
         }
         if prepared {
-            actions = actions.child(self.panel_button(
+            let send = crate::ui::primary_button(
                 "export-send",
                 if sending {
                     "Sending…"
@@ -934,39 +966,41 @@ impl AppView {
                 } else {
                     "Generate behaviour"
                 },
-                true,
-                exporting,
-                |s, _, cx| s.send_export(cx),
                 cx,
-            ));
+            );
+            let send = if exporting {
+                crate::ui::disabled(send)
+            } else {
+                send.on_click(cx.listener(|s, _, _, cx| s.send_export(cx)))
+            };
+            actions = actions.child(send);
         }
         if prepared || sending {
-            actions = actions.child(self.panel_button(
-                "export-cancel",
-                "Cancel",
-                false,
-                false,
-                |s, _, cx| s.cancel_export(cx),
-                cx,
-            ));
+            actions = actions.child(
+                crate::ui::button("export-cancel", "Cancel", cx)
+                    .on_click(cx.listener(|s, _, _, cx| s.cancel_export(cx))),
+            );
         }
         if matches!(status, "failed" | "cancelled" | "stale") {
             let settings =
                 needs_ai_settings(job["providerError"]["kind"].as_str().unwrap_or_default());
-            actions = actions.child(self.panel_button(
+            let retry = crate::ui::button(
                 "export-retry",
                 if settings { "AI settings" } else { "Try again" },
-                false,
-                exporting,
-                move |s, _, cx| {
+                cx,
+            );
+            let retry = if exporting {
+                crate::ui::disabled(retry)
+            } else {
+                retry.on_click(cx.listener(move |s, _, _, cx| {
                     if settings {
                         s.show_panel("ai", cx);
                     } else {
                         s.send_export(cx);
                     }
-                },
-                cx,
-            ));
+                }))
+            };
+            actions = actions.child(retry);
         }
         content.child(actions)
     }

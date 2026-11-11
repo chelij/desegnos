@@ -154,7 +154,44 @@ impl AppView {
         div()
             .w_full()
             .min_w(px(0.))
-            .child(Input::new(&state).small().w_full())
+            .child(crate::ui::field_input(&state, cx))
+    }
+
+    /// A `.dock-field`: a muted label above a full-width text input.
+    pub(super) fn field_labeled_text(
+        &mut self,
+        key: &str,
+        label: &str,
+        value: Option<&str>,
+        placeholder: &str,
+        commit: impl Fn(&mut AppView, &str, &mut Context<AppView>) + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let state = self.property_state(
+            key,
+            value.unwrap_or_default(),
+            placeholder,
+            FieldMode::Single,
+            true,
+            Rc::new(commit),
+            window,
+            cx,
+        );
+        div()
+            .w_full()
+            .min_w(px(0.))
+            .flex()
+            .flex_col()
+            .gap(px(crate::theme::SPACE_3))
+            .child(
+                div()
+                    .text_size(px(crate::theme::TEXT_XS))
+                    .font_weight(crate::theme::WEIGHT_REGULAR)
+                    .text_color(crate::theme::tokens(cx).muted)
+                    .child(label.to_owned()),
+            )
+            .child(crate::ui::field_input(&state, cx))
     }
 
     pub(super) fn field_long_text(
@@ -176,10 +213,17 @@ impl AppView {
             window,
             cx,
         );
-        div()
-            .w_full()
-            .min_w(px(0.))
-            .child(Input::new(&state).small().h(px(64.)).w_full())
+        let t = crate::theme::tokens(cx);
+        div().w_full().min_w(px(0.)).child(
+            Input::new(&state)
+                .small()
+                .h(px(64.))
+                .w_full()
+                .rounded(px(crate::theme::RADIUS_SM))
+                .border_color(t.border)
+                .bg(t.surface_raised)
+                .text_size(px(crate::theme::TEXT_SM)),
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -214,6 +258,39 @@ impl AppView {
         ))
     }
 
+    /// A `.props-num` whose prefix is an icon instead of a letter.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn field_number_icon(
+        &mut self,
+        key: &str,
+        icon_name: &str,
+        unit: Option<&str>,
+        value: Option<f64>,
+        placeholder: &str,
+        commit: impl Fn(&mut AppView, &str, &mut Context<AppView>) + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let text = value.map(shown_number).unwrap_or_default();
+        let state = self.property_state(
+            key,
+            &text,
+            placeholder,
+            FieldMode::Single,
+            true,
+            Rc::new(commit),
+            window,
+            cx,
+        );
+        div().w_full().child(crate::ui::prefixed_icon_field(
+            SharedString::from(format!("field-{key}")),
+            icon_name,
+            unit,
+            &state,
+            cx,
+        ))
+    }
+
     /// A segmented row of mutually exclusive choices with a muted label on the left.
     pub(super) fn field_choice(
         &mut self,
@@ -225,42 +302,34 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> Div {
         let choose = Rc::new(choose);
-        let mut segmented = div().flex().flex_wrap().gap_1().flex_1().min_w(px(0.));
+        let mut segmented = crate::ui::segmented_track(cx);
         for (id, text) in choices {
             let selected = value == Some(*id);
             let picked = (*id).to_owned();
             let choose = choose.clone();
             segmented = segmented.child(
-                div()
-                    .id(SharedString::from(format!("{key}-{id}")))
-                    .flex_1()
-                    .min_w(px(0.))
-                    .h(px(22.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .overflow_hidden()
-                    .rounded_sm()
-                    .border_1()
-                    .border_color(chrome_color(0xd4d4d4, cx))
-                    .bg(chrome_color(if selected { 0xdbeefe } else { 0xffffff }, cx))
-                    .text_xs()
-                    .cursor_pointer()
-                    .child((*text).to_owned())
-                    .on_click(cx.listener(move |s, _, _, cx| choose(s, &picked, cx))),
+                crate::ui::segmented_button(
+                    SharedString::from(format!("{key}-{id}")),
+                    *text,
+                    selected,
+                    22.,
+                    cx,
+                )
+                .on_click(cx.listener(move |s, _, _, cx| choose(s, &picked, cx))),
             );
         }
-        let mut row = div().w_full().min_w(px(0.)).flex().items_center().gap_2();
+        let mut row = div().w_full().min_w(px(0.)).flex().items_center().gap(px(crate::theme::SPACE_4));
         if !label.is_empty() {
             row = row.child(
                 div()
                     .flex_none()
-                    .text_xs()
-                    .text_color(chrome_color(0x666666, cx))
+                    .text_size(px(crate::theme::TEXT_XS))
+                    .font_weight(crate::theme::WEIGHT_REGULAR)
+                    .text_color(crate::theme::tokens(cx).muted)
                     .child(label.to_owned()),
             );
         }
-        row.child(segmented)
+        row.child(div().flex_1().min_w(px(0.)).child(segmented))
     }
 
     /// A slim slider for percentages; commits on each change like the web editor's preview.
@@ -311,28 +380,23 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> Div {
         let choose = Rc::new(choose);
-        let mut row = div().flex().items_center().gap_1();
+        let mut row = crate::ui::segmented_track(cx).flex_none();
         for (id, text) in choices {
             let selected = value == Some(*id);
             let picked = (*id).to_owned();
             let choose = choose.clone();
             row = row.child(
-                div()
-                    .id(SharedString::from(format!("{key}-{id}")))
-                    .flex_none()
-                    .h(px(20.))
-                    .px_1p5()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded_sm()
-                    .border_1()
-                    .border_color(chrome_color(0xd4d4d4, cx))
-                    .bg(chrome_color(if selected { 0xdbeefe } else { 0xffffff }, cx))
-                    .text_xs()
-                    .cursor_pointer()
-                    .child((*text).to_owned())
-                    .on_click(cx.listener(move |s, _, _, cx| choose(s, &picked, cx))),
+                crate::ui::segmented_button(
+                    SharedString::from(format!("{key}-{id}")),
+                    *text,
+                    selected,
+                    20.,
+                    cx,
+                )
+                .flex_none()
+                .px(px(crate::theme::SPACE_3))
+                .text_size(px(crate::theme::TEXT_XS))
+                .on_click(cx.listener(move |s, _, _, cx| choose(s, &picked, cx))),
             );
         }
         row
@@ -346,33 +410,41 @@ impl AppView {
         toggle: impl Fn(&mut AppView, &mut Context<AppView>) + 'static,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
+        let t = crate::theme::tokens(cx);
+        let boxed = if checked {
+            div()
+                .size_full()
+                .bg(t.accent)
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(icon("check", 10., rgb(0xffffff)))
+        } else {
+            div().size_full().bg(t.surface_raised)
+        };
         div()
             .id(SharedString::from(format!("{key}-check")))
             .w_full()
             .flex()
             .items_center()
-            .gap_2()
+            .gap(px(crate::theme::SPACE_4))
             .cursor_pointer()
             .child(
                 div()
                     .flex_none()
                     .w(px(14.))
                     .h(px(14.))
-                    .rounded_xs()
+                    .overflow_hidden()
+                    .rounded(px(crate::theme::RADIUS_XS))
                     .border_1()
-                    .border_color(chrome_color(0xd4d4d4, cx))
-                    .bg(chrome_color(if checked { 0x0d99ff } else { 0xffffff }, cx))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_color(chrome_color(0xffffff, cx))
-                    .text_xs()
-                    .child(if checked { "✓" } else { "" }),
+                    .border_color(t.border)
+                    .child(boxed),
             )
             .child(
                 div()
-                    .text_xs()
-                    .text_color(chrome_color(0x666666, cx))
+                    .text_size(px(crate::theme::TEXT_XS))
+                    .font_weight(crate::theme::WEIGHT_REGULAR)
+                    .text_color(t.muted)
                     .child(label.to_owned()),
             )
             .on_click(cx.listener(move |s, _, _, cx| toggle(s, cx)))
@@ -411,7 +483,11 @@ impl AppView {
             })
             .detach();
         }
-        div().flex_none().child(crate::ui::select(&state, width))
+        div().flex_none().child(crate::ui::props_caret(
+            &state,
+            width.unwrap_or(px(32.)),
+            cx,
+        ))
     }
 
     /// A collapsible Properties section: muted title with a caret on the right.
@@ -422,6 +498,7 @@ impl AppView {
         body: Div,
         cx: &mut Context<Self>,
     ) -> Div {
+        let t = crate::theme::tokens(cx);
         let open = self.property_section_open(id);
         let header = crate::ui::section_header(
             SharedString::from(format!("property-section-{id}")),
@@ -437,10 +514,10 @@ impl AppView {
             .w_full()
             .flex()
             .flex_col()
-            .gap_1p5()
-            .pt_2()
+            .gap(px(crate::theme::SPACE_3))
+            .pt(px(crate::theme::PROPS_ROW))
             .border_t_1()
-            .border_color(chrome_color(0xe6e6e6, cx))
+            .border_color(t.border_soft)
             .child(header);
         if open {
             section = section.child(
@@ -449,7 +526,7 @@ impl AppView {
                     .min_w(px(0.))
                     .flex()
                     .flex_col()
-                    .gap_2()
+                    .gap(px(crate::theme::PROPS_ROW))
                     .child(body),
             );
         }

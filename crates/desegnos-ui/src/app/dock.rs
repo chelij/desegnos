@@ -104,7 +104,7 @@ impl AppView {
                 };
                 let dy = f64::from(event.position.y) - f64::from(split.start_y);
                 let pair = split.above_px + split.below_px;
-                let minimum = 120f32.min(pair / 2.);
+                let minimum = 160f32.min(pair / 2.);
                 let above = (split.above_px + dy as f32).clamp(minimum, pair - minimum);
                 let below = pair - above;
                 if split.total > 0. {
@@ -149,64 +149,78 @@ impl AppView {
         closable: bool,
         cx: &Context<Self>,
     ) -> Div {
+        let t = crate::theme::tokens(cx);
         let open = self.dock_layout.open(key);
         let header = div()
-            .h(px(32.))
+            .h(px(crate::theme::CONTROL_LG))
+            .min_h(px(crate::theme::CONTROL_LG))
             .flex_shrink_0()
             .flex()
             .items_center()
             .justify_between()
-            .pl_3()
-            .pr_2()
+            .gap(px(crate::theme::SPACE_3))
+            .pl(px(crate::theme::SPACE_5))
+            .pr(px(crate::theme::SPACE_4))
             .border_b_1()
-            .border_color(chrome_color(0xe6e6e6, cx))
+            .border_color(t.border_soft)
             .child(
                 div()
-                    .text_size(px(13.))
-                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_size(px(crate::theme::TEXT_MD))
+                    .font_weight(crate::theme::WEIGHT_SEMIBOLD)
+                    .text_color(t.text)
                     .child(name),
             );
-        let mut actions = div().flex().items_center().gap_1().child(
-            div()
-                .id(SharedString::from(format!("dock-collapse-{key}")))
-                .w(px(22.))
-                .h(px(22.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .text_color(chrome_color(0x666666, cx))
-                .hover(|d| d.bg(chrome_color(0xe6e6e6, cx)))
-                .child(if open { "▾" } else { "▸" })
-                .on_click(cx.listener(move |s, _, _, cx| {
-                    let open = s.dock_layout.open(key);
-                    if open && key == "properties" {
-                        s.flush_properties(cx);
-                    }
-                    s.dock_layout.set_open(key, !open);
-                    s.save_dock(cx);
-                })),
-        );
+        let chevron = if open {
+            icon("chevron-down", crate::theme::ICON_MD, t.muted)
+        } else {
+            icon("chevron-right", crate::theme::ICON_MD, t.muted)
+        };
+        let collapse = div()
+            .id(SharedString::from(format!("dock-collapse-{key}")))
+            .w(px(crate::theme::CONTROL_SM))
+            .h(px(crate::theme::CONTROL_SM))
+            .min_h(px(crate::theme::CONTROL_SM))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(crate::theme::RADIUS_SM))
+            .border_1()
+            .border_color(t.border)
+            .bg(t.surface_raised)
+            .cursor_pointer()
+            .text_color(t.muted)
+            .hover(move |d| d.bg(t.surface_muted).text_color(t.text))
+            .active(move |d| d.bg(t.surface_sunken))
+            .child(chevron)
+            .tooltip(crate::ui::tip(format!(
+                "{} {name}",
+                if open { "Collapse" } else { "Expand" }
+            )))
+            .on_click(cx.listener(move |s, _, _, cx| {
+                let open = s.dock_layout.open(key);
+                if open && key == "properties" {
+                    s.flush_properties(cx);
+                }
+                s.dock_layout.set_open(key, !open);
+                s.save_dock(cx);
+            }));
+        let mut actions = div().flex().items_center().gap(px(crate::theme::SPACE_1)).child(collapse);
         if closable {
             actions = actions.child(
-                div()
-                    .id(SharedString::from(format!("dock-close-{key}")))
-                    .w(px(22.))
-                    .h(px(22.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .text_color(chrome_color(0x666666, cx))
-                    .hover(|d| d.bg(chrome_color(0xe6e6e6, cx)))
-                    .child("×")
-                    .on_click(cx.listener(move |s, _, _, cx| {
-                        if s.panel == Some(key) {
-                            s.panel = None;
-                        }
-                        s.dock_layout.set_open(key, false);
-                        s.save_dock(cx);
-                    })),
+                crate::ui::dock_icon_button(
+                    SharedString::from(format!("dock-close-{key}")),
+                    "close",
+                    cx,
+                )
+                .tooltip(crate::ui::tip(format!("Close {name}")))
+                .on_click(cx.listener(move |s, _, _, cx| {
+                    if s.panel == Some(key) {
+                        s.panel = None;
+                    }
+                    s.dock_layout.set_open(key, false);
+                    s.save_dock(cx);
+                })),
             );
         }
         header.child(actions)
@@ -251,7 +265,15 @@ impl AppView {
             .filter(|(key, _, _)| self.dock_layout.open(key))
             .map(|(key, _, _)| *key)
             .collect::<Vec<_>>();
-        let total = open
+        // Export hugs its content in the web editor; a fixed height with its own scroll keeps
+        // the Properties and Layers sections predictable around it.
+        let export_height = 300f32;
+        let export_open = open.contains(&"export");
+        let weighted = open
+            .iter()
+            .filter(|key| **key != "export")
+            .collect::<Vec<_>>();
+        let total = weighted
             .iter()
             .map(|key| self.dock_layout.weight(key))
             .sum::<f32>()
@@ -259,18 +281,23 @@ impl AppView {
         // Collapsed headers and the splitters keep their space, so the open sections share what
         // remains and every header stays reachable without scrolling the dock.
         let space = (available
-            - 32. * (panels.len() - open.len()) as f32
-            - 5. * open.len().saturating_sub(1) as f32)
-            .max(120.);
-        let heights = open
+            - crate::theme::CONTROL_LG * (panels.len() - open.len()) as f32
+            - 7. * open.len().saturating_sub(1) as f32)
+            .max(160.);
+        let shared = (space - if export_open { export_height } else { 0. }).max(160.);
+        let mut heights = weighted
             .iter()
-            .map(|key| (*key, (self.dock_layout.weight(key) / total * space).max(120.)))
+            .map(|key| (**key, (self.dock_layout.weight(key) / total * shared).max(160.)))
             .collect::<BTreeMap<_, _>>();
+        if export_open {
+            heights.insert("export", export_height);
+        }
         if let Some(height) = heights.get("properties") {
             self.dock_layout.properties_height =
-                (f64::from(*height)).clamp(100., 800.);
+                (f64::from(*height) - f64::from(crate::theme::CONTROL_LG)).clamp(100., 800.);
         }
         let narrow = open.is_empty();
+        let t = crate::theme::tokens(cx);
         let mut dock = div()
             .id("editor-dock")
             .absolute()
@@ -278,32 +305,44 @@ impl AppView {
             .top(px(TOP as f32))
             .bottom(px(24.))
             .w(px(if narrow {
-                36.
+                46.
             } else {
                 self.right_inset() as f32
             }))
             .overflow_hidden()
-            .bg(chrome_color(0xf0f0f0, cx))
+            .when(narrow, |d| {
+                d.items_center().pt(px(crate::theme::SPACE_5))
+            })
+            .bg(t.surface)
             .border_l_1()
-            .border_color(chrome_color(0xd4d4d4, cx))
+            .border_color(t.border_soft)
             .flex()
             .flex_col();
         if narrow {
-            for (key, label) in [("properties", "P"), ("layers", "L")] {
+            for (key, label, icon_name) in [
+                ("history", "History", "history"),
+                ("export", "Export", "external"),
+                ("properties", "Properties", "properties"),
+                ("layers", "Layers", "layers"),
+            ] {
                 dock = dock.child(
                     div()
                         .id(SharedString::from(format!("dock-show-{key}")))
-                        .w(px(36.))
+                        .w(px(32.))
                         .h(px(32.))
+                        .mb(px(crate::theme::SPACE_1))
                         .flex()
                         .items_center()
                         .justify_center()
+                        .rounded(px(crate::theme::RADIUS_SM))
                         .cursor_pointer()
-                        .text_color(chrome_color(0x666666, cx))
-                        .hover(|d| d.bg(chrome_color(0xe6e6e6, cx)))
-                        .child(label)
+                        .text_color(t.text)
+                        .hover(move |d| d.bg(t.surface_muted))
+                        .child(icon(icon_name, crate::theme::ICON_MD, t.text))
+                        .tooltip(crate::ui::tip(label))
                         .on_click(cx.listener(move |s, _, _, cx| {
                             s.dock_layout.set_open(key, true);
+                            s.dock_layout.dock_width = s.dock_layout.dock_width.max(RIGHT);
                             s.save_dock(cx);
                         })),
                 );
@@ -320,13 +359,15 @@ impl AppView {
         let mut previous: Option<(&'static str, f32)> = None;
         for (key, name, closable) in panels {
             if !self.dock_layout.open(key) {
-                body = body.child(
-                    div()
-                        .flex_shrink_0()
-                        .flex()
-                        .flex_col()
-                        .child(self.dock_header(key, name, closable, cx)),
-                );
+                let mut collapsed = div()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_col()
+                    .child(self.dock_header(key, name, closable, cx));
+                if key != "layers" {
+                    collapsed = collapsed.border_b_1().border_color(t.border_soft);
+                }
+                body = body.child(collapsed);
                 continue;
             }
             let height = heights.get(key).copied().unwrap_or(160.);
@@ -349,6 +390,9 @@ impl AppView {
                 .flex_col()
                 .overflow_hidden()
                 .child(self.dock_header(key, name, closable, cx));
+            if key != "layers" {
+                section = section.border_b_1().border_color(t.border_soft);
+            }
             let inner = (height - 32.).max(0.);
             match key {
                 "properties" => {
@@ -367,10 +411,10 @@ impl AppView {
                         .flex_1()
                         .min_h_0()
                         .overflow_y_scroll()
-                        .p_3()
+                        .p(px(crate::theme::SPACE_5))
                         .flex()
                         .flex_col()
-                        .gap_2();
+                        .gap(px(crate::theme::SPACE_4));
                     section = section.child(self.history_panel(body, window, cx));
                 }
                 "export" => {
@@ -379,10 +423,10 @@ impl AppView {
                         .flex_1()
                         .min_h_0()
                         .overflow_y_scroll()
-                        .p_3()
+                        .p(px(crate::theme::SPACE_5))
                         .flex()
                         .flex_col()
-                        .gap_2();
+                        .gap(px(crate::theme::SPACE_2));
                     section = section.child(self.export_panel(body, window, cx));
                 }
                 _ => {}
@@ -397,8 +441,9 @@ impl AppView {
                 .left_0()
                 .top_0()
                 .bottom_0()
-                .w(px(5.))
+                .w(px(6.))
                 .cursor(CursorStyle::ResizeLeftRight)
+                .hover(move |d| d.bg(t.accent_mix_45))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|s, _, _, cx| {
@@ -420,11 +465,23 @@ impl AppView {
         total: f32,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
+        let t = crate::theme::tokens(cx);
         div()
             .id(SharedString::from(format!("dock-split-{above}-{below}")))
-            .h(px(5.))
+            .h(px(7.))
             .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
             .cursor(CursorStyle::ResizeUpDown)
+            .child(
+                div()
+                    .w(px(54.))
+                    .h(px(3.))
+                    .rounded(px(crate::theme::RADIUS_XS))
+                    .bg(t.border)
+                    .opacity(0.6),
+            )
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |s, e: &MouseDownEvent, _, cx| {

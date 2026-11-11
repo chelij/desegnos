@@ -84,10 +84,10 @@ impl AppView {
             .w_full()
             .h(px(160.))
             .overflow_hidden()
-            .rounded_sm()
+            .rounded(px(crate::theme::RADIUS_SM))
             .border_1()
-            .border_color(chrome_color(0xd4d4d4, cx))
-            .bg(chrome_color(0xffffff, cx))
+            .border_color(crate::theme::tokens(cx).border)
+            .bg(crate::theme::tokens(cx).surface_raised)
             .child(Input::new(&state).appearance(false).h_full().w_full())
     }
 }

@@ -124,19 +124,29 @@ impl AppView {
             window,
             cx,
         );
+        let t = crate::theme::tokens(cx);
         div()
             .w_full()
             .min_w(px(0.))
             .flex()
             .flex_col()
-            .gap_1()
+            .gap(px(crate::theme::SPACE_3))
             .child(
                 div()
-                    .text_xs()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(chrome_color(0x666666, cx))
+                    .text_size(px(crate::theme::TEXT_XS))
+                    .font_weight(crate::theme::WEIGHT_REGULAR)
+                    .text_color(t.muted)
                     .child("Request"),
             )
-            .child(Input::new(&state).small().h(px(56.)).w_full())
+            .child(
+                Input::new(&state)
+                    .small()
+                    .h(px(84.))
+                    .w_full()
+                    .rounded(px(crate::theme::RADIUS_SM))
+                    .border_color(t.border)
+                    .bg(t.surface_raised)
+                    .text_size(px(crate::theme::TEXT_SM)),
+            )
     }
 }
