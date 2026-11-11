@@ -3,7 +3,7 @@ impl AppView {
     pub(super) fn invoke(&mut self, command: &str, args: Value, cx: &mut Context<Self>) {
         if matches!(
             command,
-            "__property" | "__page" | "edit_project" | "undo_project" | "redo_project"
+            "__page" | "edit_project" | "undo_project" | "redo_project"
         ) && self.width_preview.take().is_some()
         {
             self.refresh();
@@ -41,8 +41,7 @@ impl AppView {
     fn ordered(command: &str) -> bool {
         matches!(
             command,
-            "__property"
-                | "__page"
+            "__page"
                 | "__close_project"
                 | "get_workspace"
                 | "edit_project"
@@ -148,13 +147,6 @@ impl AppView {
                         .unwrap_or(&page.background)
                         .into(),
                     included: values["included"].as_bool().unwrap_or(page.included),
-                };
-                command = "edit_project".into();
-                args = json!({"command":edit});
-            }
-            if command == "__property" {
-                let Some(edit) = self.property_command(&args) else {
-                    continue;
                 };
                 command = "edit_project".into();
                 args = json!({"command":edit});
@@ -660,8 +652,8 @@ impl AppView {
                 }
                 self.fields.reset_prefix("rule-input-");
                 self.fields.reset_prefix("style-edit-");
-                self.fields.reset_prefix("property:");
-                self.property_bindings.clear();
+                self.fields.reset_prefix("property");
+                self.property_fields.clear();
                 for prefix in [
                     "request-",
                     "boundary-",

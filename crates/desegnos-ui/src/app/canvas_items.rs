@@ -622,6 +622,32 @@ impl AppView {
                 cx,
             ));
         }
+        let request_text = self
+            .boundary_request(page_id)
+            .map(|request| request.text)
+            .unwrap_or_default();
+        body = body.child(self.request_box(
+            &format!("boundary-request-{size_id}"),
+            &request_text,
+            move |s, text, cx| s.set_boundary_request(page_id, size_id, text, cx),
+            window,
+            cx,
+        ));
+        let source = desegnos_core::PointerSource::Boundary {
+            page_id,
+            size_id: None,
+        };
+        if let Some(note) = self.behaviour_note(&source, cx)
+            && self.section_open("props-behaviour")
+        {
+            body = body.child(
+                div()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(chrome_color(0xe6e6e6, cx))
+                    .child(note),
+            );
+        }
         body = body.child(self.button(
             "save-boundary",
             "Apply",
