@@ -150,6 +150,15 @@ impl AppView {
                 height: height as f64,
             },
         );
+        if element.kind == ElementKind::Text {
+            let output = self
+                .session
+                .project()
+                .page(page)
+                .map(|p| p.output)
+                .unwrap_or_default();
+            element.style.text_style.size = new_text_size(output);
+        }
         if matches!(
             element.kind,
             ElementKind::Link | ElementKind::Video | ElementKind::Audio | ElementKind::Embed
