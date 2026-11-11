@@ -859,7 +859,7 @@ impl AppView {
             self.strip_button("tool-select", "tool-select", self.tool == "select", cx)
                 .tooltip(crate::ui::tip("Select · V"))
                 .on_click(cx.listener(|s, _, _, cx| {
-                    s.tool = "select";
+                    s.set_tool("select");
                     cx.notify();
                 })),
         );
@@ -883,7 +883,7 @@ impl AppView {
                         }
                     )))
                     .on_click(cx.listener(|s, _, _, cx| {
-                        s.tool = "boundary";
+                        s.set_tool("boundary");
                         cx.notify();
                     })),
                 )
@@ -911,7 +911,7 @@ impl AppView {
                     self.strip_button("tool-request", "tool-request", self.tool == "request", cx)
                         .tooltip(crate::ui::tip("Request · F"))
                         .on_click(cx.listener(|s, _, _, cx| {
-                            s.tool = "request";
+                            s.set_tool("request");
                             cx.notify();
                         })),
                 )
@@ -937,7 +937,7 @@ impl AppView {
             self.strip_button("tool-text", "tool-text", self.tool == "text", cx)
                 .tooltip(crate::ui::tip("Text · T"))
                 .on_click(cx.listener(|s, _, _, cx| {
-                    s.tool = "text";
+                    s.set_tool("text");
                     cx.notify();
                 })),
         );
@@ -966,7 +966,7 @@ impl AppView {
                         }
                     )))
                     .on_click(cx.listener(move |s, _, _, cx| {
-                        s.tool = shape;
+                        s.set_tool(shape);
                         s.cache
                             .insert("remembered-shape".into(), json!(shape));
                         cx.notify();
@@ -1023,7 +1023,7 @@ impl AppView {
                 self.strip_button(id, name, self.tool == tool, cx)
                     .tooltip(crate::ui::tip(title))
                     .on_click(cx.listener(move |s, _, _, cx| {
-                        s.tool = tool;
+                        s.set_tool(tool);
                         cx.notify();
                     })),
             );
@@ -1121,7 +1121,7 @@ impl AppView {
                                 "image" => "image",
                                 _ => "page",
                             };
-                            s.tool = "boundary";
+                            s.set_tool("boundary");
                         }
                         "request" => {
                             s.request_shape = match value {
@@ -1131,14 +1131,14 @@ impl AppView {
                                 "freehand" => "freehand",
                                 _ => "pick",
                             };
-                            s.tool = "request";
+                            s.set_tool("request");
                         }
                         _ => {
-                            s.tool = match value {
+                            s.set_tool(match value {
                                 "ellipse" => "ellipse",
                                 "line" => "line",
                                 _ => "rectangle",
-                            };
+                            });
                             s.cache.insert("remembered-shape".into(), json!(value));
                         }
                     }

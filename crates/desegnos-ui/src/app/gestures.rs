@@ -1,7 +1,16 @@
 use super::*;
-use desegnos_core::{BoundaryKind, OutputType, PageSize, ReferenceItem, ReferenceKind, RequestShape};
+use desegnos_core::{
+    BoundaryKind, OutputType, PageSize, ReferenceItem, ReferenceKind, RequestShape, RequestTarget,
+};
 
 impl AppView {
+    /// Switch tools, dropping the request draft when the request tool is left.
+    pub(super) fn set_tool(&mut self, tool: &str) {
+        self.tool = tool;
+        if tool != "request" && self.request_draft.take().is_some() {
+            self.fields.reset("request-draft");
+        }
+    }
     pub(super) fn begin_item_drag(&mut self, e: &MouseDownEvent, item: DragItem) {
         let origins = if matches!(item, DragItem::Reference(_)) {
             self.selection()
@@ -108,7 +117,13 @@ impl AppView {
             DragItem::Draw(_) => vec![],
         }
     }
-    pub(super) fn finish_draw(&mut self, tool: &str, drag: &Drag, cx: &mut Context<Self>) {
+    pub(super) fn finish_draw(
+        &mut self,
+        tool: &str,
+        drag: &Drag,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let click = drag.dx.abs() + drag.dy.abs() < 4.;
         let mut rect = super::transform::drawn(drag);
         let (x, y) = (rect.x, rect.y);
@@ -187,19 +202,40 @@ impl AppView {
             self.selected_items.clear();
         } else if tool == "request" {
             let boundary = self.boundary_at(x, y);
+            let picked = self
+                .hits
+                .iter()
+                .rev()
+                .find(|h| {
+                    h.painted
+                        && x >= h.rect.x
+                        && y >= h.rect.y
+                        && x <= h.rect.x + h.rect.width
+                        && y <= h.rect.y + h.rect.height
+                })
+                .map(|h| (h.page, h.element.id, h.size));
             if click {
-                self.selected = self
-                    .hits
-                    .iter()
-                    .rev()
-                    .find(|h| {
-                        h.painted
-                            && x >= h.rect.x
-                            && y >= h.rect.y
-                            && x <= h.rect.x + h.rect.width
-                            && y <= h.rect.y + h.rect.height
-                    })
-                    .map(|h| (h.page, h.element.id, h.size));
+                // Shift-click picks the layer into the open draft instead of replacing its scope:
+                // the draft keeps the text typed so far and the keyboard focus of its field.
+                if drag.modifiers.shift && self.request_draft.is_some() {
+                    let target = picked
+                        .map(|(page, id, size)| RequestTarget::Element {
+                            page,
+                            size: Some(size),
+                            id,
+                        })
+                        .or_else(|| {
+                            boundary.map(|(page, size)| RequestTarget::Boundary {
+                                page,
+                                size: Some(size.id),
+                            })
+                        });
+                    if let Some(target) = target {
+                        self.toggle_request_draft_target(target, window, cx);
+                    }
+                    return;
+                }
+                self.selected = picked;
                 self.boundary = boundary.map(|(p, s)| (p, s.id));
                 self.cache.remove("request-area");
                 self.cache.remove("request-targets");
@@ -236,6 +272,10 @@ impl AppView {
             }
             if click {
                 self.begin_request_on_selection(cx);
+            }
+            // The tool stays armed while its draft is open, so the next click can extend it.
+            if self.request_draft.is_some() {
+                return;
             }
         } else if tool == "text"
             && let Some((page, size)) = self.boundary_at(x, y)

@@ -456,18 +456,18 @@ impl AppView {
                 self.cache.remove("request-targets");
                 self.show_panel("request", cx);
             }
-            "boundaryTool" => self.tool = "boundary",
-            "requestTool" => self.tool = "request",
-            "pointerTool" => self.tool = "pointer",
-            "noteTool" => self.tool = "note",
+            "boundaryTool" => self.set_tool("boundary"),
+            "requestTool" => self.set_tool("request"),
+            "pointerTool" => self.set_tool("pointer"),
+            "noteTool" => self.set_tool("note"),
             "imageTool" => self.pick_image(cx),
             "insert" => self.show_panel("insert", cx),
-            "selectTool" => self.tool = "select",
-            "panTool" => self.tool = "pan",
-            "rectTool" => self.tool = "rectangle",
-            "textTool" => self.tool = "text",
-            "ellipseTool" => self.tool = "ellipse",
-            "lineTool" => self.tool = "line",
+            "selectTool" => self.set_tool("select"),
+            "panTool" => self.set_tool("pan"),
+            "rectTool" => self.set_tool("rectangle"),
+            "textTool" => self.set_tool("text"),
+            "ellipseTool" => self.set_tool("ellipse"),
+            "lineTool" => self.set_tool("line"),
             "selectAll" => {
                 self.additional = self
                     .hits
