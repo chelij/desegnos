@@ -13,6 +13,9 @@ impl AppView {
         } else if let Some(panel) = self.panel {
             root = root.child(self.render_panel(panel, window, cx));
         }
+        if self.paste_choice.is_some() {
+            root = root.child(self.render_paste_choice(window, cx));
+        }
         // The native picker's blocker sits under our own dialogs so the dialogs stay usable.
         if self.choosing_file() {
             root = root.child(
@@ -864,7 +867,6 @@ impl AppView {
                 "views" => "Saved views",
                 "insert" => "Insert",
                 "assets" => "Project pictures",
-                "paste" => "Paste",
                 "rename" => "Rename project",
                 _ => "Desegnos",
             },
@@ -900,24 +902,6 @@ impl AppView {
             "views" => content = self.views_panel(content, window, cx),
             "insert" => content = self.insert_panel(content, window, cx),
             "assets" => content = self.assets_panel(content, window, cx),
-            "paste" => {
-                content = content
-                    .child(self.button(
-                        "paste-linked",
-                        "Paste linked copies",
-                        |s, _, cx| s.paste_linked(cx),
-                        cx,
-                    ))
-                    .child(self.button(
-                        "paste-independent",
-                        "Paste independent copies",
-                        |s, _, cx| {
-                            s.paste(false, cx);
-                            s.panel = None;
-                        },
-                        cx,
-                    ));
-            }
             "layout" => content = self.layout_panel(content, window, cx),
             "styles" => content = self.styles_panel(content, window, cx),
             "grid" => content = self.grid_panel(content, window, cx),
