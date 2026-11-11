@@ -115,6 +115,31 @@ impl AppView {
                 return;
             }
         }
+        if self.paste_choice.is_some() {
+            let handled = match key {
+                "escape" => {
+                    self.paste_choice = None;
+                    window.focus(&self.focus);
+                    true
+                }
+                "enter" => {
+                    self.confirm_paste_choice(cx);
+                    true
+                }
+                "arrowleft" | "arrowright" => {
+                    if let Some(choice) = &mut self.paste_choice {
+                        choice.linked = !choice.linked;
+                    }
+                    true
+                }
+                _ => false,
+            };
+            if handled {
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+        }
         if key == "enter" && !self.polygon_points.is_empty() {
             self.finish_polygon(cx);
             return;
@@ -443,7 +468,7 @@ impl AppView {
                 self.copy_style(cx);
                 self.paint_format = true;
             }
-            "pasteChoice" => self.show_panel("paste", cx),
+            "pasteChoice" => self.open_paste_choice(window, cx),
             "copy" => self.copy_selection(false, cx),
             "cut" => self.copy_selection(true, cx),
             "paste" => self.paste(false, cx),

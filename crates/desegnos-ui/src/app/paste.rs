@@ -1,6 +1,150 @@
 use super::*;
 use desegnos_core::{PendingRequest, ReferenceItem, ReferenceKind, RequestShape, RequestTarget};
 
+/// The inline paste choice Ctrl+Shift+V opens at the pointer.
+pub(super) struct PasteChoice {
+    /// Where the row sits, in window pixels.
+    pub(super) at: Point<Pixels>,
+    pub(super) linked: bool,
+    /// React keeps this as the plain-paste default in local storage; the port has no
+    /// preference store, so the toggle is presented without being remembered.
+    pub(super) use_default: bool,
+}
+
+impl AppView {
+    pub(super) fn open_paste_choice(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.paste_choice = Some(PasteChoice {
+            at: window.mouse_position(),
+            linked: false,
+            use_default: false,
+        });
+        cx.notify();
+    }
+
+    /// Enter and the primary button paste with the chosen mode.
+    pub(super) fn confirm_paste_choice(&mut self, cx: &mut Context<Self>) {
+        let Some(choice) = self.paste_choice.take() else {
+            return;
+        };
+        if choice.linked {
+            self.paste_linked(cx);
+        } else {
+            self.paste(false, cx);
+        }
+        cx.notify();
+    }
+
+    /// `.canvas-choice.paste-choice`: the small row at the paste point.
+    pub(super) fn render_paste_choice(&self, window: &Window, cx: &Context<Self>) -> AnyElement {
+        let Some(choice) = self.paste_choice.as_ref() else {
+            return div().into_any_element();
+        };
+        let t = crate::theme::tokens(cx);
+        let left = f32::from(choice.at.x)
+            .clamp(8., (f32::from(window.viewport_size().width) - 300.).max(8.));
+        let top = f32::from(choice.at.y).max(8.);
+        let mut row = div()
+            .id("paste-choice")
+            .absolute()
+            .left(px(left))
+            .top(px(top))
+            .max_w(px(288.))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(crate::theme::SPACE_1))
+            .p(px(4.))
+            .rounded(px(crate::theme::RADIUS_LG))
+            .border_1()
+            .border_color(t.border)
+            .bg(t.surface_raised)
+            .text_size(px(crate::theme::TEXT_SM))
+            .text_color(t.text)
+            .shadow(t.shadow_2())
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .px(px(crate::theme::SPACE_2))
+                    .text_size(px(crate::theme::TEXT_XS))
+                    .font_weight(crate::theme::WEIGHT_MEDIUM)
+                    .text_color(t.muted)
+                    .child("Paste"),
+            );
+        for (linked, label) in [(true, "Linked"), (false, "Unlinked")] {
+            let active = choice.linked == linked;
+            row = row.child(
+                div()
+                    .id(if linked {
+                        "paste-choice-linked"
+                    } else {
+                        "paste-choice-unlinked"
+                    })
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.))
+                    .min_h(px(26.))
+                    .py(px(3.))
+                    .px(px(crate::theme::SPACE_2))
+                    .rounded(px(crate::theme::RADIUS_SM))
+                    .border_1()
+                    .border_color(if active { t.accent } else { t.border_soft })
+                    .bg(t.surface)
+                    .text_size(px(crate::theme::TEXT_SM))
+                    .text_color(t.text)
+                    .cursor_pointer()
+                    .hover(move |d| d.bg(t.surface_muted))
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        if let Some(choice) = &mut s.paste_choice {
+                            choice.linked = linked;
+                        }
+                        cx.notify();
+                    }))
+                    .child(label),
+            );
+        }
+        row.child(
+            div()
+                .id("paste-choice-default")
+                .flex()
+                .items_center()
+                .gap(px(crate::theme::SPACE_1))
+                .px(px(crate::theme::SPACE_1))
+                .text_size(px(crate::theme::TEXT_XS))
+                .text_color(t.muted)
+                .cursor_pointer()
+                .on_click(cx.listener(|s, _, _, cx| {
+                    if let Some(choice) = &mut s.paste_choice {
+                        choice.use_default = !choice.use_default;
+                    }
+                    cx.notify();
+                }))
+                .child(crate::ui::checkbox(choice.use_default, cx))
+                .child("Use as default"),
+        )
+        .child(
+            div()
+                .id("paste-choice-confirm")
+                .flex()
+                .flex_col()
+                .gap(px(1.))
+                .min_h(px(26.))
+                .py(px(3.))
+                .px(px(crate::theme::SPACE_2))
+                .rounded(px(crate::theme::RADIUS_SM))
+                .border_1()
+                .border_color(t.accent_strong)
+                .bg(t.accent_strong)
+                .text_size(px(crate::theme::TEXT_SM))
+                .text_color(t.accent_on)
+                .cursor_pointer()
+                .on_click(cx.listener(|s, _, _, cx| s.confirm_paste_choice(cx)))
+                .child("Paste"),
+        )
+        .into_any_element()
+    }
+}
+
 impl AppView {
     pub(super) fn paste_canvas_data(
         &mut self,
