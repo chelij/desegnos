@@ -2320,13 +2320,10 @@ fn authentication_and_current_errors_preserve_serialization_and_secret_bounds() 
         serde_json::from_value(serde_json::to_value(&current).unwrap()).unwrap();
     assert_eq!(reopened, current);
     let settings = serde_json::to_value(ProviderSettings::default()).unwrap();
+    let mut setting_keys = settings.as_object().unwrap().keys().map(String::as_str).collect::<Vec<_>>();
+    setting_keys.sort_unstable();
     assert_eq!(
-        settings
-            .as_object()
-            .unwrap()
-            .keys()
-            .map(String::as_str)
-            .collect::<Vec<_>>(),
+        setting_keys,
         [
             "imageGeneration",
             "maxOutputTokens",
@@ -2404,12 +2401,10 @@ async fn chatgpt_exact_file_and_global_modes_omit_api_only_fields_and_cost_caps(
                 .contains(&format!("authorization: bearer {}", KEY.to_lowercase()))
         );
         let body: Value = serde_json::from_slice(&captured.body).unwrap();
+        let mut body_keys = body.as_object().unwrap().keys().map(String::as_str).collect::<Vec<_>>();
+        body_keys.sort_unstable();
         assert_eq!(
-            body.as_object()
-                .unwrap()
-                .keys()
-                .map(String::as_str)
-                .collect::<Vec<_>>(),
+            body_keys,
             [
                 "input",
                 "instructions",

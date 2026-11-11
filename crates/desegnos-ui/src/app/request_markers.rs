@@ -1,0 +1,203 @@
+use super::*;
+use desegnos_core::{RequestShape, RequestTarget};
+
+fn outline(shape: &RequestShape, camera: [f64; 3]) -> Option<gpui::Path<Pixels>> {
+    let [x, y, z] = camera;
+    let p = |x0: f64, y0: f64| point(px((x + x0 * z) as f32), px((y + y0 * z) as f32));
+    let mut path = PathBuilder::stroke(px(1.)).dash_array(&[px(5.), px(3.)]);
+    match shape {
+        RequestShape::Rect { rect: r } => {
+            path.move_to(p(r.x, r.y));
+            path.line_to(p(r.x + r.width, r.y));
+            path.line_to(p(r.x + r.width, r.y + r.height));
+            path.line_to(p(r.x, r.y + r.height));
+        }
+        RequestShape::Ellipse { rect: r } => {
+            let (rx, ry) = (r.width / 2., r.height / 2.);
+            let (cx, cy) = (r.x + rx, r.y + ry);
+            let k = 0.5522847498307936;
+            path.move_to(p(cx + rx, cy));
+            path.cubic_bezier_to(
+                p(cx, cy + ry),
+                p(cx + rx, cy + ry * k),
+                p(cx + rx * k, cy + ry),
+            );
+            path.cubic_bezier_to(
+                p(cx - rx, cy),
+                p(cx - rx * k, cy + ry),
+                p(cx - rx, cy + ry * k),
+            );
+            path.cubic_bezier_to(
+                p(cx, cy - ry),
+                p(cx - rx, cy - ry * k),
+                p(cx - rx * k, cy - ry),
+            );
+            path.cubic_bezier_to(
+                p(cx + rx, cy),
+                p(cx + rx * k, cy - ry),
+                p(cx + rx, cy - ry * k),
+            );
+        }
+        RequestShape::Polygon { points } | RequestShape::Freehand { points } => {
+            for (i, pt) in points.iter().enumerate() {
+                if i == 0 {
+                    path.move_to(p(pt.x, pt.y));
+                } else {
+                    path.line_to(p(pt.x, pt.y));
+                }
+            }
+        }
+    }
+    path.close();
+    path.build().ok()
+}
+impl AppView {
+    pub(super) fn finish_polygon(&mut self, cx: &mut Context<Self>) {
+        if self.polygon_points.len() < 3 {
+            return;
+        }
+        let points = std::mem::take(&mut self.polygon_points);
+        self.request_cursor = None;
+        self.begin_request_area(RequestShape::Polygon { points }, cx);
+        self.tool = "select";
+    }
+    pub(super) fn render_requests(&self, cx: &Context<Self>) -> Div {
+        let [x, y, z] = self.camera;
+        let mut root = div().absolute().inset_0();
+        let mut shapes = vec![];
+        for request in &self.session.project().requests {
+            let rect = if let Some(area) = &request.area {
+                shapes.push(area.shape.clone());
+                Some(area.shape.bounds())
+            } else {
+                request.targets.iter().find_map(|target| match target {
+                    RequestTarget::Element { page, size, id } => self
+                        .hits
+                        .iter()
+                        .find(|h| {
+                            h.page == *page
+                                && h.element.id == *id
+                                && size.is_none_or(|s| s == h.size)
+                        })
+                        .map(|h| h.rect),
+                    RequestTarget::Boundary { page, size } => self
+                        .session
+                        .project()
+                        .page(*page)
+                        .ok()
+                        .and_then(|p| p.sizes.iter().find(|s| size.is_none_or(|id| s.id == id)))
+                        .map(|s| Rect {
+                            x: s.x,
+                            y: s.y,
+                            width: s.width as f64,
+                            height: s.height as f64,
+                        }),
+                    RequestTarget::Reference { id } => self
+                        .session
+                        .project()
+                        .reference
+                        .iter()
+                        .find(|r| r.id == *id)
+                        .map(|r| r.rect),
+                    RequestTarget::Pointer { id } => self
+                        .session
+                        .project()
+                        .pointers
+                        .iter()
+                        .find(|p| p.id == *id)
+                        .and_then(|p| self.pointer_points(p))
+                        .map(|(a, b)| Rect {
+                            x: (a.x + b.x) / 2.,
+                            y: (a.y + b.y) / 2.,
+                            width: 1.,
+                            height: 1.,
+                        }),
+                })
+            }
+            .unwrap_or(Rect {
+                x: 0.,
+                y: -40.,
+                width: 1.,
+                height: 1.,
+            });
+            let id = request.id;
+            let label = request
+                .text
+                .lines()
+                .next()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Request")
+                .chars()
+                .take(36)
+                .collect::<String>();
+            root = root.child(
+                div()
+                    .id(SharedString::from(format!("request-marker-{id}")))
+                    .absolute()
+                    .left(px((x - LEFT + rect.x * z) as f32))
+                    .top(px((y - TOP + rect.y * z - 26.) as f32))
+                    .bg(rgb(0xf1eafa))
+                    .text_color(rgb(0x3b2a5b))
+                    .rounded_sm()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .border_1()
+                    .border_color(if self.selected_items.contains(&CanvasItem::Request(id)) {
+                        rgb(0x0d99ff)
+                    } else {
+                        rgb(0xf1eafa)
+                    })
+                    .child(self.button(
+                        &format!("request-edit-{id}"),
+                        &format!("ƒ {label}"),
+                        move |s, w, cx| {
+                            if w.modifiers().shift {
+                                s.select_item(CanvasItem::Request(id), true);
+                                cx.notify();
+                            } else {
+                                s.select_item(CanvasItem::Request(id), false);
+                                s.edit_request(id, cx);
+                            }
+                        },
+                        cx,
+                    )),
+            );
+        }
+        if !self.polygon_points.is_empty() {
+            let mut points = self.polygon_points.clone();
+            if let Some(cursor) = self.request_cursor {
+                points.push(cursor);
+            }
+            shapes.push(RequestShape::Polygon { points });
+        }
+        if let Some(drag) = self
+            .drag
+            .as_ref()
+            .filter(|d| matches!(d.item, Some(DragItem::Draw("request"))))
+        {
+            let rect = super::transform::drawn(drag);
+            shapes.push(match self.request_shape {
+                "ellipse" => RequestShape::Ellipse { rect },
+                "freehand" => RequestShape::Freehand {
+                    points: drag.points.clone(),
+                },
+                _ => RequestShape::Rect { rect },
+            });
+        }
+        let paths = shapes
+            .iter()
+            .filter_map(|s| outline(s, self.camera))
+            .collect::<Vec<_>>();
+        root.child(
+            gpui::canvas(
+                |_, _, _| {},
+                move |_, _, w, _| {
+                    for path in paths {
+                        w.paint_path(path, rgb(0x8366cc));
+                    }
+                },
+            )
+            .absolute()
+            .size_full(),
+        )
+    }
+}

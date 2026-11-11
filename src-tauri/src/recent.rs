@@ -186,6 +186,8 @@ pub fn set_recent_project_pin(
     })
 }
 
+include!(concat!(env!("OUT_DIR"), "/gpui_rpc_recent.rs"));
+
 #[cfg(test)]
 mod tests {
     use super::*;

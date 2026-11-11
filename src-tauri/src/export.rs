@@ -1330,6 +1330,8 @@ fn entry_url(folder: &Path, base: &str) -> String {
     base.to_owned()
 }
 
+include!(concat!(env!("OUT_DIR"), "/gpui_rpc_export.rs"));
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -2329,6 +2329,8 @@ pub fn compact_history(
     )
 }
 
+include!(concat!(env!("OUT_DIR"), "/gpui_rpc_workspace.rs"));
+
 #[cfg(test)]
 mod tests {
     use super::lowest_unused_name;

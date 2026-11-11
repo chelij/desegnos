@@ -185,7 +185,7 @@ def main():
         if requested_window is not None and not any(item["id"] == requested_window for item in owned):
             raise RuntimeError("The requested window is not a mapped window owned by the test app")
         target = next(item for item in owned if item["id"] == requested_window) if requested_window is not None else max(owned, key=lambda item: item["width"] * item["height"])
-        result = {"display": display_name, "pid": pid, "window": target, "windows": owned, "libraries": names,
+        result = {"display": display_name, "pid": pid, "window": target, "windows": owned, "children": [item for wid in children(target["id"]) if (item := metadata(wid)) is not None], "libraries": names,
             "screen": {"width": display_width(display, screen), "height": display_height(display, screen)},
             "xtest": {"major": extension[2].value, "minor": extension[3].value}}
         action = request.get("action", "inspect")
@@ -299,7 +299,7 @@ def main():
                 time.sleep(0.02)
         if action == "key":
             name, count = request.get("key"), request.get("count", 1)
-            if name not in ("Left", "Right", "Up", "Down", "Home", "End", "Escape", "Return", "Tab", "L", "K", "A", "C", "X", "V", "R", "Z", "Y", "S", "N", "O", "bracketleft", "bracketright", "equal", "minus", "0", "1", "2", "Page_Down", "Page_Up", "F1", "F2", "F10", "space", "Delete", "BackSpace") or type(count) is not int or not 1 <= count <= 20:
+            if name not in ("Left", "Right", "Up", "Down", "Home", "End", "Escape", "Return", "Tab", "L", "K", "A", "C", "D", "I", "T", "X", "V", "R", "Z", "Y", "S", "N", "O", "bracketleft", "bracketright", "equal", "minus", "0", "1", "2", "Page_Down", "Page_Up", "F1", "F2", "F10", "space", "Delete", "BackSpace") or type(count) is not int or not 1 <= count <= 20:
                 raise RuntimeError("Only bounded navigation and file-picker key sequences are allowed")
             code = keysym_to_code(display, string_to_keysym(name.encode()))
             if not code:

@@ -21,16 +21,20 @@ for (const [platform, target, executable, startup] of [
       inspected.push(path); return { size: 123, mtime: new Date(0) };
     } });
     assert.equal(calls[0].program, process.execPath);
-    assert.match(calls[0].args[0], /run\.mjs$/);
-    assert.deepEqual(calls[0].args.slice(1), ['tauri', 'build', '--no-bundle', '--features', 'custom-protocol']);
-    assert.equal(calls[1].program, 'cargo');
-    assert.deepEqual(calls[1].args, ['metadata', '--offline', '--no-deps', '--format-version', '1']);
+    assert.match(calls[0].args[0], /prepare-gpui-bundle\.mjs$/);
+    assert.match(calls[1].args[0], /run\.mjs$/);
+    assert.deepEqual(calls[1].args.slice(1,6), ['tauri', 'build', '--no-bundle', '--features', 'custom-protocol']);
+    assert.equal(calls[1].args[6], '--config');
+    assert.match(calls[1].args[7], /tauri\.gpui\.conf\.json$/);
+    assert.equal(calls[2].program, 'cargo');
+    assert.deepEqual(calls[2].args, ['metadata', '--offline', '--no-deps', '--format-version', '1']);
     const binary = join('custom target', 'directory', ...(target ? [target] : []), 'release', executable);
-    assert.deepEqual(inspected, [binary]);
-    assert.equal(calls.length, startup ? 3 : 2);
-    if (startup) assert.deepEqual(calls[2].args.slice(1), ['--binary', binary]);
+    assert.deepEqual(inspected, [join('custom target', 'directory', ...(target ? [target] : []), 'release', executable.replace('desegnos','desegnos-gpui')), binary]);
+    assert.equal(calls.length, startup ? 4 : 3);
+    if (startup) { assert.match(calls[3].args[0], /gpui-editor\.mjs$/); assert.equal(calls[3].options.env.DESEGNOS_NATIVE_BINARY, binary); }
     assert.deepEqual(calls[0].options.env, { ...env, ...localProfile });
-    for (const call of calls.slice(1)) assert.equal(call.options.env, env);
+    assert.deepEqual(calls[1].options.env, { ...env, ...localProfile });
+    assert.equal(calls[2].options.env, env);
   });
 }
 

@@ -467,3 +467,5 @@ fn parse_data_uri(uri: &str) -> Option<(String, Vec<u8>)> {
     let (mime, bytes) = desegnos_core::limits::decode_image_data_uri(uri).ok()?;
     Some((mime.to_owned(), bytes))
 }
+
+include!(concat!(env!("OUT_DIR"), "/gpui_rpc_website_import.rs"));

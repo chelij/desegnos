@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/desegnos-core", "crates/desegnos-storage", "crates/desegnos-ai", "src-tauri"]
+members = ["crates/desegnos-core", "crates/desegnos-storage", "crates/desegnos-ai", "src-tauri", "crates/desegnos-ui"]
 default-members = ["crates/desegnos-core", "crates/desegnos-storage", "crates/desegnos-ai"]
 resolver = "3"
 
@@ -69,3 +69,7 @@ overflow-checks = false
 strip = false
 debug = "line-tables-only"
 
+
+[patch.crates-io]
+gpui = { path = ".tools/gpui-prototype/gpui" }
+xattr = { path = "crates/desegnos-ui/vendor/xattr" }

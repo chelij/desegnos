@@ -11,15 +11,19 @@ const root = fileURLToPath(new URL('../', import.meta.url));
 export const localProfile = { CARGO_PROFILE_RELEASE_LTO: 'false', CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16', CARGO_PROFILE_RELEASE_INCREMENTAL: 'true' };
 
 export async function buildRelease({ run = (program, args, options) => runCommand(program, args, { ...options, cwd: root }), inspect = stat, env = toolchainEnvironment(), platform = process.platform, dist = false } = {}) {
-  await run(process.execPath, [join(root, 'scripts/run.mjs'), 'tauri', 'build', '--no-bundle', '--features', 'custom-protocol'], { env: dist ? env : { ...env, ...localProfile } });
+  const buildEnv = dist ? env : { ...env, ...localProfile };
+  await run(process.execPath, [join(root, 'scripts/prepare-gpui-bundle.mjs')], { env: buildEnv });
+  await run(process.execPath, [join(root, 'scripts/run.mjs'), 'tauri', 'build', '--no-bundle', '--features', 'custom-protocol', '--config', join(root, 'target/gpui-sidecar/tauri.gpui.conf.json')], { env: buildEnv });
   const metadata = JSON.parse(await run('cargo', ['metadata', '--offline', '--no-deps', '--format-version', '1'], { env, capture: true }));
   const target = env.CARGO_BUILD_TARGET;
   const windows = target ? target.includes('windows') : platform === 'win32';
   const binary = join(metadata.target_directory, ...(target ? [target] : []), 'release', windows ? 'desegnos.exe' : 'desegnos');
+  const editor = join(metadata.target_directory, ...(target ? [target] : []), 'release', windows ? 'desegnos-gpui.exe' : 'desegnos-gpui');
+  await inspect(editor);
   const information = await inspect(binary);
   console.log(`${binary}: ${information.size} bytes; modified ${information.mtime.toISOString()}`);
   if (platform === 'linux' && (!target || target.includes('linux'))) {
-    await run(process.execPath, [join(root, 'scripts/startup-test.mjs'), '--binary', binary], { env });
+    await run(process.execPath, [join(root, 'tests/native/gpui-editor.mjs')], { env: {...env, GPUI_EDITOR_BINARY:binary, GPUI_EDITOR_WRAPPER:'1', DESEGNOS_NATIVE_BINARY:binary} });
   } else console.log('Skipping guarded Xvfb startup check: it requires a Linux host and Linux executable.');
 }
 

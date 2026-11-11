@@ -18,6 +18,42 @@ pub(crate) fn inline_image_id(uri: &str) -> Uuid {
 }
 
 impl Project {
+    pub(crate) fn store_pasted_pictures(&mut self, pictures: BTreeMap<Uuid, String>) -> Result<()> {
+        ensure(
+            pictures.len() <= crate::limits::MAX_IMPORTED_PICTURES,
+            "Too many pasted pictures.",
+        )?;
+        ensure(
+            pictures.values().map(String::len).sum::<usize>() <= crate::limits::MAX_IMPORTED_PICTURE_TOTAL,
+            "Pasted pictures are too large.",
+        )?;
+        for (id, uri) in pictures {
+            ensure(
+                store_picture_uri(&uri)? == id,
+                "A pasted picture failed its integrity check.",
+            )?;
+            self.pictures.insert(id, std::sync::Arc::from(uri));
+        }
+        Ok(())
+    }
+    /// Read the displayed dimensions of a validated embedded picture, without decoding pixels.
+    pub fn picture_dimensions(uri:&str)->Result<(u32,u32)>{
+        use image::ImageDecoder as _;
+        let(mime,bytes)=crate::limits::decode_image_data_uri(uri)?;
+        let(width,height)=if mime=="image/svg+xml"{
+            let tree=resvg::usvg::Tree::from_data(&bytes,&resvg::usvg::Options::default()).map_err(|_|crate::Error("Cannot read SVG dimensions.".into()))?;
+            let size=tree.size().to_int_size();(size.width(),size.height())
+        }else if mime=="image/gif"{
+            ensure(bytes.len()>=10,"Cannot read GIF dimensions.")?;
+            (u16::from_le_bytes([bytes[6],bytes[7]])as u32,u16::from_le_bytes([bytes[8],bytes[9]])as u32)
+        }else{
+            let mut decoder=image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().map_err(|e|crate::Error(e.to_string()))?.into_decoder().map_err(|e|crate::Error(e.to_string()))?;
+            let(width,height)=decoder.dimensions();
+            if matches!(decoder.orientation().ok(),Some(image::metadata::Orientation::Rotate90|image::metadata::Orientation::Rotate270|image::metadata::Orientation::Rotate90FlipH|image::metadata::Orientation::Rotate270FlipH)){(height,width)}else{(width,height)}
+        };
+        ensure(width>0&&height>0&&u64::from(width)*u64::from(height)<=crate::limits::MAX_IMAGE_PIXELS,"The picture exceeds the pixel limit.")?;
+        Ok((width,height))
+    }
     /// A picture id resolves from the shared project store or an imported identity catalogue;
     /// its bytes stay in the project.
     pub(crate) fn picture_uri(&self, id: Uuid) -> Option<std::sync::Arc<str>> {

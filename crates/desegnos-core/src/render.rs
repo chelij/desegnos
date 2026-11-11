@@ -101,6 +101,7 @@ pub struct Scene {
     pub background: Rgba,
     pub(crate) paths: Vec<Path>,
     pub(crate) items: Vec<Item>,
+    bounds: std::collections::BTreeMap<uuid::Uuid, Rect>,
 }
 
 impl Scene {
@@ -136,6 +137,40 @@ pub fn boundary_svg(project: &Project, page: &Page, size_id: uuid::Uuid) -> Resu
     let render = RenderPage::new(project, page, size_id)?;
     let scene = build_scene(project, &render);
     Ok(scene_svg(&scene))
+}
+
+/// A native canvas drawing and its hit regions share the export renderer's layout.
+/// Text is outlined, images are embedded and per-size overrides are already resolved.
+pub struct CanvasSnapshot {
+    pub svg: String,
+    pub bounds: std::collections::BTreeMap<uuid::Uuid, Rect>,
+}
+
+pub fn canvas_snapshot(project:&Project,page_id:uuid::Uuid,size_id:uuid::Uuid)->Result<CanvasSnapshot> {
+    let page=project.pages.iter().find(|page|page.id==page_id).ok_or_else(||Error("This boundary no longer exists.".into()))?;
+    canvas_snapshot_for_elements(project,page_id,size_id,crate::elements::resolve_for_size(project,page,size_id))
+}
+
+/// Transient canvas states such as Play supply their already resolved element tree.
+pub fn canvas_snapshot_for_elements(project:&Project,page_id:uuid::Uuid,size_id:uuid::Uuid,elements:Vec<Element>)->Result<CanvasSnapshot>{
+    let page=project.page(page_id)?;
+    let size=page.size(size_id).ok_or_else(||Error("This size no longer exists.".into()))?;
+    let render=RenderPage{page,width:size.width as f64,height:size.height as f64,elements};
+    let scene=build_scene(project,&render);
+    Ok(CanvasSnapshot {svg:scene_svg(&scene),bounds:scene.bounds})
+}
+
+/// A design tree parked outside every output still paints through the same layout engine.
+pub fn reference_canvas_snapshot(project:&Project,item_id:uuid::Uuid)->Result<CanvasSnapshot>{
+    let item=project.reference.iter().find(|r|r.id==item_id).ok_or_else(||Error("This reference no longer exists.".into()))?;
+    let crate::ReferenceKind::Element{element,size}=&item.kind else{return Err(Error("This reference is not a design tree.".into()))};
+    let mut elements=vec![crate::elements::resolve_element(project,element)];
+    if let Some(size)=size{crate::elements::apply_size_overrides(&mut elements,*size);}
+    crate::elements::resolve_shared_styles(project,&mut elements);
+    elements[0].rect=Rect{x:0.,y:0.,width:item.rect.width,height:item.rect.height};
+    let page=Page{id:item.id,name:String::new(),path:"/".into(),included:false,output:crate::OutputType::Image,sizes:vec![],background:"transparent".into(),elements:vec![]};
+    let scene=build_scene(project,&RenderPage{page:&page,width:item.rect.width,height:item.rect.height,elements});
+    Ok(CanvasSnapshot{svg:scene_svg(&scene),bounds:scene.bounds})
 }
 
 /// A boundary as a PNG, rasterised from its SVG so both agree exactly.
@@ -193,6 +228,7 @@ fn build_scene(project: &Project, page: &RenderPage<'_>) -> Scene {
         background,
         paths: Vec::new(),
         items: Vec::new(),
+        bounds: Default::default(),
     };
     let mut fonts = FontSet::new();
     let mut items = Vec::new();
@@ -251,6 +287,7 @@ fn paint_element(
     if at.width <= 0.0 || (at.height <= 0.0 && element.kind != ElementKind::Line) {
         return;
     }
+    if stack.len() == 1 {scene.bounds.insert(element.id,at);}
     let radius = layer_radius(element);
     let stroke = stroke_of(style);
     // The canvas lays children out in the content box, inside the element's border.
@@ -1152,6 +1189,7 @@ mod tests {
             },
             paths: Vec::new(),
             items: Vec::new(),
+            bounds: Default::default(),
         }
     }
 

@@ -954,6 +954,8 @@ pub fn record_frontend_crash(
     })
 }
 
+include!(concat!(env!("OUT_DIR"), "/gpui_rpc_crash_report.rs"));
+
 #[cfg(test)]
 mod tests {
     use super::*;

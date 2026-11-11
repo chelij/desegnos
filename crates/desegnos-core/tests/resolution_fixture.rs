@@ -162,8 +162,9 @@ fn golden() -> String {
             })
         })
         .collect();
-    let text =
-        serde_json::to_string_pretty(&json!({ "project": project, "cases": cases })).unwrap();
+    let mut value = json!({ "project": project, "cases": cases });
+    value.sort_all_objects();
+    let text = serde_json::to_string_pretty(&value).unwrap();
     format!("{text}\n")
 }
 
