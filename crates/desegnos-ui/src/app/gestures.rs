@@ -5,7 +5,7 @@ use desegnos_core::{
 
 impl AppView {
     /// Switch tools, dropping the request draft when the request tool is left.
-    pub(super) fn set_tool(&mut self, tool: &str) {
+    pub(super) fn set_tool(&mut self, tool: &'static str) {
         self.tool = tool;
         if tool != "request" && self.request_draft.take().is_some() {
             self.fields.reset("request-draft");
