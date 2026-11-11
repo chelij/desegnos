@@ -1,397 +1,1577 @@
+use super::project_panels::{counted, find_element, thousands};
 use super::*;
+use crate::widgets::ChoiceOption;
+use desegnos_core::{PendingRequest, RequestTarget};
+use gpui_component::select::{Select, SelectEvent};
+
+/// One frozen area of the current generation, with the prompt it was sent.
+struct Area {
+    page_id: Uuid,
+    element_id: Uuid,
+    page: String,
+    label: String,
+    prompt: String,
+    exists: bool,
+    done: bool,
+    conflict: String,
+}
 
 impl AppView {
-    pub(super) fn ai_accounts(
+    pub(super) fn ai_settings_panel(
         &mut self,
         mut content: Stateful<Div>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let ai = self.cache.get("ai").cloned().unwrap_or_default();
-        let sign_in = ai["providers"].as_array().is_some_and(|providers| {
-            providers
-                .iter()
-                .any(|p| p["id"] == ai["provider"] && p["signInSupported"] == true)
-        });
-        content = content.child(div().font_weight(FontWeight::BOLD).child("Connection"));
-        for (method, label) in [("apiKey", "API key"), ("chatgpt", "ChatGPT")] {
-            if method == "chatgpt" && !sign_in {
-                continue;
-            }
-            content = content.child(self.button(
-                &format!("auth-{method}"),
-                &format!(
-                    "{}{}",
-                    label,
-                    if ai["authentication"] == method {
-                        " ✓"
-                    } else {
-                        ""
-                    }
-                ),
-                move |s, _, cx| {
-                    s.invoke(
-                        "set_ai_authentication",
-                        json!({"authentication":method}),
-                        cx,
-                    )
-                },
-                cx,
-            ));
-        }
-        if sign_in {
-            for account in ai["chatgpt"]["accounts"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default()
-            {
-                let id = account["id"].clone();
-                let active = ai["chatgpt"]["activeAccountId"] == id;
-                content = content.child(self.button(
-                    &format!("account-{id}"),
-                    &format!(
-                        "{}{}",
-                        account["label"].as_str().unwrap_or("ChatGPT account"),
-                        if active { " ✓" } else { "" }
-                    ),
-                    move |s, _, cx| s.invoke("select_chatgpt_account", json!({"accountId":id}), cx),
-                    cx,
-                ));
-                if account["storageRepairRequired"] == true {
-                    let id = account["id"].clone();
-                    content = content.child(self.button(
-                        &format!("repair-account-{id}"),
-                        "Retry secure storage",
-                        move |s, _, cx| {
-                            s.invoke("retry_chatgpt_secure_storage", json!({"accountId":id}), cx)
-                        },
-                        cx,
-                    ));
-                }
-                let id = account["id"].clone();
-                content = content.child(self.button(
-                    &format!("signout-{id}"),
-                    "Sign out",
-                    move |s, _, cx| s.invoke("sign_out_chatgpt", json!({"accountId":id}), cx),
-                    cx,
-                ));
-            }
-            if ai["chatgpt"]["signIn"]["status"] == "awaitingBrowser" {
-                content = content
-                    .child(
-                        ai["chatgpt"]["signIn"]["message"]
-                            .as_str()
-                            .unwrap_or("Complete sign-in in your browser.")
-                            .to_owned(),
-                    )
-                    .child(self.button(
-                        "cancel-chatgpt",
-                        "Cancel sign-in",
-                        |s, _, cx| s.invoke("cancel_chatgpt_sign_in", json!({}), cx),
-                        cx,
-                    ));
-            } else {
-                content = content.child(self.button(
-                    "signin-chatgpt",
-                    "Sign in to ChatGPT",
-                    |s, _, cx| s.invoke("begin_chatgpt_sign_in", json!({"storage":"system"}), cx),
-                    cx,
-                ));
-            }
-            content = content.child(self.button(
-                "chatgpt-usage",
-                "Open ChatGPT usage",
-                |s, _, cx| s.invoke("open_chatgpt_usage", json!({}), cx),
-                cx,
-            ));
-        }
-        for field in ["configurationError", "modelsError"] {
-            if let Some(error) = ai[field].as_str() {
-                content = content.child(
-                    div()
-                        .text_color(chrome_color(0x9a2424, cx))
-                        .child(error.to_owned()),
-                );
-            }
-        }
-        content = content
-            .child(self.button(
-                "test-ai",
-                "Check access",
-                |s, _, cx| s.invoke("test_ai_access", json!({}), cx),
-                cx,
-            ))
-            .child(self.button(
-                "refresh-ai-models",
-                "Refresh models",
+        if !ai["settings"].is_object() {
+            return content.child(self.panel_button(
+                "ai-retry",
+                "Retry AI settings",
+                false,
+                false,
                 |s, _, cx| s.invoke("get_ai_settings", json!({"refreshModels":true}), cx),
                 cx,
-            ))
-            .child(self.button(
-                "remove-key",
-                "Remove API key",
-                |s, _, cx| s.invoke("remove_ai_key", json!({"image":false}), cx),
-                cx,
-            ));
-        let credential = &ai["credential"];
-        if credential["configured"] == true {
-            content = content.child(format!(
-                "Connected · {} · {}",
-                credential["maskedIdentifier"].as_str().unwrap_or_default(),
-                credential["storage"].as_str().unwrap_or_default()
             ));
         }
-        if let Some(error) = credential["vaultError"].as_str() {
-            content = content.child(error.to_owned()).child(self.button(
-                "connect-key-session",
-                "Use key for this session",
-                |s, _, cx| {
-                    let key = s.fields.value("ai-key", cx);
-                    s.invoke("set_ai_key", json!({"key":key,"storage":"session"}), cx);
-                    s.fields.reset("ai-key");
-                },
-                cx,
-            ));
-        }
-        for (key, label, value) in [
-            (
-                "ai-max-tokens",
-                "Maximum output tokens",
-                ai["settings"]["maxOutputTokens"].to_string(),
-            ),
-            (
-                "ai-reasoning",
-                "Reasoning effort",
-                ai["settings"]["reasoningEffort"]
-                    .as_str()
-                    .unwrap_or("medium")
-                    .to_owned(),
-            ),
-        ] {
-            content =
-                content.child(
-                    self.fields
-                        .input(key, label, value, FieldMode::Single, window, cx),
-                );
-        }
-        let image = ai["settings"]["imageGeneration"] == true;
-        content = content.child(self.button(
-            "toggle-image-generation",
-            if image {
-                "✓ Generate images"
+        let provider = ai["provider"].as_str().unwrap_or("openai").to_owned();
+        let authentication = ai["authentication"].as_str().unwrap_or("apiKey").to_owned();
+        let uses_chatgpt = provider == "openai" && authentication == "chatgpt";
+        let uses_local = provider == "local";
+        let uses_custom = provider == "custom";
+        let settings = ai["settings"].clone();
+        let catalogue = ai["catalogue"].as_array().cloned().unwrap_or_default();
+        let model = catalogue
+            .iter()
+            .find(|model| model["id"] == settings["model"])
+            .cloned()
+            .unwrap_or_default();
+        let provider_name = ai["providers"]
+            .as_array()
+            .and_then(|items| items.iter().find(|item| item["id"] == json!(provider)))
+            .and_then(|item| item["name"].as_str())
+            .unwrap_or("OpenAI")
+            .to_owned();
+        let pending_sign_in = ai["chatgpt"]["signIn"]["status"] == "awaitingBrowser";
+        // Provider: OpenAI signs in with a plan or a key; other providers use a key.
+        let mut choices = vec![];
+        for item in ai["providers"].as_array().cloned().unwrap_or_default() {
+            let id = item["id"].as_str().unwrap_or_default().to_owned();
+            if id == "openai" {
+                if item["signInSupported"] == true {
+                    choices.push(ChoiceOption {
+                        label: "ChatGPT plan".into(),
+                        value: "openai-chatgpt".into(),
+                    });
+                }
+                choices.push(ChoiceOption {
+                    label: "API key".into(),
+                    value: "openai".into(),
+                });
             } else {
-                "Generate images"
-            },
-            move |s, _, cx| {
-                let mut settings = s
-                    .cache
-                    .get("ai")
-                    .map(|v| v["settings"].clone())
-                    .unwrap_or_default();
-                settings["imageGeneration"] = json!(!image);
-                s.invoke("save_ai_settings", json!({"settings":settings}), cx);
-            },
-            cx,
-        ));
-        content = content
-            .child(self.fields.input(
-                "image-key",
-                "Image API key",
-                "",
-                FieldMode::Password,
-                window,
-                cx,
-            ))
-            .child(self.button(
-                "connect-image-key",
-                "Connect image key",
-                |s, _, cx| {
-                    let key = s.fields.value("image-key", cx);
-                    s.invoke(
-                        "set_ai_key",
-                        json!({"image":true,"key":key,"storage":"system"}),
-                        cx,
-                    );
-                    s.fields.reset("image-key");
-                },
-                cx,
-            ))
-            .child(self.button(
-                "remove-image-key",
-                "Remove image key",
-                |s, _, cx| s.invoke("remove_ai_key", json!({"image":true}), cx),
-                cx,
-            ));
-        content
-    }
-
-    pub(super) fn generation_panel(
-        &mut self,
-        mut content: Stateful<Div>,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        let job = self.cache.get("generation").cloned().unwrap_or_default();
-        content = content.child(
-            job["message"]
-                .as_str()
-                .unwrap_or("No generation has started.")
-                .to_owned(),
-        );
-        if let Some(id) = job["jobId"].as_str() {
-            let id = id.to_owned();
-            content = content.child(format!(
-                "{} · {} bytes received",
-                job["status"].as_str().unwrap_or_default(),
-                job["receivedBytes"].as_u64().unwrap_or(0)
-            ));
-            if job["status"] == "generating" {
-                let id = id.clone();
-                content = content.child(self.button(
-                    "stop-generation",
-                    "Stop",
-                    move |s, _, cx| s.invoke("cancel_generation", json!({"jobId":id}), cx),
-                    cx,
-                ));
+                choices.push(ChoiceOption {
+                    label: item["name"].as_str().unwrap_or(&id).to_owned(),
+                    value: id,
+                });
             }
-            if matches!(
-                job["status"].as_str(),
-                Some("failed" | "unknown" | "cancelled" | "blocked")
-            ) {
-                let id = id.clone();
-                content = content.child(self.button(
-                    "retry-generation",
-                    "Review retry",
-                    move |s, _, cx| {
-                        s.cache.insert("retry-generation".into(), json!(id));
-                        s.modal = Some(Modal::GenerationReview);
-                        cx.notify();
+        }
+        let selected = if uses_chatgpt {
+            "openai-chatgpt"
+        } else {
+            provider.as_str()
+        };
+        let (state, fresh) =
+            self.fields
+                .labelled_choice("ai-provider", choices, selected, window, cx);
+        if fresh {
+            cx.subscribe_in(&state, window, |s, _, event, _, cx| {
+                if let SelectEvent::Confirm(Some(value)) = event {
+                    s.fields.reset_prefix("ai-key");
+                    s.fields.reset("ai-model-picker");
+                    s.cache.remove("ai-dirty");
+                    let (provider, authentication) = if value == "openai-chatgpt" {
+                        ("openai", Some("chatgpt"))
+                    } else if value == "openai" {
+                        ("openai", Some("apiKey"))
+                    } else {
+                        (value.as_str(), None)
+                    };
+                    let current = s.cache.get("ai").cloned().unwrap_or_default();
+                    if current["provider"] != json!(provider) {
+                        s.invoke("set_ai_provider", json!({"provider":provider}), cx);
+                    }
+                    if let Some(authentication) = authentication
+                        && current["authentication"] != json!(authentication)
+                    {
+                        s.invoke(
+                            "set_ai_authentication",
+                            json!({"authentication":authentication}),
+                            cx,
+                        );
+                    }
+                }
+            })
+            .detach();
+        }
+        content = content
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(chrome_color(0x666666, cx))
+                    .child("Provider"),
+            )
+            .child(Select::new(&state).w_full());
+        if uses_local || uses_custom {
+            let endpoint = settings["endpoint"]
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| {
+                    if uses_local {
+                        "http://127.0.0.1:11434/v1".into()
+                    } else {
+                        String::new()
+                    }
+                });
+            content = content
+                .child(self.fields.input(
+                    "ai-endpoint",
+                    if uses_custom {
+                        "Base URL"
+                    } else {
+                        "Server URL"
+                    },
+                    endpoint,
+                    FieldMode::Single,
+                    window,
+                    cx,
+                ))
+                .child(self.panel_button(
+                    "ai-connect-server",
+                    "Connect",
+                    false,
+                    false,
+                    |s, _, cx| {
+                        let mut settings = s
+                            .cache
+                            .get("ai")
+                            .map(|value| value["settings"].clone())
+                            .unwrap_or_default();
+                        settings["endpoint"] = json!(s.fields.value("ai-endpoint", cx));
+                        s.invoke(
+                            "save_ai_settings",
+                            json!({"settings":settings,"connectionOnly":true}),
+                            cx,
+                        );
                     },
                     cx,
                 ));
-            }
-            if job["status"] == "ready" {
-                if let Some(summary) = job["candidate"]["summary"].as_str() {
-                    content = content.child(summary.to_owned());
-                }
-                let key = format!("generation-decisions-{id}");
-                let accepted = self
-                    .cache
-                    .entry(key.clone())
-                    .or_insert_with(|| job["recommendedDecisionIndices"].clone())
-                    .clone();
-                for (index, proposal) in job["candidate"]["decisionProposals"]
+        }
+        if let Some(error) = ai["configurationError"].as_str() {
+            content = content.child(div().text_color(rgb(0x9a2424)).child(error.to_owned()));
+        }
+        content = self.ai_connection(
+            &ai,
+            &provider_name,
+            uses_chatgpt,
+            uses_local,
+            pending_sign_in,
+            content,
+            window,
+            cx,
+        );
+        // Model, budget and price ceilings.
+        let _ = self.fields.input(
+            "ai-model",
+            "Model",
+            settings["model"].as_str().unwrap_or_default().to_owned(),
+            FieldMode::Single,
+            window,
+            cx,
+        );
+        content = self.ai_models(content, window, cx);
+        content = content.child(
+            self.fields.input(
+                "ai-budget",
+                "Budget per generation (USD)",
+                settings["spendingLimitUsd"]
+                    .as_f64()
+                    .map(|value| value.to_string())
+                    .unwrap_or_default(),
+                FieldMode::Single,
+                window,
+                cx,
+            ),
+        );
+        content = self.ai_features(&ai, &provider, uses_chatgpt, content, window, cx);
+        content = self.ai_advanced(&ai, &model, content, window, cx);
+        let dirty = self.ai_dirty(&ai, cx);
+        let mut actions = div().flex().flex_wrap().items_center().gap_2();
+        if dirty {
+            actions = actions
+                .child(self.panel_button(
+                    "ai-reset",
+                    "Reset changes",
+                    false,
+                    false,
+                    |s, window, cx| s.reset_ai_settings(window, cx),
+                    cx,
+                ))
+                .child(self.panel_button(
+                    "ai-save",
+                    "Save AI settings",
+                    true,
+                    false,
+                    |s, _, cx| s.save_ai_settings(cx),
+                    cx,
+                ));
+        }
+        content.child(actions)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ai_connection(
+        &mut self,
+        ai: &Value,
+        provider_name: &str,
+        uses_chatgpt: bool,
+        uses_local: bool,
+        pending_sign_in: bool,
+        mut content: Stateful<Div>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let account = ai["chatgpt"]["accounts"]
+            .as_array()
+            .and_then(|accounts| {
+                accounts
+                    .iter()
+                    .find(|account| account["id"] == ai["chatgpt"]["activeAccountId"])
+            })
+            .cloned()
+            .unwrap_or_default();
+        let credential = ai["credential"].clone();
+        let connected = if uses_chatgpt {
+            account["connected"] == true
+        } else {
+            credential["configured"] == true
+        };
+        let identity = if uses_chatgpt {
+            account["email"]
+                .as_str()
+                .or_else(|| account["label"].as_str())
+                .unwrap_or("ChatGPT")
+                .to_owned()
+        } else {
+            credential["maskedIdentifier"]
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("{provider_name} API key"))
+        };
+        let initial = identity
+            .chars()
+            .next()
+            .map(|letter| letter.to_uppercase().to_string())
+            .unwrap_or_else(|| "A".into());
+        content = content.child(
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .p_3()
+                .border_1()
+                .border_color(chrome_color(0xe6e6e6, cx))
+                .rounded_md()
+                .child(
+                    div()
+                        .w(px(32.))
+                        .h(px(32.))
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(chrome_color(0xf0f0f0, cx))
+                        .child(initial),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .child(div().child(identity))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(div().w(px(6.)).h(px(6.)).rounded_full().bg(if connected {
+                                    rgb(0x2e9e5b)
+                                } else {
+                                    chrome_color(0x999999, cx)
+                                }))
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(chrome_color(0x666666, cx))
+                                        .child(if connected {
+                                            "Connected"
+                                        } else {
+                                            "Not connected"
+                                        }),
+                                ),
+                        ),
+                ),
+        );
+        let storage = self
+            .cache
+            .get("ai-key-storage")
+            .and_then(Value::as_str)
+            .unwrap_or("system")
+            .to_owned();
+        let chatgpt_storage = self
+            .cache
+            .get("ai-chatgpt-storage")
+            .and_then(Value::as_str)
+            .unwrap_or("system")
+            .to_owned();
+        let mut actions = div().flex().flex_wrap().gap_2();
+        if uses_chatgpt {
+            if ai["chatgpt"]["accounts"]
+                .as_array()
+                .is_some_and(|accounts| accounts.len() > 1)
+                && let Some(active) = account["id"].as_str()
+            {
+                let mut switcher = vec![];
+                for (index, item) in ai["chatgpt"]["accounts"]
                     .as_array()
                     .cloned()
                     .unwrap_or_default()
                     .into_iter()
                     .enumerate()
                 {
-                    let selected = accepted
-                        .as_array()
-                        .is_some_and(|items| items.contains(&json!(index)));
-                    let key = key.clone();
-                    let label = format!(
-                        "{}{}",
-                        if selected { "✓ " } else { "" },
-                        proposal["topic"].as_str().unwrap_or("Suggested rule")
-                    );
-                    content = content
-                        .child(self.button(
-                            &format!("generation-rule-{index}"),
-                            &label,
-                            move |s, _, cx| {
-                                let mut items = s
-                                    .cache
-                                    .get(&key)
-                                    .and_then(Value::as_array)
-                                    .cloned()
-                                    .unwrap_or_default();
-                                if selected {
-                                    items.retain(|v| v != &json!(index));
-                                } else {
-                                    items.push(json!(index));
-                                }
-                                s.cache.insert(key.clone(), json!(items));
-                                cx.notify();
-                            },
-                            cx,
-                        ))
-                        .child(proposal["value"].as_str().unwrap_or_default().to_owned())
-                        .child(
-                            proposal["rationale"]
-                                .as_str()
-                                .unwrap_or_default()
-                                .to_owned(),
-                        );
+                    let id = item["id"].as_str().unwrap_or_default().to_owned();
+                    let name = item["email"]
+                        .as_str()
+                        .or_else(|| item["label"].as_str())
+                        .unwrap_or("ChatGPT account")
+                        .to_owned();
+                    switcher.push(ChoiceOption {
+                        label: format!("{} ({})", name, index + 1),
+                        value: id,
+                    });
                 }
-                if let Some(error) = job["dossierError"].as_str() {
-                    content = content.child(error.to_owned());
+                let (state, fresh) =
+                    self.fields
+                        .labelled_choice("ai-account", switcher, active, window, cx);
+                if fresh {
+                    cx.subscribe_in(&state, window, |s, _, event, _, cx| {
+                        if let SelectEvent::Confirm(Some(value)) = event {
+                            s.invoke("select_chatgpt_account", json!({"accountId":value}), cx);
+                        }
+                    })
+                    .detach();
                 }
-                let id = id.clone();
-                content = content.child(self.button(
-                    "apply-generation",
-                    "Apply design",
+                actions = actions.child(
+                    div()
+                        .w(px(220.))
+                        .child(Select::new(&state).w_full().disabled(pending_sign_in)),
+                );
+            }
+            actions = actions.child(self.panel_button(
+                "ai-add-account",
+                "Add account",
+                false,
+                pending_sign_in,
+                {
+                    let storage = chatgpt_storage.clone();
                     move |s, _, cx| {
                         s.invoke(
-                            "apply_generation",
-                            json!({"jobId":id,"acceptedDecisionIndices":s.cache.get(&format!("generation-decisions-{id}")).cloned().unwrap_or(json!([]))}),
+                            "begin_chatgpt_sign_in",
+                            json!({"storage":storage,"accountId":null}),
                             cx,
                         )
+                    }
+                },
+                cx,
+            ));
+            if account["connected"] == true {
+                let id = account["id"].clone();
+                actions = actions.child(self.panel_button(
+                    "ai-reconnect",
+                    "Reconnect",
+                    false,
+                    pending_sign_in,
+                    {
+                        let storage = chatgpt_storage.clone();
+                        move |s, _, cx| {
+                            s.invoke(
+                                "begin_chatgpt_sign_in",
+                                json!({"storage":storage,"accountId":id}),
+                                cx,
+                            )
+                        }
                     },
                     cx,
                 ));
             }
-            if matches!(
-                job["status"].as_str(),
-                Some("ready" | "failed" | "unknown" | "cancelled" | "blocked")
-            ) {
-                let id = id.clone();
-                content = content.child(self.button(
-                    "discard-generation",
-                    "Discard",
-                    move |s, _, cx| s.invoke("discard_generation", json!({"jobId":id}), cx),
-                    cx,
-                ));
-            }
-            if let Some(usage) = job["usage"].as_object() {
-                content = content.child(format!(
-                    "Input: {} tokens · Output: {} tokens",
-                    usage
-                        .get("inputTokens")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0),
-                    usage
-                        .get("outputTokens")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0)
-                ));
-            }
-            content = content.child(self.button(
-                "generation-details",
-                "Details",
-                |s, _, cx| {
-                    let shown = s.cache.get("generation-details") == Some(&json!(true));
-                    s.cache.insert("generation-details".into(), json!(!shown));
+        } else if credential["configured"] == true {
+            let replacing = self.cache.get("ai-replacing-key") == Some(&json!(true));
+            actions = actions.child(self.panel_button(
+                "ai-replace-key",
+                if replacing { "Cancel" } else { "Replace key" },
+                false,
+                false,
+                move |s, _, cx| {
+                    if replacing {
+                        s.cache.remove("ai-replacing-key");
+                        s.fields.reset("ai-key");
+                    } else {
+                        s.cache.insert("ai-replacing-key".into(), json!(true));
+                    }
                     cx.notify();
                 },
                 cx,
             ));
-            if self.cache.get("generation-details") == Some(&json!(true)) {
-                if let Some(reply) = job["rawReply"].as_str() {
-                    content = content.child(reply.to_owned());
+        }
+        if uses_local && ai["settings"]["localAuthentication"] == true {
+            actions = actions.child(self.panel_button(
+                "ai-anonymous",
+                "Use without a key",
+                false,
+                false,
+                |s, _, cx| {
+                    let mut settings = s
+                        .cache
+                        .get("ai")
+                        .map(|value| value["settings"].clone())
+                        .unwrap_or_default();
+                    settings["localAuthentication"] = json!(false);
+                    s.invoke(
+                        "save_ai_settings",
+                        json!({"settings":settings,"connectionOnly":true}),
+                        cx,
+                    );
+                },
+                cx,
+            ));
+        }
+        actions = actions.child(self.panel_button(
+            "ai-test",
+            "Test connection",
+            false,
+            pending_sign_in,
+            |s, _, cx| s.invoke("test_ai_access", json!({}), cx),
+            cx,
+        ));
+        content = content.child(actions);
+        // Where the key or sign-in is kept.
+        let mut keeps = div().flex().flex_wrap().gap_2();
+        for (value, label) in [
+            ("system", "Save securely on this device"),
+            ("session", "Current session only"),
+        ] {
+            let current = if uses_chatgpt {
+                chatgpt_storage.clone()
+            } else {
+                storage.clone()
+            };
+            let chatgpt = uses_chatgpt;
+            keeps = keeps.child(self.panel_button(
+                &format!("ai-keep-{value}"),
+                &format!("{}{label}", if current == value { "✓ " } else { "" }),
+                false,
+                false,
+                move |s, _, cx| {
+                    let key = if chatgpt {
+                        "ai-chatgpt-storage"
+                    } else {
+                        "ai-key-storage"
+                    };
+                    s.cache.insert(key.into(), json!(value));
+                    cx.notify();
+                },
+                cx,
+            ));
+        }
+        content = content.child(keeps);
+        if uses_chatgpt {
+            if let Some(error) = ai["chatgpt"]["storageError"].as_str() {
+                content = content.child(div().text_color(rgb(0x9a2424)).child(error.to_owned()));
+            }
+            let message = ai["chatgpt"]["message"].as_str().unwrap_or_default();
+            if !message.is_empty()
+                && !matches!(
+                    message,
+                    "ChatGPT connected."
+                        | "Signed out. Remote access was revoked."
+                        | "Secure storage repaired."
+                )
+            {
+                content = content.child(div().text_color(rgb(0x9a2424)).child(message.to_owned()));
+            }
+            if account["connected"] == true && account["planEnabled"] != true {
+                content = content.child(
+                    div()
+                        .text_color(rgb(0x9a2424))
+                        .child("Your ChatGPT plan is not enabled for Desegnos."),
+                );
+            }
+            if account["storageRepairRequired"] == true {
+                let id = account["id"].clone();
+                content = content.child(self.panel_button(
+                    "ai-repair-account",
+                    "Repair secure storage",
+                    false,
+                    pending_sign_in,
+                    move |s, _, cx| {
+                        s.invoke("retry_chatgpt_secure_storage", json!({"accountId":id}), cx)
+                    },
+                    cx,
+                ));
+            }
+            if pending_sign_in {
+                content = content.child(self.panel_button(
+                    "ai-cancel-signin",
+                    "Cancel sign-in",
+                    false,
+                    false,
+                    |s, _, cx| s.invoke("cancel_chatgpt_sign_in", json!({}), cx),
+                    cx,
+                ));
+                if let Some(message) = ai["chatgpt"]["signIn"]["message"].as_str() {
+                    content = content.child(
+                        div()
+                            .text_color(chrome_color(0x666666, cx))
+                            .child(message.to_owned()),
+                    );
                 }
-                for event in job["validationEvents"]
-                    .as_array()
-                    .cloned()
-                    .unwrap_or_default()
-                {
-                    if let Some(message) = event["message"].as_str() {
-                        content = content.child(message.to_owned());
-                    }
-                }
+            } else if account["connected"] != true {
+                content = content.child(self.panel_button(
+                    "ai-signin",
+                    "Sign in with ChatGPT",
+                    true,
+                    false,
+                    {
+                        let storage = chatgpt_storage.clone();
+                        move |s, _, cx| {
+                            s.invoke(
+                                "begin_chatgpt_sign_in",
+                                json!({"storage":storage,"accountId":null}),
+                                cx,
+                            )
+                        }
+                    },
+                    cx,
+                ));
+            }
+            let id = account["id"].clone();
+            content = content.child(self.panel_button(
+                "ai-signout",
+                "Sign out",
+                false,
+                pending_sign_in,
+                move |s, _, cx| s.invoke("sign_out_chatgpt", json!({"accountId":id}), cx),
+                cx,
+            ));
+            content = content.child(self.panel_button(
+                "ai-usage",
+                "Usage",
+                false,
+                false,
+                |s, _, cx| s.invoke("open_chatgpt_usage", json!({}), cx),
+                cx,
+            ));
+        } else {
+            if let Some(error) = credential["vaultError"].as_str() {
+                content = content.child(div().text_color(rgb(0x9a2424)).child(error.to_owned()));
+            }
+            let replacing = self.cache.get("ai-replacing-key") == Some(&json!(true));
+            if credential["configured"] != true || replacing {
+                let has_key = credential["configured"] == true;
+                let label = if has_key {
+                    "Replacement API key".to_owned()
+                } else {
+                    format!("{provider_name} API key")
+                };
+                content = content
+                    .child(
+                        self.fields
+                            .input("ai-key", &label, "", FieldMode::Password, window, cx),
+                    )
+                    .child(self.panel_button(
+                        "ai-connect-key",
+                        "Connect",
+                        true,
+                        false,
+                        |s, _, cx| {
+                            let key = s.fields.value("ai-key", cx);
+                            if key.trim().is_empty() {
+                                return;
+                            }
+                            let storage = s
+                                .cache
+                                .get("ai-key-storage")
+                                .and_then(Value::as_str)
+                                .unwrap_or("system")
+                                .to_owned();
+                            s.invoke("set_ai_key", json!({"key":key,"storage":storage}), cx);
+                            s.fields.reset("ai-key");
+                            s.cache.remove("ai-replacing-key");
+                        },
+                        cx,
+                    ));
+            }
+            if credential["configured"] == true {
+                content = content.child(self.panel_button(
+                    "ai-remove-key",
+                    "Remove key",
+                    false,
+                    false,
+                    |s, _, cx| s.invoke("remove_ai_key", json!({"image":false}), cx),
+                    cx,
+                ));
             }
         }
-        content = content.child(
+        content
+    }
+
+    fn ai_features(
+        &mut self,
+        ai: &Value,
+        provider: &str,
+        uses_chatgpt: bool,
+        content: Stateful<Div>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let saved = ai["settings"]["imageGeneration"] == true;
+        let images = self
+            .cache
+            .get("ai-image-draft")
+            .and_then(Value::as_bool)
+            .unwrap_or(saved);
+        let usable = ai["readiness"]["imagesUsable"] == true;
+        let checking = ai["imageAccessChecking"] == true
+            || ai["chatgpt"]["signIn"]["status"] == "awaitingBrowser";
+        let caps = ai["providers"]
+            .as_array()
+            .and_then(|items| items.iter().find(|item| item["id"] == json!(provider)))
+            .cloned()
+            .unwrap_or_default();
+        let connected = if uses_chatgpt {
+            ai["chatgpt"]["accounts"]
+                .as_array()
+                .and_then(|accounts| {
+                    accounts
+                        .iter()
+                        .find(|account| account["id"] == ai["chatgpt"]["activeAccountId"])
+                })
+                .is_some_and(|account| account["connected"] == true)
+        } else {
+            ai["credential"]["configured"] == true
+        };
+        let status = if checking {
+            "Checking…"
+        } else if caps["capabilities"]["imageGeneration"] != true
+            || ai["imageAccess"]["available"] == "no"
+        {
+            "Not available"
+        } else if !connected {
+            "Not connected"
+        } else if ai["imageAccess"]["available"] == "yes" {
+            "Available"
+        } else {
+            "Couldn't check"
+        };
+        let mut features = div()
+            .mt_3()
+            .border_t_1()
+            .border_b_1()
+            .border_color(chrome_color(0xe6e6e6, cx))
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_4()
+                    .py_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child("Image generation")
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(chrome_color(0x666666, cx))
+                                    .child(status),
+                            ),
+                    )
+                    .child(self.check_box(
+                        "ai-image-generation",
+                        images && usable,
+                        !usable || checking,
+                        move |s, _, cx| {
+                            s.cache.insert("ai-image-draft".into(), json!(!images));
+                            s.cache.insert("ai-dirty".into(), json!(true));
+                            cx.notify();
+                        },
+                        cx,
+                    )),
+            );
+        if provider == "openai" {
+            let open = self.cache.get("ai-image-key-open") == Some(&json!(true));
+            let configured = ai["imageKey"]["configured"] == true;
+            let mut row = div().flex().flex_wrap().gap_2();
+            if ai["imageAccess"]["available"] != "yes" || configured {
+                row = row.child(self.panel_button(
+                    "ai-image-key-toggle",
+                    if open {
+                        "Cancel"
+                    } else if configured {
+                        "Replace image key"
+                    } else {
+                        "Add image key"
+                    },
+                    false,
+                    false,
+                    move |s, _, cx| {
+                        s.cache.insert("ai-image-key-open".into(), json!(!open));
+                        cx.notify();
+                    },
+                    cx,
+                ));
+            }
+            if configured {
+                row = row.child(self.panel_button(
+                    "ai-remove-image-key",
+                    "Remove image key",
+                    false,
+                    false,
+                    |s, _, cx| s.invoke("remove_ai_key", json!({"image":true}), cx),
+                    cx,
+                ));
+            }
+            features = features.child(row);
+            if open {
+                features = self.ai_image_key_form(features, window, cx);
+            }
+            if let Some(error) = ai["imageKey"]["vaultError"].as_str() {
+                features = features.child(div().text_color(rgb(0x9a2424)).child(error.to_owned()));
+            }
+            let needs_verification = [&ai["imageKeyAccess"], &ai["mainImageAccess"]]
+                .iter()
+                .any(|access| access["organizationVerification"] == true);
+            if ai["imageAccess"]["available"] != "yes" && needs_verification {
+                features = features.child(
+                    div()
+                        .text_color(rgb(0x9a2424))
+                        .child("Verify your OpenAI account to create pictures."),
+                );
+            }
+        }
+        features = features.child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_4()
+                .py_2()
+                .border_t_1()
+                .border_color(chrome_color(0xe6e6e6, cx))
+                .child("Web search")
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(chrome_color(0x666666, cx))
+                        .child(if caps["capabilities"]["webSearch"] == true {
+                            "Available"
+                        } else {
+                            "Not available"
+                        }),
+                ),
+        );
+        content.child(features)
+    }
+
+    fn ai_advanced(
+        &mut self,
+        ai: &Value,
+        model: &Value,
+        mut content: Stateful<Div>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let advanced = self.cache.get("ai-advanced") == Some(&json!(true));
+        content = content.child(self.panel_button(
+            "ai-advanced-toggle",
+            if advanced {
+                "▾ Advanced"
+            } else {
+                "▸ Advanced"
+            },
+            false,
+            false,
+            move |s, _, cx| {
+                s.cache.insert("ai-advanced".into(), json!(!advanced));
+                cx.notify();
+            },
+            cx,
+        ));
+        if !advanced {
+            return content;
+        }
+        let settings = ai["settings"].clone();
+        content = content.child(self.fields.input(
+            "ai-max-tokens",
+            "Maximum output tokens",
+            settings["maxOutputTokens"].to_string(),
+            FieldMode::Single,
+            window,
+            cx,
+        ));
+        let efforts = model["reasoningEfforts"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|level| level.as_str().map(str::to_owned))
+            .collect::<Vec<_>>();
+        let current = self
+            .cache
+            .get("ai-reasoning-value")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                settings["reasoningEffort"]
+                    .as_str()
+                    .unwrap_or("medium")
+                    .to_owned()
+            });
+        let choices = efforts
+            .iter()
+            .map(|level| ChoiceOption {
+                label: if level == "none" {
+                    "Default".into()
+                } else {
+                    format!("{}{}", level[..1].to_uppercase(), &level[1..])
+                },
+                value: level.clone(),
+            })
+            .collect::<Vec<_>>();
+        let (state, fresh) =
+            self.fields
+                .labelled_choice("ai-reasoning", choices, &current, window, cx);
+        if fresh {
+            cx.subscribe_in(&state, window, |s, _, event, _, cx| {
+                if let SelectEvent::Confirm(Some(value)) = event {
+                    s.cache.insert("ai-reasoning-value".into(), json!(value));
+                    cx.notify();
+                }
+            })
+            .detach();
+        }
+        content
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(chrome_color(0x666666, cx))
+                    .child("Reasoning effort"),
+            )
+            .child(Select::new(&state).w_full())
+    }
+
+    fn ai_dirty(&self, ai: &Value, cx: &Context<Self>) -> bool {
+        let settings = ai["settings"].clone();
+        if self.cache.get("ai-dirty") == Some(&json!(true)) {
+            return true;
+        }
+        if self.fields.value("ai-model", cx) != settings["model"].as_str().unwrap_or_default() {
+            return true;
+        }
+        if self.fields.contains("ai-budget")
+            && self
+                .fields
+                .value("ai-budget", cx)
+                .trim()
+                .parse::<f64>()
+                .ok()
+                != settings["spendingLimitUsd"].as_f64()
+        {
+            return true;
+        }
+        if self.fields.contains("ai-max-tokens")
+            && self
+                .fields
+                .value("ai-max-tokens", cx)
+                .trim()
+                .parse::<u32>()
+                .ok()
+                != settings["maxOutputTokens"]
+                    .as_u64()
+                    .map(|value| value as u32)
+        {
+            return true;
+        }
+        if let Some(reasoning) = self.cache.get("ai-reasoning-value").and_then(Value::as_str)
+            && settings["reasoningEffort"] != json!(reasoning)
+        {
+            return true;
+        }
+        if self.fields.contains("ai-endpoint")
+            && self.fields.value("ai-endpoint", cx).trim()
+                != settings["endpoint"].as_str().unwrap_or_default()
+        {
+            return true;
+        }
+        let images = settings["imageGeneration"] == true;
+        if self
+            .cache
+            .get("ai-image-draft")
+            .and_then(Value::as_bool)
+            .is_some_and(|value| value != images)
+        {
+            return true;
+        }
+        self.ai_price_dirty(ai, cx)
+    }
+
+    fn ai_price_dirty(&self, ai: &Value, cx: &Context<Self>) -> bool {
+        if ai["authentication"] == "chatgpt" {
+            return false;
+        }
+        let model = self.fields.value("ai-model", cx);
+        let info = ai["catalogue"]
+            .as_array()
+            .and_then(|items| items.iter().find(|item| item["id"] == json!(model)))
+            .cloned()
+            .unwrap_or_default();
+        let pricing = ai["settings"]["pricing"].clone();
+        for (key, field) in [
+            ("ai-price-input", "inputUsdPerMillion"),
+            ("ai-price-output", "outputUsdPerMillion"),
+            ("ai-price-request", "requestUsd"),
+            ("ai-price-image", "imageUsd"),
+        ] {
+            if !self.fields.contains(key) {
+                continue;
+            }
+            let expected = if pricing["model"] == json!(model) {
+                pricing[field].as_f64()
+            } else if info["pricingRequired"] != true {
+                info[field].as_f64().or(Some(0.))
+            } else {
+                None
+            };
+            let typed = self.fields.value(key, cx);
+            let typed = typed.trim();
+            match expected {
+                Some(expected) => {
+                    if !typed.is_empty() && typed.parse::<f64>().ok() != Some(expected) {
+                        return true;
+                    }
+                }
+                None if !typed.is_empty() => return true,
+                None => {}
+            }
+        }
+        false
+    }
+
+    fn save_ai_settings(&mut self, cx: &mut Context<Self>) {
+        let mut settings = self
+            .cache
+            .get("ai")
+            .map(|value| value["settings"].clone())
+            .unwrap_or_default();
+        settings["model"] = json!(self.fields.value("ai-model", cx));
+        if let Ok(tokens) = self.fields.value("ai-max-tokens", cx).parse::<u32>() {
+            settings["maxOutputTokens"] = json!(tokens);
+        }
+        if let Some(reasoning) = self.cache.get("ai-reasoning-value").and_then(Value::as_str) {
+            settings["reasoningEffort"] = json!(reasoning);
+        }
+        if let Ok(value) = self.fields.value("ai-budget", cx).parse::<f64>() {
+            settings["spendingLimitUsd"] = json!(value);
+        }
+        if self
+            .cache
+            .get("ai")
+            .is_some_and(|value| matches!(value["provider"].as_str(), Some("local" | "custom")))
+            && self.fields.contains("ai-endpoint")
+        {
+            let endpoint = self.fields.value("ai-endpoint", cx);
+            if endpoint != settings["endpoint"].as_str().unwrap_or_default() {
+                self.error = Some("Connect the server before saving its model settings.".into());
+                cx.notify();
+                return;
+            }
+        }
+        if let Some(images) = self.cache.get("ai-image-draft").and_then(Value::as_bool) {
+            settings["imageGeneration"] = json!(images);
+        }
+        if !self.apply_ai_pricing(&mut settings, cx) {
+            return;
+        }
+        self.invoke("save_ai_settings", json!({"settings":settings}), cx);
+    }
+
+    fn reset_ai_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let ai = self.cache.get("ai").cloned().unwrap_or_default();
+        let settings = ai["settings"].clone();
+        let model = settings["model"].as_str().unwrap_or_default().to_owned();
+        let info = ai["catalogue"]
+            .as_array()
+            .and_then(|items| items.iter().find(|item| item["id"] == json!(model)))
+            .cloned()
+            .unwrap_or_default();
+        let pricing = settings["pricing"].clone();
+        let mut values = vec![
+            ("ai-model".to_owned(), model.clone()),
+            (
+                "ai-budget".to_owned(),
+                settings["spendingLimitUsd"]
+                    .as_f64()
+                    .map(|value| value.to_string())
+                    .unwrap_or_default(),
+            ),
+            (
+                "ai-max-tokens".to_owned(),
+                settings["maxOutputTokens"].to_string(),
+            ),
+            (
+                "ai-endpoint".to_owned(),
+                settings["endpoint"].as_str().unwrap_or_default().to_owned(),
+            ),
+        ];
+        for (key, field) in [
+            ("ai-price-input", "inputUsdPerMillion"),
+            ("ai-price-output", "outputUsdPerMillion"),
+            ("ai-price-request", "requestUsd"),
+            ("ai-price-image", "imageUsd"),
+        ] {
+            let value = if pricing["model"] == json!(model) {
+                pricing[field].as_f64()
+            } else if info["pricingRequired"] != true {
+                info[field].as_f64().or(Some(0.))
+            } else {
+                None
+            };
+            values.push((
+                key.to_owned(),
+                value.map(|value| value.to_string()).unwrap_or_default(),
+            ));
+        }
+        for (key, value) in values {
+            if !self.fields.contains(&key) {
+                continue;
+            }
+            let input = self.fields.state(&key, "", FieldMode::Single, window, cx);
+            input.update(cx, |input, cx| input.set_value(value, window, cx));
+        }
+        for key in ["ai-dirty", "ai-image-draft", "ai-reasoning-value"] {
+            self.cache.remove(key);
+        }
+        cx.notify();
+    }
+
+    /// The AI conversation for the latest generation: what was sent, what came back, and how to
+    /// continue it.
+    pub(super) fn generation_panel(
+        &mut self,
+        content: Stateful<Div>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let job = self.cache.get("generation").cloned().unwrap_or_default();
+        let status = job["status"].as_str().unwrap_or_default().to_owned();
+        let working = matches!(
+            status.as_str(),
+            "prepared" | "generating" | "ready" | "applying"
+        );
+        let terminal = matches!(
+            status.as_str(),
+            "applied" | "blocked" | "failed" | "unknown" | "cancelled" | "discarded"
+        );
+        let stale = stale_result(&job);
+        let areas = self.generation_areas(&job);
+        let provider = job["provider"]
+            .as_str()
+            .map(service_name)
+            .unwrap_or("OpenAI");
+        let sent = job["requirements"]["requestCount"]
+            .as_u64()
+            .unwrap_or(areas.len() as u64);
+        let mut messages = div().flex().flex_col().gap_3();
+        if job.is_null() || job["jobId"].is_null() {
+            let messages = messages.child(
+                div()
+                    .text_color(chrome_color(0x666666, cx))
+                    .child("No conversation yet."),
+            );
+            let messages = self.generation_past(messages, cx);
+            return content.child(messages);
+        }
+        // What the user asked for.
+        let mut sent_block = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .p_2()
+            .border_1()
+            .border_color(chrome_color(0xe6e6e6, cx))
+            .rounded_md()
+            .child(
+                div()
+                    .font_weight(FontWeight::BOLD)
+                    .child(format!("You → {provider}")),
+            )
+            .child(counted(sent, "request", "requests"));
+        for area in &areas {
+            let status_word = if stale {
+                "Not applied"
+            } else if area.done {
+                "Done"
+            } else if working {
+                "Working"
+            } else if !area.conflict.is_empty() {
+                "Needs your input"
+            } else {
+                "Needs attention"
+            };
+            let mut item = div().flex().flex_col().gap_1().child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(chrome_color(0x666666, cx))
+                    .child(format!("{} · {} · {status_word}", area.page, area.label)),
+            );
+            if !area.prompt.trim().is_empty() {
+                item = item.child(div().child(area.prompt.clone()));
+            }
+            if area.exists && !working {
+                let element_id = area.element_id;
+                item = item.child(div().flex().gap_2().child(self.panel_button(
+                    &format!("generation-change-{element_id}"),
+                    "Change request",
+                    false,
+                    false,
+                    move |s, _, cx| s.edit_area_request(element_id, cx),
+                    cx,
+                )));
+            }
+            sent_block = sent_block.child(item);
+        }
+        messages = messages.child(sent_block);
+        // What the AI answered.
+        let mut reply = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .p_2()
+            .border_1()
+            .border_color(chrome_color(0xe6e6e6, cx))
+            .rounded_md()
+            .child(
+                div()
+                    .font_weight(FontWeight::BOLD)
+                    .child(provider.to_owned()),
+            );
+        if working && job["candidate"].is_null() {
+            let received = job["receivedBytes"].as_u64().unwrap_or(0);
+            reply = reply.child(div().text_color(chrome_color(0x666666, cx)).child(
+                if received > 0 {
+                    format!("Writing… {} received", bytes(received))
+                } else {
+                    "Thinking…".to_owned()
+                },
+            ));
+        }
+        let reason = review_reason(&job);
+        if !working && !reason.is_empty() {
+            reply = reply.child(div().child(reason.clone()));
+        }
+        let candidate = &job["candidate"];
+        if let Some(summary) = candidate["summary"]
+            .as_str()
+            .filter(|text| !text.is_empty())
+        {
+            reply = reply.child(div().child(summary.to_owned()));
+        }
+        for warning in generation_warnings(&job) {
+            reply = reply.child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(rgb(0x9a6b00))
+                    .child(warning),
+            );
+        }
+        let criticism = candidate["criticism"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        if !criticism.is_empty() {
+            reply = reply.child(
+                div()
+                    .font_weight(FontWeight::BOLD)
+                    .child(format!("Design feedback ({})", criticism.len())),
+            );
+            for item in criticism {
+                reply = reply
+                    .child(div().child(item["message"].as_str().unwrap_or_default().to_owned()))
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(chrome_color(0x666666, cx))
+                            .child(item["suggestion"].as_str().unwrap_or_default().to_owned()),
+                    );
+            }
+        }
+        let problems = validation_problems(&job);
+        if !problems.is_empty() {
+            reply = reply.child(
+                div()
+                    .font_weight(FontWeight::BOLD)
+                    .child(format!("Problems ({})", problems.len())),
+            );
+            for problem in problems {
+                reply = reply.child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(rgb(0x9a6b00))
+                        .child(problem),
+                );
+            }
+        }
+        // Per-change review.
+        let requests = candidate["requests"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        if !requests.is_empty() {
+            reply = reply.child(
+                div()
+                    .font_weight(FontWeight::BOLD)
+                    .child("Changes in this reply"),
+            );
+            for request in requests {
+                let area = request["elementId"].as_str().and_then(|id| {
+                    Uuid::parse_str(id)
+                        .ok()
+                        .and_then(|id| areas.iter().find(|area| area.element_id == id))
+                });
+                let target = area
+                    .map(|area| format!("{} · {}", area.page, area.label))
+                    .unwrap_or_else(|| "Boundary".into());
+                let done = request["status"] == "implemented";
+                let conflict = request["status"] == "conflict";
+                let mut row = div().flex().flex_col().gap_1().child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(chrome_color(0x666666, cx))
+                        .child(format!(
+                            "{target} · {}",
+                            if stale {
+                                "Not applied"
+                            } else if done {
+                                "Done"
+                            } else if working {
+                                "Working"
+                            } else if conflict {
+                                "Needs your input"
+                            } else {
+                                "Needs attention"
+                            }
+                        )),
+                );
+                if let Some(explanation) = request["explanation"]
+                    .as_str()
+                    .filter(|text| !text.trim().is_empty())
+                {
+                    row = row.child(div().child(explanation.to_owned()));
+                }
+                reply = reply.child(row);
+            }
+        }
+        let blocked = areas
+            .iter()
+            .filter(|area| terminal && !stale && !area.conflict.is_empty())
+            .collect::<Vec<_>>();
+        if !blocked.is_empty() {
+            reply = reply.child(
+                div()
+                    .font_weight(FontWeight::BOLD)
+                    .child("Needs your input"),
+            );
+            for area in blocked {
+                let element_id = area.element_id;
+                reply = reply
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(chrome_color(0x666666, cx))
+                            .child(format!("{} · {}", area.page, area.label)),
+                    )
+                    .child(div().child(area.conflict.clone()))
+                    .child(
+                        div().flex().gap_2().child(self.panel_button(
+                            &format!("generation-resend-{element_id}"),
+                            "Resend this request",
+                            true,
+                            false,
+                            move |s, _, cx| {
+                                let project = s.session.project();
+                                s.invoke(
+                                    "prepare_generation",
+                                    json!({"projectId":project.id,"revision":project.revision,"elementIds":[element_id]}),
+                                    cx,
+                                );
+                            },
+                            cx,
+                        )),
+                    );
+            }
+        }
+        if working && status == "generating" {
+            let id = job["jobId"].clone();
+            reply = reply.child(self.panel_button(
+                "generation-stop",
+                "Stop",
+                false,
+                false,
+                move |s, _, cx| s.invoke("cancel_generation", json!({"jobId":id}), cx),
+                cx,
+            ));
+        }
+        if !working && terminal {
+            let retryable = stale || areas.iter().any(|area| area.exists && !area.done);
+            let mut actions = div().flex().flex_wrap().gap_2();
+            if retryable || status == "cancelled" {
+                let id = job["jobId"].clone();
+                actions = actions.child(self.panel_button(
+                    "generation-retry",
+                    "Try again",
+                    false,
+                    false,
+                    move |s, _, cx| s.invoke("retry_generation", json!({"jobId":id}), cx),
+                    cx,
+                ));
+            }
+            if matches!(
+                status.as_str(),
+                "failed" | "unknown" | "cancelled" | "blocked"
+            ) {
+                let id = job["jobId"].clone();
+                actions = actions.child(self.panel_button(
+                    "generation-discard",
+                    "Discard",
+                    false,
+                    false,
+                    move |s, _, cx| s.invoke("discard_generation", json!({"jobId":id}), cx),
+                    cx,
+                ));
+            }
+            reply = reply.child(actions);
+        }
+        if status == "ready" {
+            let id = job["jobId"].clone();
+            let key = format!("generation-decisions-{id}");
+            if !self.cache.contains_key(&key) {
+                let recommended = job["recommendedDecisionIndices"].clone();
+                self.cache.insert(key.clone(), recommended);
+            }
+            for (index, proposal) in candidate["decisionProposals"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .enumerate()
+            {
+                let selected = self
+                    .cache
+                    .get(&key)
+                    .and_then(Value::as_array)
+                    .is_some_and(|items| items.contains(&json!(index)));
+                let topic = proposal["topic"]
+                    .as_str()
+                    .unwrap_or("Suggested rule")
+                    .to_owned();
+                let cache_key = key.clone();
+                reply = reply
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(self.check_box(
+                                &format!("generation-rule-{index}"),
+                                selected,
+                                false,
+                                move |s, _, cx| {
+                                    let mut items = s
+                                        .cache
+                                        .get(&cache_key)
+                                        .and_then(Value::as_array)
+                                        .cloned()
+                                        .unwrap_or_default();
+                                    if selected {
+                                        items.retain(|value| value != &json!(index));
+                                    } else {
+                                        items.push(json!(index));
+                                    }
+                                    s.cache.insert(cache_key.clone(), json!(items));
+                                    cx.notify();
+                                },
+                                cx,
+                            ))
+                            .child(div().font_weight(FontWeight::BOLD).child(topic)),
+                    )
+                    .child(div().child(proposal["value"].as_str().unwrap_or_default().to_owned()));
+            }
+            if let Some(error) = job["dossierError"].as_str() {
+                reply = reply.child(div().text_color(rgb(0x9a2424)).child(error.to_owned()));
+            }
+            let accepted_key = key.clone();
+            reply = reply.child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(self.panel_button(
+                        "apply-generation",
+                        "Apply design",
+                        true,
+                        false,
+                        {
+                            let id = id.clone();
+                            move |s, _, cx| {
+                                let accepted =
+                                    s.cache.get(&accepted_key).cloned().unwrap_or(json!([]));
+                                s.invoke(
+                                    "apply_generation",
+                                    json!({"jobId":id,"acceptedDecisionIndices":accepted}),
+                                    cx,
+                                );
+                            }
+                        },
+                        cx,
+                    ))
+                    .child(self.panel_button(
+                        "generation-discard",
+                        "Discard",
+                        false,
+                        false,
+                        {
+                            let id = job["jobId"].clone();
+                            move |s, _, cx| {
+                                s.invoke("discard_generation", json!({"jobId":id}), cx);
+                            }
+                        },
+                        cx,
+                    )),
+            );
+        }
+        if !working && !areas.is_empty() {
+            reply = reply
+                .child(self.fields.input(
+                    "ai-reply",
+                    "Reply to the AI",
+                    "",
+                    FieldMode::Multiline,
+                    window,
+                    cx,
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(self.panel_button(
+                            "ai-reply-discard",
+                            "Discard draft",
+                            false,
+                            false,
+                            |s, _, cx| {
+                                s.fields.reset("ai-reply");
+                                cx.notify();
+                            },
+                            cx,
+                        ))
+                        .child(self.panel_button(
+                            "ai-reply-send",
+                            "Send",
+                            true,
+                            false,
+                            |s, _, cx| s.send_generation_reply(cx),
+                            cx,
+                        )),
+                );
+        }
+        messages = messages.child(reply);
+        if let Some(usage) = job["usage"].as_object() {
+            messages = messages.child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(chrome_color(0x666666, cx))
+                    .child(format!(
+                        "{} tokens sent · {} received",
+                        thousands(
+                            usage
+                                .get("inputTokens")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0)
+                        ),
+                        thousands(
+                            usage
+                                .get("outputTokens")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0)
+                        )
+                    )),
+            );
+        }
+        let details = self.cache.get("generation-details") == Some(&json!(true));
+        messages = messages.child(self.panel_button(
+            "generation-details",
+            if details {
+                "▾ Technical details"
+            } else {
+                "▸ Technical details"
+            },
+            false,
+            false,
+            move |s, _, cx| {
+                s.cache.insert("generation-details".into(), json!(!details));
+                cx.notify();
+            },
+            cx,
+        ));
+        if details {
+            if let Some(reply) = job["rawReply"].as_str() {
+                messages = messages.child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(chrome_color(0x666666, cx))
+                        .child(reply.to_owned()),
+                );
+            }
+            if let Some(message) = job["message"].as_str().filter(|text| !text.is_empty()) {
+                messages = messages.child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(chrome_color(0x666666, cx))
+                        .child(message.to_owned()),
+                );
+            }
+        }
+        let messages = self.generation_past(messages, cx);
+        content.child(messages)
+    }
+
+    fn generation_past(&mut self, mut messages: Div, cx: &mut Context<Self>) -> Div {
+        messages = messages.child(
             div()
                 .mt_3()
                 .font_weight(FontWeight::BOLD)
@@ -400,15 +1580,27 @@ impl AppView {
         for generation in self
             .cache
             .get("list_generations")
-            .and_then(|v| v["jobs"].as_array())
+            .and_then(|value| value["jobs"].as_array())
             .cloned()
             .unwrap_or_default()
         {
             let id = generation["jobId"].clone();
             let project = self.session.project().id;
-            content = content.child(self.button(
+            let label = generation["summary"]
+                .as_str()
+                .filter(|text| !text.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| {
+                    generation["firstRequest"]
+                        .as_str()
+                        .unwrap_or("Earlier generation")
+                        .to_owned()
+                });
+            messages = messages.child(self.panel_button(
                 &format!("past-generation-{id}"),
-                generation["summary"].as_str().unwrap_or("Generation"),
+                &label,
+                false,
+                false,
                 move |s, _, cx| {
                     s.invoke(
                         "get_past_generation",
@@ -419,6 +1611,400 @@ impl AppView {
                 cx,
             ));
         }
-        content
+        messages
+    }
+
+    fn generation_areas(&self, job: &Value) -> Vec<Area> {
+        let project = self.session.project();
+        let prompts = sent_prompts(job["requirements"]["markdown"].as_str().unwrap_or_default());
+        let mut areas = vec![];
+        for area in job["areas"].as_array().cloned().unwrap_or_default() {
+            let Some(page_id) = area["pageId"]
+                .as_str()
+                .and_then(|value| Uuid::parse_str(value).ok())
+            else {
+                continue;
+            };
+            let Some(element_id) = area["elementId"]
+                .as_str()
+                .and_then(|value| Uuid::parse_str(value).ok())
+            else {
+                continue;
+            };
+            let page = project.page(page_id).ok();
+            let element = page.and_then(|page| find_element(&page.elements, element_id));
+            let current = project
+                .requests
+                .iter()
+                .find(|request| {
+                    request.targets.iter().any(
+                        |target| matches!(target, RequestTarget::Element { id, .. } if *id == element_id),
+                    )
+                })
+                .map(|request| request.text.clone());
+            let prompt = prompts
+                .get(&element_id)
+                .cloned()
+                .or(current)
+                .unwrap_or_default();
+            let outcome = job["candidate"]["requests"]
+                .as_array()
+                .and_then(|requests| {
+                    requests
+                        .iter()
+                        .find(|request| request["elementId"] == json!(element_id))
+                })
+                .cloned()
+                .unwrap_or_default();
+            areas.push(Area {
+                page_id,
+                element_id,
+                page: page
+                    .map(|page| page.name.clone())
+                    .unwrap_or_else(|| "Removed boundary".into()),
+                label: element
+                    .map(|element| element.label())
+                    .unwrap_or_else(|| "Removed layer".into()),
+                prompt,
+                exists: element.is_some(),
+                done: outcome["status"] == "implemented",
+                conflict: if outcome["status"] == "conflict" {
+                    outcome["explanation"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned()
+                } else {
+                    String::new()
+                },
+            });
+        }
+        areas
+    }
+
+    fn edit_area_request(&mut self, element_id: Uuid, cx: &mut Context<Self>) {
+        let request = self
+            .session
+            .project()
+            .requests
+            .iter()
+            .find(|request| {
+                request.targets.iter().any(
+                    |target| matches!(target, RequestTarget::Element { id, .. } if *id == element_id),
+                )
+            })
+            .cloned();
+        if let Some(request) = request {
+            self.fields.reset("request-text");
+            self.cache.insert("editing-request".into(), json!(request));
+            self.cache.remove("request-area");
+            self.cache.remove("submitted-request");
+        }
+        self.show_panel("request", cx);
+    }
+
+    fn send_generation_reply(&mut self, cx: &mut Context<Self>) {
+        let text = self.fields.value("ai-reply", cx);
+        if text.trim().is_empty() {
+            return;
+        }
+        let job = self.cache.get("generation").cloned().unwrap_or_default();
+        let mut targets = vec![];
+        for area in self.generation_areas(&job) {
+            if !area.exists {
+                continue;
+            }
+            targets.push(RequestTarget::Element {
+                page: area.page_id,
+                size: None,
+                id: area.element_id,
+            });
+        }
+        if targets.is_empty() {
+            self.error = Some("There is no layer to reply about.".into());
+            cx.notify();
+            return;
+        }
+        let request = PendingRequest {
+            id: Uuid::new_v4(),
+            text,
+            attachments: vec![],
+            targets,
+            area: None,
+            requested_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            boundary_retry_order: vec![],
+        };
+        self.fields.reset("ai-reply");
+        self.execute(Command::AddRequest { request }, cx);
+        self.prepare_generation(cx);
+    }
+
+    /// The OpenAI image key has its own form below the feature rows.
+    fn ai_image_key_form(
+        &mut self,
+        mut features: Div,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let storage = self
+            .cache
+            .get("ai-image-key-storage")
+            .and_then(Value::as_str)
+            .unwrap_or("system")
+            .to_owned();
+        features = features.child(self.fields.input(
+            "image-key",
+            "Image API key",
+            "",
+            FieldMode::Password,
+            window,
+            cx,
+        ));
+        let mut row = div().flex().flex_wrap().gap_2();
+        for (value, label) in [("system", "Secure storage"), ("session", "This session")] {
+            row = row.child(self.panel_button(
+                &format!("ai-image-keep-{value}"),
+                &format!("{}{label}", if storage == value { "✓ " } else { "" }),
+                false,
+                false,
+                move |s, _, cx| {
+                    s.cache.insert("ai-image-key-storage".into(), json!(value));
+                    cx.notify();
+                },
+                cx,
+            ));
+        }
+        row = row.child(self.panel_button(
+            "ai-connect-image-key",
+            "Connect image key",
+            false,
+            false,
+            |s, _, cx| {
+                let key = s.fields.value("image-key", cx);
+                if key.trim().is_empty() {
+                    return;
+                }
+                let storage = s
+                    .cache
+                    .get("ai-image-key-storage")
+                    .and_then(Value::as_str)
+                    .unwrap_or("system")
+                    .to_owned();
+                s.invoke(
+                    "set_ai_key",
+                    json!({"image":true,"key":key,"storage":storage}),
+                    cx,
+                );
+                s.fields.reset("image-key");
+                s.cache.remove("ai-image-key-open");
+            },
+            cx,
+        ));
+        features.child(row)
+    }
+}
+
+fn service_name(provider: &str) -> &'static str {
+    match provider {
+        "anthropic" => "Anthropic",
+        "google" => "Google",
+        "openrouter" => "OpenRouter",
+        "deepseek" => "DeepSeek",
+        "custom" => "Custom API",
+        "local" => "Local model",
+        _ => "OpenAI",
+    }
+}
+
+fn bytes(received: u64) -> String {
+    if received < 1024 {
+        format!("{received} bytes")
+    } else {
+        format!("{:.1} KB", received as f64 / 1024.)
+    }
+}
+
+fn stale_result(job: &Value) -> bool {
+    job["status"] == "blocked" && job["problemKind"] == "stale"
+}
+
+fn review_reason(job: &Value) -> String {
+    let status = job["status"].as_str().unwrap_or_default();
+    if stale_result(job) {
+        return "The boundary changed while the AI was working, so this result wasn't applied."
+            .into();
+    }
+    if status == "applied" {
+        if generation_warnings(job).is_empty() {
+            if job["candidate"]["requests"]
+                .as_array()
+                .is_some_and(|requests| {
+                    requests
+                        .iter()
+                        .any(|request| request["status"] == "conflict")
+                })
+                || job["problemKind"] == "partial"
+            {
+                return "Some requests were skipped. The rest was applied.".into();
+            }
+            return String::new();
+        }
+        return "Some changes were skipped. The rest was applied.".into();
+    }
+    if !matches!(status, "blocked" | "failed" | "unknown") {
+        return String::new();
+    }
+    if job["providerError"].is_object() {
+        return job["message"].as_str().unwrap_or_default().to_owned();
+    }
+    let incomplete = job["validationEvents"].as_array().is_some_and(|events| {
+        events
+            .iter()
+            .any(|event| event["kind"] == "replyStructure" && event["elementId"].is_null())
+    });
+    if incomplete {
+        return "The AI's reply was incomplete, so nothing was changed.".into();
+    }
+    if job["problemKind"] == "rejected" {
+        return "The AI's reply couldn't be used, so nothing was changed.".into();
+    }
+    if status == "unknown" {
+        return "Desegnos couldn't confirm whether the changes were applied.".into();
+    }
+    "The AI couldn't finish these requests, so nothing was changed.".into()
+}
+
+fn generation_warnings(job: &Value) -> Vec<String> {
+    let mut warnings = vec![];
+    for event in job["validationEvents"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+    {
+        let disposition = event["disposition"].as_str().unwrap_or_default();
+        let kind = event["kind"].as_str().unwrap_or_default();
+        if !matches!(
+            disposition,
+            "dropped" | "skipped" | "conflicted" | "warning"
+        ) || matches!(kind, "telemetryStorage" | "replyStructure")
+        {
+            continue;
+        }
+        let message = event["message"].as_str().unwrap_or_default().to_owned();
+        if !warnings.contains(&message) {
+            warnings.push(message);
+        }
+    }
+    warnings
+}
+
+fn validation_problems(job: &Value) -> Vec<String> {
+    let mut problems = vec![];
+    for event in job["validationEvents"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+    {
+        let message = event["message"].as_str().unwrap_or_default().to_owned();
+        if !message.is_empty() && !problems.contains(&message) {
+            problems.push(message);
+        }
+    }
+    problems
+}
+
+/// Read the fenced JSON blocks a generation snapshot carries.
+fn json_blocks(markdown: &str) -> Vec<Value> {
+    let mut blocks = vec![];
+    let mut fence = String::new();
+    let mut lines: Vec<&str> = vec![];
+    for line in markdown.split('\n') {
+        if fence.is_empty() {
+            if let Some(rest) = line.strip_prefix("```")
+                && rest == "json"
+            {
+                fence = "```".into();
+                lines.clear();
+            }
+        } else if line == fence {
+            if let Ok(value) = serde_json::from_str(&lines.join("\n")) {
+                blocks.push(value);
+            }
+            fence.clear();
+        } else {
+            lines.push(line);
+        }
+    }
+    blocks
+}
+
+fn sent_prompts(markdown: &str) -> std::collections::BTreeMap<Uuid, String> {
+    let mut prompts = std::collections::BTreeMap::new();
+    for block in json_blocks(markdown) {
+        for request in block["requests"].as_array().cloned().unwrap_or_default() {
+            let Some(text) = request["text"].as_str() else {
+                continue;
+            };
+            for target in request["targets"].as_array().cloned().unwrap_or_default() {
+                if target["kind"] == "element"
+                    && let Some(id) = target["elementId"]
+                        .as_str()
+                        .and_then(|value| Uuid::parse_str(value).ok())
+                {
+                    prompts.insert(id, text.to_owned());
+                }
+            }
+        }
+    }
+    prompts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{json_blocks, review_reason, sent_prompts, service_name, stale_result};
+    use serde_json::json;
+    use uuid::Uuid;
+
+    #[test]
+    fn fenced_json_blocks_are_read() {
+        let markdown = "Intro\n```json\n{\"requests\":[{\"text\":\"Make it blue\",\"targets\":[{\"kind\":\"element\",\"elementId\":\"6f6a6a2a-1111-4111-8111-111111111111\"}]}]}\n```\nDone";
+        let blocks = json_blocks(markdown);
+        assert_eq!(blocks.len(), 1);
+        let text = blocks[0]["requests"][0]["text"]
+            .as_str()
+            .unwrap_or_default();
+        assert_eq!(text, "Make it blue");
+    }
+
+    #[test]
+    fn broken_blocks_are_skipped() {
+        let blocks = json_blocks("```json\nnot json\n```\n```json\n{\"ok\":true}\n```");
+        assert_eq!(blocks.len(), 1);
+    }
+
+    #[test]
+    fn sent_prompts_name_their_layer() {
+        let id = Uuid::new_v4();
+        let markdown = format!(
+            "```json\n{{\"requests\":[{{\"text\":\"Bigger heading\",\"targets\":[{{\"kind\":\"element\",\"elementId\":\"{id}\"}}]}}]}}\n```"
+        );
+        assert_eq!(
+            sent_prompts(&markdown).get(&id),
+            Some(&"Bigger heading".to_owned())
+        );
+    }
+
+    #[test]
+    fn stale_results_are_named() {
+        let job = json!({"status":"blocked","problemKind":"stale"});
+        assert!(stale_result(&job));
+        assert!(review_reason(&job).contains("wasn't applied"));
+        assert!(!stale_result(&json!({"status":"blocked"})));
+    }
+
+    #[test]
+    fn services_read_like_the_ai_list() {
+        assert_eq!(service_name("openrouter"), "OpenRouter");
+        assert_eq!(service_name("local"), "Local model");
+        assert_eq!(service_name("unknown"), "OpenAI");
     }
 }

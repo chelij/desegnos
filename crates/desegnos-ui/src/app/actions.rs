@@ -256,6 +256,7 @@ impl AppView {
             "redo" => self.redo(cx),
             "preview" => self.preview(window, cx),
             "export" => self.show_panel("export", cx),
+            "styleGuide" => self.show_panel("style", cx),
             "askAI" => {
                 self.cache.remove("request-area");
                 self.cache.remove("request-targets");

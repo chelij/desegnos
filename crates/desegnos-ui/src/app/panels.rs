@@ -515,13 +515,14 @@ impl AppView {
                     .items_center()
                     .child(match panel {
                         "ai" => "AI settings",
-                        "generation" => "Generations",
+                        "style" => "Style guide",
+                        "generation" => "AI conversation",
                         "history" => "History",
                         "menu" => "Menu",
                         "export" => "Export",
                         "request" => "Request",
                         "import" => "Import",
-                        "project" => "Project",
+                        "project" => "Project brief",
                         "grid" => "Grid",
                         "rules" => "Design rules",
                         "settings" => "Settings",
@@ -562,7 +563,7 @@ impl AppView {
             }
             "linked" => content = self.linked_panel(content, window, cx),
             "link" => content = self.link_panel(content, cx),
-            "generation" => content = self.generation_panel(content, cx),
+            "generation" => content = self.generation_panel(content, window, cx),
             "import" => content = self.import_panel(content, window, cx),
             "request" => content = self.request_panel(content, window, cx),
             "views" => content = self.views_panel(content, window, cx),
@@ -596,7 +597,8 @@ impl AppView {
             "history" => content = self.history_panel(content, window, cx),
             "settings" => content = self.settings_panel(content, window, cx),
             "project" => content = self.project_panel(content, window, cx),
-            "export" => content = self.export_panel(content, cx),
+            "export" => content = self.export_panel(content, window, cx),
+            "style" => content = self.style_guide_panel(content, window, cx),
             "help" => {
                 for binding in self.available_bindings() {
                     content = content.child(format!(
@@ -663,149 +665,10 @@ impl AppView {
     }
     fn ai_panel(
         &mut self,
-        mut content: Stateful<Div>,
+        content: Stateful<Div>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let ai = self.cache.get("ai").cloned().unwrap_or_default();
-        let mut providers = div().flex().flex_wrap().gap_2();
-        for provider in ai["providers"].as_array().cloned().unwrap_or_default() {
-            let id = provider["id"].clone();
-            let name = provider["name"].as_str().unwrap_or("Provider").to_owned();
-            providers = providers.child(self.button(
-                &format!("provider-{id}"),
-                &name,
-                move |s, _, cx| {
-                    s.fields.reset_prefix("ai-");
-                    s.invoke("set_ai_provider", json!({"provider":id}), cx);
-                },
-                cx,
-            ));
-        }
-        content = content.child(providers);
-        content = self.ai_accounts(content, window, cx);
-        content = content
-            .child(
-                self.fields
-                    .input("ai-key", "API key", "", FieldMode::Password, window, cx),
-            )
-            .child(self.button(
-                "connect-key",
-                "Connect key",
-                |s, _, cx| {
-                    let key = s.fields.value("ai-key", cx);
-                    s.invoke("set_ai_key", json!({"key":key,"storage":"system"}), cx);
-                    s.fields.reset("ai-key");
-                },
-                cx,
-            ));
-        content = content
-            .child(self.fields.input(
-                "ai-model",
-                "Model",
-                ai["settings"]["model"].as_str().unwrap_or("").to_owned(),
-                FieldMode::Single,
-                window,
-                cx,
-            ))
-            .child(self.fields.input(
-                "ai-budget",
-                "Spending limit (USD)",
-                ai["settings"]["spendingLimitUsd"].to_string(),
-                FieldMode::Single,
-                window,
-                cx,
-            ));
-        if matches!(ai["provider"].as_str(), Some("local" | "custom")) {
-            content = content.child(self.fields.input(
-                "ai-endpoint",
-                "Base URL",
-                ai["settings"]["endpoint"].as_str().unwrap_or("").to_owned(),
-                FieldMode::Single,
-                window,
-                cx,
-            ));
-            content = content.child(self.button(
-                "connect-ai-endpoint",
-                "Connect server",
-                |s, _, cx| {
-                    let mut settings = s
-                        .cache
-                        .get("ai")
-                        .map(|v| v["settings"].clone())
-                        .unwrap_or_default();
-                    settings["endpoint"] = json!(s.fields.value("ai-endpoint", cx));
-                    s.invoke(
-                        "save_ai_settings",
-                        json!({"settings":settings,"connectionOnly":true}),
-                        cx,
-                    );
-                },
-                cx,
-            ));
-            if ai["provider"] == "local" {
-                let enabled = ai["settings"]["localAuthentication"] == true;
-                content = content.child(self.button(
-                    "local-authentication",
-                    if enabled {
-                        "✓ Server requires an API key"
-                    } else {
-                        "Server requires an API key"
-                    },
-                    move |s, _, cx| {
-                        let mut settings = s
-                            .cache
-                            .get("ai")
-                            .map(|v| v["settings"].clone())
-                            .unwrap_or_default();
-                        settings["localAuthentication"] = json!(!enabled);
-                        s.invoke(
-                            "save_ai_settings",
-                            json!({"settings":settings,"connectionOnly":true}),
-                            cx,
-                        );
-                    },
-                    cx,
-                ));
-            }
-        }
-        content = self.ai_models(content, window, cx);
-        content = content.child(self.button(
-            "save-ai",
-            "Save settings",
-            |s, _, cx| {
-                let mut settings = s
-                    .cache
-                    .get("ai")
-                    .map(|v| v["settings"].clone())
-                    .unwrap_or_default();
-                settings["model"] = json!(s.fields.value("ai-model", cx));
-                if let Ok(tokens) = s.fields.value("ai-max-tokens", cx).parse::<u32>() {
-                    settings["maxOutputTokens"] = json!(tokens);
-                }
-                settings["reasoningEffort"] = json!(s.fields.value("ai-reasoning", cx));
-                if s.cache
-                    .get("ai")
-                    .is_some_and(|v| matches!(v["provider"].as_str(), Some("local" | "custom")))
-                {
-                    let endpoint = s.fields.value("ai-endpoint", cx);
-                    if endpoint != settings["endpoint"].as_str().unwrap_or("") {
-                        s.error =
-                            Some("Connect the server before saving its model settings.".into());
-                        cx.notify();
-                        return;
-                    }
-                }
-                if let Ok(value) = s.fields.value("ai-budget", cx).parse::<f64>() {
-                    settings["spendingLimitUsd"] = json!(value);
-                }
-                if !s.apply_ai_pricing(&mut settings, cx) {
-                    return;
-                }
-                s.invoke("save_ai_settings", json!({"settings":settings}), cx);
-            },
-            cx,
-        ));
-        content
+        self.ai_settings_panel(content, window, cx)
     }
 }
