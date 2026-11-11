@@ -487,15 +487,33 @@ impl AppView {
         self.invoke("close_preview", json!({}), cx);
         cx.notify();
     }
-    /// The native preview page fills the overlay's content area, below its 36px bar.
+    /// The overlay's window edges, as `.preview-overlay { inset: 12px }` sits inside the
+    /// reference app's canvas, which starts after the tool strip's 8px, 44px and 6px.
+    fn preview_overlay(&self, window: &Window) -> (f64, f64, f64, f64) {
+        let left = if self.panels_hidden {
+            12.
+        } else {
+            f64::from(crate::theme::SPACE_4) + 44. + f64::from(crate::theme::SPACE_3) + 12.
+        };
+        (
+            left,
+            TOP + 12.,
+            f64::from(window.viewport_size().width) - self.right_inset() - 12.,
+            f64::from(window.viewport_size().height)
+                - f64::from(crate::theme::STATUS_BAR_HEIGHT)
+                - 12.,
+        )
+    }
+    /// The native preview page fills the overlay's content area, inside its border and
+    /// below its bar: 3px padding, a 28px control and a 1px rule.
     fn preview_bounds(&self, window: &Window) -> wry::Rect {
-        const BAR: f64 = 36.;
+        const BAR: f64 = crate::theme::CONTROL_MD as f64 + 7.;
+        let (left, top, right, bottom) = self.preview_overlay(window);
         wry::Rect {
-            position: wry::dpi::LogicalPosition::new(LEFT + 13., TOP + 12. + BAR).into(),
+            position: wry::dpi::LogicalPosition::new(left + 1., top + BAR + 1.).into(),
             size: wry::dpi::LogicalSize::new(
-                (f64::from(window.viewport_size().width) - LEFT - self.right_inset() - 26.)
-                    .max(100.),
-                (f64::from(window.viewport_size().height) - TOP - 24. - BAR - 2.).max(100.),
+                (right - left - 2.).max(100.),
+                (bottom - top - BAR - 2.).max(100.),
             )
             .into(),
         }
@@ -1462,15 +1480,31 @@ impl Render for AppView {
             .child(self.render_requests(cx))
             .child(self.render_selection_chrome(window, cx));
         root = root.child(canvas);
-        if self.web.is_some() {
+        if self.preview_open() {
             let t = crate::theme::tokens(cx);
+            let (left, top, right, bottom) = self.preview_overlay(window);
+            let loading = self.web.is_none() || self.preview_wait.is_some();
+            let mut content = div().relative().flex_1().min_h(px(0.));
+            if loading {
+                content = content.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(crate::theme::TEXT_SM))
+                        .text_color(t.muted)
+                        .child("Loading…"),
+                );
+            }
             root = root.child(
                 div()
                     .absolute()
-                    .left(px((LEFT + 12.) as f32))
-                    .top(px((TOP + 12.) as f32))
-                    .right(px((self.right_inset() + 12.) as f32))
-                    .bottom(px(12.))
+                    .left(px(left as f32))
+                    .top(px(top as f32))
+                    .right(px((width - right) as f32))
+                    .bottom(px((height - bottom) as f32))
                     .flex()
                     .flex_col()
                     .overflow_hidden()
@@ -1485,7 +1519,7 @@ impl Render for AppView {
                             .flex()
                             .items_center()
                             .gap(px(crate::theme::SPACE_2))
-                            .px(px(crate::theme::SPACE_4))
+                            .px(px(crate::theme::SPACE_2))
                             .py(px(3.))
                             .border_b_1()
                             .border_color(t.border_soft)
@@ -1498,35 +1532,13 @@ impl Render for AppView {
                             )
                             .child(div().flex_1())
                             .child(self.button(
-                                "reload-preview",
-                                "Reload",
-                                |s, _, cx| {
-                                    if let Some(web) = &s.web
-                                        && let Err(error) = web.reload()
-                                    {
-                                        s.error = Some(error.to_string());
-                                        cx.notify();
-                                    }
-                                },
-                                cx,
-                            ))
-                            .child(self.button(
-                                "preview-in-browser",
-                                "Open in browser",
-                                |s, _, cx| {
-                                    if let Some(url) = s.preview_url.clone() {
-                                        s.invoke("open_preview_link", json!({"url":url}), cx);
-                                    }
-                                },
-                                cx,
-                            ))
-                            .child(self.button(
                                 "close-preview",
                                 "Close (Esc)",
                                 |s, _, cx| s.dismiss_preview(cx),
                                 cx,
                             )),
-                    ),
+                    )
+                    .child(content),
             );
         }
         root = root.child(self.render_header(cx));
