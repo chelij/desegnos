@@ -2234,9 +2234,7 @@ impl AppView {
                         .iter()
                         .all(|hit| hit.page == selection[0].page)
             }
-            "ungroup" => selection
-                .iter()
-                .any(|hit| hit.element.kind == ElementKind::Group),
+            "ungroup" => self.ungroup_target().is_some(),
             "forward" | "backward" => !selection.is_empty(),
             "renameLayer" => selection.len() == 1 || self.boundary.is_some(),
             "selectAll" => true,

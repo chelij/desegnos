@@ -1958,7 +1958,7 @@ impl AppView {
                 .any(|item| !matches!(item, CanvasItem::Pointer(_)));
         let same_page =
             !selection.is_empty() && selection.iter().all(|hit| hit.page == selection[0].page);
-        let single_group = selection.len() == 1 && selection[0].element.kind == ElementKind::Group;
+        let ungroup = self.ungroup_target().is_some();
         let focused_boundary = self.boundary.is_some();
         let items = [
             ("cut", copyable),
@@ -1967,7 +1967,7 @@ impl AppView {
             ("duplicate", copyable || focused_boundary),
             ("delete", copyable || focused_boundary),
             ("group", same_page && selection.len() >= 2),
-            ("ungroup", single_group),
+            ("ungroup", ungroup),
             ("forward", !selection.is_empty()),
             ("backward", !selection.is_empty()),
             ("renameLayer", selection.len() == 1),

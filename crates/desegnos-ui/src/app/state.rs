@@ -506,6 +506,16 @@ impl AppView {
                 self.modal = None;
             }
         }
+        // The new group replaces the layers it wrapped, so it takes over the selection
+        // once the edit lands, as React's group action does.
+        if name == "edit_project"
+            && args["command"]["type"] == "group_elements"
+            && let Some(page) = args["command"]["page_id"]
+                .as_str()
+                .and_then(|id| Uuid::parse_str(id).ok())
+        {
+            self.select_group_after_edit(page, &args["command"]["ids"]);
+        }
         if previous_project != self.session.project().id && self.workspace["project"].is_object() {
             let id = self.session.project().id;
             self.invoke("get_generation", json!({"projectId":id}), cx);
