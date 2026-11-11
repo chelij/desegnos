@@ -234,7 +234,9 @@ impl AppView {
                 };
                 self.begin_request_area(shape, cx);
             }
-            self.show_panel("request", cx);
+            if click {
+                self.begin_request_on_selection(cx);
+            }
         } else {
             let kind = match tool {
                 "text" => ElementKind::Text,
