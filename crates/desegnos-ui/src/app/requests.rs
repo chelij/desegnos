@@ -178,6 +178,7 @@ impl AppView {
                 .map(|r| r.boundary_retry_order.clone())
                 .unwrap_or_default(),
         };
+        let request_id = request.id;
         self.cache.insert(
             "submitted-request".into(),
             json!({"id":request.id,"text":text}),
@@ -190,6 +191,12 @@ impl AppView {
             },
             cx,
         );
+        // The queued request becomes the selection, so Properties shows its own view.
+        self.selected_items.clear();
+        self.selected = None;
+        self.additional.clear();
+        self.select_item(CanvasItem::Request(request_id), false);
+        cx.notify();
         self.request_draft = None;
     }
     /// Start the request tool's inline draft for the current selection or boundary.

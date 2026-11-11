@@ -8,6 +8,22 @@ fn now() -> String {
 }
 
 impl AppView {
+    /// The request selected on the canvas, when it is the only selected item.
+    pub(super) fn selected_request(&self) -> Option<PendingRequest> {
+        if self.selected_items.len() != 1 {
+            return None;
+        }
+        let Some(CanvasItem::Request(id)) = self.selected_items.iter().next() else {
+            return None;
+        };
+        self.session
+            .project()
+            .requests
+            .iter()
+            .find(|request| request.id == *id)
+            .cloned()
+    }
+
     /// The request that targets only this layer, if the design has one queued.
     pub(super) fn element_request(&self, element_id: Uuid) -> Option<PendingRequest> {
         self.session.project().requests.iter().find(|request| {
