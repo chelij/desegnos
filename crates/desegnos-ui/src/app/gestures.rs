@@ -217,7 +217,7 @@ impl AppView {
             if click {
                 // Shift-click picks the layer into the open draft instead of replacing its scope:
                 // the draft keeps the text typed so far and the keyboard focus of its field.
-                if drag.modifiers.shift && self.request_draft.is_some() {
+                if drag.modifiers.shift {
                     let target = picked
                         .map(|(page, id, size)| RequestTarget::Element {
                             page,
@@ -235,7 +235,10 @@ impl AppView {
                     }
                     return;
                 }
+                // The draft asks about exactly what this click picked, never about the layers an
+                // earlier gesture left in the selection.
                 self.selected = picked;
+                self.additional.clear();
                 self.boundary = boundary.map(|(p, s)| (p, s.id));
                 self.cache.remove("request-area");
                 self.cache.remove("request-targets");
