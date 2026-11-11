@@ -47,6 +47,7 @@ project_location::get_app_settings
 project_location::set_show_start_page
 project_location::set_editor_theme
 project_location::set_editor_layout
+project_location::set_recent_commands
 project_location::pick_project_location
 project_location::set_project_location
 recent::forget_recent_project

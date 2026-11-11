@@ -91,6 +91,25 @@ fn rank(commands: &[PaletteCommand], query: &str, recents: &[String]) -> Vec<usi
 }
 
 impl AppView {
+    /// The host settings keep the palette's recents, as the React app keeps them in its
+    /// `desegnos.recent-commands` preference: newest first, deduplicated, at most six.
+    pub(super) fn load_recent_commands(&mut self, value: &Value) {
+        let Some(ids) = value.get("recentCommands").and_then(Value::as_array) else {
+            return;
+        };
+        self.recent_commands = ids
+            .iter()
+            .filter_map(|id| id.as_str().map(str::to_owned))
+            .take(RECENT_LIMIT)
+            .collect();
+    }
+    fn save_recent_commands(&mut self, cx: &mut Context<Self>) {
+        self.invoke(
+            "set_recent_commands",
+            json!({"value":self.recent_commands}),
+            cx,
+        );
+    }
     fn palette_commands(&self) -> Vec<PaletteCommand> {
         let mut commands = keymap()
             .iter()
@@ -213,6 +232,7 @@ impl AppView {
         self.recent_commands.retain(|id| id != &command.id);
         self.recent_commands.insert(0, command.id.clone());
         self.recent_commands.truncate(RECENT_LIMIT);
+        self.save_recent_commands(cx);
         self.panel = None;
         self.palette_active = None;
         window.focus(&self.focus);
