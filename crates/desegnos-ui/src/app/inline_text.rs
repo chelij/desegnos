@@ -1,8 +1,9 @@
 use super::*;
 use gpui_component::input::{Input, InputEvent};
 
-/// The text size a new text layer starts with, as the Text tool places it.
-pub(super) const CANVAS_TEXT_SIZE: f64 = 28.;
+/// The text size a new text layer starts with, as the Text tool places it; the same 20px the
+/// React canvas gives a new text layer on a webpage.
+pub(super) const CANVAS_TEXT_SIZE: f64 = 20.;
 
 impl AppView {
     /// A Text-tool press starts a draft where it landed: the layer only exists once committed.
