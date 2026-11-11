@@ -100,7 +100,7 @@ impl AppView {
         let input = self.fields.state(&key, "", FieldMode::Single, window, cx);
         if fresh {
             let watched = key.clone();
-            cx.subscribe_in(&input, window, move |s, _, event, window, cx| {
+            cx.subscribe_in(&input, window, move |s, input, event, window, cx| {
                 if s.text_draft.as_ref().is_none_or(|d| d.field != watched) {
                     return;
                 }
@@ -109,10 +109,19 @@ impl AppView {
                     InputEvent::PressEnter { .. } => {
                         s.commit_text_draft(cx);
                         window.focus(&s.focus);
+                        // The Enter that commits belongs to the field, not the canvas: letting it
+                        // through would run the canvas shortcut that edits the layer just made.
+                        cx.stop_propagation();
                         cx.notify();
                     }
                     InputEvent::Blur => {
+                        let field = input.read(cx).focus_handle(cx);
                         s.commit_text_draft(cx);
+                        // The keyboard returns to the canvas once the text is committed, so tool
+                        // shortcuts work straight away; another field keeps the focus it took.
+                        if window.focused(cx).is_none_or(|focused| focused == field) {
+                            window.focus(&s.focus);
+                        }
                         cx.notify();
                     }
                     _ => {}
@@ -193,14 +202,20 @@ impl AppView {
             cx,
         );
         if fresh {
-            cx.subscribe_in(&input, window, move |s, input, event, _, cx| {
+            cx.subscribe_in(&input, window, move |s, input, event, window, cx| {
                 if s.inline_text != Some(target) {
                     return;
                 }
                 if matches!(event, InputEvent::Blur) {
                     let text = input.read(cx).value().to_string();
+                    let field = input.read(cx).focus_handle(cx);
                     s.inline_text = None;
                     s.commit_property(target, "/text", &json!(hit.element.text), &text, cx);
+                    // Editing ends with the keyboard back on the canvas, as the reference does,
+                    // unless another field took the focus.
+                    if window.focused(cx).is_none_or(|focused| focused == field) {
+                        window.focus(&s.focus);
+                    }
                     cx.notify();
                 }
             })
