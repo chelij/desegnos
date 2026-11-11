@@ -39,7 +39,7 @@ impl AppView {
             );
         }
     }
-    pub(super) fn paste_linked(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn paste_linked(&mut self, target: Option<(Uuid, Uuid)>, cx: &mut Context<Self>) {
         let Some(data) = self.cache.get("clipboard").cloned() else {
             return;
         };
@@ -61,31 +61,29 @@ impl AppView {
         {
             return;
         }
-        let target = self
-            .selected
-            .map(|(p, _, _)| p)
-            .or_else(|| self.boundary.map(|(p, _)| p));
-        let Some(page) = target else { return };
-        let size = self
-            .boundary
-            .filter(|(p, _)| *p == page)
-            .map(|(_, s)| s)
-            .or_else(|| self.selected.map(|(_, _, s)| s));
-        let Some(size) = self.session.project().page(page).ok().and_then(|p| {
-            p.sizes
-                .iter()
-                .find(|s| Some(s.id) == size)
-                .or_else(|| p.sizes.first())
-        }) else {
+        let Some((page, size_id)) = target else {
             return;
         };
+        let Some(size) = self
+            .session
+            .project()
+            .page(page)
+            .ok()
+            .and_then(|page| page.size(size_id))
+        else {
+            return;
+        };
+        let (size_x, size_y) = (size.x, size.y);
+        let step = self.paste_offset();
+        let origins = super::paste::clipboard_origins(&data);
         let mut items = vec![];
-        for (id, element) in data["sources"]
+        for (index, (id, element)) in data["sources"]
             .as_array()
             .cloned()
             .unwrap_or_default()
             .iter()
             .zip(data["elements"].as_array().cloned().unwrap_or_default())
+            .enumerate()
         {
             let (Ok(source_id), Ok(element)) = (
                 serde_json::from_value::<Uuid>(id.clone()),
@@ -93,6 +91,12 @@ impl AppView {
             ) else {
                 continue;
             };
+            // The copy keeps its place beside the layer it came from, as React does.
+            let origin = origins
+                .get(index)
+                .copied()
+                .flatten()
+                .unwrap_or((size_x, size_y));
             items.push(desegnos_core::LinkedPasteInstance {
                 id: Uuid::new_v4(),
                 source_id,
@@ -106,8 +110,8 @@ impl AppView {
                     .unwrap_or_default()
                     + items.len(),
                 rect: Rect {
-                    x: element.rect.x - size.x + 16.,
-                    y: element.rect.y - size.y + 16.,
+                    x: element.rect.x - origin.0 + step,
+                    y: element.rect.y - origin.1 + step,
                     ..element.rect
                 },
             });
@@ -134,7 +138,7 @@ impl AppView {
         fn descendant(e: &Element, id: Uuid) -> bool {
             e.children.iter().any(|c| c.id == id || descendant(c, id))
         }
-        let mut elements = hits
+        let roots = hits
             .iter()
             .filter(|h| {
                 !hits.iter().any(|other| {
@@ -147,8 +151,25 @@ impl AppView {
                 let mut e = h.element.clone();
                 e.rect.x = h.rect.x;
                 e.rect.y = h.rect.y;
-                e
+                let origin = self
+                    .session
+                    .project()
+                    .page(h.page)
+                    .ok()
+                    .and_then(|page| page.size(h.size))
+                    .map_or([0., 0.], |size| [size.x, size.y]);
+                (e, origin)
             })
+            .collect::<Vec<_>>();
+        // Each layer keeps the origin of the boundary it was copied from, and a new copy
+        // starts the 16px paste run over.
+        let origins = roots
+            .iter()
+            .map(|(_, origin)| json!(origin))
+            .collect::<Vec<_>>();
+        let mut elements = roots
+            .into_iter()
+            .map(|(element, _)| element)
             .collect::<Vec<_>>();
         let mut pictures = BTreeMap::new();
         fn collect(
@@ -236,14 +257,14 @@ impl AppView {
             .chain(requests.iter().map(|r| r.text.clone()))
             .collect::<Vec<_>>()
             .join("\n");
-        let data = json!({"format":"desegnos-native-canvas","version":1,"marker":marker,"elements":elements,"reference":reference,"requests":requests,"pictures":pictures,"projectId":self.session.project().id,"sources":elements.iter().map(|h|h.id).collect::<Vec<_>>()});
+        let data = json!({"format":"desegnos-native-canvas","version":1,"marker":marker,"elements":elements,"origins":origins,"reference":reference,"requests":requests,"pictures":pictures,"projectId":self.session.project().id,"sources":elements.iter().map(|h|h.id).collect::<Vec<_>>()});
         self.cache.insert("clipboard".into(), data.clone());
         cx.write_to_clipboard(ClipboardItem::new_string_with_json_metadata(text, data));
         if cut {
             self.delete_selection(cx);
         }
     }
-    pub(super) fn paste(&mut self, duplicate: bool, cx: &mut Context<Self>) {
+    pub(super) fn paste(&mut self, duplicate: bool, window: &Window, cx: &mut Context<Self>) {
         if duplicate {
             self.copy_selection(false, cx);
         }
@@ -283,12 +304,13 @@ impl AppView {
                     .flatten()
             });
         if let Some(data) = data {
+            let target = self.paste_target(window);
             // A plain paste follows the saved choice only while the copied layers are still
             // this project's; anything else pastes independent copies.
             if !duplicate && self.pastes_linked_by_default() && self.clipboard_is_live(&data) {
-                self.paste_linked(cx);
+                self.paste_linked(target, cx);
             } else {
-                self.paste_canvas_data(data, duplicate, cx);
+                self.paste_canvas_data(data, duplicate, target, cx);
             }
             return;
         }
