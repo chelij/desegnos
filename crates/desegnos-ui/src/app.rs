@@ -241,6 +241,14 @@ pub struct AppView {
     grouping: bool,
     history_group: usize,
     redo_group: usize,
+    context_menu: Option<Point<Pixels>>,
+    fill_picker: Option<Entity<gpui_component::color_picker::ColorPickerState>>,
+    zoom_slider: Option<Entity<gpui_component::slider::SliderState>>,
+    layer_field: Option<(Uuid, Uuid, Uuid)>,
+    layer_handles: [FocusHandle; 4],
+    reference_handles: [FocusHandle; 4],
+    reference_resize: Option<(desegnos_core::ReferenceItem, i8, i8)>,
+    minimap_drag: bool,
 }
 impl AppView {
     pub fn new(backend: Backend, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -327,6 +335,14 @@ impl AppView {
             grouping: false,
             history_group: 0,
             redo_group: 0,
+            context_menu: None,
+            fill_picker: None,
+            zoom_slider: None,
+            layer_field: None,
+            layer_handles: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
+            reference_handles: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
+            reference_resize: None,
+            minimap_drag: false,
         };
         app.usage.start(usage::now_ms());
         window.focus(&app.focus);
@@ -720,14 +736,28 @@ impl Render for AppView {
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
             .on_key_up(cx.listener(Self::key_up))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|s, _, _, cx| {
+                    if s.context_menu.take().is_some() {
+                        cx.notify();
+                    }
+                }),
+            )
             .on_mouse_move(cx.listener(Self::movement))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|s, _, _, cx| s.finish_dock_resize(cx)),
+                cx.listener(|s, _, _, cx| {
+                    s.minimap_drag = false;
+                    s.finish_dock_resize(cx)
+                }),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
-                cx.listener(|s, _, _, cx| s.finish_dock_resize(cx)),
+                cx.listener(|s, _, _, cx| {
+                    s.minimap_drag = false;
+                    s.finish_dock_resize(cx)
+                }),
             );
         let [x, y, z] = self.camera;
         let canvas = div()
@@ -744,6 +774,7 @@ impl Render for AppView {
             }))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::down))
             .on_mouse_down(MouseButton::Middle, cx.listener(Self::down))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::context_click))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::up))
             .on_mouse_up(MouseButton::Middle, cx.listener(Self::up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::up))
@@ -896,37 +927,21 @@ impl Render for AppView {
                     .border_color(rgb(0x0d99ff)),
             );
         }
-        if let Some(bounds) = self.selection_bounds() {
+        if let Some(editor) = self.inline_text_editor(window, cx) {
+            canvas = canvas.child(editor);
+        }
+        if let Some((left, top, width, height)) = self.zoom_rect() {
             canvas = canvas.child(
                 div()
                     .absolute()
-                    .left(px((x - LEFT + bounds.x * z) as f32))
-                    .top(px((y - TOP + bounds.y * z) as f32))
-                    .w(px((bounds.width * z) as f32))
-                    .h(px((bounds.height * z) as f32))
+                    .left(px(left as f32))
+                    .top(px(top as f32))
+                    .w(px(width as f32))
+                    .h(px(height as f32))
+                    .bg(rgba(0x0d99ff1a))
                     .border_1()
                     .border_color(rgb(0x0d99ff)),
             );
-            for (hx, hy) in [(0., 0.), (1., 0.), (0., 1.), (1., 1.)] {
-                canvas = canvas.child(
-                    div()
-                        .absolute()
-                        .left(px(
-                            (x - LEFT + (bounds.x + bounds.width * hx) * z - 3.) as f32
-                        ))
-                        .top(px(
-                            (y - TOP + (bounds.y + bounds.height * hy) * z - 3.) as f32
-                        ))
-                        .w(px(6.))
-                        .h(px(6.))
-                        .bg(rgb(0xffffff))
-                        .border_1()
-                        .border_color(rgb(0x0d99ff)),
-                );
-            }
-        }
-        if let Some(editor) = self.inline_text_editor(window, cx) {
-            canvas = canvas.child(editor);
         }
         if let Some(d) = self.drag.as_ref().filter(|d| {
             d.marquee
@@ -994,7 +1009,8 @@ impl Render for AppView {
         }
         canvas = canvas
             .child(self.render_canvas_items(window, cx))
-            .child(self.render_requests(cx));
+            .child(self.render_requests(cx))
+            .child(self.render_selection_chrome(window, cx));
         root = root.child(canvas);
         if self.web.is_some() {
             root = root.child(
@@ -1135,27 +1151,10 @@ impl Render for AppView {
             root = root.child(self.render_minimap(window, cx));
         }
         root = root.child(self.render_activity(cx));
-        let status = self
-            .error
-            .clone()
-            .or_else(|| self.workspace["recoveryError"].as_str().map(str::to_owned))
-            .unwrap_or_else(|| format!("{}%    ·    Desegnos", (z * 100.).round()));
-        let root = root.child(
-            div()
-                .absolute()
-                .bottom_0()
-                .left_0()
-                .w_full()
-                .h(px(24.))
-                .px_3()
-                .flex()
-                .items_center()
-                .bg(chrome_color(0xffffff, cx))
-                .border_t_1()
-                .border_color(chrome_color(0xd4d4d4, cx))
-                .text_color(chrome_color(0x666666, cx))
-                .child(status),
-        );
+        let mut root = root.child(self.render_status(window, cx));
+        if let Some(menu) = self.render_context_menu(window, cx) {
+            root = root.child(menu);
+        }
         self.render_overlay(div().size_full().child(root), window, cx)
             .into_any_element()
     }
