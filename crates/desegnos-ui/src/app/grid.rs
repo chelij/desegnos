@@ -187,48 +187,42 @@ impl AppView {
         let visible = self.session.project().show_grid && self.play.is_none();
         gpui::canvas(
             |_, _, _| {},
-            move |bounds, _, window, _| {
+            move |bounds, _, window, cx| {
                 if !visible {
                     return;
                 }
+                let dot_colour = crate::theme::tokens(cx).canvas_dot;
                 let (width, height) = (f64::from(bounds.size.width), f64::from(bounds.size.height));
                 let [x, y, z] = camera;
-                let mut path = PathBuilder::stroke(px(1.));
-                for (vertical, spacing, origin, offset, extent) in [
-                    (true, gx, ox, x - LEFT, width),
-                    (false, gy, oy, y - TOP, height),
+                let (mut columns, mut rows) = (Vec::new(), Vec::new());
+                for (axis, spacing, origin, offset, extent) in [
+                    (&mut columns, gx, ox, x - LEFT, width),
+                    (&mut rows, gy, oy, y - TOP, height),
                 ] {
                     let step = spacing * z;
                     if step < 4. {
                         continue;
                     }
-                    let first = (offset + origin * z).rem_euclid(step);
-                    let mut position = first;
+                    let mut position = (offset + origin * z).rem_euclid(step);
                     while position <= extent {
-                        let (a, b) = if vertical {
-                            (
-                                point(bounds.origin.x + px(position as f32), bounds.origin.y),
-                                point(
-                                    bounds.origin.x + px(position as f32),
-                                    bounds.origin.y + px(height as f32),
-                                ),
-                            )
-                        } else {
-                            (
-                                point(bounds.origin.x, bounds.origin.y + px(position as f32)),
-                                point(
-                                    bounds.origin.x + px(width as f32),
-                                    bounds.origin.y + px(position as f32),
-                                ),
-                            )
-                        };
-                        path.move_to(a);
-                        path.line_to(b);
+                        axis.push(position as f32);
                         position += step;
                     }
                 }
-                if let Ok(path) = path.build() {
-                    window.paint_path(path, rgba(0x80808030));
+                // `radial-gradient(circle at 1px 1px, var(--canvas-dot) 1px, transparent 1.5px)`:
+                // a 1px-radius dot on every intersection.
+                const RADIUS: f32 = 1.;
+                for &column in &columns {
+                    for &row in &rows {
+                        let dot = Bounds::new(
+                            point(
+                                bounds.origin.x + px(column - RADIUS),
+                                bounds.origin.y + px(row - RADIUS),
+                            ),
+                            size(px(RADIUS * 2.), px(RADIUS * 2.)),
+                        );
+                        window.paint_quad(gpui::fill(dot, dot_colour).corner_radii(px(RADIUS)));
+                    }
                 }
             },
         )
