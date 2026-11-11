@@ -320,6 +320,7 @@ impl AppView {
     }
 
     pub(super) fn flush_properties(&mut self, cx: &mut Context<Self>) {
+        self.commit_text_draft(cx);
         if let Some(target) = self.inline_text.take() {
             let key = format!("inline-text:{}:{}", target.1, target.2);
             let text = self.fields.value(&key, cx);

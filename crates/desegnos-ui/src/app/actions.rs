@@ -174,6 +174,13 @@ impl AppView {
                 cx.notify();
                 return;
             }
+            if let Some(draft) = self.text_draft.take() {
+                // The layer was never created: cancelling leaves nothing behind.
+                self.fields.reset(&draft.field);
+                window.focus(&self.focus);
+                cx.notify();
+                return;
+            }
             if self.request_draft.take().is_some() {
                 self.fields.reset("request-draft");
                 window.focus(&self.focus);

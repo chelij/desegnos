@@ -1,7 +1,177 @@
 use super::*;
 use gpui_component::input::{Input, InputEvent};
 
+/// The text size a new text layer starts with, as the Text tool places it.
+pub(super) const CANVAS_TEXT_SIZE: f64 = 28.;
+
 impl AppView {
+    /// A Text-tool press starts a draft where it landed: the layer only exists once committed.
+    pub(super) fn begin_text_draft(
+        &mut self,
+        page: Uuid,
+        size: desegnos_core::PageSize,
+        rect: Rect,
+        click: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.fields.reset_prefix("canvas-text:");
+        self.text_draft = Some(TextDraft {
+            page,
+            size: size.id,
+            origin: (size.x, size.y),
+            rect: Rect {
+                x: rect.x,
+                y: rect.y,
+                width: if click { 0. } else { rect.width },
+                height: 0.,
+            },
+            hugs: click,
+            field: format!("canvas-text:{}", Uuid::new_v4()),
+        });
+        self.selected = None;
+        self.additional.clear();
+        self.selected_items.clear();
+        self.boundary = None;
+        self.reference = None;
+        cx.notify();
+    }
+
+    /// Insert the typed draft as a layer sized to its text; nothing typed inserts nothing.
+    pub(super) fn commit_text_draft(&mut self, cx: &mut Context<Self>) {
+        let Some(draft) = self.text_draft.take() else {
+            return;
+        };
+        let text = self.fields.value(&draft.field, cx);
+        self.fields.reset(&draft.field);
+        if text.trim().is_empty() {
+            cx.notify();
+            return;
+        }
+        let mut element = empty_element(
+            ElementKind::Text,
+            Rect {
+                x: draft.rect.x - draft.origin.0,
+                y: draft.rect.y - draft.origin.1,
+                width: draft.rect.width,
+                height: 0.,
+            },
+        );
+        element.text = text;
+        element.style.text_style.size = CANVAS_TEXT_SIZE;
+        // The core measures Hug text after the insert, so the box hugs what was typed.
+        element.style.sizing.width = if draft.hugs {
+            desegnos_core::SizingMode::Fit
+        } else {
+            desegnos_core::SizingMode::Fixed
+        };
+        element.style.sizing.height = desegnos_core::SizingMode::Fit;
+        let id = element.id;
+        let index = self
+            .session
+            .project()
+            .page(draft.page)
+            .map(|p| p.elements.len())
+            .unwrap_or(0);
+        self.execute(
+            Command::InsertElements {
+                page_id: draft.page,
+                parent_id: None,
+                index,
+                elements: vec![element],
+                picture_data_uri: None,
+                size_id: Some(draft.size),
+            },
+            cx,
+        );
+        self.selected = Some((draft.page, id, draft.size));
+        self.additional.clear();
+        self.selected_items.clear();
+    }
+
+    /// The Text tool's editor: typing happens on the canvas, at the click point.
+    pub(super) fn text_draft_editor(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let draft = self.text_draft.clone()?;
+        let key = draft.field.clone();
+        let fresh = !self.fields.contains(&key);
+        let input = self.fields.state(&key, "", FieldMode::Single, window, cx);
+        if fresh {
+            let watched = key.clone();
+            cx.subscribe_in(&input, window, move |s, _, event, window, cx| {
+                if s.text_draft.as_ref().is_none_or(|d| d.field != watched) {
+                    return;
+                }
+                match event {
+                    InputEvent::Change => cx.notify(),
+                    InputEvent::PressEnter { .. } => {
+                        s.commit_text_draft(cx);
+                        window.focus(&s.focus);
+                        cx.notify();
+                    }
+                    InputEvent::Blur => {
+                        s.commit_text_draft(cx);
+                        cx.notify();
+                    }
+                    _ => {}
+                }
+            })
+            .detach();
+            input.update(cx, |input, cx| input.focus(window, cx));
+        }
+        let text = input.read(cx).value().to_string();
+        let [x, y, zoom] = self.camera;
+        let font_size = CANVAS_TEXT_SIZE * zoom;
+        let colour = crate::theme::tokens(cx).text;
+        // The core measures a text layer the same way, so the draft box is the box it becomes.
+        let width = if !draft.hugs {
+            (draft.rect.width * zoom).max(2.)
+        } else if text.is_empty() {
+            2.
+        } else {
+            let line = window.text_system().layout_line(
+                &text,
+                px(font_size as f32),
+                &[TextRun {
+                    len: text.len(),
+                    font: font(crate::theme::FONT_UI),
+                    color: colour.into(),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                }],
+                None,
+            );
+            (f64::from(line.width).ceil() + 1.).max(2.)
+        };
+        let line_height = desegnos_core::ElementTextStyle::default().line_height;
+        let measured = (font_size * line_height).ceil() + 1.;
+        // The single-line field keeps its own height; the box is never shorter than it.
+        let height = measured.max(f64::from(crate::theme::CONTROL_LG));
+        Some(
+            div()
+                .absolute()
+                .left(px((x - LEFT + draft.rect.x * zoom) as f32))
+                .top(px((y - TOP + draft.rect.y * zoom) as f32))
+                .w(px(width as f32))
+                .h(px(height as f32))
+                .border_1()
+                .border_color(crate::theme::tokens(cx).accent)
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    Input::new(&input)
+                        .appearance(false)
+                        .px(px(0.))
+                        .py(px(0.))
+                        .w_full()
+                        .text_size(px(font_size as f32))
+                        .text_color(colour),
+                ),
+        )
+    }
+
     pub(super) fn inline_text_editor(
         &mut self,
         window: &mut Window,

@@ -237,6 +237,12 @@ impl AppView {
             if click {
                 self.begin_request_on_selection(cx);
             }
+        } else if tool == "text"
+            && let Some((page, size)) = self.boundary_at(x, y)
+        {
+            // Text is typed where it is placed: the draft becomes a layer, sized to its text,
+            // when the typing is committed.
+            self.begin_text_draft(page, size, rect, click, cx);
         } else {
             let kind = match tool {
                 "text" => ElementKind::Text,
@@ -263,7 +269,7 @@ impl AppView {
             let mut element = empty_element(kind.clone(), rect);
             element.rotation = rotation;
             if kind == ElementKind::Text {
-                element.style.text_style.size = 28.;
+                element.style.text_style.size = super::inline_text::CANVAS_TEXT_SIZE;
             } else if kind == ElementKind::Line {
                 element.style.stroke.color = Some("#222222".into());
                 element.style.stroke.width = 2.;
