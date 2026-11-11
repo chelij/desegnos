@@ -123,7 +123,7 @@ impl AppView {
                     true
                 }
                 "enter" => {
-                    self.confirm_paste_choice(cx);
+                    self.confirm_paste_choice(window, cx);
                     true
                 }
                 "arrowleft" | "arrowright" => {
@@ -488,10 +488,16 @@ impl AppView {
                 self.paint_format = true;
             }
             "pasteChoice" => self.open_paste_choice(window, cx),
-            "copy" => self.copy_selection(false, cx),
-            "cut" => self.copy_selection(true, cx),
-            "paste" => self.paste(false, cx),
-            "duplicate" => self.paste(true, cx),
+            "copy" => {
+                self.paste_count = 0;
+                self.copy_selection(false, cx)
+            }
+            "cut" => {
+                self.paste_count = 0;
+                self.copy_selection(true, cx)
+            }
+            "paste" => self.paste(false, window, cx),
+            "duplicate" => self.paste(true, window, cx),
             "renameLayer" => self.focus_name = true,
             "requestFromShape" => self.request_from_shape(cx),
             "selectChild" => {

@@ -276,6 +276,8 @@ pub struct AppView {
     paste_choice: Option<paste::PasteChoice>,
     /// The saved plain-paste choice, loaded from the app settings; unset means Unlinked.
     paste_default: Option<paste::PasteMode>,
+    /// How many pastes have followed the last copy; each one steps the copies 16px further.
+    paste_count: usize,
     fill_picker: Option<Entity<gpui_component::color_picker::ColorPickerState>>,
     zoom_slider: Option<Entity<gpui_component::slider::SliderState>>,
     layer_field: Option<(Uuid, Uuid, Uuid)>,
@@ -383,6 +385,7 @@ impl AppView {
             context_menu: None,
             paste_choice: None,
             paste_default: None,
+            paste_count: 0,
             fill_picker: None,
             zoom_slider: None,
             layer_field: None,
