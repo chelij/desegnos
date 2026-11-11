@@ -109,6 +109,8 @@ pub struct Tokens {
     pub notice_success_border: Rgba,
     pub start_rail: Rgba,
     pub start_dot: Rgba,
+    /// `--canvas-dot`, the canvas bed's dot grid.
+    pub canvas_dot: Rgba,
     /// `color-mix(in srgb, var(--accent) 32%, transparent)`, as the start rail current row.
     pub accent_mix_32: Rgba,
     /// `color-mix(in srgb, var(--accent) 45%, transparent)`, the dock resizer's hover fill.
@@ -225,6 +227,7 @@ pub static LIGHT: LazyLock<Tokens> = LazyLock::new(|| {
         notice_success_border: alpha(success, 0.4),
         start_rail: rgb(0xf0f0f0),
         start_dot: alpha(rgb(0xe6e6e6), 0.3),
+        canvas_dot: alpha(rgb(0xe6e6e6), 0.3),
         accent_mix_32,
         accent_mix_45,
         accent_mix_40: alpha(accent, 0.4),
@@ -275,6 +278,7 @@ pub static DARK: LazyLock<Tokens> = LazyLock::new(|| {
         notice_success_border: alpha(success, 0.4),
         start_rail: rgb(0x1e1e1e),
         start_dot: alpha(rgb(0x383838), 0.45),
+        canvas_dot: alpha(rgb(0x383838), 0.45),
         accent_mix_32,
         accent_mix_45,
         accent_mix_40: alpha(accent, 0.4),
