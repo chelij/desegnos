@@ -3,9 +3,10 @@
 use super::*;
 use desegnos_core::{
     ElementLayout, ElementPadding, ElementPatch, ElementStyle, ElementTextStyle, InputType,
-    SizingMode, StackAlign, StackDirection, StackJustify, TextAlign, limits,
+    PendingRequest, ReferenceKind, RequestShape, RequestTarget, SizingMode, StackAlign,
+    StackDirection, StackJustify, TextAlign, limits,
 };
-use gpui_component::slider::Slider;
+use gpui_component::{input::Input, slider::Slider};
 
 fn number(text: &str) -> Option<f64> {
     let text = text.trim();
@@ -87,6 +88,73 @@ fn parse_align(value: &str) -> TextAlign {
         "center" => TextAlign::Center,
         "right" => TextAlign::Right,
         _ => TextAlign::Left,
+    }
+}
+
+/// A request target as "Layer · Rectangle 1", matching the web editor.
+fn request_target_label(project: &Project, target: &RequestTarget) -> String {
+    match target {
+        RequestTarget::Element { id, .. } => project
+            .element(*id)
+            .map(|(_, element)| element.label())
+            .unwrap_or_else(|| "Layer".into()),
+        RequestTarget::Boundary { page, .. } => project
+            .page(*page)
+            .map(|page| page.name.clone())
+            .unwrap_or_else(|| "Boundary".into()),
+        RequestTarget::Reference { id } => project
+            .reference
+            .iter()
+            .find(|item| item.id == *id)
+            .map(|item| match &item.kind {
+                ReferenceKind::Element { element, .. } => element.label(),
+                ReferenceKind::Note { text } => text
+                    .trim()
+                    .split('\n')
+                    .next()
+                    .filter(|line| !line.is_empty())
+                    .unwrap_or("Note")
+                    .to_owned(),
+                ReferenceKind::Link { title, url } => {
+                    let title = title.trim();
+                    if title.is_empty() {
+                        url.trim().to_owned()
+                    } else {
+                        title.to_owned()
+                    }
+                }
+                ReferenceKind::Image { name, .. } => {
+                    let name = name.trim();
+                    if name.is_empty() {
+                        "Picture".into()
+                    } else {
+                        name.to_owned()
+                    }
+                }
+                ReferenceKind::Swatch { color } => color.clone(),
+            })
+            .unwrap_or_else(|| "Reference".into()),
+        RequestTarget::Pointer { .. } => "Pointer".into(),
+    }
+}
+
+fn request_target_kind(target: &RequestTarget) -> &'static str {
+    match target {
+        RequestTarget::Element { .. } => "Layer",
+        RequestTarget::Boundary { .. } => "Boundary",
+        RequestTarget::Reference { .. } => "Reference",
+        RequestTarget::Pointer { .. } => "Pointer",
+    }
+}
+
+/// The request's drawn area, or "No area" when it names none.
+fn request_area_label(area: Option<&desegnos_core::RequestArea>) -> &'static str {
+    match area.map(|area| &area.shape) {
+        None => "No area",
+        Some(RequestShape::Rect { .. }) => "Rectangle area",
+        Some(RequestShape::Ellipse { .. }) => "Ellipse area",
+        Some(RequestShape::Polygon { .. }) => "Polygon area",
+        Some(RequestShape::Freehand { .. }) => "Freehand area",
     }
 }
 
@@ -345,11 +413,14 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let signature = self
+        let mut signature = self
             .selection()
             .iter()
             .map(|hit| format!("{}{}", hit.element.id, hit.size))
             .collect::<String>();
+        if let Some(request) = self.selected_request() {
+            signature.push_str(&request.id.to_string());
+        }
         if self.cache.get("property-signature") != Some(&json!(signature)) {
             self.cache.retain(|key, _| !key.starts_with("property:"));
             self.cache
@@ -399,6 +470,9 @@ impl AppView {
         }
         if self.pointer.is_some() {
             return self.pointer_properties(body, window, cx);
+        }
+        if let Some(request) = self.selected_request() {
+            return self.request_properties(body, &request, window, cx);
         }
         if self.boundary.is_some() && self.selected.is_none() {
             return self.boundary_properties(body, window, cx);
@@ -459,6 +533,156 @@ impl AppView {
             return body.child(checks);
         }
         self.element_properties(body, hits, window, cx)
+    }
+
+    /// The selected request's own view: its words, what it targets, and its area.
+    fn request_properties(
+        &mut self,
+        mut body: Stateful<Div>,
+        request: &PendingRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let t = crate::theme::tokens(cx);
+        let id = request.id;
+        let labels = {
+            let project = self.session.project();
+            request
+                .targets
+                .iter()
+                .map(|target| {
+                    format!(
+                        "{} · {}",
+                        request_target_kind(target),
+                        request_target_label(project, target)
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let area = request_area_label(request.area.as_ref()).to_owned();
+        let state = self.property_state(
+            "property-request-text",
+            &request.text,
+            "Describe what should happen here",
+            FieldMode::Multiline,
+            false,
+            Rc::new(move |s, text, cx| {
+                let Some(mut request) = s
+                    .session
+                    .project()
+                    .requests
+                    .iter()
+                    .find(|request| request.id == id)
+                    .cloned()
+                else {
+                    return;
+                };
+                if request.text == text {
+                    return;
+                }
+                request.text = text.to_owned();
+                s.execute(Command::UpdateRequest { request }, cx);
+            }),
+            window,
+            cx,
+        );
+        body = body.child(
+            div()
+                .w_full()
+                .text_size(px(crate::theme::TEXT_SM))
+                .font_weight(crate::theme::WEIGHT_BOLD)
+                .child("Request"),
+        );
+        body = body.child(
+            div()
+                .w_full()
+                .min_w(px(0.))
+                .flex()
+                .flex_col()
+                .gap(px(crate::theme::SPACE_3))
+                .child(
+                    div()
+                        .text_size(px(crate::theme::TEXT_XS))
+                        .font_weight(crate::theme::WEIGHT_REGULAR)
+                        .text_color(t.muted)
+                        .child("What to make or change"),
+                )
+                .child(
+                    Input::new(&state)
+                        .small()
+                        .h(px(84.))
+                        .w_full()
+                        .rounded(px(crate::theme::RADIUS_SM))
+                        .border_color(t.border)
+                        .bg(t.surface_raised)
+                        .text_size(px(crate::theme::TEXT_SM)),
+                ),
+        );
+        let mut targets = div().w_full().flex().flex_col().gap(px(1.));
+        if labels.is_empty() {
+            targets = targets.child(
+                div()
+                    .text_size(px(crate::theme::TEXT_XS))
+                    .text_color(t.muted)
+                    .child("No targets: this request makes new reference outside every boundary."),
+            );
+        }
+        for label in labels {
+            targets = targets.child(
+                div()
+                    .w_full()
+                    .min_w(px(0.))
+                    .flex()
+                    .gap(px(crate::theme::SPACE_3))
+                    .text_size(px(crate::theme::TEXT_SM))
+                    .child("•")
+                    .child(div().min_w(px(0.)).child(label)),
+            );
+        }
+        body = body.child(
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(crate::theme::SPACE_3))
+                .child(
+                    div()
+                        .text_size(px(crate::theme::TEXT_XS))
+                        .font_weight(crate::theme::WEIGHT_REGULAR)
+                        .text_color(t.muted)
+                        .child("Targets"),
+                )
+                .child(targets),
+        );
+        body = body.child(
+            div()
+                .text_size(px(crate::theme::TEXT_XS))
+                .text_color(t.muted)
+                .child(area),
+        );
+        body = body.child(
+            div().w_full().flex().child(
+                crate::ui::dock_action("property-delete-request", "Delete request", cx)
+                    .text_color(t.danger)
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        s.selected_items.remove(&CanvasItem::Request(id));
+                        s.execute(
+                            Command::DeleteItems {
+                                elements: vec![],
+                                reference_ids: vec![],
+                                pointer_ids: vec![],
+                                request_ids: vec![id],
+                                page_ids: vec![],
+                                size_ids: vec![],
+                                linked_ids: vec![],
+                            },
+                            cx,
+                        );
+                        cx.notify();
+                    })),
+            ),
+        );
+        body
     }
 
     fn element_properties(
