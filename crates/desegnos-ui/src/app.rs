@@ -82,7 +82,63 @@ struct Pending {
     command: String,
     args: Value,
     project: Option<Uuid>,
+    preview: Option<u64>,
     reply: Receiver<Result<Value, Value>>,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NoticeVariant {
+    Info,
+    Warning,
+    Error,
+}
+#[derive(Clone)]
+enum NoticeActionKind {
+    AiSettings,
+    ChooseLocation,
+    CopyLink(String),
+    ReportCrash,
+    DismissCrash,
+    Undo,
+}
+#[derive(Clone)]
+struct NoticeAction {
+    label: String,
+    kind: NoticeActionKind,
+    disabled: bool,
+}
+#[derive(Clone)]
+struct Notice {
+    id: u64,
+    variant: NoticeVariant,
+    title: Option<String>,
+    message: String,
+    action: Option<NoticeAction>,
+    secondary: Option<NoticeAction>,
+    undo: bool,
+    show_dismiss: bool,
+    priority: bool,
+    details: Option<(String, String)>,
+    created: Instant,
+}
+impl Notice {
+    fn toast(&self) -> bool {
+        matches!(self.variant, NoticeVariant::Info)
+            && self.action.is_none()
+            && self.secondary.is_none()
+    }
+    fn rank(&self) -> u8 {
+        match self.variant {
+            NoticeVariant::Error => 4,
+            NoticeVariant::Warning => 3,
+            NoticeVariant::Info if self.priority => 2,
+            NoticeVariant::Info => 1,
+        }
+    }
+}
+#[derive(Clone)]
+struct OpenFailure {
+    message: String,
+    url: String,
 }
 #[derive(Clone)]
 enum Modal {
@@ -137,6 +193,21 @@ pub struct AppView {
     import_html: Option<String>,
     messages: Rc<RefCell<Vec<Value>>>,
     error: Option<String>,
+    error_kind: Option<(String, String)>,
+    error_seen: Option<String>,
+    error_at: Instant,
+    recovery_seen: Option<String>,
+    recovery_at: Instant,
+    open_failure: Option<OpenFailure>,
+    crash_failure: Option<OpenFailure>,
+    crash_details: bool,
+    notice_hovered: bool,
+    notices: Vec<Notice>,
+    next_notice: u64,
+    dismissed_recovery: BTreeSet<String>,
+    palette_active: Option<String>,
+    recent_commands: Vec<String>,
+    preview_epoch: u64,
     needs_fit: bool,
     backend: Backend,
     pending: Vec<Pending>,
@@ -203,6 +274,21 @@ impl AppView {
             import_html: None,
             messages: Rc::default(),
             error: None,
+            error_kind: None,
+            error_seen: None,
+            error_at: Instant::now(),
+            recovery_seen: None,
+            recovery_at: Instant::now(),
+            open_failure: None,
+            crash_failure: None,
+            crash_details: false,
+            notice_hovered: false,
+            notices: vec![],
+            next_notice: 0,
+            dismissed_recovery: BTreeSet::new(),
+            palette_active: None,
+            recent_commands: vec![],
+            preview_epoch: 0,
             needs_fit: true,
             backend,
             pending: vec![],
@@ -304,24 +390,11 @@ impl AppView {
     }
     fn preview(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         self.flush_properties(cx);
-        if self.web.is_some() {
-            self.cache.remove("playing-preview");
-            self.web = None;
-            self.preview_url = None;
-            self.invoke("close_preview", json!({}), cx);
+        if self.preview_open() {
+            self.dismiss_preview(cx);
             return;
         }
-        if self
-            .pending
-            .iter()
-            .any(|p| p.command == "prepare_export" && p.args["preview"] == true)
-            || self
-                .native_queue
-                .iter()
-                .any(|(name, args, _)| name == "prepare_export" && args["preview"] == true)
-        {
-            return;
-        }
+        self.preview_epoch += 1;
         let p = self.session.project();
         let page = self
             .boundary
@@ -344,6 +417,30 @@ impl AppView {
             json!({"projectId":p.id,"revision":p.revision,"pageIds":pages,"preview":true}),
             cx,
         );
+    }
+    fn preview_pending(&self) -> bool {
+        self.pending
+            .iter()
+            .any(|p| p.command == "prepare_export" && p.args["preview"] == true)
+            || self
+                .native_queue
+                .iter()
+                .any(|(name, args, _)| name == "prepare_export" && args["preview"] == true)
+    }
+    pub(super) fn preview_open(&self) -> bool {
+        self.web.is_some() || self.preview_url.is_some() || self.preview_pending()
+    }
+    fn dismiss_preview(&mut self, cx: &mut Context<Self>) {
+        // A later prepare_export reply belongs to the dismissed request and must not reopen it.
+        self.preview_epoch += 1;
+        self.preview_wait = None;
+        self.native_queue
+            .retain(|(name, args, _)| !(name == "prepare_export" && args["preview"] == true));
+        self.cache.remove("playing-preview");
+        self.web = None;
+        self.preview_url = None;
+        self.invoke("close_preview", json!({}), cx);
+        cx.notify();
     }
     fn preview_bounds(&self, window: &Window) -> wry::Rect {
         wry::Rect {
