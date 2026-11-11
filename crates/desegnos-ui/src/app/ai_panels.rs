@@ -205,7 +205,16 @@ impl AppView {
         content = self.ai_features(&ai, &provider, uses_chatgpt, content, window, cx);
         content = self.ai_advanced(&ai, &model, content, window, cx);
         let dirty = self.ai_dirty(&ai, cx);
-        let mut actions = div().flex().flex_wrap().items_center().gap_2();
+        let mut actions = div()
+            .w_full()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_end()
+            .gap(px(crate::theme::SPACE_4))
+            .pt(px(crate::theme::SPACE_5))
+            .border_t_1()
+            .border_color(crate::theme::tokens(cx).border_soft);
         if dirty {
             actions = actions
                 .child(self.panel_button(
@@ -685,11 +694,12 @@ impl AppView {
         } else {
             "Couldn't check"
         };
+        let t = crate::theme::tokens(cx);
         let mut features = div()
-            .mt_3()
+            .mt(px(crate::theme::SPACE_3))
             .border_t_1()
             .border_b_1()
-            .border_color(chrome_color(0xe6e6e6, cx))
+            .border_color(t.border_soft)
             .flex()
             .flex_col()
             .child(
@@ -697,13 +707,14 @@ impl AppView {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap_4()
-                    .py_2()
+                    .gap(px(crate::theme::SPACE_7))
+                    .py(px(crate::theme::SPACE_3))
+                    .min_h(px(44.))
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap_2()
+                            .gap(px(crate::theme::SPACE_2))
                             .child("Image generation")
                             .child(
                                 div()
@@ -712,17 +723,23 @@ impl AppView {
                                     .child(status),
                             ),
                     )
-                    .child(self.check_box(
-                        "ai-image-generation",
-                        images && usable,
-                        !usable || checking,
-                        move |s, _, cx| {
-                            s.cache.insert("ai-image-draft".into(), json!(!images));
-                            s.cache.insert("ai-dirty".into(), json!(true));
-                            cx.notify();
-                        },
-                        cx,
-                    )),
+                    .child({
+                        let switch = crate::ui::switch(
+                            "ai-image-generation",
+                            images && usable,
+                            !usable || checking,
+                            cx,
+                        );
+                        if usable && !checking {
+                            switch.on_click(cx.listener(move |s, _, _, cx| {
+                                s.cache.insert("ai-image-draft".into(), json!(!images));
+                                s.cache.insert("ai-dirty".into(), json!(true));
+                                cx.notify();
+                            }))
+                        } else {
+                            switch
+                        }
+                    }),
             );
         if provider == "openai" {
             let open = self.cache.get("ai-image-key-open") == Some(&json!(true));
@@ -780,10 +797,11 @@ impl AppView {
                 .flex()
                 .items_center()
                 .justify_between()
-                .gap_4()
-                .py_2()
+                .gap(px(crate::theme::SPACE_7))
+                .py(px(crate::theme::SPACE_3))
+                .min_h(px(44.))
                 .border_t_1()
-                .border_color(chrome_color(0xe6e6e6, cx))
+                .border_color(t.border_soft)
                 .child("Web search")
                 .child(
                     div()

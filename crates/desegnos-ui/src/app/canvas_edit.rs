@@ -937,16 +937,17 @@ impl AppView {
             .rounded(px(4.))
             .border_1()
             .border_color(rgba(0x00000000))
-            .text_color(chrome_color(0x1e1e1e, cx));
+            .text_color(crate::theme::tokens(cx).text);
         button = match width {
             Some(width) => button.w(px(width as f32)),
             None => button.px(px(4.)),
         };
         if enabled {
+            let hover = crate::theme::tokens(cx);
             button = button
                 .cursor_pointer()
-                .hover(|d| d.bg(chrome_color(0xf0f0f0, cx)))
-                .active(|d| d.bg(chrome_color(0xe6e6e6, cx)))
+                .hover(move |d| d.bg(hover.surface_muted))
+                .active(move |d| d.bg(hover.surface_sunken))
                 .on_click(cx.listener(move |s, _, w, cx| action(s, w, cx)));
         } else {
             button = button.opacity(0.4);
@@ -958,8 +959,8 @@ impl AppView {
             .flex_none()
             .w(px(1.))
             .h(px(17.))
-            .mx(px(2.))
-            .bg(chrome_color(0xe6e6e6, cx))
+            .mx(px(crate::theme::SPACE_1))
+            .bg(crate::theme::tokens(cx).border_soft)
     }
     fn label_of(action: &str) -> String {
         keymap()
@@ -1183,11 +1184,11 @@ impl AppView {
             .items_center()
             .gap_1()
             .p(px(2.))
-            .rounded(px(10.))
+            .rounded(px(crate::theme::RADIUS_XL))
             .border_1()
-            .border_color(chrome_color(0xd4d4d4, cx))
-            .bg(chrome_color(0xffffff, cx))
-            .shadow_md()
+            .border_color(crate::theme::tokens(cx).border)
+            .bg(crate::theme::tokens(cx).surface_raised)
+            .shadow(crate::theme::tokens(cx).shadow_2())
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 div()
@@ -1260,7 +1261,7 @@ impl AppView {
         } else {
             screen.y - 8. - BAR_HEIGHT
         };
-        let text: Hsla = chrome_color(0x1e1e1e, cx).into();
+        let text: Hsla = crate::theme::tokens(cx).text.into();
         let fill = self.selection_fill();
         let picker = match &self.fill_picker {
             Some(state) => state.clone(),
@@ -1294,21 +1295,28 @@ impl AppView {
             .items_center()
             .gap(px(1.))
             .p(px(2.))
-            .rounded(px(10.))
+            .rounded(px(crate::theme::RADIUS_XL))
             .border_1()
-            .border_color(chrome_color(0xd4d4d4, cx))
-            .bg(chrome_color(0xffffff, cx))
-            .shadow_md()
+            .border_color(crate::theme::tokens(cx).border)
+            .bg(crate::theme::tokens(cx).surface_raised)
+            .shadow(crate::theme::tokens(cx).shadow_2())
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .child(
                 div()
                     .flex_none()
-                    .w(px(29.))
+                    .w(px(27.))
                     .h(px(27.))
+                    .mx(px(1.))
+                    .p(px(2.))
                     .flex()
                     .items_center()
                     .justify_center()
+                    .rounded(px(crate::theme::RADIUS_SM))
+                    .border_1()
+                    .border_color(crate::theme::tokens(cx).border)
+                    .bg(crate::theme::tokens(cx).surface_raised)
+                    .hover(|d| d.border_color(crate::theme::tokens(cx).text))
                     .child(
                         ColorPicker::new(&picker).with_size(gpui_component::Size::Size(px(21.))),
                     ),
@@ -1320,8 +1328,8 @@ impl AppView {
             .items_center()
             .gap(px(1.))
             .p(px(1.))
-            .rounded(px(4.))
-            .bg(chrome_color(0xf0f0f0, cx));
+            .rounded(px(crate::theme::RADIUS_SM))
+            .bg(crate::theme::tokens(cx).control_track);
         for (action, segments) in [
             (
                 "alignLeft",
@@ -1966,16 +1974,16 @@ impl AppView {
             .absolute()
             .left(px(left.max(margin) as f32))
             .top(px(top.max(margin) as f32))
-            .w(px(width as f32))
+            .min_w(px(width as f32))
             .flex()
             .flex_col()
             .gap(px(1.))
             .p(px(4.))
-            .rounded(px(8.))
+            .rounded(px(crate::theme::RADIUS_LG))
             .border_1()
-            .border_color(chrome_color(0xd4d4d4, cx))
-            .bg(chrome_color(0xffffff, cx))
-            .shadow_md()
+            .border_color(crate::theme::tokens(cx).border)
+            .bg(crate::theme::tokens(cx).surface_raised)
+            .shadow(crate::theme::tokens(cx).shadow_2())
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
         for (action, enabled) in items {
@@ -1998,22 +2006,22 @@ impl AppView {
                 .items_center()
                 .gap(px(6.))
                 .px(px(8.))
-                .rounded(px(4.))
-                .text_size(px(12.))
-                .text_color(chrome_color(0x1e1e1e, cx))
+                .rounded(px(crate::theme::RADIUS_SM))
+                .text_size(px(crate::theme::TEXT_SM))
+                .text_color(crate::theme::tokens(cx).text)
                 .child(div().w(px(16.)).flex_none())
                 .child(div().flex_1().min_w(px(0.)).child(label.0))
                 .child(
                     div()
-                        .text_size(px(11.))
-                        .text_color(chrome_color(0x666666, cx))
+                        .text_size(px(crate::theme::TEXT_XS))
+                        .text_color(crate::theme::tokens(cx).muted)
                         .child(label.1),
                 );
             if enabled {
                 row = row
                     .cursor_pointer()
-                    .hover(|d| d.bg(chrome_color(0xdbeefe, cx)))
-                    .active(|d| d.bg(chrome_color(0xe6e6e6, cx)))
+                    .hover(|d| d.bg(crate::theme::tokens(cx).selected))
+                    .active(|d| d.bg(crate::theme::tokens(cx).accent_tint))
                     .on_click(cx.listener(move |s, _, w, cx| {
                         s.context_menu = None;
                         w.focus(&s.focus);

@@ -37,82 +37,134 @@ impl AppView {
         if self.cache.contains_key("rule-edit") {
             return self.rule_editor(content, window, cx);
         }
-        content = content.child(div().font_weight(FontWeight::BOLD).child("Design rules"));
+        let muted = chrome_color(0x666666, cx);
+        content = content.child(crate::ui::section_label("Rules", cx));
         for decision in self.session.project().decisions.clone() {
             let id = decision.id;
-            content = content
+            let record = div()
+                .flex()
+                .flex_col()
+                .gap(px(crate::theme::SPACE_1))
                 .child(
                     div()
-                        .font_weight(FontWeight::BOLD)
-                        .child(decision.topic.clone()),
+                        .flex()
+                        .items_baseline()
+                        .justify_between()
+                        .gap(px(crate::theme::SPACE_5))
+                        .child(crate::ui::h3(decision.topic.clone(), cx))
+                        .child(if decision.protected {
+                            crate::ui::badge("Fixed", cx).into_any_element()
+                        } else {
+                            div().into_any_element()
+                        }),
                 )
-                .child(decision.value.clone())
-                .child(self.scope_name(&decision.scope))
-                .child(self.button(
-                    &format!("rule-protect-{id}"),
-                    if decision.protected {
-                        "✓ Protected"
-                    } else {
-                        "Protect"
-                    },
-                    move |s, _, cx| {
-                        s.execute(
-                            Command::SetDecision {
-                                topic: decision.topic.clone(),
-                                value: decision.value.clone(),
-                                scope: decision.scope.clone(),
-                                protected: !decision.protected,
+                .child(div().child(decision.value.clone()))
+                .child(
+                    div()
+                        .text_size(px(crate::theme::TEXT_SM))
+                        .text_color(muted)
+                        .child(self.scope_name(&decision.scope)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(crate::theme::SPACE_4))
+                        .child(self.button(
+                            &format!("rule-edit-{id}"),
+                            "Edit rule",
+                            move |s, _, cx| s.edit_rule("decision", Some(id), cx),
+                            cx,
+                        ))
+                        .child(self.button(
+                            &format!("rule-protect-{id}"),
+                            if decision.protected {
+                                "Allow changes"
+                            } else {
+                                "Never change this rule"
+                            },
+                            move |s, _, cx| {
+                                s.execute(
+                                    Command::SetDecision {
+                                        topic: decision.topic.clone(),
+                                        value: decision.value.clone(),
+                                        scope: decision.scope.clone(),
+                                        protected: !decision.protected,
+                                    },
+                                    cx,
+                                )
                             },
                             cx,
-                        )
-                    },
-                    cx,
-                ))
-                .child(self.button(
-                    &format!("rule-edit-{id}"),
-                    "Edit",
-                    move |s, _, cx| s.edit_rule("decision", Some(id), cx),
-                    cx,
-                ))
-                .child(self.button(
-                    &format!("rule-remove-{id}"),
-                    "Delete",
-                    move |s, _, cx| s.execute(Command::RemoveDecision { decision_id: id }, cx),
-                    cx,
-                ));
+                        ))
+                        .child(
+                            crate::ui::ghost_button(
+                                format!("rule-remove-{id}"),
+                                "Remove rule",
+                                cx,
+                            )
+                            .border_color(rgba(0x00000000))
+                            .bg(rgba(0x00000000))
+                            .text_color(crate::theme::tokens(cx).danger)
+                            .on_click(cx.listener(move |s, _, _, cx| {
+                                s.execute(Command::RemoveDecision { decision_id: id }, cx)
+                            })),
+                        ),
+                );
+            content = content.child(crate::ui::card(record, cx));
         }
-        content = content
-            .child(self.button(
+        content = content.child(
+            div().flex().justify_start().child(self.button(
                 "add-rule",
                 "Add rule",
                 |s, _, cx| s.edit_rule("decision", None, cx),
                 cx,
-            ))
-            .child(
-                div()
-                    .mt_3()
-                    .font_weight(FontWeight::BOLD)
-                    .child("Exceptions"),
-            );
+            )),
+        );
+        content = content.child(
+            div()
+                .mt(px(crate::theme::SPACE_6))
+                .child(crate::ui::section_label("Exceptions", cx)),
+        );
         for exception in self.session.project().exceptions.clone() {
             let id = exception.id;
-            content = content
-                .child(exception.rule)
-                .child(exception.reason)
-                .child(self.scope_name(&exception.scope))
-                .child(self.button(
-                    &format!("exception-remove-{id}"),
-                    "Delete",
-                    move |s, _, cx| s.execute(Command::RemoveException { exception_id: id }, cx),
-                    cx,
-                ));
+            content = content.child(crate::ui::card(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(crate::theme::SPACE_1))
+                    .child(crate::ui::h3(exception.rule.clone(), cx))
+                    .child(div().child(exception.reason.clone()))
+                    .child(
+                        div()
+                            .text_size(px(crate::theme::TEXT_SM))
+                            .text_color(muted)
+                            .child(self.scope_name(&exception.scope)),
+                    )
+                    .child(
+                        crate::ui::ghost_button(
+                            format!("exception-remove-{id}"),
+                            "Remove exception",
+                            cx,
+                        )
+                        .border_color(rgba(0x00000000))
+                        .bg(rgba(0x00000000))
+                        .text_color(crate::theme::tokens(cx).danger)
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            s.execute(Command::RemoveException { exception_id: id }, cx)
+                        })),
+                    ),
+                cx,
+            ));
         }
-        content.child(self.button(
-            "add-exception",
-            "Add exception",
-            |s, _, cx| s.edit_rule("exception", None, cx),
-            cx,
-        ))
+        content.child(
+            div().flex().justify_start().child(self.button(
+                "add-exception",
+                "Add exception",
+                |s, _, cx| s.edit_rule("exception", None, cx),
+                cx,
+            )),
+        )
     }
     fn rule_editor(
         &mut self,

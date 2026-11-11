@@ -50,6 +50,7 @@ impl AppView {
         self.native_busy || !self.pending.is_empty() || !self.native_queue.is_empty()
     }
 
+    /// `.start-preview`: an 8/5 tile on the canvas dot bed with the template outline on top.
     fn start_preview(
         &self,
         kind: CanvasTemplate,
@@ -57,31 +58,44 @@ impl AppView {
         cx: &Context<Self>,
     ) -> Div {
         let t = theme::tokens(cx);
+        let dot_colour = t.start_dot;
         div()
             .w_full()
             .h_full()
             .p(px(theme::SPACE_3))
+            .relative()
             .bg(t.canvas_bed)
             .text_color(t.muted)
             .group_hover(group, move |d| d.text_color(t.text))
             .child(
-                div()
-                    .relative()
-                    .size_full()
-                    .child(
-                        svg()
-                            .path("icons/start-dots.svg")
-                            .absolute()
-                            .size_full()
-                            .text_color(t.start_dot),
-                    )
-                    .child(
-                        svg()
-                            .path(preview_asset(kind))
-                            .absolute()
-                            .size_full(),
-                    ),
+                gpui::canvas(
+                    |_, _, _| {},
+                    move |bounds: Bounds<Pixels>, _, window, _| {
+                        let step = 8.;
+                        let mut y = 4.;
+                        while y < f32::from(bounds.size.height) {
+                            let mut x = 4.;
+                            while x < f32::from(bounds.size.width) {
+                                let dot = Bounds::new(
+                                    point(
+                                        bounds.origin.x + px(x - 0.5),
+                                        bounds.origin.y + px(y - 0.5),
+                                    ),
+                                    size(px(1.), px(1.)),
+                                );
+                                window.paint_quad(gpui::fill(dot, dot_colour));
+                                x += step;
+                            }
+                            y += step;
+                        }
+                    },
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
             )
+            .child(svg().path(preview_asset(kind)).w_full().h_full())
     }
 
     fn start_tile(
@@ -109,6 +123,7 @@ impl AppView {
             .bg(t.surface_raised)
             .cursor_pointer()
             .hover(move |d| d.border_color(t.accent).shadow(t.shadow_2()))
+            .active(move |d| d.border_color(t.accent_strong))
             .child(
                 div()
                     .w_full()

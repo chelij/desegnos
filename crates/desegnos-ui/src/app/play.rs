@@ -291,6 +291,73 @@ impl AppView {
         self.refresh();
         cx.notify();
     }
+    /// `.play-pill`: the "Playing …" status with its Stop button, over the canvas.
+    pub(super) fn render_play_pill(
+        &self,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        let play = self.play.as_ref()?;
+        let page = self.session.project().page(play.boundary).ok()?;
+        let size = page.size(play.size)?;
+        let t = crate::theme::tokens(cx);
+        let (width, _) = self.canvas_view(window);
+        Some(
+            div()
+                .absolute()
+                .top(px(TOP as f32 + 10.))
+                .left(px(LEFT as f32))
+                .w(px(width as f32))
+                .flex()
+                .justify_center()
+                .child(
+                    div()
+                        .h(px(crate::theme::CONTROL_MD))
+                        .min_h(px(crate::theme::CONTROL_MD))
+                        .pl(px(crate::theme::SPACE_5))
+                        .pr(px(crate::theme::SPACE_1))
+                        .flex()
+                        .items_center()
+                        .gap(px(crate::theme::SPACE_3))
+                        .rounded(px(crate::theme::RADIUS_PILL))
+                        .border_1()
+                        .border_color(t.accent_mix_40)
+                        .bg(t.accent_tint)
+                        .text_color(t.text)
+                        .text_size(px(crate::theme::TEXT_XS))
+                        .font_weight(crate::theme::WEIGHT_MEDIUM)
+                        .whitespace_nowrap()
+                        .shadow(t.shadow_1())
+                        .child(
+                            div()
+                                .min_w(px(0.))
+                                .truncate()
+                                .child(format!("Playing {} · {}", page.name, size.label)),
+                        )
+                        .child(
+                            div()
+                                .id("stop-play-pill")
+                                .h(px(20.))
+                                .min_h(px(20.))
+                                .px(px(crate::theme::SPACE_3))
+                                .flex()
+                                .items_center()
+                                .rounded(px(crate::theme::RADIUS_PILL))
+                                .border_1()
+                                .border_color(t.accent)
+                                .bg(t.surface_raised)
+                                .text_color(t.accent_ink)
+                                .text_size(px(crate::theme::TEXT_XS))
+                                .cursor_pointer()
+                                .hover(move |d| d.bg(t.selected))
+                                .child("Stop")
+                                .on_click(cx.listener(|s, _, w, cx| s.toggle_play(w, cx))),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
     pub(super) fn render_presentation(
         &mut self,
         window: &mut Window,
@@ -329,19 +396,24 @@ impl AppView {
             );
         }
         let controls = div()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .absolute()
-            .bottom(px(12.))
-            .right(px(12.))
+            .bottom(px(8.))
+            .left_0()
+            .w_full()
             .flex()
-            .gap_2()
-            .px_2()
-            .py_1()
-            .rounded_md()
-            .bg(chrome_color(0xffffff, cx))
-            .text_color(chrome_color(0x1e1e1e, cx))
-            .shadow(crate::theme::tokens(cx).shadow_1())
-            .child(self.button(
+            .justify_center()
+            .child(
+                div()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .flex()
+                    .items_center()
+                    .gap(px(crate::theme::SPACE_5))
+                    .px(px(crate::theme::SPACE_4))
+                    .py(px(crate::theme::SPACE_2))
+                    .rounded(px(crate::theme::RADIUS_SM))
+                    .bg(rgb(0x242424))
+                    .text_color(rgb(0xffffff))
+                    .child(self.button(
                 "previous-slide",
                 "Previous",
                 |s, w, cx| s.slide(-1, w, cx),
@@ -353,7 +425,8 @@ impl AppView {
                 "Stop",
                 |s, w, cx| s.toggle_play(w, cx),
                 cx,
-            ));
+            )),
+            );
         root.child(controls)
     }
 }

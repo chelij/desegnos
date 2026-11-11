@@ -1,7 +1,7 @@
 use super::*;
 
 impl AppView {
-    fn review_choice(&self, key: String, label: &str, default: bool, cx: &Context<Self>) -> Button {
+    fn review_choice(&self, key: String, label: &str, default: bool, cx: &Context<Self>) -> Stateful<Div> {
         let enabled = self
             .cache
             .get(&key)

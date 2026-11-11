@@ -431,9 +431,9 @@ impl AppView {
         }
         if name == "edit_project"
             && args["command"]["type"] == "rename_project"
-            && matches!(self.modal, Some(Modal::RenameProject))
+            && self.panel == Some("rename")
         {
-            self.modal = None;
+            self.panel = None;
         }
         let previous_project = self.session.project().id;
         self.cache.insert(name.into(), value.clone());
