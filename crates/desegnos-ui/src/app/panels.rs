@@ -1093,7 +1093,7 @@ impl AppView {
             } else {
                 crate::theme::STATUS_BAR_HEIGHT
             }))
-            .w(px(400.))
+            .w(px(self.side_panel_width() as f32))
             .flex()
             .flex_col()
             .overflow_hidden()
