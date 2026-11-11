@@ -149,6 +149,12 @@ impl AppView {
                 cx.notify();
                 return;
             }
+            if self.request_draft.take().is_some() {
+                self.fields.reset("request-draft");
+                window.focus(&self.focus);
+                cx.notify();
+                return;
+            }
             if !self.polygon_points.is_empty() {
                 self.polygon_points.clear();
                 self.request_cursor = None;

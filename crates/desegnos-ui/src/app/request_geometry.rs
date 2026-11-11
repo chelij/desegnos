@@ -319,7 +319,13 @@ impl AppView {
         let targets = self.covered_targets(&area);
         self.cache.insert("request-targets".into(), json!(targets));
         self.cache.insert("request-area".into(), json!(area));
-        self.show_panel("request", cx);
+        // The tool drafts inline on the canvas; only the panel's own actions open a panel.
+        self.request_draft = Some(RequestDraft {
+            targets,
+            area: Some(area),
+        });
+        self.fields.reset("request-draft");
+        cx.notify();
     }
     pub(super) fn request_from_shape(&mut self, cx: &mut Context<Self>) {
         let Some(hit) = self.hit().cloned() else {
