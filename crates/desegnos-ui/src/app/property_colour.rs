@@ -1,0 +1,293 @@
+//! Colour rows and the colour/text-style reference pickers.
+use super::*;
+use gpui_component::{
+    Colorize as _,
+    color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState},
+    input::Input,
+    select::Select,
+};
+
+/// The editor's normalised hex form: lower case, short forms expanded. Named CSS colours and
+/// functional syntaxes are left to the project model, which validates them on commit.
+pub(super) fn colour_hex(value: &str) -> Option<String> {
+    let text = value.trim();
+    let digits = text.strip_prefix('#')?.to_ascii_lowercase();
+    let digits = match digits.len() {
+        3 | 4 => digits.chars().flat_map(|c| [c, c]).collect::<String>(),
+        _ => digits,
+    };
+    if digits.len() != 6 && digits.len() != 8 {
+        return None;
+    }
+    if !digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    Hsla::parse_hex(&digits)
+        .ok()
+        .map(|colour| colour.to_hex().to_ascii_lowercase())
+}
+
+fn colour_hsla(value: &str) -> Option<Hsla> {
+    colour_hex(value).and_then(|hex| Hsla::parse_hex(&hex).ok())
+}
+
+impl AppView {
+    fn remembered(&self, kind: &str) -> Vec<Hsla> {
+        self.cache
+            .get("property-colours")
+            .and_then(|value| value.get(kind))
+            .and_then(Value::as_array)
+            .map(|list| {
+                list.iter()
+                    .filter_map(Value::as_str)
+                    .filter_map(colour_hsla)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub(super) fn remember_colour(&mut self, kind: &str, value: &str) {
+        let mut colours = self
+            .cache
+            .get("property-colours")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        let mut list = colours
+            .get(kind)
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        list.retain(|item| item.as_str() != Some(value));
+        list.insert(0, json!(value));
+        list.truncate(8);
+        colours[kind] = json!(list);
+        self.cache.insert("property-colours".into(), colours);
+    }
+
+    /// Swatch, colour picker and hex field. `value` is `None` when the selection disagrees.
+    pub(super) fn colour_field(
+        &mut self,
+        key: &str,
+        _label: &str,
+        value: Option<&str>,
+        mixed: bool,
+        fallback: &str,
+        optional: bool,
+        kind: &'static str,
+        commit: impl Fn(&mut AppView, Option<String>, &mut Context<AppView>) + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let commit = Rc::new(commit);
+        let remembered = self.remembered(kind);
+        let desired = colour_hsla(value.unwrap_or_default())
+            .or_else(|| colour_hsla(fallback))
+            .unwrap_or_else(|| rgb(0xffffff).into());
+        let picker = match self.property_fields.pickers.get(key).cloned() {
+            Some(state) => state,
+            None => {
+                let shown = colour_hsla(value.unwrap_or_default());
+                let state = cx.new(|cx| {
+                    let state = ColorPickerState::new(window, cx);
+                    match shown {
+                        Some(colour) => state.default_value(colour),
+                        None => state,
+                    }
+                });
+                let chosen = commit.clone();
+                cx.subscribe(&state, move |s, _, event: &ColorPickerEvent, cx| {
+                    if let ColorPickerEvent::Change(Some(colour)) = event {
+                        let hex = colour.to_hex().to_ascii_lowercase();
+                        s.remember_colour(kind, &hex);
+                        chosen(s, Some(hex), cx);
+                    }
+                })
+                .detach();
+                self.property_fields
+                    .pickers
+                    .insert(key.to_owned(), state.clone());
+                state
+            }
+        };
+        let current = picker
+            .read(cx)
+            .value()
+            .map(|colour| colour.to_hex().to_ascii_lowercase());
+        if current != Some(desired.to_hex().to_ascii_lowercase()) {
+            picker.update(cx, |state, cx| state.set_value(desired, window, cx));
+        }
+        let hex_commit = {
+            let commit = commit.clone();
+            move |s: &mut AppView, text: &str, cx: &mut Context<AppView>| {
+                let text = text.trim();
+                if text.is_empty() {
+                    if optional {
+                        commit(s, None, cx);
+                    }
+                    return;
+                }
+                let Some(hex) = colour_hex(text) else {
+                    return;
+                };
+                s.remember_colour(kind, &hex);
+                commit(s, Some(hex), cx);
+            }
+        };
+        let hex = self.property_state(
+            &format!("{key}:hex"),
+            value.unwrap_or_default(),
+            if mixed { "Mixed" } else { "None" },
+            FieldMode::Single,
+            true,
+            Rc::new(hex_commit),
+            window,
+            cx,
+        );
+        div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .w_full()
+            .min_w(px(0.))
+            .child(
+                div().flex_none().child(
+                    ColorPicker::new(&picker)
+                        .small()
+                        .featured_colors(remembered),
+                ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .child(Input::new(&hex).small().w_full()),
+            )
+    }
+
+    /// Custom / project styles / create-from-this, the reference picker beside a colour or the
+    /// text style picker.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn style_picker(
+        &mut self,
+        key: &str,
+        label: &str,
+        text: bool,
+        reference: &'static str,
+        value: Option<Uuid>,
+        targets: &[Hit],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let styles = &self.session.project().styles;
+        let mut items = vec![crate::widgets::ChoiceOption {
+            label: "Custom".into(),
+            value: String::new(),
+        }];
+        if text {
+            items.extend(
+                styles
+                    .text
+                    .iter()
+                    .map(|style| crate::widgets::ChoiceOption {
+                        label: style.name.clone(),
+                        value: style.id.to_string(),
+                    }),
+            );
+        } else {
+            items.extend(
+                styles
+                    .colours
+                    .iter()
+                    .map(|style| crate::widgets::ChoiceOption {
+                        label: style.name.clone(),
+                        value: style.id.to_string(),
+                    }),
+            );
+        }
+        items.push(crate::widgets::ChoiceOption {
+            label: "Create style from this".into(),
+            value: "__create".into(),
+        });
+        let selected = value.map(|id| id.to_string()).unwrap_or_default();
+        let (state, fresh) = self
+            .fields
+            .labelled_choice(key, items, &selected, window, cx);
+        if fresh {
+            let targets = targets.to_vec();
+            cx.subscribe_in(&state, window, move |s, _, event, _, cx| {
+                if let gpui_component::select::SelectEvent::Confirm(Some(value)) = event {
+                    if value == "__create" {
+                        if let Some(hit) = targets.first() {
+                            s.create_style_from(hit, reference, cx);
+                        }
+                        return;
+                    }
+                    let id = Uuid::parse_str(value).ok();
+                    s.set_style_reference(&targets, reference, id, cx);
+                }
+            })
+            .detach();
+        }
+        div().flex_none().w(px(100.)).child(
+            Select::new(&state)
+                .small()
+                .placeholder(label.to_owned())
+                .w_full(),
+        )
+    }
+
+    /// A style born from the current layer, then referenced so later colour edits follow it.
+    fn create_style_from(&mut self, hit: &Hit, reference: &'static str, cx: &mut Context<AppView>) {
+        let project = self.session.project();
+        if reference == "text" {
+            let style = hit.element.style.text_style.clone();
+            let style = desegnos_core::TextStyle {
+                id: Uuid::new_v4(),
+                name: format!("Text {}", project.styles.text.len() + 1),
+                font_family: style.font_family,
+                size: style.size,
+                weight: style.weight,
+                line_height: style.line_height,
+                letter_spacing: style.letter_spacing,
+                italic: style.italic,
+            };
+            let id = style.id;
+            self.execute(desegnos_core::Command::AddTextStyle { style }, cx);
+            self.set_style_reference(std::slice::from_ref(hit), reference, Some(id), cx);
+            return;
+        }
+        let style = &hit.element.style;
+        let value = match reference {
+            "fill" => style.fill.clone(),
+            "stroke" => style.stroke.color.clone(),
+            _ => Some(style.text_style.color.clone()),
+        };
+        let Some(value) = value else {
+            return;
+        };
+        let style = desegnos_core::ColourStyle {
+            id: Uuid::new_v4(),
+            name: format!("Colour {}", project.styles.colours.len() + 1),
+            value,
+        };
+        let id = style.id;
+        self.execute(desegnos_core::Command::AddColourStyle { style }, cx);
+        self.set_style_reference(std::slice::from_ref(hit), reference, Some(id), cx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::colour_hex;
+
+    #[test]
+    fn colour_hex_expands_short_forms_and_keeps_alpha() {
+        assert_eq!(colour_hex("#FF8800").as_deref(), Some("#ff8800"));
+        assert_eq!(colour_hex("  #f80 ").as_deref(), Some("#ff8800"));
+        assert_eq!(colour_hex("#ff880080").as_deref(), Some("#ff880080"));
+        assert_eq!(colour_hex("ff8800"), None);
+        assert_eq!(colour_hex("rebeccapurple"), None);
+        assert_eq!(colour_hex("#12345"), None);
+        assert_eq!(colour_hex(""), None);
+    }
+}
