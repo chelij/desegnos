@@ -364,6 +364,10 @@ impl AppView {
         div()
             .absolute()
             .inset_0()
+            // The palette renders outside the editor root that carries the key listener, so
+            // keys typed into the search input only bubble to this overlay: send them to the
+            // same handler so Enter runs the highlighted command and the arrows move it.
+            .on_key_down(cx.listener(Self::key))
             .flex()
             .justify_center()
             .items_start()
