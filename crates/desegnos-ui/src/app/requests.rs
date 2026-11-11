@@ -221,6 +221,43 @@ impl AppView {
         self.fields.reset("request-draft");
         cx.notify();
     }
+    /// Shift-click with the request tool: add or remove one target on the open draft, keeping
+    /// the text typed so far and the keyboard focus in its field.
+    pub(super) fn toggle_request_draft_target(
+        &mut self,
+        target: RequestTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(draft) = self.request_draft.as_mut() else {
+            return;
+        };
+        match draft.targets.iter().position(|existing| *existing == target) {
+            Some(index) => {
+                draft.targets.remove(index);
+            }
+            None => draft.targets.push(target),
+        }
+        let targets = draft.targets.clone();
+        if targets.is_empty() {
+            // The last target went: the draft has nothing left to ask about.
+            self.request_draft = None;
+            self.cache.remove("request-targets");
+            self.fields.reset("request-draft");
+            window.focus(&self.focus);
+            cx.notify();
+            return;
+        }
+        self.cache.insert("request-targets".into(), json!(targets));
+        // Queueing reads this cache, and the field keeps the text the user already typed.
+        if self.fields.contains("request-draft") {
+            let input = self
+                .fields
+                .state("request-draft", "", FieldMode::Single, window, cx);
+            input.update(cx, |input, cx| input.focus(window, cx));
+        }
+        cx.notify();
+    }
     /// The draft's purple-bordered text box, anchored at the area's top-left corner.
     pub(super) fn request_draft_editor(
         &mut self,
@@ -259,22 +296,15 @@ impl AppView {
                 if s.request_draft.is_none() {
                     return;
                 }
-                match event {
-                    InputEvent::PressEnter { secondary: false } => {
-                        let text = input.read(cx).value().to_string();
-                        s.queue_request(text, cx);
-                        if s.request_draft.is_none() {
-                            s.fields.reset("request-draft");
-                            window.focus(&s.focus);
-                        }
-                        cx.notify();
-                    }
-                    InputEvent::Blur => {
-                        s.request_draft = None;
+                // Focus moving to the canvas keeps the draft open: a shift-click extends it.
+                if let InputEvent::PressEnter { secondary: false } = event {
+                    let text = input.read(cx).value().to_string();
+                    s.queue_request(text, cx);
+                    if s.request_draft.is_none() {
                         s.fields.reset("request-draft");
-                        cx.notify();
+                        window.focus(&s.focus);
                     }
-                    _ => {}
+                    cx.notify();
                 }
             })
             .detach();

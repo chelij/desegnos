@@ -560,7 +560,7 @@ impl AppView {
             return;
         }
         if let Some(DragItem::Draw(tool)) = drag.item {
-            self.finish_draw(tool, &drag, cx);
+            self.finish_draw(tool, &drag, window, cx);
             cx.notify();
             return;
         }
