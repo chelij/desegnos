@@ -2010,6 +2010,7 @@ dependencies = [
  "gpui-component-assets",
  "gtk",
  "image",
+ "resvg",
  "serde",
  "serde_json",
  "uuid",
