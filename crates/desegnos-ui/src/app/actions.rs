@@ -19,6 +19,15 @@ fn normalized(key: &str) -> String {
 }
 
 impl AppView {
+    /// The label and shortcut a keymap action shows in menus.
+    pub(super) fn action_binding(action: &str) -> Option<(String, String)> {
+        keymap().iter().find(|binding| binding["action"] == action).map(|binding| {
+            (
+                binding["label"].as_str().unwrap_or_default().to_owned(),
+                binding["display"].as_str().unwrap_or_default().to_owned(),
+            )
+        })
+    }
     pub(super) fn available_bindings(&self) -> Vec<Value> {
         keymap()
             .iter()
@@ -65,6 +74,10 @@ impl AppView {
             return;
         }
         if key == "escape" {
+            if self.cache.remove("layer-menu").is_some() {
+                cx.notify();
+                return;
+            }
             if matches!(self.modal, Some(Modal::UpdateInstalled))
                 || self.pending.iter().any(|p| p.command == "install_update")
             {

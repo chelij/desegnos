@@ -40,7 +40,6 @@ struct Hit {
     size: Uuid,
     element: Element,
     rect: Rect,
-    depth: usize,
     parent: Option<Uuid>,
     index: usize,
     painted: bool,
@@ -399,7 +398,6 @@ impl AppView {
                     size,
                     element: e.clone(),
                     rect,
-                    depth: ancestry.0,
                     parent: ancestry.1,
                     index,
                     painted,
@@ -1044,8 +1042,15 @@ impl Render for AppView {
                 .text_color(chrome_color(0x666666, cx))
                 .child(status),
         );
-        self.render_overlay(div().size_full().child(root), window, cx)
-            .into_any_element()
+        // History and Export live in the dock, so the floating panel surface stays closed for them.
+        let dock_panel = self
+            .panel
+            .filter(|panel| matches!(*panel, "history" | "export"));
+        self.panel = None;
+        let menu = self.render_layer_menu(window, cx);
+        let root = self.render_overlay(div().size_full().child(root).child(menu), window, cx);
+        self.panel = dock_panel;
+        root.into_any_element()
     }
 }
 
