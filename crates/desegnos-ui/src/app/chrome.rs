@@ -162,13 +162,13 @@ impl AppView {
             .child(self.button(
                 "undo",
                 "Undo",
-                |s, _, cx| s.invoke("undo_project", json!({}), cx),
+                |s, _, cx| s.undo(cx),
                 cx,
             ))
             .child(self.button(
                 "redo",
                 "Redo",
-                |s, _, cx| s.invoke("redo_project", json!({}), cx),
+                |s, _, cx| s.redo(cx),
                 cx,
             ))
             .child(self.button(

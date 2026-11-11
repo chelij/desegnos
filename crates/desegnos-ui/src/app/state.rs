@@ -1,6 +1,10 @@
 use super::*;
 impl AppView {
     pub(super) fn invoke(&mut self, command: &str, args: Value, cx: &mut Context<Self>) {
+        if !self.grouping && Self::mutates_history(command) {
+            self.history_group = 0;
+            self.redo_group = 0;
+        }
         if matches!(
             command,
             "__property" | "__page" | "edit_project" | "undo_project" | "redo_project"
@@ -37,6 +41,31 @@ impl AppView {
         } else {
             self.send_native(command, args, cx);
         }
+    }
+    fn mutates_history(command: &str) -> bool {
+        matches!(
+            command,
+            "edit_project"
+                | "undo_project"
+                | "redo_project"
+                | "__property"
+                | "__page"
+                | "new_untitled_project"
+                | "open_project"
+                | "open_recent_project"
+                | "switch_project"
+                | "close_project"
+                | "import_context"
+                | "apply_generation"
+                | "restore_version"
+                | "switch_alternative"
+                | "create_alternative"
+                | "rename_alternative"
+                | "delete_alternative"
+                | "compact_history"
+                | "recover_project"
+                | "resolve_save_conflict"
+        )
     }
     fn ordered(command: &str) -> bool {
         matches!(
@@ -98,6 +127,7 @@ impl AppView {
                     | "cancel_identity_analysis"
             )
             .then(|| self.session.project().id),
+            started: Instant::now(),
             args,
             reply,
         });
@@ -183,22 +213,53 @@ impl AppView {
             match self.pending[index].reply.try_recv() {
                 Ok(value) => {
                     let pending = self.pending.remove(index);
-                    complete.push((pending.command, pending.args, pending.project, value));
+                    complete.push((
+                        pending.command,
+                        pending.args,
+                        pending.project,
+                        pending.started,
+                        value,
+                    ));
                 }
                 Err(TryRecvError::Empty) => index += 1,
                 Err(TryRecvError::Disconnected) => {
                     let p = self.pending.remove(index);
-                    complete.push((p.command,p.args,p.project,Err(json!({"message":"The native operation stopped before returning a result. Your work is kept for recovery."}))));
+                    complete.push((p.command,p.args,p.project,p.started,Err(json!({"message":"The native operation stopped before returning a result. Your work is kept for recovery."}))));
                 }
             }
         }
-        for (name, args, project, result) in complete {
+        for (name, args, project, started, result) in complete {
             if project.is_some_and(|id| id != self.session.project().id) {
                 continue;
             }
+            let elapsed = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+            let ok = result.is_ok();
+            let failure = result
+                .as_ref()
+                .err()
+                .map(|error| error["message"].as_str().map(str::to_owned).unwrap_or_else(|| error.to_string()));
+            self.usage.command(
+                &name,
+                &args,
+                elapsed,
+                ok,
+                failure.as_deref(),
+                usage::now_ms(),
+            );
             match result {
                 Ok(value) => self.receive(&name, args, value, cx),
                 Err(error) => {
+                    if name == "record_usage" {
+                        eprintln!(
+                            "Could not record editor activity: {}",
+                            error["message"]
+                                .as_str()
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| error.to_string())
+                        );
+                        cx.notify();
+                        continue;
+                    }
                     if name == "install_update" {
                         self.modal = None;
                         self.cache.remove("update-version");
@@ -215,6 +276,8 @@ impl AppView {
                             .unwrap_or_else(|| error.to_string()),
                     );
                     if name == "edit_project" {
+                        self.history_group = 0;
+                        self.redo_group = 0;
                         self.native_queue
                             .retain(|(command, _, _)| command != "edit_project");
                         self.refresh();
@@ -258,6 +321,9 @@ impl AppView {
             {
                 self.invoke("autosave_project", json!({}), cx);
             }
+        }
+        if self.usage_due() {
+            self.flush_usage(cx);
         }
         if self.last_poll.elapsed() > Duration::from_millis(400) {
             self.last_poll = Instant::now();
