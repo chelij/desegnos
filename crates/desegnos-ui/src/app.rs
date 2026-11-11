@@ -182,7 +182,10 @@ pub struct AppView {
     display_project: Option<Project>,
     hits: Vec<Hit>,
     surfaces: Vec<Surface>,
-    tiles: BTreeMap<(Uuid, Uuid, i32, i32, i32), Arc<Image>>,
+    tiles: BTreeMap<(u64, Uuid, Uuid, i32, i32, i32), Arc<RenderImage>>,
+    /// Bumped whenever the surfaces change, so stale tiles fall out of the map and their
+    /// textures are freed instead of accumulating.
+    tile_generation: u64,
     camera: [f64; 3],
     selected: Option<(Uuid, Uuid, Uuid)>,
     additional: BTreeSet<(Uuid, Uuid, Uuid)>,
@@ -292,6 +295,7 @@ impl AppView {
             hits: vec![],
             surfaces: vec![],
             tiles: BTreeMap::new(),
+            tile_generation: 0,
             // A blank project has nothing to frame: 100% with the world origin at the
             // top-left of the canvas area, as the React canvas starts.
             camera: [LEFT, TOP, 1.],
@@ -568,7 +572,8 @@ impl AppView {
     }
     fn refresh_canvas(&mut self, project: &Project) {
         self.hits.clear();
-        self.tiles.clear();
+        // The repaint drops the old generation's tiles, and their GPU textures, itself.
+        self.tile_generation += 1;
         self.surfaces.clear();
         fn walk(
             elements: &[Element],
@@ -1296,6 +1301,9 @@ impl Render for AppView {
                 }
                 cx.notify();
             }));
+        // The dot bed sits under every boundary and layer, as the reference app's canvas
+        // background does; painted last it dotted the layers themselves.
+        canvas = canvas.child(self.render_grid());
         for p in &self.canvas_project().pages {
             for size in &p.sizes {
                 let (page_id, drag_size) = (p.id, size.clone());
@@ -1375,7 +1383,7 @@ impl Render for AppView {
                     .border_color(rgb(0x0d99ff)),
             );
         }
-        for (image, rect) in self.visible_tiles(width, height) {
+        for (image, rect) in self.visible_tiles(width, height, window) {
             canvas = canvas.child(
                 img(image)
                     .absolute()
@@ -1385,7 +1393,6 @@ impl Render for AppView {
                     .h(px((rect.height * z) as f32)),
             );
         }
-        canvas = canvas.child(self.render_grid());
         if let Some(drag) = self.drag.as_ref().filter(|d| {
             !d.pan
                 && !d.marquee

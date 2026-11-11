@@ -1277,14 +1277,7 @@ impl AppView {
         let picker = match &self.fill_picker {
             Some(state) => state.clone(),
             None => {
-                let initial = Self::colour(&fill);
-                let state = cx.new(|cx| {
-                    let mut state = ColorPickerState::new(window, cx);
-                    if let Some(colour) = initial {
-                        state.set_value(colour, window, cx);
-                    }
-                    state
-                });
+                let state = cx.new(|cx| ColorPickerState::new(window, cx));
                 cx.subscribe_in(&state, window, |s, _, event: &ColorPickerEvent, _, cx| {
                     if let ColorPickerEvent::Change(Some(color)) = event {
                         let value = color.to_hex();
@@ -1296,6 +1289,17 @@ impl AppView {
                 state
             }
         };
+        // The swatch paints the picker's own value, so a fill set anywhere else, such as the
+        // Properties panel, has to reach the picker for the bar to show it.
+        let desired = Self::colour(&fill);
+        let shown = picker.read(cx).value();
+        if let Some(desired) = desired
+            && shown.is_none_or(|shown| {
+                shown.to_hex().to_ascii_lowercase() != desired.to_hex().to_ascii_lowercase()
+            })
+        {
+            picker.update(cx, |state, cx| state.set_value(desired, window, cx));
+        }
         let mut bar = div()
             .id("selection-bar")
             .absolute()
