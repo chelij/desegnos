@@ -131,6 +131,7 @@ impl AppView {
         let t = tokens(cx);
         let mut root = div().absolute().inset_0();
         let mut shapes = vec![];
+        let mut highlights: Vec<Rect> = vec![];
         for request in &self.session.project().requests {
             let rect = if let Some(area) = &request.area {
                 shapes.push(area.shape.clone());
@@ -149,6 +150,16 @@ impl AppView {
             });
             let id = request.id;
             let selected = self.selected_items.contains(&CanvasItem::Request(id));
+            if selected {
+                // A selected request outlines every layer it targets, area or not.
+                highlights.extend(
+                    request
+                        .targets
+                        .iter()
+                        .filter(|target| !matches!(target, RequestTarget::Pointer { .. }))
+                        .filter_map(|target| self.request_target_rect(target)),
+                );
+            }
             let label = request
                 .text
                 .lines()
@@ -260,6 +271,7 @@ impl AppView {
                 _ => RequestShape::Rect { rect },
             });
         }
+        let rect = |rect: Rect| RequestShape::Rect { rect };
         let fills = shapes
             .iter()
             .filter_map(|s| area(s, self.camera))
@@ -268,8 +280,20 @@ impl AppView {
             .iter()
             .filter_map(|s| outline(s, self.camera))
             .collect::<Vec<_>>();
+        let highlight_fills = highlights
+            .iter()
+            .filter_map(|r| area(&rect(*r), self.camera))
+            .collect::<Vec<_>>();
+        let highlight_paths = highlights
+            .iter()
+            .filter_map(|r| outline(&rect(*r), self.camera))
+            .collect::<Vec<_>>();
         let fill = Rgba {
             a: 0.06,
+            ..t.annotation
+        };
+        let highlight_fill = Rgba {
+            a: 0.07,
             ..t.annotation
         };
         root.child(
@@ -279,7 +303,13 @@ impl AppView {
                     for path in fills {
                         w.paint_path(path, fill);
                     }
+                    for path in highlight_fills {
+                        w.paint_path(path, highlight_fill);
+                    }
                     for path in paths {
+                        w.paint_path(path, t.annotation);
+                    }
+                    for path in highlight_paths {
                         w.paint_path(path, t.annotation);
                     }
                 },
