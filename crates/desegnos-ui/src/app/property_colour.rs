@@ -4,7 +4,6 @@ use gpui_component::{
     Colorize as _,
     color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState},
     input::Input,
-    select::Select,
 };
 
 /// The editor's normalised hex form: lower case, short forms expanded. Named CSS colours and
@@ -81,9 +80,15 @@ impl AppView {
     ) -> Div {
         let commit = Rc::new(commit);
         let remembered = self.remembered(kind);
-        let desired = colour_hsla(value.unwrap_or_default())
+        let empty = value.map(str::trim).filter(|text| !text.is_empty()).is_none();
+        let mut desired = colour_hsla(value.unwrap_or_default())
             .or_else(|| colour_hsla(fallback))
             .unwrap_or_else(|| rgb(0xffffff).into());
+        // An unset colour keeps the picker's own square transparent, so the diagonal slash
+        // behind it shows through and the picker stays clickable.
+        if empty {
+            desired.a = 0.;
+        }
         let picker = match self.property_fields.pickers.get(key).cloned() {
             Some(state) => state,
             None => {
@@ -144,24 +149,61 @@ impl AppView {
             window,
             cx,
         );
+        let t = crate::theme::tokens(cx);
+        let mut swatch = div()
+            .id(SharedString::from(format!("{key}-swatch")))
+            .relative()
+            .flex_none()
+            .w(px(crate::theme::PROPS_FIELD))
+            .h(px(crate::theme::PROPS_FIELD))
+            .overflow_hidden()
+            .rounded(px(crate::theme::RADIUS_SM))
+            .border_1()
+            .border_color(t.border)
+            .bg(t.surface_raised)
+            .flex()
+            .items_center()
+            .justify_center();
+        if empty {
+            swatch = swatch.child(
+                div()
+                    .absolute()
+                    .top(px(0.))
+                    .left(px(0.))
+                    .w(px(crate::theme::PROPS_FIELD))
+                    .h(px(crate::theme::PROPS_FIELD))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(icon("line", crate::theme::PROPS_FIELD, t.danger)),
+            );
+        }
+        let swatch = swatch.child(
+            ColorPicker::new(&picker)
+                .small()
+                .featured_colors(remembered),
+        );
         div()
             .flex()
             .items_center()
-            .gap_1()
+            .gap(px(crate::theme::SPACE_2))
             .w_full()
             .min_w(px(0.))
-            .child(
-                div().flex_none().child(
-                    ColorPicker::new(&picker)
-                        .small()
-                        .featured_colors(remembered),
-                ),
-            )
+            .child(swatch)
             .child(
                 div()
                     .flex_1()
                     .min_w(px(0.))
-                    .child(Input::new(&hex).small().w_full()),
+                    .child(
+                        Input::new(&hex)
+                            .small()
+                            .h(px(crate::theme::PROPS_FIELD))
+                            .w_full()
+                            .rounded(px(crate::theme::RADIUS_SM))
+                            .border_color(t.border)
+                            .bg(t.surface_raised)
+                            .text_size(px(crate::theme::TEXT_SM)),
+                    ),
             )
     }
 
@@ -171,7 +213,7 @@ impl AppView {
     pub(super) fn style_picker(
         &mut self,
         key: &str,
-        label: &str,
+        _label: &str,
         text: bool,
         reference: &'static str,
         value: Option<Uuid>,
@@ -229,12 +271,7 @@ impl AppView {
             })
             .detach();
         }
-        div().flex_none().w(px(100.)).child(
-            Select::new(&state)
-                .small()
-                .placeholder(label.to_owned())
-                .w_full(),
-        )
+        div().flex_none().w(px(100.)).child(crate::ui::props_select(&state, Some(px(100.)), cx))
     }
 
     /// A style born from the current layer, then referenced so later colour edits follow it.

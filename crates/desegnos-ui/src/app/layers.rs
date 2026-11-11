@@ -20,9 +20,9 @@ impl Render for LayerDrag {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         div().pl(self.position.x).pt(self.position.y).child(
             div()
-                .px_3()
-                .py_2()
-                .rounded_sm()
+                .px(px(crate::theme::SPACE_3))
+                .py(px(crate::theme::SPACE_2))
+                .rounded(px(crate::theme::RADIUS_SM))
                 .bg(rgb(0x0d99ff))
                 .text_color(rgb(0xffffff))
                 .child(self.label.clone()),
@@ -321,10 +321,19 @@ fn reference_label(item: &desegnos_core::ReferenceItem) -> String {
 
 fn reference_icon(item: &desegnos_core::ReferenceItem) -> &'static str {
     match item.kind {
-        ReferenceKind::Link { .. } => "↗",
-        ReferenceKind::Swatch { .. } => "■",
-        ReferenceKind::Image { .. } => "▨",
-        _ => "◇",
+        ReferenceKind::Link { .. } => "link",
+        ReferenceKind::Swatch { .. } => "fill-color",
+        ReferenceKind::Image { .. } => "image",
+        _ => "note",
+    }
+}
+
+/// The boundary glyph per output, matching `boundaryIcon` in the web editor.
+fn boundary_icon(output: OutputType) -> &'static str {
+    match output {
+        OutputType::Slide => "rectangle",
+        OutputType::Image => "image",
+        OutputType::Webpage => "canvas",
     }
 }
 
@@ -341,23 +350,23 @@ fn request_label(request: &desegnos_core::PendingRequest) -> String {
 
 fn kind_icon(kind: &ElementKind) -> &'static str {
     match kind {
-        ElementKind::Box => "▭",
-        ElementKind::Group => "▣",
-        ElementKind::Text => "T",
-        ElementKind::Ellipse => "◯",
-        ElementKind::Line => "╱",
-        ElementKind::Image => "▨",
-        ElementKind::Button => "▤",
-        ElementKind::Link => "↗",
-        ElementKind::Input { .. } => "▭",
-        ElementKind::Textarea => "≡",
-        ElementKind::Select { .. } => "⌄",
-        ElementKind::Checkbox => "✓",
-        ElementKind::Radio => "◉",
-        ElementKind::Video => "▶",
-        ElementKind::Audio => "♪",
-        ElementKind::Embed => "⧉",
-        ElementKind::Code { .. } => "‹›",
+        ElementKind::Box => "rectangle",
+        ElementKind::Group => "group",
+        ElementKind::Text => "text",
+        ElementKind::Ellipse => "ellipse",
+        ElementKind::Line => "line",
+        ElementKind::Image => "image",
+        ElementKind::Button => "properties",
+        ElementKind::Link => "link",
+        ElementKind::Input { .. } => "properties",
+        ElementKind::Textarea => "note",
+        ElementKind::Select { .. } => "chevron-down",
+        ElementKind::Checkbox => "check",
+        ElementKind::Radio => "ellipse",
+        ElementKind::Video => "video",
+        ElementKind::Audio => "audio",
+        ElementKind::Embed => "external",
+        ElementKind::Code { .. } => "code",
     }
 }
 
@@ -392,17 +401,21 @@ impl AppView {
         cx: &Context<Self>,
     ) -> Div {
         let open = self.section_open(key);
+        let t = crate::theme::tokens(cx);
         let mut head = div()
+            .w_full()
             .flex()
             .items_center()
-            .gap_1()
-            .h(px(18.))
+            .gap(px(crate::theme::SPACE_1))
+            .min_h(px(18.))
             .child(
                 div()
                     .flex_1()
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(chrome_color(0x1e1e1e, cx))
+                    .min_w(px(0.))
+                    .truncate()
+                    .text_size(px(crate::theme::TEXT_XS))
+                    .font_weight(crate::theme::WEIGHT_MEDIUM)
+                    .text_color(t.muted)
                     .child(title.to_owned()),
             );
         if let Some((id, action)) = add {
@@ -411,13 +424,14 @@ impl AppView {
                     .id(id)
                     .w(px(18.))
                     .h(px(18.))
+                    .flex_none()
                     .flex()
                     .items_center()
                     .justify_center()
+                    .rounded(px(2.))
                     .cursor_pointer()
-                    .text_color(chrome_color(0x666666, cx))
-                    .hover(|d| d.text_color(chrome_color(0x1e1e1e, cx)))
-                    .child("+")
+                    .hover(move |d| d.bg(t.surface_muted))
+                    .child(icon("plus", 12., t.muted))
                     .on_click(cx.listener(move |s, _, _, cx| {
                         action(s, cx);
                         cx.notify();
@@ -429,12 +443,18 @@ impl AppView {
                 .id(SharedString::from(format!("section-toggle-{key}")))
                 .w(px(18.))
                 .h(px(18.))
+                .flex_none()
                 .flex()
                 .items_center()
                 .justify_center()
+                .rounded(px(2.))
                 .cursor_pointer()
-                .text_color(chrome_color(0x666666, cx))
-                .child(if open { "▾" } else { "▸" })
+                .hover(move |d| d.bg(t.surface_muted))
+                .child(if open {
+                    icon("chevron-down", 12., t.muted)
+                } else {
+                    icon("chevron-right", 12., t.muted)
+                })
                 .on_click(cx.listener(move |s, _, _, cx| s.toggle_layer_section(key, cx))),
         )
     }
@@ -461,43 +481,60 @@ impl AppView {
             })
             .detach();
         }
-        let mut node = div().flex().flex_col().gap_1().w_full();
+        let t = crate::theme::tokens(cx);
+        let mut node = div()
+            .flex()
+            .flex_col()
+            .gap(px(crate::theme::SPACE_3))
+            .w_full();
         if !label.is_empty() {
             node = node.child(
                 div()
-                    .text_xs()
-                    .text_color(chrome_color(0x666666, cx))
+                    .text_size(px(crate::theme::TEXT_XS))
+                    .font_weight(crate::theme::WEIGHT_REGULAR)
+                    .text_color(t.muted)
                     .child(label.to_owned()),
             );
         }
-        node.child(Input::new(&state).w_full())
+        node.child(
+            Input::new(&state)
+                .small()
+                .h(px(crate::theme::PROPS_FIELD))
+                .w_full()
+                .rounded(px(crate::theme::RADIUS_SM))
+                .border_color(t.border)
+                .bg(t.surface_raised)
+                .text_size(px(crate::theme::TEXT_SM)),
+        )
     }
     fn row_toggle(
         &self,
         id: String,
-        glyph: &'static str,
+        name: &'static str,
+        size: f32,
         active: bool,
         action: impl Fn(&mut Self, &mut Context<Self>) + 'static,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
+        let t = crate::theme::tokens(cx);
+        let colour = if active { t.accent_ink } else { t.muted };
         let node = div()
             .id(SharedString::from(id))
             .w(px(22.))
             .h(px(22.))
-            .flex_shrink_0()
+            .min_h(px(22.))
+            .flex_none()
             .flex()
             .items_center()
             .justify_center()
-            .rounded_sm()
+            .rounded(px(crate::theme::RADIUS_SM))
+            .border_1()
+            .border_color(rgba(0x00000000))
+            .bg(rgba(0x00000000))
             .cursor_pointer()
-            .text_size(px(12.))
-            .hover(|d| d.bg(chrome_color(0xe6e6e6, cx)))
-            .child(glyph);
-        let node = if active {
-            node.text_color(rgb(0x0a65b6))
-        } else {
-            node.text_color(chrome_color(0x666666, cx))
-        };
+            .text_color(colour)
+            .hover(move |d| d.bg(t.surface_muted).text_color(t.text))
+            .child(icon(name, size, colour));
         node.on_click(cx.listener(move |s, _, _, cx| {
             action(s, cx);
             cx.stop_propagation();
@@ -738,20 +775,33 @@ impl AppView {
         }
         let query = self.fields.value("layers-search", cx).trim().to_lowercase();
         let (prefix, _, _, _) = project_kind(self.session.project());
+        let t = crate::theme::tokens(cx);
         let controls = div()
             .flex()
             .flex_col()
-            .gap_1()
-            .p_2()
-            .border_b_1()
-            .border_color(chrome_color(0xe6e6e6, cx))
-            .child(Input::new(&search).w_full())
-            .child(div().flex().child(self.button(
-                "layers-add-boundary",
-                &format!("+ Add {}", prefix.to_lowercase()),
-                |s, _, cx| s.add_boundary(cx),
-                cx,
-            )));
+            .gap(px(crate::theme::SPACE_2))
+            .pb(px(crate::theme::SPACE_2))
+            .child(
+                Input::new(&search)
+                    .small()
+                    .h(px(crate::theme::CONTROL_MD))
+                    .w_full()
+                    .rounded(px(crate::theme::RADIUS_SM))
+                    .border_color(t.border)
+                    .bg(t.surface_raised)
+                    .text_size(px(crate::theme::TEXT_SM)),
+            )
+            .child(
+                div().flex().child(
+                    crate::ui::labeled_icon(
+                        "layers-add-boundary",
+                        "plus",
+                        format!("Add {}", prefix.to_lowercase()),
+                        cx,
+                    )
+                    .on_click(cx.listener(|s, _, _, cx| s.add_boundary(cx))),
+                ),
+            );
         let mut tree = div()
             .id("layers-tree")
             .flex_1()
@@ -759,8 +809,7 @@ impl AppView {
             .overflow_y_scroll()
             .flex()
             .flex_col()
-            .gap_1()
-            .p_2();
+            .gap(px(1.));
         tree = tree.child(self.styles_section(window, cx));
         tree = tree.child(self.views_section(window, cx));
         tree = tree.child(self.boundary_sections(&query, window, cx));
@@ -774,6 +823,9 @@ impl AppView {
             .flex()
             .flex_col()
             .overflow_hidden()
+            .px(px(crate::theme::SPACE_5))
+            .pt(px(crate::theme::SPACE_5))
+            .pb(px(crate::theme::SPACE_5))
             .child(controls)
             .child(tree)
     }
@@ -824,12 +876,12 @@ impl AppView {
                         .gap_1()
                         .child(
                             div()
-                                .w(px(20.))
-                                .h(px(20.))
-                                .flex_shrink_0()
-                                .rounded_sm()
+                                .w(px(crate::theme::PROPS_FIELD))
+                                .h(px(crate::theme::PROPS_FIELD))
+                                .flex_none()
+                                .rounded(px(crate::theme::RADIUS_SM))
                                 .border_1()
-                                .border_color(chrome_color(0xd4d4d4, cx))
+                                .border_color(crate::theme::tokens(cx).border)
                                 .bg(color(&value)),
                         )
                         .child(
@@ -866,7 +918,7 @@ impl AppView {
                         )
                         .child(self.row_toggle(
                             format!("delete-colour-{id}"),
-                            "×",
+                            "close", 13.,
                             false,
                             move |s, cx| {
                                 s.execute(Command::RemoveColourStyle { id }, cx);
@@ -881,31 +933,39 @@ impl AppView {
             let name = style.name.clone();
             let key = format!("text-style-{id}");
             let open_style = self.section_open(&key);
+            let t = crate::theme::tokens(cx);
             let head = div()
                 .id(SharedString::from(format!("text-style-head-{id}")))
                 .flex()
                 .items_center()
-                .gap_1()
-                .h(px(24.))
+                .gap(px(1.))
+                .h(px(crate::theme::CONTROL_SM))
                 .cursor_pointer()
                 .child(
                     div()
                         .w(px(16.))
-                        .flex_shrink_0()
-                        .text_xs()
-                        .text_color(chrome_color(0x666666, cx))
-                        .child(if open_style { "▾" } else { "▸" }),
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(if open_style {
+                            icon("chevron-down", 12., t.muted)
+                        } else {
+                            icon("chevron-right", 12., t.muted)
+                        }),
                 )
                 .child(
                     div()
                         .flex_1()
+                        .min_w(px(0.))
                         .truncate()
-                        .text_xs()
+                        .text_size(px(crate::theme::TEXT_XS))
+                        .text_color(t.text)
                         .child(name.clone()),
                 )
                 .child(self.row_toggle(
                     format!("delete-text-style-{id}"),
-                    "×",
+                    "close", 13.,
                     false,
                     move |s, cx| {
                         s.execute(Command::RemoveTextStyle { id }, cx);
@@ -1024,7 +1084,12 @@ impl AppView {
                 body = body.child(details);
             }
         }
-        let mut section = div().flex().flex_col().gap_1().w_full().pt_2();
+        let mut section = div()
+            .flex()
+            .flex_col()
+            .gap(px(1.))
+            .w_full()
+            .pt(px(crate::theme::SPACE_2));
         section = section.child(self.layer_section_header("styles", "Styles", None, cx));
         if open {
             section = section.child(body);
@@ -1035,7 +1100,13 @@ impl AppView {
         let open = self.section_open("views");
         let views = self.session.project().views.clone();
         let has_views = !views.is_empty();
-        let mut body = div().flex().flex_col().gap_1().w_full();
+        let t = crate::theme::tokens(cx);
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .gap(px(1.))
+            .w_full()
+            .pl(px(crate::theme::SPACE_5));
         for view in views {
             let id = view.id;
             let name = view.name.clone();
@@ -1043,10 +1114,11 @@ impl AppView {
                 .id(SharedString::from(format!("view-{id}")))
                 .flex()
                 .items_center()
-                .gap_1()
-                .h(px(26.))
-                .rounded_sm()
-                .hover(|d| d.bg(chrome_color(0xf0f0f0, cx)));
+                .gap(px(1.))
+                .h(px(crate::theme::CONTROL_MD))
+                .min_h(px(crate::theme::CONTROL_MD))
+                .rounded(px(crate::theme::RADIUS_SM))
+                .hover(move |d| d.bg(t.surface_muted));
             if self
                 .cache
                 .get("view-rename")
@@ -1086,17 +1158,28 @@ impl AppView {
                     })
                     .detach();
                 }
-                row = row.child(div().flex_1().min_w_0().child(Input::new(&state)));
+                row = row.child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .child(Input::new(&state).small()),
+                );
             } else {
                 row = row
                     .child(
                         div()
                             .id(SharedString::from(format!("view-jump-{id}")))
                             .flex_1()
-                            .min_w_0()
+                            .min_w(px(0.))
+                            .h(px(crate::theme::CONTROL_MD))
+                            .flex()
+                            .items_center()
+                            .gap(px(crate::theme::SPACE_3))
+                            .px(px(crate::theme::SPACE_3))
                             .truncate()
-                            .text_xs()
+                            .text_size(px(crate::theme::TEXT_XS))
                             .cursor_pointer()
+                            .child(icon("canvas", 12., t.muted))
                             .child(name.clone())
                             .on_click(cx.listener(move |s, e: &ClickEvent, _, cx| {
                                 let double = matches!(e, ClickEvent::Mouse(mouse) if mouse.up.click_count >= 2);
@@ -1120,7 +1203,7 @@ impl AppView {
                     )
                     .child(self.row_toggle(
                         format!("view-delete-{id}"),
-                        "×",
+                        "trash", 13.,
                         false,
                         move |s, cx| s.execute(Command::RemoveNamedView { view_id: id }, cx),
                         cx,
@@ -1128,7 +1211,12 @@ impl AppView {
             }
             body = body.child(row);
         }
-        let mut section = div().flex().flex_col().gap_1().w_full().pt_2();
+        let mut section = div()
+            .flex()
+            .flex_col()
+            .gap(px(1.))
+            .w_full()
+            .pt(px(crate::theme::SPACE_2));
         section = section.child(self.layer_section_header(
             "views",
             "Views",
@@ -1167,7 +1255,6 @@ impl AppView {
                 .then(first.1.id.cmp(&second.1.id))
         });
         let mut groups = div().flex().flex_col().gap_1().w_full();
-        let mut first_group = true;
         for (page_id, size) in boundaries {
             let Some(page) = project.page(page_id).ok() else {
                 continue;
@@ -1195,18 +1282,21 @@ impl AppView {
             let selected = self.boundary == Some((page_id, size.id))
                 && self.selected.is_none()
                 && self.selected_items.is_empty();
+            let theme = crate::theme::tokens(cx);
             let mut head = div()
                 .id(SharedString::from(format!("boundary-{}", size.id)))
                 .h(px(ROW_HEIGHT))
                 .w_full()
                 .flex()
                 .items_center()
-                .gap_1()
-                .rounded_sm()
-                .cursor_pointer()
-                .hover(|d| d.bg(chrome_color(0xf0f0f0, cx)));
+                .gap(px(crate::theme::SPACE_1))
+                .rounded(px(crate::theme::RADIUS_SM));
             if selected {
-                head = head.bg(rgb(0xdbeefe));
+                head = head
+                    .bg(theme.selected)
+                    .hover(move |d| d.bg(theme.selected));
+            } else {
+                head = head.hover(move |d| d.bg(theme.surface_muted));
             }
             if elements.is_empty() {
                 head = head.child(div().w(px(20.)).flex_shrink_0());
@@ -1216,13 +1306,18 @@ impl AppView {
                     div()
                         .id(SharedString::from(format!("boundary-fold-{}", size.id)))
                         .w(px(20.))
-                        .h(px(24.))
-                        .flex_shrink_0()
+                        .h(px(crate::theme::CONTROL_SM))
+                        .flex_none()
                         .flex()
                         .items_center()
                         .justify_center()
-                        .text_color(chrome_color(0x666666, cx))
-                        .child(if open { "▾" } else { "▸" })
+                        .cursor_pointer()
+                        .hover(move |d| d.text_color(theme.text))
+                        .child(if open {
+                            icon("chevron-down", 12., theme.muted)
+                        } else {
+                            icon("chevron-right", 12., theme.muted)
+                        })
                         .on_click(cx.listener(move |s, _, _, cx| {
                             s.toggle_layer_section(&key, cx);
                             cx.stop_propagation();
@@ -1232,21 +1327,26 @@ impl AppView {
             let mut label = div()
                 .id(SharedString::from(format!("boundary-select-{}", size.id)))
                 .flex_1()
-                .min_w_0()
+                .min_w(px(0.))
+                .h(px(crate::theme::CONTROL_MD))
                 .flex()
                 .items_center()
-                .gap_1()
-                .text_size(px(12.))
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .text_color(chrome_color(0x666666, cx))
-                        .child(match page.output {
-                            OutputType::Slide => "▭",
-                            OutputType::Image => "▨",
-                            OutputType::Webpage => "▦",
-                        }),
-                )
+                .gap(px(crate::theme::SPACE_3))
+                .px(px(crate::theme::SPACE_3))
+                .rounded(px(crate::theme::RADIUS_SM))
+                .border_1()
+                .border_color(rgba(0x00000000))
+                .bg(rgba(0x00000000))
+                .text_size(px(crate::theme::TEXT_SM))
+                .text_color(theme.text)
+                .cursor_pointer()
+                .when(selected, |d| {
+                    d.bg(theme.selected).border_color(theme.accent)
+                })
+                .when(!selected, move |d| {
+                    d.hover(move |d| d.bg(theme.surface_muted))
+                })
+                .child(icon(boundary_icon(page.output), 13., theme.muted))
                 .child(div().truncate().child(name.clone()))
                 .on_click(cx.listener(move |s, _, w, cx| {
                     s.flush_properties(cx);
@@ -1277,7 +1377,7 @@ impl AppView {
             );
             head = head.child(label).child(self.row_toggle(
                 format!("delete-boundary-{}", size.id),
-                "×",
+                "trash", 13.,
                 false,
                 move |s, cx| s.delete_boundary(page_id, size.id, cx),
                 cx,
@@ -1290,11 +1390,14 @@ impl AppView {
                     cx,
                 );
             }));
-            let mut group = div().flex().flex_col().gap_1().w_full();
-            if !first_group {
-                group = group.border_t_1().border_color(chrome_color(0xe6e6e6, cx)).pt_2();
-            }
-            first_group = false;
+            let mut group = div()
+                .flex()
+                .flex_col()
+                .gap(px(1.))
+                .w_full()
+                .border_t_1()
+                .border_color(crate::theme::tokens(cx).border_soft)
+                .pt(px(crate::theme::SPACE_2));
             group = group.child(head);
             if open {
                 for row in &rows {
@@ -1347,32 +1450,37 @@ impl AppView {
             .and_then(Value::as_str)
             .and_then(|value| Uuid::parse_str(value).ok())
             == Some(id);
+        let t = crate::theme::tokens(cx);
         let mut line = div()
             .id(SharedString::from(format!("layer-{id}")))
             .h(px(ROW_HEIGHT))
+            .min_h(px(ROW_HEIGHT))
             .w_full()
             .flex()
             .items_center()
-            .gap_1()
-            .pr_1()
-            .rounded_sm()
-            .overflow_hidden()
-            .hover(|d| d.bg(chrome_color(0xf0f0f0, cx)));
+            .gap(px(1.))
+            .pr(px(crate::theme::SPACE_2))
+            .rounded(px(crate::theme::RADIUS_SM))
+            .overflow_hidden();
         if picked {
-            line = line.bg(rgb(0xdbeefe));
-        }
-        if !row.element.visible {
-            line = line.opacity(0.55);
+            line = line
+                .bg(t.selected)
+                .hover(move |d| d.bg(t.selected))
+                .active(move |d| d.bg(t.selected));
+        } else {
+            line = line
+                .hover(move |d| d.bg(t.surface_muted))
+                .active(move |d| d.bg(t.surface_sunken));
         }
         match hint {
             Some(DropAt::Before) => {
-                line = line.border_t_2().border_color(rgb(0x0d99ff));
+                line = line.border_t_2().border_color(t.accent);
             }
             Some(DropAt::After) => {
-                line = line.border_b_2().border_color(rgb(0x0d99ff));
+                line = line.border_b_2().border_color(t.accent);
             }
             Some(DropAt::Into) => {
-                line = line.border_1().border_color(rgb(0x0d99ff));
+                line = line.border_1().border_color(t.accent);
             }
             None => {}
         }
@@ -1382,14 +1490,18 @@ impl AppView {
                 div()
                     .id(SharedString::from(format!("layer-fold-{id}")))
                     .w(px(20.))
-                    .h(px(24.))
-                    .flex_shrink_0()
+                    .h(px(crate::theme::CONTROL_SM))
+                    .flex_none()
                     .flex()
                     .items_center()
                     .justify_center()
                     .cursor_pointer()
-                    .text_color(chrome_color(0x666666, cx))
-                    .child(if collapsed { "▸" } else { "▾" })
+                    .hover(move |d| d.text_color(t.text))
+                    .child(if collapsed {
+                        icon("chevron-right", 12., t.muted)
+                    } else {
+                        icon("chevron-down", 12., t.muted)
+                    })
                     .on_click(cx.listener(move |s, _, _, cx| {
                         if !s.collapsed_layers.remove(&id) {
                             s.collapsed_layers.insert(id);
@@ -1399,7 +1511,7 @@ impl AppView {
                     })),
             );
         } else {
-            line = line.child(div().w(px(20.)).flex_shrink_0());
+            line = line.child(div().w(px(20.)).flex_none());
         }
         if renaming {
             let key = "layer-rename-input";
@@ -1427,35 +1539,39 @@ impl AppView {
                 })
                 .detach();
             }
-            line = line.child(div().flex_1().min_w_0().child(Input::new(&state)));
+            line = line.child(div().flex_1().min_w_0().child(Input::new(&state).small()));
         } else {
             let name = row.element.name.clone().unwrap_or_default();
             let mut select = div()
                 .id(SharedString::from(format!("layer-select-{id}")))
                 .flex_1()
-                .min_w_0()
+                .min_w(px(0.))
+                .h(px(24.))
+                .min_h(px(24.))
                 .flex()
                 .items_center()
-                .gap_1()
+                .gap(px(crate::theme::SPACE_3))
+                .px(px(crate::theme::SPACE_2))
+                .rounded(px(crate::theme::RADIUS_SM))
                 .cursor_pointer()
-                .text_size(px(11.))
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .text_color(chrome_color(0x666666, cx))
-                        .child(if linked { "⧉" } else { kind_icon(&row.element.kind) }),
-                )
+                .text_size(px(crate::theme::TEXT_XS))
+                .child(if linked {
+                    icon("linked-copies", 12., t.muted)
+                } else {
+                    icon(kind_icon(&row.element.kind), 12., t.muted)
+                })
                 .child(
                     div()
                         .truncate()
-                        .text_color(chrome_color(
-                            if row.element.visible { 0x1e1e1e } else { 0x999999 },
-                            cx,
-                        ))
+                        .text_color(if name.trim().is_empty() {
+                            t.muted
+                        } else {
+                            t.text
+                        })
                         .child(label.clone()),
                 );
-            if name.trim().is_empty() {
-                select = select.text_color(chrome_color(0x666666, cx));
+            if !row.element.visible {
+                select = select.opacity(0.55);
             }
             line = line.child(
                 select
@@ -1494,14 +1610,14 @@ impl AppView {
         if has_behaviour {
             line = line.child(
                 div()
-                    .flex_shrink_0()
+                    .flex_none()
                     .w(px(18.))
                     .h(px(18.))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_color(crate::theme::tokens(cx).annotation)
-                    .child("</>"),
+                    .text_color(t.annotation)
+                    .child(icon("code", 12., t.annotation)),
             );
         }
         let locked = row.element.locked;
@@ -1512,7 +1628,7 @@ impl AppView {
         let eyes = if visible { 0. } else { 1. };
         line = line.child(self.row_toggle(
             format!("layer-lock-{id}"),
-            if locked { "▣" } else { "▢" },
+            if locked { "lock" } else { "unlock" }, 13.,
             locked,
             move |s, cx| {
                 let Some(hit) = s
@@ -1540,7 +1656,7 @@ impl AppView {
         ).opacity(locks).group_hover(group.clone(), |d| d.opacity(1.)));
         line = line.child(self.row_toggle(
             format!("layer-eye-{id}"),
-            if visible { "◉" } else { "◌" },
+            if visible { "eye" } else { "eye-off" }, 13.,
             !visible,
             move |s, cx| {
                 let Some(hit) = s
@@ -1568,7 +1684,7 @@ impl AppView {
         ).opacity(eyes).group_hover(group.clone(), |d| d.opacity(1.)));
         line = line.child(self.row_toggle(
             format!("layer-delete-{id}"),
-            "×",
+            "trash", 13.,
             false,
             move |s, cx| {
                 s.execute(
@@ -1601,7 +1717,9 @@ impl AppView {
         };
         let can_contain = row.element.kind.holds_children();
         let model = row.clone();
-        let row_box = div().pl(px((row.depth * 12) as f32)).w_full();
+        let row_box = div()
+            .pl(px((row.depth * 12) as f32))
+            .w_full();
         if movable {
             line = line
                 .cursor(CursorStyle::OpenHand)
@@ -1660,29 +1778,35 @@ impl AppView {
             let id = request.id;
             let picked = self.selected_items.contains(&CanvasItem::Request(id));
             let label = request_label(&request);
+            let t = crate::theme::tokens(cx);
             let mut row = div()
                 .id(SharedString::from(format!("request-{id}")))
                 .flex()
                 .items_center()
-                .gap_1()
-                .h(px(26.))
-                .rounded_sm()
-                .cursor_pointer()
-                .hover(|d| d.bg(chrome_color(0xf0f0f0, cx)));
+                .gap(px(1.))
+                .h(px(crate::theme::CONTROL_MD))
+                .min_h(px(crate::theme::CONTROL_MD))
+                .rounded(px(crate::theme::RADIUS_SM));
             if picked {
-                row = row.bg(rgb(0xdbeefe));
+                row = row.bg(t.selected);
             }
             body = body.child(
                 row.child(
                     div()
                         .id(SharedString::from(format!("request-row-{id}")))
                         .flex_1()
-                        .min_w_0()
+                        .min_w(px(0.))
+                        .h(px(crate::theme::CONTROL_MD))
                         .flex()
                         .items_center()
-                        .gap_1()
-                        .text_xs()
-                        .child("T")
+                        .gap(px(crate::theme::SPACE_3))
+                        .px(px(crate::theme::SPACE_3))
+                        .text_size(px(crate::theme::TEXT_SM))
+                        .when(picked, |d| {
+                            d.bg(t.selected).border_color(t.accent)
+                        })
+                        .when(!picked, move |d| d.hover(move |d| d.bg(t.surface_muted)))
+                        .child(icon("text", 12., t.muted))
                         .child(div().truncate().child(label))
                         .on_click(cx.listener(move |s, _, w, cx| {
                             s.flush_properties(cx);
@@ -1693,7 +1817,7 @@ impl AppView {
                 )
                 .child(self.row_toggle(
                     format!("delete-request-{id}"),
-                    "×",
+                    "trash", 13.,
                     false,
                     move |s, cx| {
                         s.execute(
@@ -1713,7 +1837,14 @@ impl AppView {
                 )),
             );
         }
-        let mut section = div().flex().flex_col().gap_1().w_full().pt_2();
+        let mut section = div()
+            .flex()
+            .flex_col()
+            .gap(px(1.))
+            .w_full()
+            .pt(px(crate::theme::SPACE_2))
+            .border_t_1()
+            .border_color(crate::theme::tokens(cx).border_soft);
         section = section.child(self.layer_section_header("requests", "Requests", None, cx));
         if open {
             section = section.child(body);
@@ -1748,32 +1879,38 @@ impl AppView {
         for item in items {
             let id = item.id;
             let label = reference_label(&item);
-            let icon = reference_icon(&item);
+            let icon_name = reference_icon(&item);
             let picked = self.reference == Some(id)
                 || self.selected_items.contains(&CanvasItem::Reference(id));
+            let t = crate::theme::tokens(cx);
             let mut row = div()
                 .id(SharedString::from(format!("reference-{id}")))
                 .flex()
                 .items_center()
-                .gap_1()
-                .h(px(26.))
-                .rounded_sm()
-                .text_xs()
-                .cursor_pointer()
-                .hover(|d| d.bg(chrome_color(0xf0f0f0, cx)));
+                .gap(px(1.))
+                .h(px(crate::theme::CONTROL_MD))
+                .min_h(px(crate::theme::CONTROL_MD))
+                .rounded(px(crate::theme::RADIUS_SM))
+                .text_size(px(crate::theme::TEXT_SM));
             if picked {
-                row = row.bg(rgb(0xdbeefe));
+                row = row.bg(t.selected);
             }
             body = body.child(
                 row.child(
                     div()
                         .id(SharedString::from(format!("reference-row-{id}")))
                         .flex_1()
-                        .min_w_0()
+                        .min_w(px(0.))
+                        .h(px(crate::theme::CONTROL_MD))
                         .flex()
                         .items_center()
-                        .gap_1()
-                        .child(icon)
+                        .gap(px(crate::theme::SPACE_3))
+                        .px(px(crate::theme::SPACE_3))
+                        .when(picked, |d| {
+                            d.bg(t.selected).border_color(t.accent)
+                        })
+                        .when(!picked, move |d| d.hover(move |d| d.bg(t.surface_muted)))
+                        .child(icon(icon_name, 12., t.muted))
                         .child(div().truncate().child(label))
                         .on_click(cx.listener(move |s, _, w, cx| {
                             s.flush_properties(cx);
@@ -1784,7 +1921,7 @@ impl AppView {
                 )
                 .child(self.row_toggle(
                     format!("delete-reference-{id}"),
-                    "×",
+                    "trash", 13.,
                     false,
                     move |s, cx| {
                         s.execute(
@@ -1804,7 +1941,14 @@ impl AppView {
                 )),
             );
         }
-        let mut section = div().flex().flex_col().gap_1().w_full().pt_2();
+        let mut section = div()
+            .flex()
+            .flex_col()
+            .gap(px(1.))
+            .w_full()
+            .pt(px(crate::theme::SPACE_2))
+            .border_t_1()
+            .border_color(crate::theme::tokens(cx).border_soft);
         section = section.child(self.layer_section_header("reference", "Reference", None, cx));
         if open {
             section = section.child(body);
@@ -1832,25 +1976,29 @@ impl AppView {
         for definition in linked {
             let id = definition.id;
             let name = definition.name.clone();
+            let t = crate::theme::tokens(cx);
             body = body.child(
                 div()
                     .id(SharedString::from(format!("linked-{id}")))
                     .flex()
                     .items_center()
-                    .gap_1()
-                    .h(px(26.))
-                    .rounded_sm()
-                    .text_xs()
+                    .gap(px(1.))
+                    .h(px(crate::theme::CONTROL_MD))
+                    .min_h(px(crate::theme::CONTROL_MD))
+                    .rounded(px(crate::theme::RADIUS_SM))
+                    .text_size(px(crate::theme::TEXT_SM))
                     .child(
                         div()
                             .id(SharedString::from(format!("linked-row-{id}")))
                             .flex_1()
-                            .min_w_0()
+                            .min_w(px(0.))
+                            .h(px(crate::theme::CONTROL_MD))
                             .flex()
                             .items_center()
-                            .gap_1()
+                            .gap(px(crate::theme::SPACE_3))
+                            .px(px(crate::theme::SPACE_3))
                             .cursor_pointer()
-                            .child("⧉")
+                            .child(icon("linked-copies", 12., t.muted))
                             .child(div().truncate().child(name))
                             .on_click(cx.listener(move |s, _, _, cx| {
                                 s.cache.insert("linked-selection".into(), json!(id));
@@ -1859,7 +2007,7 @@ impl AppView {
                     )
                     .child(self.row_toggle(
                         format!("delete-linked-{id}"),
-                        "×",
+                        "trash", 13.,
                         false,
                         move |s, cx| {
                             s.execute(Command::RemoveLinkedDefinition { id }, cx);
@@ -1868,7 +2016,14 @@ impl AppView {
                     )),
             );
         }
-        let mut section = div().flex().flex_col().gap_1().w_full().pt_2();
+        let mut section = div()
+            .flex()
+            .flex_col()
+            .gap(px(1.))
+            .w_full()
+            .pt(px(crate::theme::SPACE_2))
+            .border_t_1()
+            .border_color(crate::theme::tokens(cx).border_soft);
         section = section.child(self.layer_section_header("linked", "Linked", None, cx));
         if open {
             section = section.child(body);
@@ -1892,29 +2047,35 @@ impl AppView {
         for (id, label) in pointers {
             let picked = self.pointer == Some(id)
                 || self.selected_items.contains(&CanvasItem::Pointer(id));
+            let t = crate::theme::tokens(cx);
             let mut row = div()
                 .id(SharedString::from(format!("pointer-{id}")))
                 .flex()
                 .items_center()
-                .gap_1()
-                .h(px(26.))
-                .rounded_sm()
-                .text_xs()
-                .cursor_pointer()
-                .hover(|d| d.bg(chrome_color(0xf0f0f0, cx)));
+                .gap(px(1.))
+                .h(px(crate::theme::CONTROL_MD))
+                .min_h(px(crate::theme::CONTROL_MD))
+                .rounded(px(crate::theme::RADIUS_SM))
+                .text_size(px(crate::theme::TEXT_SM));
             if picked {
-                row = row.bg(rgb(0xdbeefe));
+                row = row.bg(t.selected);
             }
             body = body.child(
                 row.child(
                     div()
                         .id(SharedString::from(format!("pointer-row-{id}")))
                         .flex_1()
-                        .min_w_0()
+                        .min_w(px(0.))
+                        .h(px(crate::theme::CONTROL_MD))
                         .flex()
                         .items_center()
-                        .gap_1()
-                        .child("↗")
+                        .gap(px(crate::theme::SPACE_3))
+                        .px(px(crate::theme::SPACE_3))
+                        .when(picked, |d| {
+                            d.bg(t.selected).border_color(t.accent)
+                        })
+                        .when(!picked, move |d| d.hover(move |d| d.bg(t.surface_muted)))
+                        .child(icon("arrow-right", 12., t.muted))
                         .child(div().truncate().child(label))
                         .on_click(cx.listener(move |s, _, w, cx| {
                             s.flush_properties(cx);
@@ -1925,7 +2086,7 @@ impl AppView {
                 )
                 .child(self.row_toggle(
                     format!("delete-pointer-{id}"),
-                    "×",
+                    "trash", 13.,
                     false,
                     move |s, cx| {
                         s.execute(
@@ -1945,7 +2106,14 @@ impl AppView {
                 )),
             );
         }
-        let mut section = div().flex().flex_col().gap_1().w_full().pt_2();
+        let mut section = div()
+            .flex()
+            .flex_col()
+            .gap(px(1.))
+            .w_full()
+            .pt(px(crate::theme::SPACE_2))
+            .border_t_1()
+            .border_color(crate::theme::tokens(cx).border_soft);
         section = section.child(self.layer_section_header("pointers", "Pointers", None, cx));
         if open {
             section = section.child(body);
@@ -1989,11 +2157,11 @@ impl AppView {
             .left(px(x))
             .top(px(y))
             .w(px(MENU_WIDTH))
-            .py_1()
-            .rounded_md()
-            .bg(chrome_color(0xffffff, cx))
+            .py(px(crate::theme::SPACE_1))
+            .rounded(px(crate::theme::RADIUS_MD))
+            .bg(crate::theme::tokens(cx).surface_raised)
             .border_1()
-            .border_color(chrome_color(0xd4d4d4, cx))
+            .border_color(crate::theme::tokens(cx).border)
             .shadow_lg()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
         for action in [
@@ -2018,24 +2186,24 @@ impl AppView {
                 .flex()
                 .items_center()
                 .gap_2()
-                .text_size(px(12.))
+                .text_size(px(crate::theme::TEXT_SM))
                 .child(div().flex_1().truncate().child(label))
                 .child(
                     div()
-                        .text_xs()
-                        .text_color(chrome_color(0x666666, cx))
+                        .text_size(px(crate::theme::TEXT_XS))
+                        .text_color(crate::theme::tokens(cx).muted)
                         .child(shortcut),
                 );
             if enabled {
                 row = row
                     .cursor_pointer()
-                    .hover(|d| d.bg(chrome_color(0xf0f0f0, cx)))
+                    .hover(move |d| d.bg(crate::theme::tokens(cx).surface_muted))
                     .on_click(cx.listener(move |s, _, w, cx| {
                         s.cache.remove("layer-menu");
                         s.perform(action, "", w, cx);
                     }));
             } else {
-                row = row.text_color(chrome_color(0x999999, cx));
+                row = row.text_color(crate::theme::tokens(cx).faint);
             }
             panel = panel.child(row);
         }
