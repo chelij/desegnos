@@ -842,6 +842,7 @@ impl AppView {
                 self.asset_thumbnails.clear();
                 self.asset_loading = 0;
                 self.inline_text = None;
+                self.text_draft = None;
                 self.request_draft = None;
                 self.width_preview = None;
                 self.width_slider = None;
@@ -868,6 +869,7 @@ impl AppView {
                 self.fields.reset_prefix("property");
                 self.property_fields.clear();
                 for prefix in [
+                    "canvas-text:",
                     "request-",
                     "boundary-",
                     "layout-",

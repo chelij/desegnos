@@ -85,6 +85,20 @@ struct RequestDraft {
     targets: Vec<desegnos_core::RequestTarget>,
     area: Option<desegnos_core::RequestArea>,
 }
+/// Text typed on the canvas; it becomes a layer, sized to its text, when committed.
+#[derive(Clone)]
+struct TextDraft {
+    page: Uuid,
+    size: Uuid,
+    /// The boundary's origin, so the draft's world box becomes element-local on commit.
+    origin: (f64, f64),
+    /// The click point, or the dragged box, in world coordinates.
+    rect: Rect,
+    /// A click hugs its text horizontally; a dragged box keeps the width it was drawn at.
+    hugs: bool,
+    /// The Input holding the typed text.
+    field: String,
+}
 struct Pending {
     command: String,
     args: Value,
@@ -244,6 +258,7 @@ pub struct AppView {
     asset_thumbnails: BTreeMap<Uuid, Option<Arc<Image>>>,
     asset_loading: usize,
     inline_text: Option<(Uuid, Uuid, Uuid)>,
+    text_draft: Option<TextDraft>,
     request_draft: Option<RequestDraft>,
     width_preview: Option<(Uuid, Uuid, u32)>,
     width_slider: Option<responsive::WidthSlider>,
@@ -351,6 +366,7 @@ impl AppView {
             asset_thumbnails: BTreeMap::new(),
             asset_loading: 0,
             inline_text: None,
+            text_draft: None,
             request_draft: None,
             width_preview: None,
             width_slider: None,
@@ -1413,6 +1429,9 @@ impl Render for AppView {
             );
         }
         if let Some(editor) = self.inline_text_editor(window, cx) {
+            canvas = canvas.child(editor);
+        }
+        if let Some(editor) = self.text_draft_editor(window, cx) {
             canvas = canvas.child(editor);
         }
         if let Some((left, top, width, height)) = self.zoom_rect() {
