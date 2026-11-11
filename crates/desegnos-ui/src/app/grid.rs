@@ -1,5 +1,119 @@
 use super::*;
+use crate::{icons::icon, widgets::ChoiceOption};
 use desegnos_core::{GridSettings, GridUnit};
+use gpui_component::{
+    input::{Input, InputState},
+    select::{Select, SelectEvent},
+};
+
+/// The spacing range each unit allows, as the dialog form's `min` and `max` are.
+fn spacing_bounds(unit: GridUnit) -> (f64, f64) {
+    match unit {
+        GridUnit::Pixels => (
+            desegnos_core::limits::GRID_PIXEL_MIN,
+            desegnos_core::limits::GRID_PIXEL_MAX,
+        ),
+        GridUnit::Percent => (
+            desegnos_core::limits::GRID_PERCENT_MIN,
+            desegnos_core::limits::GRID_PERCENT_MAX,
+        ),
+    }
+}
+
+/// `input[type="number"]` in a dialog: the field plus its stepper on the trailing edge.
+fn number_field(
+    id: &'static str,
+    state: &Entity<InputState>,
+    unit: GridUnit,
+    cx: &App,
+) -> Stateful<Div> {
+    let t = crate::theme::tokens(cx);
+    div()
+        .id(id)
+        .h(px(crate::theme::CONTROL_MD))
+        .min_h(px(crate::theme::CONTROL_MD))
+        .w_full()
+        .min_w(px(0.))
+        .flex()
+        .items_center()
+        .pl(px(crate::theme::SPACE_4))
+        .pr(px(crate::theme::SPACE_1))
+        .rounded(px(crate::theme::RADIUS_SM))
+        .border_1()
+        .border_color(t.border)
+        .bg(t.surface_raised)
+        .hover(move |d| d.border_color(t.text))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .child(Input::new(state).appearance(false).h(px(crate::theme::CONTROL_SM - 2.))),
+        )
+        .child(
+            div()
+                .flex_none()
+                .flex()
+                .flex_col()
+                .gap(px(1.))
+                .child(step_button(
+                    "grid-spacing-step-up",
+                    true,
+                    state,
+                    unit,
+                    cx,
+                ))
+                .child(step_button(
+                    "grid-spacing-step-down",
+                    false,
+                    state,
+                    unit,
+                    cx,
+                )),
+        )
+}
+
+/// One half of a number input's stepper: a small arrow that nudges the value by one step.
+fn step_button(
+    id: &'static str,
+    up: bool,
+    state: &Entity<InputState>,
+    unit: GridUnit,
+    cx: &App,
+) -> Stateful<Div> {
+    let t = crate::theme::tokens(cx);
+    let arrow = icon("chevron-down", 8., t.muted);
+    let state = state.clone();
+    div()
+        .id(id)
+        .w(px(16.))
+        .h(px(11.))
+        .min_h(px(11.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(crate::theme::RADIUS_XS))
+        .cursor_pointer()
+        .hover(move |d| d.bg(t.surface_muted))
+        .child(if up {
+            arrow
+                .with_transformation(Transformation::rotate(radians(std::f32::consts::PI)))
+                .into_any_element()
+        } else {
+            arrow.into_any_element()
+        })
+        .on_click(move |_, window, cx| {
+            let (min, max) = spacing_bounds(unit);
+            state.update(cx, |input, cx| {
+                let text = input.value().trim().to_owned();
+                let current = text.parse::<f64>().unwrap_or(min);
+                let next = (if up { current + 1. } else { current - 1. }).clamp(min, max);
+                let next = super::property_fields::shown_number(next);
+                if next != text {
+                    input.set_value(next, window, cx);
+                }
+            });
+        })
+}
 
 impl AppView {
     pub(super) fn grid_axes(&self, size: Option<Uuid>) -> (f64, f64, f64, f64) {
@@ -52,65 +166,62 @@ impl AppView {
             window,
             cx,
         );
-        let mut units = div()
-            .flex()
-            .gap(px(1.))
-            .p(px(1.))
-            .rounded(px(crate::theme::RADIUS_SM))
-            .border_1()
-            .border_color(t.border)
-            .bg(t.control_track);
-        for (unit, label) in [
-            (GridUnit::Pixels, "Pixels"),
-            (GridUnit::Percent, "Percent"),
-        ] {
-            let selected = settings.unit == unit;
-            let cell = div()
-                .id(SharedString::from(format!("grid-unit-{unit:?}")))
-                .flex_1()
-                .h(px(crate::theme::CONTROL_MD - 4.))
-                .min_h(px(crate::theme::CONTROL_MD - 4.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(crate::theme::RADIUS_SM))
-                .border_1()
-                .border_color(if selected { t.border } else { rgba(0x00000000) })
-                .bg(if selected {
-                    t.surface_raised
+        let (unit_state, fresh) = self.fields.labelled_choice(
+            "grid-unit",
+            vec![
+                ChoiceOption {
+                    label: "Pixels".into(),
+                    value: "pixels".into(),
+                },
+                ChoiceOption {
+                    label: "Percent".into(),
+                    value: "percent".into(),
+                },
+            ],
+            match settings.unit {
+                GridUnit::Pixels => "pixels",
+                GridUnit::Percent => "percent",
+            },
+            window,
+            cx,
+        );
+        if fresh {
+            cx.subscribe_in(&unit_state, window, move |s, _, event, _, cx| {
+                let SelectEvent::Confirm(Some(value)) = event else {
+                    return;
+                };
+                let unit = if value == "percent" {
+                    GridUnit::Percent
                 } else {
-                    rgba(0x00000000)
-                })
-                .text_size(px(crate::theme::TEXT_SM))
-                .font_weight(if selected {
-                    crate::theme::WEIGHT_SEMIBOLD
-                } else {
-                    crate::theme::WEIGHT_MEDIUM
-                })
-                .text_color(if selected { t.accent_ink } else { t.muted })
-                .whitespace_nowrap()
-                .cursor_pointer()
-                .hover(move |d| d.text_color(t.text))
-                .child(label)
-                .on_click(cx.listener(move |s, _, _, cx| {
-                    let Ok(spacing) = s.fields.value("grid-spacing", cx).parse::<f64>() else {
-                        s.error = Some("Enter valid grid spacing.".into());
-                        cx.notify();
-                        return;
-                    };
-                    s.execute(
-                        Command::SetGridSettings {
-                            settings: GridSettings {
-                                spacing,
-                                unit,
-                                ..settings
-                            },
+                    GridUnit::Pixels
+                };
+                let Ok(spacing) = s.fields.value("grid-spacing", cx).parse::<f64>() else {
+                    s.error = Some("Enter valid grid spacing.".into());
+                    cx.notify();
+                    return;
+                };
+                s.execute(
+                    Command::SetGridSettings {
+                        settings: GridSettings {
+                            spacing,
+                            unit,
+                            ..settings
                         },
-                        cx,
-                    );
-                }));
-            units = units.child(cell);
+                    },
+                    cx,
+                );
+            })
+            .detach();
         }
+        let unit_select = Select::new(&unit_state)
+            .small()
+            .w_full()
+            .h(px(crate::theme::CONTROL_MD))
+            .min_h(px(crate::theme::CONTROL_MD))
+            .rounded(px(crate::theme::RADIUS_SM))
+            .border_color(t.border)
+            .bg(t.surface_raised)
+            .text_size(px(crate::theme::TEXT_SM));
         content = content.child(
             div()
                 .w_full()
@@ -124,14 +235,19 @@ impl AppView {
                         .child(crate::ui::labeled(
                             "grid-spacing-label",
                             "Grid spacing",
-                            crate::ui::field("grid-spacing-input", &spacing, cx),
+                            number_field(
+                                "grid-spacing-input",
+                                &spacing,
+                                settings.unit,
+                                cx,
+                            ),
                         )),
                 )
                 .child(
                     div()
                         .flex_1()
                         .min_w(px(0.))
-                        .child(crate::ui::labeled("grid-unit-label", "Unit", units)),
+                        .child(crate::ui::labeled("grid-unit-label", "Unit", unit_select)),
                 ),
         );
         content = content.child(
