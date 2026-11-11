@@ -184,11 +184,28 @@ impl AppView {
                 self.selected = None;
                 self.additional.clear();
                 self.selected_items.clear();
+                // The grid frames the request area, as the reference request tool does.
+                let size = boundary.as_ref().map(|(_, size)| size.id);
+                let (start_x, start_y) = self.snap_point((rect.x, rect.y), size);
+                let (end_x, end_y) =
+                    self.snap_point((rect.x + rect.width, rect.y + rect.height), size);
+                let rect = Rect {
+                    x: start_x,
+                    y: start_y,
+                    width: (end_x - start_x).max(1.),
+                    height: (end_y - start_y).max(1.),
+                };
+                let points = drag
+                    .points
+                    .iter()
+                    .map(|point| {
+                        let (x, y) = self.snap_point((point.x, point.y), size);
+                        desegnos_core::RequestPoint { x, y }
+                    })
+                    .collect::<Vec<_>>();
                 let shape = match self.request_shape {
                     "ellipse" => RequestShape::Ellipse { rect },
-                    "freehand" if drag.points.len() >= 3 => RequestShape::Freehand {
-                        points: drag.points.clone(),
-                    },
+                    "freehand" if points.len() >= 3 => RequestShape::Freehand { points },
                     _ => RequestShape::Rect { rect },
                 };
                 self.begin_request_area(shape, cx);

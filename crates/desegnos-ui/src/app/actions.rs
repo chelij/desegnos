@@ -122,6 +122,15 @@ impl AppView {
                 cx.notify();
                 return;
             }
+            if self.context_menu.take().is_some() {
+                cx.notify();
+                return;
+            }
+            if self.layer_field.take().is_some() {
+                window.focus(&self.focus);
+                cx.notify();
+                return;
+            }
             if self.inline_text.take().is_some() {
                 window.focus(&self.focus);
                 cx.notify();
@@ -431,7 +440,11 @@ impl AppView {
             "selectChild" => {
                 if let Some(hit) = self.hit() {
                     if hit.element.kind == ElementKind::Text {
-                        self.focus_text = true;
+                        // Enter starts editing the layer in place on the canvas.
+                        let target = (hit.page, hit.element.id, hit.size);
+                        self.inline_text = Some(target);
+                        self.fields
+                            .reset_prefix(&format!("inline-text:{}:", target.1));
                     } else if let Some(child) = hit.element.children.first() {
                         self.selected = Some((hit.page, child.id, hit.size));
                         self.additional.clear();
