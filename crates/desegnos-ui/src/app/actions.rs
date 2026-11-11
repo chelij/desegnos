@@ -1,11 +1,22 @@
 use super::*;
 use std::sync::OnceLock;
 
-fn keymap() -> &'static Vec<Value> {
+pub(super) fn keymap() -> &'static Vec<Value> {
     static MAP: OnceLock<Vec<Value>> = OnceLock::new();
     MAP.get_or_init(|| {
         serde_json::from_str(include_str!("../../assets/keymap.json")).expect("bundled keymap")
     })
+}
+pub(super) fn shortcut_label(action: &str) -> String {
+    keymap()
+        .iter()
+        .find(|binding| binding["action"] == action)
+        .and_then(|binding| binding["display"].as_str())
+        .unwrap_or_default()
+        .to_owned()
+}
+fn binding_for(action: &str) -> Option<&'static Value> {
+    keymap().iter().find(|binding| binding["action"] == action)
 }
 fn normalized(key: &str) -> String {
     match key.to_ascii_lowercase().as_str() {
@@ -60,6 +71,41 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         let key = event.keystroke.key.as_str();
+        if self.panel == Some("palette") {
+            let handled = match key {
+                "escape" => {
+                    self.panel = None;
+                    window.focus(&self.focus);
+                    true
+                }
+                "arrowdown" => {
+                    self.palette_move(1, cx);
+                    true
+                }
+                "arrowup" => {
+                    self.palette_move(-1, cx);
+                    true
+                }
+                "home" => {
+                    self.palette_edge(true, cx);
+                    true
+                }
+                "end" => {
+                    self.palette_edge(false, cx);
+                    true
+                }
+                "enter" => {
+                    self.palette_run_active(window, cx);
+                    true
+                }
+                _ => false,
+            };
+            if handled {
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+        }
         if key == "enter" && !self.polygon_points.is_empty() {
             self.finish_polygon(cx);
             return;
@@ -103,8 +149,10 @@ impl AppView {
                 self.panel = None;
             } else if self.play.is_some() {
                 self.toggle_play(window, cx);
-            } else if self.web.is_some() {
+            } else if self.preview_open() {
                 self.preview(window, cx);
+            } else if let Some(id) = self.cancellable_generation() {
+                self.invoke("cancel_generation", json!({"jobId":id}), cx);
             } else {
                 self.drag = None;
                 self.selected = None;
@@ -222,6 +270,86 @@ impl AppView {
         }
     }
 
+    fn cancellable_generation(&self) -> Option<Value> {
+        if let Some(id) = self.pending.iter().find_map(|p| {
+            matches!(p.command.as_str(), "start_generation" | "retry_generation")
+                .then(|| p.args["jobId"].clone())
+                .filter(|id| id.is_string())
+        }) {
+            return Some(id);
+        }
+        let job = self.cache.get("generation")?;
+        matches!(job["status"].as_str(), Some("generating" | "applying" | "ready"))
+            .then(|| job["jobId"].clone())
+            .filter(|id| id.is_string())
+    }
+    pub(super) fn can_action(&self, action: &str) -> bool {
+        if self.home || self.workspace["project"].is_null() {
+            if binding_for(action).is_none_or(|binding| binding["withoutProject"] != true) {
+                return false;
+            }
+        }
+        match action {
+            "undo" => self.workspace["canUndo"] == true && !self.native_busy,
+            "redo" => self.workspace["canRedo"] == true && !self.native_busy,
+            "recoverUnsaved" => !self.recoveries().is_empty(),
+            "checkUpdates" => !self.pending.iter().any(|p| p.command == "check_for_updates"),
+            "group" | "stack" => self.selection().len() >= 2,
+            "ungroup" => self.selection().len() == 1,
+            "distributeHorizontal" | "distributeVertical" => self.selection().len() >= 3,
+            "bold" | "italic" => self
+                .hit()
+                .is_some_and(|hit| hit.element.kind == ElementKind::Text),
+            "requestFromShape" => !self.selection().is_empty(),
+            "selectChild" => self
+                .hit()
+                .is_some_and(|hit| !hit.element.children.is_empty()),
+            "paste" | "pasteChoice" | "pasteStyle" | "copyStyle" | "paintFormat" | "duplicate"
+            | "delete" | "forward" | "backward" | "front" | "back" | "alignLeft"
+            | "alignCentre" | "alignRight" | "alignTop" | "alignMiddle" | "alignBottom"
+            | "flipHorizontal" | "flipVertical" | "toggleHidden" | "toggleLocked"
+            | "copy" | "cut" | "link" | "unlink" | "renameLayer" | "fontSizeUp"
+            | "fontSizeDown" => !self.selection().is_empty(),
+            action if action.starts_with("opacity") => !self.selection().is_empty(),
+            _ => true,
+        }
+    }
+    pub(super) fn disabled_reason(&self, action: &str) -> String {
+        if self.home || self.workspace["project"].is_null() {
+            return if self.workspace["project"].is_object() {
+                "Return to the canvas to use this command.".into()
+            } else {
+                "Open a project to use this command.".into()
+            };
+        }
+        match action {
+            "undo" | "redo" => format!("No changes to {action}."),
+            "checkUpdates" => "An update check is already running.".into(),
+            "recoverUnsaved" => "No recovered projects are available.".into(),
+            "group" => "Select at least two layers in the same boundary.".into(),
+            "stack" => "Select layers in the same boundary.".into(),
+            "ungroup" => "Select one group.".into(),
+            "requestFromShape" => "Select one layer.".into(),
+            "distributeHorizontal" | "distributeVertical" => {
+                "Select at least three layers.".into()
+            }
+            "selectChild" => "Select a layer with children.".into(),
+            "bold" | "italic" => "Edit text to change its formatting.".into(),
+            "fontSizeUp" | "fontSizeDown" => {
+                "Select a text layer without editing its text.".into()
+            }
+            "paste" | "pasteChoice" => {
+                "Copy layers and choose a boundary to paste into.".into()
+            }
+            _ => "Select layers or a boundary that supports this command.".into(),
+        }
+    }
+    pub(super) fn recoveries(&self) -> Vec<Value> {
+        self.workspace["recoveries"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+    }
     pub(super) fn perform(
         &mut self,
         action: &str,
@@ -374,6 +502,7 @@ impl AppView {
             }
             "commandPalette" => {
                 self.fields.reset("command-search");
+                self.palette_active = None;
                 self.show_panel("palette", cx);
             }
             "help" => self.show_panel("help", cx),

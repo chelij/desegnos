@@ -114,6 +114,8 @@ impl AppView {
         {
             self.job_started.insert(id, Instant::now());
         }
+        let preview = (command == "prepare_export" && args["preview"] == true)
+            .then_some(self.preview_epoch);
         let reply = self.backend.request(command, args.clone());
         self.pending.push(Pending {
             command: command.into(),
@@ -129,6 +131,7 @@ impl AppView {
             .then(|| self.session.project().id),
             started: Instant::now(),
             args,
+            preview,
             reply,
         });
         cx.notify();
@@ -218,18 +221,39 @@ impl AppView {
                         pending.args,
                         pending.project,
                         pending.started,
+                        pending.preview,
                         value,
                     ));
                 }
                 Err(TryRecvError::Empty) => index += 1,
                 Err(TryRecvError::Disconnected) => {
                     let p = self.pending.remove(index);
-                    complete.push((p.command,p.args,p.project,p.started,Err(json!({"message":"The native operation stopped before returning a result. Your work is kept for recovery."}))));
+                    complete.push((
+                        p.command,
+                        p.args,
+                        p.project,
+                        p.started,
+                        p.preview,
+                        Err(json!({"message":"The native operation stopped before returning a result. Your work is kept for recovery."})),
+                    ));
                 }
             }
         }
-        for (name, args, project, started, result) in complete {
+        for (name, args, project, started, preview, result) in complete {
             if project.is_some_and(|id| id != self.session.project().id) {
+                continue;
+            }
+            // A preview dismissed while its export was being prepared must not come back.
+            if preview.is_some_and(|epoch| epoch != self.preview_epoch) {
+                if let Ok(value) = &result
+                    && let Some(id) = value["jobId"].as_str()
+                {
+                    self.invoke("cancel_export", json!({"jobId": id}), cx);
+                }
+                if Self::ordered(&name) {
+                    self.native_busy = false;
+                    self.next_native(cx);
+                }
                 continue;
             }
             let elapsed = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
@@ -269,12 +293,30 @@ impl AppView {
                     {
                         self.cache.remove("playing-preview");
                     }
-                    self.error = Some(
-                        error["message"]
-                            .as_str()
-                            .map(str::to_owned)
-                            .unwrap_or_else(|| error.to_string()),
-                    );
+                    let message = error["message"]
+                        .as_str()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| error.to_string());
+                    self.error = Some(message.clone());
+                    self.error_kind = error["kind"]
+                        .as_str()
+                        .map(|kind| (message.clone(), kind.to_owned()));
+                    if matches!(name.as_str(), "open_in_browser" | "open_preview_link")
+                        && let Some(url) = error["url"].as_str()
+                    {
+                        self.open_failure = Some(OpenFailure {
+                            message: message.clone(),
+                            url: url.to_owned(),
+                        });
+                    }
+                    if name == "open_crash_report"
+                        && let Some(url) = error["url"].as_str()
+                    {
+                        self.crash_failure = Some(OpenFailure {
+                            message: message.clone(),
+                            url: url.to_owned(),
+                        });
+                    }
                     if name == "edit_project" {
                         self.history_group = 0;
                         self.redo_group = 0;
@@ -370,6 +412,7 @@ impl AppView {
                 self.invoke("get_ai_settings", json!({"refreshModels":false}), cx);
             }
         }
+        self.prune_notices(cx);
     }
     fn receive(&mut self, name: &str, args: Value, value: Value, cx: &mut Context<Self>) {
         if name == "install_update" {
@@ -377,6 +420,23 @@ impl AppView {
             self.allow_close = true;
             self.restart_updated_editor(cx);
             return;
+        }
+        if name == "copy_text" && self.cache.remove("copy-link").is_some() {
+            self.set_notice("Link copied.", false, cx);
+        }
+        if matches!(name, "undo_project" | "redo_project") {
+            self.set_notice(
+                if name == "undo_project" {
+                    "Change undone."
+                } else {
+                    "Change redone."
+                },
+                false,
+                cx,
+            );
+        }
+        if name == "edit_project" && args["command"]["type"] == "delete_items" {
+            self.set_notice("Deleted selection.", true, cx);
         }
         let previous_project = self.session.project().id;
         self.cache.insert(name.into(), value.clone());
@@ -585,11 +645,19 @@ impl AppView {
         if name == "autosave_project" {
             self.invoke("get_workspace", json!({}), cx);
         }
-        if name == "dismiss_crash_report" {
+        if name == "open_crash_report" {
+            self.crash_failure = None;
+            self.cache.insert("pending_crash_report".into(), Value::Null);
+        }
+        if matches!(name, "open_crash_report" | "dismiss_crash_report") {
             self.invoke("pending_crash_report", json!({}), cx);
         }
         if name == "close_project" {
             self.modal = None;
+            self.set_notice("Project closed.", false, cx);
+        }
+        if name == "switch_project" && value["project"].is_object() {
+            self.set_notice("Switched project.", false, cx);
         }
         if name == "recover_project" || name == "dismiss_recovery" {
             self.invoke("get_workspace", json!({}), cx);
@@ -642,6 +710,9 @@ impl AppView {
 
         if name == "switch_project" && self.cache.contains_key("close-after-save") {
             self.save(cx);
+        }
+        if value["status"] == "saved" {
+            self.set_notice("Project saved.", false, cx);
         }
         if value["status"] == "saved"
             && let Some(id) = self.cache.remove("close-after-save")
