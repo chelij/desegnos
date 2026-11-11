@@ -380,12 +380,15 @@ impl AppView {
                 MouseButton::Left,
                 cx.listener(|s, e: &MouseDownEvent, w, cx| s.play_click(e.position, w, cx)),
             );
-        for (image, r) in self.visible_tiles_in(Rect {
-            x: 0.,
-            y: 0.,
-            width: w,
-            height: h,
-        }) {
+        for (image, r) in self.visible_tiles_in(
+            Rect {
+                x: 0.,
+                y: 0.,
+                width: w,
+                height: h,
+            },
+            window,
+        ) {
             root = root.child(
                 img(image)
                     .absolute()
