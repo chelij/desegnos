@@ -12,7 +12,7 @@ export type AnalysisStatus = "analyzing"
   | "unknown"
   | "cancelled";
 
-export type AppSettingsView = { showStartPage: boolean, };
+export type AppSettingsView = { showStartPage: boolean, editorTheme?: EditorTheme, editorLayout?: EditorLayout, };
 
 export type Appearance = "light"
   | "dark";
@@ -32,6 +32,8 @@ export type BranchSummary = { name: string, head: number, current: boolean, prim
 export type Brief = { purpose: string, audience: string, brandName: string, tone: string, };
 
 export type CanvasFont = { id: string, bundled: boolean, fellBack: boolean, italic: boolean, };
+
+export type CanvasInsertion = { pageId: string, parentId: string | null, index: number, elements: Array<Element>, sizeId: string | null, };
 
 export type CanvasPlacement = { page_id: string, size_id: string, x: number, y: number, kind: BoundaryKind, };
 
@@ -107,6 +109,9 @@ picture_data_uri?: string | null, }
   | { "type": "insert_elements", page_id: string, parent_id?: string | null, index: number, elements: Array<Element>,
 picture_data_uri?: string | null,
 size_id?: string | null, }
+  | { "type": "paste_elements", page_id: string, parent_id?: string | null, index: number, elements: Array<Element>, pictures: { [key in string]: string }, size_id?: string | null, }
+  | { "type": "paste_canvas", insertions: Array<CanvasInsertion>, reference: Array<ReferenceItem>, requests: Array<PendingRequest>, pictures: { [key in string]: string }, }
+  | { "type": "transform_canvas", elements: Array<[string, Array<ElementPatch>]>, reference: Array<[string, Rect]>, }
   | { "type": "import_website", pages: Array<Page>, reference: Array<ReferenceItem>, pointers: Array<Pointer>, pictures: { [key in string]: string }, }
   | { "type": "update_elements", page_id: string, patches: Array<ElementPatch>, }
   | { "type": "link_elements", ids: Array<string>, source_id?: string | null, }
@@ -160,6 +165,12 @@ export type DesignCriticism = { elementId: string | null, message: string, sugge
 export type DesignException = { id: string, rule: string, reason: string, scope: Scope, acceptedAtRevision: number, };
 
 export type DossierTarget = { pageId: string, elementId: string, };
+
+export type EditorLayout = { dockWidth: number, propertiesHeight: number, propertiesCollapsed: boolean, layersCollapsed: boolean, };
+
+export type EditorTheme = "system"
+  | "light"
+  | "dark";
 
 export type Element = { id: string,
 name: string | null,

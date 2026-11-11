@@ -48,6 +48,8 @@ export type CommandName =
   | 'get_project_location'
   | 'get_app_settings'
   | 'set_show_start_page'
+  | 'set_editor_theme'
+  | 'set_editor_layout'
   | 'pick_project_location'
   | 'set_project_location'
   | 'forget_recent_project'

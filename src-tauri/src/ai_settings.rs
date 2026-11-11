@@ -1169,6 +1169,8 @@ pub async fn test_ai_access(
         .await
 }
 
+include!(concat!(env!("OUT_DIR"), "/gpui_rpc_ai_settings.rs"));
+
 #[cfg(test)]
 mod api_model_cache_tests {
     use super::*;

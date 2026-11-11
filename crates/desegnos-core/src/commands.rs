@@ -15,6 +15,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
 #[derive(ts_rs::TS, Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CanvasInsertion {
+    pub page_id: Uuid,
+    pub parent_id: Option<Uuid>,
+    pub index: usize,
+    pub elements: Vec<Element>,
+    pub size_id: Option<Uuid>,
+}
+
+#[derive(ts_rs::TS, Debug, Clone, Deserialize, Serialize)]
 #[ts(optional_fields = nullable)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Command {
@@ -262,6 +272,26 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         size_id: Option<Uuid>,
     },
+    /// Paste a tree and its embedded pictures atomically, including between projects.
+    PasteElements {
+        page_id: Uuid,
+        parent_id: Option<Uuid>,
+        index: usize,
+        elements: Vec<Element>,
+        pictures: BTreeMap<Uuid,String>,
+        size_id: Option<Uuid>,
+    },
+    /// Paste mixed canvas content and pictures in one validated, undoable edit.
+    PasteCanvas {
+        insertions: Vec<CanvasInsertion>,
+        reference: Vec<crate::ReferenceItem>,
+        requests: Vec<crate::PendingRequest>,
+        pictures: BTreeMap<Uuid, String>,
+    },
+    TransformCanvas {
+        elements: Vec<(Uuid, Vec<ElementPatch>)>,
+        reference: Vec<(Uuid, Rect)>,
+    },
     /// Add a rendered website as boundaries, reference notes, behaviour pointers and pictures
     /// in one undo step. The native importer has already turned pictures into data URIs.
     ImportWebsite {
@@ -507,6 +537,9 @@ impl Command {
             Self::AttachReferenceContext { .. } => "Attached reference",
             Self::DeletePage { .. } => "Removed a boundary",
             Self::InsertElements { .. } => "Added elements",
+            Self::PasteCanvas { .. } => "Pasted items",
+            Self::TransformCanvas { .. } => "Transformed items",
+            Self::PasteElements { .. } => "Pasted elements",
             Self::ImportWebsite { .. } => "Imported a website",
             Self::UpdateElements { .. } => "Changed elements",
             Self::LinkElements { .. } => "Linked elements",
@@ -974,6 +1007,41 @@ impl Project {
                 picture_data_uri,
                 size_id,
             )?,
+            Command::PasteElements { page_id, parent_id, index, elements, pictures, size_id } => {
+                next.store_pasted_pictures(pictures)?;
+                next.insert_elements(page_id, parent_id, index, elements, None, size_id)?;
+            }
+            Command::PasteCanvas { insertions, reference, requests, pictures } => {
+                ensure(
+                    !insertions.is_empty() || !reference.is_empty() || !requests.is_empty(),
+                    "Choose canvas items to paste.",
+                )?;
+                next.store_pasted_pictures(pictures)?;
+                for insertion in insertions {
+                    next.insert_elements(
+                        insertion.page_id, insertion.parent_id, insertion.index,
+                        insertion.elements, None, insertion.size_id,
+                    )?;
+                }
+                for item in reference {
+                    next.add_reference_item(item, None)?;
+                }
+                for request in requests {
+                    next.add_request(request)?;
+                }
+            }
+            Command::TransformCanvas { elements, reference } => {
+                ensure(
+                    !elements.is_empty() || !reference.is_empty(),
+                    "Select items to transform.",
+                )?;
+                for (page, patches) in elements {
+                    next.update_elements(page, patches)?;
+                }
+                for (id, rect) in reference {
+                    next.update_reference_item(id, Some(rect), None, None, None, None)?;
+                }
+            }
             Command::UpdateElements { page_id, patches } => {
                 next.update_elements(page_id, patches)?
             }

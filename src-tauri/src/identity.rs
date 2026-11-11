@@ -1543,6 +1543,8 @@ pub fn analyze_identity(
     })
 }
 
+include!(concat!(env!("OUT_DIR"), "/gpui_rpc_identity.rs"));
+
 #[cfg(test)]
 mod strict_schema_tests {
     use super::*;

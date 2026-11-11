@@ -4,10 +4,10 @@
   "type": "module",
   "license": "GPL-3.0-only",
   "scripts": {
-    "dev": "vite",
-    "build": "tsc --noEmit && vite build",
+    "dev": "node scripts/gpui.mjs",
+    "build": "node scripts/gpui.mjs build --release",
     "typecheck": "tsc --noEmit",
-    "desktop": "node scripts/run.mjs tauri",
+    "desktop": "node scripts/gpui.mjs",
     "generate:contract": "node scripts/generate-contract.mjs",
     "release:local": "node scripts/build-release.mjs",
     "test": "node scripts/run.mjs cargo test --workspace",
@@ -18,7 +18,11 @@
     "test:vault": "node scripts/test-vault.mjs",
     "test:editor": "node scripts/test-editor.mjs",
     "test:browser": "node scripts/test-editor.mjs --browser",
-    "test:smoke": "node tests/native/canvas-smoke.mjs"
+    "test:smoke": "node tests/native/canvas-smoke.mjs",
+    "prototype:gpui": "node scripts/gpui.mjs",
+    "gpui": "node scripts/gpui.mjs",
+    "dev:web": "vite",
+    "build:web": "tsc --noEmit && vite build"
   },
   "dependencies": {
     "@codemirror/commands": "6.11.1",

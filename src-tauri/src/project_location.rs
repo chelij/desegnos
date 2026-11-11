@@ -14,6 +14,8 @@ use tauri_plugin_dialog::DialogExt;
 struct Settings {
     default_project_location: Option<PathBuf>,
     show_start_page: Option<bool>,
+    editor_theme: Option<EditorTheme>,
+    editor_layout: Option<EditorLayout>,
 }
 
 #[derive(ts_rs::TS, Serialize)]
@@ -24,10 +26,52 @@ pub struct ProjectLocationView {
     customized: bool,
 }
 
+#[derive(ts_rs::TS, Clone, Copy, Default, Serialize, Deserialize, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub enum EditorTheme {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+#[derive(ts_rs::TS, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EditorLayout {
+    dock_width: f64,
+    properties_height: f64,
+    properties_collapsed: bool,
+    layers_collapsed: bool,
+}
+impl Default for EditorLayout {
+    fn default() -> Self {
+        Self {
+            dock_width: 264.,
+            properties_height: 504.,
+            properties_collapsed: false,
+            layers_collapsed: false,
+        }
+    }
+}
+
 #[derive(ts_rs::TS, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettingsView {
     show_start_page: bool,
+    #[ts(optional)]
+    editor_theme: Option<EditorTheme>,
+    #[ts(optional)]
+    editor_layout: Option<EditorLayout>,
+}
+
+impl From<Settings> for AppSettingsView {
+    fn from(settings: Settings) -> Self {
+        Self {
+            show_start_page: settings.show_start_page.unwrap_or(true),
+            editor_theme: Some(settings.editor_theme.unwrap_or_default()),
+            editor_layout: Some(settings.editor_layout.unwrap_or_default()),
+        }
+    }
 }
 
 pub fn default_from_documents(documents: &Path) -> PathBuf {
@@ -104,9 +148,7 @@ pub fn get_app_settings(
     crate::native_error::NativeErrorKind::Command.run(|| -> Result<AppSettingsView, String> {
         let state = state.locked();
         let settings = read_settings(state.directory())?;
-        Ok(AppSettingsView {
-            show_start_page: settings.show_start_page.unwrap_or(true),
-        })
+        Ok(settings.into())
     })
 }
 
@@ -117,12 +159,45 @@ pub fn set_show_start_page(
 ) -> Result<AppSettingsView, crate::native_error::NativeFailure> {
     crate::native_error::NativeErrorKind::Command.run(|| -> Result<AppSettingsView, String> {
         let state = state.locked();
-        update_settings(state.directory(), |settings| {
+        let settings = update_settings(state.directory(), |settings| {
             settings.show_start_page = Some(value);
         })?;
-        Ok(AppSettingsView {
-            show_start_page: value,
-        })
+        Ok(settings.into())
+    })
+}
+
+#[tauri::command]
+pub fn set_editor_theme(
+    state: State<'_, Mutex<crate::workspace::Workspace>>,
+    value: EditorTheme,
+) -> Result<AppSettingsView, crate::native_error::NativeFailure> {
+    crate::native_error::NativeErrorKind::Command.run(|| -> Result<AppSettingsView, String> {
+        let state = state.locked();
+        let settings = update_settings(state.directory(), |settings| {
+            settings.editor_theme = Some(value);
+        })?;
+        Ok(settings.into())
+    })
+}
+
+#[tauri::command]
+pub fn set_editor_layout(
+    state: State<'_, Mutex<crate::workspace::Workspace>>,
+    value: EditorLayout,
+) -> Result<AppSettingsView, crate::native_error::NativeFailure> {
+    crate::native_error::NativeErrorKind::Command.run(|| -> Result<AppSettingsView, String> {
+        if !value.dock_width.is_finite()
+            || !(200.0..=600.0).contains(&value.dock_width)
+            || !value.properties_height.is_finite()
+            || !(100.0..=800.0).contains(&value.properties_height)
+        {
+            return Err("Choose a valid editor panel size.".into());
+        }
+        let state = state.locked();
+        let settings = update_settings(state.directory(), |settings| {
+            settings.editor_layout = Some(value);
+        })?;
+        Ok(settings.into())
     })
 }
 
@@ -172,6 +247,8 @@ pub fn set_project_location(
     )
 }
 
+include!(concat!(env!("OUT_DIR"), "/gpui_rpc_project_location.rs"));
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -191,6 +268,8 @@ mod tests {
             serde_json::to_vec(&Settings {
                 default_project_location: Some(root.clone()),
                 show_start_page: None,
+                editor_theme: None,
+                editor_layout: None,
             })
             .unwrap(),
         )
@@ -211,6 +290,14 @@ mod tests {
             reread.default_project_location.is_none(),
             "the location stays unset"
         );
+        update_settings(&root, |settings| {
+            settings.editor_theme = Some(EditorTheme::Dark)
+        })
+        .unwrap();
+        update_settings(&root, |settings| settings.show_start_page = Some(false)).unwrap();
+        let reread = read_settings(&root).unwrap();
+        assert_eq!(reread.editor_theme, Some(EditorTheme::Dark));
+        assert_eq!(reread.show_start_page, Some(false));
         std::fs::write(&settings, b"broken").unwrap();
         assert!(read(&root, &default).is_err());
         assert_eq!(std::fs::read(&settings).unwrap(), b"broken");

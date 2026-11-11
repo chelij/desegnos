@@ -43,6 +43,11 @@ pub struct UpdateProgress {
 }
 
 fn install_supported(app: &tauri::AppHandle) -> bool {
+    // Windows installers exit the host and forward its command line on restart.
+    // Until that handoff can also retire the separate editor, use the release page.
+    if cfg!(windows) && std::env::args().any(|arg| arg == "--gpui-backend") {
+        return false;
+    }
     // Self-update is offered only for AppImage on Linux. Package-managed installs use the
     // release page instead of overwriting a binary owned by the package manager.
     #[cfg(target_os = "linux")]
@@ -53,6 +58,14 @@ fn install_supported(app: &tauri::AppHandle) -> bool {
     {
         let _ = app;
         cfg!(any(target_os = "macos", target_os = "windows"))
+    }
+}
+
+fn emit_progress(app: &tauri::AppHandle, progress: UpdateProgress) {
+    if std::env::args().any(|arg| arg == "--gpui-backend") {
+        let _ = app.emit(UPDATE_PROGRESS_EVENT, progress);
+    } else {
+        let _ = app.emit_to("editor", UPDATE_PROGRESS_EVENT, progress);
     }
 }
 
@@ -149,9 +162,8 @@ pub async fn install_update(
                         let percent = download_percent(downloaded, total);
                         if percent != previous {
                             previous = percent;
-                            let _ = app.emit_to(
-                                "editor",
-                                UPDATE_PROGRESS_EVENT,
+                            emit_progress(
+                                &app,
                                 UpdateProgress {
                                     percent,
                                     installing: false,
@@ -160,9 +172,8 @@ pub async fn install_update(
                         }
                     },
                     || {
-                        let _ = app.emit_to(
-                            "editor",
-                            UPDATE_PROGRESS_EVENT,
+                        emit_progress(
+                            &app,
                             UpdateProgress {
                                 percent: None,
                                 installing: true,
@@ -172,11 +183,17 @@ pub async fn install_update(
                 )
                 .await
                 .map_err(|_| INSTALL_FAILED)?;
+            if std::env::args().any(|arg| arg == "--gpui-backend") {
+                // GPUI closes this host before starting the normal editor entry point.
+                return Ok(());
+            }
             crate::shutdown::finish(&app);
             app.restart();
         })
         .await
 }
+
+include!(concat!(env!("OUT_DIR"), "/gpui_rpc_updates.rs"));
 
 #[cfg(test)]
 mod tests {

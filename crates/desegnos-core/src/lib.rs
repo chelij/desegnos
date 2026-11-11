@@ -37,7 +37,7 @@ mod website;
 mod website_import;
 
 pub use attachments::{AttachmentKind, RequestAttachment};
-pub use commands::Command;
+pub use commands::{CanvasInsertion, Command};
 pub use dossier::{
     DossierTarget, GenerationApplicationStatus, GenerationDossier, GenerationDossierContext,
 };
@@ -119,3 +119,5 @@ pub use generation_schema::{candidate_schema, result_schema};
 pub use element_edit::{ElementMove, ElementPatch, empty_element};
 
 pub use validation::digest;
+
+pub use render::{canvas_snapshot, canvas_snapshot_for_elements, reference_canvas_snapshot, CanvasSnapshot};

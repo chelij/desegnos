@@ -124,6 +124,8 @@ pub fn record_usage(
     })
 }
 
+include!(concat!(env!("OUT_DIR"), "/gpui_rpc_usage.rs"));
+
 #[cfg(test)]
 mod tests {
     use super::*;

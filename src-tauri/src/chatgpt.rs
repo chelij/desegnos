@@ -265,6 +265,8 @@ fn cancel_account(
     results.into_iter().collect()
 }
 
+include!(concat!(env!("OUT_DIR"), "/gpui_rpc_chatgpt.rs"));
+
 #[cfg(test)]
 mod tests {
     use super::*;

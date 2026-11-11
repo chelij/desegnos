@@ -25,6 +25,8 @@ fn write(app: &AppHandle, text: String) -> Result<(), String> {
         .map_err(|_| "This item could not be copied. Try again.".into())
 }
 
+include!(concat!(env!("OUT_DIR"), "/gpui_rpc_clipboard.rs"));
+
 #[cfg(test)]
 mod tests {
     use super::*;

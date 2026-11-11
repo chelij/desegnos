@@ -4,15 +4,18 @@ A source map for people and AI agents, reviewed against the files present on 202
 
 ## Architecture
 
-The Rust workspace has three libraries and the Tauri desktop application. Crates use the `desegnos` name; the application identifier is `io.github.chelij.desegnos`.
+The Rust workspace has three libraries, the GPUI frontend and the native service host. Crates use the `desegnos` name; the application identifier is `io.github.chelij.desegnos`.
 
 - **`desegnos-core`** is pure project logic: the model, elements, boundaries, pointers, reference, history semantics, generation contracts and validation, direct renderers, export plans and website-to-element conversion. It performs no I/O.
 - **`desegnos-storage`** owns disk: the `.desegnos` SQLite project, content-addressed versions and branches, project folders, safe staged export writing, website snapshots and brand-source readers.
 - **`desegnos-ai`** owns provider communication: request bodies and schemas, credentials and secure storage, streaming transports, image APIs, ChatGPT sign-in and bounded public website fetching.
 - **Tauri** (`src-tauri/src/`) owns native authority: windows and commands, dialogs, open-project tabs, loopback static servers, generation/export lifecycles, recovery and app data.
-- **React/TypeScript** (`src/`) owns the canvas editor. [main.tsx](../src/main.tsx) mounts [App.tsx](../src/App.tsx); [api.ts](../src/api.ts) wraps `invoke`; [types.ts](../src/types.ts) re-exports the types generated from Rust.
+- **GPUI** (`crates/desegnos-ui/src/`) owns the native editor. `app.rs` holds the view state; `app/` separates canvas gestures, drawing, properties, layers, imports, requests and project/AI panels. `backend.rs` calls registered native operations through inherited pipes. Embedded browser views handle exported websites and import extraction only.
+- **React/TypeScript** (`src/`) retains the previous frontend as migration reference. [main.tsx](../src/main.tsx) mounts [App.tsx](../src/App.tsx); [api.ts](../src/api.ts) wraps `invoke`; [types.ts](../src/types.ts) re-exports the types generated from Rust.
 
-Typical boundary: component → `native(command, args)` or `edit(revision, command)` → `#[tauri::command]` → library operation → serialized `WorkspaceView`. `WorkspaceView` returns the authoritative `Project`, its open-project tabs, undo/history state, recovery offers and derived pointer states. Every edit carries the revision it was made against; stale edits are rejected rather than merged. Mutations autosave to the hidden recovery branch before the view is published (throttled to every 3 seconds). All AI, file, dialog and clipboard capability stays in native code; the renderer never receives credentials or arbitrary filesystem access.
+The native launch path is `desegnos` → `desegnos-gpui` → `desegnos --gpui-backend`. The backend creates no editor webview. `build.rs` generates the GPUI dispatch from the same command registry and typed function signatures. See [GPUI_PORT.md](GPUI_PORT.md) for verification and remaining migration work.
+
+Typical boundary: GPUI view → inherited-pipe request or legacy component → `native(command, args)` or `edit(revision, command)` → `#[tauri::command]` → library operation → serialized `WorkspaceView`. `WorkspaceView` returns the authoritative `Project`, its open-project tabs, undo/history state, recovery offers and derived pointer states. Every edit carries the revision it was made against; stale edits are rejected rather than merged. Mutations autosave to the hidden recovery branch before the view is published (throttled to every 3 seconds). All AI, file, dialog and clipboard capability stays in native code; the renderer never receives credentials or arbitrary filesystem access.
 
 There is one editor: the project canvas. Code is not stored on the canvas and exists only in exports. Imported websites become canvas elements; brand import remains evidence for the project brief.
 
@@ -365,10 +368,10 @@ Named views persist in `Project.views`; commands and validation live in [model.r
 
 | Command | Runs |
 | --- | --- |
-| `npm run dev` | Vite frontend on `127.0.0.1:1420` (strict port), derived from `src-tauri/tauri.conf.json` → `build.devUrl`. |
-| `npm run desktop` | `scripts/run.mjs tauri` → Tauri dev app. |
+| `npm run dev:web` | Previous Vite frontend on `127.0.0.1:1420` (strict port), derived from `src-tauri/tauri.conf.json` → `build.devUrl`. |
+| `npm run desktop` / `npm run dev` | `scripts/gpui.mjs` → native GPUI editor plus headless native services. |
 | `npm run typecheck` | `tsc --noEmit`. |
-| `npm run build` | `tsc --noEmit && vite build`. |
+| `npm run build` | Build the GPUI editor and native services in release mode. `build:web` retains the previous Vite build. |
 | `npm test` | `cargo test --workspace` through `scripts/run.mjs cargo`. |
 | `npm run check:rust` | Clippy for the workspace, all targets, warnings denied. |
 | `npm run test:editor` | `scripts/test-editor.mjs` runs every top-level `tests/*.test.mjs` except the headless-browser suites, which are named `*-browser.test.mjs`. Includes Play, release orchestration and launcher tests. |
@@ -379,7 +382,7 @@ Named views persist in `Project.views`; commands and validation live in [model.r
 | `npm run test:notices` | `tests/notice-system-browser.test.mjs`: notice queue and layout in headless Chromium (kept out of `test:editor`). |
 | `npm run test:smoke` | `tests/native/canvas-smoke.mjs`: builds the `native-tests,gtk-dialogs` app and drives the real editor on a guarded Xvfb display and private session bus. Linux only. |
 | `npm run test:vault` | `scripts/test-vault.mjs`: native secret-service vault flow against a loopback provider. |
-| `npm run release:local` | `scripts/build-release.mjs`: Tauri release build (no bundle), then the guarded Linux startup check. `--dist` keeps the full LTO release profile. |
+| `npm run release:local` | `scripts/build-release.mjs`: GPUI sidecar plus native host release build (no bundle), then an isolated Linux editor workflow check. `--dist` keeps the full LTO release profile. |
 
 Every top-level test file runs under one of these scripts. Packages are installed with `npm` (`package-lock.json`). `node scripts/startup-test.mjs --binary <path>` runs the guarded startup check directly; set `DESEGNOS_XVFB_GUARD_DIR` to a directory inside the private runtime dir if your Xvfb wrapper reserves per-display lock files there.
 

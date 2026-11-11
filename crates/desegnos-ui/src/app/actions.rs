@@ -1,0 +1,384 @@
+use super::*;
+use std::sync::OnceLock;
+
+fn keymap() -> &'static Vec<Value> {
+    static MAP: OnceLock<Vec<Value>> = OnceLock::new();
+    MAP.get_or_init(|| {
+        serde_json::from_str(include_str!("../../assets/keymap.json")).expect("bundled keymap")
+    })
+}
+fn normalized(key: &str) -> String {
+    match key.to_ascii_lowercase().as_str() {
+        "arrowleft" => "left".into(),
+        "arrowright" => "right".into(),
+        "arrowup" => "up".into(),
+        "arrowdown" => "down".into(),
+        " " => "space".into(),
+        other => other.into(),
+    }
+}
+
+impl AppView {
+    pub(super) fn available_bindings(&self) -> Vec<Value> {
+        keymap()
+            .iter()
+            .filter(|b| {
+                b["palette"] != false
+                    && b["scope"].is_null()
+                    && (!self.home && self.workspace["project"].is_object()
+                        || b["withoutProject"] == true)
+            })
+            .flat_map(|binding| {
+                if matches!(binding["action"].as_str(), Some("nudge" | "nudgeFar")) {
+                    [
+                        ("left", "left"),
+                        ("right", "right"),
+                        ("up", "up"),
+                        ("down", "down"),
+                    ]
+                    .into_iter()
+                    .map(|(key, direction)| {
+                        let mut item = binding.clone();
+                        item["label"] = json!(format!(
+                            "{} {direction}",
+                            binding["label"].as_str().unwrap_or("Nudge")
+                        ));
+                        item["paletteKey"] = json!(key);
+                        item
+                    })
+                    .collect::<Vec<_>>()
+                } else {
+                    vec![binding.clone()]
+                }
+            })
+            .collect()
+    }
+    pub(super) fn key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = event.keystroke.key.as_str();
+        if key == "enter" && !self.polygon_points.is_empty() {
+            self.finish_polygon(cx);
+            return;
+        }
+        if key == "escape" {
+            if matches!(self.modal, Some(Modal::UpdateInstalled))
+                || self.pending.iter().any(|p| p.command == "install_update")
+            {
+                return;
+            }
+            if self.width_preview.take().is_some() {
+                self.width_slider = None;
+                self.refresh();
+                cx.notify();
+                return;
+            }
+            if self.inline_text.take().is_some() {
+                window.focus(&self.focus);
+                cx.notify();
+                return;
+            }
+            if !self.polygon_points.is_empty() {
+                self.polygon_points.clear();
+                self.request_cursor = None;
+                cx.notify();
+                return;
+            }
+            self.hold_pan = false;
+            self.hold_zoom = false;
+            self.paint_format = false;
+            self.cache.remove("close-after-save");
+            if self.modal.is_some() {
+                self.modal = None;
+                self.cache.remove("quit-save-queue");
+                self.cache.remove("quit-save-after-flush");
+                self.cache.remove("quit-after-flush");
+                self.cache.remove("update-version");
+                self.cache.remove("retry-generation");
+                self.cache.remove("playing-preview");
+            } else if self.panel.is_some() {
+                self.panel = None;
+            } else if self.play.is_some() {
+                self.toggle_play(window, cx);
+            } else if self.web.is_some() {
+                self.preview(window, cx);
+            } else {
+                self.drag = None;
+                self.selected = None;
+                self.reference = None;
+                self.pointer = None;
+                self.boundary = None;
+                self.additional.clear();
+                self.selected_items.clear();
+                self.refresh();
+            }
+            window.focus(&self.focus);
+            cx.notify();
+            return;
+        }
+        if self.modal.is_some() || self.choosing_file() {
+            return;
+        }
+        let input = window.has_focused_input(cx);
+        let modifiers = event.keystroke.modifiers;
+        if !input
+            && !self.home
+            && !self.presenting()
+            && !modifiers.control
+            && !modifiers.platform
+            && !modifiers.alt
+            && !modifiers.shift
+        {
+            if key == "space" {
+                self.hold_pan = true;
+                cx.notify();
+                return;
+            }
+            if key == "z" {
+                self.hold_zoom = true;
+                cx.notify();
+                return;
+            }
+        }
+        for binding in keymap() {
+            if (self.home || self.workspace["project"].is_null())
+                && binding["withoutProject"] != true
+            {
+                continue;
+            }
+            if event.is_held && binding["repeat"] == false {
+                continue;
+            }
+            let text_layer = self
+                .hit()
+                .is_some_and(|h| h.element.kind == ElementKind::Text);
+            if binding["textLayer"] == true && !text_layer && !input {
+                continue;
+            }
+            if binding["yieldsToText"] == true && (text_layer || input) {
+                continue;
+            }
+            let scope = if self.presenting() {
+                Some("presentation")
+            } else {
+                None
+            };
+            if binding["scope"].as_str() != scope || input && binding["inText"] != true {
+                continue;
+            }
+            let matches = binding["keys"].as_array().is_some_and(|keys| {
+                keys.iter().any(|combo| {
+                    if combo["mod"].as_bool().unwrap_or(false)
+                        != (modifiers.control || modifiers.platform)
+                        || combo["alt"].as_bool().unwrap_or(false) != modifiers.alt
+                        || combo["shift"]
+                            .as_bool()
+                            .is_some_and(|shift| shift != modifiers.shift)
+                    {
+                        return false;
+                    }
+                    combo["key"]
+                        .as_str()
+                        .is_some_and(|expected| normalized(expected) == normalized(key))
+                        || combo["code"].as_str().is_some_and(|code| {
+                            let physical = code
+                                .strip_prefix("Digit")
+                                .or_else(|| code.strip_prefix("Key"))
+                                .unwrap_or(match code {
+                                    "Equal" => "=",
+                                    "Minus" => "-",
+                                    "BracketLeft" => "[",
+                                    "BracketRight" => "]",
+                                    "Period" => ".",
+                                    "Comma" => ",",
+                                    other => other,
+                                });
+                            normalized(physical) == normalized(key)
+                        })
+                })
+            });
+            if matches {
+                if input
+                    && !matches!(
+                        binding["action"].as_str(),
+                        Some("save" | "saveAs" | "preview")
+                    )
+                {
+                    continue;
+                }
+                if self.perform(
+                    binding["action"].as_str().unwrap_or_default(),
+                    key,
+                    window,
+                    cx,
+                ) {
+                    cx.stop_propagation();
+                    break;
+                }
+            }
+        }
+    }
+
+    pub(super) fn perform(
+        &mut self,
+        action: &str,
+        key: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        match action {
+            "new" => {
+                self.flush_properties(cx);
+                self.web = None;
+                self.preview_url = None;
+                self.cache.remove("playing-preview");
+                self.hold_pan = false;
+                self.hold_zoom = false;
+                self.play = None;
+                self.home = true;
+            }
+            "play" => self.toggle_play(window, cx),
+            "nextSlide" => self.slide(1, window, cx),
+            "previousSlide" => self.slide(-1, window, cx),
+            "exitPresentation" => self.toggle_play(window, cx),
+            "hidePanels" => self.panels_hidden = !self.panels_hidden,
+            "minimap" => self.minimap = !self.minimap,
+            "saveView" => self.save_view(key, cx),
+            "goToView" => self.go_to_view(key, cx),
+            "open" => self.open(window, cx),
+            "save" => self.save(cx),
+            "saveAs" => self.save_as(cx),
+            "closeProject" => self.close_tab(self.session.project().id.to_string(), cx),
+            "undo" => self.invoke("undo_project", json!({}), cx),
+            "redo" => self.invoke("redo_project", json!({}), cx),
+            "preview" => self.preview(window, cx),
+            "export" => self.show_panel("export", cx),
+            "askAI" => {
+                self.cache.remove("request-area");
+                self.cache.remove("request-targets");
+                self.show_panel("request", cx);
+            }
+            "boundaryTool" => self.tool = "boundary",
+            "requestTool" => self.tool = "request",
+            "pointerTool" => self.tool = "pointer",
+            "noteTool" => self.tool = "note",
+            "imageTool" => self.pick_image(cx),
+            "insert" => self.show_panel("insert", cx),
+            "selectTool" => self.tool = "select",
+            "panTool" => self.tool = "pan",
+            "rectTool" => self.tool = "rectangle",
+            "textTool" => self.tool = "text",
+            "ellipseTool" => self.tool = "ellipse",
+            "lineTool" => self.tool = "line",
+            "selectAll" => {
+                self.additional = self
+                    .hits
+                    .iter()
+                    .filter(|h| {
+                        !h.element.locked && self.selected.is_none_or(|(_, _, size)| h.size == size)
+                    })
+                    .map(|h| (h.page, h.element.id, h.size))
+                    .collect();
+                if self.selected.is_none() {
+                    self.selected = self.additional.pop_first();
+                }
+            }
+            "copyStyle" => self.copy_style(cx),
+            "pasteStyle" => self.paste_style(cx),
+            "paintFormat" => {
+                self.copy_style(cx);
+                self.paint_format = true;
+            }
+            "pasteChoice" => self.show_panel("paste", cx),
+            "copy" => self.copy_selection(false, cx),
+            "cut" => self.copy_selection(true, cx),
+            "paste" => self.paste(false, cx),
+            "duplicate" => self.paste(true, cx),
+            "renameLayer" => self.focus_name = true,
+            "requestFromShape" => self.request_from_shape(cx),
+            "selectChild" => {
+                if let Some(hit) = self.hit() {
+                    if hit.element.kind == ElementKind::Text {
+                        self.focus_text = true;
+                    } else if let Some(child) = hit.element.children.first() {
+                        self.selected = Some((hit.page, child.id, hit.size));
+                        self.additional.clear();
+                        self.selected_items.clear();
+                    }
+                }
+            }
+            "selectParent" => {
+                if let Some(hit) = self.hit()
+                    && let Some((Some(parent), _)) = self.location(hit)
+                {
+                    self.selected = Some((hit.page, parent, hit.size));
+                    self.additional.clear();
+                    self.selected_items.clear();
+                }
+            }
+            "adaptLayout" => {
+                if let Some((page_id, _, size_id)) = self.selected {
+                    self.execute(Command::AdaptSize { page_id, size_id }, cx);
+                }
+            }
+            "delete" => self.delete_selection(cx),
+            "nudge" | "nudgeFar" => {
+                let step = if action == "nudgeFar" { 10. } else { 1. };
+                let (dx, dy) = match key {
+                    "left" => (-step, 0.),
+                    "right" => (step, 0.),
+                    "up" => (0., -step),
+                    "down" => (0., step),
+                    _ => (0., 0.),
+                };
+                self.nudge(dx, dy, cx);
+            }
+            "forward" | "backward" | "front" | "back" => self.reorder_selection(action, cx),
+            "group"
+            | "ungroup"
+            | "stack"
+            | "link"
+            | "unlink"
+            | "toggleHidden"
+            | "toggleLocked"
+            | "flipHorizontal"
+            | "flipVertical"
+            | "bold"
+            | "italic"
+            | "fontSizeUp"
+            | "fontSizeDown"
+            | "alignLeft"
+            | "alignCentre"
+            | "alignRight"
+            | "alignTop"
+            | "alignMiddle"
+            | "alignBottom"
+            | "distributeHorizontal"
+            | "distributeVertical" => self.edit_selection(action, cx),
+            op if op.starts_with("opacity") => self.edit_selection(op, cx),
+            "fitAll" => self.fit(window),
+            "zoomIn" | "zoomOut" | "zoomReset" => self.zoom_step(action, window),
+            "fitSelection" => {
+                if let Some(hit) = self.hit() {
+                    let w =
+                        (f64::from(window.viewport_size().width) - LEFT - self.right_inset() - 96.)
+                            .max(100.);
+                    let h = (f64::from(window.viewport_size().height) - TOP - 100.).max(100.);
+                    let z = (w / hit.rect.width).min(h / hit.rect.height).min(4.);
+                    self.camera = [LEFT + 48. - hit.rect.x * z, TOP + 48. - hit.rect.y * z, z];
+                }
+            }
+            "commandPalette" => {
+                self.fields.reset("command-search");
+                self.show_panel("palette", cx);
+            }
+            "help" => self.show_panel("help", cx),
+            _ => return false,
+        }
+        cx.notify();
+        true
+    }
+}

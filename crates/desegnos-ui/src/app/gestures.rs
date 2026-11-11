@@ -1,0 +1,284 @@
+use super::*;
+use desegnos_core::{BoundaryKind, PageSize, ReferenceItem, ReferenceKind, RequestShape};
+
+impl AppView {
+    pub(super) fn begin_item_drag(&mut self, e: &MouseDownEvent, item: DragItem) {
+        let origins = if matches!(item, DragItem::Reference(_)) {
+            self.selection()
+        } else {
+            vec![]
+        };
+        let copies = transform::copied_hits(&origins);
+        self.drag = Some(Drag {
+            modifiers: e.modifiers,
+            item: Some(item.clone()),
+            points: vec![desegnos_core::RequestPoint {
+                x: (f64::from(e.position.x) - self.camera[0]) / self.camera[2],
+                y: (f64::from(e.position.y) - self.camera[1]) / self.camera[2],
+            }],
+            start: e.position,
+            camera: self.camera,
+            origins,
+            copies,
+            references: if matches!(item, DragItem::Reference(_)) {
+                self.selected_references()
+            } else {
+                vec![]
+            },
+            reference_copies: if matches!(item, DragItem::Reference(_)) {
+                self.reference_copies()
+            } else {
+                vec![]
+            },
+            toggle: None,
+            toggle_item: None,
+            resize: None,
+            marquee: false,
+            pan: false,
+            zoom: false,
+            dx: 0.,
+            dy: 0.,
+        });
+    }
+    pub(super) fn item_gesture(&self, item: &DragItem, drag: &Drag) -> Vec<Command> {
+        let dx = drag.dx / drag.camera[2];
+        let dy = drag.dy / drag.camera[2];
+        match item {
+            DragItem::Boundary(page, size) | DragItem::BoundaryResize(page, size) => {
+                let mut size = size.clone();
+                if matches!(item, DragItem::BoundaryResize(..)) {
+                    size.width = (size.width as f64 + dx).round().clamp(1., 40000.) as u32;
+                    size.height = (size.height as f64 + dy).round().clamp(1., 40000.) as u32;
+                } else {
+                    size.x += dx;
+                    size.y += dy;
+                }
+                let (placements, reference) =
+                    super::boundary_layout::place(self.session.project(), *page, &size);
+                if matches!(item, DragItem::BoundaryResize(..)) {
+                    vec![Command::UpdatePageSize {
+                        page_id: *page,
+                        size_id: size.id,
+                        label: None,
+                        width: Some(size.width),
+                        height: Some(size.height),
+                        kind: None,
+                        moves: placements,
+                        reference,
+                    }]
+                } else {
+                    vec![Command::SetCanvasLayout {
+                        placements,
+                        reference,
+                    }]
+                }
+            }
+            DragItem::Reference(item) => vec![Command::UpdateReferenceItem {
+                item_id: item.id,
+                rect: Some(Rect {
+                    x: item.rect.x + dx,
+                    y: item.rect.y + dy,
+                    ..item.rect
+                }),
+                text: None,
+                url: None,
+                title: None,
+                color: None,
+            }],
+            DragItem::Draw(_) => vec![],
+        }
+    }
+    pub(super) fn finish_draw(&mut self, tool: &str, drag: &Drag, cx: &mut Context<Self>) {
+        let click = drag.dx.abs() + drag.dy.abs() < 4.;
+        let mut rect = super::transform::drawn(drag);
+        let (x, y) = (rect.x, rect.y);
+        if tool == "boundary" {
+            if click {
+                rect.width = 1440.;
+                rect.height = 900.;
+            }
+            let size = PageSize {
+                id: Uuid::new_v4(),
+                label: desegnos_core::size_label(rect.width as u32).into(),
+                width: rect.width.round().clamp(1., 40000.) as u32,
+                height: rect.height.round().clamp(1., 40000.) as u32,
+                kind: BoundaryKind::Page,
+                x: rect.x,
+                y: rect.y,
+            };
+            let (moves, reference) =
+                super::boundary_layout::place(self.session.project(), Uuid::nil(), &size);
+            self.execute(
+                Command::AddCanvasPage {
+                    name: format!("Page {}", self.session.project().pages.len() + 1),
+                    path: format!("/page-{}", &Uuid::new_v4().simple().to_string()[..8]),
+                    size,
+                    moves,
+                    reference,
+                },
+                cx,
+            );
+        } else if tool == "note" {
+            if click {
+                rect.width = 260.;
+                rect.height = 160.;
+            }
+            let id = Uuid::new_v4();
+            self.execute(
+                Command::AddReferenceItem {
+                    item: ReferenceItem {
+                        id,
+                        rect,
+                        kind: ReferenceKind::Note {
+                            text: String::new(),
+                        },
+                    },
+                    picture_data_uri: None,
+                },
+                cx,
+            );
+            self.reference = Some(id);
+            self.selected = None;
+            self.additional.clear();
+            self.selected_items.clear();
+        } else if tool == "request" {
+            let boundary = self.boundary_at(x, y);
+            if click {
+                self.selected = self
+                    .hits
+                    .iter()
+                    .rev()
+                    .find(|h| {
+                        h.painted
+                            && x >= h.rect.x
+                            && y >= h.rect.y
+                            && x <= h.rect.x + h.rect.width
+                            && y <= h.rect.y + h.rect.height
+                    })
+                    .map(|h| (h.page, h.element.id, h.size));
+                self.boundary = boundary.map(|(p, s)| (p, s.id));
+                self.cache.remove("request-area");
+                self.cache.remove("request-targets");
+                self.cache.remove("editing-request");
+            } else {
+                self.selected = None;
+                self.additional.clear();
+                self.selected_items.clear();
+                let shape = match self.request_shape {
+                    "ellipse" => RequestShape::Ellipse { rect },
+                    "freehand" if drag.points.len() >= 3 => RequestShape::Freehand {
+                        points: drag.points.clone(),
+                    },
+                    _ => RequestShape::Rect { rect },
+                };
+                self.begin_request_area(shape, cx);
+            }
+            self.show_panel("request", cx);
+        } else {
+            let kind = match tool {
+                "text" => ElementKind::Text,
+                "ellipse" => ElementKind::Ellipse,
+                "line" => ElementKind::Line,
+                _ => ElementKind::Box,
+            };
+            if click {
+                let (w, h) = desegnos_core::default_element_size(&kind);
+                rect.width = w as f64;
+                rect.height = (h as f64).max(1.);
+            }
+            let rotation = if tool == "line" && !click {
+                let (line, rotation) = super::transform::drawn_line(drag);
+                rect = line;
+                rotation
+            } else {
+                0.
+            };
+            if tool == "line" && click {
+                rect.height = 0.;
+            }
+            let target = self.boundary_at(x, y);
+            let mut element = empty_element(kind.clone(), rect);
+            element.rotation = rotation;
+            if kind == ElementKind::Text {
+                element.style.text_style.size = 28.;
+            } else if kind == ElementKind::Line {
+                element.style.stroke.color = Some("#222222".into());
+                element.style.stroke.width = 2.;
+            } else {
+                element.style.fill = Some("#e6e6e6".into());
+            }
+            let id = element.id;
+            if let Some((page, size)) = target {
+                element.rect.x -= size.x;
+                element.rect.y -= size.y;
+                let index = self
+                    .session
+                    .project()
+                    .page(page)
+                    .map(|p| p.elements.len())
+                    .unwrap_or(0);
+                self.execute(
+                    Command::InsertElements {
+                        page_id: page,
+                        parent_id: None,
+                        index,
+                        elements: vec![element],
+                        picture_data_uri: None,
+                        size_id: Some(size.id),
+                    },
+                    cx,
+                );
+                self.selected = Some((page, id, size.id));
+                self.additional.clear();
+                self.selected_items.clear();
+                self.reference = None;
+                self.boundary = None;
+                self.focus_text = kind == ElementKind::Text;
+            } else {
+                let reference_rect = if kind == ElementKind::Line && click {
+                    Rect { height: 1., ..rect }
+                } else if kind == ElementKind::Line {
+                    super::transform::drawn(drag)
+                } else {
+                    rect
+                };
+                if kind == ElementKind::Line {
+                    let mut group = empty_element(
+                        ElementKind::Group,
+                        Rect {
+                            x: 0.,
+                            y: 0.,
+                            width: reference_rect.width,
+                            height: reference_rect.height,
+                        },
+                    );
+                    group.name = Some("Line".into());
+                    element.rect.x = (reference_rect.width - element.rect.width) / 2.;
+                    element.rect.y = reference_rect.height / 2. - 0.5;
+                    group.children.push(element);
+                    element = group;
+                }
+                let item = ReferenceItem {
+                    id: Uuid::new_v4(),
+                    rect: reference_rect,
+                    kind: ReferenceKind::Element {
+                        element: Box::new(element),
+                        size: None,
+                    },
+                };
+                self.reference = Some(item.id);
+                self.execute(
+                    Command::AddReferenceItem {
+                        item,
+                        picture_data_uri: None,
+                    },
+                    cx,
+                );
+                self.selected = None;
+                self.additional.clear();
+                self.selected_items.clear();
+            }
+        }
+        self.tool = "select";
+    }
+}

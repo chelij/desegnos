@@ -745,6 +745,7 @@ mod tests {
                 ..Rgba::BLACK
             },
             paths: Vec::new(),
+            bounds:Default::default(),
             items,
         }
     }

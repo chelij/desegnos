@@ -193,3 +193,5 @@ mod tests {
         assert!(fixture.ran("gio"));
     }
 }
+
+include!(concat!(env!("OUT_DIR"), "/gpui_rpc_system_open.rs"));

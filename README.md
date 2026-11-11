@@ -2,7 +2,7 @@
 
 A visual canvas with AI. Place elements exactly where you want them on an infinite canvas, by hand or by describing them in a request. Everything stays visual while you work; export compiles website and app-screen HTML/CSS from the design, AI can supply missing pointer behaviour, and slides and images render directly.
 
-Desegnos is a Tauri desktop app: React 19 and TypeScript for the editor, Rust for the project model, storage, AI providers and export.
+Desegnos uses a native GPUI editor written in Rust. The existing project, storage, AI and export services remain authoritative in a headless native host; website preview and import use embedded browser views. The frontend migration is in progress; see [the port status](docs/GPUI_PORT.md) for verified workflows and remaining gaps.
 
 - [Product direction](PRODUCT.md)
 - [Canvas concept](CANVAS.md)
@@ -31,12 +31,13 @@ The next milestone is [three finished examples](CANVAS.md#next-milestone-three-f
 
 ## Run it
 
-Requirements: Node.js, a Rust toolchain, and the desktop dependencies for Tauri (WebKitGTK 4.1, a desktop portal and a Secret Service provider on Linux).
+Requirements: Node.js, the pinned Rust toolchain, GPUI graphics dependencies, WebKitGTK 4.1, a desktop portal and a Secret Service provider on Linux. Build wrappers prepare the pinned GPUI SDK fixes before resolving the workspace.
 
 ```sh
 npm install
-npm run dev        # Vite frontend at 127.0.0.1:1420
-npm run desktop    # Tauri desktop app
+npm run dev        # Native GPUI editor
+npm run desktop    # Same native editor
+npm run gpui       # Explicit native editor command
 ```
 
 Checks:
@@ -47,7 +48,9 @@ npm run build
 node scripts/run.mjs cargo check --workspace --all-targets
 ```
 
-Build a local release with `npm run release:local`. Linux is the tested platform; Windows and macOS builds are unsigned previews.
+Build both native executables with `npm run build`, or use `npm run release:local` for the local release profile and an isolated Linux editor check. Keep `desegnos` and `desegnos-gpui` together; `desegnos` starts the editor and also provides its private services. Bundles include GPUI as a sidecar. Linux runtime workflows are tested; the new macOS/Windows bundles still need validation.
+
+`npm run dev:web` and `npm run build:web` retain the previous frontend for migration reference. It is not embedded in native releases. The old `prototype:gpui` command is an alias for the native editor; the synthetic benchmark has been retired.
 
 ## Custom AI providers
 
@@ -65,8 +68,9 @@ changing the URL resets the selected model and its pricing. Existing providers k
 crates/desegnos-core/     Project model, canvas elements, generation, export plans, website import.
 crates/desegnos-storage/  .desegnos SQLite project, versions, safe writing, import snapshots.
 crates/desegnos-ai/       Providers, credentials, ChatGPT, image APIs, safe website fetching.
-src-tauri/                Desktop commands, workspace, generation, export, local static server.
-src/                      React editor: canvas, dock, menus, dialogs, import, keyboard map.
+crates/desegnos-ui/       Native GPUI editor, controls, canvas, browser preview and service client.
+src-tauri/                Native services, workspace, generation, export and private pipe transport.
+src/                      Previous React editor (migration reference): canvas, dock, menus, dialogs, import, keyboard map.
 src/projectCanvas/        Boundaries, elements, requests, reference, pointers and canvas helpers.
 docs/                     Contracts, guides and the project map.
 ```

@@ -274,7 +274,11 @@ fn element_fact_cases() -> String {
         "[\n{}\n]\n",
         cases
             .iter()
-            .map(|case| format!("  {case}"))
+            .map(|case| {
+                let mut case = case.clone();
+                case.sort_all_objects();
+                format!("  {case}")
+            })
             .collect::<Vec<_>>()
             .join(",\n")
     )

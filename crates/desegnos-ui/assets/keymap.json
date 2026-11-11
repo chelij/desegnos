@@ -1,0 +1,1422 @@
+[
+  {
+    "action": "new",
+    "repeat": false,
+    "withoutProject": true,
+    "label": "New project",
+    "group": "File",
+    "keys": [
+      {
+        "key": "n",
+        "mod": true,
+        "shift": false
+      }
+    ],
+    "display": "Ctrl/Cmd+N"
+  },
+  {
+    "action": "open",
+    "repeat": false,
+    "withoutProject": true,
+    "label": "Open project…",
+    "group": "File",
+    "keys": [
+      {
+        "key": "o",
+        "mod": true,
+        "shift": false
+      }
+    ],
+    "display": "Ctrl/Cmd+O"
+  },
+  {
+    "action": "save",
+    "label": "Save",
+    "group": "File",
+    "keys": [
+      {
+        "key": "s",
+        "mod": true,
+        "shift": false
+      }
+    ],
+    "inText": true,
+    "display": "Ctrl/Cmd+S"
+  },
+  {
+    "action": "saveAs",
+    "repeat": false,
+    "label": "Save as",
+    "group": "File",
+    "keys": [
+      {
+        "key": "s",
+        "mod": true,
+        "shift": true
+      }
+    ],
+    "inText": true,
+    "display": "Ctrl/Cmd+Shift+S"
+  },
+  {
+    "action": "closeProject",
+    "label": "Close project",
+    "group": "File",
+    "keys": [
+      {
+        "key": "w",
+        "mod": true,
+        "shift": false
+      }
+    ],
+    "display": "Ctrl/Cmd+W"
+  },
+  {
+    "action": "undo",
+    "label": "Undo",
+    "group": "Edit",
+    "keys": [
+      {
+        "key": "z",
+        "mod": true,
+        "shift": false
+      }
+    ],
+    "display": "Ctrl/Cmd+Z"
+  },
+  {
+    "action": "redo",
+    "label": "Redo",
+    "group": "Edit",
+    "keys": [
+      {
+        "key": "z",
+        "mod": true,
+        "shift": true
+      }
+    ],
+    "display": "Ctrl/Cmd+Shift+Z"
+  },
+  {
+    "action": "cut",
+    "label": "Cut",
+    "group": "Edit",
+    "keys": [
+      {
+        "key": "x",
+        "mod": true,
+        "shift": false
+      }
+    ],
+    "display": "Ctrl/Cmd+X"
+  },
+  {
+    "action": "copy",
+    "label": "Copy",
+    "group": "Edit",
+    "keys": [
+      {
+        "key": "c",
+        "mod": true,
+        "shift": false
+      }
+    ],
+    "display": "Ctrl/Cmd+C"
+  },
+  {
+    "action": "paste",
+    "label": "Paste",
+    "group": "Edit",
+    "keys": [
+      {
+        "key": "v",
+        "mod": true,
+        "shift": false
+      }
+    ],
+    "display": "Ctrl/Cmd+V"
+  },
+  {
+    "action": "pasteChoice",
+    "label": "Paste with linked or unlinked choice",
+    "group": "Edit",
+    "keys": [
+      {
+        "key": "v",
+        "mod": true,
+        "shift": true
+      }
+    ],
+    "display": "Ctrl/Cmd+Shift+V"
+  },
+  {
+    "action": "duplicate",
+    "label": "Duplicate",
+    "group": "Edit",
+    "keys": [
+      {
+        "key": "d",
+        "mod": true,
+        "shift": false
+      }
+    ],
+    "display": "Ctrl/Cmd+D"
+  },
+  {
+    "action": "copyStyle",
+    "label": "Copy style",
+    "group": "Edit",
+    "keys": [
+      {
+        "key": "c",
+        "mod": true,
+        "shift": false,
+        "alt": true
+      }
+    ],
+    "display": "Ctrl/Cmd+Alt+C"
+  },
+  {
+    "action": "pasteStyle",
+    "label": "Paste style",
+    "group": "Edit",
+    "keys": [
+      {
+        "key": "v",
+        "mod": true,
+        "shift": false,
+        "alt": true
+      }
+    ],
+    "display": "Ctrl/Cmd+Alt+V"
+  },
+  {
+    "action": "paintFormat",
+    "label": "Paint format",
+    "group": "Edit",
+    "keys": [
+      {
+        "key": "c",
+        "mod": true,
+        "shift": true,
+        "alt": true
+      }
+    ],
+    "display": "Ctrl/Cmd+Alt+Shift+C"
+  },
+  {
+    "action": "link",
+    "label": "Link layers",
+    "group": "Edit",
+    "keys": [
+      {
+        "key": "k",
+        "mod": true,
+        "shift": false,
+        "alt": true
+      }
+    ],
+    "display": "Ctrl/Cmd+Alt+K"
+  },
+  {
+    "action": "unlink",
+    "label": "Unlink layers",
+    "group": "Edit",
+    "keys": [
+      {
+        "key": "b",
+        "mod": true,
+        "shift": false,
+        "alt": true
+      }
+    ],
+    "display": "Ctrl/Cmd+Alt+B"
+  },
+  {
+    "action": "delete",
+    "label": "Delete selection",
+    "group": "Edit",
+    "keys": [
+      {
+        "key": "Delete",
+        "shift": false
+      },
+      {
+        "key": "Backspace",
+        "shift": false
+      }
+    ],
+    "display": "Delete or Backspace"
+  },
+  {
+    "action": "renameLayer",
+    "label": "Rename selected layer",
+    "group": "Edit",
+    "keys": [
+      {
+        "key": "F2",
+        "shift": false
+      }
+    ],
+    "display": "F2"
+  },
+  {
+    "action": "bold",
+    "label": "Toggle bold",
+    "group": "Edit",
+    "keys": [
+      {
+        "key": "b",
+        "mod": true,
+        "shift": false
+      }
+    ],
+    "inText": true,
+    "textLayer": true,
+    "display": "Ctrl/Cmd+B"
+  },
+  {
+    "action": "italic",
+    "label": "Toggle italic",
+    "group": "Edit",
+    "keys": [
+      {
+        "key": "i",
+        "mod": true,
+        "shift": false
+      }
+    ],
+    "inText": true,
+    "textLayer": true,
+    "display": "Ctrl/Cmd+I"
+  },
+  {
+    "action": "fontSizeUp",
+    "label": "Increase font size",
+    "group": "Edit",
+    "keys": [
+      {
+        "code": "Period",
+        "mod": true,
+        "shift": true
+      },
+      {
+        "key": ">",
+        "mod": true,
+        "shift": true
+      }
+    ],
+    "display": "Ctrl/Cmd+Shift+Period"
+  },
+  {
+    "action": "fontSizeDown",
+    "label": "Decrease font size",
+    "group": "Edit",
+    "keys": [
+      {
+        "code": "Comma",
+        "mod": true,
+        "shift": true
+      },
+      {
+        "key": "<",
+        "mod": true,
+        "shift": true
+      }
+    ],
+    "display": "Ctrl/Cmd+Shift+Comma"
+  },
+  {
+    "action": "opacity100",
+    "canvasOnly": true,
+    "label": "Opacity 100%",
+    "group": "Edit",
+    "keys": [
+      {
+        "key": "0",
+        "shift": false
+      }
+    ],
+    "display": "0"
+  },
+  {
+    "action": "opacity10",
+    "canvasOnly": true,
+    "label": "Opacity 10%",
+    "group": "Edit",
+    "keys": [
+      {
+        "key": "1",
+        "shift": false
+      }
+    ],
+    "display": "1"
+  },
+  {
+    "action": "opacity20",
+    "canvasOnly": true,
+    "label": "Opacity 20%",
+    "group": "Edit",
+    "keys": [
+      {
+        "key": "2",
+        "shift": false
+      }
+    ],
+    "display": "2"
+  },
+  {
+    "action": "opacity30",
+    "canvasOnly": true,
+    "label": "Opacity 30%",
+    "group": "Edit",
+    "keys": [
+      {
+        "key": "3",
+        "shift": false
+      }
+    ],
+    "display": "3"
+  },
+  {
+    "action": "opacity40",
+    "canvasOnly": true,
+    "label": "Opacity 40%",
+    "group": "Edit",
+    "keys": [
+      {
+        "key": "4",
+        "shift": false
+      }
+    ],
+    "display": "4"
+  },
+  {
+    "action": "opacity50",
+    "canvasOnly": true,
+    "label": "Opacity 50%",
+    "group": "Edit",
+    "keys": [
+      {
+        "key": "5",
+        "shift": false
+      }
+    ],
+    "display": "5"
+  },
+  {
+    "action": "opacity60",
+    "canvasOnly": true,
+    "label": "Opacity 60%",
+    "group": "Edit",
+    "keys": [
+      {
+        "key": "6",
+        "shift": false
+      }
+    ],
+    "display": "6"
+  },
+  {
+    "action": "opacity70",
+    "canvasOnly": true,
+    "label": "Opacity 70%",
+    "group": "Edit",
+    "keys": [
+      {
+        "key": "7",
+        "shift": false
+      }
+    ],
+    "display": "7"
+  },
+  {
+    "action": "opacity80",
+    "canvasOnly": true,
+    "label": "Opacity 80%",
+    "group": "Edit",
+    "keys": [
+      {
+        "key": "8",
+        "shift": false
+      }
+    ],
+    "display": "8"
+  },
+  {
+    "action": "opacity90",
+    "canvasOnly": true,
+    "label": "Opacity 90%",
+    "group": "Edit",
+    "keys": [
+      {
+        "key": "9",
+        "shift": false
+      }
+    ],
+    "display": "9"
+  },
+  {
+    "action": "flipHorizontal",
+    "label": "Flip horizontal",
+    "group": "Arrange",
+    "keys": [
+      {
+        "key": "h",
+        "shift": true
+      }
+    ],
+    "display": "Shift+H"
+  },
+  {
+    "action": "flipVertical",
+    "label": "Flip vertical",
+    "group": "Arrange",
+    "keys": [
+      {
+        "key": "v",
+        "shift": true
+      }
+    ],
+    "display": "Shift+V"
+  },
+  {
+    "action": "adaptLayout",
+    "label": "Adapt layout",
+    "group": "Arrange",
+    "keys": [
+      {
+        "key": "a",
+        "mod": true,
+        "shift": true,
+        "alt": true
+      }
+    ],
+    "display": "Ctrl/Cmd+Alt+Shift+A"
+  },
+  {
+    "action": "alignLeft",
+    "label": "Align left",
+    "group": "Arrange",
+    "keys": [
+      {
+        "key": "a",
+        "code": "KeyA",
+        "alt": true,
+        "shift": false
+      }
+    ],
+    "display": "Alt+A"
+  },
+  {
+    "action": "alignCentre",
+    "label": "Align horizontal centres",
+    "group": "Arrange",
+    "keys": [
+      {
+        "key": "h",
+        "code": "KeyH",
+        "alt": true,
+        "shift": false
+      }
+    ],
+    "display": "Alt+H"
+  },
+  {
+    "action": "alignRight",
+    "label": "Align right",
+    "group": "Arrange",
+    "keys": [
+      {
+        "key": "d",
+        "code": "KeyD",
+        "alt": true,
+        "shift": false
+      }
+    ],
+    "display": "Alt+D"
+  },
+  {
+    "action": "alignTop",
+    "label": "Align top",
+    "group": "Arrange",
+    "keys": [
+      {
+        "key": "w",
+        "code": "KeyW",
+        "alt": true,
+        "shift": false
+      }
+    ],
+    "display": "Alt+W"
+  },
+  {
+    "action": "alignMiddle",
+    "label": "Align vertical centres",
+    "group": "Arrange",
+    "keys": [
+      {
+        "key": "v",
+        "code": "KeyV",
+        "alt": true,
+        "shift": false
+      }
+    ],
+    "display": "Alt+V"
+  },
+  {
+    "action": "alignBottom",
+    "label": "Align bottom",
+    "group": "Arrange",
+    "keys": [
+      {
+        "key": "s",
+        "code": "KeyS",
+        "alt": true,
+        "shift": false
+      }
+    ],
+    "display": "Alt+S"
+  },
+  {
+    "action": "distributeHorizontal",
+    "label": "Distribute horizontally",
+    "group": "Arrange",
+    "keys": [
+      {
+        "key": "h",
+        "code": "KeyH",
+        "alt": true,
+        "shift": true
+      }
+    ],
+    "display": "Alt+Shift+H"
+  },
+  {
+    "action": "distributeVertical",
+    "label": "Distribute vertically",
+    "group": "Arrange",
+    "keys": [
+      {
+        "key": "v",
+        "code": "KeyV",
+        "alt": true,
+        "shift": true
+      }
+    ],
+    "display": "Alt+Shift+V"
+  },
+  {
+    "action": "stack",
+    "label": "Add Stack",
+    "group": "Arrange",
+    "keys": [
+      {
+        "key": "a",
+        "shift": true
+      }
+    ],
+    "display": "Shift+A"
+  },
+  {
+    "action": "toggleHidden",
+    "label": "Hide or show selection",
+    "group": "Arrange",
+    "keys": [
+      {
+        "key": "h",
+        "mod": true,
+        "shift": true
+      }
+    ],
+    "display": "Ctrl/Cmd+Shift+H"
+  },
+  {
+    "action": "toggleLocked",
+    "label": "Lock or unlock selection",
+    "group": "Arrange",
+    "keys": [
+      {
+        "key": "l",
+        "mod": true,
+        "shift": true
+      }
+    ],
+    "display": "Ctrl/Cmd+Shift+L"
+  },
+  {
+    "action": "forward",
+    "label": "Bring forward",
+    "group": "Arrange",
+    "keys": [
+      {
+        "key": "]",
+        "mod": true,
+        "shift": false
+      },
+      {
+        "code": "BracketRight",
+        "mod": true,
+        "shift": false
+      }
+    ],
+    "display": "Ctrl/Cmd+]"
+  },
+  {
+    "action": "backward",
+    "label": "Send backward",
+    "group": "Arrange",
+    "keys": [
+      {
+        "key": "[",
+        "mod": true,
+        "shift": false
+      },
+      {
+        "code": "BracketLeft",
+        "mod": true,
+        "shift": false
+      }
+    ],
+    "display": "Ctrl/Cmd+["
+  },
+  {
+    "action": "front",
+    "label": "Bring to front",
+    "group": "Arrange",
+    "keys": [
+      {
+        "key": "]",
+        "mod": true,
+        "shift": true
+      },
+      {
+        "code": "BracketRight",
+        "mod": true,
+        "shift": true
+      }
+    ],
+    "display": "Ctrl/Cmd+Shift+]"
+  },
+  {
+    "action": "back",
+    "label": "Send to back",
+    "group": "Arrange",
+    "keys": [
+      {
+        "key": "[",
+        "mod": true,
+        "shift": true
+      },
+      {
+        "code": "BracketLeft",
+        "mod": true,
+        "shift": true
+      }
+    ],
+    "display": "Ctrl/Cmd+Shift+["
+  },
+  {
+    "action": "group",
+    "label": "Group",
+    "group": "Arrange",
+    "keys": [
+      {
+        "key": "g",
+        "mod": true,
+        "shift": false
+      }
+    ],
+    "display": "Ctrl/Cmd+G"
+  },
+  {
+    "action": "ungroup",
+    "label": "Ungroup",
+    "group": "Arrange",
+    "keys": [
+      {
+        "key": "g",
+        "mod": true,
+        "shift": true
+      }
+    ],
+    "display": "Ctrl/Cmd+Shift+G"
+  },
+  {
+    "action": "selectAll",
+    "label": "Select all",
+    "group": "Selection",
+    "keys": [
+      {
+        "key": "a",
+        "mod": true,
+        "shift": false
+      }
+    ],
+    "display": "Ctrl/Cmd+A"
+  },
+  {
+    "action": "selectChild",
+    "label": "Select child",
+    "group": "Selection",
+    "keys": [
+      {
+        "key": "Enter",
+        "shift": false
+      }
+    ],
+    "display": "Enter"
+  },
+  {
+    "action": "selectParent",
+    "label": "Select parent",
+    "group": "Selection",
+    "keys": [
+      {
+        "key": "Enter",
+        "shift": true
+      }
+    ],
+    "display": "Shift+Enter"
+  },
+  {
+    "action": "nudge",
+    "label": "Nudge",
+    "group": "Selection",
+    "keys": [
+      {
+        "key": "ArrowLeft",
+        "shift": false
+      },
+      {
+        "key": "ArrowRight",
+        "shift": false
+      },
+      {
+        "key": "ArrowUp",
+        "shift": false
+      },
+      {
+        "key": "ArrowDown",
+        "shift": false
+      }
+    ],
+    "display": "Arrow keys"
+  },
+  {
+    "action": "nudgeFar",
+    "label": "Far nudge",
+    "group": "Selection",
+    "keys": [
+      {
+        "key": "ArrowLeft",
+        "shift": true
+      },
+      {
+        "key": "ArrowRight",
+        "shift": true
+      },
+      {
+        "key": "ArrowUp",
+        "shift": true
+      },
+      {
+        "key": "ArrowDown",
+        "shift": true
+      }
+    ],
+    "display": "Shift+Arrow keys"
+  },
+  {
+    "action": "selectTool",
+    "tool": "select",
+    "toolOrder": 0,
+    "label": "Select tool",
+    "group": "Tools",
+    "keys": [
+      {
+        "key": "v",
+        "shift": false
+      }
+    ],
+    "display": "V"
+  },
+  {
+    "action": "boundaryTool",
+    "tool": "boundary",
+    "toolOrder": 1,
+    "label": "Boundary tool",
+    "group": "Tools",
+    "keys": [
+      {
+        "key": "b",
+        "shift": false
+      }
+    ],
+    "display": "B"
+  },
+  {
+    "action": "requestTool",
+    "tool": "request",
+    "toolOrder": 2,
+    "label": "Request tool",
+    "group": "Tools",
+    "keys": [
+      {
+        "key": "f",
+        "shift": false
+      }
+    ],
+    "display": "F"
+  },
+  {
+    "action": "requestFromShape",
+    "label": "Request from a shape outline",
+    "group": "Tools",
+    "keys": [
+      {
+        "key": "f",
+        "shift": true
+      }
+    ],
+    "display": "Shift+F"
+  },
+  {
+    "action": "textTool",
+    "tool": "text",
+    "toolOrder": 3,
+    "label": "Text tool",
+    "group": "Tools",
+    "keys": [
+      {
+        "key": "t",
+        "shift": false
+      }
+    ],
+    "display": "T"
+  },
+  {
+    "action": "rectTool",
+    "tool": "rect",
+    "elementKind": "box",
+    "toolOrder": 4,
+    "label": "Rectangle tool",
+    "group": "Tools",
+    "keys": [
+      {
+        "key": "r",
+        "shift": false
+      }
+    ],
+    "display": "R"
+  },
+  {
+    "action": "ellipseTool",
+    "tool": "ellipse",
+    "elementKind": "ellipse",
+    "toolOrder": 5,
+    "label": "Ellipse tool",
+    "group": "Tools",
+    "keys": [
+      {
+        "key": "o",
+        "shift": false
+      }
+    ],
+    "display": "O"
+  },
+  {
+    "action": "lineTool",
+    "tool": "line",
+    "elementKind": "line",
+    "toolOrder": 6,
+    "label": "Line tool",
+    "group": "Tools",
+    "keys": [
+      {
+        "key": "l",
+        "shift": false
+      }
+    ],
+    "display": "L"
+  },
+  {
+    "action": "imageTool",
+    "tool": "image",
+    "toolOrder": 7,
+    "label": "Image tool",
+    "group": "Tools",
+    "keys": [
+      {
+        "key": "k",
+        "mod": true,
+        "shift": true,
+        "alt": false
+      }
+    ],
+    "display": "Ctrl/Cmd+Shift+K"
+  },
+  {
+    "action": "insert",
+    "tool": "insert",
+    "toolOrder": 8,
+    "label": "Insert any element",
+    "group": "Tools",
+    "keys": [
+      {
+        "key": "i",
+        "mod": true,
+        "shift": false
+      }
+    ],
+    "yieldsToText": true,
+    "display": "Ctrl/Cmd+I"
+  },
+  {
+    "action": "pointerTool",
+    "tool": "pointer",
+    "toolOrder": 9,
+    "label": "Pointer tool",
+    "group": "Tools",
+    "keys": [
+      {
+        "key": "p",
+        "shift": false
+      }
+    ],
+    "display": "P"
+  },
+  {
+    "action": "noteTool",
+    "tool": "note",
+    "toolOrder": 10,
+    "label": "Note tool",
+    "group": "Tools",
+    "keys": [
+      {
+        "key": "n",
+        "shift": false
+      }
+    ],
+    "display": "N"
+  },
+  {
+    "action": "panTool",
+    "tool": "pan",
+    "toolOrder": 11,
+    "label": "Pan tool",
+    "group": "Tools",
+    "keys": [
+      {
+        "key": "h",
+        "shift": false
+      }
+    ],
+    "display": "H"
+  },
+  {
+    "action": "zoomIn",
+    "label": "Zoom in",
+    "group": "View",
+    "keys": [
+      {
+        "key": "=",
+        "mod": true
+      },
+      {
+        "key": "+",
+        "mod": true
+      },
+      {
+        "code": "Equal",
+        "mod": true
+      },
+      {
+        "code": "NumpadAdd",
+        "mod": true
+      }
+    ],
+    "display": "Ctrl/Cmd+="
+  },
+  {
+    "action": "zoomOut",
+    "label": "Zoom out",
+    "group": "View",
+    "keys": [
+      {
+        "key": "-",
+        "mod": true
+      },
+      {
+        "key": "_",
+        "mod": true
+      },
+      {
+        "code": "Minus",
+        "mod": true
+      },
+      {
+        "code": "NumpadSubtract",
+        "mod": true
+      }
+    ],
+    "display": "Ctrl/Cmd+-"
+  },
+  {
+    "action": "zoomReset",
+    "label": "Zoom to 100%",
+    "group": "View",
+    "keys": [
+      {
+        "code": "Digit0",
+        "mod": true
+      },
+      {
+        "key": "0",
+        "mod": true
+      }
+    ],
+    "display": "Ctrl/Cmd+0"
+  },
+  {
+    "action": "fitAll",
+    "label": "Fit all boundaries",
+    "group": "View",
+    "keys": [
+      {
+        "code": "Digit1",
+        "shift": true
+      }
+    ],
+    "display": "Shift+1"
+  },
+  {
+    "action": "fitSelection",
+    "label": "Fit the selection",
+    "group": "View",
+    "keys": [
+      {
+        "code": "Digit2",
+        "shift": true
+      }
+    ],
+    "display": "Shift+2"
+  },
+  {
+    "action": "minimap",
+    "label": "Show or hide the minimap",
+    "group": "View",
+    "keys": [
+      {
+        "key": "m",
+        "shift": true
+      }
+    ],
+    "display": "Shift+M"
+  },
+  {
+    "action": "saveView",
+    "repeat": false,
+    "label": "Save the current view",
+    "group": "View",
+    "keys": [
+      {
+        "key": "1",
+        "mod": true,
+        "shift": false,
+        "alt": true
+      },
+      {
+        "key": "2",
+        "mod": true,
+        "shift": false,
+        "alt": true
+      },
+      {
+        "key": "3",
+        "mod": true,
+        "shift": false,
+        "alt": true
+      },
+      {
+        "key": "4",
+        "mod": true,
+        "shift": false,
+        "alt": true
+      },
+      {
+        "key": "5",
+        "mod": true,
+        "shift": false,
+        "alt": true
+      },
+      {
+        "key": "6",
+        "mod": true,
+        "shift": false,
+        "alt": true
+      },
+      {
+        "key": "7",
+        "mod": true,
+        "shift": false,
+        "alt": true
+      },
+      {
+        "key": "8",
+        "mod": true,
+        "shift": false,
+        "alt": true
+      },
+      {
+        "key": "9",
+        "mod": true,
+        "shift": false,
+        "alt": true
+      }
+    ],
+    "display": "Ctrl/Cmd+Alt+1…9"
+  },
+  {
+    "action": "goToView",
+    "label": "Go to a saved view",
+    "group": "View",
+    "keys": [
+      {
+        "key": "1",
+        "alt": true,
+        "shift": false
+      },
+      {
+        "key": "2",
+        "alt": true,
+        "shift": false
+      },
+      {
+        "key": "3",
+        "alt": true,
+        "shift": false
+      },
+      {
+        "key": "4",
+        "alt": true,
+        "shift": false
+      },
+      {
+        "key": "5",
+        "alt": true,
+        "shift": false
+      },
+      {
+        "key": "6",
+        "alt": true,
+        "shift": false
+      },
+      {
+        "key": "7",
+        "alt": true,
+        "shift": false
+      },
+      {
+        "key": "8",
+        "alt": true,
+        "shift": false
+      },
+      {
+        "key": "9",
+        "alt": true,
+        "shift": false
+      }
+    ],
+    "display": "Alt+1…9"
+  },
+  {
+    "action": "hidePanels",
+    "repeat": false,
+    "label": "Hide or show panels",
+    "group": "View",
+    "keys": [
+      {
+        "key": "\\",
+        "mod": true,
+        "shift": false
+      },
+      {
+        "code": "Backslash",
+        "mod": true,
+        "shift": false
+      }
+    ],
+    "display": "Ctrl/Cmd+\\"
+  },
+  {
+    "action": "play",
+    "label": "Play",
+    "group": "Run",
+    "keys": [
+      {
+        "key": " ",
+        "code": "Space",
+        "shift": true
+      }
+    ],
+    "display": "Shift+Space"
+  },
+  {
+    "action": "preview",
+    "label": "Preview export",
+    "group": "Run",
+    "keys": [
+      {
+        "key": "Enter",
+        "mod": true
+      }
+    ],
+    "inText": true,
+    "display": "Ctrl/Cmd+Enter"
+  },
+  {
+    "action": "askAI",
+    "label": "Request on selection",
+    "group": "Run",
+    "keys": [
+      {
+        "key": "k",
+        "mod": true,
+        "shift": false
+      }
+    ],
+    "display": "Ctrl/Cmd+K"
+  },
+  {
+    "action": "export",
+    "label": "Export…",
+    "group": "Run",
+    "keys": [
+      {
+        "key": "e",
+        "mod": true,
+        "shift": false
+      }
+    ],
+    "display": "Ctrl/Cmd+E"
+  },
+  {
+    "action": "commandPalette",
+    "withoutProject": true,
+    "label": "Command palette",
+    "group": "Help",
+    "keys": [
+      {
+        "key": "/",
+        "mod": true,
+        "shift": false
+      }
+    ],
+    "display": "Ctrl/Cmd+/"
+  },
+  {
+    "action": "help",
+    "repeat": false,
+    "withoutProject": true,
+    "label": "Keyboard shortcuts",
+    "group": "Help",
+    "keys": [
+      {
+        "key": "F1",
+        "shift": false
+      }
+    ],
+    "display": "F1"
+  },
+  {
+    "action": "holdPan",
+    "label": "Hold to pan",
+    "group": "Tools",
+    "keys": [
+      {
+        "key": " ",
+        "shift": false
+      }
+    ],
+    "scope": "held",
+    "palette": false,
+    "display": "Space"
+  },
+  {
+    "action": "holdZoom",
+    "label": "Hold to zoom",
+    "group": "Tools",
+    "keys": [
+      {
+        "key": "z",
+        "shift": false
+      }
+    ],
+    "scope": "held",
+    "palette": false,
+    "display": "Z"
+  },
+  {
+    "action": "nextSlide",
+    "label": "Next slide",
+    "group": "Run",
+    "keys": [
+      {
+        "key": "ArrowRight",
+        "shift": false
+      },
+      {
+        "key": "ArrowDown",
+        "shift": false
+      },
+      {
+        "key": " ",
+        "shift": false
+      },
+      {
+        "key": "PageDown",
+        "shift": false
+      }
+    ],
+    "scope": "presentation",
+    "palette": false,
+    "display": "Right / Down / Space / PageDown"
+  },
+  {
+    "action": "previousSlide",
+    "label": "Previous slide",
+    "group": "Run",
+    "keys": [
+      {
+        "key": "ArrowLeft",
+        "shift": false
+      },
+      {
+        "key": "ArrowUp",
+        "shift": false
+      },
+      {
+        "key": "PageUp",
+        "shift": false
+      }
+    ],
+    "scope": "presentation",
+    "palette": false,
+    "display": "Left / Up / PageUp"
+  },
+  {
+    "action": "exitPresentation",
+    "label": "Stop presentation",
+    "group": "Run",
+    "keys": [
+      {
+        "key": "Escape",
+        "shift": false
+      }
+    ],
+    "scope": "presentation",
+    "palette": false,
+    "display": "Escape"
+  }
+]

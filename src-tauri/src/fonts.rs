@@ -47,3 +47,5 @@ pub fn load_canvas_font(id: String) -> Result<String, crate::native_error::Nativ
         Ok(desegnos_core::limits::image_data_uri("font/ttf", &bytes))
     })
 }
+
+include!(concat!(env!("OUT_DIR"), "/gpui_rpc_fonts.rs"));

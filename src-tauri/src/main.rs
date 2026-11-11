@@ -23,6 +23,7 @@ mod linux_startup;
 mod local_site;
 mod native_error;
 mod native_files;
+mod native_rpc;
 #[cfg(all(target_os = "linux", feature = "portal-dialogs"))]
 mod portal;
 mod project_history;
@@ -42,6 +43,33 @@ include!(concat!(env!("OUT_DIR"), "/registered_commands.rs"));
 use tauri::Manager;
 
 fn main() {
+    // The packaged entry point starts the native editor. The same executable remains
+    // the service host when GPUI connects through its inherited private pipe.
+    if !cfg!(feature = "native-tests")
+        && !std::env::args().any(|arg| matches!(arg.as_str(), "--gpui-backend" | "--web-editor"))
+    {
+        let executable = match std::env::current_exe() {
+            Ok(path) => path.with_file_name(if cfg!(windows) { "desegnos-gpui.exe" } else { "desegnos-gpui" }),
+            Err(error) => { eprintln!("Desegnos could not find its editor: {error}"); std::process::exit(1); }
+        };
+        let mut command = std::process::Command::new(&executable);
+        command.args(std::env::args_os().skip(1));
+        #[cfg(target_os = "linux")]
+        {
+            command.env("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+            if std::env::var_os("DESEGNOS_HARDWARE_RENDERING").is_none() {
+                command.env("LIBGL_ALWAYS_SOFTWARE", "1").env("GALLIUM_DRIVER", "llvmpipe");
+            }
+            if std::env::var_os("DISPLAY").is_some() {
+                command.env_remove("WAYLAND_DISPLAY").env_remove("WAYLAND_SOCKET")
+                    .env("GDK_BACKEND", "x11").env("XDG_SESSION_TYPE", "x11");
+            }
+        }
+        match command.status() {
+            Ok(status) => std::process::exit(status.code().unwrap_or(1)),
+            Err(error) => { eprintln!("Desegnos could not start its GPUI editor ({}): {error}. Build both desktop packages with npm run build.", executable.display()); std::process::exit(1); }
+        }
+    }
     crash_report::install_hook();
     #[cfg(target_os = "linux")]
     if let Err(error) = linux_startup::prepare() {
@@ -89,6 +117,10 @@ fn main() {
             app.manage(std::sync::Mutex::new(services.generation));
             app.manage(std::sync::Mutex::new(services.identity));
             shutdown::install(app.handle().clone())?;
+            if std::env::args().any(|arg| arg == "--gpui-backend") {
+                native_rpc::start(app.handle().clone());
+                return Ok(());
+            }
             // The editor window is created only now, so its commands work from the first render.
             let config = app
                 .config()

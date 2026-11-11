@@ -1828,6 +1828,8 @@ pub async fn apply_generation(
         .await
 }
 
+include!(concat!(env!("OUT_DIR"), "/gpui_rpc_generation.rs"));
+
 #[cfg(test)]
 mod unreadable_reply_retry_tests {
     #[test]

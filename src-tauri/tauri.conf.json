@@ -3,10 +3,10 @@
   "productName": "Desegnos",
   "identifier": "io.github.chelij.desegnos",
   "build": {
-    "beforeDevCommand": "npm run dev",
-    "beforeBuildCommand": "npm run build",
+    "beforeDevCommand": "npm run dev:web",
+    "beforeBuildCommand": "node scripts/prepare-gpui-bundle.mjs",
     "devUrl": "http://127.0.0.1:1420",
-    "frontendDist": "../dist"
+    "frontendDist": "native-host"
   },
   "app": {
     "windows": [
