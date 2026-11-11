@@ -695,6 +695,9 @@ impl AppView {
         {
             self.dock_layout = layout;
         }
+        if name == "get_app_settings" {
+            self.load_recent_commands(&value);
+        }
         if matches!(
             name,
             "set_show_start_page" | "set_editor_theme" | "set_editor_layout"
