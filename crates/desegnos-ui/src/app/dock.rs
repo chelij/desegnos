@@ -327,6 +327,7 @@ impl AppView {
                 let icon_name = match key {
                     "history" => "history",
                     "export" => "external",
+                    "layers" => "layers",
                     _ => "properties",
                 };
                 dock = dock.child(
