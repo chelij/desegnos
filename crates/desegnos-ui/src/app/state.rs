@@ -1029,7 +1029,11 @@ impl AppView {
     }
     pub(super) fn open_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.web.is_some() {
-            let show = self.modal.is_none() && self.panel.is_none() && !self.home;
+            // The page stays hidden until it reports back, so the overlay's loading state shows.
+            let show = self.modal.is_none()
+                && self.panel.is_none()
+                && !self.home
+                && self.preview_wait.is_none();
             if let Some(web) = &self.web {
                 let _ = web.set_visible(show);
             }
@@ -1076,8 +1080,10 @@ frame.src={source};
             .build_as_child(window)
         {
             Ok(web) => {
+                let _ = web.set_visible(false);
                 self.web = Some(web);
                 self.preview_wait = Some(Instant::now());
+                cx.notify();
             }
             Err(e) => {
                 self.error = Some(format!("Preview could not open: {e}"));
