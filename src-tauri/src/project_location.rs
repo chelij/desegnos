@@ -1,6 +1,7 @@
 use crate::native_files::{LockExt, SMALL_RECORD_BYTES, lock_for_update, read_json};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeMap,
     path::{Path, PathBuf},
     sync::Mutex,
 };
@@ -35,13 +36,19 @@ pub enum EditorTheme {
     Dark,
 }
 
-#[derive(ts_rs::TS, Clone, Copy, Serialize, Deserialize)]
+#[derive(ts_rs::TS, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct EditorLayout {
     dock_width: f64,
     properties_height: f64,
     properties_collapsed: bool,
     layers_collapsed: bool,
+    /// Relative heights of the dock sections, by panel key.
+    #[serde(default)]
+    panel_weights: BTreeMap<String, f64>,
+    /// Dock sections the editor collapsed; History and Export start open.
+    #[serde(default)]
+    collapsed_panels: Vec<String>,
 }
 impl Default for EditorLayout {
     fn default() -> Self {
@@ -50,9 +57,13 @@ impl Default for EditorLayout {
             properties_height: 504.,
             properties_collapsed: false,
             layers_collapsed: false,
+            panel_weights: BTreeMap::new(),
+            collapsed_panels: vec![],
         }
     }
 }
+
+const PANEL_KEYS: [&str; 4] = ["history", "export", "properties", "layers"];
 
 #[derive(ts_rs::TS, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -193,6 +204,15 @@ pub fn set_editor_layout(
         {
             return Err("Choose a valid editor panel size.".into());
         }
+        if value.panel_weights.iter().any(|(key, weight)| {
+            !PANEL_KEYS.contains(&key.as_str()) || !weight.is_finite() || *weight <= 0.
+        }) || value
+            .collapsed_panels
+            .iter()
+            .any(|key| !PANEL_KEYS.contains(&key.as_str()))
+        {
+            return Err("Choose a valid editor panel layout.".into());
+        }
         let state = state.locked();
         let settings = update_settings(state.directory(), |settings| {
             settings.editor_layout = Some(value);
@@ -252,6 +272,15 @@ include!(concat!(env!("OUT_DIR"), "/gpui_rpc_project_location.rs"));
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn layouts_saved_before_dock_preferences_still_load() {
+        let layout: EditorLayout = serde_json::from_str(
+            r#"{"dockWidth":340,"propertiesHeight":400,"propertiesCollapsed":true,"layersCollapsed":false}"#,
+        )
+        .unwrap();
+        assert!(layout.panel_weights.is_empty());
+        assert!(layout.collapsed_panels.is_empty());
+    }
     #[test]
     fn documents_default_and_persisted_override_and_reset() {
         let root =

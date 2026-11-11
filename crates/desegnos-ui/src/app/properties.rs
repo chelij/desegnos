@@ -328,8 +328,8 @@ impl AppView {
         let pending = self
             .property_fields
             .inputs
-            .iter()
-            .filter_map(|(_, field)| {
+            .values()
+            .filter_map(|field| {
                 let text = field.state.read(cx).value().to_string();
                 (text != field.initial).then(|| (text, field.commit.clone()))
             })
@@ -481,7 +481,7 @@ impl AppView {
         if let Some(hit) = &single {
             let target = hit.clone();
             let label = hit.element.label();
-            body = body.child(self.field_text(
+            let name = self.field_text(
                 "property-name",
                 Some(&label),
                 "Name",
@@ -501,7 +501,14 @@ impl AppView {
                 },
                 window,
                 cx,
-            ));
+            );
+            if self.focus_name
+                && let Some(field) = self.property_fields.inputs.get("property-name")
+            {
+                window.focus(&field.state.read(cx).focus_handle(cx));
+                self.focus_name = false;
+            }
+            body = body.child(name);
         }
 
         if text_kind {
@@ -1437,7 +1444,7 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let padding = shared(targets, |element| element_padding(element));
+        let padding = shared(targets, element_padding);
         let uniform = padding.as_ref().and_then(uniform_padding);
         let expanded = self
             .cache

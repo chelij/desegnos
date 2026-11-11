@@ -166,7 +166,9 @@ export type DesignException = { id: string, rule: string, reason: string, scope:
 
 export type DossierTarget = { pageId: string, elementId: string, };
 
-export type EditorLayout = { dockWidth: number, propertiesHeight: number, propertiesCollapsed: boolean, layersCollapsed: boolean, };
+export type EditorLayout = { dockWidth: number, propertiesHeight: number, propertiesCollapsed: boolean, layersCollapsed: boolean,
+panelWeights: { [key in string]: number },
+collapsedPanels: Array<string>, };
 
 export type EditorTheme = "system"
   | "light"

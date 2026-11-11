@@ -429,6 +429,12 @@ impl AppView {
         if name == "edit_project" && args["command"]["type"] == "delete_items" {
             self.set_notice("Deleted selection.", true, cx);
         }
+        if name == "edit_project"
+            && args["command"]["type"] == "rename_project"
+            && matches!(self.modal, Some(Modal::RenameProject))
+        {
+            self.modal = None;
+        }
         let previous_project = self.session.project().id;
         self.cache.insert(name.into(), value.clone());
         if value.get("project").is_some() && value.get("openProjects").is_some() {
@@ -683,13 +689,10 @@ impl AppView {
                 .insert("identity-selection".into(), value.clone());
         }
         if name == "get_app_settings"
-            && let Some(mut layout) = value
+            && let Some(layout) = value
                 .get("editorLayout")
                 .and_then(|v| serde_json::from_value::<super::dock::Layout>(v.clone()).ok())
         {
-            // Section heights and open History/Export survive the reload the host answers with.
-            layout.weights = std::mem::take(&mut self.dock_layout.weights);
-            layout.panels = std::mem::take(&mut self.dock_layout.panels);
             self.dock_layout = layout;
         }
         if matches!(

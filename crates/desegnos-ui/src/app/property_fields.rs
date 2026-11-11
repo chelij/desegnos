@@ -48,6 +48,7 @@ pub(super) fn shown_number(value: f64) -> String {
 }
 
 impl AppView {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn property_state(
         &mut self,
         key: &str,
@@ -181,6 +182,7 @@ impl AppView {
             .child(Input::new(&state).small().h(px(64.)).w_full())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn field_number(
         &mut self,
         key: &str,
@@ -405,6 +407,7 @@ impl AppView {
             .on_click(cx.listener(move |s, _, _, cx| toggle(s, cx)))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn field_select(
         &mut self,
         key: &str,

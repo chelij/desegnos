@@ -7,6 +7,7 @@ use gpui_component::input::{Input, InputEvent};
 
 const ROW_HEIGHT: f32 = 28.;
 const MENU_WIDTH: f32 = 200.;
+type SectionAdd = Option<(&'static str, fn(&mut AppView, &mut Context<AppView>))>;
 
 #[derive(Clone)]
 struct LayerDrag {
@@ -387,7 +388,7 @@ impl AppView {
         &self,
         key: &'static str,
         title: &str,
-        add: Option<(&'static str, fn(&mut Self, &mut Context<Self>))>,
+        add: SectionAdd,
         cx: &Context<Self>,
     ) -> Div {
         let open = self.section_open(key);
@@ -1312,6 +1313,7 @@ impl AppView {
         }
         groups
     }
+    #[allow(clippy::too_many_arguments)]
     fn element_row(
         &mut self,
         page: Uuid,

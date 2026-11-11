@@ -533,7 +533,10 @@ impl AppView {
                 self.invoke("save_project_copy", json!({}), cx);
             }
             MenuAction::CloseProject => self.close_tab(self.session.project().id.to_string(), cx),
-            MenuAction::RenameProject => self.show_panel("project", cx),
+            MenuAction::RenameProject => {
+                self.fields.reset("rename-project");
+                self.modal = Some(Modal::RenameProject);
+            }
             MenuAction::OpenRecent(path) => {
                 self.invoke("open_recent_project", json!({"path":path}), cx)
             }

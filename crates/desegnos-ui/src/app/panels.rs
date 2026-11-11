@@ -197,6 +197,29 @@ impl AppView {
                         ))
                         .child(self.button("save-named", "Save", |s, _, cx| s.save_named(cx), cx));
                 }
+                Modal::RenameProject => {
+                    dialog = dialog
+                        .child("Rename project")
+                        .child(self.fields.input(
+                            "rename-project",
+                            "Project name",
+                            self.session.project().name.clone(),
+                            FieldMode::Single,
+                            window,
+                            cx,
+                        ))
+                        .child(self.button(
+                            "rename-project-submit",
+                            "Rename project",
+                            |s, _, cx| {
+                                let name = s.fields.value("rename-project", cx).trim().to_owned();
+                                if !name.is_empty() {
+                                    s.execute(Command::RenameProject { name }, cx);
+                                }
+                            },
+                            cx,
+                        ));
+                }
                 Modal::SaveConflict(conflict) => {
                     dialog = dialog.child("The project file changed").child(
                         conflict["message"]
@@ -412,6 +435,21 @@ impl AppView {
                     .flex()
                     .items_center()
                     .justify_center()
+                    .capture_key_down(cx.listener(
+                        |s, event: &KeyDownEvent, _, cx| {
+                            if event.keystroke.key == "escape" {
+                                s.modal = None;
+                                s.cache.remove("quit-save-queue");
+                                s.cache.remove("quit-save-after-flush");
+                                s.cache.remove("quit-after-flush");
+                                s.cache.remove("update-version");
+                                s.cache.remove("retry-generation");
+                                s.cache.remove("playing-preview");
+                                cx.stop_propagation();
+                                cx.notify();
+                            }
+                        },
+                    ))
                     .child(dialog),
             );
         }
@@ -729,11 +767,10 @@ impl AppView {
                         if id == u64::MAX - 2 {
                             s.crash_failure = None;
                         }
-                        if id == u64::MAX {
-                            if let Some(message) = s.workspace["recoveryError"].as_str() {
-                                s.dismissed_recovery
-                                    .insert(format!("error:{message}"));
-                            }
+                        if id == u64::MAX
+                            && let Some(message) = s.workspace["recoveryError"].as_str()
+                        {
+                            s.dismissed_recovery.insert(format!("error:{message}"));
                         }
                         cx.notify();
                     })),
@@ -896,6 +933,8 @@ impl AppView {
             .rounded_md()
             .flex()
             .flex_col()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 div()
                     .px_4()
