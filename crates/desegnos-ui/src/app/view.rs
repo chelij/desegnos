@@ -138,23 +138,22 @@ impl AppView {
             _ => 0.,
         }
     }
-    /// Where the surface column's right edge sits: beside the dock, or the window on Home.
-    pub(super) fn panel_right(&self) -> f64 {
-        if self.home {
-            0.
-        } else {
-            self.right_inset() - self.side_panel_width()
-        }
-    }
-    pub(super) fn right_inset(&self) -> f64 {
-        let dock = if self.panels_hidden {
+    /// The dock keeps its own width whether or not a surface is open beside it.
+    pub(super) fn dock_width(&self) -> f64 {
+        if self.panels_hidden {
             0.
         } else if self.dock_layout.properties_collapsed && self.dock_layout.layers_collapsed {
             36.
         } else {
             self.dock_layout.dock_width
-        };
-        dock + self.side_panel_width()
+        }
+    }
+    /// Where the surface column's right edge sits: the dock's left edge, or the window on Home.
+    pub(super) fn panel_right(&self) -> f64 {
+        if self.home { 0. } else { self.dock_width() }
+    }
+    pub(super) fn right_inset(&self) -> f64 {
+        self.dock_width() + self.side_panel_width()
     }
     pub(super) fn key_up(&mut self, event: &KeyUpEvent, _: &mut Window, cx: &mut Context<Self>) {
         match event.keystroke.key.as_str() {
