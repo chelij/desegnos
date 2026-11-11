@@ -119,7 +119,7 @@ const BOUNDARY_LABEL = {x: 90, y: 49};       // the label above the first page b
 const SECOND_PAGE_LABEL = {x: 826, y: 49};     // the second page's label, above its boundary
 const ADD_PHONE = {x: 1240, y: 300};           // "Add phone size" with the boundary panel at the end
 const GRID_BUTTON = {x: 1242, y: 888};         // status bar's "8 px grid" button
-const HISTORY_BUTTON = {x: 924, y: 22};        // app bar clock, with the Preview button present
+const HISTORY_BUTTON = {x: 966, y: 22};        // app bar clock, with the Preview button present
 const DOCK_CLOSE = {x: 1361, y: 60};           // dock section's close cross
 const LAYERS = {boundary: {x: 1200, y: 711}, top: {x: 1200, y: 744}};
 const SAVE = {name: {x: 670, y: 430}, submit: {x: 690, y: 490}};
@@ -248,7 +248,9 @@ async function palette(query, row = 0) {
     await type(query);
     await delay(450);
   }
-  await click(PALETTE_ROW.x, PALETTE_ROW.y + PALETTE_ROW.step * row);
+  // Enter runs the highlighted first match; only later rows need a click.
+  if (row === 0) await key('Return');
+  else await click(PALETTE_ROW.x, PALETTE_ROW.y + PALETTE_ROW.step * row);
   await delay(700);
 }
 
@@ -340,11 +342,9 @@ try {
     await delay(200);
     await click(TEXT_POINT.x, TEXT_POINT.y);
     await delay(800);
-    await click(TEXT_FIELD.x, TEXT_FIELD.y);
-    await delay(300);
     await type('Smoke text');
     await delay(250);
-    await clickAway();
+    await key('Return');
     await delay(700);
   });
 
