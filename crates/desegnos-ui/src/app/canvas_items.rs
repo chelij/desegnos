@@ -1130,9 +1130,12 @@ impl AppView {
         // and the custom size fields together.
         let adding = self.size_add_open();
         if adding {
+            // The dock is narrower than three labels: grow the buttons to share their line and
+            // let the row wrap instead of pushing the last one past the panel's edge.
             let mut add_presets = div()
                 .w_full()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .gap(px(crate::theme::SPACE_2));
             for preset in [
@@ -1147,6 +1150,7 @@ impl AppView {
                         format!("Add {label}"),
                         cx,
                     )
+                    .flex_auto()
                     .tooltip(crate::ui::tip(format!("{width} × {height}")))
                     .on_click(cx.listener(move |s, _, _, cx| {
                         s.add_page_size(page_id, label.clone(), width, height, cx);
@@ -1170,26 +1174,39 @@ impl AppView {
             };
             let custom_valid = whole(&self.fields.value(&width_key, cx))
                 && whole(&self.fields.value(&height_key, cx));
+            // Four digits and the 'px' unit need real width: thirds of the row truncated them.
             let mut custom = div()
                 .w_full()
-                .grid()
-                .grid_cols(3)
+                .flex()
+                .flex_wrap()
+                .items_center()
                 .gap(px(crate::theme::SPACE_2))
-                .child(crate::ui::prefixed_field(
-                    SharedString::from(format!("field-{width_key}")),
-                    "W",
-                    Some("px"),
-                    &width_state,
-                    cx,
-                ))
-                .child(crate::ui::prefixed_field(
-                    SharedString::from(format!("field-{height_key}")),
-                    "H",
-                    Some("px"),
-                    &height_state,
-                    cx,
-                ));
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(82.))
+                        .child(crate::ui::prefixed_field(
+                            SharedString::from(format!("field-{width_key}")),
+                            "W",
+                            Some("px"),
+                            &width_state,
+                            cx,
+                        )),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(82.))
+                        .child(crate::ui::prefixed_field(
+                            SharedString::from(format!("field-{height_key}")),
+                            "H",
+                            Some("px"),
+                            &height_state,
+                            cx,
+                        )),
+                );
             let add = crate::ui::dock_action("boundary-add-custom-size", "Add", cx)
+                .flex_none()
                 .tooltip(crate::ui::tip("Add custom size"));
             custom = custom.child(if custom_valid {
                 add.on_click(cx.listener(move |s, _, _, cx| {
