@@ -1,7 +1,7 @@
 use super::*;
 use std::sync::OnceLock;
 
-fn keymap() -> &'static Vec<Value> {
+pub(super) fn keymap() -> &'static Vec<Value> {
     static MAP: OnceLock<Vec<Value>> = OnceLock::new();
     MAP.get_or_init(|| {
         serde_json::from_str(include_str!("../../assets/keymap.json")).expect("bundled keymap")
@@ -73,6 +73,15 @@ impl AppView {
             if self.width_preview.take().is_some() {
                 self.width_slider = None;
                 self.refresh();
+                cx.notify();
+                return;
+            }
+            if self.context_menu.take().is_some() {
+                cx.notify();
+                return;
+            }
+            if self.layer_field.take().is_some() {
+                window.focus(&self.focus);
                 cx.notify();
                 return;
             }
@@ -302,7 +311,11 @@ impl AppView {
             "selectChild" => {
                 if let Some(hit) = self.hit() {
                     if hit.element.kind == ElementKind::Text {
-                        self.focus_text = true;
+                        // Enter starts editing the layer in place on the canvas.
+                        let target = (hit.page, hit.element.id, hit.size);
+                        self.inline_text = Some(target);
+                        self.fields
+                            .reset_prefix(&format!("inline-text:{}:", target.1));
                     } else if let Some(child) = hit.element.children.first() {
                         self.selected = Some((hit.page, child.id, hit.size));
                         self.additional.clear();
