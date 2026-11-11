@@ -435,6 +435,7 @@ impl AppView {
                 | "get_export_job"
                 | "cancel_export"
         ) && value["projectId"].is_string()
+            && args["preview"] != true
         {
             let kind = if name.contains("export") || name == "keep_pointer_code" {
                 "export"
@@ -504,12 +505,12 @@ impl AppView {
                 | "cancel_export"
         ) && !value.is_null()
         {
-            self.cache.insert("export".into(), value.clone());
-            if value["status"] == "prepared" {
-                self.modal = Some(Modal::ExportReview);
-            }
-            if matches!(name, "start_export" | "cancel_export") {
-                self.modal = None;
+            // A preview renders its own temporary folder; it never replaces the export job.
+            if args["preview"] != true {
+                self.cache.insert("export".into(), value.clone());
+                if matches!(name, "start_export" | "cancel_export") {
+                    self.modal = None;
+                }
             }
             if value["status"] == "ready" {
                 self.native_queue
@@ -528,6 +529,11 @@ impl AppView {
             && let Some(path) = value.get("path").and_then(Value::as_str)
         {
             self.cache.insert("export-path".into(), json!(path));
+        }
+        if name == "save_ai_settings" {
+            for key in ["ai-dirty", "ai-image-draft", "ai-reasoning-value"] {
+                self.cache.remove(key);
+            }
         }
 
         if name == "edit_project"

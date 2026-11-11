@@ -1113,6 +1113,7 @@ mod rules;
 mod selection_edit;
 mod selection_items;
 mod state;
+mod style_guide;
 mod styles;
 mod transform;
 mod usage;
