@@ -685,6 +685,8 @@ impl AppView {
 const HANDLE_CORNERS: [(i8, i8); 4] = [(-1, -1), (1, -1), (-1, 1), (1, 1)];
 const CORNER_NAMES: [&str; 4] = ["nw", "ne", "sw", "se"];
 const BAR_HEIGHT: f64 = 33.;
+/// The selection bar's border-box height: 27px buttons in a 29px align track, 2px padding, 1px border.
+const SELECTION_BAR_HEIGHT: f64 = 35.;
 
 /// One stroked segment of an icon, drawn in the reference icon's 16-unit box scaled to 15 px.
 fn stroke_icon(segments: &[(f64, f64, f64, f64)], color: Hsla) -> Div {
@@ -710,14 +712,18 @@ fn stroke_icon(segments: &[(f64, f64, f64, f64)], color: Hsla) -> Div {
     icon
 }
 
-fn square_outline(rect: Rect, color: Hsla) -> Div {
-    let (x1, y1, x2, y2) = (rect.x, rect.y, rect.x + rect.width, rect.y + rect.height);
+/// The duplicate glyph: a front square and a back one left open where they overlap.
+fn copy_icon(color: Hsla) -> Div {
     stroke_icon(
         &[
-            (x1, y1, x2, y1),
-            (x2, y1, x2, y2),
-            (x2, y2, x1, y2),
-            (x1, y2, x1, y1),
+            (5.5, 5.5, 13.5, 5.5),
+            (13.5, 5.5, 13.5, 13.5),
+            (13.5, 13.5, 5.5, 13.5),
+            (5.5, 13.5, 5.5, 5.5),
+            (10.5, 5.5, 10.5, 2.5),
+            (10.5, 2.5, 2.5, 2.5),
+            (2.5, 2.5, 2.5, 10.5),
+            (2.5, 10.5, 5.5, 10.5),
         ],
         color,
     )
@@ -1244,7 +1250,7 @@ impl AppView {
         let width = 29.
             + 5.
             + 151.
-            + if wide { 52. } else { 0. }
+            + if wide { 51. } else { 0. }
             + 5.
             + 52.
             + 27. * 4.
@@ -1260,7 +1266,7 @@ impl AppView {
         let top = if below {
             screen.y + screen.height + 8.
         } else {
-            screen.y - 8. - BAR_HEIGHT
+            screen.y - 8. - SELECTION_BAR_HEIGHT
         };
         let text: Hsla = crate::theme::tokens(cx).text.into();
         let fill = self.selection_fill();
@@ -1291,7 +1297,7 @@ impl AppView {
             .absolute()
             .left(px(left as f32))
             .top(px(top as f32))
-            .h(px(BAR_HEIGHT as f32))
+            .h(px(SELECTION_BAR_HEIGHT as f32))
             .flex()
             .items_center()
             .gap(px(1.))
@@ -1305,6 +1311,7 @@ impl AppView {
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .child(
                 div()
+                    .id("selection-fill")
                     .flex_none()
                     .w(px(27.))
                     .h(px(27.))
@@ -1320,7 +1327,8 @@ impl AppView {
                     .hover(|d| d.border_color(crate::theme::tokens(cx).text))
                     .child(
                         ColorPicker::new(&picker).with_size(gpui_component::Size::Size(px(21.))),
-                    ),
+                    )
+                    .tooltip(bar_tooltip("Fill colour".into())),
             )
             .child(self.divider(cx));
         let mut align = div()
@@ -1394,8 +1402,8 @@ impl AppView {
                 .items_center()
                 .gap(px(1.))
                 .p(px(1.))
-                .rounded(px(4.))
-                .bg(chrome_color(0xf0f0f0, cx));
+                .rounded(px(crate::theme::RADIUS_SM))
+                .bg(crate::theme::tokens(cx).control_track);
             for (action, segments) in [
                 (
                     "distributeHorizontal",
@@ -1439,7 +1447,10 @@ impl AppView {
                 "selection-request".into(),
                 None,
                 true,
-                div().text_size(px(11.)).child("Request"),
+                div()
+                    .text_size(px(11.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .child("Request"),
                 |s, w, cx| {
                     s.perform("askAI", "", w, cx);
                 },
@@ -1491,15 +1502,7 @@ impl AppView {
                 "selection-duplicate".into(),
                 Some(27.),
                 true,
-                square_outline(
-                    Rect {
-                        x: 5.5,
-                        y: 5.5,
-                        width: 8.,
-                        height: 8.,
-                    },
-                    text,
-                ),
+                copy_icon(text),
                 |s, w, cx| {
                     s.perform("duplicate", "", w, cx);
                 },
