@@ -117,7 +117,7 @@ const TEXT_FIELD = {x: 1260, y: 408};          // text layer's multiline "Text" 
 const FILL_FIELD = {x: 1212, y: 220};          // fill row once the properties body is scrolled to the end
 const BOUNDARY_LABEL = {x: 90, y: 49};       // the label above the first page boundary
 const SECOND_PAGE_LABEL = {x: 826, y: 49};     // the second page's label, above its boundary
-const ADD_PHONE = {x: 1240, y: 300};           // "Add phone size" with the boundary panel at the end
+const ADD_PHONE = {x: 1159, y: 434};           // "Add phone size" with the boundary panel at the end
 const GRID_BUTTON = {x: 1242, y: 888};         // status bar's "8 px grid" button
 const HISTORY_BUTTON = {x: 966, y: 22};        // app bar clock, with the Preview button present
 const DOCK_CLOSE = {x: 1361, y: 60};           // dock section's close cross
@@ -413,8 +413,6 @@ try {
     await delay(500);
     await type('g', ['Control']);
     await delay(800);
-    await click(LAYERS.top.x, LAYERS.top.y);
-    await delay(500);
     await type('g', ['Control', 'Shift']);
     await delay(800);
   });
@@ -437,7 +435,6 @@ try {
     await delay(800);
     await wheel(PROPERTIES.x, PROPERTIES.y, 20);
     await delay(600);
-    await debugShot('dbg-19');
     await click(ADD_PHONE.x, ADD_PHONE.y);
     await delay(1600);
   });
