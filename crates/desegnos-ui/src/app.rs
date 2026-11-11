@@ -265,6 +265,8 @@ pub struct AppView {
     reference_handles: [FocusHandle; 4],
     reference_resize: Option<(desegnos_core::ReferenceItem, i8, i8)>,
     minimap_drag: bool,
+    /// The canvas dot grid's bitmap, rebuilt only when its size, step or colour changes.
+    grid_image: Rc<RefCell<Option<grid::GridImage>>>,
 }
 impl AppView {
     pub fn new(backend: Backend, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -368,6 +370,7 @@ impl AppView {
             reference_handles: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             reference_resize: None,
             minimap_drag: false,
+            grid_image: Rc::default(),
         };
         app.usage.start(usage::now_ms());
         window.focus(&app.focus);
