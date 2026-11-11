@@ -547,7 +547,7 @@ impl AppView {
             }
             MenuAction::AiSettings => self.show_panel("ai", cx),
             MenuAction::SetMode(mode) => self.execute(Command::SetGenerationMode { mode }, cx),
-            MenuAction::StyleGuide => self.show_panel("rules", cx),
+            MenuAction::StyleGuide => self.show_panel("style", cx),
             MenuAction::ImportContext => self.show_panel("import", cx),
             MenuAction::ProjectBrief => self.show_panel("project", cx),
             MenuAction::ShowStartPage(value) => {
