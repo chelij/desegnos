@@ -112,15 +112,19 @@ impl AppView {
                 return;
             }
         }
-        if e.click_count >= 2
+        // React selects a text layer on a single click and only edits it on a double-click:
+        // the second press of the burst edits, and a third press is a fresh single click.
+        if self.tool == "select"
+            && e.button == MouseButton::Left
+            && e.click_count == 2
             && let Some(hit) = self.hits.iter().rev().find(|h| {
                 h.editable
+                    && h.element.kind == ElementKind::Text
                     && wx >= h.rect.x
                     && wx <= h.rect.x + h.rect.width
                     && wy >= h.rect.y
                     && wy <= h.rect.y + h.rect.height
             })
-            && hit.element.kind == ElementKind::Text
         {
             let target = (hit.page, hit.element.id, hit.size);
             self.selected = Some(target);
