@@ -452,7 +452,7 @@ impl AppView {
         body: Div,
         cx: &mut Context<Self>,
     ) -> Div {
-        let open = self.section_open(id);
+        let open = self.property_section_open(id);
         let header = div()
             .w_full()
             .flex()
@@ -509,7 +509,7 @@ impl AppView {
         section
     }
 
-    pub(super) fn section_open(&self, id: &str) -> bool {
+    pub(super) fn property_section_open(&self, id: &str) -> bool {
         !self
             .cache
             .get("properties-collapsed")
