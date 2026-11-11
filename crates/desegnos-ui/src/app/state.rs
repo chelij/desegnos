@@ -48,7 +48,6 @@ impl AppView {
             "edit_project"
                 | "undo_project"
                 | "redo_project"
-                | "__property"
                 | "__page"
                 | "new_untitled_project"
                 | "open_project"

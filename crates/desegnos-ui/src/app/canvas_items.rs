@@ -638,7 +638,7 @@ impl AppView {
             size_id: None,
         };
         if let Some(note) = self.behaviour_note(&source, cx)
-            && self.section_open("props-behaviour")
+            && self.property_section_open("props-behaviour")
         {
             body = body.child(
                 div()
