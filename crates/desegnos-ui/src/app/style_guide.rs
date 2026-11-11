@@ -245,7 +245,7 @@ impl AppView {
                         if value.trim().is_empty() {
                             s.clear_project_rule(&topic, cx);
                         } else {
-                            s.set_project_rule(&topic, &value, cx);
+                            s.set_project_rule(&topic, value, cx);
                         }
                     }
                 })

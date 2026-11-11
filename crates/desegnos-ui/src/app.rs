@@ -145,6 +145,7 @@ struct OpenFailure {
 #[derive(Clone)]
 enum Modal {
     Save,
+    RenameProject,
     SaveConflict(Value),
     Quit,
     UpdateInstalled,
@@ -654,6 +655,13 @@ impl AppView {
                 .iter()
                 .any(|p| matches!(p.command.as_str(), "start_generation" | "retry_generation")),
             "start-export" => self.pending.iter().any(|p| p.command == "start_export"),
+            "rename-project-submit" => {
+                self.fields.value("rename-project", cx).trim().is_empty()
+                    || self
+                        .pending
+                        .iter()
+                        .any(|p| p.command == "edit_project")
+            }
             _ => false,
         };
         Button::new(SharedString::from(id.to_owned()))
@@ -1151,13 +1159,18 @@ impl Render for AppView {
             root = root.child(menu);
         }
         root = root.child(self.render_layer_menu(window, cx));
-        // History and Export live in the dock, so the floating panel surface stays closed for them.
+        // History and Export live in the dock, so the floating panel surface stays closed for
+        // them while every other panel still opens over the canvas.
         let dock_panel = self
             .panel
             .filter(|panel| matches!(*panel, "history" | "export"));
-        self.panel = None;
+        if dock_panel.is_some() {
+            self.panel = None;
+        }
         let root = self.render_overlay(div().size_full().child(root), window, cx);
-        self.panel = dock_panel;
+        if dock_panel.is_some() {
+            self.panel = dock_panel;
+        }
         root.into_any_element()
     }
 }

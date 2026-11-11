@@ -1354,8 +1354,8 @@ impl AppView {
         };
         let field = self.fields.input(key, label, value, mode, window, cx);
         let flag = format!("{key}-watch");
-        if !self.cache.contains_key(&flag) {
-            self.cache.insert(flag, json!(true));
+        if let std::collections::btree_map::Entry::Vacant(entry) = self.cache.entry(flag) {
+            entry.insert(json!(true));
             let state = self.fields.state(key, "", FieldMode::Single, window, cx);
             cx.subscribe_in(&state, window, |s, _, event, _, cx| {
                 if matches!(event, InputEvent::Blur) {

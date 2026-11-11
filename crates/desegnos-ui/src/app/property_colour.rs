@@ -65,6 +65,7 @@ impl AppView {
     }
 
     /// Swatch, colour picker and hex field. `value` is `None` when the selection disagrees.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn colour_field(
         &mut self,
         key: &str,

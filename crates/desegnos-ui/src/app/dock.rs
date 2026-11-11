@@ -19,11 +19,11 @@ pub(super) struct Layout {
     pub properties_collapsed: bool,
     pub layers_collapsed: bool,
     /// Relative heights of the dock sections, by panel key.
-    #[serde(skip)]
-    pub weights: BTreeMap<String, f32>,
+    #[serde(default)]
+    pub panel_weights: BTreeMap<String, f32>,
     /// History and Export sections the editor collapsed; both open by default.
-    #[serde(skip)]
-    pub panels: BTreeSet<String>,
+    #[serde(default)]
+    pub collapsed_panels: BTreeSet<String>,
     #[serde(skip)]
     pub split: Option<Split>,
 }
@@ -34,15 +34,15 @@ impl Default for Layout {
             properties_height: 504.,
             properties_collapsed: false,
             layers_collapsed: false,
-            weights: BTreeMap::new(),
-            panels: BTreeSet::new(),
+            panel_weights: BTreeMap::new(),
+            collapsed_panels: BTreeSet::new(),
             split: None,
         }
     }
 }
 impl Layout {
     fn weight(&self, key: &str) -> f32 {
-        self.weights.get(key).copied().unwrap_or(match key {
+        self.panel_weights.get(key).copied().unwrap_or(match key {
             "history" => 0.8,
             "export" => 0.9,
             "properties" => 1.6,
@@ -53,7 +53,7 @@ impl Layout {
         match key {
             "properties" => !self.properties_collapsed,
             "layers" => !self.layers_collapsed,
-            _ => !self.panels.contains(key),
+            _ => !self.collapsed_panels.contains(key),
         }
     }
     fn set_open(&mut self, key: &str, open: bool) {
@@ -62,9 +62,9 @@ impl Layout {
             "layers" => self.layers_collapsed = !open,
             _ => {
                 if open {
-                    self.panels.remove(key);
+                    self.collapsed_panels.remove(key);
                 } else {
-                    self.panels.insert(key.to_owned());
+                    self.collapsed_panels.insert(key.to_owned());
                 }
             }
         }
@@ -108,11 +108,11 @@ impl AppView {
                 let above = (split.above_px + dy as f32).clamp(minimum, pair - minimum);
                 let below = pair - above;
                 if split.total > 0. {
-                    self.dock_layout.weights.insert(
+                    self.dock_layout.panel_weights.insert(
                         split.above.clone(),
                         above / split.available * split.total,
                     );
-                    self.dock_layout.weights.insert(
+                    self.dock_layout.panel_weights.insert(
                         split.below.clone(),
                         below / split.available * split.total,
                     );
@@ -205,7 +205,7 @@ impl AppView {
                             s.panel = None;
                         }
                         s.dock_layout.set_open(key, false);
-                        cx.notify();
+                        s.save_dock(cx);
                     })),
             );
         }
@@ -256,9 +256,15 @@ impl AppView {
             .map(|key| self.dock_layout.weight(key))
             .sum::<f32>()
             .max(0.1);
+        // Collapsed headers and the splitters keep their space, so the open sections share what
+        // remains and every header stays reachable without scrolling the dock.
+        let space = (available
+            - 32. * (panels.len() - open.len()) as f32
+            - 5. * open.len().saturating_sub(1) as f32)
+            .max(120.);
         let heights = open
             .iter()
-            .map(|key| (*key, (self.dock_layout.weight(key) / total * available).max(120.)))
+            .map(|key| (*key, (self.dock_layout.weight(key) / total * space).max(120.)))
             .collect::<BTreeMap<_, _>>();
         if let Some(height) = heights.get("properties") {
             self.dock_layout.properties_height =
@@ -330,7 +336,7 @@ impl AppView {
                     above_height,
                     key,
                     height,
-                    available,
+                    space,
                     total,
                     cx,
                 ));
@@ -403,6 +409,7 @@ impl AppView {
                 ),
         )
     }
+    #[allow(clippy::too_many_arguments)]
     fn dock_splitter(
         &self,
         above: &'static str,
@@ -435,5 +442,33 @@ impl AppView {
                     cx.stop_propagation();
                 }),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Layout;
+
+    #[test]
+    fn old_layouts_load_with_default_panel_preferences() {
+        let layout: Layout = serde_json::from_str(
+            r#"{"dockWidth":340,"propertiesHeight":400,"propertiesCollapsed":true,"layersCollapsed":false}"#,
+        )
+        .unwrap();
+        assert!(layout.panel_weights.is_empty());
+        assert!(layout.collapsed_panels.is_empty());
+        assert!(layout.open("history"));
+    }
+
+    #[test]
+    fn panel_weights_and_collapsed_sections_round_trip() {
+        let mut layout = Layout::default();
+        layout.panel_weights.insert("properties".into(), 2.2);
+        layout.set_open("export", false);
+        let saved = serde_json::to_string(&layout).unwrap();
+        let loaded: Layout = serde_json::from_str(&saved).unwrap();
+        assert_eq!(loaded.weight("properties"), 2.2);
+        assert!(!loaded.open("export"));
+        assert!(loaded.open("history"));
     }
 }

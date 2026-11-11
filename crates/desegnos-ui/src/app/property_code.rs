@@ -1,6 +1,8 @@
 //! A small monospace code block: line numbers, syntax colouring and find come from the
 //! shared code-editor input.
 use super::*;
+
+type Commit = Rc<dyn Fn(&mut AppView, &str, &mut Context<AppView>)>;
 use gpui_component::input::{Input, InputEvent, InputState};
 
 /// The editor's highlighter tab for a project language; unknown languages read as JavaScript,
@@ -28,7 +30,7 @@ impl AppView {
     ) -> Div {
         let language = editor_language(language);
         let key = format!("{key}:{language}");
-        let commit: Rc<dyn Fn(&mut AppView, &str, &mut Context<AppView>)> = Rc::new(commit);
+        let commit: Commit = Rc::new(commit);
         let state = if let Some(existing) = self.property_fields.inputs.get(&key) {
             let state = existing.state.clone();
             let initial = existing.initial.clone();
@@ -40,10 +42,10 @@ impl AppView {
                     input.set_value(source.to_owned(), window, cx)
                 });
             }
-            if let Some(existing) = self.property_fields.inputs.get_mut(&key) {
-                if replaced || current == source {
-                    existing.initial = source.to_owned();
-                }
+            if let Some(existing) = self.property_fields.inputs.get_mut(&key)
+                && (replaced || current == source)
+            {
+                existing.initial = source.to_owned();
             }
             state
         } else {
@@ -63,7 +65,7 @@ impl AppView {
                     .get(&owned)
                     .map(|field| field.commit.clone());
                 if let Some(commit) = commit {
-                    commit(s, &input.read(cx).value().to_string(), cx);
+                    commit(s, input.read(cx).value().as_ref(), cx);
                 }
             })
             .detach();

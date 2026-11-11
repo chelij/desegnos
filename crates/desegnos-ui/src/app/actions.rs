@@ -306,10 +306,10 @@ impl AppView {
             .filter(|id| id.is_string())
     }
     pub(super) fn can_action(&self, action: &str) -> bool {
-        if self.home || self.workspace["project"].is_null() {
-            if binding_for(action).is_none_or(|binding| binding["withoutProject"] != true) {
-                return false;
-            }
+        if (self.home || self.workspace["project"].is_null())
+            && binding_for(action).is_none_or(|binding| binding["withoutProject"] != true)
+        {
+            return false;
         }
         match action {
             "undo" => self.workspace["canUndo"] == true && !self.native_busy,
