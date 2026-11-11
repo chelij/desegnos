@@ -17,6 +17,8 @@ struct Settings {
     show_start_page: Option<bool>,
     editor_theme: Option<EditorTheme>,
     editor_layout: Option<EditorLayout>,
+    /// The command palette's recent commands, newest first.
+    recent_commands: Option<Vec<String>>,
 }
 
 #[derive(ts_rs::TS, Serialize)]
@@ -64,6 +66,9 @@ impl Default for EditorLayout {
 }
 
 const PANEL_KEYS: [&str; 4] = ["history", "export", "properties", "layers"];
+/// The palette keeps a short list, so a stale or broken client cannot grow the settings file.
+const RECENT_COMMANDS_LIMIT: usize = 6;
+const RECENT_COMMAND_ID_CHARS: usize = 200;
 
 #[derive(ts_rs::TS, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -73,6 +78,7 @@ pub struct AppSettingsView {
     editor_theme: Option<EditorTheme>,
     #[ts(optional)]
     editor_layout: Option<EditorLayout>,
+    recent_commands: Vec<String>,
 }
 
 impl From<Settings> for AppSettingsView {
@@ -81,6 +87,7 @@ impl From<Settings> for AppSettingsView {
             show_start_page: settings.show_start_page.unwrap_or(true),
             editor_theme: Some(settings.editor_theme.unwrap_or_default()),
             editor_layout: Some(settings.editor_layout.unwrap_or_default()),
+            recent_commands: settings.recent_commands.unwrap_or_default(),
         }
     }
 }
@@ -222,6 +229,27 @@ pub fn set_editor_layout(
 }
 
 #[tauri::command]
+pub fn set_recent_commands(
+    state: State<'_, Mutex<crate::workspace::Workspace>>,
+    value: Vec<String>,
+) -> Result<AppSettingsView, crate::native_error::NativeFailure> {
+    crate::native_error::NativeErrorKind::Command.run(|| -> Result<AppSettingsView, String> {
+        if value.len() > RECENT_COMMANDS_LIMIT
+            || value
+                .iter()
+                .any(|id| id.is_empty() || id.chars().count() > RECENT_COMMAND_ID_CHARS)
+        {
+            return Err("Choose valid recent commands.".into());
+        }
+        let state = state.locked();
+        let settings = update_settings(state.directory(), |settings| {
+            settings.recent_commands = Some(value);
+        })?;
+        Ok(settings.into())
+    })
+}
+
+#[tauri::command]
 pub async fn pick_project_location(
     app: AppHandle,
 ) -> Result<Option<PathBuf>, crate::native_error::NativeFailure> {
@@ -299,6 +327,7 @@ mod tests {
                 show_start_page: None,
                 editor_theme: None,
                 editor_layout: None,
+                recent_commands: None,
             })
             .unwrap(),
         )
