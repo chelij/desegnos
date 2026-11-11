@@ -307,7 +307,7 @@ impl AppView {
             .w(px(if narrow {
                 46.
             } else {
-                self.right_inset() as f32
+                self.dock_width() as f32
             }))
             .overflow_hidden()
             .when(narrow, |d| {
