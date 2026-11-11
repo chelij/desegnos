@@ -348,14 +348,15 @@ pub fn dock_icon_button(
     cx: &App,
 ) -> Stateful<Div> {
     let t = tokens(cx);
-    hoverable(control(id, cx), cx)
+    control(id, cx)
         .w(px(CONTROL_SM))
         .h(px(CONTROL_SM))
         .min_h(px(CONTROL_SM))
         .flex_none()
         .px(px(0.))
         .text_color(t.muted)
-        .hover(move |d| d.text_color(t.text))
+        .hover(move |d| d.bg(t.surface_muted).text_color(t.text))
+        .active(move |d| d.bg(t.surface_sunken))
         .child(icon(name, ICON_MD, t.muted))
 }
 
