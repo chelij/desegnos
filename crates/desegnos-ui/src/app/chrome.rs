@@ -25,6 +25,12 @@ impl AppView {
         })
     }
     pub(super) fn show_panel(&mut self, panel: &'static str, cx: &mut Context<Self>) {
+        // The grid surface builds its draft from the project's settings every time it opens, so
+        // a closed-without-saving draft is dropped and re-opening it while it is already up
+        // keeps the draft, as a mounted form would.
+        if panel == "grid" && self.panel != Some(panel) {
+            self.reset_grid_draft();
+        }
         self.panel = Some(panel);
         match panel {
             "history" => self.invoke("get_project_history", json!({}), cx),

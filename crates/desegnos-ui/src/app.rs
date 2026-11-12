@@ -253,6 +253,9 @@ pub struct AppView {
     /// The menu's open submenu, by entry id.
     menu_sub: Option<String>,
     modal: Option<Modal>,
+    /// The grid settings form's draft: every control edits it, and only `Save grid settings`
+    /// writes it to the project. Reset whenever the surface opens.
+    grid_draft: Option<grid::GridDraft>,
     fields: Fields,
     property_fields: property_fields::PropertyFields,
     native_queue: VecDeque<(String, Value, Option<Uuid>)>,
@@ -364,6 +367,7 @@ impl AppView {
             menu_width: Rc::new(Cell::new(px(220.))),
             menu_sub: None,
             modal: None,
+            grid_draft: None,
             fields: Fields::default(),
             property_fields: property_fields::PropertyFields::default(),
             native_queue: VecDeque::new(),
