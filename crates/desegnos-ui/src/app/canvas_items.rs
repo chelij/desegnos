@@ -913,6 +913,30 @@ impl AppView {
 
         let base_id = page.base_size_id();
         let base_width = page.sizes.first().map_or(size.width, |first| first.width);
+        // React offers a different preset list per output kind: web pages tune linked breakpoints,
+        // while a slide or an image has one canvas size, so its presets retune that base size.
+        let web_presets = [
+            desegnos_core::SizePreset::Phone,
+            desegnos_core::SizePreset::Tablet,
+            desegnos_core::SizePreset::Desktop,
+        ]
+        .map(|preset| preset.dimensions(0, 0));
+        let output_presets: Vec<(String, u32, u32)> = match page.output {
+            // 16:9 is the slide deck template's size; 4:3 is React's second slide preset.
+            desegnos_core::OutputType::Slide => vec![
+                ("16:9".to_owned(), 1920, 1080),
+                ("4:3".to_owned(), 1024, 768),
+            ],
+            // Square is the social image template's size; the rest are React's image presets.
+            desegnos_core::OutputType::Image => vec![
+                ("Square".to_owned(), 1080, 1080),
+                ("Portrait".to_owned(), 1080, 1350),
+                ("Story".to_owned(), 1080, 1920),
+                ("Landscape".to_owned(), 1200, 630),
+            ],
+            desegnos_core::OutputType::Webpage => web_presets.to_vec(),
+        };
+        let fixed_presets = page.output != desegnos_core::OutputType::Webpage;
         let mut sizes = div()
             .w_full()
             .flex()
@@ -921,10 +945,22 @@ impl AppView {
         for linked in page.sizes.clone() {
             let linked_id = linked.id;
             let is_base = linked_id == base_id;
+            // Slides and images name a size by the preset it matches, else by its pixels.
+            let size_name = if fixed_presets {
+                output_presets
+                    .iter()
+                    .find(|(_, width, height)| *width == linked.width && *height == linked.height)
+                    .map_or_else(
+                        || format!("{} × {}", linked.width, linked.height),
+                        |(label, _, _)| label.clone(),
+                    )
+            } else {
+                linked.label.clone()
+            };
             let label = if is_base {
                 (page.sizes.len() > 1).then(|| "Base".to_owned())
             } else {
-                Some(linked.label.clone())
+                Some(size_name)
             };
             let mut label_row = div()
                 .flex_1()
@@ -1115,18 +1151,62 @@ impl AppView {
         }
         let selected_label = size.label.to_ascii_lowercase();
         let selected_width = size.width;
+        let selected_height = size.height;
+        let base = page.sizes.first().map(|size| size.id);
         let mut presets = div()
             .w_full()
             .flex()
             .items_center()
             .gap(px(crate::theme::SPACE_2));
-        for preset in [
-            desegnos_core::SizePreset::Phone,
-            desegnos_core::SizePreset::Tablet,
-            desegnos_core::SizePreset::Desktop,
-        ] {
-            let (label, width, height) = preset.dimensions(0, 0);
-            let pressed = selected_label == label.to_ascii_lowercase() || selected_width == width;
+        for (label, width, height) in output_presets {
+            let mut button = crate::ui::dock_action(
+                SharedString::from(format!("boundary-preset-{label}")),
+                label.clone(),
+                cx,
+            )
+            .tooltip(crate::ui::tip(format!("{width} × {height}")));
+            if fixed_presets {
+                if selected_width == width && selected_height == height {
+                    button = crate::ui::active(button, cx);
+                }
+                presets = presets.child(button.on_click(cx.listener(move |s, _, _, cx| {
+                    let Some(base) = base else {
+                        return;
+                    };
+                    let Ok(page) = s.session.project().page(page_id) else {
+                        return;
+                    };
+                    let Some(mut resized) = page.size(base).cloned() else {
+                        return;
+                    };
+                    if resized.width == width && resized.height == height && resized.label == label
+                    {
+                        return;
+                    }
+                    resized.label = label.clone();
+                    resized.width = width;
+                    resized.height = height;
+                    let (moves, reference) =
+                        super::boundary_layout::place(s.session.project(), page_id, &resized);
+                    s.execute(
+                        Command::UpdatePageSize {
+                            page_id,
+                            size_id: base,
+                            label: Some(label.clone()),
+                            width: Some(width),
+                            height: Some(height),
+                            kind: None,
+                            moves,
+                            reference,
+                        },
+                        cx,
+                    );
+                })));
+                continue;
+            }
+            if selected_label == label.to_ascii_lowercase() || selected_width == width {
+                button = crate::ui::active(button, cx);
+            }
             // A linked size of the same width already covers this preset: focus it instead.
             let existing = page
                 .sizes
@@ -1135,15 +1215,6 @@ impl AppView {
                     candidate.label.eq_ignore_ascii_case(&label) || candidate.width == width
                 })
                 .map(|candidate| candidate.id);
-            let mut button = crate::ui::dock_action(
-                SharedString::from(format!("boundary-preset-{label}")),
-                label.clone(),
-                cx,
-            )
-            .tooltip(crate::ui::tip(format!("{width} × {height}")));
-            if pressed {
-                button = crate::ui::active(button, cx);
-            }
             presets = presets.child(button.on_click(cx.listener(move |s, _, _, cx| {
                 match existing {
                     Some(existing) => s.select_boundary_size(page_id, existing, cx),
@@ -1156,35 +1227,34 @@ impl AppView {
         // and the custom size fields together.
         let adding = self.size_add_open();
         if adding {
-            // The dock is narrower than three labels: grow the buttons to share their line and
-            // let the row wrap instead of pushing the last one past the panel's edge.
-            let mut add_presets = div()
-                .w_full()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(px(crate::theme::SPACE_2));
-            for preset in [
-                desegnos_core::SizePreset::Phone,
-                desegnos_core::SizePreset::Tablet,
-                desegnos_core::SizePreset::Desktop,
-            ] {
-                let (label, width, height) = preset.dimensions(0, 0);
-                add_presets = add_presets.child(
-                    crate::ui::dock_action(
-                        SharedString::from(format!("boundary-add-size-{label}")),
-                        format!("Add {label}"),
-                        cx,
-                    )
-                    .flex_auto()
-                    .tooltip(crate::ui::tip(format!("{width} × {height}")))
-                    .on_click(cx.listener(move |s, _, _, cx| {
-                        s.add_page_size(page_id, label.clone(), width, height, true, cx);
-                        s.set_size_add(false, cx);
-                    })),
-                );
+            // Only web pages add linked breakpoints; slides and images already show their own
+            // presets above, and React leaves this add row off their dock.
+            if !fixed_presets {
+                // The dock is narrower than three labels: grow the buttons to share their line and
+                // let the row wrap instead of pushing the last one past the panel's edge.
+                let mut add_presets = div()
+                    .w_full()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(crate::theme::SPACE_2));
+                for (label, width, height) in web_presets {
+                    add_presets = add_presets.child(
+                        crate::ui::dock_action(
+                            SharedString::from(format!("boundary-add-size-{label}")),
+                            format!("Add {label}"),
+                            cx,
+                        )
+                        .flex_auto()
+                        .tooltip(crate::ui::tip(format!("{width} × {height}")))
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            s.add_page_size(page_id, label.clone(), width, height, true, cx);
+                            s.set_size_add(false, cx);
+                        })),
+                    );
+                }
+                sizes = sizes.child(add_presets);
             }
-            sizes = sizes.child(add_presets);
             let width_key = format!("custom-size-width-{size_id}");
             let height_key = format!("custom-size-height-{size_id}");
             let width_state = self
@@ -1262,7 +1332,11 @@ impl AppView {
             "boundary-sizes",
             "Sizes",
             property_fields::SectionAdd {
-                label: "Add a linked size",
+                label: if fixed_presets {
+                    "Add custom size"
+                } else {
+                    "Add a linked size"
+                },
                 expanded: adding,
                 action: Self::toggle_size_add,
             },
