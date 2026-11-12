@@ -116,7 +116,7 @@ const PROPERTIES = {x: 1240, y: 300};          // middle of the Properties dock 
 const TEXT_FIELD = {x: 1260, y: 408};          // text layer's multiline "Text" field
 const FILL_FIELD = {x: 1212, y: 220};          // fill row once the properties body is scrolled to the end
 const BOUNDARY_LABEL = {x: 90, y: 49};       // the label above the first page boundary
-const SECOND_PAGE_LABEL = {x: 1194, y: 703};     // the second page's label, above its boundary
+const SECOND_PAGE_ROW = {x: 1200, y: 713};       // Page 2, the first Layers row with the tree scrolled to the top
 const SIZES_PLUS = {x: 1338, y: 375};         // Sizes header's "Add a linked size"
 const ADD_PHONE = {x: 1150, y: 402};           // "Add phone size" with the boundary panel at the end
 const GRID_BUTTON = {x: 1242, y: 888};         // status bar's "8 px grid" button
@@ -129,7 +129,7 @@ const RECENT_ROW = {x: 300, y: 392};
 // Canvas points, all inside the first page boundary (300,180)-(900,620).
 const PAGE = {from: {x: 74, y: 59}, to: {x: 554, y: 483}};
 const PAGE_TWO = {from: {x: 810, y: 60}, to: {x: 1090, y: 204}};
-const RECT = {from: {x: 114, y: 289}, to: {x: 374, y: 359}};
+const RECT = {from: {x: 114, y: 290}, to: {x: 374, y: 360}};
 const ELLIPSE = {from: {x: 404, y: 119}, to: {x: 524, y: 219}};
 const LINE = {from: {x: 404, y: 289}, to: {x: 524, y: 319}};
 const TEXT_POINT = {x: 124, y: 413};
@@ -278,6 +278,9 @@ try {
   });
 
   await step('02-Create-every-start-page-template-and-return-Home.png', async () => {
+    // Step 1 left the editor open; the template tiles are on Home.
+    await key('N', ['Control']);
+    await delay(1200);
     for (let index = 1; index <= 4; index++) {
       await click(tileCentre(index), TILE_LABEL_CENTRE);
       await delay(1400);
@@ -452,9 +455,10 @@ try {
   });
 
   await step('21-Delete-removes-a-selected-boundary-from-Layers.png', async () => {
-    // The second page's row sits below the tree's fold; its canvas label identifies the same
-    // boundary and keeps the page that holds every layer.
-    await click(SECOND_PAGE_LABEL.x, SECOND_PAGE_LABEL.y);
+    // The linked Phone size covers the second page on the canvas, so pick its Layers row.
+    await input({action: 'wheel', point: {x: window.x + LAYERS.top.x, y: window.y + LAYERS.top.y}, direction: 'up', count: 20});
+    await delay(400);
+    await click(SECOND_PAGE_ROW.x, SECOND_PAGE_ROW.y);
     await delay(500);
     await key('Delete');
     await delay(1300);
