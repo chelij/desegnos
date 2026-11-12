@@ -686,6 +686,7 @@ impl AppView {
         let mut y0 = f64::INFINITY;
         let mut x1 = f64::NEG_INFINITY;
         let mut y1 = f64::NEG_INFINITY;
+        // React frames its boundary rows and every reference item, not the pages alone.
         for page in &self.session.project().pages {
             for s in &page.sizes {
                 x0 = x0.min(s.x);
@@ -694,12 +695,22 @@ impl AppView {
                 y1 = y1.max(s.y + s.height as f64);
             }
         }
+        for item in &self.session.project().reference {
+            x0 = x0.min(item.rect.x);
+            y0 = y0.min(item.rect.y);
+            x1 = x1.max(item.rect.x + item.rect.width);
+            y1 = y1.max(item.rect.y + item.rect.height);
+        }
         if x0.is_finite() {
-            let w = (f64::from(window.viewport_size().width) - LEFT - self.right_inset() - 96.)
-                .max(100.);
-            let h = (f64::from(window.viewport_size().height) - TOP - 100.).max(100.);
-            let z = (w / (x1 - x0)).min(h / (y1 - y0)).min(1.);
-            self.camera = [LEFT + 48. - x0 * z, TOP + 56. - y0 * z, z];
+            self.camera = self.fit_camera(
+                window,
+                Rect {
+                    x: x0,
+                    y: y0,
+                    width: x1 - x0,
+                    height: y1 - y0,
+                },
+            );
         } else {
             // Nothing to frame: the React canvas starts every empty project at 100%.
             self.camera = [LEFT, TOP, 1.];

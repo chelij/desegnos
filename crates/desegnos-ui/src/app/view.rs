@@ -8,6 +8,12 @@ const MINIMAP_PADDING: f64 = 8.;
 const MINIMAP_FIT_TOLERANCE: f64 = 1.;
 const MIN_ZOOM: f64 = 0.001;
 const MAX_ZOOM: f64 = 4.;
+/// React's FIT_PADDING: room kept on every edge of the canvas area when choosing a fit zoom.
+const FIT_PADDING: f64 = 48.;
+/// Fitting never magnifies past 100%, however small the content is.
+const FIT_MAX_ZOOM: f64 = 1.;
+/// The reference app's canvas starts after its tool strip's 8px, 44px and 6px.
+const FIT_LEFT: f64 = crate::theme::SPACE_4 as f64 + 44. + crate::theme::SPACE_3 as f64;
 
 fn zoom_from_slider(value: f64) -> f64 {
     let fraction = (value / 1000.).clamp(0., 1.);
@@ -34,6 +40,22 @@ impl AppView {
     fn canvas_centre(&self, window: &Window) -> (f64, f64) {
         let (width, height) = self.canvas_view(window);
         (LEFT + width / 2., TOP + height / 2.)
+    }
+    /// React's fitCamera: the padding only shrinks the zoom, so the framed bounds are centred
+    /// in the surface rather than anchored to a corner. Same margins, same clamping.
+    pub(super) fn fit_camera(&self, window: &Window, bounds: Rect) -> [f64; 3] {
+        let (view_width, height) = self.canvas_view(window);
+        // GPUI's tool strip floats over the canvas bed `render` lays down from x = 0.
+        let left = if self.panels_hidden { 0. } else { FIT_LEFT };
+        let width = (view_width - left).max(1.);
+        let zoom = ((width - FIT_PADDING * 2.).max(1.) / bounds.width.max(1.))
+            .min((height - FIT_PADDING * 2.).max(1.) / bounds.height.max(1.))
+            .clamp(MIN_ZOOM, FIT_MAX_ZOOM);
+        [
+            LEFT + left + width / 2. - bounds.width * zoom / 2. - bounds.x * zoom,
+            TOP + height / 2. - bounds.height * zoom / 2. - bounds.y * zoom,
+            zoom,
+        ]
     }
     pub(super) fn zoom_step(&mut self, action: &str, window: &Window) {
         const LEVELS: [f64; 10] = [0.1, 0.25, 0.5, 0.75, 1., 1.25, 1.5, 2., 3., 4.];
