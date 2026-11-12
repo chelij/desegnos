@@ -37,13 +37,13 @@ fn content_height(elements: &[Element], minimum: f64) -> f64 {
         let children = element
             .children
             .iter()
-            .fold(0., |value, child| value.max(element.rect.y + bottom(child)));
+            .fold(0.0_f64, |value, child| value.max(element.rect.y + bottom(child)));
         own.max(children)
     }
     minimum.max(
         elements
             .iter()
-            .fold(0., |value, element| value.max(bottom(element)))
+            .fold(0.0_f64, |value, element| value.max(bottom(element)))
             .ceil(),
     )
 }
