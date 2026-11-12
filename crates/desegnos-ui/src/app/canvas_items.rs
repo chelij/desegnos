@@ -613,6 +613,7 @@ impl AppView {
         label: String,
         width: u32,
         height: u32,
+        preset: bool,
         cx: &mut Context<Self>,
     ) {
         let Ok(page) = self.session.project().page(page_id) else {
@@ -621,6 +622,21 @@ impl AppView {
         let Some(last) = page.sizes.last().cloned() else {
             return;
         };
+        // A linked size of the same width already covers this preset: focus it instead of adding
+        // a duplicate, as React does. The base size is never a match.
+        let existing = if preset {
+            page.sizes
+                .iter()
+                .skip(1)
+                .find(|candidate| candidate.width == width)
+                .map(|candidate| candidate.id)
+        } else {
+            None
+        };
+        if let Some(existing) = existing {
+            self.select_boundary_size(page_id, existing, cx);
+            return;
+        }
         let size = PageSize {
             id: Uuid::new_v4(),
             label,
@@ -630,17 +646,31 @@ impl AppView {
             x: last.x + last.width as f64 + desegnos_core::TEMPLATE_GAP as f64,
             y: last.y,
         };
-        let (moves, reference) =
-            super::boundary_layout::place(self.session.project(), page_id, &size);
+        // React anchors the new size beside its page's last size and pushes only the neighbours
+        // it overlaps, using the same rows and gaps the canvas view draws.
+        let (size, moves) =
+            super::boundary_layout::place_added(self.session.project(), page_id, &size);
         self.execute(
             Command::AddPageSize {
                 page_id,
-                size,
+                size: size.clone(),
                 moves,
-                reference,
+                reference: vec![],
             },
             cx,
         );
+        self.select_boundary_size(page_id, size.id, cx);
+    }
+
+    /// Selecting the size an add produced, as React focuses the new boundary once it exists.
+    fn select_boundary_size(&mut self, page_id: Uuid, size_id: Uuid, cx: &mut Context<Self>) {
+        self.boundary = Some((page_id, size_id));
+        self.selected = None;
+        self.additional.clear();
+        self.selected_items.clear();
+        self.reference = None;
+        self.pointer = None;
+        cx.notify();
     }
 
     /// A linked size's height behaviour, keeping "Grow" or "Fixed" legible in the field.
@@ -1116,12 +1146,8 @@ impl AppView {
             }
             presets = presets.child(button.on_click(cx.listener(move |s, _, _, cx| {
                 match existing {
-                    Some(existing) => {
-                        s.boundary = Some((page_id, existing));
-                        s.selected = None;
-                        cx.notify();
-                    }
-                    None => s.add_page_size(page_id, label.clone(), width, height, cx),
+                    Some(existing) => s.select_boundary_size(page_id, existing, cx),
+                    None => s.add_page_size(page_id, label.clone(), width, height, true, cx),
                 }
             })));
         }
@@ -1149,7 +1175,7 @@ impl AppView {
                     )
                     .tooltip(crate::ui::tip(format!("{width} × {height}")))
                     .on_click(cx.listener(move |s, _, _, cx| {
-                        s.add_page_size(page_id, label.clone(), width, height, cx);
+                        s.add_page_size(page_id, label.clone(), width, height, true, cx);
                         s.set_size_add(false, cx);
                     })),
                 );
@@ -1206,6 +1232,7 @@ impl AppView {
                         desegnos_core::size_label(width).to_owned(),
                         width,
                         height,
+                        false,
                         cx,
                     );
                 }))
