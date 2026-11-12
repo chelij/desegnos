@@ -244,66 +244,77 @@ pub(super) fn resized_layer(hit: &Hit, rect: Rect, all_sizes: bool) -> ElementPa
     }
 }
 
-pub(super) fn drawn(drag: &Drag) -> Rect {
-    let [x, y, z] = drag.camera;
-    let (sx, sy) = (
-        (f64::from(drag.start.x) - x) / z,
-        (f64::from(drag.start.y) - y) / z,
-    );
-    let (mut dx, mut dy) = (drag.dx / z, drag.dy / z);
-    if drag.modifiers.shift {
-        if matches!(drag.item, Some(DragItem::Draw("line"))) {
-            let step = std::f64::consts::PI / 12.;
-            let angle = (dy.atan2(dx) / step).round() * step;
-            let length = dx.hypot(dy);
-            dx = angle.cos() * length;
-            dy = angle.sin() * length;
+impl AppView {
+    /// A draw gesture's press and pointer points, in world space and snapped to the grid unless
+    /// Alt is held, as the reference tool's drawing does.
+    fn draw_points(&self, drag: &Drag) -> ((f64, f64), (f64, f64)) {
+        let [x, y, z] = drag.camera;
+        let start = (
+            (f64::from(drag.start.x) - x) / z,
+            (f64::from(drag.start.y) - y) / z,
+        );
+        let end = (start.0 + drag.dx / z, start.1 + drag.dy / z);
+        if drag.modifiers.alt {
+            return (start, end);
+        }
+        let size = self.boundary_at(start.0, start.1).map(|(_, size)| size.id);
+        (self.snap_point(start, size), self.snap_point(end, size))
+    }
+    /// The rectangle a draw gesture asks for, from its snapped points.
+    pub(super) fn drawn(&self, drag: &Drag) -> Rect {
+        let (start, end) = self.draw_points(drag);
+        let (sx, sy) = start;
+        let (mut dx, mut dy) = (end.0 - start.0, end.1 - start.1);
+        if drag.modifiers.shift {
+            if matches!(drag.item, Some(DragItem::Draw("line"))) {
+                let step = std::f64::consts::PI / 12.;
+                let angle = (dy.atan2(dx) / step).round() * step;
+                let length = dx.hypot(dy);
+                dx = angle.cos() * length;
+                dy = angle.sin() * length;
+            } else {
+                let side = dx.abs().max(dy.abs());
+                dx = if dx < 0. { -side } else { side };
+                dy = if dy < 0. { -side } else { side };
+            }
+        }
+        if drag.modifiers.alt {
+            Rect {
+                x: sx - dx.abs(),
+                y: sy - dy.abs(),
+                width: (dx.abs() * 2.).max(1.),
+                height: (dy.abs() * 2.).max(1.),
+            }
         } else {
-            let side = dx.abs().max(dy.abs());
-            dx = if dx < 0. { -side } else { side };
-            dy = if dy < 0. { -side } else { side };
+            Rect {
+                x: sx + dx.min(0.),
+                y: sy + dy.min(0.),
+                width: dx.abs().max(1.),
+                height: dy.abs().max(1.),
+            }
         }
     }
-    if drag.modifiers.alt {
-        Rect {
-            x: sx - dx.abs(),
-            y: sy - dy.abs(),
-            width: (dx.abs() * 2.).max(1.),
-            height: (dy.abs() * 2.).max(1.),
+    pub(super) fn drawn_line(&self, drag: &Drag) -> (Rect, f64) {
+        let (start, end) = self.draw_points(drag);
+        let (sx, sy) = start;
+        let (dx, dy) = (end.0 - start.0, end.1 - start.1);
+        let length = dx.hypot(dy).max(1.);
+        let mut angle = dy.atan2(dx);
+        if drag.modifiers.shift {
+            let step = std::f64::consts::PI / 12.;
+            angle = (angle / step).round() * step;
         }
-    } else {
-        Rect {
-            x: sx + dx.min(0.),
-            y: sy + dy.min(0.),
-            width: dx.abs().max(1.),
-            height: dy.abs().max(1.),
-        }
+        let (ex, ey) = (sx + angle.cos() * length, sy + angle.sin() * length);
+        (
+            Rect {
+                x: (sx + ex) / 2. - length / 2.,
+                y: (sy + ey) / 2.,
+                width: length,
+                height: 0.,
+            },
+            angle.to_degrees(),
+        )
     }
-}
-
-pub(super) fn drawn_line(drag: &Drag) -> (Rect, f64) {
-    let [x, y, z] = drag.camera;
-    let (sx, sy) = (
-        (f64::from(drag.start.x) - x) / z,
-        (f64::from(drag.start.y) - y) / z,
-    );
-    let (dx, dy) = (drag.dx / z, drag.dy / z);
-    let length = dx.hypot(dy).max(1.);
-    let mut angle = dy.atan2(dx);
-    if drag.modifiers.shift {
-        let step = std::f64::consts::PI / 12.;
-        angle = (angle / step).round() * step;
-    }
-    let (ex, ey) = (sx + angle.cos() * length, sy + angle.sin() * length);
-    (
-        Rect {
-            x: (sx + ex) / 2. - length / 2.,
-            y: (sy + ey) / 2.,
-            width: length,
-            height: 0.,
-        },
-        angle.to_degrees(),
-    )
 }
 
 #[cfg(test)]

@@ -1483,7 +1483,7 @@ impl Render for AppView {
             d.marquee
                 || matches!(d.item, Some(DragItem::Draw(tool)) if !matches!(tool,"request"|"line"))
         }) {
-            let rect = transform::drawn(d);
+            let rect = self.drawn(d);
             let (left, top, width, height) = if d.marquee {
                 (
                     f64::from(d.start.x) + d.dx.min(0.),
@@ -1516,7 +1516,7 @@ impl Render for AppView {
             .as_ref()
             .filter(|d| matches!(d.item, Some(DragItem::Draw("line"))))
         {
-            let (rect, rotation) = transform::drawn_line(d);
+            let (rect, rotation) = self.drawn_line(d);
             let angle = rotation.to_radians();
             let (cx, cy) = (rect.x + rect.width / 2., rect.y);
             let from = point(
