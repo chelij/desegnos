@@ -115,7 +115,23 @@ fn step_button(
         })
 }
 
+/// The grid settings form's draft. Every control edits it, so nothing reaches the project
+/// until `Save grid settings` is pressed, and a surface closed without saving drops it.
+#[derive(Clone, Copy)]
+pub(super) struct GridDraft {
+    visible: bool,
+    unit: GridUnit,
+    snap: bool,
+}
+
 impl AppView {
+    /// React's `GridForm` mounts a fresh draft from the project's settings each time the
+    /// surface opens, so a draft the surface was closed on never survives to the next open.
+    pub(super) fn reset_grid_draft(&mut self) {
+        self.fields.reset("grid-spacing");
+        self.fields.reset("grid-unit");
+        self.grid_draft = None;
+    }
     pub(super) fn grid_axes(&self, size: Option<Uuid>) -> (f64, f64, f64, f64) {
         let project = self.session.project();
         let spacing = project.grid_settings.spacing;
@@ -151,13 +167,22 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let t = crate::theme::tokens(cx);
-        let project = self.session.project();
-        let visible = project.show_grid;
-        let settings = project.grid_settings;
+        let settings = self.session.project().grid_settings;
+        let shown = self.session.project().show_grid;
+        let draft = *self.grid_draft.get_or_insert(GridDraft {
+            visible: shown,
+            unit: settings.unit,
+            snap: settings.snap,
+        });
         content = content.child(
-            crate::ui::check_row("grid-visible", "Show grid", visible, cx).on_click(cx.listener(
-                move |s, _, _, cx| s.execute(Command::SetGrid { enabled: !visible }, cx),
-            )),
+            crate::ui::check_row("grid-visible", "Show grid", draft.visible, cx).on_click(
+                cx.listener(move |s, _, _, cx| {
+                    if let Some(draft) = s.grid_draft.as_mut() {
+                        draft.visible = !draft.visible;
+                        cx.notify();
+                    }
+                }),
+            ),
         );
         let spacing = self.fields.state(
             "grid-spacing",
@@ -178,7 +203,7 @@ impl AppView {
                     value: "percent".into(),
                 },
             ],
-            match settings.unit {
+            match draft.unit {
                 GridUnit::Pixels => "pixels",
                 GridUnit::Percent => "percent",
             },
@@ -186,7 +211,8 @@ impl AppView {
             cx,
         );
         if fresh {
-            cx.subscribe_in(&unit_state, window, move |s, _, event, _, cx| {
+            let spacing = spacing.clone();
+            cx.subscribe_in(&unit_state, window, move |s, _, event, window, cx| {
                 let SelectEvent::Confirm(Some(value)) = event else {
                     return;
                 };
@@ -195,21 +221,20 @@ impl AppView {
                 } else {
                     GridUnit::Pixels
                 };
-                let Ok(spacing) = s.fields.value("grid-spacing", cx).parse::<f64>() else {
-                    s.error = Some("Enter valid grid spacing.".into());
-                    cx.notify();
+                let Some(draft) = s.grid_draft.as_mut() else {
                     return;
                 };
-                s.execute(
-                    Command::SetGridSettings {
-                        settings: GridSettings {
-                            spacing,
-                            unit,
-                            ..settings
-                        },
-                    },
-                    cx,
-                );
+                draft.unit = unit;
+                // The form keeps the draft spacing inside the range the new unit allows.
+                let (min, max) = spacing_bounds(unit);
+                let text = spacing.read(cx).value().trim().to_owned();
+                if let Ok(current) = text.parse::<f64>() {
+                    let next = super::property_fields::shown_number(current.clamp(min, max));
+                    if next != text {
+                        spacing.update(cx, |input, cx| input.set_value(next, window, cx));
+                    }
+                }
+                cx.notify();
             })
             .detach();
         }
@@ -238,7 +263,7 @@ impl AppView {
                             number_field(
                                 "grid-spacing-input",
                                 &spacing,
-                                settings.unit,
+                                draft.unit,
                                 cx,
                             ),
                         )),
@@ -251,38 +276,42 @@ impl AppView {
                 ),
         );
         content = content.child(
-            crate::ui::check_row(
-                "grid-snap",
-                "Snap requests to the grid",
-                settings.snap,
-                cx,
-            )
-            .on_click(cx.listener(move |s, _, _, cx| {
-                s.execute(
-                    Command::SetGridSettings {
-                        settings: GridSettings {
-                            snap: !settings.snap,
-                            ..settings
-                        },
-                    },
-                    cx,
-                )
-            })),
+            crate::ui::check_row("grid-snap", "Snap requests to the grid", draft.snap, cx)
+                .on_click(cx.listener(move |s, _, _, cx| {
+                    if let Some(draft) = s.grid_draft.as_mut() {
+                        draft.snap = !draft.snap;
+                        cx.notify();
+                    }
+                })),
         );
         content.child(
             div().flex().justify_start().child(
                 crate::ui::primary_button("apply-grid", "Save grid settings", cx).on_click(
                     cx.listener(move |s, _, _, cx| {
-                        let Ok(spacing) = s.fields.value("grid-spacing", cx).parse::<f64>() else {
+                        let Some(draft) = s.grid_draft else {
+                            return;
+                        };
+                        let spacing = s.fields.value("grid-spacing", cx).trim().parse::<f64>();
+                        let Ok(spacing) = spacing else {
                             s.error = Some("Enter valid grid spacing.".into());
                             cx.notify();
                             return;
                         };
+                        let (min, max) = spacing_bounds(draft.unit);
+                        if !(min..=max).contains(&spacing) {
+                            s.error = Some("Enter valid grid spacing.".into());
+                            cx.notify();
+                            return;
+                        }
+                        if draft.visible != s.session.project().show_grid {
+                            s.execute(Command::SetGrid { enabled: draft.visible }, cx);
+                        }
                         s.execute(
                             Command::SetGridSettings {
                                 settings: GridSettings {
                                     spacing,
-                                    ..settings
+                                    unit: draft.unit,
+                                    snap: draft.snap,
                                 },
                             },
                             cx,
