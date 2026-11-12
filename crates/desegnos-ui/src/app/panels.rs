@@ -578,9 +578,12 @@ impl AppView {
     fn notice_row(&self, notice: &Notice, cx: &Context<Self>) -> Stateful<Div> {
         let t = crate::theme::tokens(cx);
         let toast = notice.toast();
+        // In React the toast also carries `floating-bar`, which loads after `notice.css`: the raised
+        // surface, neutral border and body text colour win over `.notice-info`'s accent tint.
         let (background, border, strong) = match notice.variant {
             NoticeVariant::Error => (t.danger_tint, t.notice_error_border, t.danger),
             NoticeVariant::Warning => (t.warning_tint, t.notice_warning_border, t.warning),
+            NoticeVariant::Info if toast => (t.surface_raised, t.border, t.text),
             NoticeVariant::Info => (t.accent_tint, t.accent_mix_40, t.accent_ink),
         };
         let id = notice.id;
