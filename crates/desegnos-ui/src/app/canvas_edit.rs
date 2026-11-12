@@ -442,13 +442,14 @@ impl AppView {
                 rect.x += dx;
                 rect.y += dy;
             }
-            pages.entry(hit.page).or_default().push(ElementPatch {
-                id: hit.element.id,
-                rect: Some(rect),
-                size_id: Some(hit.size),
-                all_sizes: self.edit_all_sizes,
-                ..Default::default()
-            });
+            pages
+                .entry(hit.page)
+                .or_default()
+                .push(super::transform::resized_layer(
+                    hit,
+                    rect,
+                    self.edit_all_sizes,
+                ));
         }
         let mut reference_transforms = vec![];
         for reference in &drag.references {
@@ -667,8 +668,15 @@ impl AppView {
                 // A request update is burstable; clear the last one so each drag is one step.
                 self.invoke("end_history_step", json!({}), cx);
             }
-            for command in self.gesture_commands(&drag) {
-                self.execute(command, cx);
+            let commands = self.gesture_commands(&drag);
+            if drag.resize.is_some() {
+                // A resize is one gesture: whatever it patches, layers and notes together,
+                // comes back with one undo.
+                self.execute_edit_commands(commands, cx);
+            } else {
+                for command in commands {
+                    self.execute(command, cx);
+                }
             }
         } else if let Some(item) = drag.toggle_item {
             self.select_item(item, true);
@@ -1603,13 +1611,14 @@ impl AppView {
                 width: (hit.element.rect.width * scale_x).max(1.),
                 height: (hit.element.rect.height * scale_y).max(1.),
             };
-            pages.entry(hit.page).or_default().push(ElementPatch {
-                id: hit.element.id,
-                rect: Some(rect),
-                size_id: Some(hit.size),
-                all_sizes: self.edit_all_sizes,
-                ..Default::default()
-            });
+            pages
+                .entry(hit.page)
+                .or_default()
+                .push(super::transform::resized_layer(
+                    hit,
+                    rect,
+                    self.edit_all_sizes,
+                ));
             if hit.element.kind == ElementKind::Group {
                 fn scale_children(
                     elements: &[Element],
@@ -1642,9 +1651,12 @@ impl AppView {
                 );
             }
         }
-        for (page_id, patches) in pages {
-            self.execute(Command::UpdateElements { page_id, patches }, cx);
-        }
+        let commands: Vec<Command> = pages
+            .into_iter()
+            .map(|(page_id, patches)| Command::UpdateElements { page_id, patches })
+            .collect();
+        // One chord, one undo step, however many boundaries it resizes at once.
+        self.execute_edit_commands(commands, cx);
     }
     /// Arrow keys on a focused reference grip resize the selected reference item.
     pub(super) fn resize_reference(
