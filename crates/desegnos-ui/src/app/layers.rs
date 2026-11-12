@@ -793,22 +793,12 @@ impl AppView {
         }
         let query = self.fields.value("layers-search", cx).trim().to_lowercase();
         let (prefix, _, _, _) = project_kind(self.session.project());
-        let t = crate::theme::tokens(cx);
         let controls = div()
             .flex()
             .flex_col()
             .gap(px(crate::theme::SPACE_2))
             .pb(px(crate::theme::SPACE_2))
-            .child(
-                Input::new(&search)
-                    .small()
-                    .h(px(crate::theme::CONTROL_MD))
-                    .w_full()
-                    .rounded(px(crate::theme::RADIUS_SM))
-                    .border_color(t.border)
-                    .bg(t.surface_raised)
-                    .text_size(px(crate::theme::TEXT_SM)),
-            )
+            .child(crate::ui::field_input(&search, cx))
             .child(
                 div().flex().child(
                     crate::ui::labeled_icon(
