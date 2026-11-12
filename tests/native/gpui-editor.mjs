@@ -43,11 +43,12 @@ print(json.dumps(parts))`,join(folder,'projects',project)])).stdout);
   assert.equal(inspected.settings.name,'Native GPUI project');const boundary=Object.entries(inspected).find(([key])=>key.startsWith('boundary/'))[1];assert.equal(boundary.elements.length,1);assert.equal(boundary.elements[0].name,'Hero block');
   // The menu's Rename project entry opens the small rename dialog, not the brief.
   await delay(1500);await click(781,22);await delay(800);await click(816,319);await delay(600);await shot('rename-dialog');
-  await click(911,127);await key('a',['Control']);await input({action:'text',text:'Renamed GPUI project'});await delay(900);await click(1038,167);await delay(2500);await shot('renamed-project');
+  await click(911,127);await key('a',['Control']);await input({action:'text',text:'Renamed GPUI project'});await delay(900);await key('Return');await delay(2500);await shot('renamed-project');
   await key('s',['Control']);await delay(800);assert.equal((await inspectProject()).settings.name,'Renamed GPUI project','Rename project dialog did not rename the project');
   const getBoundary=parts=>Object.entries(parts).find(([key])=>key.startsWith('boundary/'))[1];
   const sizes=boundary.sizes,minX=Math.min(...sizes.map(s=>s.x)),minY=Math.min(...sizes.map(s=>s.y)),maxX=Math.max(...sizes.map(s=>s.x+s.width)),maxY=Math.max(...sizes.map(s=>s.y+s.height));
-  const zoom=Math.min((width-264-96)/(maxX-minX),(height-44-100)/(maxY-minY),1),cameraX=48-minX*zoom,cameraY=100-minY*zoom;
+  // The app's fit: 48px padding inside the canvas beside the 58px tool strip, above the 24px status bar, content centred.
+  const viewW=width-264-58,viewH=height-44-24,zoom=Math.min((viewW-96)/(maxX-minX),(viewH-96)/(maxY-minY),1),cameraX=58+viewW/2-(maxX-minX)*zoom/2-minX*zoom,cameraY=44+viewH/2-(maxY-minY)*zoom/2-minY*zoom;
   const screen=r=>({x:Math.round(x+cameraX+r.x*zoom),y:Math.round(y+cameraY+r.y*zoom)});
   const drag=async(from,to)=>input({action:'drag',from,to});
   const first=boundary.elements[0].rect;const centre=screen({x:first.x+first.width/2,y:first.y+first.height/2});await input({action:'click',point:centre});await delay(150);let corner=screen({x:first.x+first.width,y:first.y+first.height});
@@ -87,7 +88,7 @@ m=json.loads(r[0]) if r else {};print(json.dumps([json.loads(c.execute('select b
   // while the editor stays idle rather than assuming a fixed delivery time.
   let autosaved=[];const recoveryDeadline=Date.now()+10000;while(Date.now()<recoveryDeadline){autosaved=await readAutosave();if(autosaved.some(page=>page.elements.some(e=>e.name==='Autosaved final edit')))break;await delay(250);}
   await shot('autosave-committed');assert.ok(autosaved.some(page=>page.elements.some(e=>e.name==='Autosaved final edit')),'The latest idle edit was not kept for recovery');await key('s',['Control']);await delay(500);
-  await click(250,230);await key('t');await click(250,230);await delay(600);await input({action:'text',text:'Canvas text'});await delay(200);await key('Return');await delay(400);await key('s',['Control']);await delay(500);
+  await click(200,480);await key('t');await click(200,480);await delay(600);await input({action:'text',text:'Canvas text'});await delay(200);await key('Return');await delay(400);await key('s',['Control']);await delay(500);
   const textLayer=getBoundary(await inspectProject()).elements.find(e=>e.kind==='text');assert.ok(textLayer,'Text tool did not insert a layer');
   const textPoint=screen({x:textLayer.rect.x+textLayer.rect.width/2,y:textLayer.rect.y+textLayer.rect.height/2});await input({action:'click',point:textPoint,count:2});await delay(300);await key('a',['Control']);await input({action:'text',text:'Edited on the canvas'});await delay(150);await shot('inline-text-draft');await click(250,350);await delay(400);await key('s',['Control']);await delay(600);
   assert.equal(getBoundary(await inspectProject()).elements.find(e=>e.id===textLayer.id).text,'Edited on the canvas','In-canvas text did not commit');await shot('inline-text-saved');
@@ -105,10 +106,10 @@ m=json.loads(r[0]) if r else {};print(json.dumps([json.loads(c.execute('select b
   const mixedBefore=await inspectProject(),mixedText=getBoundary(mixedBefore).elements.find(e=>e.id===textLayer.id),mixedNote=mixedBefore.reference[0];const mixedBounds=union([mixedText,mixedNote]);const mixedCorner=screen({x:mixedBounds.x+mixedBounds.width,y:mixedBounds.y+mixedBounds.height});await drag(mixedCorner,{x:mixedCorner.x+30,y:mixedCorner.y+20});await delay(500);await key('s',['Control']);await delay(500);
   const mixedResized=await inspectProject();assert.ok(mixedResized.reference[0].rect.width>mixedNote.rect.width,'Mixed resize lost the note');assert.ok(getBoundary(mixedResized).elements.find(e=>e.id===textLayer.id).rect.width>mixedText.rect.width,'Mixed resize lost the layer');await shot('resized-mixed-selection');
   await key('z',['Control']);await delay(400);await key('s',['Control']);await delay(500);const mixedUndone=await inspectProject();assert.deepEqual(mixedUndone.reference[0].rect,mixedNote.rect,'Mixed resize did not undo the note in one step');assert.deepEqual(getBoundary(mixedUndone).elements.find(e=>e.id===textLayer.id).rect,mixedText.rect,'Mixed resize did not undo the layer in one step');
-  await click(80,385);await delay(400);await shot('responsive-before');await click(width-180,377);await delay(500);await shot('responsive-width');
+  await click(130,520);await delay(400);await shot('responsive-before');await click(width-180,377);await delay(500);await shot('responsive-width');
   const widths=JSON.parse((await exec('python3',['-c',`from PIL import Image
 import json,sys
-x,y=int(sys.argv[3])+100,int(sys.argv[4])+180
+x,y=int(sys.argv[3])+110,int(sys.argv[4])+285
 def width(path):
  im=Image.open(path).convert('RGB');right=x
  while right<im.width and im.getpixel((right,y))==(255,255,255):right+=1

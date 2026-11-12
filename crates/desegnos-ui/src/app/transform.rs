@@ -223,12 +223,10 @@ pub(super) fn resized_layer(hit: &Hit, rect: Rect, all_sizes: bool) -> ElementPa
     let style = (hit.element.kind == ElementKind::Text
         && *width != desegnos_core::SizingMode::Fill
         && rect.width != hit.element.rect.width)
-        .then(|| {
-            if rect.width > hit.element.rect.width {
-                desegnos_core::SizingMode::Fixed
-            } else {
-                desegnos_core::SizingMode::Fit
-            }
+        .then_some(if rect.width > hit.element.rect.width {
+            desegnos_core::SizingMode::Fixed
+        } else {
+            desegnos_core::SizingMode::Fit
         })
         .filter(|resized| *resized != *width)
         .map(|resized| {
