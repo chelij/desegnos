@@ -60,7 +60,8 @@ pub(super) struct PasteTarget {
     pub(super) size: Uuid,
     /// The selected box the copies go into; `None` puts them straight on the boundary.
     pub(super) parent: Option<Uuid>,
-    /// Page-local top-left of that box, which its children's rects are relative to.
+    /// Top-left of that box inside its boundary, which its children's rects are relative
+    /// to; React's `parentOrigin`, so the boundary's own offset never counts twice.
     pub(super) origin: (f64, f64),
 }
 
@@ -275,11 +276,18 @@ impl AppView {
             && desegnos_core::link_location(project, hit.element.id)
                 .is_none_or(|location| location.path.is_empty())
         {
+            // The copy's rect is local to the box, so the box's place inside the boundary is
+            // what it is measured against, as React's `parentOrigin` is.
+            let (x, y) = project
+                .page(hit.page)
+                .ok()
+                .and_then(|page| page.size(hit.size))
+                .map_or((0., 0.), |size| (size.x, size.y));
             return Some(PasteTarget {
                 page: hit.page,
                 size: hit.size,
                 parent: Some(hit.element.id),
-                origin: (hit.rect.x, hit.rect.y),
+                origin: (hit.rect.x - x, hit.rect.y - y),
             });
         }
         let boundary = selected
@@ -361,6 +369,8 @@ impl AppView {
         } else {
             target.and_then(|t| t.parent)
         };
+        // The copies' rects are local to the box they land in, so the box's place inside its
+        // boundary is subtracted, as React's `parentOrigin` is.
         let parent_origin = if parent.is_some() {
             target.map_or((0., 0.), |t| t.origin)
         } else {
@@ -392,7 +402,8 @@ impl AppView {
         for (index, element) in elements.iter_mut().enumerate() {
             renew(element, &mut ids, cross_project);
             // The copy is localised against the boundary it came from, as React's
-            // `boundaryOrigin` does, so it keeps its place when the target differs. A
+            // `boundaryOrigin` does, so it keeps its place when the target differs, then
+            // stepped 16px past its original and moved into its parent's coordinates. A
             // duplicate only steps the layers inside the boundary they already sit in.
             let source = if duplicate {
                 None
