@@ -1316,8 +1316,17 @@ impl AppView {
             }
         };
         // The swatch paints the picker's own value, so a fill set anywhere else, such as the
-        // Properties panel, has to reach the picker for the bar to show it.
-        let desired = Self::colour(&fill);
+        // Properties panel, has to reach the picker for the bar to show it. A layer without a
+        // fill, or a selection with mixed fills, keeps the square transparent so the slash
+        // behind it shows, as the reference toolbar does.
+        let empty = fill.trim().is_empty();
+        let desired: Option<Hsla> = if empty {
+            let mut unset: Hsla = rgb(0xffffff).into();
+            unset.a = 0.;
+            Some(unset)
+        } else {
+            Self::colour(&fill)
+        };
         let shown = picker.read(cx).value();
         if let Some(desired) = desired
             && shown.is_none_or(|shown| !shown.to_hex().eq_ignore_ascii_case(&desired.to_hex()))
@@ -1341,9 +1350,11 @@ impl AppView {
             .shadow(crate::theme::tokens(cx).shadow_2())
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-            .child(
-                div()
+            .child({
+                let t = crate::theme::tokens(cx);
+                let mut swatch = div()
                     .id("selection-fill")
+                    .relative()
                     .flex_none()
                     .w(px(27.))
                     .h(px(27.))
@@ -1354,14 +1365,26 @@ impl AppView {
                     .justify_center()
                     .rounded(px(crate::theme::RADIUS_SM))
                     .border_1()
-                    .border_color(crate::theme::tokens(cx).border)
-                    .bg(crate::theme::tokens(cx).surface_raised)
-                    .hover(|d| d.border_color(crate::theme::tokens(cx).text))
+                    .border_color(t.border)
+                    .bg(t.surface_raised)
+                    .hover(|d| d.border_color(t.text));
+                if empty {
+                    swatch = swatch.child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(icon("line", 21., t.danger)),
+                    );
+                }
+                swatch
                     .child(
                         ColorPicker::new(&picker).with_size(gpui_component::Size::Size(px(21.))),
                     )
-                    .tooltip(bar_tooltip("Fill colour".into())),
-            )
+                    .tooltip(bar_tooltip("Fill colour".into()))
+            })
             .child(self.divider(cx));
         let mut align = div()
             .flex_none()
