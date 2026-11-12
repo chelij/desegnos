@@ -663,7 +663,12 @@ impl AppView {
     }
 
     /// Selecting the size an add produced, as React focuses the new boundary once it exists.
-    fn select_boundary_size(&mut self, page_id: Uuid, size_id: Uuid, cx: &mut Context<Self>) {
+    pub(super) fn select_boundary_size(
+        &mut self,
+        page_id: Uuid,
+        size_id: Uuid,
+        cx: &mut Context<Self>,
+    ) {
         self.boundary = Some((page_id, size_id));
         self.selected = None;
         self.additional.clear();

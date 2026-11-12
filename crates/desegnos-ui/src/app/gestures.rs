@@ -155,8 +155,10 @@ impl AppView {
                 rect.width = default_width;
                 rect.height = default_height;
             }
+            let page_id = Uuid::new_v4();
+            let size_id = Uuid::new_v4();
             let size = PageSize {
-                id: Uuid::new_v4(),
+                id: size_id,
                 label: desegnos_core::size_label(rect.width as u32).into(),
                 width: rect.width.round().clamp(1., 40000.) as u32,
                 height: rect.height.round().clamp(1., 40000.) as u32,
@@ -171,7 +173,7 @@ impl AppView {
             self.execute(
                 Command::CreateBoundary {
                     page: desegnos_core::Page {
-                        id: Uuid::new_v4(),
+                        id: page_id,
                         name,
                         path,
                         included: true,
@@ -186,6 +188,8 @@ impl AppView {
                 },
                 cx,
             );
+            // The new boundary stays selected, so Properties shows its Page section.
+            self.select_boundary_size(page_id, size_id, cx);
         } else if tool == "note" {
             if click {
                 rect.width = 260.;
