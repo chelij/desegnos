@@ -21,6 +21,7 @@ image = { version = "0.25.10", default-features = false, features = ["png", "jpe
 resvg = { version = "0.45", default-features = false, features = ["raster-images"] }
 chrono = { version = "=0.4.45", default-features = false, features = ["clock"] }
 anyhow = "1"
+dirs = "7"
 wry = "=0.57.0"
 
 [target.'cfg(target_os = "linux")'.dependencies]
