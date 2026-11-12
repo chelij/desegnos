@@ -141,6 +141,8 @@ struct Notice {
     priority: bool,
     details: Option<(String, String)>,
     created: Instant,
+    /// When a toast's 4 s ran out: it fades out from here, then the row is dropped.
+    leaving: Option<Instant>,
 }
 impl Notice {
     fn toast(&self) -> bool {
