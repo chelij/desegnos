@@ -485,10 +485,12 @@ impl AppView {
             let show_grid = project.show_grid;
             let snap = project.grid_settings.snap;
             body = body.child(self.field_labeled_text(
-                "property-project-name",
-                "Project",
-                Some(&name),
-                "Project",
+                property_fields::LabeledText {
+                    key: "property-project-name",
+                    label: "Project",
+                    value: Some(&name),
+                    placeholder: "Project",
+                },
                 move |s, text, cx| {
                     let name = text.trim().to_owned();
                     if name.is_empty() || name == s.session.project().name {
@@ -524,7 +526,7 @@ impl AppView {
                 "Snap",
                 snap,
                 move |s, cx| {
-                    let mut settings = s.session.project().grid_settings.clone();
+                    let mut settings = s.session.project().grid_settings;
                     settings.snap = !snap;
                     s.execute(Command::SetGridSettings { settings }, cx);
                 },

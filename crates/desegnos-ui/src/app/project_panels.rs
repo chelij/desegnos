@@ -703,7 +703,7 @@ impl AppView {
                 && let Some(size) = size
             {
                 let mut preview =
-                    crate::ui::button(&format!("export-preview-{page_id}"), "Preview", cx);
+                    crate::ui::button(format!("export-preview-{page_id}"), "Preview", cx);
                 preview = if exporting {
                     crate::ui::disabled(preview)
                 } else {
