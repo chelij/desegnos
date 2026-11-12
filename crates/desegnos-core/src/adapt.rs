@@ -537,14 +537,19 @@ fn children(
                         && e.children.is_empty()
                         && e.text.chars().count() <= 24
                 };
+                // Pasted copies sit almost on top of each other; they keep their own box
+                // instead of packing as two distinct labels on one line.
+                let coincident = |a: &Element, b: &Element| {
+                    a.text == b.text
+                        && (b.rect.x - a.rect.x).abs() < a.rect.width.max(1.0) * 0.5
+                };
                 // Only text that sits together at the base size packs together: touching or
                 // overlapping boxes. A label and an icon pushed to the far edge stay apart.
                 let paired = row.len() >= 2
                     && row.iter().all(|&i| short(&elements[i]))
                     && row.windows(2).all(|pair| {
-                        elements[pair[1]].rect.x
-                            - (elements[pair[0]].rect.x + elements[pair[0]].rect.width)
-                            <= 24.0
+                        let (a, b) = (&elements[pair[0]], &elements[pair[1]]);
+                        !coincident(a, b) && b.rect.x - (a.rect.x + a.rect.width) <= 24.0
                     });
                 if paired {
                     let mut style = measure.resolve_style(&e.style);
@@ -563,8 +568,16 @@ fn children(
                 }
                 if let Some(&next) = row.get(column + 1) {
                     let distance = elements[next].rect.x - e.rect.x;
-                    if e.children.is_empty() && distance > 0.0 && distance < e.rect.width {
-                        w = w.min(((distance - 8.0) * ratio).max(1.0));
+                    let capped = ((distance - 8.0) * ratio).max(1.0);
+                    // A cap only helps when the next left edge leaves a usable box. Near-
+                    // coincident layers (pasted copies) would otherwise collapse to a strip.
+                    let usable = (e.rect.width * ratio * 0.5).max(24.0);
+                    if e.children.is_empty()
+                        && distance > 0.0
+                        && distance < e.rect.width
+                        && capped >= usable
+                    {
+                        w = w.min(capped);
                     }
                 }
                 w.max(1.0)
