@@ -1,6 +1,9 @@
 use super::*;
 use desegnos_core::{CanvasPlacement, PageSize, ReferencePlacement};
 
+/// The gap React's push-apart leaves between boundaries it separates.
+const PUSH_GAP: f64 = 40.;
+
 fn push(mover: &mut Rect, stayer: Rect, gap: f64) -> bool {
     let overlap_x = (mover.x + mover.width).min(stayer.x + stayer.width) - mover.x.max(stayer.x);
     let overlap_y = (mover.y + mover.height).min(stayer.y + stayer.height) - mover.y.max(stayer.y);
@@ -23,6 +26,178 @@ fn push(mover: &mut Rect, stayer: Rect, gap: f64) -> bool {
         mover.y += dy;
     }
     true
+}
+
+// React's canvas view draws a page-kind boundary at the height of its resolved content, so a
+// short stored height still pushes sideways when the page has grown. Screens keep their exact
+// height and clip, which is why only pages go through here.
+fn content_height(elements: &[Element], minimum: f64) -> f64 {
+    fn bottom(element: &Element) -> f64 {
+        let own = element.rect.y + element.rect.height;
+        let children = element
+            .children
+            .iter()
+            .fold(0., |value, child| value.max(element.rect.y + bottom(child)));
+        own.max(children)
+    }
+    minimum.max(
+        elements
+            .iter()
+            .fold(0., |value, element| value.max(bottom(element)))
+            .ceil(),
+    )
+}
+
+fn row_height(project: &Project, page: &desegnos_core::Page, size: &PageSize) -> f64 {
+    if size.kind == desegnos_core::BoundaryKind::Screen {
+        (size.height as f64).max(1.)
+    } else {
+        let content = desegnos_core::resolve_for_size(project, page, size.id);
+        content_height(&content, size.height as f64).clamp(1., 6000.)
+    }
+}
+
+/// React's boundary rows: the home page first, then the other pages, with any size that has no
+/// stored spot laid out left to right past the rightmost one.
+fn rows(project: &Project) -> Vec<(Uuid, PageSize, Rect)> {
+    let mut ordered = project
+        .pages
+        .iter()
+        .filter(|page| page.id == project.home_page_id)
+        .collect::<Vec<_>>();
+    ordered.extend(
+        project
+            .pages
+            .iter()
+            .filter(|page| page.id != project.home_page_id),
+    );
+    let gap = desegnos_core::TEMPLATE_GAP as f64;
+    let right = project
+        .pages
+        .iter()
+        .flat_map(|page| &page.sizes)
+        .filter(|size| size.x.is_finite() && size.y.is_finite())
+        .map(|size| size.x + size.width as f64)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let mut next = if right.is_finite() { right + gap } else { 0. };
+    let mut result = vec![];
+    for page in ordered {
+        for size in &page.sizes {
+            let width = size.width as f64;
+            let height = row_height(project, page, size);
+            let rect = if size.x.is_finite() && size.y.is_finite() {
+                Rect {
+                    x: size.x,
+                    y: size.y,
+                    width,
+                    height,
+                }
+            } else {
+                let rect = Rect {
+                    x: next,
+                    y: 0.,
+                    width,
+                    height,
+                };
+                next += width + gap;
+                rect
+            };
+            result.push((page.id, size.clone(), rect));
+        }
+    }
+    result
+}
+
+/// React's push-apart: the anchored row stays put and each overlapping pair pushes the boundary
+/// farther from it, so a new size never drifts away from its page.
+fn separate(rects: &mut [Rect], anchor: usize, gap: f64) {
+    let centre = |rect: &Rect| (rect.x + rect.width / 2., rect.y + rect.height / 2.);
+    let (x, y) = centre(&rects[anchor]);
+    let distances = rects
+        .iter()
+        .map(|rect| {
+            let (cx, cy) = centre(rect);
+            (cx - x).hypot(cy - y)
+        })
+        .collect::<Vec<_>>();
+    for _ in 0..200 {
+        let mut changed = false;
+        for i in 0..rects.len() {
+            for j in i + 1..rects.len() {
+                let (mover, stayer) = if i == anchor {
+                    (j, i)
+                } else if j == anchor {
+                    (i, j)
+                } else if distances[i] > distances[j] {
+                    (i, j)
+                } else {
+                    (j, i)
+                };
+                let fixed = rects[stayer];
+                changed = push(&mut rects[mover], fixed, gap) || changed;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+}
+
+/// React's add-size placement: the new size keeps the spot right of its page's last size while
+/// the neighbours it overlaps move out of the way. Reference material stays where it is, as
+/// React sends no reference moves with an added size.
+pub(super) fn place_added(
+    project: &Project,
+    page: Uuid,
+    size: &PageSize,
+) -> (PageSize, Vec<CanvasPlacement>) {
+    let mut items = rows(project);
+    let anchor = items.len();
+    items.push((
+        page,
+        size.clone(),
+        Rect {
+            x: size.x,
+            y: size.y,
+            width: size.width as f64,
+            height: size.height as f64,
+        },
+    ));
+    let mut rects = items.iter().map(|(_, _, rect)| *rect).collect::<Vec<_>>();
+    separate(&mut rects, anchor, PUSH_GAP);
+    let mut moves = vec![];
+    for (index, (page_id, existing, _)) in items.iter().enumerate() {
+        if index == anchor {
+            continue;
+        }
+        let Some(before) = project
+            .pages
+            .iter()
+            .flat_map(|page| &page.sizes)
+            .find(|candidate| candidate.id == existing.id)
+        else {
+            continue;
+        };
+        let rect = rects[index];
+        if before.x != rect.x || before.y != rect.y {
+            moves.push(CanvasPlacement {
+                page_id: *page_id,
+                size_id: existing.id,
+                x: rect.x,
+                y: rect.y,
+                kind: existing.kind,
+            });
+        }
+    }
+    let rect = rects[anchor];
+    (
+        PageSize {
+            x: rect.x,
+            y: rect.y,
+            ..size.clone()
+        },
+        moves,
+    )
 }
 
 // Same placement policy as the existing canvas: keep the edited boundary anchored,
@@ -84,7 +259,7 @@ pub(super) fn place(
                     (j, i)
                 };
                 let fixed = rects[stayer];
-                changed = push(&mut rects[mover], fixed, 40.) || changed;
+                changed = push(&mut rects[mover], fixed, PUSH_GAP) || changed;
             }
         }
         if !changed {
@@ -115,7 +290,7 @@ pub(super) fn place(
         for _ in 0..200 {
             let mut changed = false;
             for boundary in &rects {
-                changed = push(&mut r, *boundary, 40.) || changed;
+                changed = push(&mut r, *boundary, PUSH_GAP) || changed;
             }
             if !changed {
                 break;
