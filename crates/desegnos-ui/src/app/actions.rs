@@ -169,7 +169,10 @@ impl AppView {
                 cx.notify();
                 return;
             }
-            if self.inline_text.take().is_some() {
+            if self.inline_text.is_some() {
+                // Escape commits the edit, as in the reference, and returns the keyboard to
+                // the canvas.
+                self.commit_inline_text(cx);
                 window.focus(&self.focus);
                 cx.notify();
                 return;
