@@ -1448,17 +1448,21 @@ impl Render for AppView {
                 }
             }
         }
-        for h in self.selection() {
-            canvas = canvas.child(
-                div()
-                    .absolute()
-                    .left(px((x - LEFT + h.rect.x * z) as f32))
-                    .top(px((y - TOP + h.rect.y * z) as f32))
-                    .w(px((h.rect.width * z) as f32))
-                    .h(px((h.rect.height * z) as f32))
-                    .border_1()
-                    .border_color(rgb(0x0d99ff)),
-            );
+        // React outlines a sole layer; a multi-selection shows only the union box and its handles.
+        let outlines = self.selection();
+        if outlines.len() <= 1 {
+            for h in outlines {
+                canvas = canvas.child(
+                    div()
+                        .absolute()
+                        .left(px((x - LEFT + h.rect.x * z) as f32))
+                        .top(px((y - TOP + h.rect.y * z) as f32))
+                        .w(px((h.rect.width * z) as f32))
+                        .h(px((h.rect.height * z) as f32))
+                        .border_1()
+                        .border_color(rgb(0x0d99ff)),
+                );
+            }
         }
         if let Some(editor) = self.inline_text_editor(window, cx) {
             canvas = canvas.child(editor);
