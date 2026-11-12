@@ -415,7 +415,7 @@ impl AppView {
             );
         }
         let job = self.generation_job();
-        if (!job.is_null() || self.working())
+        if (!job.is_null() || self.generation_can_stop())
             && self.panel != Some("generation")
             && !on_start
             && project_open
@@ -442,11 +442,9 @@ impl AppView {
                     }
                 })));
             } else {
-                let disabled = self.nothing_to_generate() || self.working();
+                let disabled = self.nothing_to_generate();
                 let tooltip = if self.nothing_to_generate() {
                     "Describe at least one request first."
-                } else if self.working() {
-                    "Wait for the current generation to finish."
                 } else if !ai_connected {
                     "Connect AI to generate"
                 } else {
