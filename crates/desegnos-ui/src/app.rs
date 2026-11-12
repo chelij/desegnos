@@ -26,6 +26,9 @@ use std::{
 use uuid::Uuid;
 const LEFT: f64 = 0.;
 const RIGHT: f64 = 264.;
+/// The reference app's canvas starts after the tool strip's 8px margin, 44px card and 6px
+/// gap, so a blank canvas opens with the world origin clear of the floating card.
+const EMPTY_CAMERA_X: f64 = crate::theme::SPACE_4 as f64 + 44. + crate::theme::SPACE_3 as f64;
 const TOP: f64 = crate::theme::APP_BAR_HEIGHT as f64;
 #[derive(Clone)]
 struct Surface {
@@ -330,9 +333,9 @@ impl AppView {
             surfaces: vec![],
             tiles: BTreeMap::new(),
             tile_generation: 0,
-            // A blank project has nothing to frame: 100% with the world origin at the
-            // top-left of the canvas area, as the React canvas starts.
-            camera: [LEFT, TOP, 1.],
+            // A blank project has nothing to frame: 100%, with the world origin where the
+            // React canvas begins, clear of the tool strip.
+            camera: [EMPTY_CAMERA_X, TOP, 1.],
             selected: None,
             additional: BTreeSet::new(),
             selected_items: BTreeSet::new(),
@@ -747,7 +750,7 @@ impl AppView {
             );
         } else {
             // Nothing to frame: the React canvas starts every empty project at 100%.
-            self.camera = [LEFT, TOP, 1.];
+            self.camera = [EMPTY_CAMERA_X, TOP, 1.];
         }
     }
     fn button(
