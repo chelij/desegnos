@@ -625,7 +625,12 @@ impl AppView {
         commands
     }
 
-    fn execute_edit_commands(&mut self, commands: Vec<Command>, cx: &mut Context<Self>) -> bool {
+    /// Queue a gesture's commands as one history step.
+    pub(super) fn execute_edit_commands(
+        &mut self,
+        commands: Vec<Command>,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if commands.is_empty() {
             return false;
         }
