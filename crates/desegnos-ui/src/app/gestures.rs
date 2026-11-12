@@ -125,7 +125,7 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         let click = drag.dx.abs() + drag.dy.abs() < 4.;
-        let mut rect = super::transform::drawn(drag);
+        let mut rect = self.drawn(drag);
         let (x, y) = (rect.x, rect.y);
         if tool == "boundary" {
             let (prefix, output, kind, default_width, default_height) = match self.boundary_kind {
@@ -290,7 +290,7 @@ impl AppView {
                 rect.height = (h as f64).max(1.);
             }
             let rotation = if tool == "line" && !click {
-                let (line, rotation) = super::transform::drawn_line(drag);
+                let (line, rotation) = self.drawn_line(drag);
                 rect = line;
                 rotation
             } else {
@@ -346,7 +346,7 @@ impl AppView {
                 let reference_rect = if kind == ElementKind::Line && click {
                     Rect { height: 1., ..rect }
                 } else if kind == ElementKind::Line {
-                    super::transform::drawn(drag)
+                    self.drawn(drag)
                 } else {
                     rect
                 };
