@@ -26,7 +26,6 @@ impl AppView {
             CanvasItem::Pointer(id) if self.selected_items.contains(&item) => Some(id),
             _ => None,
         };
-        self.boundary = None;
     }
 
     pub(super) fn selected_references(&self) -> Vec<desegnos_core::ReferenceItem> {

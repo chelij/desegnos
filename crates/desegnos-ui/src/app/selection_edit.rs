@@ -341,7 +341,7 @@ impl AppView {
         if let Some((page, id, size)) = group {
             self.selected = Some((page, id, size));
             self.additional.clear();
-            self.boundary = None;
+            self.boundary = Some((page, size));
             self.reference = None;
             self.pointer = None;
         }
@@ -404,7 +404,7 @@ impl AppView {
         if let Some((first, rest)) = children.split_first() {
             self.selected = Some((page, *first, size));
             self.additional = rest.iter().map(|id| (page, *id, size)).collect();
-            self.boundary = None;
+            self.boundary = Some((page, size));
             self.reference = None;
             self.pointer = None;
         }

@@ -211,7 +211,6 @@ impl AppView {
                     drag.toggle_item = Some(CanvasItem::Reference(id));
                 }
             }
-            self.boundary = None;
             self.pointer = None;
             cx.notify();
             return true;
