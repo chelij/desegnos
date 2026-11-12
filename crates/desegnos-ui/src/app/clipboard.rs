@@ -1,3 +1,4 @@
+use super::paste::PasteTarget;
 use super::*;
 const PREFIX: &str = "desegnos-layers:";
 
@@ -39,7 +40,7 @@ impl AppView {
             );
         }
     }
-    pub(super) fn paste_linked(&mut self, target: Option<(Uuid, Uuid)>, cx: &mut Context<Self>) {
+    pub(super) fn paste_linked(&mut self, target: Option<PasteTarget>, cx: &mut Context<Self>) {
         let Some(data) = self.cache.get("clipboard").cloned() else {
             return;
         };
@@ -61,9 +62,10 @@ impl AppView {
         {
             return;
         }
-        let Some((page, size_id)) = target else {
+        let Some(target) = target else {
             return;
         };
+        let (page, size_id) = (target.page, target.size);
         let Some(size) = self
             .session
             .project()
@@ -74,10 +76,34 @@ impl AppView {
             return;
         };
         let (size_x, size_y) = (size.x, size.y);
+        // A copy lands in the selected box, as React's `pasteTarget` decides, after the
+        // layers already in it.
+        let parent = target.parent;
+        let (parent_x, parent_y) = if parent.is_some() {
+            target.origin
+        } else {
+            (0., 0.)
+        };
+        let index = match parent {
+            Some(id) => self
+                .session
+                .project()
+                .page(page)
+                .ok()
+                .and_then(|page| super::project_panels::find_element(&page.elements, id))
+                .map(|element| element.children.len())
+                .unwrap_or_default(),
+            None => self
+                .session
+                .project()
+                .page(page)
+                .map(|p| p.elements.len())
+                .unwrap_or_default(),
+        };
         let step = self.paste_offset();
         let origins = super::paste::clipboard_origins(&data);
         let mut items = vec![];
-        for (index, (id, element)) in data["sources"]
+        for (position, (id, element)) in data["sources"]
             .as_array()
             .cloned()
             .unwrap_or_default()
@@ -93,7 +119,7 @@ impl AppView {
             };
             // The copy keeps its place beside the layer it came from, as React does.
             let origin = origins
-                .get(index)
+                .get(position)
                 .copied()
                 .flatten()
                 .unwrap_or((size_x, size_y));
@@ -101,17 +127,11 @@ impl AppView {
                 id: Uuid::new_v4(),
                 source_id,
                 page_id: page,
-                parent_id: None,
-                index: self
-                    .session
-                    .project()
-                    .page(page)
-                    .map(|p| p.elements.len())
-                    .unwrap_or_default()
-                    + items.len(),
+                parent_id: parent,
+                index: index + items.len(),
                 rect: Rect {
-                    x: element.rect.x - origin.0 + step,
-                    y: element.rect.y - origin.1 + step,
+                    x: element.rect.x - origin.0 + step - parent_x,
+                    y: element.rect.y - origin.1 + step - parent_y,
                     ..element.rect
                 },
             });

@@ -52,6 +52,18 @@ pub(super) struct PasteChoice {
     pub(super) use_default: bool,
 }
 
+/// Where a paste lands, as React's `PasteTarget` records it: the boundary, plus the box
+/// inside it that holds the copies.
+#[derive(Clone, Copy)]
+pub(super) struct PasteTarget {
+    pub(super) page: Uuid,
+    pub(super) size: Uuid,
+    /// The selected box the copies go into; `None` puts them straight on the boundary.
+    pub(super) parent: Option<Uuid>,
+    /// Page-local top-left of that box, which its children's rects are relative to.
+    pub(super) origin: (f64, f64),
+}
+
 impl AppView {
     /// The host settings keep the plain-paste choice, as the React app keeps it in its
     /// `desegnos.paste-mode` preference; no saved value means Unlinked.
@@ -238,9 +250,10 @@ impl AppView {
         16. * self.paste_count as f64
     }
 
-    /// React's `pasteTarget`: the selected layer's boundary, else the boundary in focus,
-    /// else the boundary under the pointer, else the project's first boundary.
-    pub(super) fn paste_target(&self, window: &Window) -> Option<(Uuid, Uuid)> {
+    /// React's `pasteTarget`: a selected box holds the copies, else the selected layer's
+    /// boundary, else the boundary in focus, else the boundary under the pointer, else the
+    /// project's first boundary.
+    pub(super) fn paste_target(&self, window: &Window) -> Option<PasteTarget> {
         let project = self.session.project();
         let has = |page: Uuid, size: Uuid| {
             project
@@ -248,15 +261,38 @@ impl AppView {
                 .ok()
                 .is_some_and(|page| page.size(size).is_some())
         };
-        if let Some((page, _, size)) = self.selected
-            && has(page, size)
+        // React takes the first selected layer, which select-all lists in model order.
+        let selected = self.hits.iter().find(|hit| {
+            self.selected == Some((hit.page, hit.element.id, hit.size))
+                || self
+                    .additional
+                    .contains(&(hit.page, hit.element.id, hit.size))
+        });
+        // A selected box takes the copies. A layer resolved from a linked definition keeps
+        // the definition's parent and order, so it pastes beside it instead.
+        if let Some(hit) = selected
+            && hit.element.kind == ElementKind::Box
+            && desegnos_core::link_location(project, hit.element.id)
+                .is_none_or(|location| location.path.is_empty())
         {
-            return Some((page, size));
+            return Some(PasteTarget {
+                page: hit.page,
+                size: hit.size,
+                parent: Some(hit.element.id),
+                origin: (hit.rect.x, hit.rect.y),
+            });
         }
-        if let Some((page, size)) = self.boundary
-            && has(page, size)
-        {
-            return Some((page, size));
+        let boundary = selected
+            .map(|hit| (hit.page, hit.size))
+            .filter(|&(page, size)| has(page, size))
+            .or_else(|| self.boundary.filter(|&(page, size)| has(page, size)));
+        if let Some((page, size)) = boundary {
+            return Some(PasteTarget {
+                page,
+                size,
+                parent: None,
+                origin: (0., 0.),
+            });
         }
         let [x, y, zoom] = self.camera;
         let mouse = window.mouse_position();
@@ -265,12 +301,21 @@ impl AppView {
             (f64::from(mouse.y) - y) / zoom,
         );
         self.boundary_at(point.0, point.1)
-            .map(|(page, size)| (page, size.id))
+            .map(|(page, size)| PasteTarget {
+                page,
+                size: size.id,
+                parent: None,
+                origin: (0., 0.),
+            })
             .or_else(|| {
-                project
-                    .pages
-                    .first()
-                    .and_then(|page| page.sizes.first().map(|size| (page.id, size.id)))
+                project.pages.first().and_then(|page| {
+                    page.sizes.first().map(|size| PasteTarget {
+                        page: page.id,
+                        size: size.id,
+                        parent: None,
+                        origin: (0., 0.),
+                    })
+                })
             })
     }
 
@@ -278,7 +323,7 @@ impl AppView {
         &mut self,
         data: Value,
         duplicate: bool,
-        target: Option<(Uuid, Uuid)>,
+        target: Option<PasteTarget>,
         cx: &mut Context<Self>,
     ) {
         let parsed = (|| -> Result<_, serde_json::Error> {
@@ -307,8 +352,20 @@ impl AppView {
             return;
         }
         let boundary = target
-            .and_then(|(p, s)| self.session.project().page(p).ok()?.size(s))
+            .and_then(|t| self.session.project().page(t.page).ok()?.size(t.size))
             .cloned();
+        // A duplicate only steps the copies inside the parent they already sit in, so the
+        // selected box does not adopt them.
+        let parent = if duplicate {
+            None
+        } else {
+            target.and_then(|t| t.parent)
+        };
+        let parent_origin = if parent.is_some() {
+            target.map_or((0., 0.), |t| t.origin)
+        } else {
+            (0., 0.)
+        };
         // Copies land 16px right and down from their originals, another 16px per paste;
         // a duplicate is one step. References and requests always take one step.
         let step = if duplicate || elements.is_empty() {
@@ -344,10 +401,10 @@ impl AppView {
             }
             .or_else(|| boundary.as_ref().map(|size| (size.x, size.y)))
             .unwrap_or((0., 0.));
-            element.rect.x += step - source.0;
-            element.rect.y += step - source.1;
-            if let Some((page, size)) = target {
-                selected.insert((page, element.id, size));
+            element.rect.x += step - source.0 - parent_origin.0;
+            element.rect.y += step - source.1 - parent_origin.1;
+            if let Some(target) = target {
+                selected.insert((target.page, element.id, target.size));
             }
         }
         let mut items = BTreeSet::new();
@@ -373,9 +430,9 @@ impl AppView {
                 .iter()
                 .filter_map(|source| match source {
                     RequestTarget::Element { id, .. } if ids.contains_key(id) => {
-                        target.map(|(page, size)| RequestTarget::Element {
-                            page,
-                            size: Some(size),
+                        target.map(|t| RequestTarget::Element {
+                            page: t.page,
+                            size: Some(t.size),
                             id: ids[id],
                         })
                     }
@@ -383,9 +440,9 @@ impl AppView {
                         Some(RequestTarget::Reference { id: ids[id] })
                     }
                     RequestTarget::Boundary { .. } if cross_project => {
-                        target.map(|(page, size)| RequestTarget::Boundary {
-                            page,
-                            size: Some(size),
+                        target.map(|t| RequestTarget::Boundary {
+                            page: t.page,
+                            size: Some(t.size),
                         })
                     }
                     _ if !cross_project => Some(source.clone()),
@@ -407,8 +464,8 @@ impl AppView {
                     }
                 }
                 if cross_project {
-                    area.page = target.map(|t| t.0);
-                    area.size = target.map(|t| t.1);
+                    area.page = target.map(|t| t.page);
+                    area.size = target.map(|t| t.size);
                 }
             }
             items.insert(CanvasItem::Request(request.id));
@@ -418,17 +475,23 @@ impl AppView {
                 insertions: if elements.is_empty() {
                     vec![]
                 } else {
-                    let (page_id, size_id) = target.unwrap();
+                    let target = target.unwrap();
+                    let (page_id, size_id) = (target.page, target.size);
+                    let page = self.session.project().page(page_id).ok();
+                    let index = match parent {
+                        Some(id) => page
+                            .and_then(|page| {
+                                super::project_panels::find_element(&page.elements, id)
+                            })
+                            .map(|element| element.children.len())
+                            .unwrap_or_default(),
+                        None => page.map(|p| p.elements.len()).unwrap_or_default(),
+                    };
                     vec![desegnos_core::CanvasInsertion {
                         page_id,
                         size_id: Some(size_id),
-                        parent_id: None,
-                        index: self
-                            .session
-                            .project()
-                            .page(page_id)
-                            .map(|p| p.elements.len())
-                            .unwrap_or_default(),
+                        parent_id: parent,
+                        index,
                         elements,
                     }]
                 },
