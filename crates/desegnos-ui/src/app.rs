@@ -177,12 +177,17 @@ enum Modal {
         args: Value,
     },
 }
+
+/// One rasterised piece of a boundary: generation, page, size, resolution level and tile
+/// position, so a zoom or a changed surface retires its tiles.
+type TileKey = (u64, Uuid, Uuid, i32, i32, i32);
+
 pub struct AppView {
     session: Session,
     display_project: Option<Project>,
     hits: Vec<Hit>,
     surfaces: Vec<Surface>,
-    tiles: BTreeMap<(u64, Uuid, Uuid, i32, i32, i32), Arc<RenderImage>>,
+    tiles: BTreeMap<TileKey, Arc<RenderImage>>,
     /// Bumped whenever the surfaces change, so stale tiles fall out of the map and their
     /// textures are freed instead of accumulating.
     tile_generation: u64,

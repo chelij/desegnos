@@ -19,6 +19,15 @@ pub(super) struct SectionAdd {
     pub(super) action: fn(&mut AppView, &mut Context<AppView>),
 }
 
+/// A labelled text field's own text: its draft key, the muted label above it, the current
+/// value (`None` when a multi-selection differs) and the placeholder of an empty draft.
+pub(super) struct LabeledText<'a> {
+    pub(super) key: &'a str,
+    pub(super) label: &'a str,
+    pub(super) value: Option<&'a str>,
+    pub(super) placeholder: &'a str,
+}
+
 pub(super) struct PropertyInput {
     pub(super) state: Entity<InputState>,
     pub(super) initial: String,
@@ -168,14 +177,17 @@ impl AppView {
     /// A `.dock-field`: a muted label above a full-width text input.
     pub(super) fn field_labeled_text(
         &mut self,
-        key: &str,
-        label: &str,
-        value: Option<&str>,
-        placeholder: &str,
+        field: LabeledText<'_>,
         commit: impl Fn(&mut AppView, &str, &mut Context<AppView>) + 'static,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
+        let LabeledText {
+            key,
+            label,
+            value,
+            placeholder,
+        } = field;
         let state = self.property_state(
             key,
             value.unwrap_or_default(),

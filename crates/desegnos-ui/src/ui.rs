@@ -668,31 +668,6 @@ pub fn switch(id: impl Into<SharedString>, on: bool, disabled: bool, cx: &App) -
     if disabled { switch.opacity(0.4).cursor_default() } else { switch }
 }
 
-/// `input`, `textarea` and `select`: a 28px bordered field with 8px inset text.
-pub fn field(id: impl Into<SharedString>, state: &Entity<InputState>, cx: &App) -> Stateful<Div> {
-    let t = tokens(cx);
-    div()
-        .id(id.into())
-        .h(px(CONTROL_MD))
-        .min_h(px(CONTROL_MD))
-        .w_full()
-        .min_w(px(0.))
-        .flex()
-        .items_center()
-        .px(px(SPACE_4))
-        .rounded(px(RADIUS_SM))
-        .border_1()
-        .border_color(t.border)
-        .bg(t.surface_raised)
-        .hover(move |d| d.border_color(t.text))
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(0.))
-                .child(row_input(state, CONTROL_MD - 2.)),
-        )
-}
-
 /// A `label` with the 11px medium caption above its control.
 pub fn labeled(id: impl Into<SharedString>, caption: impl Into<SharedString>, control: impl IntoElement) -> Stateful<Div> {
     div()

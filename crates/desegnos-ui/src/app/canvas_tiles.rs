@@ -114,7 +114,7 @@ fn rasterise(svg: &str) -> Option<image::Frame> {
         &mut pixmap.as_mut(),
     );
     let mut data = pixmap.take();
-    for pixel in data.chunks_exact_mut(4) {
+    for pixel in data.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
         if pixel[3] > 0 && pixel[3] < 255 {
             let alpha = f32::from(pixel[3]) / 255.;

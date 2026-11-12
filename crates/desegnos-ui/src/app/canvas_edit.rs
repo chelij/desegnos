@@ -1294,9 +1294,7 @@ impl AppView {
         let desired = Self::colour(&fill);
         let shown = picker.read(cx).value();
         if let Some(desired) = desired
-            && shown.is_none_or(|shown| {
-                shown.to_hex().to_ascii_lowercase() != desired.to_hex().to_ascii_lowercase()
-            })
+            && shown.is_none_or(|shown| !shown.to_hex().eq_ignore_ascii_case(&desired.to_hex()))
         {
             picker.update(cx, |state, cx| state.set_value(desired, window, cx));
         }
