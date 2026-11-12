@@ -340,7 +340,7 @@ impl AppView {
                 self.additional.clear();
                 self.selected_items.clear();
                 self.reference = None;
-                self.boundary = None;
+                self.boundary = Some((page, size.id));
                 self.focus_text = kind == ElementKind::Text;
             } else {
                 let reference_rect = if kind == ElementKind::Line && click {

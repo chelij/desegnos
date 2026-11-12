@@ -28,7 +28,7 @@ impl AppView {
         self.selected = None;
         self.additional.clear();
         self.selected_items.clear();
-        self.boundary = None;
+        self.boundary = Some((page, size.id));
         self.reference = None;
         cx.notify();
     }
