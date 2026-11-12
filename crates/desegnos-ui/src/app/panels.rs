@@ -1,5 +1,17 @@
 use super::*;
 use gpui_component::input::InputEvent;
+// `ToastRow` in React: a toast shows for 4 s, fades in over `--duration-base` and, once its time
+// is up, fades out before it is dropped (`toast-in` and `.leaving` in `src/notice.css`).
+const TOAST_LIFETIME: Duration = Duration::from_secs(4);
+const TOAST_FADE_IN: Duration = Duration::from_millis(160);
+const TOAST_FADE_OUT: Duration = Duration::from_millis(200);
+
+/// `--ease-standard`, `cubic-bezier(0.2, 0, 0, 1)`: a sharp ease-out, which a cubic matches to
+/// within a percent over a fade this short.
+fn ease_standard(delta: f32) -> f32 {
+    1. - (1. - delta).powi(3)
+}
+
 impl AppView {
     pub(super) fn render_overlay(
         &mut self,
@@ -370,6 +382,7 @@ impl AppView {
                 priority: false,
                 details: None,
                 created: self.error_at,
+                leaving: None,
             });
         }
         if let Some(failure) = &self.open_failure {
@@ -389,6 +402,7 @@ impl AppView {
                 priority: false,
                 details: None,
                 created: Instant::now(),
+                leaving: None,
             });
         }
         if let Some(failure) = &self.crash_failure {
@@ -408,6 +422,7 @@ impl AppView {
                 priority: false,
                 details: None,
                 created: Instant::now(),
+                leaving: None,
             });
         }
         let crash = self
@@ -439,6 +454,7 @@ impl AppView {
                     crash["body"].as_str().unwrap_or_default().to_owned(),
                 )),
                 created: Instant::now(),
+                leaving: None,
             });
         }
         if let Some(recovery) = self.workspace["recoveryError"].as_str()
@@ -458,6 +474,7 @@ impl AppView {
                 priority: false,
                 details: None,
                 created: self.recovery_at,
+                leaving: None,
             });
         }
         notices
@@ -506,11 +523,25 @@ impl AppView {
             self.dismissed_recovery.insert(format!("error:{message}"));
             changed = true;
         }
-        let before = self.notices.len();
+        // A toast holds while it is hovered; once its 4 s are up it fades out, so the row stays
+        // for the fade and only then goes.
         if !self.notice_hovered {
-            self.notices
-                .retain(|notice| notice.created.elapsed() < Duration::from_secs(4));
+            for notice in &mut self.notices {
+                if notice.toast()
+                    && notice.leaving.is_none()
+                    && notice.created.elapsed() >= TOAST_LIFETIME
+                {
+                    notice.leaving = Some(now);
+                    changed = true;
+                }
+            }
         }
+        let before = self.notices.len();
+        self.notices.retain(|notice| {
+            !notice
+                .leaving
+                .is_some_and(|leaving| leaving.elapsed() >= TOAST_FADE_OUT)
+        });
         if self.notices.len() != before {
             changed = true;
         }
@@ -534,6 +565,7 @@ impl AppView {
             priority: false,
             details: None,
             created: Instant::now(),
+            leaving: None,
         });
         cx.notify();
     }
@@ -576,7 +608,7 @@ impl AppView {
         }
         cx.notify();
     }
-    fn notice_row(&self, notice: &Notice, cx: &Context<Self>) -> Stateful<Div> {
+    fn notice_row(&self, notice: &Notice, cx: &Context<Self>) -> AnyElement {
         let t = crate::theme::tokens(cx);
         let toast = notice.toast();
         // In React the toast also carries `floating-bar`, which loads after `notice.css`: the raised
@@ -751,7 +783,7 @@ impl AppView {
                 );
             }
         }
-        div()
+        let card = div()
             .id(SharedString::from(format!("notice-{id}")))
             .min_w(px(0.))
             .flex()
@@ -783,7 +815,26 @@ impl AppView {
                     s.notice_hovered = *hovered;
                     cx.notify();
                 }
-            }))
+            }));
+        if !toast {
+            return card.into_any_element();
+        }
+        // A toast arrives on `toast-in`, sliding up 6px as it fades in, and leaves sliding down
+        // 4px as it fades out. The second run gets its own id so it starts from full opacity
+        // instead of inheriting the finished fade-in.
+        match notice.leaving {
+            None => card.with_animation(
+                SharedString::from(format!("notice-in-{id}")),
+                Animation::new(TOAST_FADE_IN).with_easing(ease_standard),
+                |element, delta| element.opacity(delta).top(px(6. * (1. - delta))),
+            ),
+            Some(_) => card.with_animation(
+                SharedString::from(format!("notice-out-{id}")),
+                Animation::new(TOAST_FADE_OUT).with_easing(ease_standard),
+                |element, delta| element.opacity(1. - delta).top(px(4. * delta)),
+            ),
+        }
+        .into_any_element()
     }
     fn render_notices(&self, cx: &Context<Self>) -> Div {
         let notices = self.notice_list();
