@@ -12,7 +12,7 @@ impl AppView {
     /// The fill a new shape starts with: the last one picked in Properties, like a paint
     /// program, unless it matches the boundary it is drawn into and would hide the shape.
     fn shape_fill(&self, background: &str) -> Option<String> {
-        let Some(picked) = super::property_colour::picked_fill(self) else {
+        let Some(picked) = self.picked_fill() else {
             return Some(SHAPE_FILL.to_owned());
         };
         match picked {

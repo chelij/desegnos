@@ -317,9 +317,10 @@ pub struct AppView {
     grid_image: Rc<RefCell<Option<grid::GridImage>>>,
 }
 /// The export panel opens with Documents/Desegnos filled in, as the Tauri app did, so the
-/// first export needs no folder choice. A missing Documents directory leaves it empty.
+/// first export needs no folder choice. Without a configured Documents directory it falls back to ~/Documents.
 fn default_export_path() -> Option<String> {
     dirs::document_dir()
+        .or_else(|| dirs::home_dir().map(|home| home.join("Documents")))
         .map(|documents| documents.join("Desegnos").to_string_lossy().into_owned())
 }
 

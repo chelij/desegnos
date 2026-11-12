@@ -29,13 +29,13 @@ The port is feature-complete on Linux against the previous frontend's smoke flow
 
 ## Verification
 
-Last full pass: 2026-11-12, on Linux (X11 via Xvfb), debug and release builds.
+Last full pass: 2026-11-14, on Linux (X11 via Xvfb), debug and release builds.
 
 - Full workspace: **533 Rust tests passed**. Workspace Clippy with warnings denied is clean. Generated contracts are current (`npm run generate:contract`).
-- Private native-service check (`tests/native/gpui-services.mjs`): passes. Evidence: `test-results/gpui-services-fNGUj2`.
-- Normal entry point (`tests/native/gpui-editor.mjs`): passes. Evidence: `test-results/gpui-editor-n67YlT`. It covers startup, saving, rename, native and inline text entry, undo/redo, resizing, mixed clipboard/deletion/resizing with one-step undo, autosave recovery, responsive-width preview, dark appearance and dock persistence. The debug build applies typed text slowly under software rendering, so the check waits about 1.5 s around inline text edits.
+- Private native-service check (`tests/native/gpui-services.mjs`): passes. Evidence: `test-results/gpui-services-80QJlq`.
+- Normal entry point (`tests/native/gpui-editor.mjs`): passes. Evidence: `test-results/gpui-editor-NN6mkr`. It covers startup, saving, rename, native and inline text entry, undo/redo, resizing, mixed clipboard/deletion/resizing with one-step undo, autosave recovery, responsive-width preview, dark appearance and dock persistence. The debug build applies typed text slowly under software rendering, so the check waits about 1.5 s around inline text edits.
 - Release build (`npm run release:local`): passes, including the same editor workflow through the release `desegnos` entry point. It does not install a distribution package.
-- Visual parity: `tests/native/gpui-visual.mjs` drives the GPUI app through the same 41 states as the Tauri reference (`test-results/visual-audit/tauri/`, captured from the previous frontend) and writes same-named shots to `test-results/visual-audit/gpui/`. All 41 states capture without a crash and were compared pair by pair in light theme. The capture clicks by window coordinates, so layout changes need its constants updated.
+- Visual parity: `tests/native/gpui-visual.mjs` drives the GPUI app through the same 41 states as the Tauri reference (`test-results/visual-audit/tauri/`, captured from the previous frontend) and writes same-named shots to `test-results/visual-audit/gpui/`. All 41 states capture without a crash. All 41 pairs were read on 2026-11-13; the 13 differences found were fixed and the affected pairs re-read. The capture clicks by window coordinates, so layout changes need its constants updated.
 - GUI checks run on guarded virtual displays with private data and a private session bus. They check the original desktop connection after cleanup.
 
 ## Known differences from the previous frontend
@@ -46,6 +46,11 @@ Last full pass: 2026-11-12, on Linux (X11 via Xvfb), debug and release builds.
 - Grid settings report an invalid spacing with an error on Save instead of disabling the Save button.
 - Home and End do not move the command palette highlight (the search field keeps them).
 - Narrowing a text layer that was authored wider than its text saves the measured text width rather than the dragged width; it renders the same.
+- A new text draft from the Text tool is single-line: Enter commits it. Editing existing text matches the previous frontend (Enter adds a line, Escape commits).
+- Escape clears layer and page selection in one press; the previous frontend returned to the page first.
+- The selected page's outline sits on the page edge, not 2 px outside it.
+- The default export folder is one global value, not remembered per project.
+- The capture fits the view after state 21, so pairs 22-37 are at 87% against the reference's 100%. Pair 30 (Keyboard shortcuts run from the palette) captured no panel; F1 opens it. Not yet traced to the script or the app.
 - HTML clipboard interchange with the previous frontend was dropped; that frontend is retired and nothing consumes the format.
 
 ## Remaining work
