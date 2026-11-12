@@ -116,13 +116,13 @@ const PROPERTIES = {x: 1240, y: 300};          // middle of the Properties dock 
 const TEXT_FIELD = {x: 1260, y: 408};          // text layer's multiline "Text" field
 const FILL_FIELD = {x: 1212, y: 220};          // fill row once the properties body is scrolled to the end
 const BOUNDARY_LABEL = {x: 90, y: 49};       // the label above the first page boundary
-const SECOND_PAGE_LABEL = {x: 826, y: 49};     // the second page's label, above its boundary
+const SECOND_PAGE_LABEL = {x: 1194, y: 703};     // the second page's label, above its boundary
 const SIZES_PLUS = {x: 1338, y: 375};         // Sizes header's "Add a linked size"
-const ADD_PHONE = {x: 1172, y: 434};           // "Add phone size" with the boundary panel at the end
+const ADD_PHONE = {x: 1150, y: 402};           // "Add phone size" with the boundary panel at the end
 const GRID_BUTTON = {x: 1242, y: 888};         // status bar's "8 px grid" button
 const HISTORY_BUTTON = {x: 966, y: 22};        // app bar clock, with the Preview button present
 const DOCK_CLOSE = {x: 1361, y: 60};           // dock section's close cross
-const LAYERS = {boundary: {x: 1200, y: 711}, top: {x: 1200, y: 744}};
+const LAYERS = {boundary: {x: 1200, y: 739}, top: {x: 1200, y: 768}};
 const SAVE = {name: {x: 690, y: 439}, submit: {x: 784, y: 510}};
 const RECENT_ROW = {x: 300, y: 392};
 
