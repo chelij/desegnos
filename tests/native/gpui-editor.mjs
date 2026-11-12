@@ -105,7 +105,7 @@ m=json.loads(r[0]) if r else {};print(json.dumps([json.loads(c.execute('select b
   const mixedBefore=await inspectProject(),mixedText=getBoundary(mixedBefore).elements.find(e=>e.id===textLayer.id),mixedNote=mixedBefore.reference[0];const mixedBounds=union([mixedText,mixedNote]);const mixedCorner=screen({x:mixedBounds.x+mixedBounds.width,y:mixedBounds.y+mixedBounds.height});await drag(mixedCorner,{x:mixedCorner.x+30,y:mixedCorner.y+20});await delay(500);await key('s',['Control']);await delay(500);
   const mixedResized=await inspectProject();assert.ok(mixedResized.reference[0].rect.width>mixedNote.rect.width,'Mixed resize lost the note');assert.ok(getBoundary(mixedResized).elements.find(e=>e.id===textLayer.id).rect.width>mixedText.rect.width,'Mixed resize lost the layer');await shot('resized-mixed-selection');
   await key('z',['Control']);await delay(400);await key('s',['Control']);await delay(500);const mixedUndone=await inspectProject();assert.deepEqual(mixedUndone.reference[0].rect,mixedNote.rect,'Mixed resize did not undo the note in one step');assert.deepEqual(getBoundary(mixedUndone).elements.find(e=>e.id===textLayer.id).rect,mixedText.rect,'Mixed resize did not undo the layer in one step');
-  await click(250,350);await shot('responsive-before');await click(width-170,123);await delay(500);await shot('responsive-width');
+  await click(80,385);await delay(400);await shot('responsive-before');await click(width-180,377);await delay(500);await shot('responsive-width');
   const widths=JSON.parse((await exec('python3',['-c',`from PIL import Image
 import json,sys
 x,y=int(sys.argv[3])+100,int(sys.argv[4])+180
