@@ -126,13 +126,29 @@ impl AppView {
         if state.read(cx).value().start() != shown as f32 {
             state.update(cx, |s, cx| s.set_value(shown as f32, window, cx));
         }
-        body = body
-            .child(format!("Preview width · {shown} px"))
-            .child(Slider::new(&state).horizontal());
+        // `boundary-preview-heading`: the label sits left, the pixel value right-aligned.
+        let mut heading = div()
+            .w_full()
+            .min_h(px(crate::theme::CONTROL_MD))
+            .flex()
+            .items_center()
+            .gap(px(crate::theme::SPACE_3))
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(px(crate::theme::TEXT_SM))
+                    .child("Width"),
+            )
+            .child(
+                div()
+                    .ml_auto()
+                    .text_size(px(crate::theme::TEXT_XS))
+                    .child(format!("{shown} px")),
+            );
         if self.width_preview.is_some() {
-            body = body.child(self.button(
+            heading = heading.child(self.button(
                 "reset-width-preview",
-                "Reset preview",
+                "Reset",
                 |s, _, cx| {
                     s.width_preview = None;
                     s.width_slider = None;
@@ -142,7 +158,8 @@ impl AppView {
                 cx,
             ));
         }
-        body
+        body.child(heading)
+            .child(Slider::new(&state).horizontal())
     }
 }
 
