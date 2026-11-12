@@ -31,8 +31,8 @@ if(!process.argv.includes('--isolated')){
   await key('z',['Control']);await delay(400);await key('z',['Control','Shift']);await delay(500);
   await click(370,320);await key('F2');await delay(600);await key('a',['Control']);await input({action:'text',text:'Hero block'});await key('Return');await delay(1000);await shot('renamed-layer');await click(200,700);await delay(1000);
   await key('s',['Control']);await delay(500);await shot('save-dialog');
-  await click(width/2,height/2-27);await key('a',['Control']);await input({action:'text',text:'Native GPUI project'});await delay(2500);await shot('save-name');
-  await click(width/2,height/2+40);await delay(2500);await shot('saved-editor');
+  await click(width/2,height/2-11);await key('a',['Control']);await input({action:'text',text:'Native GPUI project'});await delay(2500);await shot('save-name');
+  await click(width/2+94,height/2+60);await delay(2500);await shot('saved-editor');
   const files=await readdir(join(folder,'projects'),{recursive:true});const project=files.find(f=>f.endsWith('.desegnos'));assert.ok(project,'Save did not produce a project file');
   const inspectProject=async()=>JSON.parse((await exec('python3',['-c',`import sys,sqlite3,json
 c=sqlite3.connect('file:'+sys.argv[1]+'?mode=ro',uri=True)
@@ -42,8 +42,8 @@ print(json.dumps(parts))`,join(folder,'projects',project)])).stdout);
   const inspected=await inspectProject();
   assert.equal(inspected.settings.name,'Native GPUI project');const boundary=Object.entries(inspected).find(([key])=>key.startsWith('boundary/'))[1];assert.equal(boundary.elements.length,1);assert.equal(boundary.elements[0].name,'Hero block');
   // The menu's Rename project entry opens the small rename dialog, not the brief.
-  await delay(1500);await click(705,22);await delay(800);await click(1101,465);await delay(600);await shot('rename-dialog');
-  await click(690,443);await key('a',['Control']);await input({action:'text',text:'Renamed GPUI project'});await delay(900);await click(688,483);await delay(2500);await shot('renamed-project');
+  await delay(1500);await click(781,22);await delay(800);await click(816,319);await delay(600);await shot('rename-dialog');
+  await click(911,127);await key('a',['Control']);await input({action:'text',text:'Renamed GPUI project'});await delay(900);await click(1038,167);await delay(2500);await shot('renamed-project');
   await key('s',['Control']);await delay(800);assert.equal((await inspectProject()).settings.name,'Renamed GPUI project','Rename project dialog did not rename the project');
   const getBoundary=parts=>Object.entries(parts).find(([key])=>key.startsWith('boundary/'))[1];
   const sizes=boundary.sizes,minX=Math.min(...sizes.map(s=>s.x)),minY=Math.min(...sizes.map(s=>s.y)),maxX=Math.max(...sizes.map(s=>s.x+s.width)),maxY=Math.max(...sizes.map(s=>s.y+s.height));
@@ -78,7 +78,7 @@ print(json.dumps(parts))`,join(folder,'projects',project)])).stdout);
   await click(width-18,68);await delay(400);assert.equal((await settings()).editorLayout.propertiesCollapsed,true);
   await click(width-18,92);await delay(400);assert.equal((await settings()).editorLayout.layersCollapsed,true);await shot('collapsed-dock');
   await click(width-18,68);await delay(350);await click(width-18,height-40);await delay(400);assert.equal((await settings()).editorLayout.propertiesCollapsed,false);assert.equal((await settings()).editorLayout.layersCollapsed,false);
-  const selected=screen({x:after[0].rect.x+after[0].rect.width/2,y:after[0].rect.y+after[0].rect.height/2});await input({action:'click',point:selected});await key('F2');await delay(600);await key('a',['Control']);await input({action:'text',text:'Autosaved first edit'});await delay(300);await key('Return');await delay(400);await click(width-250,116);await delay(600);await key('a',['Control']);await input({action:'text',text:'Autosaved final edit'});await delay(300);await shot('autosave-draft');await key('Return');
+  const selected=screen({x:after[0].rect.x+after[0].rect.width/2,y:after[0].rect.y+after[0].rect.height/2});await input({action:'click',point:selected});await key('F2');await delay(600);await key('a',['Control']);await input({action:'text',text:'Autosaved first edit'});await delay(300);await key('Return');await delay(400);await click(width-150,128);await delay(600);await key('a',['Control']);await input({action:'text',text:'Autosaved final edit'});await delay(300);await shot('autosave-draft');await key('Return');
   const readAutosave=async()=>JSON.parse((await exec('python3',['-c',`import sqlite3,json,sys
 c=sqlite3.connect('file:'+sys.argv[1]+'?mode=ro',uri=True)
 r=c.execute("select v.manifest from versions v join branches b on b.head=v.id where b.name='__autosave'").fetchone()
@@ -87,7 +87,7 @@ m=json.loads(r[0]) if r else {};print(json.dumps([json.loads(c.execute('select b
   // while the editor stays idle rather than assuming a fixed delivery time.
   let autosaved=[];const recoveryDeadline=Date.now()+10000;while(Date.now()<recoveryDeadline){autosaved=await readAutosave();if(autosaved.some(page=>page.elements.some(e=>e.name==='Autosaved final edit')))break;await delay(250);}
   await shot('autosave-committed');assert.ok(autosaved.some(page=>page.elements.some(e=>e.name==='Autosaved final edit')),'The latest idle edit was not kept for recovery');await key('s',['Control']);await delay(500);
-  await click(250,230);await key('t');await click(250,230);await delay(600);await click(250,350);await key('s',['Control']);await delay(500);
+  await click(250,230);await key('t');await click(250,230);await delay(600);await input({action:'text',text:'Canvas text'});await delay(200);await key('Return');await delay(400);await key('s',['Control']);await delay(500);
   const textLayer=getBoundary(await inspectProject()).elements.find(e=>e.kind==='text');assert.ok(textLayer,'Text tool did not insert a layer');
   const textPoint=screen({x:textLayer.rect.x+textLayer.rect.width/2,y:textLayer.rect.y+textLayer.rect.height/2});await input({action:'click',point:textPoint,count:2});await delay(300);await key('a',['Control']);await input({action:'text',text:'Edited on the canvas'});await delay(150);await shot('inline-text-draft');await click(250,350);await delay(400);await key('s',['Control']);await delay(600);
   assert.equal(getBoundary(await inspectProject()).elements.find(e=>e.id===textLayer.id).text,'Edited on the canvas','In-canvas text did not commit');await shot('inline-text-saved');
