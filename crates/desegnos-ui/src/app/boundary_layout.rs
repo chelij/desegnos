@@ -124,15 +124,12 @@ fn separate(rects: &mut [Rect], anchor: usize, gap: f64) {
         let mut changed = false;
         for i in 0..rects.len() {
             for j in i + 1..rects.len() {
-                let (mover, stayer) = if i == anchor {
-                    (j, i)
-                } else if j == anchor {
-                    (i, j)
-                } else if distances[i] > distances[j] {
-                    (i, j)
-                } else {
-                    (j, i)
-                };
+                let (mover, stayer) =
+                    if i != anchor && (j == anchor || distances[i] > distances[j]) {
+                        (i, j)
+                    } else {
+                        (j, i)
+                    };
                 let fixed = rects[stayer];
                 changed = push(&mut rects[mover], fixed, gap) || changed;
             }

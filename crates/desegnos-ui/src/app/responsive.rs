@@ -68,7 +68,7 @@ pub(super) fn preview(
 impl AppView {
     pub(super) fn responsive_width(
         &mut self,
-        mut body: Stateful<Div>,
+        body: Stateful<Div>,
         page: &desegnos_core::Page,
         size: &desegnos_core::PageSize,
         window: &mut Window,
