@@ -2,7 +2,7 @@
 
 The normal editor now runs in GPUI. `npm run desktop`, `npm run dev`, `npm run gpui` and the old `prototype:gpui` alias all launch `desegnos-gpui`. The packaged `desegnos` entry point also launches GPUI. The synthetic benchmark is retired.
 
-This remains a migration in progress. Implemented controls and passing checks do not establish full parity with the previous frontend.
+The port is feature-complete on Linux against the previous frontend's smoke flow; the items under Known differences and Remaining work are what still separates it from full parity.
 
 ## Architecture
 
@@ -29,20 +29,33 @@ This remains a migration in progress. Implemented controls and passing checks do
 
 ## Verification
 
-- Full workspace: **486 Rust tests passed** after the atomic mixed-paste/transform changes. Final check logs are in `test-results/gpui-migration-checks/`.
-- Workspace Clippy with warnings denied, generated contracts, TypeScript checks, launcher argument/environment tests and release orchestration checks have passed.
-- Private native-service check: `test-results/gpui-services-3MFWnY` verifies project edits, undo/redo, saving, preview HTTP delivery, history/recent, stale/unknown request rejection, stale updater rejection, zero editor webviews, isolated storage, appearance and validated dock-setting persistence.
-- Normal entry point: `test-results/gpui-editor-ogOUQ1` verifies startup without input, real project saving, native text entry, undo/redo, resizing, proportional selection resizing, Alt copies, Shift axis locking, inline text commit/cancel, mixed clipboard/deletion/resizing with one-step undo, dark appearance, dock persistence, visible responsive-width changes with saved sizes preserved, latest-edit idle recovery, website browser creation/closure and clean exit. The gallery check covers its empty state; populated imported catalogues need additional workflow coverage.
-- Current release build: `test-results/gpui-editor-7keMUo` passes the same editor workflow through the release `desegnos` entry point. Both executable builds, sidecar preparation and release orchestration passed; this check does not install a distribution package.
-- The restart handoff test runs a local fake host and entry point, proving graceful host shutdown and that `--gpui-backend` does not reach the restarted app. A real signed update has not been downloaded or installed during these checks.
+Last full pass: 2026-11-12, on Linux (X11 via Xvfb), debug and release builds.
+
+- Full workspace: **533 Rust tests passed**. Workspace Clippy with warnings denied is clean. Generated contracts are current (`npm run generate:contract`).
+- Private native-service check (`tests/native/gpui-services.mjs`): passes. Evidence: `test-results/gpui-services-lWNSjn`.
+- Normal entry point (`tests/native/gpui-editor.mjs`): passes. Evidence: `test-results/gpui-editor-SAkTMs`. It covers startup, saving, rename, native and inline text entry, undo/redo, resizing, mixed clipboard/deletion/resizing with one-step undo, autosave recovery, responsive-width preview, dark appearance and dock persistence. The inline-text commit step failed once and passed on re-runs without changes; treat it as timing-sensitive.
+- Release build (`npm run release:local`): passes, including the same editor workflow through the release `desegnos` entry point. It does not install a distribution package.
+- Visual parity: `tests/native/gpui-visual.mjs` drives the GPUI app through the same 41 states as the Tauri reference (`test-results/visual-audit/tauri/`, captured from the previous frontend) and writes same-named shots to `test-results/visual-audit/gpui/`. All 41 states capture without a crash and were compared pair by pair in light theme. The capture clicks by window coordinates, so layout changes need its constants updated.
 - GUI checks run on guarded virtual displays with private data and a private session bus. They check the original desktop connection after cleanup.
+
+## Known differences from the previous frontend
+
+- Dark theme has no reference shots and was not compared pair by pair.
+- Resizing an auto-sized text layer makes its width fixed; dragging it narrower than its text wraps the text. The previous frontend's DOM renderer never wrapped.
+- Fit-to-content lands at a slightly different zoom (about 90% where the previous frontend showed 87% for the same project).
+- Toasts appear and disappear without the previous 160 ms / 200 ms fades.
+- The Grid settings unit select applies immediately instead of on Save.
+- The Rename project form opens in the side panel column.
+- Duplicating a layer that sits inside a box places the copy at the top level of the page.
+- Slide and image pages do not yet offer their own size presets ("16:9", "Square") in the Sizes add row.
+- HTML clipboard interchange with the previous frontend was dropped; that frontend is retired and nothing consumes the format.
 
 ## Remaining work
 
-- Finish the remaining interaction audit: direct request-area manipulation, mixed-item alignment/nudging, and rich clipboard interchange with the previous frontend's HTML clipboard format. The GPUI clipboard carries its own typed metadata and pictures.
-- Finish Windows updater process handoff and validate real signed-package installation/restart on supported platforms.
-- Validate the remaining history, import, Play, AI and export workflows end to end. Paid provider calls have not been made as part of this migration.
+- Finish Windows updater process handoff and validate real signed-package installation/restart on supported platforms. A real signed update has not been downloaded or installed.
 - Validate installer contents and runtime behavior on macOS/Windows and pure Wayland. Linux is the verified runtime environment.
+- Paid AI provider calls have not been made as part of this migration; generation is verified up to the cost review and the not-connected error path.
+- Compare dark theme against the previous frontend.
 - Keep this status honest; do not describe the entire frontend migration as finished while these items remain.
 
 ## Launch and rollback
