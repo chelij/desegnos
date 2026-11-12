@@ -1369,9 +1369,7 @@ impl Render for AppView {
                             .top(px((y - TOP + size.y * z) as f32))
                             .w(px((size.width as f64 * z) as f32))
                             .h(px((size.height as f64 * z) as f32))
-                            .bg(color(&p.background))
-                            .border_1()
-                            .border_color(chrome_color(0xe6e6e6, cx)),
+                            .bg(color(&p.background)),
                     );
             }
         }
@@ -1382,16 +1380,6 @@ impl Render for AppView {
                 .ok()
                 .and_then(|p| p.size(size))
         {
-            canvas = canvas.child(
-                div()
-                    .absolute()
-                    .left(px((x - LEFT + boundary.x * z) as f32))
-                    .top(px((y - TOP + boundary.y * z) as f32))
-                    .w(px((boundary.width as f64 * z) as f32))
-                    .h(px((boundary.height as f64 * z) as f32))
-                    .border_1()
-                    .border_color(rgb(0x0d99ff)),
-            );
             canvas = canvas.child(
                 div()
                     .absolute()
@@ -1417,6 +1405,27 @@ impl Render for AppView {
                     .w(px((rect.width * z) as f32))
                     .h(px((rect.height * z) as f32)),
             );
+        }
+        // Each page boundary's outline paints over its content tiles; below them a cached tile
+        // hid the edge, so a page smaller than one tile looked borderless.
+        for p in &self.canvas_project().pages {
+            for size in &p.sizes {
+                let selected = self.boundary == Some((p.id, size.id));
+                canvas = canvas.child(
+                    div()
+                        .absolute()
+                        .left(px((x - LEFT + size.x * z) as f32))
+                        .top(px((y - TOP + size.y * z) as f32))
+                        .w(px((size.width as f64 * z) as f32))
+                        .h(px((size.height as f64 * z) as f32))
+                        .border_1()
+                        .border_color(if selected {
+                            rgb(0x0d99ff)
+                        } else {
+                            chrome_color(0xe6e6e6, cx)
+                        }),
+                );
+            }
         }
         if let Some(drag) = self.drag.as_ref().filter(|d| {
             !d.pan
