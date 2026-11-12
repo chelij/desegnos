@@ -63,6 +63,18 @@ impl AppView {
         self.cache.insert("property-colours".into(), colours);
     }
 
+    /// The fill last picked in Properties; new shapes start with it, like a paint program.
+    pub(super) fn remember_picked_fill(&mut self, value: Option<&str>) {
+        self.cache.insert("picked-fill".into(), json!(value));
+    }
+
+    /// `None` before the first pick, `Some(None)` when the pick cleared the fill.
+    pub(super) fn picked_fill(&self) -> Option<Option<String>> {
+        self.cache
+            .get("picked-fill")
+            .map(|value| value.as_str().map(str::to_owned))
+    }
+
     /// Swatch, colour picker and hex field. `value` is `None` when the selection disagrees.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn colour_field(

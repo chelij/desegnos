@@ -1873,6 +1873,7 @@ impl AppView {
                 {
                     let targets = targets.clone();
                     move |s: &mut AppView, value: Option<String>, cx| {
+                        s.remember_picked_fill(value.as_deref());
                         s.patch_style(&targets, cx, move |style| {
                             style.fill = value.clone();
                             style.references.fill = None;
