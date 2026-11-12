@@ -976,8 +976,11 @@ impl AppView {
                 .flex()
                 .items_center()
                 .gap(px(crate::theme::SPACE_2))
-                .child(label_row)
-                .child(self.boundary_kind_select(
+                .child(label_row);
+            // React shows the height-behaviour select only for web pages; a slide or an image has
+            // one fixed canvas size, so its sizes have no linked height behaviour to choose.
+            if !fixed_presets {
+                head = head.child(self.boundary_kind_select(
                     &format!("boundary-kind-{linked_id}"),
                     if linked.kind == BoundaryKind::Page {
                         "page"
@@ -1019,6 +1022,7 @@ impl AppView {
                     window,
                     cx,
                 ));
+            }
             if !is_base {
                 let name = label.clone().unwrap_or_else(|| linked.label.clone());
                 head = head.child(
