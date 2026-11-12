@@ -327,6 +327,52 @@ impl AppView {
             })
     }
 
+    /// Where a duplicate lands: the boundary and the parent its original sits in, as
+    /// React's `duplicateElements` groups its copies, so the copy steps beside its source
+    /// instead of falling to the top of the page. The recorded boundary origin picks the
+    /// size the copy was taken from when a layer sits in several.
+    fn duplicate_target(&self, source: Uuid, origin: Option<(f64, f64)>) -> Option<PasteTarget> {
+        let project = self.session.project();
+        let matches = self.hits.iter().filter(|hit| hit.element.id == source);
+        let hit = matches
+            .clone()
+            .find(|hit| {
+                origin.is_some_and(|origin| {
+                    project
+                        .page(hit.page)
+                        .ok()
+                        .and_then(|page| page.size(hit.size))
+                        .is_some_and(|size| (size.x, size.y) == origin)
+                })
+            })
+            .or_else(|| matches.into_iter().next())?;
+        let size = project.page(hit.page).ok()?.size(hit.size)?;
+        // A layer inside a linked element is copied beside its copy, not into the shared box.
+        let parent = hit.parent.filter(|parent| {
+            desegnos_core::link_location(project, *parent)
+                .is_none_or(|location| location.path.is_empty())
+        });
+        // The copy's rect is local to its parent, so the parent's place inside the boundary
+        // is what it is measured against, as React's `parentOrigin` is.
+        let origin = parent
+            .and_then(|parent| {
+                self.hits.iter().find(|parent_hit| {
+                    parent_hit.page == hit.page
+                        && parent_hit.size == hit.size
+                        && parent_hit.element.id == parent
+                })
+            })
+            .map_or((0., 0.), |parent| {
+                (parent.rect.x - size.x, parent.rect.y - size.y)
+            });
+        Some(PasteTarget {
+            page: hit.page,
+            size: hit.size,
+            parent,
+            origin,
+        })
+    }
+
     pub(super) fn paste_canvas_data(
         &mut self,
         data: Value,
@@ -362,20 +408,17 @@ impl AppView {
         let boundary = target
             .and_then(|t| self.session.project().page(t.page).ok()?.size(t.size))
             .cloned();
-        // A duplicate only steps the copies inside the parent they already sit in, so the
-        // selected box does not adopt them.
-        let parent = if duplicate {
-            None
-        } else {
-            target.and_then(|t| t.parent)
-        };
-        // The copies' rects are local to the box they land in, so the box's place inside its
-        // boundary is subtracted, as React's `parentOrigin` is.
-        let parent_origin = if parent.is_some() {
-            target.map_or((0., 0.), |t| t.origin)
-        } else {
-            (0., 0.)
-        };
+        // A paste lands in the selected box, as React's `pasteTarget` decides. A duplicate
+        // instead keeps each copy in the parent and boundary its original sits in.
+        let fallback = target.map(|t| {
+            let parent = if duplicate { None } else { t.parent };
+            PasteTarget {
+                page: t.page,
+                size: t.size,
+                parent,
+                origin: if parent.is_some() { t.origin } else { (0., 0.) },
+            }
+        });
         // Copies land 16px right and down from their originals, another 16px per paste;
         // a duplicate is one step. References and requests always take one step.
         let step = if duplicate || elements.is_empty() {
@@ -386,6 +429,7 @@ impl AppView {
         let extras = 16.;
         let cross_project = data["projectId"] != json!(self.session.project().id);
         let origins = clipboard_origins(&data);
+        let sources = data["sources"].as_array().cloned().unwrap_or_default();
         let mut ids = BTreeMap::new();
         fn renew(element: &mut Element, ids: &mut BTreeMap<Uuid, Uuid>, cross_project: bool) {
             let source = element.id;
@@ -398,25 +442,41 @@ impl AppView {
                 renew(child, ids, cross_project);
             }
         }
-        let mut selected = BTreeSet::new();
-        for (index, element) in elements.iter_mut().enumerate() {
+        for element in &mut elements {
             renew(element, &mut ids, cross_project);
+        }
+        let mut selected = BTreeSet::new();
+        // Copies can land in different boxes and boundaries, so each keeps its own
+        // destination and they all go in as one command, one undo step.
+        let mut groups: BTreeMap<(Uuid, Uuid, Option<Uuid>), Vec<Element>> = BTreeMap::new();
+        for (index, mut element) in elements.into_iter().enumerate() {
+            let origin = origins.get(index).copied().flatten();
+            let destination = if duplicate {
+                sources
+                    .get(index)
+                    .and_then(|source| serde_json::from_value::<Uuid>(source.clone()).ok())
+                    .and_then(|source| self.duplicate_target(source, origin))
+                    .or(fallback)
+            } else {
+                fallback
+            };
             // The copy is localised against the boundary it came from, as React's
             // `boundaryOrigin` does, so it keeps its place when the target differs, then
-            // stepped 16px past its original and moved into its parent's coordinates. A
-            // duplicate only steps the layers inside the boundary they already sit in.
-            let source = if duplicate {
-                None
-            } else {
-                origins.get(index).copied().flatten()
-            }
-            .or_else(|| boundary.as_ref().map(|size| (size.x, size.y)))
-            .unwrap_or((0., 0.));
+            // stepped 16px past its original and moved into its parent's coordinates.
+            let source = origin
+                .or_else(|| boundary.as_ref().map(|size| (size.x, size.y)))
+                .unwrap_or((0., 0.));
+            let parent_origin = destination.map_or((0., 0.), |destination| destination.origin);
             element.rect.x += step - source.0 - parent_origin.0;
             element.rect.y += step - source.1 - parent_origin.1;
-            if let Some(target) = target {
-                selected.insert((target.page, element.id, target.size));
-            }
+            let Some(destination) = destination else {
+                continue;
+            };
+            selected.insert((destination.page, element.id, destination.size));
+            groups
+                .entry((destination.page, destination.size, destination.parent))
+                .or_default()
+                .push(element);
         }
         let mut items = BTreeSet::new();
         for item in &mut reference {
@@ -481,31 +541,33 @@ impl AppView {
             }
             items.insert(CanvasItem::Request(request.id));
         }
-        self.execute(
-            Command::PasteCanvas {
-                insertions: if elements.is_empty() {
-                    vec![]
-                } else {
-                    let target = target.unwrap();
-                    let (page_id, size_id) = (target.page, target.size);
-                    let page = self.session.project().page(page_id).ok();
+        let insertions = {
+            let project = self.session.project();
+            groups
+                .into_iter()
+                .filter_map(|((page_id, size_id, parent), elements)| {
+                    let page = project.page(page_id).ok()?;
+                    // The copies follow the layers already in their parent, as React's
+                    // `elementChildrenOf` places a paste.
                     let index = match parent {
-                        Some(id) => page
-                            .and_then(|page| {
-                                super::project_panels::find_element(&page.elements, id)
-                            })
+                        Some(id) => super::project_panels::find_element(&page.elements, id)
                             .map(|element| element.children.len())
                             .unwrap_or_default(),
-                        None => page.map(|p| p.elements.len()).unwrap_or_default(),
+                        None => page.elements.len(),
                     };
-                    vec![desegnos_core::CanvasInsertion {
+                    Some(desegnos_core::CanvasInsertion {
                         page_id,
                         size_id: Some(size_id),
                         parent_id: parent,
                         index,
                         elements,
-                    }]
-                },
+                    })
+                })
+                .collect::<Vec<_>>()
+        };
+        self.execute(
+            Command::PasteCanvas {
+                insertions,
                 reference,
                 requests,
                 pictures,
