@@ -3,7 +3,25 @@ use desegnos_core::{
     BoundaryKind, OutputType, PageSize, ReferenceItem, ReferenceKind, RequestShape, RequestTarget,
 };
 
+/// New-layer colours, named as the reference canvas names them.
+const SHAPE_FILL: &str = "#d9d9d9";
+const BORDER_COLOUR: &str = "#d2d2d2";
+const TEXT_COLOUR: &str = "#1a1a1a";
+
 impl AppView {
+    /// The fill a new shape starts with: the last one picked in Properties, like a paint
+    /// program, unless it matches the boundary it is drawn into and would hide the shape.
+    fn shape_fill(&self, background: &str) -> Option<String> {
+        let Some(picked) = super::property_colour::picked_fill(self) else {
+            return Some(SHAPE_FILL.to_owned());
+        };
+        match picked {
+            Some(fill) if fill.trim().eq_ignore_ascii_case(background.trim()) => {
+                Some(SHAPE_FILL.to_owned())
+            }
+            picked => picked,
+        }
+    }
     /// Switch tools, dropping the request draft when the request tool is left.
     pub(super) fn set_tool(&mut self, tool: &'static str) {
         self.tool = tool;
@@ -309,11 +327,19 @@ impl AppView {
                     .map(|p| p.output)
                     .unwrap_or_default();
                 element.style.text_style.size = new_text_size(output);
+            } else if matches!(kind, ElementKind::Box | ElementKind::Ellipse) {
+                let background = target
+                    .as_ref()
+                    .and_then(|(page, _)| self.session.project().page(*page).ok())
+                    .map(|page| page.background.clone())
+                    .unwrap_or_else(|| "#ffffff".into());
+                element.style.fill = self.shape_fill(&background);
+                // A box is outlined; an ellipse starts with no border, as in the reference.
+                element.style.stroke.color = Some(BORDER_COLOUR.into());
+                element.style.stroke.width = if kind == ElementKind::Box { 1. } else { 0. };
             } else if kind == ElementKind::Line {
-                element.style.stroke.color = Some("#222222".into());
+                element.style.stroke.color = Some(TEXT_COLOUR.into());
                 element.style.stroke.width = 2.;
-            } else {
-                element.style.fill = Some("#e6e6e6".into());
             }
             let id = element.id;
             if let Some((page, size)) = target {
