@@ -1,4 +1,5 @@
 use super::*;
+use gpui_component::input::InputEvent;
 impl AppView {
     pub(super) fn render_overlay(
         &mut self,
@@ -991,11 +992,20 @@ impl AppView {
                 );
             }
             "rename" => {
+                let name = self.session.project().name.clone();
+                let fresh = !self.fields.contains("rename-project");
+                let input = self.fields.state(
+                    "rename-project",
+                    name.clone(),
+                    FieldMode::Single,
+                    window,
+                    cx,
+                );
                 content = content
                     .child(self.fields.input(
                         "rename-project",
                         "Project name",
-                        self.session.project().name.clone(),
+                        name,
                         FieldMode::Single,
                         window,
                         cx,
@@ -1003,7 +1013,7 @@ impl AppView {
                     .child(
                         div()
                             .flex()
-                            .justify_end()
+                            .justify_start()
                             .child(crate::ui::primary_button(
                                 "rename-project-submit",
                                 "Rename project",
@@ -1016,6 +1026,20 @@ impl AppView {
                                 }
                             }))),
                     );
+                if fresh {
+                    // React focuses the name field when the panel opens, and Enter submits the form.
+                    cx.subscribe_in(&input, window, |s, _, event, _, cx| {
+                        if !matches!(event, InputEvent::PressEnter { secondary: false }) {
+                            return;
+                        }
+                        let name = s.fields.value("rename-project", cx).trim().to_owned();
+                        if !name.is_empty() {
+                            s.execute(Command::RenameProject { name }, cx);
+                        }
+                    })
+                    .detach();
+                    input.update(cx, |input, cx| input.focus(window, cx));
+                }
             }
             "updates" => {
                 let update = self
