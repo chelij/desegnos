@@ -60,6 +60,14 @@ enum CanvasItem {
     Pointer(Uuid),
     Request(Uuid),
 }
+/// The Layers tree row a selection made on the canvas should bring into view.
+#[derive(Clone, Copy, PartialEq)]
+enum LayerReveal {
+    Element(Uuid),
+    /// A page boundary, by its page size.
+    Boundary(Uuid),
+    Item(CanvasItem),
+}
 struct Drag {
     modifiers: Modifiers,
     item: Option<DragItem>,
@@ -198,6 +206,13 @@ pub struct AppView {
     additional: BTreeSet<(Uuid, Uuid, Uuid)>,
     selected_items: BTreeSet<CanvasItem>,
     collapsed_layers: BTreeSet<Uuid>,
+    /// The Layers tree's scroll, so a selection made elsewhere can bring its row into view.
+    layers_scroll: ScrollHandle,
+    /// The row the tree still owes a scroll reveal, and where that row painted this frame.
+    layers_reveal: Option<LayerReveal>,
+    layers_reveal_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// The layers selection as of the tree's last frame, so a change can ask for a reveal.
+    layers_selection: Option<LayerReveal>,
     tool: &'static str,
     boundary_kind: &'static str,
     tool_menu: Option<(&'static str, f32)>,
@@ -315,6 +330,10 @@ impl AppView {
             additional: BTreeSet::new(),
             selected_items: BTreeSet::new(),
             collapsed_layers: BTreeSet::new(),
+            layers_scroll: ScrollHandle::default(),
+            layers_reveal: None,
+            layers_reveal_bounds: Rc::default(),
+            layers_selection: None,
             tool: "select",
             boundary_kind: "page",
             tool_menu: None,

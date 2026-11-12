@@ -770,6 +770,12 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
+        self.layers_reveal_bounds.set(None);
+        let focus = self.reveal_target();
+        if focus != self.layers_selection {
+            self.layers_selection = focus;
+            self.layers_reveal = focus;
+        }
         if !self.fields.contains("layers-search") {
             let input = self
                 .fields
@@ -825,6 +831,7 @@ impl AppView {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
+            .track_scroll(&self.layers_scroll)
             .flex()
             .flex_col()
             .gap(px(1.));
@@ -835,6 +842,7 @@ impl AppView {
         tree = tree.child(self.reference_section(&query, cx));
         tree = tree.child(self.linked_section(&query, cx));
         tree = tree.child(self.pointer_section(&query, cx));
+        self.reveal_layers(window, cx);
         div()
             .flex_1()
             .min_h_0()
@@ -846,6 +854,69 @@ impl AppView {
             .pb(px(crate::theme::SPACE_5))
             .child(controls)
             .child(tree)
+    }
+    /// The Layers tree row the current selection sits on: an element, the page boundary it
+    /// belongs to, or a request, reference or pointer.
+    fn reveal_target(&self) -> Option<LayerReveal> {
+        if let Some((_, id, _)) = self.selected {
+            Some(LayerReveal::Element(id))
+        } else if let Some((_, size)) = self.boundary {
+            Some(LayerReveal::Boundary(size))
+        } else {
+            self.selected_items
+                .iter()
+                .next()
+                .copied()
+                .map(LayerReveal::Item)
+        }
+    }
+    /// A measuring overlay for the row a selection made outside the panel must reveal: the
+    /// tree only knows where a row painted once the frame is laid out.
+    fn reveal_overlay(&self, reveal: LayerReveal) -> Option<AnyElement> {
+        if self.layers_reveal != Some(reveal) {
+            return None;
+        }
+        let bounds = self.layers_reveal_bounds.clone();
+        Some(
+            gpui::canvas(
+                move |painted: Bounds<Pixels>, _, _| bounds.set(Some(painted)),
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .into_any_element(),
+        )
+    }
+    /// Scrolls the Layers tree the least amount that brings the revealed row into view, as
+    /// the React editor does for a layer selected on the canvas.
+    fn reveal_layers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.layers_reveal.is_none() {
+            return;
+        }
+        let bounds = self.layers_reveal_bounds.clone();
+        let scroll = self.layers_scroll.clone();
+        let view = cx.entity();
+        window.on_next_frame(move |_, cx| {
+            view.update(cx, |app, cx| {
+                app.layers_reveal = None;
+                let Some(row) = bounds.get() else {
+                    return;
+                };
+                let viewport = scroll.bounds();
+                let delta = if row.bottom() > viewport.bottom() {
+                    row.bottom() - viewport.bottom()
+                } else if row.top() < viewport.top() {
+                    row.top() - viewport.top()
+                } else {
+                    return;
+                };
+                let offset = scroll.offset();
+                scroll.set_offset(point(offset.x, offset.y - delta));
+                cx.notify();
+            });
+        });
     }
     fn styles_section(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let open = self.section_open("styles");
@@ -1408,6 +1479,9 @@ impl AppView {
                     cx,
                 );
             }));
+            if let Some(overlay) = self.reveal_overlay(LayerReveal::Boundary(size.id)) {
+                head = head.relative().child(overlay);
+            }
             let mut group = div()
                 .flex()
                 .flex_col()
@@ -1735,9 +1809,10 @@ impl AppView {
         };
         let can_contain = row.element.kind.holds_children();
         let model = row.clone();
-        let row_box = div()
-            .pl(px((row.depth * 12) as f32))
-            .w_full();
+        let mut row_box = div().pl(px((row.depth * 12) as f32)).w_full();
+        if let Some(overlay) = self.reveal_overlay(LayerReveal::Element(id)) {
+            row_box = row_box.relative().child(overlay);
+        }
         if movable {
             line = line
                 .cursor(CursorStyle::OpenHand)
@@ -1807,6 +1882,9 @@ impl AppView {
                 .rounded(px(crate::theme::RADIUS_SM));
             if picked {
                 row = row.bg(t.selected);
+            }
+            if let Some(overlay) = self.reveal_overlay(LayerReveal::Item(CanvasItem::Request(id))) {
+                row = row.relative().child(overlay);
             }
             body = body.child(
                 row.child(
@@ -1912,6 +1990,11 @@ impl AppView {
                 .text_size(px(crate::theme::TEXT_SM));
             if picked {
                 row = row.bg(t.selected);
+            }
+            if let Some(overlay) =
+                self.reveal_overlay(LayerReveal::Item(CanvasItem::Reference(id)))
+            {
+                row = row.relative().child(overlay);
             }
             body = body.child(
                 row.child(
@@ -2077,6 +2160,11 @@ impl AppView {
                 .text_size(px(crate::theme::TEXT_SM));
             if picked {
                 row = row.bg(t.selected);
+            }
+            if let Some(overlay) =
+                self.reveal_overlay(LayerReveal::Item(CanvasItem::Pointer(id)))
+            {
+                row = row.relative().child(overlay);
             }
             body = body.child(
                 row.child(
