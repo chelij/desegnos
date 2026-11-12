@@ -32,8 +32,8 @@ The port is feature-complete on Linux against the previous frontend's smoke flow
 Last full pass: 2026-11-12, on Linux (X11 via Xvfb), debug and release builds.
 
 - Full workspace: **533 Rust tests passed**. Workspace Clippy with warnings denied is clean. Generated contracts are current (`npm run generate:contract`).
-- Private native-service check (`tests/native/gpui-services.mjs`): passes. Evidence: `test-results/gpui-services-lWNSjn`.
-- Normal entry point (`tests/native/gpui-editor.mjs`): passes. Evidence: `test-results/gpui-editor-SAkTMs`. It covers startup, saving, rename, native and inline text entry, undo/redo, resizing, mixed clipboard/deletion/resizing with one-step undo, autosave recovery, responsive-width preview, dark appearance and dock persistence. The inline-text commit step failed once and passed on re-runs without changes; treat it as timing-sensitive.
+- Private native-service check (`tests/native/gpui-services.mjs`): passes. Evidence: `test-results/gpui-services-fNGUj2`.
+- Normal entry point (`tests/native/gpui-editor.mjs`): passes. Evidence: `test-results/gpui-editor-n67YlT`. It covers startup, saving, rename, native and inline text entry, undo/redo, resizing, mixed clipboard/deletion/resizing with one-step undo, autosave recovery, responsive-width preview, dark appearance and dock persistence. The debug build applies typed text slowly under software rendering, so the check waits about 1.5 s around inline text edits.
 - Release build (`npm run release:local`): passes, including the same editor workflow through the release `desegnos` entry point. It does not install a distribution package.
 - Visual parity: `tests/native/gpui-visual.mjs` drives the GPUI app through the same 41 states as the Tauri reference (`test-results/visual-audit/tauri/`, captured from the previous frontend) and writes same-named shots to `test-results/visual-audit/gpui/`. All 41 states capture without a crash and were compared pair by pair in light theme. The capture clicks by window coordinates, so layout changes need its constants updated.
 - GUI checks run on guarded virtual displays with private data and a private session bus. They check the original desktop connection after cleanup.
@@ -41,13 +41,11 @@ Last full pass: 2026-11-12, on Linux (X11 via Xvfb), debug and release builds.
 ## Known differences from the previous frontend
 
 - Dark theme has no reference shots and was not compared pair by pair.
-- Resizing an auto-sized text layer makes its width fixed; dragging it narrower than its text wraps the text. The previous frontend's DOM renderer never wrapped.
-- Fit-to-content lands at a slightly different zoom (about 90% where the previous frontend showed 87% for the same project).
-- Toasts appear and disappear without the previous 160 ms / 200 ms fades.
-- The Grid settings unit select applies immediately instead of on Save.
-- The Rename project form opens in the side panel column.
-- Duplicating a layer that sits inside a box places the copy at the top level of the page.
-- Slide and image pages do not yet offer their own size presets ("16:9", "Square") in the Sizes add row.
+- "Fit selection", the zoom rectangle and Play's fit still use their own margins; only fit-on-open and "Fit all boundaries" use the previous frontend's 48 px centred fit.
+- Non-toast notices (errors, warnings, banners) appear instantly; toasts fade in and out. There is no reduced-motion opt-out for the fades.
+- Grid settings report an invalid spacing with an error on Save instead of disabling the Save button.
+- Home and End do not move the command palette highlight (the search field keeps them).
+- Narrowing a text layer that was authored wider than its text saves the measured text width rather than the dragged width; it renders the same.
 - HTML clipboard interchange with the previous frontend was dropped; that frontend is retired and nothing consumes the format.
 
 ## Remaining work
