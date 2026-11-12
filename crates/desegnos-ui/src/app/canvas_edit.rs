@@ -148,6 +148,7 @@ impl AppView {
             self.selected = Some(target);
             self.additional.clear();
             self.selected_items.clear();
+            self.boundary = Some((target.0, target.2));
             self.inline_text = Some(target);
             self.fields.reset_prefix("inline-text:");
             cx.notify();
@@ -179,7 +180,6 @@ impl AppView {
             return;
         }
         if resize.is_some() {
-            self.boundary = None;
             self.reference = None;
             self.pointer = None;
         }
@@ -218,8 +218,8 @@ impl AppView {
                 self.selected_items.clear();
             }
             marquee = target.is_none();
-            if target.is_some() {
-                self.boundary = None;
+            if let Some((page, _, size)) = target {
+                self.boundary = Some((page, size));
                 self.reference = None;
                 self.pointer = None;
             }

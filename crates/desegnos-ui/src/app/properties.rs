@@ -474,7 +474,7 @@ impl AppView {
         if let Some(request) = self.selected_request() {
             return self.request_properties(body, &request, window, cx);
         }
-        if self.boundary.is_some() && self.selected.is_none() {
+        if self.boundary.is_some() && self.selection().is_empty() {
             return self.boundary_properties(body, window, cx);
         }
         let hits = self.selection();

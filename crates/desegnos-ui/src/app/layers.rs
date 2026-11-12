@@ -612,7 +612,9 @@ impl AppView {
             self.additional.clear();
             self.selected_items.clear();
         }
-        self.boundary = None;
+        // React focuses the layer's page, so Properties and Layers fall back to it when
+        // the layer is deselected or removed.
+        self.boundary = Some((page, size));
         self.reference = None;
         self.pointer = None;
         window.focus(&self.focus);
@@ -1298,7 +1300,7 @@ impl AppView {
             };
             let rows = flatten_layers(&elements, &collapsed, keep.as_ref());
             let selected = self.boundary == Some((page_id, size.id))
-                && self.selected.is_none()
+                && self.selection().is_empty()
                 && self.selected_items.is_empty();
             let theme = crate::theme::tokens(cx);
             let mut head = div()
@@ -1614,6 +1616,7 @@ impl AppView {
                                 s.selected = Some(target);
                                 s.additional.clear();
                                 s.selected_items.clear();
+                                s.boundary = Some((page, size));
                             }
                             s.cache.insert(
                                 "layer-menu".into(),
