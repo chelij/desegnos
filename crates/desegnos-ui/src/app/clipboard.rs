@@ -77,7 +77,7 @@ impl AppView {
         };
         let (size_x, size_y) = (size.x, size.y);
         // A copy lands in the selected box, as React's `pasteTarget` decides, after the
-        // layers already in it.
+        // layers already in it. Its rect is local to that box, measured inside the boundary.
         let parent = target.parent;
         let (parent_x, parent_y) = if parent.is_some() {
             target.origin
