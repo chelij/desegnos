@@ -262,7 +262,7 @@ impl AppView {
             .as_ref()
             .filter(|d| matches!(d.item, Some(DragItem::Draw("request"))))
         {
-            let rect = super::transform::drawn(drag);
+            let rect = self.drawn(drag);
             shapes.push(match self.request_shape {
                 "ellipse" => RequestShape::Ellipse { rect },
                 "freehand" => RequestShape::Freehand {
