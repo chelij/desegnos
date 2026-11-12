@@ -50,6 +50,8 @@ export type CommandName =
   | 'set_show_start_page'
   | 'set_editor_theme'
   | 'set_editor_layout'
+  | 'set_recent_commands'
+  | 'set_paste_mode'
   | 'pick_project_location'
   | 'set_project_location'
   | 'forget_recent_project'

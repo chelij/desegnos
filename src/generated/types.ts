@@ -12,7 +12,7 @@ export type AnalysisStatus = "analyzing"
   | "unknown"
   | "cancelled";
 
-export type AppSettingsView = { showStartPage: boolean, editorTheme?: EditorTheme, editorLayout?: EditorLayout, };
+export type AppSettingsView = { showStartPage: boolean, editorTheme?: EditorTheme, editorLayout?: EditorLayout, recentCommands: Array<string>, pasteMode?: PasteMode, };
 
 export type Appearance = "light"
   | "dark";
@@ -482,6 +482,9 @@ sizes: Array<PageSize>, background: string,
 elements: Array<Element>, };
 
 export type PageSize = { id: string, label: string, width: number, height: number, kind: BoundaryKind, x: number, y: number, };
+
+export type PasteMode = "linked"
+  | "unlinked";
 
 export type PendingCrash = { kind: string, summary: string, body: string, };
 
