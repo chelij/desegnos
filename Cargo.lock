@@ -2005,6 +2005,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "desegnos-core",
+ "dirs",
  "gpui",
  "gpui-component",
  "gpui-component-assets",

@@ -298,6 +298,13 @@ pub struct AppView {
     /// The canvas dot grid's bitmap, rebuilt only when its size, step or colour changes.
     grid_image: Rc<RefCell<Option<grid::GridImage>>>,
 }
+/// The export panel opens with Documents/Desegnos filled in, as the Tauri app did, so the
+/// first export needs no folder choice. A missing Documents directory leaves it empty.
+fn default_export_path() -> Option<String> {
+    dirs::document_dir()
+        .map(|documents| documents.join("Desegnos").to_string_lossy().into_owned())
+}
+
 impl AppView {
     pub fn new(backend: Backend, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut app = Self {
@@ -362,7 +369,9 @@ impl AppView {
             backend,
             pending: vec![],
             workspace: json!({}),
-            cache: BTreeMap::new(),
+            cache: default_export_path()
+                .map(|path| BTreeMap::from([("export-path".to_owned(), json!(path))]))
+                .unwrap_or_default(),
             home: true,
             panel: None,
             menu_bounds: Rc::new(Cell::new(Bounds::default())),
