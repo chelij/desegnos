@@ -213,6 +213,29 @@ pub(super) fn resized(
         height,
     }
 }
+/// A Hug width is the text's own measurement, so the core re-measures it after every edit and a
+/// resize could never hold one. A layer the pointer gives a different width to keeps that width
+/// as an authored one instead, as a drawn text box does; its height keeps hugging its lines.
+/// Every other layer keeps the sizing it had.
+pub(super) fn resized_layer(hit: &Hit, rect: Rect, all_sizes: bool) -> ElementPatch {
+    let takes_width = hit.element.kind == ElementKind::Text
+        && hit.element.style.sizing.width == desegnos_core::SizingMode::Fit
+        && rect.width != hit.element.rect.width;
+    let style = takes_width.then(|| {
+        let mut style = hit.element.style.clone();
+        style.sizing.width = desegnos_core::SizingMode::Fixed;
+        style
+    });
+    ElementPatch {
+        id: hit.element.id,
+        rect: Some(rect),
+        style,
+        size_id: Some(hit.size),
+        all_sizes,
+        ..Default::default()
+    }
+}
+
 pub(super) fn drawn(drag: &Drag) -> Rect {
     let [x, y, z] = drag.camera;
     let (sx, sy) = (
@@ -277,8 +300,8 @@ pub(super) fn drawn_line(drag: &Drag) -> (Rect, f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{aligned, aligned_rect, distributed, renew_copy, resized};
-    use desegnos_core::Rect;
+    use super::{aligned, aligned_rect, distributed, renew_copy, resized, resized_layer};
+    use desegnos_core::{ElementKind, Rect, SizingMode, empty_element};
     #[test]
     fn guides_snap_the_whole_selection_and_respect_locked_axes() {
         let bounds = Rect {
@@ -396,6 +419,62 @@ mod tests {
         assert_eq!(
             (centre.x + centre.width / 2., centre.y + centre.height / 2.),
             (110., 70.)
+        );
+    }
+    #[test]
+    fn a_resize_gives_hug_text_an_authored_width_and_leaves_other_layers_alone() {
+        let mut text = empty_element(
+            ElementKind::Text,
+            Rect {
+                x: 20.,
+                y: 30.,
+                width: 120.,
+                height: 24.,
+            },
+        );
+        text.style.sizing.width = SizingMode::Fit;
+        text.style.sizing.height = SizingMode::Fit;
+        let hit = |element: desegnos_core::Element| super::Hit {
+            page: uuid::Uuid::nil(),
+            size: uuid::Uuid::nil(),
+            element,
+            rect: Rect {
+                x: 20.,
+                y: 30.,
+                width: 120.,
+                height: 24.,
+            },
+            parent: None,
+            index: 0,
+            painted: true,
+            editable: true,
+        };
+        let wider = Rect {
+            width: 240.,
+            ..text.rect
+        };
+        let patch = resized_layer(&hit(text.clone()), wider, false);
+        let style = patch.style.expect("hug text keeps the width it was given");
+        assert_eq!(style.sizing.width, SizingMode::Fixed);
+        assert_eq!(
+            style.sizing.height,
+            SizingMode::Fit,
+            "height keeps hugging its lines"
+        );
+        assert_eq!(patch.rect, Some(wider));
+        assert_eq!(patch.size_id, Some(uuid::Uuid::nil()));
+        // A pure move keeps the text hugging, and a box keeps the sizing it had.
+        assert!(
+            resized_layer(&hit(text.clone()), text.rect, false)
+                .style
+                .is_none()
+        );
+        let mut box_element = empty_element(ElementKind::Box, text.rect);
+        box_element.style.sizing.width = SizingMode::Fit;
+        assert!(
+            resized_layer(&hit(box_element), wider, true)
+                .style
+                .is_none()
         );
     }
 }
