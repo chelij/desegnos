@@ -190,6 +190,16 @@ impl AppView {
         )
     }
 
+    /// Closes the open inline editor, keeping what was typed; React commits on Escape and blur.
+    pub(super) fn commit_inline_text(&mut self, cx: &mut Context<Self>) {
+        let Some(target) = self.inline_text.take() else {
+            return;
+        };
+        let key = format!("inline-text:{}:{}", target.1, target.2);
+        let text = self.fields.value(&key, cx);
+        self.commit_property(target, "/text", &Value::Null, &text, cx);
+    }
+
     pub(super) fn inline_text_editor(
         &mut self,
         window: &mut Window,
@@ -215,17 +225,23 @@ impl AppView {
                 if s.inline_text != Some(target) {
                     return;
                 }
-                if matches!(event, InputEvent::Blur) {
-                    let text = input.read(cx).value().to_string();
-                    let field = input.read(cx).focus_handle(cx);
-                    s.inline_text = None;
-                    s.commit_property(target, "/text", &json!(hit.element.text), &text, cx);
-                    // Editing ends with the keyboard back on the canvas, as the reference does,
-                    // unless another field took the focus.
-                    if window.focused(cx).is_none_or(|focused| focused == field) {
-                        window.focus(&s.focus);
+                match event {
+                    InputEvent::PressEnter { .. } => {
+                        // Enter types a new line; the canvas must not read it as a shortcut and
+                        // reopen the edit over the text being typed.
+                        cx.stop_propagation();
                     }
-                    cx.notify();
+                    InputEvent::Blur => {
+                        let field = input.read(cx).focus_handle(cx);
+                        s.commit_inline_text(cx);
+                        // Editing ends with the keyboard back on the canvas, as the reference does,
+                        // unless another field took the focus.
+                        if window.focused(cx).is_none_or(|focused| focused == field) {
+                            window.focus(&s.focus);
+                        }
+                        cx.notify();
+                    }
+                    _ => {}
                 }
             })
             .detach();
