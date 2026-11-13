@@ -49,6 +49,7 @@ project_location::set_editor_theme
 project_location::set_editor_layout
 project_location::set_recent_commands
 project_location::set_paste_mode
+project_location::set_export_folders
 project_location::pick_project_location
 project_location::set_project_location
 recent::forget_recent_project
