@@ -1363,16 +1363,26 @@ impl Render for AppView {
         // The dot bed sits under every boundary and layer, as the reference app's canvas
         // background does; painted last it dotted the layers themselves.
         canvas = canvas.child(self.render_grid());
+        // React tints a boundary's label with the accent while the boundary is focused or one
+        // of its layers is selected, and leaves it grey otherwise.
+        let mut accent_labels: BTreeSet<(Uuid, Uuid)> = self.boundary.into_iter().collect();
+        accent_labels.extend(self.selection().iter().map(|hit| (hit.page, hit.size)));
+        let t = crate::theme::tokens(cx);
         for p in &self.canvas_project().pages {
             for size in &p.sizes {
                 let (page_id, drag_size) = (p.id, size.clone());
+                let tint = if accent_labels.contains(&(p.id, size.id)) {
+                    t.accent_ink
+                } else {
+                    t.faint
+                };
                 canvas = canvas
                     .child(
                         div()
                             .absolute()
                             .left(px((x - LEFT + size.x * z) as f32))
                             .top(px((y - TOP + size.y * z - 22.) as f32))
-                            .text_color(crate::theme::tokens(cx).faint)
+                            .text_color(tint)
                             .id(SharedString::from(format!("boundary-label-{}", size.id)))
                             .cursor_pointer()
                             .child(layers::boundary_label(p, size))
