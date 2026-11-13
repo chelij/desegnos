@@ -150,6 +150,9 @@ impl AppView {
                     .border_t_1()
                     .border_color(t.border_soft)
                     .text_size(px(theme::TEXT_MD))
+                    // `.start-tile-name` is `13px/1.45`; GPUI's default line height is
+                    // golden-ratio based and made the bar taller than React's.
+                    .line_height(px(theme::TEXT_MD * theme::LEADING_NORMAL))
                     .font_weight(theme::WEIGHT_SEMIBOLD)
                     .text_color(t.text)
                     .truncate()
