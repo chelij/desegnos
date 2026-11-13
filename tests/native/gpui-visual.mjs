@@ -352,7 +352,8 @@ try {
     await delay(800);
     await type('Smoke text');
     await delay(250);
-    await key('Return');
+    // Escape commits the typed text; Enter would add a new line.
+    await key('Escape');
     await delay(700);
   });
 
@@ -466,10 +467,6 @@ try {
     await delay(500);
     await key('Delete');
     await delay(1300);
-  }, async () => {
-    // Frame the page that remains so the later surface states show its layers.
-    await palette('Fit all boundaries');
-    await delay(900);
   });
 
   await step('22-Export-open.png', async () => {

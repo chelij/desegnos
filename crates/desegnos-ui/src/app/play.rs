@@ -1,3 +1,4 @@
+use super::view::{FIT_MAX_ZOOM, FIT_PADDING};
 use super::*;
 use desegnos_core::{PlayAction, PointerSource};
 pub(super) struct Play {
@@ -123,23 +124,29 @@ impl AppView {
         else {
             return;
         };
-        let (w, h) = (
-            f64::from(window.viewport_size().width),
-            f64::from(window.viewport_size().height),
-        );
-        let (left, top, right, bottom) = if self.presenting() {
-            (0., 0., 0., 0.)
+        // React frames a slide like "Fit all": the same 48px margin, centred, never past 100%,
+        // in the whole window while presenting and in the canvas surface otherwise.
+        let viewport = if self.presenting() {
+            (
+                0.,
+                0.,
+                f64::from(window.viewport_size().width),
+                f64::from(window.viewport_size().height),
+            )
         } else {
-            (LEFT, TOP, self.right_inset(), 24.)
+            self.surface_box(window)
         };
-        let z = ((w - left - right - 64.) / size.width as f64)
-            .min((h - top - bottom - 64.) / size.height as f64)
-            .max(0.01);
-        self.camera = [
-            left + (w - left - right - size.width as f64 * z) / 2. - size.x * z,
-            top + (h - top - bottom - size.height as f64 * z) / 2. - size.y * z,
-            z,
-        ];
+        self.camera = self.fit_camera_in(
+            viewport,
+            Rect {
+                x: size.x,
+                y: size.y,
+                width: size.width as f64,
+                height: size.height as f64,
+            },
+            FIT_PADDING,
+            FIT_MAX_ZOOM,
+        );
     }
     pub(super) fn slide(&mut self, delta: isize, window: &Window, cx: &mut Context<Self>) {
         let Some(play) = &mut self.play else { return };

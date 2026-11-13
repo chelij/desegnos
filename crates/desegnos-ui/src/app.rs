@@ -264,6 +264,9 @@ pub struct AppView {
     pending: Vec<Pending>,
     workspace: Value,
     cache: BTreeMap<String, Value>,
+    /// The export folder chosen for each project, by project id, from the app settings;
+    /// a project without one exports to Documents/Desegnos.
+    export_folders: BTreeMap<String, String>,
     home: bool,
     panel: Option<&'static str>,
     /// The Menu button's painted bounds, so its dropdown lands under it.
@@ -315,8 +318,9 @@ pub struct AppView {
     /// The canvas dot grid's bitmap, rebuilt only when its size, step or colour changes.
     grid_image: Rc<RefCell<Option<grid::GridImage>>>,
 }
-/// The export panel opens with Documents/Desegnos filled in, as the Tauri app did, so the
-/// first export needs no folder choice. Without a configured Documents directory it falls back to ~/Documents.
+/// The export panel fills in Documents/Desegnos for a project with no remembered folder, as the
+/// Tauri app did, so the first export needs no folder choice. Without a configured Documents
+/// directory it falls back to ~/Documents.
 fn default_export_path() -> Option<String> {
     dirs::document_dir()
         .or_else(|| dirs::home_dir().map(|home| home.join("Documents")))
@@ -391,9 +395,8 @@ impl AppView {
             backend,
             pending: vec![],
             workspace: json!({}),
-            cache: default_export_path()
-                .map(|path| BTreeMap::from([("export-path".to_owned(), json!(path))]))
-                .unwrap_or_default(),
+            cache: BTreeMap::new(),
+            export_folders: BTreeMap::new(),
             home: true,
             panel: None,
             menu_bounds: Rc::new(Cell::new(Bounds::default())),
@@ -437,6 +440,7 @@ impl AppView {
             grid_image: Rc::default(),
         };
         app.usage.start(usage::now_ms());
+        AppView::bind_palette_edges(cx);
         window.focus(&app.focus);
         let entity = cx.entity().downgrade();
         window.on_window_should_close(cx, move |_, cx| {
@@ -1441,20 +1445,38 @@ impl Render for AppView {
         for p in &self.canvas_project().pages {
             for size in &p.sizes {
                 let selected = self.boundary == Some((p.id, size.id));
+                let (left, top) = (
+                    (x - LEFT + size.x * z) as f32,
+                    (y - TOP + size.y * z) as f32,
+                );
+                let (w, h) = (
+                    (size.width as f64 * z) as f32,
+                    (size.height as f64 * z) as f32,
+                );
                 canvas = canvas.child(
                     div()
                         .absolute()
-                        .left(px((x - LEFT + size.x * z) as f32))
-                        .top(px((y - TOP + size.y * z) as f32))
-                        .w(px((size.width as f64 * z) as f32))
-                        .h(px((size.height as f64 * z) as f32))
+                        .left(px(left))
+                        .top(px(top))
+                        .w(px(w))
+                        .h(px(h))
                         .border_1()
-                        .border_color(if selected {
-                            rgb(0x0d99ff)
-                        } else {
-                            chrome_color(0xe6e6e6, cx)
-                        }),
+                        .border_color(chrome_color(0xe6e6e6, cx)),
                 );
+                // React's selected ring rides an outline 2px outside the page, in screen
+                // pixels, so the accent never covers page content.
+                if selected {
+                    canvas = canvas.child(
+                        div()
+                            .absolute()
+                            .left(px(left - 2.))
+                            .top(px(top - 2.))
+                            .w(px(w + 4.))
+                            .h(px(h + 4.))
+                            .border_1()
+                            .border_color(rgb(0x0d99ff)),
+                    );
+                }
             }
         }
         if let Some(drag) = self.drag.as_ref().filter(|d| {
