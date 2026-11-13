@@ -1526,9 +1526,16 @@ impl Render for AppView {
                 }
             }
         }
-        // React outlines a sole layer; a multi-selection shows only the union box and its handles.
+        // React outlines a sole canvas item; a multi-selection shows only the union box and
+        // its handles, counting reference items and pointers as well as layers.
         let outlines = self.selection();
-        if outlines.len() <= 1 {
+        let items = outlines.len()
+            + self
+                .selected_items
+                .iter()
+                .filter(|item| matches!(item, CanvasItem::Reference(_) | CanvasItem::Pointer(_)))
+                .count();
+        if items <= 1 {
             for h in outlines {
                 canvas = canvas.child(
                     div()
