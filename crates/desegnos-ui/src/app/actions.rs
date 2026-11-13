@@ -569,14 +569,10 @@ impl AppView {
             op if op.starts_with("opacity") => self.edit_selection(op, cx),
             "fitAll" => self.fit(window),
             "zoomIn" | "zoomOut" | "zoomReset" => self.zoom_step(action, window),
+            // React fits the selection with the same fitCamera as "Fit all".
             "fitSelection" => {
-                if let Some(hit) = self.hit() {
-                    let w =
-                        (f64::from(window.viewport_size().width) - LEFT - self.right_inset() - 96.)
-                            .max(100.);
-                    let h = (f64::from(window.viewport_size().height) - TOP - 100.).max(100.);
-                    let z = (w / hit.rect.width).min(h / hit.rect.height).min(4.);
-                    self.camera = [LEFT + 48. - hit.rect.x * z, TOP + 48. - hit.rect.y * z, z];
+                if let Some(rect) = self.hit().map(|hit| hit.rect) {
+                    self.camera = self.fit_camera(window, rect);
                 }
             }
             "commandPalette" => {
