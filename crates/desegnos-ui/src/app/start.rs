@@ -383,6 +383,9 @@ impl AppView {
                     .child(
                         div()
                             .text_size(px(theme::TEXT_LG))
+                            // `.start-section-title` inherits the page's 1.45 leading: one
+                            // 15 px line, 21.75 px tall, not the text style's 1.618.
+                            .line_height(px(theme::TEXT_LG * 1.45))
                             .font_weight(theme::WEIGHT_SEMIBOLD)
                             .child("New"),
                     )
