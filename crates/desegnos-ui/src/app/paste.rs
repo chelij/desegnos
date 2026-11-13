@@ -43,6 +43,145 @@ pub(super) fn clipboard_origins(data: &Value) -> Vec<Option<(f64, f64)>> {
         .unwrap_or_default()
 }
 
+/// `encodeURIComponent`, which React uses to write the payload into the HTML attribute.
+fn encode_uri_component(text: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut encoded = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&byte) {
+            encoded.push(char::from(byte));
+        } else {
+            encoded.push('%');
+            encoded.push(char::from(HEX[usize::from(byte >> 4)]));
+            encoded.push(char::from(HEX[usize::from(byte & 0x0f)]));
+        }
+    }
+    encoded
+}
+
+fn decode_uri_component(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let hex = std::str::from_utf8(bytes.get(index + 1..index + 3)?).ok()?;
+            decoded.push(u8::from_str_radix(hex, 16).ok()?);
+            index += 3;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(decoded).ok()
+}
+
+/// React's `clipboardHtml`: the canvas payload rides in `data-desegnos-clipboard`, URI
+/// encoded, beside the escaped plain text.
+pub(super) fn clipboard_html(value: &Value, text: &str) -> String {
+    let escaped = text
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    format!(
+        "<div data-desegnos-clipboard=\"{}\">{escaped}</div>",
+        encode_uri_component(&value.to_string())
+    )
+}
+
+/// React's `readCanvasClipboard`: the payload in a copied window's HTML, under the same size,
+/// shape and rectangle checks.
+pub(super) fn read_canvas_clipboard(html: &str) -> Option<Value> {
+    const ATTRIBUTE: &str = "data-desegnos-clipboard=\"";
+    fn rect(item: &Value) -> bool {
+        ["x", "y", "width", "height"].iter().all(|key| {
+            item.get(*key)
+                .and_then(Value::as_f64)
+                .is_some_and(f64::is_finite)
+        })
+    }
+    if html.len() > 64 * 1024 * 1024 {
+        return None;
+    }
+    let start = html.find(ATTRIBUTE)? + ATTRIBUTE.len();
+    let end = start + html[start..].find('"')?;
+    let encoded = decode_uri_component(html.get(start..end)?)?;
+    let value = serde_json::from_str::<Value>(&encoded).ok()?;
+    if value["format"] != "desegnos-canvas"
+        || value["version"] != 1
+        || !value["projectId"].is_string()
+        || !value["layers"].is_array()
+        || !value["reference"].is_array()
+        || !value["requests"].is_array()
+        || !value["pictures"].is_object()
+    {
+        return None;
+    }
+    if value["layers"].as_array()?.iter().any(|layer| {
+        !layer["element"].is_object()
+            || !layer["element"]["children"].is_array()
+            || !rect(&layer["rect"])
+            || !rect(&layer["world"])
+    }) {
+        return None;
+    }
+    if value["reference"]
+        .as_array()?
+        .iter()
+        .any(|item| item["kind"].is_null() || !rect(&item["rect"]))
+    {
+        return None;
+    }
+    if value["requests"]
+        .as_array()?
+        .iter()
+        .any(|request| !request["text"].is_string() || !request["targets"].is_array())
+    {
+        return None;
+    }
+    Some(value)
+}
+
+/// The native canvas fields the rest of the app pastes from, rebuilt from React's portable
+/// layers: each copy's `world` rectangle is its canvas place, as the native copy records it.
+pub(super) fn canvas_data(value: &Value) -> Option<Value> {
+    let layers = value["layers"].as_array()?;
+    let mut elements = Vec::with_capacity(layers.len());
+    let mut origins = Vec::with_capacity(layers.len());
+    for layer in layers {
+        let mut element = serde_json::from_value::<Element>(layer["element"].clone()).ok()?;
+        element.overrides.clear();
+        element.link = None;
+        element.rect.x = layer["world"]["x"].as_f64()?;
+        element.rect.y = layer["world"]["y"].as_f64()?;
+        origins.push(
+            match (
+                layer["boundaryOrigin"]["x"].as_f64(),
+                layer["boundaryOrigin"]["y"].as_f64(),
+            ) {
+                (Some(x), Some(y)) => json!([x, y]),
+                _ => Value::Null,
+            },
+        );
+        elements.push(element);
+    }
+    let sources = elements
+        .iter()
+        .map(|element| json!(element.id))
+        .collect::<Vec<_>>();
+    Some(json!({
+        "format": "desegnos-native-canvas",
+        "version": 1,
+        "elements": elements,
+        "origins": origins,
+        "sources": sources,
+        "reference": value["reference"],
+        "requests": value["requests"],
+        "pictures": value["pictures"],
+        "projectId": value["projectId"],
+    }))
+}
+
 /// The inline paste choice Ctrl+Shift+V opens at the pointer.
 pub(super) struct PasteChoice {
     /// Where the row sits, in window pixels.
@@ -84,14 +223,10 @@ impl AppView {
         self.paste_default == Some(PasteMode::Linked)
     }
 
-    /// The copied layers are still this window's clipboard and still exist in this project,
-    /// which is React's `live` check before a plain linked paste.
+    /// The copied layers still exist in this project, as React's `live` check decides
+    /// whether a plain paste links.
     pub(super) fn clipboard_is_live(&self, data: &Value) -> bool {
         data["projectId"] == json!(self.session.project().id)
-            && self
-                .cache
-                .get("clipboard")
-                .is_some_and(|cached| cached["marker"] == data["marker"])
             && data["sources"].as_array().is_some_and(|sources| {
                 sources.iter().all(|id| {
                     serde_json::from_value::<Uuid>(id.clone())
@@ -124,8 +259,11 @@ impl AppView {
             self.save_paste_default(cx);
         }
         if choice.linked {
+            let Some(data) = self.cache.get("clipboard").cloned() else {
+                return;
+            };
             let target = self.paste_target(window);
-            self.paste_linked(target, cx);
+            self.paste_linked(data, target, cx);
         } else {
             self.paste(false, window, cx);
         }
