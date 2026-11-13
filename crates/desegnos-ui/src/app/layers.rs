@@ -2366,7 +2366,7 @@ impl AppView {
             })
             .map(|h| h.element.id)
             .collect::<BTreeSet<_>>();
-        content = content.child(self.fields.input(
+        content = content.child(self.fields.surface_input(
             &format!("linked-name-{id}"),
             "Name",
             definition.name.clone(),
