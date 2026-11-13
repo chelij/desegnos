@@ -69,22 +69,27 @@ impl AppView {
                 gpui::canvas(
                     |_, _, _| {},
                     move |bounds: Bounds<Pixels>, _, window, _| {
-                        let step = 8.;
+                        // `radial-gradient(circle, var(--start-dot) 1px, transparent 1.2px)`
+                        // on an 8px step: a 1px-radius dot, as on the canvas bed.
+                        const STEP: f32 = 8.;
+                        const RADIUS: f32 = 1.;
                         let mut y = 4.;
                         while y < f32::from(bounds.size.height) {
                             let mut x = 4.;
                             while x < f32::from(bounds.size.width) {
                                 let dot = Bounds::new(
                                     point(
-                                        bounds.origin.x + px(x - 0.5),
-                                        bounds.origin.y + px(y - 0.5),
+                                        bounds.origin.x + px(x - RADIUS),
+                                        bounds.origin.y + px(y - RADIUS),
                                     ),
-                                    size(px(1.), px(1.)),
+                                    size(px(RADIUS * 2.), px(RADIUS * 2.)),
                                 );
-                                window.paint_quad(gpui::fill(dot, dot_colour));
-                                x += step;
+                                window.paint_quad(
+                                    gpui::fill(dot, dot_colour).corner_radii(px(RADIUS)),
+                                );
+                                x += STEP;
                             }
-                            y += step;
+                            y += STEP;
                         }
                     },
                 )
