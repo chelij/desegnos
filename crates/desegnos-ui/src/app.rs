@@ -1441,20 +1441,38 @@ impl Render for AppView {
         for p in &self.canvas_project().pages {
             for size in &p.sizes {
                 let selected = self.boundary == Some((p.id, size.id));
+                let (left, top) = (
+                    (x - LEFT + size.x * z) as f32,
+                    (y - TOP + size.y * z) as f32,
+                );
+                let (w, h) = (
+                    (size.width as f64 * z) as f32,
+                    (size.height as f64 * z) as f32,
+                );
                 canvas = canvas.child(
                     div()
                         .absolute()
-                        .left(px((x - LEFT + size.x * z) as f32))
-                        .top(px((y - TOP + size.y * z) as f32))
-                        .w(px((size.width as f64 * z) as f32))
-                        .h(px((size.height as f64 * z) as f32))
+                        .left(px(left))
+                        .top(px(top))
+                        .w(px(w))
+                        .h(px(h))
                         .border_1()
-                        .border_color(if selected {
-                            rgb(0x0d99ff)
-                        } else {
-                            chrome_color(0xe6e6e6, cx)
-                        }),
+                        .border_color(chrome_color(0xe6e6e6, cx)),
                 );
+                // React's selected ring rides an outline 2px outside the page, in screen
+                // pixels, so the accent never covers page content.
+                if selected {
+                    canvas = canvas.child(
+                        div()
+                            .absolute()
+                            .left(px(left - 2.))
+                            .top(px(top - 2.))
+                            .w(px(w + 4.))
+                            .h(px(h + 4.))
+                            .border_1()
+                            .border_color(rgb(0x0d99ff)),
+                    );
+                }
             }
         }
         if let Some(drag) = self.drag.as_ref().filter(|d| {
