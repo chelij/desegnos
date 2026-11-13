@@ -40,26 +40,16 @@ impl AppView {
             );
         }
     }
-    pub(super) fn paste_linked(&mut self, target: Option<PasteTarget>, cx: &mut Context<Self>) {
-        let Some(data) = self.cache.get("clipboard").cloned() else {
-            return;
-        };
+    pub(super) fn paste_linked(
+        &mut self,
+        data: Value,
+        target: Option<PasteTarget>,
+        cx: &mut Context<Self>,
+    ) {
         if data["projectId"] != json!(self.session.project().id) {
             self.error =
                 Some("Linked copies belong to one project. Paste an independent copy here.".into());
             cx.notify();
-            return;
-        }
-        let Some(clipboard) = cx.read_from_clipboard() else {
-            return;
-        };
-        let metadata = clipboard
-            .metadata()
-            .and_then(|m| serde_json::from_str::<Value>(m).ok());
-        if metadata
-            .as_ref()
-            .is_none_or(|m| m["marker"] != data["marker"])
-        {
             return;
         }
         let Some(target) = target else {
@@ -168,29 +158,32 @@ impl AppView {
                 })
             })
             .map(|h| {
-                let mut e = h.element.clone();
-                e.rect.x = h.rect.x;
-                e.rect.y = h.rect.y;
+                let mut element = h.element.clone();
+                let local = element.rect;
+                element.rect.x = h.rect.x;
+                element.rect.y = h.rect.y;
                 let origin = self
                     .session
                     .project()
                     .page(h.page)
                     .ok()
                     .and_then(|page| page.size(h.size))
-                    .map_or([0., 0.], |size| [size.x, size.y]);
-                (e, origin)
+                    .map_or((0., 0.), |size| (size.x, size.y));
+                (element, (h.page, h.parent, h.index, local), origin)
             })
             .collect::<Vec<_>>();
         // Each layer keeps the origin of the boundary it was copied from, and a new copy
         // starts the 16px paste run over.
         let origins = roots
             .iter()
-            .map(|(_, origin)| json!(origin))
+            .map(|(_, _, origin)| json!([origin.0, origin.1]))
             .collect::<Vec<_>>();
-        let mut elements = roots
-            .into_iter()
-            .map(|(element, _)| element)
-            .collect::<Vec<_>>();
+        let mut elements = Vec::with_capacity(roots.len());
+        let mut places = Vec::with_capacity(roots.len());
+        for (element, (page, parent, index, local), origin) in roots {
+            elements.push(element);
+            places.push((page, parent, index, local, origin));
+        }
         let mut pictures = BTreeMap::new();
         fn collect(
             e: &mut Element,
@@ -277,9 +270,40 @@ impl AppView {
             .chain(requests.iter().map(|r| r.text.clone()))
             .collect::<Vec<_>>()
             .join("\n");
+        // React's portable payload: each copy's canvas place as `world`, inside the boundary
+        // it was taken from as `boundaryOrigin`, so another window can localise it again.
+        let layers = elements
+            .iter()
+            .zip(&places)
+            .map(|(element, (page, parent, index, local, origin))| {
+                json!({
+                    "id": element.id,
+                    "pageId": page,
+                    "parentId": parent,
+                    "index": index,
+                    "element": element,
+                    "boundaryOrigin": {"x": origin.0, "y": origin.1},
+                    "world": {"x": element.rect.x, "y": element.rect.y, "width": element.rect.width, "height": element.rect.height},
+                    "rect": {"x": local.x, "y": local.y, "width": local.width, "height": local.height},
+                })
+            })
+            .collect::<Vec<_>>();
         let data = json!({"format":"desegnos-native-canvas","version":1,"marker":marker,"elements":elements,"origins":origins,"reference":reference,"requests":requests,"pictures":pictures,"projectId":self.session.project().id,"sources":elements.iter().map(|h|h.id).collect::<Vec<_>>()});
         self.cache.insert("clipboard".into(), data.clone());
-        cx.write_to_clipboard(ClipboardItem::new_string_with_json_metadata(text, data));
+        let value = json!({"format":"desegnos-canvas","version":1,"projectId":self.session.project().id,"layers":layers,"reference":reference,"requests":requests,"pictures":pictures});
+        let written = arboard::Clipboard::new().ok().is_some_and(|mut clipboard| {
+            clipboard
+                .set_html(
+                    super::paste::clipboard_html(&value, &text),
+                    Some(text.clone()),
+                )
+                .is_ok()
+        });
+        // Without an HTML-capable clipboard, the native metadata entry keeps in-window copies
+        // working as before.
+        if !written {
+            cx.write_to_clipboard(ClipboardItem::new_string_with_json_metadata(text, data));
+        }
         if cut {
             self.delete_selection(cx);
         }
@@ -288,7 +312,52 @@ impl AppView {
         if duplicate {
             self.copy_selection(false, cx);
         }
-        let Some(clipboard) = cx.read_from_clipboard() else {
+        let clipboard = cx.read_from_clipboard();
+        let text = clipboard.as_ref().and_then(|clipboard| clipboard.text());
+        // React reads `text/html` first, so a copy from another window wins over images and
+        // plain text; the native metadata entry stays as the fallback.
+        let html = arboard::Clipboard::new()
+            .ok()
+            .and_then(|mut clipboard| clipboard.get().html().ok());
+        let portable = html
+            .as_deref()
+            .and_then(super::paste::read_canvas_clipboard);
+        let data = portable
+            .as_ref()
+            .and_then(super::paste::canvas_data)
+            .or_else(|| {
+                let metadata = clipboard
+                    .as_ref()?
+                    .metadata()
+                    .filter(|m| m.len() <= 64 * 1024 * 1024)?;
+                serde_json::from_str::<Value>(metadata)
+                    .ok()
+                    .filter(|v| v["format"] == "desegnos-native-canvas" && v["version"] == 1)
+                    .or_else(|| {
+                        let text = text.as_deref().filter(|text| text.starts_with(PREFIX))?;
+                        self.cache
+                            .get("clipboard")
+                            .filter(|v| v["marker"] == text)
+                            .cloned()
+                    })
+            });
+        if portable.is_some() && data.is_none() {
+            self.error = Some("The copied canvas items could not be read.".into());
+            cx.notify();
+            return;
+        }
+        if let Some(data) = data {
+            let target = self.paste_target(window);
+            // A plain paste follows the saved choice only while the copied layers are still
+            // this project's; anything else pastes independent copies.
+            if !duplicate && self.pastes_linked_by_default() && self.clipboard_is_live(&data) {
+                self.paste_linked(data, target, cx);
+            } else {
+                self.paste_canvas_data(data, duplicate, target, cx);
+            }
+            return;
+        }
+        let Some(clipboard) = clipboard else {
             return;
         };
         for entry in clipboard.entries() {
@@ -307,34 +376,7 @@ impl AppView {
                 return;
             }
         }
-        let Some(text) = clipboard.text() else { return };
-        let data = clipboard
-            .metadata()
-            .filter(|m| m.len() <= 64 * 1024 * 1024)
-            .and_then(|m| serde_json::from_str::<Value>(m).ok())
-            .filter(|v| v["format"] == "desegnos-native-canvas" && v["version"] == 1)
-            .or_else(|| {
-                text.starts_with(PREFIX)
-                    .then(|| {
-                        self.cache
-                            .get("clipboard")
-                            .filter(|v| v["marker"] == text)
-                            .cloned()
-                    })
-                    .flatten()
-            });
-        if let Some(data) = data {
-            let target = self.paste_target(window);
-            // A plain paste follows the saved choice only while the copied layers are still
-            // this project's; anything else pastes independent copies.
-            if !duplicate && self.pastes_linked_by_default() && self.clipboard_is_live(&data) {
-                self.paste_linked(target, cx);
-            } else {
-                self.paste_canvas_data(data, duplicate, target, cx);
-            }
-            return;
-        }
-        if !text.trim().is_empty() {
+        if let Some(text) = text.filter(|text| !text.trim().is_empty()) {
             let id = Uuid::new_v4();
             self.execute(
                 Command::AddReferenceItem {

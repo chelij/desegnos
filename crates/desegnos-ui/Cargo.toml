@@ -11,6 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 desegnos-core = { path = "../desegnos-core" }
+arboard = { version = "3.7", default-features = false, features = ["wayland-data-control"] }
 serde.workspace = true
 serde_json.workspace = true
 uuid.workspace = true

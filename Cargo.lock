@@ -2003,6 +2003,7 @@ name = "desegnos-ui"
 version = "0.2.2"
 dependencies = [
  "anyhow",
+ "arboard",
  "chrono",
  "desegnos-core",
  "dirs 7.0.0",
