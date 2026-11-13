@@ -50,7 +50,7 @@ Last full pass: 2026-11-14, on Linux (X11 via Xvfb), debug and release builds.
 - Escape clears layer and page selection in one press; the previous frontend returned to the page first.
 - The selected page's outline sits on the page edge, not 2 px outside it.
 - The default export folder is one global value, not remembered per project.
-- The capture fits the view after state 21, so pairs 22-37 are at 87% against the reference's 100%. Pair 30 (Keyboard shortcuts run from the palette) captured no panel; F1 opens it. Not yet traced to the script or the app.
+- The capture fits the view after state 21, so pairs 22-37 are at 87% against the reference's 100%.
 - HTML clipboard interchange with the previous frontend was dropped; that frontend is retired and nothing consumes the format.
 
 ## Remaining work
