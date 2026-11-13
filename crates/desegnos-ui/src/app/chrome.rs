@@ -465,7 +465,21 @@ impl AppView {
         let project = self.workspace["project"].is_object();
         let can_edit = project && !on_start;
         let recovery = self.recoveries();
-        let working = self.working();
+        // React disables AI style only while a generation is in flight, not for a local save.
+        let working = matches!(
+            self.generation_job()["status"].as_str(),
+            Some("generating" | "ready" | "applying")
+        ) || self.pending.iter().any(|p| {
+            matches!(
+                p.command.as_str(),
+                "prepare_generation"
+                    | "start_generation"
+                    | "retry_generation"
+                    | "apply_generation"
+                    | "discard_generation"
+                    | "cancel_generation"
+            )
+        });
         let recent = self
             .cache
             .get("get_recent_projects")
