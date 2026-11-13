@@ -2,7 +2,7 @@ use super::project_panels::{counted, find_element, thousands};
 use super::*;
 use crate::widgets::ChoiceOption;
 use desegnos_core::{PendingRequest, RequestTarget};
-use gpui_component::select::{Select, SelectEvent};
+use gpui_component::select::SelectEvent;
 
 /// One frozen area of the current generation, with the prompt it was sent.
 struct Area {
@@ -120,7 +120,7 @@ impl AppView {
                     .text_color(chrome_color(0x666666, cx))
                     .child("Provider"),
             )
-            .child(Select::new(&state).w_full());
+            .child(crate::ui::props_select(&state, None, cx).w_full());
         if uses_local || uses_custom {
             let endpoint = settings["endpoint"]
                 .as_str()
@@ -133,7 +133,7 @@ impl AppView {
                     }
                 });
             content = content
-                .child(self.fields.input(
+                .child(self.fields.surface_input(
                     "ai-endpoint",
                     if uses_custom {
                         "Base URL"
@@ -167,7 +167,11 @@ impl AppView {
                 ));
         }
         if let Some(error) = ai["configurationError"].as_str() {
-            content = content.child(div().text_color(rgb(0x9a2424)).child(error.to_owned()));
+            content = content.child(
+                div()
+                    .text_color(crate::theme::tokens(cx).danger)
+                    .child(error.to_owned()),
+            );
         }
         content = self.ai_connection(
             &ai,
@@ -180,7 +184,7 @@ impl AppView {
             cx,
         );
         // Model, budget and price ceilings.
-        let _ = self.fields.input(
+        let _ = self.fields.surface_input(
             "ai-model",
             "Model",
             settings["model"].as_str().unwrap_or_default().to_owned(),
@@ -190,7 +194,7 @@ impl AppView {
         );
         content = self.ai_models(content, window, cx);
         content = content.child(
-            self.fields.input(
+            self.fields.surface_input(
                 "ai-budget",
                 "Budget per generation (USD)",
                 settings["spendingLimitUsd"]
@@ -383,9 +387,11 @@ impl AppView {
                     .detach();
                 }
                 actions = actions.child(
-                    div()
-                        .w(px(220.))
-                        .child(Select::new(&state).w_full().disabled(pending_sign_in)),
+                    div().w(px(220.)).child(
+                        crate::ui::props_select(&state, None, cx)
+                            .w_full()
+                            .disabled(pending_sign_in),
+                    ),
                 );
             }
             actions = actions.child(self.panel_button(
@@ -507,7 +513,11 @@ impl AppView {
         content = content.child(keeps);
         if uses_chatgpt {
             if let Some(error) = ai["chatgpt"]["storageError"].as_str() {
-                content = content.child(div().text_color(rgb(0x9a2424)).child(error.to_owned()));
+                content = content.child(
+                    div()
+                        .text_color(crate::theme::tokens(cx).danger)
+                        .child(error.to_owned()),
+                );
             }
             let message = ai["chatgpt"]["message"].as_str().unwrap_or_default();
             if !message.is_empty()
@@ -518,12 +528,16 @@ impl AppView {
                         | "Secure storage repaired."
                 )
             {
-                content = content.child(div().text_color(rgb(0x9a2424)).child(message.to_owned()));
+                content = content.child(
+                    div()
+                        .text_color(crate::theme::tokens(cx).danger)
+                        .child(message.to_owned()),
+                );
             }
             if account["connected"] == true && account["planEnabled"] != true {
                 content = content.child(
                     div()
-                        .text_color(rgb(0x9a2424))
+                        .text_color(crate::theme::tokens(cx).danger)
                         .child("Your ChatGPT plan is not enabled for Desegnos."),
                 );
             }
@@ -594,7 +608,11 @@ impl AppView {
             ));
         } else {
             if let Some(error) = credential["vaultError"].as_str() {
-                content = content.child(div().text_color(rgb(0x9a2424)).child(error.to_owned()));
+                content = content.child(
+                    div()
+                        .text_color(crate::theme::tokens(cx).danger)
+                        .child(error.to_owned()),
+                );
             }
             let replacing = self.cache.get("ai-replacing-key") == Some(&json!(true));
             if credential["configured"] != true || replacing {
@@ -605,10 +623,14 @@ impl AppView {
                     format!("{provider_name} API key")
                 };
                 content = content
-                    .child(
-                        self.fields
-                            .input("ai-key", &label, "", FieldMode::Password, window, cx),
-                    )
+                    .child(self.fields.surface_input(
+                        "ai-key",
+                        &label,
+                        "",
+                        FieldMode::Password,
+                        window,
+                        cx,
+                    ))
                     .child(self.panel_button(
                         "ai-connect-key",
                         "Connect",
@@ -779,7 +801,7 @@ impl AppView {
                 features = self.ai_image_key_form(features, window, cx);
             }
             if let Some(error) = ai["imageKey"]["vaultError"].as_str() {
-                features = features.child(div().text_color(rgb(0x9a2424)).child(error.to_owned()));
+                features = features.child(div().text_color(t.danger).child(error.to_owned()));
             }
             let needs_verification = [&ai["imageKeyAccess"], &ai["mainImageAccess"]]
                 .iter()
@@ -787,7 +809,7 @@ impl AppView {
             if ai["imageAccess"]["available"] != "yes" && needs_verification {
                 features = features.child(
                     div()
-                        .text_color(rgb(0x9a2424))
+                        .text_color(t.danger)
                         .child("Verify your OpenAI account to create pictures."),
                 );
             }
@@ -845,7 +867,7 @@ impl AppView {
             return content;
         }
         let settings = ai["settings"].clone();
-        content = content.child(self.fields.input(
+        content = content.child(self.fields.surface_input(
             "ai-max-tokens",
             "Maximum output tokens",
             settings["maxOutputTokens"].to_string(),
@@ -901,7 +923,7 @@ impl AppView {
                     .text_color(chrome_color(0x666666, cx))
                     .child("Reasoning effort"),
             )
-            .child(Select::new(&state).w_full())
+            .child(crate::ui::props_select(&state, None, cx).w_full())
     }
 
     fn ai_dirty(&self, ai: &Value, cx: &Context<Self>) -> bool {
@@ -1769,7 +1791,7 @@ impl AppView {
             .and_then(Value::as_str)
             .unwrap_or("system")
             .to_owned();
-        features = features.child(self.fields.input(
+        features = features.child(self.fields.surface_input(
             "image-key",
             "Image API key",
             "",

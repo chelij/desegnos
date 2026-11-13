@@ -173,6 +173,32 @@ impl Fields {
         window: &mut Window,
         cx: &mut App,
     ) -> Div {
+        let input = self.control(key, value, mode, false, window, cx);
+        field_row(label, input, cx)
+    }
+    /// [`input`](Self::input) drawn on the theme's field surface, as the Properties fields are.
+    pub fn surface_input(
+        &mut self,
+        key: &str,
+        label: &str,
+        value: impl Into<SharedString>,
+        mode: FieldMode,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Div {
+        let input = self.control(key, value, mode, true, window, cx);
+        field_row(label, input, cx)
+    }
+    /// The field's input control, kept in step with the value the caller renders.
+    fn control(
+        &mut self,
+        key: &str,
+        value: impl Into<SharedString>,
+        mode: FieldMode,
+        on_surface: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Input {
         let value = value.into();
         let state = self.state(key, value.clone(), mode, window, cx);
         if let Some(field) = self.values.get_mut(key) {
@@ -186,17 +212,26 @@ impl Fields {
                 field.initial = value;
             }
         }
-        div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .w_full()
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(label.to_owned()),
-            )
-            .child(Input::new(&state).w_full())
+        if on_surface {
+            crate::ui::field_input(&state, cx)
+        } else {
+            Input::new(&state).w_full()
+        }
     }
+}
+
+/// A dialog field's caption above its input.
+fn field_row(label: &str, input: impl IntoElement, cx: &App) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .w_full()
+        .child(
+            div()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(label.to_owned()),
+        )
+        .child(input)
 }
