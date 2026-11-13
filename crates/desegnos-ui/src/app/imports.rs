@@ -12,7 +12,7 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         content = content
-            .child(self.fields.input(
+            .child(self.fields.surface_input(
                 "import-url",
                 "Website address",
                 "",
