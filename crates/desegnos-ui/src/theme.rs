@@ -117,6 +117,12 @@ pub struct Tokens {
     pub accent_mix_45: Rgba,
     /// `color-mix(in srgb, var(--accent) 40%, transparent)`, as the info notice border.
     pub accent_mix_40: Rgba,
+    /// `color-mix(in srgb, var(--accent) 14%, transparent)`, the minimap viewport box's fill.
+    pub accent_mix_14: Rgba,
+    /// `color-mix(in srgb, var(--text) 18%, transparent)`, a minimap page block.
+    pub minimap_page: Rgba,
+    /// `color-mix(in srgb, var(--muted) 30%, transparent)`, a minimap reference mark.
+    pub minimap_reference: Rgba,
 }
 
 impl Tokens {
@@ -231,6 +237,9 @@ pub static LIGHT: LazyLock<Tokens> = LazyLock::new(|| {
         accent_mix_32,
         accent_mix_45,
         accent_mix_40: alpha(accent, 0.4),
+        accent_mix_14: alpha(accent, 0.14),
+        minimap_page: alpha(rgb(0x1e1e1e), 0.18),
+        minimap_reference: alpha(rgb(0x666666), 0.3),
     }
 });
 
@@ -282,6 +291,9 @@ pub static DARK: LazyLock<Tokens> = LazyLock::new(|| {
         accent_mix_32,
         accent_mix_45,
         accent_mix_40: alpha(accent, 0.4),
+        accent_mix_14: alpha(accent, 0.14),
+        minimap_page: alpha(rgb(0xe6e6e6), 0.18),
+        minimap_reference: alpha(rgb(0xb3b3b3), 0.3),
     }
 });
 

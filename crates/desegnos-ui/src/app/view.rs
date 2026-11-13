@@ -717,6 +717,7 @@ impl AppView {
     }
     /// The overview map: boundaries and reference items under the viewport box.
     pub(super) fn render_minimap(&self, window: &Window, cx: &Context<Self>) -> Stateful<Div> {
+        let t = crate::theme::tokens(cx);
         let project = self.canvas_project();
         let rects = self.minimap_rects();
         let [x, y, zoom] = self.camera;
@@ -753,8 +754,8 @@ impl AppView {
             .overflow_hidden()
             .rounded(px(8.))
             .border_1()
-            .border_color(chrome_color(0xd4d4d4, cx))
-            .bg(chrome_color(0xffffff, cx))
+            .border_color(t.border)
+            .bg(t.surface)
             .shadow_md()
             .cursor_pointer();
         for page in &project.pages {
@@ -772,9 +773,9 @@ impl AppView {
                         .top(px(y))
                         .w(px(width))
                         .h(px(height))
-                        .bg(chrome_color(0xd9d9d9, cx))
+                        .bg(t.minimap_page)
                         .border_1()
-                        .border_color(chrome_color(0xb3b3b3, cx)),
+                        .border_color(t.border),
                 );
             }
         }
@@ -787,7 +788,7 @@ impl AppView {
                     .top(px(y))
                     .w(px(width))
                     .h(px(height))
-                    .bg(chrome_color(0xb3b3b3, cx)),
+                    .bg(t.minimap_reference),
             );
         }
         let (x, y, width, height) = place(viewport_world);
@@ -800,9 +801,9 @@ impl AppView {
                     .w(px(width.max(2.)))
                     .h(px(height.max(2.)))
                     .rounded(px(1.))
-                    .bg(rgba(0x0d99ff24))
+                    .bg(t.accent_mix_14)
                     .border_1()
-                    .border_color(rgb(0x0d99ff)),
+                    .border_color(t.accent),
             )
             .on_mouse_down(
                 MouseButton::Left,
