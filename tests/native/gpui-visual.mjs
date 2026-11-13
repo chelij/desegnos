@@ -109,7 +109,7 @@ const TILE_TOP = APP_BAR + SPACE[8] + HOME_HEADING_LINE + SPACE[5];
 const TILE_LABEL_CENTRE = TILE_TOP + TILE_PREVIEW + 18;
 const tileCentre = index => START_RAIL + HOME_PAD + index * (TILE_W + TILE_GAP) + TILE_W / 2;
 // The command palette is centred at the top; its first result row sits under the search field.
-const PALETTE_ROW = {x: 690, y: 122, step: 36};
+const PALETTE_ROW = {x: 690, y: 100, step: 29};
 // Panels float at right: 12, top: 52, width: 520; their shared header Close sits at the right.
 const PANEL = {close: {x: 1331, y: 71}, text: {x: 1100, y: 192}, action: {x: 1108, y: 226}};
 const PROPERTIES = {x: 1240, y: 300};          // middle of the Properties dock body (scroll target)
