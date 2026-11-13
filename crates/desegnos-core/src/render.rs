@@ -249,8 +249,7 @@ fn build_scene(project: &Project, page: &RenderPage<'_>) -> Scene {
             &mut scene,
             &mut fonts,
             element,
-            rect,
-            (page.width - element.rect.x).max(0.0),
+            (rect, (page.width - element.rect.x).max(0.0)),
             &mut items,
             &stack,
         );
@@ -277,8 +276,8 @@ fn paint_element(
     scene: &mut Scene,
     fonts: &mut FontSet,
     element: &Element,
-    at: Rect,
-    available: f64,
+    // The element's box and the width its text may spread into.
+    (at, available): (Rect, f64),
     out: &mut Vec<Item>,
     stack: &[uuid::Uuid],
 ) {
@@ -449,8 +448,7 @@ fn paint_embedded_page(
             scene,
             fonts,
             &child,
-            rect,
-            (page_rect.width - child.rect.x).max(0.0),
+            (rect, (page_rect.width - child.rect.x).max(0.0)),
             &mut items,
             &next,
         );
@@ -616,8 +614,7 @@ fn paint_children(
                     scene,
                     fonts,
                     child,
-                    offset(content, rect),
-                    available,
+                    (offset(content, rect), available),
                     out,
                     stack,
                 );
@@ -740,7 +737,7 @@ fn paint_children(
                     };
                     rect.x = inner.x + if row { cursor } else { cross + cross_offset };
                     rect.y = inner.y + if row { cross + cross_offset } else { cursor };
-                    paint_element(project, scene, fonts, child, rect, inner.width, out, stack);
+                    paint_element(project, scene, fonts, child, (rect, inner.width), out, stack);
                     cursor += main(rect) + gap + between;
                 }
                 cross += line_cross + gap;
@@ -788,7 +785,7 @@ fn paint_children(
                         child.style.sizing.constrain(rect.width, rect.height);
                     rect.x = inner.x + column as f64 * (width + gap);
                     rect.y = y;
-                    paint_element(project, scene, fonts, child, rect, width, out, stack);
+                    paint_element(project, scene, fonts, child, (rect, width), out, stack);
                 }
                 y += height + gap;
             }

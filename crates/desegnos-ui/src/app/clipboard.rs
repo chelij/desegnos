@@ -2,6 +2,17 @@ use super::paste::PasteTarget;
 use super::*;
 const PREFIX: &str = "desegnos-layers:";
 
+/// The HTML-capable system clipboard. It lives as long as the app: on X11 a copy is served
+/// by its owner, so dropping the handle right after writing would lose what was copied.
+fn with_system_clipboard<R>(use_it: impl FnOnce(&mut arboard::Clipboard) -> R) -> Option<R> {
+    static CLIPBOARD: std::sync::Mutex<Option<arboard::Clipboard>> = std::sync::Mutex::new(None);
+    let mut slot = CLIPBOARD.lock().ok()?;
+    if slot.is_none() {
+        *slot = arboard::Clipboard::new().ok();
+    }
+    slot.as_mut().map(use_it)
+}
+
 impl AppView {
     pub(super) fn copy_style(&mut self, cx: &mut Context<Self>) {
         if let Some(hit) = self.hit() {
@@ -291,14 +302,14 @@ impl AppView {
         let data = json!({"format":"desegnos-native-canvas","version":1,"marker":marker,"elements":elements,"origins":origins,"reference":reference,"requests":requests,"pictures":pictures,"projectId":self.session.project().id,"sources":elements.iter().map(|h|h.id).collect::<Vec<_>>()});
         self.cache.insert("clipboard".into(), data.clone());
         let value = json!({"format":"desegnos-canvas","version":1,"projectId":self.session.project().id,"layers":layers,"reference":reference,"requests":requests,"pictures":pictures});
-        let written = arboard::Clipboard::new().ok().is_some_and(|mut clipboard| {
+        let written = with_system_clipboard(|clipboard| {
             clipboard
                 .set_html(
                     super::paste::clipboard_html(&value, &text),
                     Some(text.clone()),
                 )
                 .is_ok()
-        });
+        }) == Some(true);
         // Without an HTML-capable clipboard, the native metadata entry keeps in-window copies
         // working as before.
         if !written {
@@ -316,15 +327,17 @@ impl AppView {
         let text = clipboard.as_ref().and_then(|clipboard| clipboard.text());
         // React reads `text/html` first, so a copy from another window wins over images and
         // plain text; the native metadata entry stays as the fallback.
-        let html = arboard::Clipboard::new()
-            .ok()
-            .and_then(|mut clipboard| clipboard.get().html().ok());
+        let html = with_system_clipboard(|clipboard| clipboard.get().html().ok()).flatten();
         let portable = html
             .as_deref()
             .and_then(super::paste::read_canvas_clipboard);
-        let data = portable
-            .as_ref()
-            .and_then(super::paste::canvas_data)
+        // A duplicate pastes exactly what it just copied, whatever the system clipboard says.
+        let copied = duplicate
+            .then(|| self.cache.get("clipboard").cloned())
+            .flatten();
+        let portable = portable.filter(|_| copied.is_none());
+        let data = copied
+            .or_else(|| portable.as_ref().and_then(super::paste::canvas_data))
             .or_else(|| {
                 let metadata = clipboard
                     .as_ref()?
