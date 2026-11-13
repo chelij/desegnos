@@ -285,7 +285,9 @@ impl AppView {
                 })),
         );
         // React disables the submit button while the draft spacing is outside the unit's
-        // range, so the button goes dim and inert instead of failing on click.
+        // range, while the project is busy with pending changes, and while the save it
+        // started is still in flight, so the button goes dim and inert instead of failing
+        // on click or queueing a second save.
         let spacing_valid = {
             let (min, max) = spacing_bounds(draft.unit);
             self.fields
@@ -294,8 +296,25 @@ impl AppView {
                 .parse::<f64>()
                 .is_ok_and(|value| (min..=max).contains(&value))
         };
+        let project = self.session.project().id;
+        let busy = self
+            .pending
+            .iter()
+            .any(|pending| pending.project.is_none_or(|id| id == project))
+            || self
+                .native_queue
+                .iter()
+                .any(|(_, _, queued)| queued.is_none_or(|id| id == project));
+        let saving = self
+            .pending
+            .iter()
+            .any(|pending| pending.command == "edit_project")
+            || self
+                .native_queue
+                .iter()
+                .any(|(name, _, _)| name == "edit_project");
         let save = crate::ui::primary_button("apply-grid", "Save grid settings", cx);
-        let save = if spacing_valid {
+        let save = if spacing_valid && !busy && !saving {
             save.on_click(cx.listener(move |s, _, _, cx| {
                 let Some(draft) = s.grid_draft else {
                     return;
