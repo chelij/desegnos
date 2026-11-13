@@ -307,7 +307,6 @@ pub struct AppView {
     /// How many pastes have followed the last copy; each one steps the copies 16px further.
     paste_count: usize,
     fill_picker: Option<Entity<gpui_component::color_picker::ColorPickerState>>,
-    zoom_slider: Option<Entity<gpui_component::slider::SliderState>>,
     layer_field: Option<(Uuid, Uuid, Uuid)>,
     layer_handles: [FocusHandle; 4],
     reference_handles: [FocusHandle; 4],
@@ -430,7 +429,6 @@ impl AppView {
             paste_default: None,
             paste_count: 0,
             fill_picker: None,
-            zoom_slider: None,
             layer_field: None,
             layer_handles: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             reference_handles: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
@@ -1686,7 +1684,7 @@ impl Render for AppView {
             root = root.child(pill);
         }
         root = root.child(self.render_activity(cx));
-        let mut root = root.child(self.render_status(window, cx));
+        let mut root = root.child(self.render_status(cx));
         if let Some(menu) = self.render_context_menu(window, cx) {
             root = root.child(menu);
         }
