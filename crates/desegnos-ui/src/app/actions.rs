@@ -177,9 +177,9 @@ impl AppView {
                 cx.notify();
                 return;
             }
-            if let Some(draft) = self.text_draft.take() {
-                // The layer was never created: cancelling leaves nothing behind.
-                self.fields.reset(&draft.field);
+            if self.text_draft.is_some() {
+                // Escape commits the typing, as in the reference; nothing typed creates nothing.
+                self.commit_text_draft(cx);
                 window.focus(&self.focus);
                 cx.notify();
                 return;
