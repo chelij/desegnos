@@ -819,11 +819,14 @@ impl AppView {
             }));
         if !toast {
             // A banner arrives on `notice-in`: it fades in over `--duration-base` and stays put,
-            // unlike the toast's fade-and-slide. A separate id keeps its fade apart from the
-            // toast's, and a new top notice gets a new id, so each one animates in.
+            // unlike the toast's fade-and-slide. A toast's id is new on every raise, but a banner's
+            // is fixed, and GPUI keeps a fade's progress by element id: the raise it came in on
+            // gives the id, so one raised again after being cleared fades in again instead of
+            // inheriting the finished fade.
+            let fade = self.notice_fades.get(&id).copied().unwrap_or_default();
             return card
                 .with_animation(
-                    SharedString::from(format!("notice-enter-{id}")),
+                    SharedString::from(format!("notice-enter-{id}-{fade}")),
                     Animation::new(FADE_IN).with_easing(ease_standard),
                     |element, delta| element.opacity(delta),
                 )
@@ -846,8 +849,23 @@ impl AppView {
         }
         .into_any_element()
     }
-    fn render_notices(&self, cx: &Context<Self>) -> Div {
+    fn render_notices(&mut self, cx: &mut Context<Self>) -> Div {
         let notices = self.notice_list();
+        // React replays a notice's entrance whenever it mounts. GPUI does not, so each notice
+        // carries the raise it is showing on, which only changes once it has left the list: a
+        // notice that stays up keeps its fade even when its state is rebuilt every frame.
+        let live = notices.iter().map(|notice| notice.id).collect::<BTreeSet<_>>();
+        self.notice_fades.retain(|id, _| live.contains(id));
+        let mut raised = Vec::new();
+        for id in live {
+            if !self.notice_fades.contains_key(&id) {
+                raised.push(id);
+            }
+        }
+        for id in raised {
+            self.next_fade += 1;
+            self.notice_fades.insert(id, self.next_fade);
+        }
         let top = notices
             .iter()
             .filter(|notice| !notice.toast())
