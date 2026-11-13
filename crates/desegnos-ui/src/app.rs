@@ -255,6 +255,10 @@ pub struct AppView {
     notice_hovered: bool,
     notices: Vec<Notice>,
     next_notice: u64,
+    /// The raise each notice's entrance fade is keyed by: a notice keeps its fade while it stays
+    /// up and gets a new one when it is raised again after being cleared.
+    notice_fades: BTreeMap<u64, u64>,
+    next_fade: u64,
     dismissed_recovery: BTreeSet<String>,
     palette_active: Option<String>,
     recent_commands: Vec<String>,
@@ -387,6 +391,8 @@ impl AppView {
             notice_hovered: false,
             notices: vec![],
             next_notice: 0,
+            notice_fades: BTreeMap::new(),
+            next_fade: 0,
             dismissed_recovery: BTreeSet::new(),
             palette_active: None,
             recent_commands: vec![],
