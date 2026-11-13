@@ -48,7 +48,7 @@ impl AppView {
                 cx,
             ));
         }
-        content = content.child(tabs).child(self.fields.input(
+        content = content.child(tabs).child(self.fields.surface_input(
             "asset-search",
             "Search",
             "",
