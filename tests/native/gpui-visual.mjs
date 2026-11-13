@@ -19,6 +19,8 @@ import {resolveXvfbRun, resolveDbusRunSession, xvfbEnvironment} from '../../scri
 
 const exec = promisify(execFile);
 const root = fileURLToPath(new URL('../../', import.meta.url));
+// GPUI_VISUAL_THEME=dark captures the dark theme into test-results/visual-audit/gpui-dark/.
+const THEME = process.env.GPUI_VISUAL_THEME === 'dark' ? 'dark' : 'light';
 
 async function staleBinaries() {
   const modified = async path => { try { return (await stat(path)).mtimeMs; } catch { return 0; } };
@@ -46,7 +48,7 @@ if (!process.argv.includes('--isolated')) {
   const env = xvfbEnvironment({
     ...process.env,
     GPUI_VISUAL_EVIDENCE: evidence,
-    GPUI_VISUAL_SHOTS: join(root, 'test-results/visual-audit/gpui'),
+    GPUI_VISUAL_SHOTS: join(root, `test-results/visual-audit/gpui${THEME === 'light' ? '' : `-${THEME}`}`),
     DESEGNOS_DESKTOP_DISPLAY: process.env.DISPLAY ?? '',
     WEBKIT_DISABLE_DMABUF_RENDERER: '1',
     LIBGL_ALWAYS_SOFTWARE: '1',
@@ -58,7 +60,7 @@ if (!process.argv.includes('--isolated')) {
   await mkdir(join(evidence, 'projects'));
   await writeFile(join(env.DESEGNOS_DATA_DIR, 'project-settings.json'), JSON.stringify({
     defaultProjectLocation: join(evidence, 'projects'),
-    editorTheme: 'light',
+    editorTheme: THEME,
   }));
   const child = spawn(resolveXvfbRun(), ['-d', '-e', join(evidence, 'xvfb.log'), '-s', '-screen 0 1600x1100x24',
     resolveDbusRunSession(), '--', process.execPath, fileURLToPath(import.meta.url), '--isolated'],
@@ -661,7 +663,7 @@ try {
   log.end();
   await writeFile(join(evidence, 'result.json'), JSON.stringify({
     window: WINDOW,
-    theme: 'light',
+    theme: THEME,
     captured,
     skipped,
     shots,
