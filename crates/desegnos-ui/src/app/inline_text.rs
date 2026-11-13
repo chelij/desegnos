@@ -68,7 +68,6 @@ impl AppView {
             desegnos_core::SizingMode::Fixed
         };
         element.style.sizing.height = desegnos_core::SizingMode::Fit;
-        let id = element.id;
         let index = self
             .session
             .project()
@@ -86,7 +85,9 @@ impl AppView {
             },
             cx,
         );
-        self.selected = Some((draft.page, id, draft.size));
+        // The reference leaves the new text unselected on its page, so Properties shows the Page.
+        self.selected = None;
+        self.boundary = Some((draft.page, draft.size));
         self.additional.clear();
         self.selected_items.clear();
     }
@@ -100,7 +101,7 @@ impl AppView {
         let draft = self.text_draft.clone()?;
         let key = draft.field.clone();
         let fresh = !self.fields.contains(&key);
-        let input = self.fields.state(&key, "", FieldMode::Single, window, cx);
+        let input = self.fields.state(&key, "", FieldMode::Multiline, window, cx);
         if fresh {
             let watched = key.clone();
             cx.subscribe_in(&input, window, move |s, input, event, window, cx| {
@@ -110,12 +111,9 @@ impl AppView {
                 match event {
                     InputEvent::Change => cx.notify(),
                     InputEvent::PressEnter { .. } => {
-                        s.commit_text_draft(cx);
-                        window.focus(&s.focus);
-                        // The Enter that commits belongs to the field, not the canvas: letting it
-                        // through would run the canvas shortcut that edits the layer just made.
+                        // Enter types a new line, as in the reference; the canvas must not read it
+                        // as a shortcut.
                         cx.stop_propagation();
-                        cx.notify();
                     }
                     InputEvent::Blur => {
                         let field = input.read(cx).focus_handle(cx);
@@ -149,24 +147,31 @@ impl AppView {
         } else if text.is_empty() {
             2.
         } else {
-            let line = window.text_system().layout_line(
-                &text,
-                px(font_size as f32),
-                &[TextRun {
-                    len: text.len(),
-                    font: font(crate::theme::FONT_UI),
-                    color: colour.into(),
-                    background_color: None,
-                    underline: None,
-                    strikethrough: None,
-                }],
-                None,
-            );
-            (f64::from(line.width).ceil() + 1.).max(2.)
+            text.split('\n')
+                .filter(|line| !line.is_empty())
+                .map(|line| {
+                    let shape = window.text_system().layout_line(
+                        line,
+                        px(font_size as f32),
+                        &[TextRun {
+                            len: line.len(),
+                            font: font(crate::theme::FONT_UI),
+                            color: colour.into(),
+                            background_color: None,
+                            underline: None,
+                            strikethrough: None,
+                        }],
+                        None,
+                    );
+                    f64::from(shape.width).ceil() + 1.
+                })
+                .fold(2., f64::max)
         };
         let line_height = desegnos_core::ElementTextStyle::default().line_height;
-        let measured = (font_size * line_height).ceil() + 1.;
-        // The single-line field keeps its own height; the box is never shorter than it.
+        // Every line typed grows the box, as the reference's textarea does.
+        let lines = text.split('\n').count() as f64;
+        let measured = ((font_size * line_height).ceil() + 1.) * lines;
+        // The box is never shorter than the field it holds.
         let height = measured.max(f64::from(crate::theme::CONTROL_LG));
         Some(
             div()
@@ -184,7 +189,13 @@ impl AppView {
                         .px(px(0.))
                         .py(px(0.))
                         .w_full()
+                        // The field takes the box's height so every typed line stays in view.
+                        .h(px(height as f32))
                         .text_size(px(font_size as f32))
+                        // The field spaces its lines as the layer will, so the box holds them.
+                        .line_height(relative(
+                            desegnos_core::ElementTextStyle::default().line_height as f32,
+                        ))
                         .text_color(colour),
                 ),
         )

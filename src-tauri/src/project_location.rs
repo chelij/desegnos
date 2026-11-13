@@ -7,6 +7,7 @@ use std::{
 };
 use tauri::{AppHandle, State};
 use tauri_plugin_dialog::DialogExt;
+use uuid::Uuid;
 
 /// App-level settings, kept beside the project files. Older files only hold the default
 /// project location; a missing start-page choice means the start page is shown.
@@ -21,6 +22,8 @@ struct Settings {
     recent_commands: Option<Vec<String>>,
     /// How plain Ctrl/Cmd+V pastes; a missing choice means Unlinked.
     paste_mode: Option<PasteMode>,
+    /// The export folder chosen for each project, by project id.
+    export_folders: Option<BTreeMap<String, String>>,
 }
 
 #[derive(ts_rs::TS, Serialize)]
@@ -80,6 +83,9 @@ const PANEL_KEYS: [&str; 4] = ["history", "export", "properties", "layers"];
 /// The palette keeps a short list, so a stale or broken client cannot grow the settings file.
 const RECENT_COMMANDS_LIMIT: usize = 6;
 const RECENT_COMMAND_ID_CHARS: usize = 200;
+/// The settings file keeps one export folder per project, so a broken client cannot grow it.
+const EXPORT_FOLDERS_LIMIT: usize = 200;
+const EXPORT_PATH_CHARS: usize = 4096;
 
 #[derive(ts_rs::TS, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -92,6 +98,7 @@ pub struct AppSettingsView {
     recent_commands: Vec<String>,
     #[ts(optional)]
     paste_mode: Option<PasteMode>,
+    export_folders: BTreeMap<String, String>,
 }
 
 impl From<Settings> for AppSettingsView {
@@ -102,6 +109,7 @@ impl From<Settings> for AppSettingsView {
             editor_layout: Some(settings.editor_layout.unwrap_or_default()),
             recent_commands: settings.recent_commands.unwrap_or_default(),
             paste_mode: settings.paste_mode,
+            export_folders: settings.export_folders.unwrap_or_default(),
         }
     }
 }
@@ -277,6 +285,31 @@ pub fn set_paste_mode(
     })
 }
 
+/// The export panel remembers the folder chosen for each project, as React keeps them in its
+/// `desegnos.export-folders` preference; a project without one exports to Documents/Desegnos.
+#[tauri::command]
+pub fn set_export_folders(
+    state: State<'_, Mutex<crate::workspace::Workspace>>,
+    value: BTreeMap<String, String>,
+) -> Result<AppSettingsView, crate::native_error::NativeFailure> {
+    crate::native_error::NativeErrorKind::Command.run(|| -> Result<AppSettingsView, String> {
+        if value.len() > EXPORT_FOLDERS_LIMIT
+            || value.iter().any(|(id, path)| {
+                Uuid::parse_str(id).is_err()
+                    || path.is_empty()
+                    || path.chars().count() > EXPORT_PATH_CHARS
+            })
+        {
+            return Err("Choose valid export folders.".into());
+        }
+        let state = state.locked();
+        let settings = update_settings(state.directory(), |settings| {
+            settings.export_folders = Some(value);
+        })?;
+        Ok(settings.into())
+    })
+}
+
 #[tauri::command]
 pub async fn pick_project_location(
     app: AppHandle,
@@ -357,6 +390,7 @@ mod tests {
                 editor_layout: None,
                 recent_commands: None,
                 paste_mode: None,
+                export_folders: None,
             })
             .unwrap(),
         )

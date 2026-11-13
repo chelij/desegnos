@@ -177,9 +177,9 @@ impl AppView {
                 cx.notify();
                 return;
             }
-            if let Some(draft) = self.text_draft.take() {
-                // The layer was never created: cancelling leaves nothing behind.
-                self.fields.reset(&draft.field);
+            if self.text_draft.is_some() {
+                // Escape commits the typing, as in the reference; nothing typed creates nothing.
+                self.commit_text_draft(cx);
                 window.focus(&self.focus);
                 cx.notify();
                 return;
@@ -216,14 +216,26 @@ impl AppView {
                 self.preview(window, cx);
             } else if let Some(id) = self.cancellable_generation() {
                 self.invoke("cancel_generation", json!({"jobId":id}), cx);
-            } else {
+            } else if self.drag.is_some() {
                 self.drag = None;
+                self.refresh();
+            } else if self.selected.is_some()
+                || !self.additional.is_empty()
+                || !self.selected_items.is_empty()
+                || self.reference.is_some()
+                || self.pointer.is_some()
+            {
+                // React clears the layer selection first and leaves its page focused, so
+                // Properties shows the page; a second Escape then clears that too.
+                self.boundary = self.selected.map(|(page, _, size)| (page, size));
                 self.selected = None;
-                self.reference = None;
-                self.pointer = None;
-                self.boundary = None;
                 self.additional.clear();
                 self.selected_items.clear();
+                self.reference = None;
+                self.pointer = None;
+                self.refresh();
+            } else {
+                self.boundary = None;
                 self.refresh();
             }
             window.focus(&self.focus);
@@ -569,14 +581,10 @@ impl AppView {
             op if op.starts_with("opacity") => self.edit_selection(op, cx),
             "fitAll" => self.fit(window),
             "zoomIn" | "zoomOut" | "zoomReset" => self.zoom_step(action, window),
+            // React fits the selection with the same fitCamera as "Fit all".
             "fitSelection" => {
-                if let Some(hit) = self.hit() {
-                    let w =
-                        (f64::from(window.viewport_size().width) - LEFT - self.right_inset() - 96.)
-                            .max(100.);
-                    let h = (f64::from(window.viewport_size().height) - TOP - 100.).max(100.);
-                    let z = (w / hit.rect.width).min(h / hit.rect.height).min(4.);
-                    self.camera = [LEFT + 48. - hit.rect.x * z, TOP + 48. - hit.rect.y * z, z];
+                if let Some(rect) = self.hit().map(|hit| hit.rect) {
+                    self.camera = self.fit_camera(window, rect);
                 }
             }
             "commandPalette" => {

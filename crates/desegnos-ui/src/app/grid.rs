@@ -284,42 +284,52 @@ impl AppView {
                     }
                 })),
         );
-        content.child(
-            div().flex().justify_start().child(
-                crate::ui::primary_button("apply-grid", "Save grid settings", cx).on_click(
-                    cx.listener(move |s, _, _, cx| {
-                        let Some(draft) = s.grid_draft else {
-                            return;
-                        };
-                        let spacing = s.fields.value("grid-spacing", cx).trim().parse::<f64>();
-                        let Ok(spacing) = spacing else {
-                            s.error = Some("Enter valid grid spacing.".into());
-                            cx.notify();
-                            return;
-                        };
-                        let (min, max) = spacing_bounds(draft.unit);
-                        if !(min..=max).contains(&spacing) {
-                            s.error = Some("Enter valid grid spacing.".into());
-                            cx.notify();
-                            return;
-                        }
-                        if draft.visible != s.session.project().show_grid {
-                            s.execute(Command::SetGrid { enabled: draft.visible }, cx);
-                        }
-                        s.execute(
-                            Command::SetGridSettings {
-                                settings: GridSettings {
-                                    spacing,
-                                    unit: draft.unit,
-                                    snap: draft.snap,
-                                },
-                            },
-                            cx,
-                        );
-                    }),
-                ),
-            ),
-        )
+        // React disables the submit button while the draft spacing is outside the unit's
+        // range, so the button goes dim and inert instead of failing on click.
+        let spacing_valid = {
+            let (min, max) = spacing_bounds(draft.unit);
+            self.fields
+                .value("grid-spacing", cx)
+                .trim()
+                .parse::<f64>()
+                .is_ok_and(|value| (min..=max).contains(&value))
+        };
+        let save = crate::ui::primary_button("apply-grid", "Save grid settings", cx);
+        let save = if spacing_valid {
+            save.on_click(cx.listener(move |s, _, _, cx| {
+                let Some(draft) = s.grid_draft else {
+                    return;
+                };
+                let spacing = s.fields.value("grid-spacing", cx).trim().parse::<f64>();
+                let Ok(spacing) = spacing else {
+                    s.error = Some("Enter valid grid spacing.".into());
+                    cx.notify();
+                    return;
+                };
+                let (min, max) = spacing_bounds(draft.unit);
+                if !(min..=max).contains(&spacing) {
+                    s.error = Some("Enter valid grid spacing.".into());
+                    cx.notify();
+                    return;
+                }
+                if draft.visible != s.session.project().show_grid {
+                    s.execute(Command::SetGrid { enabled: draft.visible }, cx);
+                }
+                s.execute(
+                    Command::SetGridSettings {
+                        settings: GridSettings {
+                            spacing,
+                            unit: draft.unit,
+                            snap: draft.snap,
+                        },
+                    },
+                    cx,
+                );
+            }))
+        } else {
+            crate::ui::disabled(save)
+        };
+        content.child(div().flex().justify_start().child(save))
     }
 
     pub(super) fn render_grid(&self) -> impl IntoElement {
