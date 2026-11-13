@@ -68,7 +68,6 @@ impl AppView {
             desegnos_core::SizingMode::Fixed
         };
         element.style.sizing.height = desegnos_core::SizingMode::Fit;
-        let id = element.id;
         let index = self
             .session
             .project()
@@ -86,7 +85,9 @@ impl AppView {
             },
             cx,
         );
-        self.selected = Some((draft.page, id, draft.size));
+        // The reference leaves the new text unselected on its page, so Properties shows the Page.
+        self.selected = None;
+        self.boundary = Some((draft.page, draft.size));
         self.additional.clear();
         self.selected_items.clear();
     }

@@ -12,7 +12,7 @@ export type AnalysisStatus = "analyzing"
   | "unknown"
   | "cancelled";
 
-export type AppSettingsView = { showStartPage: boolean, editorTheme?: EditorTheme, editorLayout?: EditorLayout, recentCommands: Array<string>, pasteMode?: PasteMode, };
+export type AppSettingsView = { showStartPage: boolean, editorTheme?: EditorTheme, editorLayout?: EditorLayout, recentCommands: Array<string>, pasteMode?: PasteMode, exportFolders: { [key in string]: string }, };
 
 export type Appearance = "light"
   | "dark";
