@@ -359,6 +359,11 @@ async function runIsolated() {
 
     await step('Click Blank canvas on the start page', async () => {
       await waitFor(() => driver.execute(() => !!document.querySelector('.start-page')), 'The start page did not load');
+      // DESEGNOS_SMOKE_THEME=dark switches the theme first, for dark reference screenshots.
+      if (process.env.DESEGNOS_SMOKE_THEME === 'dark') {
+        await driver.click('[aria-label="Switch to dark mode"]');
+        await waitFor(() => driver.execute(() => document.documentElement.dataset.theme === 'dark'), 'The dark theme did not apply');
+      }
       await driver.click(`//button[normalize-space(.)=${xpathString('Blank canvas')}]`, 'xpath');
       await waitFor(() => driver.execute(() => !!document.querySelector('#project-canvas')), 'Blank canvas did not open the editor');
     });
