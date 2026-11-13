@@ -1473,7 +1473,11 @@ impl AppView {
                     .child(div().child(proposal["value"].as_str().unwrap_or_default().to_owned()));
             }
             if let Some(error) = job["dossierError"].as_str() {
-                reply = reply.child(div().text_color(rgb(0x9a2424)).child(error.to_owned()));
+                reply = reply.child(
+                    div()
+                        .text_color(crate::theme::tokens(cx).danger)
+                        .child(error.to_owned()),
+                );
             }
             let accepted_key = key.clone();
             reply = reply.child(
