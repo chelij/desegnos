@@ -437,6 +437,7 @@ impl AppView {
             grid_image: Rc::default(),
         };
         app.usage.start(usage::now_ms());
+        palette::bind_palette_edges(cx);
         window.focus(&app.focus);
         let entity = cx.entity().downgrade();
         window.on_window_should_close(cx, move |_, cx| {
