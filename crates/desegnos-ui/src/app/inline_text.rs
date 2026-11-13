@@ -61,6 +61,15 @@ impl AppView {
                 .map(|p| p.output)
                 .unwrap_or_default(),
         );
+        // Text typed on a dark page starts light, as in the reference.
+        if self
+            .session
+            .project()
+            .page(draft.page)
+            .is_ok_and(|page| page.color_scheme() == "dark")
+        {
+            element.style.text_style.color = super::gestures::DARK_TEXT_COLOUR.into();
+        }
         // The core measures Hug text after the insert, so the box hugs what was typed.
         element.style.sizing.width = if draft.hugs {
             desegnos_core::SizingMode::Fit
