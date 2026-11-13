@@ -245,7 +245,14 @@ fn build_scene(project: &Project, page: &RenderPage<'_>) -> Scene {
             },
         );
         paint_element(
-            project, &mut scene, &mut fonts, element, rect, &mut items, &stack,
+            project,
+            &mut scene,
+            &mut fonts,
+            element,
+            rect,
+            (page.width - element.rect.x).max(0.0),
+            &mut items,
+            &stack,
         );
     }
     scene.items.push(Item::Group(Group {
@@ -271,6 +278,7 @@ fn paint_element(
     fonts: &mut FontSet,
     element: &Element,
     at: Rect,
+    available: f64,
     out: &mut Vec<Item>,
     stack: &[uuid::Uuid],
 ) {
@@ -331,7 +339,7 @@ fn paint_element(
         }));
     }
     let mut content_items: Vec<Item> = Vec::new();
-    paint_text(scene, fonts, element, content, &mut content_items);
+    paint_text(scene, fonts, element, content, available, &mut content_items);
     paint_children(
         project,
         scene,
@@ -436,7 +444,16 @@ fn paint_embedded_page(
     next.push(page.id);
     for child in crate::elements::resolve_for_size(project, page, size.id) {
         let rect = sized_in(fonts, &child, page_rect);
-        paint_element(project, scene, fonts, &child, rect, &mut items, &next);
+        paint_element(
+            project,
+            scene,
+            fonts,
+            &child,
+            rect,
+            (page_rect.width - child.rect.x).max(0.0),
+            &mut items,
+            &next,
+        );
     }
     out.push(Item::Group(Group {
         clip: None,
@@ -593,12 +610,14 @@ fn paint_children(
         ElementLayout::Free => {
             for child in children {
                 let rect = sized_in(fonts, child, content);
+                let available = (content.width - child.rect.x).max(0.0);
                 paint_element(
                     project,
                     scene,
                     fonts,
                     child,
                     offset(content, rect),
+                    available,
                     out,
                     stack,
                 );
@@ -721,7 +740,7 @@ fn paint_children(
                     };
                     rect.x = inner.x + if row { cursor } else { cross + cross_offset };
                     rect.y = inner.y + if row { cross + cross_offset } else { cursor };
-                    paint_element(project, scene, fonts, child, rect, out, stack);
+                    paint_element(project, scene, fonts, child, rect, inner.width, out, stack);
                     cursor += main(rect) + gap + between;
                 }
                 cross += line_cross + gap;
@@ -769,7 +788,7 @@ fn paint_children(
                         child.style.sizing.constrain(rect.width, rect.height);
                     rect.x = inner.x + column as f64 * (width + gap);
                     rect.y = y;
-                    paint_element(project, scene, fonts, child, rect, out, stack);
+                    paint_element(project, scene, fonts, child, rect, width, out, stack);
                 }
                 y += height + gap;
             }
@@ -786,6 +805,7 @@ fn paint_text(
     fonts: &mut FontSet,
     element: &Element,
     content: Rect,
+    available: f64,
     out: &mut Vec<Item>,
 ) {
     let Some(text) = text_of(element) else {
@@ -800,7 +820,39 @@ fn paint_text(
     });
     let run = Run::of(style);
     let (boxed, align) = text_box(element, content);
-    let lines = wrap_text(fonts, text, style, boxed.width, wraps(&element.kind));
+    // React draws a plain text layer at its `max-content` width, whatever the stored rect says:
+    // the width the pointer dragged is saved, and the layer hugs its text instead of wrapping at
+    // it. Only the space its container leaves still wraps the lines.
+    let plain = element.kind == ElementKind::Text
+        && element.style.sizing.width != crate::elements::SizingMode::Fill;
+    let space = element
+        .style
+        .sizing
+        .max_width
+        .map_or(available, |max| max.min(available))
+        .max(1.0);
+    let natural = plain.then(|| {
+        text.split('\n')
+            .map(|line| line_width(fonts, line, style))
+            .fold(0.0, f64::max)
+    });
+    let (box_width, lines) = match natural {
+        Some(natural) if natural <= space => (
+            natural
+                .max(element.style.sizing.min_width.unwrap_or(0.0))
+                .min(space)
+                .max(1.0),
+            text.split('\n').map(str::to_owned).collect(),
+        ),
+        Some(_) => (
+            space,
+            wrap_text(fonts, text, style, space, wraps(&element.kind)),
+        ),
+        None => (
+            boxed.width,
+            wrap_text(fonts, text, style, boxed.width, wraps(&element.kind)),
+        ),
+    };
     let height = line_height(style);
     let (ascent, font_height) = fonts.line_metrics(run);
     // CSS centres the font's ascent and descent in the line box and splits the rest of the
@@ -810,8 +862,8 @@ fn paint_text(
         let width = line_width(fonts, line, style);
         let offset = match align {
             TextAlign::Left => 0.0,
-            TextAlign::Center => (boxed.width - width) / 2.0,
-            TextAlign::Right => boxed.width - width,
+            TextAlign::Center => (box_width - width) / 2.0,
+            TextAlign::Right => box_width - width,
         };
         let baseline = boxed.y + baseline_offset + index as f64 * height;
         let decoration_y = match style.decoration {
@@ -1488,7 +1540,14 @@ mod tests {
             let mut fonts = FontSet::new();
             let mut target = scene();
             let mut plain = Vec::new();
-            paint_text(&mut target, &mut fonts, &element, element.rect, &mut plain);
+            paint_text(
+                &mut target,
+                &mut fonts,
+                &element,
+                element.rect,
+                element.rect.width,
+                &mut plain,
+            );
             for decoration in [
                 crate::elements::TextDecoration::Underline,
                 crate::elements::TextDecoration::LineThrough,
@@ -1500,6 +1559,7 @@ mod tests {
                     &mut fonts,
                     &element,
                     element.rect,
+                    element.rect.width,
                     &mut decorated,
                 );
                 let (boxed, _) = text_box(&element, element.rect);
@@ -1521,7 +1581,14 @@ mod tests {
         let mut fonts = FontSet::new();
         let mut target = scene();
         let mut items = Vec::new();
-        paint_text(&mut target, &mut fonts, &element, element.rect, &mut items);
+        paint_text(
+            &mut target,
+            &mut fonts,
+            &element,
+            element.rect,
+            element.rect.width,
+            &mut items,
+        );
         target.items.extend(items);
         scene_svg(&target)
     }
