@@ -1028,6 +1028,7 @@ impl AppView {
                 let targets = targets.clone();
                 move |s: &mut AppView, value: Option<String>, cx| {
                     let colour = value.unwrap_or_else(|| "#1a1a1a".into());
+                    s.remember_picked("text", Some(&colour));
                     s.patch_text_style(&targets, cx, move |style| {
                         style.color = colour.clone();
                     });
@@ -1869,7 +1870,7 @@ impl AppView {
                 {
                     let targets = targets.clone();
                     move |s: &mut AppView, value: Option<String>, cx| {
-                        s.remember_picked_fill(value.as_deref());
+                        s.remember_picked("fill", value.as_deref());
                         s.patch_style(&targets, cx, move |style| {
                             style.fill = value.clone();
                             style.references.fill = None;
@@ -1910,6 +1911,7 @@ impl AppView {
             {
                 let targets = targets.clone();
                 move |s: &mut AppView, value: Option<String>, cx| {
+                    s.remember_picked("stroke", value.as_deref());
                     s.patch_style(&targets, cx, move |style| {
                         style.stroke.color = value.clone();
                         style.references.stroke = None;
