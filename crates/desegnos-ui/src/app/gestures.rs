@@ -7,6 +7,8 @@ use desegnos_core::{
 const SHAPE_FILL: &str = "#d9d9d9";
 const BORDER_COLOUR: &str = "#d2d2d2";
 const TEXT_COLOUR: &str = "#1a1a1a";
+/// New text and lines take this on a dark page so they stay readable, as in the reference.
+pub(super) const DARK_TEXT_COLOUR: &str = "#f2f2f2";
 
 impl AppView {
     /// The fill a new shape starts with: the last one picked in Properties, like a paint
@@ -322,19 +324,16 @@ impl AppView {
                 rect.height = 0.;
             }
             let target = self.boundary_at(x, y);
+            let page = target
+                .as_ref()
+                .and_then(|(page, _)| self.session.project().page(*page).ok());
             let mut element = empty_element(kind.clone(), rect);
             element.rotation = rotation;
             if kind == ElementKind::Text {
-                let output = target
-                    .as_ref()
-                    .and_then(|(page, _)| self.session.project().page(*page).ok())
-                    .map(|p| p.output)
-                    .unwrap_or_default();
+                let output = page.map(|p| p.output).unwrap_or_default();
                 element.style.text_style.size = new_text_size(output);
             } else if matches!(kind, ElementKind::Box | ElementKind::Ellipse) {
-                let background = target
-                    .as_ref()
-                    .and_then(|(page, _)| self.session.project().page(*page).ok())
+                let background = page
                     .map(|page| page.background.clone())
                     .unwrap_or_else(|| "#ffffff".into());
                 element.style.fill = self.shape_fill(&background);
@@ -344,6 +343,13 @@ impl AppView {
             } else if kind == ElementKind::Line {
                 element.style.stroke.color = Some(TEXT_COLOUR.into());
                 element.style.stroke.width = 2.;
+            }
+            // On a dark page new layers start with light text and lines, as in the reference.
+            if page.is_some_and(|page| page.color_scheme() == "dark") {
+                element.style.text_style.color = DARK_TEXT_COLOUR.into();
+                if element.style.stroke.color.as_deref() == Some(TEXT_COLOUR) {
+                    element.style.stroke.color = Some(DARK_TEXT_COLOUR.into());
+                }
             }
             let id = element.id;
             if let Some((page, size)) = target {
