@@ -215,11 +215,12 @@ impl AppView {
                 )
                 .tooltip(crate::ui::tip(format!("Close {name}")))
                 .on_click(cx.listener(move |s, _, _, cx| {
+                    // Closing hides the section; it must not also collapse it, or the next
+                    // open would show only its header.
                     if s.panel == Some(key) {
                         s.panel = None;
                     }
-                    s.dock_layout.set_open(key, false);
-                    s.save_dock(cx);
+                    cx.notify();
                 })),
             );
         }
