@@ -245,8 +245,8 @@ pub(super) fn resized_layer(hit: &Hit, rect: Rect, all_sizes: bool) -> ElementPa
 }
 
 impl AppView {
-    /// A draw gesture's press and pointer points, in world space and snapped to the grid unless
-    /// Alt is held, as the reference tool's drawing does.
+    /// A draw gesture's press and pointer points, in world space and snapped to the grid, as the
+    /// reference tool's drawing does; only an element draw leaves Alt unsnapped.
     fn draw_points(&self, drag: &Drag) -> ((f64, f64), (f64, f64)) {
         let [x, y, z] = drag.camera;
         let start = (
@@ -254,7 +254,14 @@ impl AppView {
             (f64::from(drag.start.y) - y) / z,
         );
         let end = (start.0 + drag.dx / z, start.1 + drag.dy / z);
-        if drag.modifiers.alt {
+        // Alt makes elements centre on the press point, which snapped points would fight; a
+        // boundary keeps the grid and takes its centre from the snapped press point instead.
+        if drag.modifiers.alt
+            && matches!(
+                drag.item,
+                Some(DragItem::Draw("rectangle" | "text" | "ellipse" | "line"))
+            )
+        {
             return (start, end);
         }
         let size = self.boundary_at(start.0, start.1).map(|(_, size)| size.id);
