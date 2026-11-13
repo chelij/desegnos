@@ -1,5 +1,5 @@
 use super::*;
-use gpui_component::select::{Select, SelectEvent};
+use gpui_component::select::SelectEvent;
 
 impl AppView {
     pub(super) fn ai_models(
@@ -38,7 +38,11 @@ impl AppView {
             })
             .detach();
         }
-        content = content.child(Select::new(&state).placeholder("Choose a model").w_full());
+        content = content.child(
+            crate::ui::props_select(&state, None, cx)
+                .placeholder("Choose a model")
+                .w_full(),
+        );
         let info = catalogue
             .as_array()
             .and_then(|all| all.iter().find(|m| m["id"] == selected))
@@ -89,7 +93,7 @@ impl AppView {
                 } else {
                     None
                 };
-                content = content.child(self.fields.input(
+                content = content.child(self.fields.surface_input(
                     key,
                     label,
                     value.map(|n| n.to_string()).unwrap_or_default(),
