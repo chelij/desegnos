@@ -32,8 +32,6 @@ pub const TEXT_SM: f32 = 12.;
 pub const TEXT_MD: f32 = 13.;
 pub const TEXT_LG: f32 = 15.;
 
-/// `--leading-normal`: the body line height the React CSS inherits.
-pub const LEADING_NORMAL: f32 = 1.45;
 
 pub const WEIGHT_REGULAR: FontWeight = FontWeight::NORMAL;
 pub const WEIGHT_MEDIUM: FontWeight = FontWeight::MEDIUM;
