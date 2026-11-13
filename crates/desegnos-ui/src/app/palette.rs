@@ -6,6 +6,8 @@ use gpui_component::input::{Input, InputEvent};
 const RECENT_LIMIT: usize = 6;
 const MAX_ROWS: usize = 80;
 
+gpui::actions!(desegnos, [PaletteFirst, PaletteLast]);
+
 #[derive(Clone)]
 enum PaletteRun {
     Action { action: String, key: String },
@@ -197,6 +199,16 @@ impl AppView {
         self.palette_active = Some(results[runnable[next]].id.clone());
         cx.notify();
     }
+    /// The search field handles Home and End itself and stops the keystroke before the
+    /// palette's key listener sees it, so bind them to palette actions here: these bindings are
+    /// added after the field's own, and only under the palette's key context, so they win there
+    /// and leave Home and End alone in every other text field.
+    pub(super) fn bind_palette_edges(cx: &mut App) {
+        cx.bind_keys([
+            KeyBinding::new("home", PaletteFirst, Some("Palette > Input")),
+            KeyBinding::new("end", PaletteLast, Some("Palette > Input")),
+        ]);
+    }
     pub(super) fn palette_edge(&mut self, first: bool, cx: &mut Context<Self>) {
         let results = self.palette_results(cx);
         let runnable = results
@@ -366,8 +378,12 @@ impl AppView {
             .inset_0()
             // The palette renders outside the editor root that carries the key listener, so
             // keys typed into the search input only bubble to this overlay: send them to the
-            // same handler so Enter runs the highlighted command and the arrows move it.
+            // same handler so Enter runs the highlighted command and the arrows move it. Home
+            // and End arrive as palette actions instead, bound in `bind_palette_edges`.
+            .key_context("Palette")
             .on_key_down(cx.listener(Self::key))
+            .on_action(cx.listener(|view, _: &PaletteFirst, _, cx| view.palette_edge(true, cx)))
+            .on_action(cx.listener(|view, _: &PaletteLast, _, cx| view.palette_edge(false, cx)))
             .flex()
             .justify_center()
             .items_start()
