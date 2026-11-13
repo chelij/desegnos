@@ -14,7 +14,7 @@ impl AppView {
     /// The fill a new shape starts with: the last one picked in Properties, like a paint
     /// program, unless it matches the boundary it is drawn into and would hide the shape.
     fn shape_fill(&self, background: &str) -> Option<String> {
-        let Some(picked) = self.picked_fill() else {
+        let Some(picked) = self.picked("fill") else {
             return Some(SHAPE_FILL.to_owned());
         };
         match picked {
@@ -332,16 +332,24 @@ impl AppView {
             if kind == ElementKind::Text {
                 let output = page.map(|p| p.output).unwrap_or_default();
                 element.style.text_style.size = new_text_size(output);
+                if let Some(colour) = self.picked("text").flatten() {
+                    element.style.text_style.color = colour;
+                }
             } else if matches!(kind, ElementKind::Box | ElementKind::Ellipse) {
                 let background = page
                     .map(|page| page.background.clone())
                     .unwrap_or_else(|| "#ffffff".into());
                 element.style.fill = self.shape_fill(&background);
-                // A box is outlined; an ellipse starts with no border, as in the reference.
-                element.style.stroke.color = Some(BORDER_COLOUR.into());
+                // A box is outlined; an ellipse starts with no border, as in the reference. A
+                // stroke picked in Properties wins, as it does for a line.
+                element.style.stroke.color = self
+                    .picked("stroke")
+                    .unwrap_or_else(|| Some(BORDER_COLOUR.into()));
                 element.style.stroke.width = if kind == ElementKind::Box { 1. } else { 0. };
             } else if kind == ElementKind::Line {
-                element.style.stroke.color = Some(TEXT_COLOUR.into());
+                element.style.stroke.color = self
+                    .picked("stroke")
+                    .unwrap_or_else(|| Some(TEXT_COLOUR.into()));
                 element.style.stroke.width = 2.;
             }
             // On a dark page new layers start with light text and lines, as in the reference.

@@ -70,6 +70,10 @@ impl AppView {
         {
             element.style.text_style.color = super::gestures::DARK_TEXT_COLOUR.into();
         }
+        // A text colour picked in Properties wins over the page default.
+        if let Some(colour) = self.picked("text").flatten() {
+            element.style.text_style.color = colour;
+        }
         // The core measures Hug text after the insert, so the box hugs what was typed.
         element.style.sizing.width = if draft.hugs {
             desegnos_core::SizingMode::Fit
