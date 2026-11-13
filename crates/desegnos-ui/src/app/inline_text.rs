@@ -1,5 +1,21 @@
 use super::*;
-use gpui_component::input::{Input, InputEvent};
+use gpui_component::input::{Input, InputEvent, InputState};
+
+/// Ctrl/Cmd+Enter commits, so the line break the key typed comes back out of the text first.
+fn drop_entered_newline(input: &Entity<InputState>, window: &mut Window, cx: &mut App) {
+    let (value, cursor) = {
+        let state = input.read(cx);
+        (state.value(), state.cursor())
+    };
+    let (Some(before), Some(after)) = (value.get(..cursor), value.get(cursor..)) else {
+        return;
+    };
+    let Some(before) = before.strip_suffix('\n') else {
+        return;
+    };
+    let text = format!("{before}{after}");
+    input.update(cx, |input, cx| input.set_value(text, window, cx));
+}
 
 impl AppView {
     /// A Text-tool press starts a draft where it landed: the layer only exists once committed.
@@ -123,7 +139,16 @@ impl AppView {
                 }
                 match event {
                     InputEvent::Change => cx.notify(),
-                    InputEvent::PressEnter { .. } => {
+                    InputEvent::PressEnter { secondary: true } => {
+                        // Ctrl/Cmd+Enter commits the typing, as the reference does, instead of
+                        // typing a new line; the key must not reach the Preview shortcut.
+                        drop_entered_newline(input, window, cx);
+                        s.commit_text_draft(cx);
+                        cx.stop_propagation();
+                        window.focus(&s.focus);
+                        cx.notify();
+                    }
+                    InputEvent::PressEnter { secondary: false } => {
                         // Enter types a new line, as in the reference; the canvas must not read it
                         // as a shortcut.
                         cx.stop_propagation();
@@ -250,7 +275,16 @@ impl AppView {
                     return;
                 }
                 match event {
-                    InputEvent::PressEnter { .. } => {
+                    InputEvent::PressEnter { secondary: true } => {
+                        // Ctrl/Cmd+Enter commits the edit, as the reference does, instead of
+                        // typing a new line; the canvas must not read it as the Preview shortcut.
+                        drop_entered_newline(input, window, cx);
+                        s.commit_inline_text(cx);
+                        cx.stop_propagation();
+                        window.focus(&s.focus);
+                        cx.notify();
+                    }
+                    InputEvent::PressEnter { secondary: false } => {
                         // Enter types a new line; the canvas must not read it as a shortcut and
                         // reopen the edit over the text being typed.
                         cx.stop_propagation();
