@@ -59,7 +59,7 @@ impl AppView {
             .and_then(Value::as_str)
             .unwrap_or("box");
         if matches!(kind, "link" | "video" | "audio" | "embed") {
-            content = content.child(self.fields.input(
+            content = content.child(self.fields.surface_input(
                 "insert-url",
                 "Address",
                 "",
@@ -70,7 +70,7 @@ impl AppView {
         }
         if kind == "code" {
             content = content
-                .child(self.fields.input(
+                .child(self.fields.surface_input(
                     "insert-language",
                     "Language",
                     "javascript",
@@ -78,7 +78,7 @@ impl AppView {
                     window,
                     cx,
                 ))
-                .child(self.fields.input(
+                .child(self.fields.surface_input(
                     "insert-source",
                     "Code",
                     "",
