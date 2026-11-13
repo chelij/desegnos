@@ -744,8 +744,8 @@ impl AppView {
             (
                 (rect.x * scale + origin_x) as f32,
                 (rect.y * scale + origin_y) as f32,
-                (rect.width * scale).max(1.) as f32,
-                (rect.height * scale).max(1.) as f32,
+                (rect.width * scale) as f32,
+                (rect.height * scale) as f32,
             )
         };
         let left =
@@ -778,10 +778,10 @@ impl AppView {
                         .absolute()
                         .left(px(x))
                         .top(px(y))
-                        .w(px(width))
-                        .h(px(height))
+                        .w(px(width.max(1.5)))
+                        .h(px(height.max(1.5)))
                         .bg(t.minimap_page)
-                        .border_1()
+                        .border(px(0.75))
                         .border_color(t.border),
                 );
             }
@@ -793,8 +793,8 @@ impl AppView {
                     .absolute()
                     .left(px(x))
                     .top(px(y))
-                    .w(px(width))
-                    .h(px(height))
+                    .w(px(width.max(1.)))
+                    .h(px(height.max(1.)))
                     .bg(t.minimap_reference),
             );
         }
@@ -809,7 +809,7 @@ impl AppView {
                     .h(px(height.max(2.)))
                     .rounded(px(1.))
                     .bg(t.accent_mix_14)
-                    .border_1()
+                    .border(px(1.25))
                     .border_color(t.accent),
             )
             .on_mouse_down(
