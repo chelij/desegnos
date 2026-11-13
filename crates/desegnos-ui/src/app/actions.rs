@@ -216,14 +216,26 @@ impl AppView {
                 self.preview(window, cx);
             } else if let Some(id) = self.cancellable_generation() {
                 self.invoke("cancel_generation", json!({"jobId":id}), cx);
-            } else {
+            } else if self.drag.is_some() {
                 self.drag = None;
+                self.refresh();
+            } else if self.selected.is_some()
+                || !self.additional.is_empty()
+                || !self.selected_items.is_empty()
+                || self.reference.is_some()
+                || self.pointer.is_some()
+            {
+                // React clears the layer selection first and leaves its page focused, so
+                // Properties shows the page; a second Escape then clears that too.
+                self.boundary = self.selected.map(|(page, _, size)| (page, size));
                 self.selected = None;
-                self.reference = None;
-                self.pointer = None;
-                self.boundary = None;
                 self.additional.clear();
                 self.selected_items.clear();
+                self.reference = None;
+                self.pointer = None;
+                self.refresh();
+            } else {
+                self.boundary = None;
                 self.refresh();
             }
             window.focus(&self.focus);
