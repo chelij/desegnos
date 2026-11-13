@@ -3,7 +3,8 @@ use gpui_component::input::InputEvent;
 // `ToastRow` in React: a toast shows for 4 s, fades in over `--duration-base` and, once its time
 // is up, fades out before it is dropped (`toast-in` and `.leaving` in `src/notice.css`).
 const TOAST_LIFETIME: Duration = Duration::from_secs(4);
-const TOAST_FADE_IN: Duration = Duration::from_millis(160);
+// `--duration-base`, shared by `toast-in` and the banners' `notice-in`.
+const FADE_IN: Duration = Duration::from_millis(160);
 const TOAST_FADE_OUT: Duration = Duration::from_millis(200);
 
 /// `--ease-standard`, `cubic-bezier(0.2, 0, 0, 1)`: a sharp ease-out, which a cubic matches to
@@ -817,7 +818,16 @@ impl AppView {
                 }
             }));
         if !toast {
-            return card.into_any_element();
+            // A banner arrives on `notice-in`: it fades in over `--duration-base` and stays put,
+            // unlike the toast's fade-and-slide. A separate id keeps its fade apart from the
+            // toast's, and a new top notice gets a new id, so each one animates in.
+            return card
+                .with_animation(
+                    SharedString::from(format!("notice-enter-{id}")),
+                    Animation::new(FADE_IN).with_easing(ease_standard),
+                    |element, delta| element.opacity(delta),
+                )
+                .into_any_element();
         }
         // A toast arrives on `toast-in`, sliding up 6px as it fades in, and leaves sliding down
         // 4px as it fades out. The second run gets its own id so it starts from full opacity
@@ -825,7 +835,7 @@ impl AppView {
         match notice.leaving {
             None => card.with_animation(
                 SharedString::from(format!("notice-in-{id}")),
-                Animation::new(TOAST_FADE_IN).with_easing(ease_standard),
+                Animation::new(FADE_IN).with_easing(ease_standard),
                 |element, delta| element.opacity(delta).top(px(6. * (1. - delta))),
             ),
             Some(_) => card.with_animation(
