@@ -993,12 +993,8 @@ impl AppView {
                         .flex()
                         .flex_col()
                         .child(
-                            div()
-                                .mb(px(crate::theme::SPACE_2))
-                                .text_size(px(crate::theme::TEXT_XS))
-                                .font_weight(crate::theme::WEIGHT_SEMIBOLD)
-                                .text_color(t.muted)
-                                .child(group.to_owned()),
+                            crate::ui::section_label(group.to_uppercase(), cx)
+                                .mb(px(crate::theme::SPACE_2)),
                         );
                     for binding in items {
                         section = section.child(
