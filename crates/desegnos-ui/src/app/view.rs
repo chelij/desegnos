@@ -1,5 +1,4 @@
 use super::*;
-use gpui_component::slider::{Slider, SliderEvent, SliderState};
 
 const MINIMAP_WIDTH: f64 = 180.;
 const MINIMAP_HEIGHT: f64 = 120.;
@@ -23,6 +22,27 @@ fn zoom_from_slider(value: f64) -> f64 {
 fn slider_from_zoom(zoom: f64) -> f32 {
     let bounded = zoom.clamp(MIN_ZOOM, MAX_ZOOM);
     (1000. * (bounded / MIN_ZOOM).ln() / (MAX_ZOOM / MIN_ZOOM).ln()).round() as f32
+}
+
+/// The status bar's zoom rail keeps React's 84px range and 16px thumb, sized in pixels so the
+/// component library's 12px rem cannot shrink the thumb.
+const ZOOM_RAIL_WIDTH: f32 = 84.;
+const ZOOM_RAIL_HEIGHT: f32 = 20.;
+const ZOOM_TRACK_HEIGHT: f32 = 4.5;
+const ZOOM_THUMB: f32 = 16.;
+
+/// React's range keeps its thumb inside the rail, so its centre runs from half a thumb in.
+fn zoom_rail_fraction(position: Point<Pixels>, bounds: Bounds<Pixels>) -> f32 {
+    let travel = (f32::from(bounds.size.width) - ZOOM_THUMB).max(1.);
+    ((f32::from(position.x - bounds.left()) - ZOOM_THUMB / 2.) / travel).clamp(0., 1.)
+}
+
+/// Dragging the zoom rail; it has no drag preview of its own.
+struct ZoomDrag;
+impl Render for ZoomDrag {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        Empty
+    }
 }
 
 fn union(rects: impl IntoIterator<Item = Rect>) -> Option<Rect> {
@@ -405,7 +425,7 @@ impl AppView {
         crate::ui::chip(id, label, tone, cx)
     }
 
-    pub(super) fn render_status(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+    pub(super) fn render_status(&mut self, cx: &mut Context<Self>) -> Div {
         let t = crate::theme::tokens(cx);
         let zoom = self.camera[2];
         let count = self.selection_count();
@@ -474,30 +494,89 @@ impl AppView {
                 .on_click(cx.listener(|s, _, _, cx| s.select_next_clash(cx)));
             actions = actions.child(chip);
         }
-        let slider = match &self.zoom_slider {
-            Some(state) => state.clone(),
-            None => {
-                let state = cx.new(|_| {
-                    SliderState::new()
-                        .min(0.)
-                        .max(1000.)
-                        .step(1.)
-                        .default_value(slider_from_zoom(zoom))
-                });
-                cx.subscribe_in(&state, window, |s, _, event: &SliderEvent, window, cx| {
-                    let SliderEvent::Change(value) = event;
-                    s.zoom_to(zoom_from_slider(f64::from(value.start())), window);
-                    cx.notify();
+        let zoom_rail = {
+            let fraction = slider_from_zoom(zoom) / 1000.;
+            let travel = fraction * (ZOOM_RAIL_WIDTH - ZOOM_THUMB);
+            let rail_bounds = Rc::new(Cell::new(Bounds::default()));
+            div()
+                .id("status-zoom-rail")
+                .relative()
+                .flex_none()
+                .w(px(ZOOM_RAIL_WIDTH))
+                .h(px(ZOOM_RAIL_HEIGHT))
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener({
+                        let rail_bounds = rail_bounds.clone();
+                        move |s, e: &MouseDownEvent, window, cx| {
+                            let bounds = rail_bounds.get();
+                            let x = f32::from(e.position.x - bounds.left());
+                            // Pressing the thumb keeps its value; pressing the rail jumps there.
+                            if (x - (travel + ZOOM_THUMB / 2.)).abs() > ZOOM_THUMB / 2. {
+                                let fraction = zoom_rail_fraction(e.position, bounds);
+                                s.zoom_to(zoom_from_slider(f64::from(fraction) * 1000.), window);
+                                cx.notify();
+                            }
+                        }
+                    }),
+                )
+                .on_drag(ZoomDrag, |_, _, _, cx| {
+                    cx.stop_propagation();
+                    cx.new(|_| ZoomDrag)
                 })
-                .detach();
-                self.zoom_slider = Some(state.clone());
-                state
-            }
+                .on_drag_move::<ZoomDrag>(cx.listener(
+                    |s, e: &DragMoveEvent<ZoomDrag>, window, cx| {
+                        let fraction = zoom_rail_fraction(e.event.position, e.bounds);
+                        s.zoom_to(zoom_from_slider(f64::from(fraction) * 1000.), window);
+                        cx.notify();
+                    },
+                ))
+                .child(
+                    gpui::canvas(
+                        {
+                            let bounds = rail_bounds;
+                            move |painted: Bounds<Pixels>, _, _| bounds.set(painted)
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full(),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .top(px((ZOOM_RAIL_HEIGHT - ZOOM_TRACK_HEIGHT) / 2.))
+                        .left_0()
+                        .w_full()
+                        .h(px(ZOOM_TRACK_HEIGHT))
+                        .rounded_full()
+                        .bg(Hsla::from(t.accent).opacity(0.2)),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .top(px((ZOOM_RAIL_HEIGHT - ZOOM_TRACK_HEIGHT) / 2.))
+                        .left_0()
+                        .w(px(travel + ZOOM_THUMB / 2.))
+                        .h(px(ZOOM_TRACK_HEIGHT))
+                        .rounded_full()
+                        .bg(t.accent),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .top(px((ZOOM_RAIL_HEIGHT - ZOOM_THUMB) / 2.))
+                        .left(px(travel))
+                        .size(px(ZOOM_THUMB))
+                        .rounded_full()
+                        .border_1()
+                        .border_color(t.border)
+                        .bg(rgb(0xffffff)),
+                )
         };
-        let shown = slider_from_zoom(zoom);
-        if slider.read(cx).value().start() != shown {
-            slider.update(cx, |state, cx| state.set_value(shown, window, cx));
-        }
         let zoom_group = div()
             .flex()
             .items_center()
@@ -520,13 +599,7 @@ impl AppView {
                     super::actions::shortcut_label("fitAll")
                 ))),
             )
-            .child(
-                Slider::new(&slider)
-                    .horizontal()
-                    .w(px(84.))
-                    .bg(t.accent)
-                    .text_color(rgb(0xffffff)),
-            )
+            .child(zoom_rail)
             .child(
                 self.status_button(
                     "status-zoom",
