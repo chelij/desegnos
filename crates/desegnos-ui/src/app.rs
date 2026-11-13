@@ -1463,16 +1463,17 @@ impl Render for AppView {
                         .border_1()
                         .border_color(chrome_color(0xe6e6e6, cx)),
                 );
-                // React's selected ring rides an outline 2px outside the page, in screen
-                // pixels, so the accent never covers page content.
+                // React's selected ring is a 1px outline offset 2px outside the page, in
+                // screen pixels, so the accent never covers page content. A border paints
+                // inside its box, so the box spans offset plus width: 3px to 2px outside.
                 if selected {
                     canvas = canvas.child(
                         div()
                             .absolute()
-                            .left(px(left - 2.))
-                            .top(px(top - 2.))
-                            .w(px(w + 4.))
-                            .h(px(h + 4.))
+                            .left(px(left - 3.))
+                            .top(px(top - 3.))
+                            .w(px(w + 6.))
+                            .h(px(h + 6.))
                             .border_1()
                             .border_color(rgb(0x0d99ff)),
                     );
