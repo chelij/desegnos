@@ -99,7 +99,7 @@ const skipped = [];
 // Layout constants mirrored from crates/desegnos-ui/src/theme.rs and app/start.rs, so a restyled
 // dock does not move these clicks. Only the app window's own chrome is described here.
 const APP_BAR = 44;
-const SPACE = {2: 4, 4: 8, 5: 12, 6: 16, 8: 32, 9: 48};
+const SPACE = {2: 4, 3: 6, 4: 8, 5: 12, 6: 16, 8: 32, 9: 48};
 const START_RAIL = 196;
 const HOME_PAD = SPACE[9];
 const TILE_GAP = SPACE[6];
@@ -108,7 +108,9 @@ const TILE_W = (WINDOW.width - START_RAIL - HOME_PAD * 2 - TILE_GAP * (TILE_COLU
 const TILE_PREVIEW = Math.round(TILE_W * 5 / 8);
 const HOME_HEADING_LINE = 24;
 const TILE_TOP = APP_BAR + SPACE[8] + HOME_HEADING_LINE + SPACE[5];
-const TILE_LABEL_CENTRE = TILE_TOP + TILE_PREVIEW + 18;
+// The tile label bar: 6px padding either side, a 13px/1.45 line, and the 1px top border.
+const TILE_LABEL = SPACE[3] * 2 + Math.round(13 * 1.45) + 1;
+const TILE_LABEL_CENTRE = TILE_TOP + TILE_PREVIEW + TILE_LABEL / 2;
 const tileCentre = index => START_RAIL + HOME_PAD + index * (TILE_W + TILE_GAP) + TILE_W / 2;
 // The command palette is centred at the top; its first result row sits under the search field.
 const PALETTE_ROW = {x: 690, y: 100, step: 29};
