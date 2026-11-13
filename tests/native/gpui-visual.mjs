@@ -410,10 +410,10 @@ try {
     await delay(200);
     await drag(SECOND_RECT);
     await delay(900);
+    // The React state undoes this probe rectangle before its shot.
+    await key('Z', ['Control']);
+    await delay(500);
   });
-  // The React state undoes this probe rectangle before the next step.
-  await key('Z', ['Control']);
-  await delay(500);
 
   await step('17-Select-both-layers-group-and-ungroup-them.png', async () => {
     await type('v');
