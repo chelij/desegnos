@@ -61,6 +61,9 @@ impl AppView {
                 .map(|p| p.output)
                 .unwrap_or_default(),
         );
+        if let Some(colour) = self.picked("text").flatten() {
+            element.style.text_style.color = colour;
+        }
         // The core measures Hug text after the insert, so the box hugs what was typed.
         element.style.sizing.width = if draft.hugs {
             desegnos_core::SizingMode::Fit

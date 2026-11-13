@@ -63,15 +63,16 @@ impl AppView {
         self.cache.insert("property-colours".into(), colours);
     }
 
-    /// The fill last picked in Properties; new shapes start with it, like a paint program.
-    pub(super) fn remember_picked_fill(&mut self, value: Option<&str>) {
-        self.cache.insert("picked-fill".into(), json!(value));
+    /// The fill, stroke or text colour last picked in Properties; new layers start with it,
+    /// like a paint program.
+    pub(super) fn remember_picked(&mut self, kind: &str, value: Option<&str>) {
+        self.cache.insert(format!("picked-{kind}"), json!(value));
     }
 
-    /// `None` before the first pick, `Some(None)` when the pick cleared the fill.
-    pub(super) fn picked_fill(&self) -> Option<Option<String>> {
+    /// `None` before the first pick, `Some(None)` when the pick cleared the colour.
+    pub(super) fn picked(&self, kind: &str) -> Option<Option<String>> {
         self.cache
-            .get("picked-fill")
+            .get(&format!("picked-{kind}"))
             .map(|value| value.as_str().map(str::to_owned))
     }
 
