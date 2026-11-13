@@ -264,6 +264,9 @@ pub struct AppView {
     pending: Vec<Pending>,
     workspace: Value,
     cache: BTreeMap<String, Value>,
+    /// The export folder chosen for each project, by project id, from the app settings;
+    /// a project without one exports to Documents/Desegnos.
+    export_folders: BTreeMap<String, String>,
     home: bool,
     panel: Option<&'static str>,
     /// The Menu button's painted bounds, so its dropdown lands under it.
@@ -315,8 +318,9 @@ pub struct AppView {
     /// The canvas dot grid's bitmap, rebuilt only when its size, step or colour changes.
     grid_image: Rc<RefCell<Option<grid::GridImage>>>,
 }
-/// The export panel opens with Documents/Desegnos filled in, as the Tauri app did, so the
-/// first export needs no folder choice. Without a configured Documents directory it falls back to ~/Documents.
+/// The export panel fills in Documents/Desegnos for a project with no remembered folder, as the
+/// Tauri app did, so the first export needs no folder choice. Without a configured Documents
+/// directory it falls back to ~/Documents.
 fn default_export_path() -> Option<String> {
     dirs::document_dir()
         .or_else(|| dirs::home_dir().map(|home| home.join("Documents")))
@@ -391,9 +395,8 @@ impl AppView {
             backend,
             pending: vec![],
             workspace: json!({}),
-            cache: default_export_path()
-                .map(|path| BTreeMap::from([("export-path".to_owned(), json!(path))]))
-                .unwrap_or_default(),
+            cache: BTreeMap::new(),
+            export_folders: BTreeMap::new(),
             home: true,
             panel: None,
             menu_bounds: Rc::new(Cell::new(Bounds::default())),

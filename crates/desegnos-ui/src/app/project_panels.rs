@@ -572,6 +572,39 @@ impl AppView {
         content
     }
 
+    /// The export folder for the current project: the one chosen for it, or the
+    /// Documents/Desegnos default when it has none, as React's `desegnos.export-folders`.
+    pub(super) fn export_destination(&self) -> String {
+        self.export_folders
+            .get(&self.session.project().id.to_string())
+            .cloned()
+            .or_else(default_export_path)
+            .unwrap_or_default()
+    }
+
+    /// Keep the chosen folder for the current project and save it with the app settings.
+    pub(super) fn remember_export_folder(&mut self, path: String, cx: &mut Context<Self>) {
+        self.export_folders.insert(self.session.project().id.to_string(), path);
+        self.invoke(
+            "set_export_folders",
+            json!({"value":self.export_folders}),
+            cx,
+        );
+        cx.notify();
+    }
+
+    /// The host settings keep one export folder per project, as React keeps them in its
+    /// `desegnos.export-folders` preference.
+    pub(super) fn load_export_folders(&mut self, value: &Value) {
+        let Some(folders) = value.get("exportFolders").and_then(Value::as_object) else {
+            return;
+        };
+        self.export_folders = folders
+            .iter()
+            .filter_map(|(id, path)| Some((id.clone(), path.as_str()?.to_owned())))
+            .collect();
+    }
+
     /// The inline export panel: which boundaries ship, as what, and where.
     pub(super) fn export_panel(
         &mut self,
@@ -593,12 +626,7 @@ impl AppView {
                 matches!(p.command.as_str(), "prepare_export" | "start_export")
                     && p.args["preview"] != true
             });
-        let destination = self
-            .cache
-            .get("export-path")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
+        let destination = self.export_destination();
         let t = crate::theme::tokens(cx);
         let mut rows = div().flex().flex_col().gap(px(2.)).w_full();
         for page in &project.pages {
@@ -942,11 +970,7 @@ impl AppView {
                 start.on_click(cx.listener(|s, _, _, cx| {
                     s.cache.remove("export");
                     s.modal = None;
-                    if s.cache
-                        .get("export-path")
-                        .and_then(Value::as_str)
-                        .is_none_or(str::is_empty)
-                    {
+                    if s.export_destination().is_empty() {
                         s.invoke("pick_export_destination", json!({}), cx);
                     } else {
                         s.prepare_export(cx);
@@ -1007,11 +1031,7 @@ impl AppView {
     fn commit_export_folder(&mut self, cx: &mut Context<Self>) {
         let typed = self.fields.value("export-folder", cx);
         let value = typed.trim();
-        let current = self
-            .cache
-            .get("export-path")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
+        let current = self.export_destination();
         if value.is_empty() || value == current {
             return;
         }
@@ -1021,11 +1041,8 @@ impl AppView {
             return;
         }
         let trimmed = value.trim_end_matches(['/', '\\']);
-        self.cache.insert(
-            "export-path".into(),
-            json!(if trimmed.is_empty() { value } else { trimmed }),
-        );
-        cx.notify();
+        let folder = if trimmed.is_empty() { value } else { trimmed };
+        self.remember_export_folder(folder.to_owned(), cx);
     }
 
     fn send_export(&mut self, cx: &mut Context<Self>) {

@@ -655,7 +655,7 @@ impl AppView {
         if name == "pick_export_destination"
             && let Some(path) = value.get("path").and_then(Value::as_str)
         {
-            self.cache.insert("export-path".into(), json!(path));
+            self.remember_export_folder(path.to_owned(), cx);
         }
         if name == "save_ai_settings" {
             for key in ["ai-dirty", "ai-image-draft", "ai-reasoning-value"] {
@@ -768,6 +768,7 @@ impl AppView {
         if name == "get_app_settings" {
             self.load_recent_commands(&value);
             self.load_paste_default(&value);
+            self.load_export_folders(&value);
         }
         if matches!(
             name,
@@ -877,6 +878,9 @@ impl AppView {
                 self.fields.reset_prefix("rule-input-");
                 self.fields.reset_prefix("style-edit-");
                 self.fields.reset_prefix("property");
+                // The export folder is per project, so the field takes the new project's.
+                self.fields.reset("export-folder");
+                self.cache.remove("export-folder-watch");
                 self.property_fields.clear();
                 for prefix in [
                     "canvas-text:",
