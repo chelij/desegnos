@@ -817,6 +817,15 @@ impl AppView {
                     cx.notify();
                 }
             }));
+        // `prefers-reduced-motion: reduce` drops both fades: a banner arrives without one and a
+        // toast appears and goes at once, saying nothing about the slide it would have made.
+        if crate::platform::prefers_reduced_motion() {
+            return if toast && notice.leaving.is_some() {
+                div().into_any_element()
+            } else {
+                card.into_any_element()
+            };
+        }
         if !toast {
             // A banner arrives on `notice-in`: it fades in over `--duration-base` and stays put,
             // unlike the toast's fade-and-slide. A separate id keeps its fade apart from the
