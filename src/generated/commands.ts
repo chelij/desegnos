@@ -52,6 +52,7 @@ export type CommandName =
   | 'set_editor_layout'
   | 'set_recent_commands'
   | 'set_paste_mode'
+  | 'set_export_folders'
   | 'pick_project_location'
   | 'set_project_location'
   | 'forget_recent_project'
