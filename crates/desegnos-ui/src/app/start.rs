@@ -150,9 +150,9 @@ impl AppView {
                     .border_t_1()
                     .border_color(t.border_soft)
                     .text_size(px(theme::TEXT_MD))
-                    // `.start-tile-name` is `13px/1.45`; GPUI's default line height is
-                    // golden-ratio based and made the bar taller than React's.
-                    .line_height(px(theme::TEXT_MD * theme::LEADING_NORMAL))
+                    // The name sits in a button, whose line height React leaves at the font's
+                    // own: one 13 px line.
+                    .line_height(px(theme::TEXT_MD))
                     .font_weight(theme::WEIGHT_SEMIBOLD)
                     .text_color(t.text)
                     .truncate()
@@ -187,7 +187,10 @@ impl AppView {
         };
         let content_width = width - rail_width - padding * 2.;
         let tile_width = ((content_width - gap * (columns as f32 - 1.)) / columns as f32).max(80.);
-        let preview_height = tile_width * 5. / 8.;
+        // React's 180x120 preview drawing sets the height: it fills the padded width at 3:2,
+        // which overrides the bed's nominal 8:5.
+        let preview_inner = tile_width - 2. - theme::SPACE_3 * 2.;
+        let preview_height = preview_inner * 2. / 3. + theme::SPACE_3 * 2.;
         let mut body = div()
             .size_full()
             .relative()

@@ -105,11 +105,11 @@ const HOME_PAD = SPACE[9];
 const TILE_GAP = SPACE[6];
 const TILE_COLUMNS = 5;
 const TILE_W = (WINDOW.width - START_RAIL - HOME_PAD * 2 - TILE_GAP * (TILE_COLUMNS - 1)) / TILE_COLUMNS;
-const TILE_PREVIEW = Math.round(TILE_W * 5 / 8);
+const TILE_PREVIEW = Math.round((TILE_W - 2 - SPACE[3] * 2) * 2 / 3 + SPACE[3] * 2);
 const HOME_HEADING_LINE = 24;
 const TILE_TOP = APP_BAR + SPACE[8] + HOME_HEADING_LINE + SPACE[5];
 // The tile label bar: 6px padding either side, a 13px/1.45 line, and the 1px top border.
-const TILE_LABEL = SPACE[3] * 2 + Math.round(13 * 1.45) + 1;
+const TILE_LABEL = SPACE[3] * 2 + 13 + 1;
 const TILE_LABEL_CENTRE = TILE_TOP + TILE_PREVIEW + TILE_LABEL / 2;
 const tileCentre = index => START_RAIL + HOME_PAD + index * (TILE_W + TILE_GAP) + TILE_W / 2;
 // The command palette is centred at the top; its first result row sits under the search field.
@@ -244,7 +244,7 @@ async function step(file, action, after) {
 }
 
 // Clear keyboard focus from a text field by clicking an empty part of the canvas.
-const clickAway = () => click(700, 700);
+const clickAway = () => click(400, 700);
 
 async function palette(query, row = 0) {
   await type('/', ['Control']);
