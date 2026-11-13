@@ -214,26 +214,23 @@ pub(super) fn resized(
     }
 }
 /// A Hug width is the text's own measurement, so the core re-measures it after every edit and a
-/// resize could never hold one. A layer the pointer makes wider keeps that width as an authored
-/// one instead, as a drawn text box does; a layer it makes narrower returns to hugging, so the
-/// text keeps its own lines instead of wrapping onto more. Height always keeps hugging its lines,
-/// and a Fill width stays filled. Every other layer keeps the sizing it had.
+/// resize could never hold one. A layer the pointer gives a different width to keeps that width
+/// as an authored one instead, as a drawn text box does, so a narrower drag saves the width it
+/// was dragged to rather than the measured text; height always keeps hugging its lines, and a
+/// Fill width stays filled. Every other layer keeps the sizing it had.
 pub(super) fn resized_layer(hit: &Hit, rect: Rect, all_sizes: bool) -> ElementPatch {
     let width = &hit.element.style.sizing.width;
-    let style = (hit.element.kind == ElementKind::Text
+    let takes_width = hit.element.kind == ElementKind::Text
         && *width != desegnos_core::SizingMode::Fill
-        && rect.width != hit.element.rect.width)
-        .then_some(if rect.width > hit.element.rect.width {
-            desegnos_core::SizingMode::Fixed
-        } else {
-            desegnos_core::SizingMode::Fit
-        })
-        .filter(|resized| *resized != *width)
-        .map(|resized| {
-            let mut style = hit.element.style.clone();
-            style.sizing.width = resized;
-            style
-        });
+        && *width != desegnos_core::SizingMode::Fixed
+        && rect.width != hit.element.rect.width;
+    let style = if takes_width {
+        let mut style = hit.element.style.clone();
+        style.sizing.width = desegnos_core::SizingMode::Fixed;
+        Some(style)
+    } else {
+        None
+    };
     ElementPatch {
         id: hit.element.id,
         rect: Some(rect),
@@ -482,24 +479,29 @@ mod tests {
         );
         assert_eq!(patch.rect, Some(wider));
         assert_eq!(patch.size_id, Some(uuid::Uuid::nil()));
-        // Narrowing a text returns it to hugging, so its lines never wrap onto more.
+        // Narrowing a text authors the width it was dragged to, so the core keeps it.
         let narrower = Rect {
             width: 60.,
             ..text.rect
         };
-        assert!(
-            resized_layer(&hit(text.clone()), narrower, false)
+        let patch = resized_layer(&hit(text.clone()), narrower, false);
+        assert_eq!(
+            patch
                 .style
-                .is_none(),
-            "hug text stays hugging when narrowed"
+                .expect("narrowing gives text the width it was dragged to")
+                .sizing
+                .width,
+            SizingMode::Fixed
         );
+        assert_eq!(patch.rect, Some(narrower));
         let mut authored = text.clone();
         authored.style.sizing.width = SizingMode::Fixed;
         let patch = resized_layer(&hit(authored.clone()), narrower, false);
-        assert_eq!(
-            patch.style.expect("narrowing gives text its hug width back").sizing.width,
-            SizingMode::Fit
+        assert!(
+            patch.style.is_none(),
+            "narrowing an authored text keeps its width, so the dragged width is saved"
         );
+        assert_eq!(patch.rect, Some(narrower));
         assert!(
             resized_layer(&hit(authored), wider, true)
                 .style
