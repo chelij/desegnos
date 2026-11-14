@@ -76,6 +76,7 @@ impl AppView {
 
     pub(super) fn prepare_export(&mut self, cx: &mut Context<Self>) {
         self.flush_properties(cx);
+        self.cache.remove("export-error");
         let destination = self.export_destination();
         let project = self.session.project();
         self.invoke("prepare_export", json!({"projectId":project.id,"revision":project.revision,"preview":false,"destination":destination}), cx);

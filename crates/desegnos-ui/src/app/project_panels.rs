@@ -863,6 +863,17 @@ impl AppView {
                     }),
                 )
             }));
+        if let Some(error) = self.cache.get("export-error").and_then(Value::as_str)
+            && !job["providerError"].is_object()
+        {
+            content = content.child(
+                div()
+                    .w_full()
+                    .text_size(px(crate::theme::TEXT_SM))
+                    .text_color(t.text)
+                    .child(error.to_owned()),
+            );
+        }
         if !job.is_null() {
             let writing = prepared && sending && !preview_busy;
             let mut headline = div().flex().items_center().gap_1().child(
@@ -1110,12 +1121,14 @@ impl AppView {
             return;
         }
         if !is_folder_path(value) {
-            self.error = Some("Enter the full path of the folder.".into());
+            self.cache
+                .insert("export-error".into(), json!("Enter the full path of the folder."));
             cx.notify();
             return;
         }
         let trimmed = value.trim_end_matches(['/', '\\']);
         let folder = if trimmed.is_empty() { value } else { trimmed };
+        self.cache.remove("export-error");
         self.remember_export_folder(folder.to_owned(), cx);
     }
 
@@ -1125,6 +1138,7 @@ impl AppView {
             return;
         };
         let id = id.to_owned();
+        self.cache.remove("export-error");
         self.invoke("start_export", json!({"jobId":id}), cx);
     }
 
