@@ -104,11 +104,6 @@ impl AppView {
             } else {
                 vec![]
             },
-            reference_copies: if matches!(item, DragItem::Reference(_)) {
-                self.reference_copies()
-            } else {
-                vec![]
-            },
             toggle: None,
             toggle_item: None,
             resize: None,

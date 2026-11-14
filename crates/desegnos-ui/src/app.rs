@@ -80,7 +80,6 @@ struct Drag {
     origins: Vec<Hit>,
     copies: Vec<Hit>,
     references: Vec<desegnos_core::ReferenceItem>,
-    reference_copies: Vec<desegnos_core::ReferenceItem>,
     toggle: Option<(Uuid, Uuid, Uuid)>,
     toggle_item: Option<CanvasItem>,
     resize: Option<(i8, i8)>,
