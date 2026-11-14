@@ -2139,7 +2139,7 @@ impl AppView {
                 && x <= bounds.x + bounds.width + edge
                 && y <= bounds.y + bounds.height + edge
             {
-                self.context_menu = Some(e.position);
+                self.open_context_menu(e.position, window);
                 cx.stop_propagation();
                 cx.notify();
                 return;
@@ -2209,18 +2209,27 @@ impl AppView {
             self.reference = None;
             self.pointer = None;
         }
-        self.context_menu = Some(e.position);
+        self.open_context_menu(e.position, window);
         cx.stop_propagation();
         cx.notify();
     }
 
-    /// The canvas context menu, with the same entries and order as the reference menu.
-    pub(super) fn render_context_menu(
-        &self,
-        window: &Window,
-        cx: &Context<Self>,
-    ) -> Option<AnyElement> {
-        let position = self.context_menu?;
+    /// Opens the context menu at a pointer position with its first enabled entry focused, as the
+    /// reference menu does.
+    fn open_context_menu(&mut self, position: Point<Pixels>, window: &mut Window) {
+        self.context_menu = Some(position);
+        self.context_search = (String::new(), None);
+        if let Some(index) = self
+            .context_entries()
+            .iter()
+            .position(|(_, enabled)| *enabled)
+        {
+            window.focus(&self.context_handles[index]);
+        }
+    }
+
+    /// Which context-menu entries are enabled, in the reference menu's order.
+    fn context_entries(&self) -> [(&'static str, bool); 11] {
         let selection = self.selection();
         let copyable = !selection.is_empty()
             || self.reference.is_some()
@@ -2232,7 +2241,7 @@ impl AppView {
             !selection.is_empty() && selection.iter().all(|hit| hit.page == selection[0].page);
         let ungroup = self.ungroup_target().is_some();
         let focused_boundary = self.boundary.is_some();
-        let items = [
+        [
             ("cut", copyable),
             ("copy", copyable),
             ("paste", true),
@@ -2244,7 +2253,88 @@ impl AppView {
             ("backward", !selection.is_empty()),
             ("renameLayer", selection.len() == 1),
             ("selectAll", true),
-        ];
+        ]
+    }
+
+    /// Arrow keys, Home/End and type-ahead move through the open context menu and Escape or Tab
+    /// closes it, as the reference menu does.
+    fn context_key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let entries = self.context_entries();
+        let enabled: Vec<usize> = entries
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, entry_enabled))| *entry_enabled)
+            .map(|(index, _)| index)
+            .collect();
+        if enabled.is_empty() {
+            return;
+        }
+        let current = enabled
+            .iter()
+            .position(|index| self.context_handles[*index].is_focused(window))
+            .unwrap_or(0);
+        let key = e.keystroke.key.as_str();
+        let next = match key {
+            "escape" | "tab" => {
+                self.context_menu = None;
+                window.focus(&self.focus);
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+            "arrowdown" => Some((current + 1) % enabled.len()),
+            "arrowup" => Some((current + enabled.len() - 1) % enabled.len()),
+            "home" => Some(0),
+            "end" => Some(enabled.len() - 1),
+            _ => None,
+        };
+        if let Some(next) = next {
+            window.focus(&self.context_handles[enabled[next]]);
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        if key.chars().count() != 1
+            || e.keystroke.modifiers.control
+            || e.keystroke.modifiers.alt
+            || e.keystroke.modifiers.platform
+        {
+            return;
+        }
+        let now = Instant::now();
+        let recent = self
+            .context_search
+            .1
+            .is_some_and(|at| now.duration_since(at).as_millis() < 700);
+        let typed = if recent {
+            format!("{}{}", self.context_search.0, key.to_lowercase())
+        } else {
+            key.to_lowercase()
+        };
+        self.context_search = (typed.clone(), Some(now));
+        let found = (1..=enabled.len())
+            .map(|step| enabled[(current + step) % enabled.len()])
+            .find(|index| {
+                let action = entries[*index].0;
+                let (label, _) = Self::action_binding(action)
+                    .unwrap_or_else(|| (action.to_owned(), String::new()));
+                label.to_lowercase().starts_with(typed.as_str())
+            });
+        if let Some(index) = found {
+            window.focus(&self.context_handles[index]);
+            cx.stop_propagation();
+            cx.notify();
+        }
+    }
+
+    /// The canvas context menu, with the same entries and order as the reference menu.
+    pub(super) fn render_context_menu(
+        &self,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        let position = self.context_menu?;
+        let items = self.context_entries();
         let row_height = 28.;
         let width = 220.;
         let height = items.len() as f64 * row_height + 10.;
@@ -2269,18 +2359,12 @@ impl AppView {
             .bg(crate::theme::tokens(cx).surface_raised)
             .shadow(crate::theme::tokens(cx).shadow_2())
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
-        for (action, enabled) in items {
-            let label = keymap()
-                .iter()
-                .find(|binding| binding["action"] == action)
-                .map(|binding| {
-                    (
-                        binding["label"].as_str().unwrap_or_default().to_owned(),
-                        binding["display"].as_str().unwrap_or_default().to_owned(),
-                    )
-                })
-                .unwrap_or_else(|| (action.to_owned(), String::new()));
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .on_key_down(cx.listener(Self::context_key));
+        for (index, (action, enabled)) in items.into_iter().enumerate() {
+            let label =
+                Self::action_binding(action).unwrap_or_else(|| (action.to_owned(), String::new()));
+            let focused = self.context_handles[index].is_focused(window);
             let name = action.to_owned();
             let mut row = div()
                 .id(SharedString::from(format!("context-menu-{action}")))
@@ -2304,6 +2388,8 @@ impl AppView {
             if enabled {
                 row = row
                     .cursor_pointer()
+                    .track_focus(&self.context_handles[index])
+                    .when(focused, |d| d.bg(crate::theme::tokens(cx).selected))
                     .hover(|d| d.bg(crate::theme::tokens(cx).selected))
                     .active(|d| d.bg(crate::theme::tokens(cx).accent_tint))
                     .on_click(cx.listener(move |s, _, w, cx| {
