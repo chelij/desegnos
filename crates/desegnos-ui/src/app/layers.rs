@@ -1251,7 +1251,8 @@ impl AppView {
             .flex_col()
             .gap(px(1.))
             .w_full()
-            .pt(px(crate::theme::SPACE_2));
+            .border_t_1()
+            .border_color(crate::theme::tokens(cx).border_soft);
         section = section.child(self.layer_section_header("styles", "Styles", None, cx));
         if open {
             section = section.child(body);
