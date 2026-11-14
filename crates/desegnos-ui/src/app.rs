@@ -182,8 +182,6 @@ enum Modal {
     Quit,
     UpdateInstalled,
     CloseProject(String),
-    GenerationReview,
-    ExportReview,
     Confirm {
         title: String,
         command: String,

@@ -206,7 +206,6 @@ impl AppView {
                 self.cache.remove("quit-save-after-flush");
                 self.cache.remove("quit-after-flush");
                 self.cache.remove("update-version");
-                self.cache.remove("retry-generation");
                 self.cache.remove("playing-preview");
             } else if self.panel.is_some() {
                 self.panel = None;
