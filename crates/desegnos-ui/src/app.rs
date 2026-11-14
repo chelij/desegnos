@@ -279,6 +279,13 @@ pub struct AppView {
     menu_width: Rc<Cell<Pixels>>,
     /// The menu's open submenu, by entry id.
     menu_sub: Option<String>,
+    /// The keyboard-highlighted row in the menu level on screen.
+    menu_active: Option<String>,
+    /// The type-ahead text and when its last key arrived, so a pause starts a new search.
+    menu_search: String,
+    menu_search_at: Instant,
+    /// The Menu button, which takes the keyboard when the menu opens or closes.
+    menu_focus: FocusHandle,
     modal: Option<Modal>,
     /// The grid settings form's draft: every control edits it, and only `Save grid settings`
     /// writes it to the project. Reset whenever the surface opens.
@@ -408,6 +415,10 @@ impl AppView {
             menu_bounds: Rc::new(Cell::new(Bounds::default())),
             menu_width: Rc::new(Cell::new(px(220.))),
             menu_sub: None,
+            menu_active: None,
+            menu_search: String::new(),
+            menu_search_at: Instant::now(),
+            menu_focus: cx.focus_handle(),
             modal: None,
             grid_draft: None,
             fields: Fields::default(),

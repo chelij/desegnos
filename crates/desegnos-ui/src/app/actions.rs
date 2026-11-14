@@ -140,6 +140,10 @@ impl AppView {
                 return;
             }
         }
+        if self.panel == Some("menu") && self.menu_key(key, event, window, cx) {
+            cx.stop_propagation();
+            return;
+        }
         if key == "enter" && !self.polygon_points.is_empty() {
             self.finish_polygon(cx);
             return;
