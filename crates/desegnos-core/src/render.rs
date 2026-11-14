@@ -294,7 +294,6 @@ fn paint_element(
     if at.width <= 0.0 || (at.height <= 0.0 && element.kind != ElementKind::Line) {
         return;
     }
-    if stack.len() == 1 {scene.bounds.insert(element.id,at);}
     let radius = layer_radius(element);
     let stroke = stroke_of(style);
     // The canvas lays children out in the content box, inside the element's border.
@@ -338,7 +337,25 @@ fn paint_element(
         }));
     }
     let mut content_items: Vec<Item> = Vec::new();
-    paint_text(scene, fonts, element, content, available, &mut content_items);
+    let painted = paint_text(scene, fonts, element, content, available, &mut content_items);
+    if stack.len() == 1 {
+        // Selection and hit testing measure the painted box, as React measures its DOM node: a
+        // plain text layer hugs its glyphs even when its stored rect was narrowed.
+        let bounds = match painted {
+            Some(box_) if element.kind == ElementKind::Text => Rect {
+                x: at.x,
+                y: at.y,
+                width: if element.style.sizing.width == crate::elements::SizingMode::Fill {
+                    at.width
+                } else {
+                    box_.width
+                },
+                height: box_.height,
+            },
+            _ => at,
+        };
+        scene.bounds.insert(element.id, bounds);
+    }
     paint_children(
         project,
         scene,
@@ -804,12 +821,12 @@ fn paint_text(
     content: Rect,
     available: f64,
     out: &mut Vec<Item>,
-) {
+) -> Option<Rect> {
     let Some(text) = text_of(element) else {
-        return;
+        return None;
     };
     if text.trim().is_empty() {
-        return;
+        return None;
     }
     let style = &element.style.text_style;
     let colour = Rgba::parse(&style.color).unwrap_or_else(|| {
@@ -898,6 +915,12 @@ fn paint_text(
             pen += advance + style.letter_spacing;
         }
     }
+    Some(Rect {
+        x: boxed.x,
+        y: boxed.y,
+        width: box_width,
+        height: height * lines.len() as f64,
+    })
 }
 
 struct Blur {
