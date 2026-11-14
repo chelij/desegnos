@@ -1235,6 +1235,22 @@ impl AppView {
         )
     }
 
+    /// The canvas cursor for the active tool, held keys and drag, following the reference
+    /// app's `.project-canvas` rules: panning and Space win over every armed tool.
+    fn canvas_cursor(&self) -> CursorStyle {
+        if self.hold_pan || self.drag.as_ref().is_some_and(|d| d.pan) {
+            return CursorStyle::ClosedHand;
+        }
+        if self.paint_format {
+            return CursorStyle::DragCopy;
+        }
+        match self.tool {
+            "pan" => CursorStyle::OpenHand,
+            "request" | "boundary" | "pointer" | "text" | "image" | "insert" | "rectangle"
+            | "ellipse" | "line" => CursorStyle::Crosshair,
+            _ => CursorStyle::Arrow,
+        }
+    }
 }
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1337,7 +1353,8 @@ impl Render for AppView {
             .top(px(TOP as f32))
             .w(px((width - LEFT - self.right_inset()).max(100.) as f32))
             .h(px((height - TOP - 24.).max(100.) as f32))
-            .overflow_hidden();
+            .overflow_hidden()
+            .cursor(self.canvas_cursor());
         let mut canvas = canvas
             .id("canvas-interaction")
             .on_drop::<ExternalPaths>(cx.listener(|s, paths: &ExternalPaths, w, cx| {
