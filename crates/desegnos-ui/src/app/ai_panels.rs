@@ -1151,12 +1151,21 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let job = self.cache.get("generation").cloned().unwrap_or_default();
+        // A past generation is shown in place of the live one, but only while it stays picked.
+        let past = self
+            .cache
+            .get("get_past_generation")
+            .filter(|value| !value.is_null())
+            .cloned();
+        let job = past
+            .clone()
+            .unwrap_or_else(|| self.cache.get("generation").cloned().unwrap_or_default());
         let status = job["status"].as_str().unwrap_or_default().to_owned();
-        let working = matches!(
-            status.as_str(),
-            "prepared" | "generating" | "ready" | "applying"
-        );
+        let working = past.is_none()
+            && matches!(
+                status.as_str(),
+                "prepared" | "generating" | "ready" | "applying"
+            );
         let terminal = matches!(
             status.as_str(),
             "applied" | "blocked" | "failed" | "unknown" | "cancelled" | "discarded"
@@ -1171,6 +1180,19 @@ impl AppView {
             .as_u64()
             .unwrap_or(areas.len() as u64);
         let mut messages = div().flex().flex_col().gap_3();
+        if past.is_some() {
+            messages = messages.child(self.panel_button(
+                "generation-back",
+                "Back to current generation",
+                false,
+                false,
+                |s, _, cx| {
+                    s.cache.remove("get_past_generation");
+                    cx.notify();
+                },
+                cx,
+            ));
+        }
         if job.is_null() || job["jobId"].is_null() {
             let messages = messages.child(
                 div()
@@ -1588,45 +1610,121 @@ impl AppView {
     }
 
     fn generation_past(&mut self, mut messages: Div, cx: &mut Context<Self>) -> Div {
-        messages = messages.child(
-            div()
-                .mt_3()
-                .font_weight(FontWeight::BOLD)
-                .child("Past generations"),
-        );
-        for generation in self
+        let history = self
             .cache
             .get("list_generations")
-            .and_then(|value| value["jobs"].as_array())
             .cloned()
-            .unwrap_or_default()
-        {
+            .unwrap_or_default();
+        let jobs = history["jobs"].as_array().cloned().unwrap_or_default();
+        let open = self.cache.get("past-generations") == Some(&json!(true));
+        let t = crate::theme::tokens(cx);
+        messages = messages.child(self.panel_button(
+            "past-generations",
+            &format!(
+                "{} Past generations · {}",
+                if open { "▾" } else { "▸" },
+                jobs.len()
+            ),
+            false,
+            false,
+            move |s, _, cx| {
+                s.cache.insert("past-generations".into(), json!(!open));
+                cx.notify();
+            },
+            cx,
+        ));
+        if !open {
+            return messages;
+        }
+        for generation in jobs {
             let id = generation["jobId"].clone();
             let project = self.session.project().id;
-            let label = generation["summary"]
+            let selected = self
+                .cache
+                .get("get_past_generation")
+                .is_some_and(|value| value["jobId"] == id);
+            let label = generation["firstRequest"]
                 .as_str()
-                .filter(|text| !text.is_empty())
-                .map(str::to_owned)
-                .unwrap_or_else(|| {
-                    generation["firstRequest"]
-                        .as_str()
-                        .unwrap_or("Earlier generation")
-                        .to_owned()
-                });
-            messages = messages.child(self.panel_button(
-                &format!("past-generation-{id}"),
-                &label,
-                false,
-                false,
-                move |s, _, cx| {
-                    s.invoke(
-                        "get_past_generation",
-                        json!({"projectId":project,"jobId":id}),
-                        cx,
-                    )
-                },
-                cx,
-            ));
+                .filter(|text| !text.trim().is_empty())
+                .or_else(|| generation["summary"].as_str())
+                .unwrap_or("Earlier generation")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            let when = format!(
+                "{} · {}",
+                past_when(&generation["createdAt"]),
+                generation_status_label(generation["status"].as_str().unwrap_or_default())
+            );
+            let mut row = div()
+                .id(format!("past-generation-{id}"))
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .p_2()
+                .border_1()
+                .border_color(if selected { t.accent } else { t.border })
+                .rounded(px(crate::theme::RADIUS_SM))
+                .bg(if selected { t.selected } else { t.surface_raised })
+                .text_color(t.text)
+                .cursor_pointer()
+                .hover(move |d| d.bg(t.surface_muted))
+                .active(move |d| d.bg(t.surface_sunken))
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(chrome_color(0x666666, cx))
+                        .child(when),
+                );
+            if !label.is_empty() {
+                row = row.child(div().child(label));
+            }
+            if let Some(usage) = generation["usage"].as_object() {
+                row = row.child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(chrome_color(0x666666, cx))
+                        .child(format!(
+                            "{} sent · {} received",
+                            thousands(
+                                usage
+                                    .get("inputTokens")
+                                    .and_then(Value::as_u64)
+                                    .unwrap_or(0)
+                            ),
+                            thousands(
+                                usage
+                                    .get("outputTokens")
+                                    .and_then(Value::as_u64)
+                                    .unwrap_or(0)
+                            )
+                        )),
+                );
+            }
+            messages = messages.child(row.on_click(cx.listener(move |s, _, _, cx| {
+                s.invoke(
+                    "get_past_generation",
+                    json!({"projectId":project,"jobId":id}),
+                    cx,
+                )
+            })));
+        }
+        if let Some(skipped) = history["skipped"].as_u64().filter(|count| *count > 0) {
+            messages = messages.child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(chrome_color(0x666666, cx))
+                    .child(format!("{skipped} saved records could not be read.")),
+            );
+        }
+        if history["truncated"] == true {
+            messages = messages.child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(chrome_color(0x666666, cx))
+                    .child("Showing the latest 100 saved generations."),
+            );
         }
         messages
     }
@@ -1764,7 +1862,13 @@ impl AppView {
         if text.trim().is_empty() {
             return;
         }
-        let job = self.cache.get("generation").cloned().unwrap_or_default();
+        let job = self
+            .cache
+            .get("get_past_generation")
+            .filter(|value| !value.is_null())
+            .or_else(|| self.cache.get("generation"))
+            .cloned()
+            .unwrap_or_default();
         let mut targets = vec![];
         for area in self.generation_areas(&job) {
             if !area.exists {
@@ -1877,6 +1981,29 @@ fn bytes(received: u64) -> String {
         format!("{received} bytes")
     } else {
         format!("{:.1} KB", received as f64 / 1024.)
+    }
+}
+
+/// A saved generation's moment, as React's `toLocaleString()` shows it.
+fn past_when(created_at: &Value) -> String {
+    created_at
+        .as_str()
+        .and_then(|text| chrono::DateTime::parse_from_rfc3339(text).ok())
+        .map(|date| {
+            date.with_timezone(&chrono::Local)
+                .format("%m/%d/%Y, %-I:%M:%S %p")
+                .to_string()
+        })
+        .unwrap_or_else(|| "Earlier generation".into())
+}
+
+fn generation_status_label(status: &str) -> &'static str {
+    match status {
+        "applied" | "ready" => "Done",
+        "cancelled" | "discarded" => "Stopped",
+        "failed" | "unknown" => "Failed",
+        "blocked" => "Needs a decision",
+        _ => "In progress",
     }
 }
 
