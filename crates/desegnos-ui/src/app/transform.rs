@@ -298,6 +298,28 @@ impl AppView {
             }
         }
     }
+    /// A page boundary being drawn, aligned to the edges of the other boundaries within the
+    /// reference threshold before its grid-snapped fallback, as React's boundary tool does.
+    pub(super) fn boundary_draw_rect(&self, drag: &Drag) -> Rect {
+        let rect = self.drawn(drag);
+        let (start, end) = self.draw_points(drag);
+        let boundaries = if drag.modifiers.control || drag.modifiers.platform {
+            vec![]
+        } else {
+            super::boundary_layout::boundary_rects(self.session.project())
+        };
+        super::boundary_layout::snap_boundary_rect(
+            rect,
+            &boundaries,
+            6. / drag.camera[2],
+            super::boundary_layout::BoundarySnap {
+                exclude: None,
+                fallback: rect,
+                corner: Some((end.0 >= start.0, end.1 >= start.1)),
+                from_centre: drag.modifiers.alt,
+            },
+        )
+    }
     pub(super) fn drawn_line(&self, drag: &Drag) -> (Rect, f64) {
         let (start, end) = self.draw_points(drag);
         let (sx, sy) = start;
