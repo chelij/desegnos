@@ -279,6 +279,9 @@ impl AppView {
                         self.modal = None;
                         self.cache.remove("update-version");
                     }
+                    if name == "edit_project" && args["command"]["type"] == "set_grid_settings" {
+                        self.cache.remove("grid-save");
+                    }
                     if matches!(name.as_str(), "prepare_export" | "start_export")
                         && self.preview_url.is_none()
                     {
@@ -504,6 +507,13 @@ impl AppView {
         if name == "edit_project"
             && args["command"]["type"] == "rename_project"
             && self.panel == Some("rename")
+        {
+            self.panel = None;
+        }
+        if name == "edit_project"
+            && args["command"]["type"] == "set_grid_settings"
+            && self.cache.remove("grid-save").is_some()
+            && self.panel == Some("grid")
         {
             self.panel = None;
         }
