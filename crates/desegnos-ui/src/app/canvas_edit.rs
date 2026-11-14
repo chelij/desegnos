@@ -1449,6 +1449,24 @@ impl AppView {
         field.into_any_element()
     }
 
+    /// Whether the bar's place above the selection would land on a boundary's label, as React's
+    /// bar does when it measures every label before choosing to drop underneath.
+    fn selection_bar_hits_label(&self, left: f64, top: f64, width: f64) -> bool {
+        let [x, y, zoom] = self.camera;
+        let right = left + width;
+        let bottom = top + SELECTION_BAR_HEIGHT;
+        self.canvas_project().pages.iter().any(|page| {
+            page.sizes.iter().any(|size| {
+                let label_left = x - LEFT + size.x * zoom;
+                let label_top = y - TOP + size.y * zoom - BOUNDARY_LABEL_HEIGHT;
+                label_left < right
+                    && label_left + size.width as f64 * zoom > left
+                    && label_top < bottom
+                    && label_top + BOUNDARY_LABEL_HEIGHT > top
+            })
+        })
+    }
+
     /// The floating bar above the selection: fill, arrange, request and layer actions.
     pub(super) fn render_selection_bar(
         &mut self,
@@ -1492,12 +1510,13 @@ impl AppView {
         let centre = (screen.x + screen.width / 2.)
             .max(half)
             .min((view_width - half).max(half));
-        let below = screen.y < 52.;
         let left = centre - width / 2.;
+        let above = screen.y - 8. - SELECTION_BAR_HEIGHT;
+        let below = screen.y < 52. || self.selection_bar_hits_label(left, above, width);
         let top = if below {
             screen.y + screen.height + 8.
         } else {
-            screen.y - 8. - SELECTION_BAR_HEIGHT
+            above
         };
         let text: Hsla = crate::theme::tokens(cx).text.into();
         let fill = self.selection_fill();

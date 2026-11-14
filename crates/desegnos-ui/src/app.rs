@@ -30,6 +30,8 @@ const RIGHT: f64 = 264.;
 /// gap, so a blank canvas opens with the world origin clear of the floating card.
 const EMPTY_CAMERA_X: f64 = crate::theme::SPACE_4 as f64 + 44. + crate::theme::SPACE_3 as f64;
 const TOP: f64 = crate::theme::APP_BAR_HEIGHT as f64;
+/// A boundary's label sits in screen pixels above its top-left corner, one box this tall.
+const BOUNDARY_LABEL_HEIGHT: f64 = 22.;
 #[derive(Clone)]
 struct Surface {
     page: Uuid,
@@ -1413,7 +1415,7 @@ impl Render for AppView {
                         div()
                             .absolute()
                             .left(px((x - LEFT + size.x * z) as f32))
-                            .top(px((y - TOP + size.y * z - 22.) as f32))
+                            .top(px((y - TOP + size.y * z - BOUNDARY_LABEL_HEIGHT) as f32))
                             .text_color(tint)
                             .id(SharedString::from(format!("boundary-label-{}", size.id)))
                             .cursor_pointer()
@@ -1650,7 +1652,7 @@ impl Render for AppView {
                 div()
                     .absolute()
                     .left(px((x - LEFT + rect.x * z) as f32))
-                    .top(px((y - TOP + rect.y * z - 22.) as f32))
+                    .top(px((y - TOP + rect.y * z - BOUNDARY_LABEL_HEIGHT) as f32))
                     .flex()
                     .items_baseline()
                     .gap(px(crate::theme::SPACE_2))
