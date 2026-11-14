@@ -311,19 +311,7 @@ impl AppView {
                 }
             })
             .detach();
-            // The press that opens the editor selects the layer, and the canvas claims the keyboard
-            // for a selection. The editor holds it instead: it focuses its field as it opens, and
-            // asks again once this frame has drawn, so a focus call the frame defers cannot leave
-            // the editor open with the typing going to the canvas.
             input.update(cx, |input, cx| input.focus(window, cx));
-            let deferred = input.clone();
-            cx.defer_in(window, move |s, window, cx| {
-                let editing = s.inline_text == Some(target);
-                let focused = deferred.read(cx).focus_handle(cx).is_focused(window);
-                if editing && !focused {
-                    deferred.update(cx, |input, cx| input.focus(window, cx));
-                }
-            });
         }
         let rect = hit.rect;
         let [x, y, zoom] = self.camera;

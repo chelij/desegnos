@@ -48,33 +48,6 @@ impl AppView {
             .len()
     }
 
-    /// The text layer an in-place edit starts on: the second press of a Select-tool
-    /// double-click, over an editable text layer.
-    fn inline_target(&self, e: &MouseDownEvent) -> Option<(Uuid, Uuid, Uuid)> {
-        // Play and the drawing tools take the press before the Select tool reaches a layer.
-        if self.play.is_some()
-            || self.tool != "select"
-            || e.button != MouseButton::Left
-            || e.click_count != 2
-        {
-            return None;
-        }
-        let x = (f64::from(e.position.x) - self.camera[0]) / self.camera[2];
-        let y = (f64::from(e.position.y) - self.camera[1]) / self.camera[2];
-        self.hits
-            .iter()
-            .rev()
-            .find(|h| {
-                h.editable
-                    && h.element.kind == ElementKind::Text
-                    && x >= h.rect.x
-                    && x <= h.rect.x + h.rect.width
-                    && y >= h.rect.y
-                    && y <= h.rect.y + h.rect.height
-            })
-            .map(|h| (h.page, h.element.id, h.size))
-    }
-
     pub(super) fn down(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.modal.is_some() || self.panel.is_some() || self.web.is_some() {
             return;
@@ -95,11 +68,8 @@ impl AppView {
                 self.selected_items.insert(CanvasItem::Pointer(id));
             }
         }
-        // The press that opens the inline editor belongs to that editor's input, which focuses
-        // itself when it first draws; taking the keyboard for the canvas here would race it.
-        let inline_target = self.inline_target(e);
         // A press on a resize handle keeps that handle's keyboard focus for arrow-key resizing.
-        if !self.point_on_handle(e.position) && inline_target.is_none() {
+        if !self.point_on_handle(e.position) {
             window.focus(&self.focus);
         }
         if self.play.is_some() {
@@ -153,7 +123,19 @@ impl AppView {
         }
         // React selects a text layer on a single click and only edits it on a double-click:
         // the second press of the burst edits, and a third press is a fresh single click.
-        if let Some(target) = inline_target {
+        if self.tool == "select"
+            && e.button == MouseButton::Left
+            && e.click_count == 2
+            && let Some(hit) = self.hits.iter().rev().find(|h| {
+                h.editable
+                    && h.element.kind == ElementKind::Text
+                    && wx >= h.rect.x
+                    && wx <= h.rect.x + h.rect.width
+                    && wy >= h.rect.y
+                    && wy <= h.rect.y + h.rect.height
+            })
+        {
+            let target = (hit.page, hit.element.id, hit.size);
             self.selected = Some(target);
             self.additional.clear();
             self.selected_items.clear();
