@@ -5,6 +5,12 @@ impl AppView {
             self.history_group = 0;
             self.redo_group = 0;
         }
+        // Each project open replaces any recovery banner still up, as React's
+        // `requestProjectOpen` clears it before trying.
+        if matches!(command, "open_project" | "open_recent_project") {
+            self.pending_recovery = None;
+            self.recovery_confirm = false;
+        }
         if matches!(
             command,
             "__page" | "edit_project" | "undo_project" | "redo_project"
@@ -288,10 +294,24 @@ impl AppView {
                         .as_str()
                         .map(str::to_owned)
                         .unwrap_or_else(|| error.to_string());
-                    self.error = Some(message.clone());
-                    self.error_kind = error["kind"]
-                        .as_str()
-                        .map(|kind| (message.clone(), kind.to_owned()));
+                    // A project with unsaved work from an earlier session is not an error the
+                    // user has to dismiss: React shows the recovery banner in its place.
+                    if matches!(name.as_str(), "open_project" | "open_recent_project")
+                        && error["code"] == "pendingRecovery"
+                    {
+                        self.pending_recovery = Some((
+                            error["projectId"].as_str().unwrap_or_default().to_owned(),
+                            error["path"].as_str().unwrap_or_default().to_owned(),
+                        ));
+                        self.recovery_confirm = false;
+                        self.error = None;
+                        self.error_kind = None;
+                    } else {
+                        self.error = Some(message.clone());
+                        self.error_kind = error["kind"]
+                            .as_str()
+                            .map(|kind| (message.clone(), kind.to_owned()));
+                    }
                     if matches!(name.as_str(), "open_in_browser" | "open_preview_link")
                         && let Some(url) = error["url"].as_str()
                     {
@@ -728,6 +748,10 @@ impl AppView {
         }
         if name == "recover_project" || name == "dismiss_recovery" {
             self.invoke("get_workspace", json!({}), cx);
+        }
+        if name == "recover_project" {
+            self.pending_recovery = None;
+            self.recovery_confirm = false;
         }
         if matches!(
             name,

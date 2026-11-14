@@ -260,6 +260,11 @@ pub struct AppView {
     notice_fades: BTreeMap<u64, u64>,
     next_fade: u64,
     dismissed_recovery: BTreeSet<String>,
+    /// Opening a project that holds unsaved work from an earlier session, as React's recovery
+    /// banner shows: the project id and file path it offers to recover or replace.
+    pending_recovery: Option<(String, String)>,
+    /// The recovery banner's "Discard recovered changes?" step.
+    recovery_confirm: bool,
     palette_active: Option<String>,
     recent_commands: Vec<String>,
     preview_epoch: u64,
@@ -394,6 +399,8 @@ impl AppView {
             notice_fades: BTreeMap::new(),
             next_fade: 0,
             dismissed_recovery: BTreeSet::new(),
+            pending_recovery: None,
+            recovery_confirm: false,
             palette_active: None,
             recent_commands: vec![],
             preview_epoch: 0,

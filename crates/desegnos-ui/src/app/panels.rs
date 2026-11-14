@@ -22,6 +22,9 @@ impl AppView {
     ) -> Div {
         let mut root = root;
         root = root.child(self.render_notices(cx));
+        if self.pending_recovery.is_some() {
+            root = root.child(self.recovery_banner(cx));
+        }
         if self.panel == Some("palette") {
             root = root.child(self.palette_overlay(window, cx));
         } else if let Some(panel) = self.panel {
@@ -925,6 +928,179 @@ impl AppView {
         }
         stack
     }
+    /// React's recovery banner (`workspace-banner` over `RecoveryChoice`): it appears when
+    /// opening a project returns `pendingRecovery` and offers the unsaved work or the saved file.
+    fn recovery_banner(&self, cx: &Context<Self>) -> AnyElement {
+        let t = crate::theme::tokens(cx);
+        let Some((project_id, path)) = self.pending_recovery.clone() else {
+            return div().into_any_element();
+        };
+        let busy = self.native_busy || !self.pending.is_empty();
+        let mut actions = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(crate::theme::SPACE_2));
+        if self.recovery_confirm {
+            actions = actions
+                .child(
+                    div()
+                        .text_size(px(crate::theme::TEXT_XS))
+                        .child("Discard recovered changes?"),
+                )
+                .child(
+                    recovery_button(
+                        "recovery-discard",
+                        "Discard recovered changes",
+                        RecoveryTone::Danger,
+                        busy,
+                        cx,
+                    )
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        if s.native_busy || !s.pending.is_empty() {
+                            return;
+                        }
+                        s.recovery_confirm = false;
+                        s.invoke(
+                            "open_project",
+                            json!({"folder":false,"path":path,"discardRecovery":true}),
+                            cx,
+                        );
+                    })),
+                )
+                .child(
+                    recovery_button("recovery-cancel", "Cancel", RecoveryTone::Plain, busy, cx)
+                        .on_click(cx.listener(|s, _, _, cx| {
+                            if s.native_busy || !s.pending.is_empty() {
+                                return;
+                            }
+                            s.recovery_confirm = false;
+                            cx.notify();
+                        })),
+                );
+        } else {
+            actions = actions
+                .child(
+                    recovery_button(
+                        "recovery-recover",
+                        "Recover",
+                        RecoveryTone::Primary,
+                        busy,
+                        cx,
+                    )
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        if s.native_busy || !s.pending.is_empty() {
+                            return;
+                        }
+                        s.invoke("recover_project", json!({"projectId":project_id}), cx)
+                    })),
+                )
+                .child(
+                    recovery_button(
+                        "recovery-open-saved",
+                        "Open saved version",
+                        RecoveryTone::Plain,
+                        busy,
+                        cx,
+                    )
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        if s.native_busy || !s.pending.is_empty() {
+                            return;
+                        }
+                        s.recovery_confirm = true;
+                        cx.notify();
+                    })),
+                );
+        }
+        let dismiss =
+            ui::close_button("recovery-dismiss", cx).on_click(cx.listener(|s, _, _, cx| {
+                s.pending_recovery = None;
+                s.recovery_confirm = false;
+                cx.notify();
+            }));
+        let row = div()
+            .relative()
+            .flex()
+            .items_center()
+            .gap(px(crate::theme::SPACE_4))
+            .min_w(px(0.))
+            .py(px(crate::theme::SPACE_2))
+            .pl(px(crate::theme::SPACE_4))
+            .pr(px(34.))
+            .rounded(px(crate::theme::RADIUS_LG))
+            .border_1()
+            .border_color(t.notice_warning_border)
+            .bg(t.warning_tint)
+            .text_color(t.warning)
+            .child(
+                div()
+                    .min_w(px(0.))
+                    .truncate()
+                    .text_size(px(crate::theme::TEXT_XS))
+                    .font_weight(crate::theme::WEIGHT_SEMIBOLD)
+                    .line_height(px(18.))
+                    .child("Unsaved changes from an earlier session"),
+            )
+            .child(div().flex_1())
+            .child(actions)
+            .child(
+                div()
+                    .absolute()
+                    .top(px(crate::theme::SPACE_1))
+                    .right(px(crate::theme::SPACE_1))
+                    .child(dismiss),
+            );
+        let close =
+            ui::close_button("close-recovery-banner", cx).on_click(cx.listener(|s, _, _, cx| {
+                s.pending_recovery = None;
+                s.recovery_confirm = false;
+                cx.notify();
+            }));
+        div()
+            .id("recovery-banner")
+            .absolute()
+            .top(px(TOP as f32))
+            .left_0()
+            .w_full()
+            .flex()
+            .flex_col()
+            .border_b_1()
+            .border_color(t.border)
+            .bg(t.surface_raised)
+            .child(
+                div()
+                    .h(px(36.))
+                    .min_h(px(36.))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(crate::theme::SPACE_4))
+                    .px(px(crate::theme::SPACE_4))
+                    .border_b_1()
+                    .border_color(t.border_soft)
+                    .bg(t.surface_header)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .truncate()
+                            .text_size(px(crate::theme::TEXT_MD))
+                            .font_weight(crate::theme::WEIGHT_SEMIBOLD)
+                            .child("Unsaved changes"),
+                    )
+                    .child(close),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .px(px(crate::theme::SPACE_5))
+                    .py(px(crate::theme::SPACE_4))
+                    .child(row),
+            )
+            .into_any_element()
+    }
     fn render_panel(
         &mut self,
         panel: &'static str,
@@ -1352,5 +1528,56 @@ fn notice_button(
             .bg(t.surface_raised)
             .text_color(t.text)
             .hover(move |d| d.bg(t.surface_muted))
+    }
+}
+
+#[derive(Clone, Copy)]
+enum RecoveryTone {
+    Plain,
+    Primary,
+    Danger,
+}
+
+/// `.recovery-choice button`: 24px high on the warning tint, primary filled and danger in red.
+fn recovery_button(
+    id: &'static str,
+    label: &str,
+    tone: RecoveryTone,
+    disabled: bool,
+    cx: &Context<AppView>,
+) -> Stateful<Div> {
+    let t = crate::theme::tokens(cx);
+    let button = div()
+        .id(id)
+        .h(px(crate::theme::CONTROL_SM))
+        .min_h(px(crate::theme::CONTROL_SM))
+        .flex()
+        .items_center()
+        .justify_center()
+        .px(px(crate::theme::SPACE_3))
+        .rounded(px(crate::theme::RADIUS_SM))
+        .border_1()
+        .border_color(t.notice_warning_border)
+        .bg(rgba(0x00000000))
+        .text_color(t.warning)
+        .text_size(px(crate::theme::TEXT_XS))
+        .font_weight(crate::theme::WEIGHT_SEMIBOLD)
+        .whitespace_nowrap()
+        .child(label.to_owned());
+    let button = match tone {
+        RecoveryTone::Primary => button
+            .bg(t.warning)
+            .text_color(t.warning_tint)
+            .border_color(t.warning)
+            .hover(move |d| d.opacity(0.92)),
+        RecoveryTone::Danger => button
+            .text_color(t.danger)
+            .hover(move |d| d.bg(t.danger_tint).border_color(t.danger)),
+        RecoveryTone::Plain => button.hover(move |d| d.bg(t.warning_tint)),
+    };
+    if disabled {
+        crate::ui::disabled(button)
+    } else {
+        button.cursor_pointer()
     }
 }
