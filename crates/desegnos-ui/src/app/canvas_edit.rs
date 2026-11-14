@@ -149,22 +149,9 @@ impl AppView {
             None
         } else {
             self.selection_bounds().and_then(|rect| {
-                let edge = 7. / self.camera[2];
-                let horizontal = if (wx - rect.x).abs() < edge {
-                    -1
-                } else if (wx - rect.x - rect.width).abs() < edge {
-                    1
-                } else {
-                    0
-                };
-                let vertical = if (wy - rect.y).abs() < edge {
-                    -1
-                } else if (wy - rect.y - rect.height).abs() < edge {
-                    1
-                } else {
-                    0
-                };
-                (horizontal != 0 && vertical != 0).then_some((horizontal, vertical))
+                let corner = layer_handle_at(rect, (wx, wy), 7. / self.camera[2]);
+                let elements = !self.selection().is_empty();
+                corner.filter(|handle| layer_handle_shown(*handle, elements))
             })
         };
         if resize.is_none() && self.item_tool(e, window, cx) {
@@ -872,8 +859,56 @@ impl AppView {
     }
 }
 
+/// The layer selection's eight handles, as the reference draws them: corners and edge midpoints.
+const LAYER_CORNERS: [(i8, i8); 8] = [
+    (-1, -1),
+    (0, -1),
+    (1, -1),
+    (1, 0),
+    (1, 1),
+    (0, 1),
+    (-1, 1),
+    (-1, 0),
+];
+const LAYER_NAMES: [&str; 8] = ["nw", "n", "ne", "e", "se", "s", "sw", "w"];
 const HANDLE_CORNERS: [(i8, i8); 4] = [(-1, -1), (1, -1), (-1, 1), (1, 1)];
 const CORNER_NAMES: [&str; 4] = ["nw", "ne", "sw", "se"];
+
+/// A handle's point on a rect: corners sit on the corners, edges at the midpoints.
+fn handle_point(rect: Rect, corner: (i8, i8)) -> (f64, f64) {
+    let (hx, hy) = corner;
+    (
+        rect.x
+            + if hx < 0 {
+                0.
+            } else if hx > 0 {
+                rect.width
+            } else {
+                rect.width / 2.
+            },
+        rect.y
+            + if hy < 0 {
+                0.
+            } else if hy > 0 {
+                rect.height
+            } else {
+                rect.height / 2.
+            },
+    )
+}
+
+/// The edge handles belong to layer selections; a selected reference keeps its four corners.
+fn layer_handle_shown(corner: (i8, i8), elements: bool) -> bool {
+    elements || (corner.0 != 0 && corner.1 != 0)
+}
+
+/// The layer handle under a world point, forgiving a few screen pixels.
+fn layer_handle_at(rect: Rect, point: (f64, f64), tolerance: f64) -> Option<(i8, i8)> {
+    LAYER_CORNERS.into_iter().find(|corner| {
+        let (x, y) = handle_point(rect, *corner);
+        (point.0 - x).abs() < tolerance && (point.1 - y).abs() < tolerance
+    })
+}
 const BAR_HEIGHT: f64 = 33.;
 /// The selection bar's border-box height: 27px buttons in a 29px align track, 2px padding, 1px border.
 const SELECTION_BAR_HEIGHT: f64 = 35.;
@@ -1015,13 +1050,17 @@ fn corner_resized(rect: Rect, corner: (i8, i8), point: (f64, f64)) -> Rect {
     let mut y = if top { point.1 } else { rect.y };
     let mut width = if left {
         rect.x + rect.width - point.0
-    } else {
+    } else if hx > 0 {
         point.0 - rect.x
+    } else {
+        rect.width
     };
     let mut height = if top {
         rect.y + rect.height - point.1
-    } else {
+    } else if hy > 0 {
         point.1 - rect.y
+    } else {
+        rect.height
     };
     if width < 1. {
         if left {
@@ -1184,7 +1223,7 @@ impl AppView {
         })
     }
 
-    /// The blue bounds, the corner handles, the reference grips and the floating bar.
+    /// The blue bounds, the resize handles, the reference grips and the floating bar.
     pub(super) fn render_selection_chrome(
         &mut self,
         window: &mut Window,
@@ -1209,22 +1248,23 @@ impl AppView {
                     .border_1()
                     .border_color(rgb(0x0d99ff)),
             );
-            for (index, (hx, hy)) in HANDLE_CORNERS.into_iter().enumerate() {
+            let edges = !self.selection().is_empty();
+            for (index, corner) in LAYER_CORNERS.into_iter().enumerate() {
+                if !layer_handle_shown(corner, edges) {
+                    continue;
+                }
                 let handle = self.layer_handles[index].clone();
                 let focused = handle.is_focused(window);
+                let (hx, hy) = handle_point(screen, corner);
                 chrome = chrome.child(
                     div()
                         .id(SharedString::from(format!(
                             "layer-handle-{}",
-                            CORNER_NAMES[index]
+                            LAYER_NAMES[index]
                         )))
                         .absolute()
-                        .left(px(
-                            (screen.x + if hx < 0 { 0. } else { screen.width } - 6.) as f32
-                        ))
-                        .top(px(
-                            (screen.y + if hy < 0 { 0. } else { screen.height } - 6.) as f32,
-                        ))
+                        .left(px((hx - 6.) as f32))
+                        .top(px((hy - 6.) as f32))
                         .w(px(12.))
                         .h(px(12.))
                         .flex()
@@ -1756,7 +1796,7 @@ impl AppView {
 }
 
 impl AppView {
-    /// Arrow keys on a focused corner handle resize the layer selection by one, or ten, pixels.
+    /// Arrow keys on a focused resize handle resize the layer selection by one, or ten, pixels.
     pub(super) fn resize_selection_keys(
         &mut self,
         index: usize,
@@ -1764,7 +1804,9 @@ impl AppView {
         dy: f64,
         cx: &mut Context<Self>,
     ) {
-        let (hx, hy) = HANDLE_CORNERS[index.min(3)];
+        let Some(&(hx, hy)) = LAYER_CORNERS.get(index) else {
+            return;
+        };
         let Some(before) = self.selection_bounds() else {
             return;
         };
@@ -1772,10 +1814,8 @@ impl AppView {
         if selection.is_empty() {
             return;
         }
-        let point = (
-            before.x + if hx < 0 { 0. } else { before.width } + dx,
-            before.y + if hy < 0 { 0. } else { before.height } + dy,
-        );
+        let (x, y) = handle_point(before, (hx, hy));
+        let point = (x + dx, y + dy);
         let mut after = corner_resized(before, (hx, hy), point);
         let keep_ratio = selection.len() > 1
             || selection
@@ -2022,12 +2062,13 @@ impl AppView {
                 width: bounds.width * zoom,
                 height: bounds.height * zoom,
             };
-            for (hx, hy) in HANDLE_CORNERS {
-                boxes.push((
-                    screen.x + if hx < 0 { 0. } else { screen.width },
-                    screen.y + if hy < 0 { 0. } else { screen.height },
-                    6.,
-                ));
+            let edges = !self.selection().is_empty();
+            for corner in LAYER_CORNERS {
+                if !layer_handle_shown(corner, edges) {
+                    continue;
+                }
+                let (hx, hy) = handle_point(screen, corner);
+                boxes.push((hx, hy, 6.));
             }
         }
         let references = self.selected_references();
