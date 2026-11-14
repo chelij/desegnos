@@ -1635,22 +1635,30 @@ impl AppView {
             cx,
         ));
         if details {
-            if let Some(reply) = job["rawReply"].as_str() {
-                messages = messages.child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(chrome_color(0x666666, cx))
-                        .child(reply.to_owned()),
-                );
+            // The React log's technical record; its `error` is a notice here, not a job field.
+            let mut record = serde_json::Map::new();
+            for (key, value) in [
+                ("message", job.get("message")),
+                ("providerError", job.get("providerError")),
+                ("validationEvents", job.get("validationEvents")),
+                (
+                    "outcomes",
+                    job.get("candidate")
+                        .and_then(|candidate| candidate.get("requests")),
+                ),
+            ] {
+                if let Some(value) = value.filter(|value| !value.is_null()) {
+                    record.insert(key.to_owned(), value.clone());
+                }
             }
-            if let Some(message) = job["message"].as_str().filter(|text| !text.is_empty()) {
-                messages = messages.child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(chrome_color(0x666666, cx))
-                        .child(message.to_owned()),
-                );
-            }
+            let text = serde_json::to_string_pretty(&Value::Object(record)).unwrap_or_default();
+            messages = messages.child(
+                div()
+                    .font_family(crate::theme::FONT_MONO)
+                    .text_size(px(11.))
+                    .text_color(chrome_color(0x666666, cx))
+                    .child(text),
+            );
         }
         let messages = self.generation_past(messages, cx);
         content.child(messages)
