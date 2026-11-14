@@ -369,14 +369,20 @@ impl AppView {
         if !on_start && project_open {
             let can_undo = self.workspace["canUndo"] == true && !self.native_busy;
             let can_redo = self.workspace["canRedo"] == true && !self.native_busy;
-            let undo = ui::icon_button("bar-undo", "undo", cx).tooltip(ui::tip("Undo"));
+            let undo = ui::icon_button("bar-undo", "undo", cx).tooltip(ui::tip(format!(
+                "Undo · {}",
+                super::actions::shortcut_label("undo")
+            )));
             let undo = if can_undo { undo } else { ui::disabled(undo) };
             let undo = if can_undo {
                 undo.on_click(cx.listener(|s, _, _, cx| s.undo(cx)))
             } else {
                 undo
             };
-            let redo = ui::icon_button("bar-redo", "redo", cx).tooltip(ui::tip("Redo"));
+            let redo = ui::icon_button("bar-redo", "redo", cx).tooltip(ui::tip(format!(
+                "Redo · {}",
+                super::actions::shortcut_label("redo")
+            )));
             let redo = if can_redo { redo } else { ui::disabled(redo) };
             let redo = if can_redo {
                 redo.on_click(cx.listener(|s, _, _, cx| s.redo(cx)))
@@ -403,7 +409,11 @@ impl AppView {
                 if playing { "Stop" } else { "Play" },
                 cx,
             )
-            .tooltip(ui::tip(if playing { "Stop Play" } else { "Play" }));
+            .tooltip(ui::tip(format!(
+                "{} · {}",
+                if playing { "Stop Play" } else { "Play" },
+                super::actions::shortcut_label("play")
+            )));
             let play = if playing {
                 ui::active(play, cx)
             } else {
@@ -414,7 +424,10 @@ impl AppView {
         }
         if !on_start && project_open && self.preview_available() {
             let preview = ui::labeled_icon("bar-preview", "monitor", "Preview", cx)
-                .tooltip(ui::tip("Preview export"));
+                .tooltip(ui::tip(format!(
+                    "Preview export · {}",
+                    super::actions::shortcut_label("preview")
+                )));
             let preview = if self.preview_open() {
                 ui::active(preview, cx)
             } else {
@@ -425,7 +438,10 @@ impl AppView {
         }
         if !on_start && project_open {
             let export = ui::labeled_icon("bar-export", "download", "Export", cx)
-                .tooltip(ui::tip("Export"));
+                .tooltip(ui::tip(format!(
+                    "Export · {}",
+                    super::actions::shortcut_label("export")
+                )));
             let export = if self.panel == Some("export") {
                 ui::active(export, cx)
             } else {
