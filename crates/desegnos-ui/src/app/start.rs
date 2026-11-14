@@ -285,12 +285,19 @@ impl AppView {
         let busy = self.start_busy();
         let width = f32::from(window.viewport_size().width);
         let compact = width <= 860.;
-        let rail_width = if compact {
+        // `.start-rail` collapses to an icon-only 52 px strip with a floating
+        // preferences card, then the tiles drop to one column.
+        let narrow = width <= 620.;
+        let rail_width = if narrow {
+            52.
+        } else if compact {
             168.
         } else {
             theme::START_RAIL_WIDTH
         };
-        let columns: usize = if width <= 700. {
+        let columns: usize = if width <= 480. {
+            1
+        } else if width <= 700. {
             2
         } else if width <= 1180. {
             3
@@ -298,7 +305,9 @@ impl AppView {
             5
         };
         let gap = if compact { theme::SPACE_5 } else { theme::SPACE_6 };
-        let padding = if width <= 1180. {
+        let padding = if narrow {
+            theme::SPACE_6
+        } else if width <= 1180. {
             theme::SPACE_7
         } else {
             theme::SPACE_9
@@ -333,33 +342,43 @@ impl AppView {
             .flex_col()
             .justify_between()
             .gap(px(theme::SPACE_6))
-            .py(px(theme::SPACE_6))
-            .px(px(theme::SPACE_4))
+            .py(px(if narrow {
+                theme::SPACE_5
+            } else {
+                theme::SPACE_6
+            }))
+            .px(px(if narrow {
+                theme::SPACE_3
+            } else {
+                theme::SPACE_4
+            }))
             .border_r_1()
             .border_color(t.border_soft)
             .bg(t.start_rail)
             .overflow_y_scroll();
         let mut nav = div().flex().flex_col().gap(px(theme::SPACE_1));
-        nav = nav.child(
-            div()
-                .h(px(36.))
-                .w_full()
-                .flex()
-                .items_center()
-                .gap(px(theme::SPACE_4))
-                .px(px(theme::SPACE_4))
-                .rounded(px(theme::RADIUS_SM))
-                .border_1()
-                .border_color(t.accent_mix_32)
-                .bg(t.selected)
-                .child(icon("home", 16., t.accent_ink))
-                .child(
-                    div()
-                        .text_size(px(theme::TEXT_SM))
-                        .font_weight(theme::WEIGHT_MEDIUM)
-                        .child("Home"),
-                ),
-        );
+        let home = div()
+            .h(px(36.))
+            .w_full()
+            .flex()
+            .items_center()
+            .gap(px(theme::SPACE_4))
+            .px(px(theme::SPACE_4))
+            .rounded(px(theme::RADIUS_SM))
+            .border_1()
+            .border_color(t.accent_mix_32)
+            .bg(t.selected)
+            .child(icon("home", 16., t.accent_ink));
+        nav = nav.child(if narrow {
+            home.justify_center().px(px(0.))
+        } else {
+            home.child(
+                div()
+                    .text_size(px(theme::TEXT_SM))
+                    .font_weight(theme::WEIGHT_MEDIUM)
+                    .child("Home"),
+            )
+        });
         for (id, icon_name, label, action) in [
             ("start-new", "plus", "New", "new"),
             ("start-open", "folder", "Open", "open"),
@@ -387,8 +406,12 @@ impl AppView {
                 })
                 .hover(move |d| d.bg(t.surface_muted))
                 .active(move |d| d.bg(t.surface_sunken))
-                .child(icon(icon_name, 16., t.muted))
-                .child(label);
+                .child(icon(icon_name, 16., t.muted));
+            let row = if narrow {
+                row.justify_center().px(px(0.))
+            } else {
+                row.child(label)
+            };
             nav = nav.child(if busy {
                 ui::disabled(row)
             } else if action == "new" {
@@ -423,44 +446,52 @@ impl AppView {
             .get("start-preferences")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let mut floating: Option<Div> = None;
         let mut preferences = div()
             .pt(px(theme::SPACE_3))
             .border_t_1()
             .border_color(t.border_soft)
             .flex()
             .flex_col();
-        let chevron = if preferences_open {
-            icon("chevron-right", 14., t.muted).with_transformation(Transformation::rotate(radians(
-                std::f32::consts::FRAC_PI_2,
-            )))
-        } else {
-            icon("chevron-right", 14., t.muted)
-        };
         let preferences_handle = self.start_handle("start-preferences", cx);
         let preferences_focused = preferences_handle.is_focused(window);
-        preferences = preferences.child(
-            div()
-                .id("start-preferences")
-                .h(px(32.))
-                .min_h(px(32.))
-                .w_full()
-                .flex()
-                .items_center()
-                .gap(px(theme::SPACE_4))
+        let summary = div()
+            .id("start-preferences")
+            .h(px(32.))
+            .min_h(px(32.))
+            .w_full()
+            .flex()
+            .items_center()
+            .gap(px(theme::SPACE_4))
+            .rounded(px(theme::RADIUS_SM))
+            .text_size(px(theme::TEXT_SM))
+            .font_weight(theme::WEIGHT_MEDIUM)
+            .cursor_pointer()
+            .track_focus(&preferences_handle)
+            .when(preferences_focused, move |d| {
+                d.border_2().border_color(t.focus)
+            })
+            .hover(move |d| d.bg(t.surface_muted))
+            .child(icon("properties", 16., t.muted));
+        let summary = if narrow {
+            summary.justify_center().px(px(0.))
+        } else {
+            let chevron = if preferences_open {
+                icon("chevron-right", 14., t.muted)
+                    .with_transformation(Transformation::rotate(radians(
+                        std::f32::consts::FRAC_PI_2,
+                    )))
+            } else {
+                icon("chevron-right", 14., t.muted)
+            };
+            summary
                 .px(px(theme::SPACE_4))
-                .rounded(px(theme::RADIUS_SM))
-                .text_size(px(theme::TEXT_SM))
-                .font_weight(theme::WEIGHT_MEDIUM)
-                .cursor_pointer()
-                .track_focus(&preferences_handle)
-                .when(preferences_focused, move |d| {
-                    d.border_2().border_color(t.focus)
-                })
-                .hover(move |d| d.bg(t.surface_muted))
-                .child(icon("properties", 16., t.muted))
                 .child("Preferences")
                 .child(div().flex_1())
                 .child(chevron)
+        };
+        preferences = preferences.child(
+            summary
                 .on_key_down(cx.listener(|s, event: &KeyDownEvent, _, cx| {
                     if pressed(event) {
                         cx.stop_propagation();
@@ -491,35 +522,52 @@ impl AppView {
                 } else {
                     div().into_any_element()
                 });
-            preferences = preferences.child(
-                div()
-                    .id("start-show-launch")
-                    .mt(px(theme::SPACE_3))
-                    .py(px(theme::SPACE_3))
-                    .px(px(theme::SPACE_4))
-                    .flex()
-                    .items_start()
-                    .gap(px(theme::SPACE_3))
-                    .text_size(px(theme::TEXT_SM))
-                    .text_color(t.muted)
-                    .cursor_pointer()
-                    .track_focus(&launch_handle)
-                    .child(check.mt(px(1.)))
-                    .child("Show start page on launch")
-                    .on_key_down(cx.listener(|s, event: &KeyDownEvent, _, cx| {
-                        if matches!(event.keystroke.key.as_str(), "space" | " ") {
-                            cx.stop_propagation();
-                            let value = s
-                                .cache
-                                .get("get_app_settings")
-                                .is_none_or(|settings| settings["showStartPage"] != false);
-                            s.invoke("set_show_start_page", json!({"value":!value}), cx);
-                        }
-                    }))
-                    .on_click(cx.listener(move |s, _, _, cx| {
-                        s.invoke("set_show_start_page", json!({"value":!show_start}), cx)
-                    })),
-            );
+            let launch = div()
+                .id("start-show-launch")
+                .py(px(theme::SPACE_3))
+                .px(px(theme::SPACE_4))
+                .flex()
+                .items_start()
+                .gap(px(theme::SPACE_3))
+                .text_size(px(theme::TEXT_SM))
+                .text_color(t.muted)
+                .cursor_pointer()
+                .track_focus(&launch_handle)
+                .child(check.mt(px(1.)))
+                .child("Show start page on launch")
+                .on_key_down(cx.listener(|s, event: &KeyDownEvent, _, cx| {
+                    if matches!(event.keystroke.key.as_str(), "space" | " ") {
+                        cx.stop_propagation();
+                        let value = s
+                            .cache
+                            .get("get_app_settings")
+                            .is_none_or(|settings| settings["showStartPage"] != false);
+                        s.invoke("set_show_start_page", json!({"value":!value}), cx);
+                    }
+                }))
+                .on_click(cx.listener(move |s, _, _, cx| {
+                    s.invoke("set_show_start_page", json!({"value":!show_start}), cx)
+                }));
+            // `.start-pref` becomes a card floating beside the collapsed rail. It
+            // lives outside the rail so it paints over the scrolled content.
+            if narrow {
+                floating = Some(
+                    div()
+                        .absolute()
+                        .left(px(rail_width + theme::SPACE_3))
+                        .bottom(px(theme::SPACE_5))
+                        .w(px(220.))
+                        .p(px(theme::SPACE_4))
+                        .rounded(px(theme::RADIUS_MD))
+                        .border_1()
+                        .border_color(t.border)
+                        .bg(t.surface_raised)
+                        .shadow(t.shadow_2())
+                        .child(launch.p(px(0.))),
+                );
+            } else {
+                preferences = preferences.child(launch.mt(px(theme::SPACE_3)));
+            }
         }
         rail = rail.child(preferences);
         let mut inner = div()
@@ -736,8 +784,20 @@ impl AppView {
                 })
         });
         if !recents.is_empty() {
-            let opened_width = if compact { 112. } else { 132. };
-            let actions_width = if compact { 68. } else { 76. };
+            let opened_width = if width <= 480. {
+                92.
+            } else if compact {
+                112.
+            } else {
+                132.
+            };
+            let actions_width = if width <= 480. {
+                60.
+            } else if compact {
+                68.
+            } else {
+                76.
+            };
             let name_width = (content_width * 0.34).max(120.);
             let mut table = div()
                 .w_full()
@@ -954,9 +1014,11 @@ impl AppView {
             div()
                 .flex_1()
                 .min_h(px(0.))
+                .relative()
                 .flex()
                 .child(rail)
-                .child(content),
+                .child(content)
+                .children(floating),
         );
         self.render_overlay(body, window, cx)
     }
