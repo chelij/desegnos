@@ -1443,14 +1443,7 @@ impl AppView {
             .text_color(t.danger)
             .border_color(rgba(0x00000000))
             .bg(rgba(0x00000000))
-            .on_click(cx.listener(move |s, _, _, cx| {
-                s.modal = Some(Modal::Confirm {
-                    title: "Delete this boundary and its linked sizes?".into(),
-                    command: "edit_project".into(),
-                    args: json!({"command":Command::DeletePage{page_id}}),
-                });
-                cx.notify();
-            })),
+            .on_click(cx.listener(move |s, _, _, cx| s.delete_boundary(page_id, size_id, cx))),
         ));
         body
     }
