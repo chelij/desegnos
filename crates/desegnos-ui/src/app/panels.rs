@@ -225,12 +225,22 @@ impl AppView {
                     ));
                 }
                 Modal::CloseProject(id) => {
+                    let name = self.workspace["openProjects"]
+                        .as_array()
+                        .and_then(|tabs| {
+                            tabs.iter()
+                                .find(|tab| tab["id"].as_str() == Some(id.as_str()))
+                                .and_then(|tab| tab["name"].as_str())
+                        })
+                        .unwrap_or("Untitled")
+                        .to_owned();
                     let save_id = id.clone();
-                    title = "Save changes before closing?".into();
+                    title = "Save your changes?".into();
+                    body = body.child(format!("Save “{name}” before you close this project?"));
                     actions = actions
                         .child(self.button(
                             "save-close-project",
-                            "Save and close",
+                            "Save",
                             move |s, _, cx| {
                                 s.cache.insert("close-after-save".into(), json!(save_id));
                                 if s.session.project().id.to_string() == save_id {
