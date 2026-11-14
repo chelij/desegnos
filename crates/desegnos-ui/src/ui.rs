@@ -65,6 +65,19 @@ pub fn button(id: impl Into<SharedString>, label: impl Into<SharedString>, cx: &
     hoverable(control(id, cx), cx).child(label.into())
 }
 
+/// `button.danger`: the default control with a red label and red hover.
+pub fn danger_button(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    cx: &App,
+) -> Stateful<Div> {
+    let t = tokens(cx);
+    control(id, cx)
+        .text_color(t.danger)
+        .hover(move |d| d.border_color(t.danger).bg(alpha(t.danger, 0.1)))
+        .child(label.into())
+}
+
 /// A bordered button carrying an icon before its label.
 pub fn labeled_icon(
     id: impl Into<SharedString>,

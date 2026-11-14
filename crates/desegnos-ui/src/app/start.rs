@@ -450,33 +450,93 @@ impl AppView {
                 );
             for recovery in recoveries {
                 let id = recovery["projectId"].clone();
-                let discard_id = id.clone();
                 let name = recovery["name"].as_str().unwrap_or("Untitled").to_owned();
-                section = section.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(theme::SPACE_3))
-                        .p(px(theme::SPACE_4))
-                        .rounded(px(theme::RADIUS_MD))
-                        .border_1()
-                        .border_color(t.border_soft)
-                        .bg(t.surface_raised)
-                        .child(div().flex_1().min_w(px(0.)).truncate().child(name))
-                        .child(ui::button(
-                            SharedString::from(format!("discard-recovery-{discard_id}")),
-                            "Discard",
-                            cx,
-                        ))
-                        .child(ui::button(
-                            SharedString::from(format!("recover-{id}")),
-                            "Recover",
-                            cx,
+                let confirming = self.start_discard.as_deref() == id.as_str();
+                let mut row = div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(theme::SPACE_3))
+                    .p(px(theme::SPACE_4))
+                    .rounded(px(theme::RADIUS_MD))
+                    .border_1()
+                    .border_color(t.border_soft)
+                    .bg(t.surface_raised)
+                    .child(div().flex_1().min_w(px(0.)).truncate().child(name));
+                if confirming {
+                    let discard_id = id.clone();
+                    let cancel_id = id.clone();
+                    row = row.child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .gap(px(theme::SPACE_4))
+                            .child("Discard recovered changes? This cannot be undone.")
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(theme::SPACE_4))
+                                    .child(
+                                        ui::danger_button(
+                                            SharedString::from(format!("confirm-discard-{id}")),
+                                            "Discard recovered changes",
+                                            cx,
+                                        )
+                                        .on_click(
+                                            cx.listener(move |s, _, _, cx| {
+                                                s.start_discard = None;
+                                                s.invoke(
+                                                    "dismiss_recovery",
+                                                    json!({"projectId":discard_id}),
+                                                    cx,
+                                                )
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        ui::button(
+                                            SharedString::from(format!(
+                                                "cancel-discard-{cancel_id}"
+                                            )),
+                                            "Cancel",
+                                            cx,
+                                        )
+                                        .on_click(
+                                            cx.listener(|s, _, _, cx| {
+                                                s.start_discard = None;
+                                                cx.notify();
+                                            }),
+                                        ),
+                                    ),
+                            ),
+                    );
+                } else {
+                    let discard_id = id.clone();
+                    let recover_id = id.clone();
+                    row = row
+                        .child(
+                            ui::button(
+                                SharedString::from(format!("discard-recovery-{id}")),
+                                "Discard",
+                                cx,
+                            )
+                            .on_click(cx.listener(
+                                move |s, _, _, cx| {
+                                    s.start_discard = discard_id.as_str().map(str::to_owned);
+                                    cx.notify();
+                                },
+                            )),
                         )
-                        .on_click(cx.listener(move |s, _, _, cx| {
-                            s.invoke("recover_project", json!({"projectId":id}), cx)
-                        }))),
-                );
+                        .child(
+                            ui::button(SharedString::from(format!("recover-{id}")), "Recover", cx)
+                                .on_click(cx.listener(move |s, _, _, cx| {
+                                    s.invoke("recover_project", json!({"projectId":recover_id}), cx)
+                                })),
+                        );
+                }
+                section = section.child(row);
             }
             inner = inner.child(section);
         }

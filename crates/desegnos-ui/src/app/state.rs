@@ -747,6 +747,7 @@ impl AppView {
             self.set_notice("Switched project.", false, cx);
         }
         if name == "recover_project" || name == "dismiss_recovery" {
+            self.start_discard = None;
             self.invoke("get_workspace", json!({}), cx);
         }
         if name == "recover_project" {
