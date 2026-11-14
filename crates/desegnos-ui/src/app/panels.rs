@@ -796,6 +796,11 @@ impl AppView {
                     })),
             );
         }
+        // React sets `title` on the copy so text cut by the ellipsis can still be read.
+        let tip_text = match &notice.title {
+            Some(title) if !title.is_empty() => format!("{title} · {}", notice.message),
+            _ => notice.message.clone(),
+        };
         let mut copy = div()
             .flex_1()
             .min_w(px(0.))
@@ -804,7 +809,8 @@ impl AppView {
             .gap(px(crate::theme::SPACE_4))
             .px(px(crate::theme::SPACE_3))
             .overflow_hidden()
-            .whitespace_nowrap();
+            .whitespace_nowrap()
+            .tooltip(crate::ui::tip(tip_text));
         if let Some(title) = &notice.title {
             copy = copy.child(
                 div()
