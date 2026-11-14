@@ -367,6 +367,7 @@ addEventListener('DOMContentLoaded',async()=>{{let captures=[],warnings=[];for(l
         }
         if row["event"] == "preview-ready" && self.cache.get("preview-token") == row.get("token") {
             self.preview_wait = None;
+            self.preview_failed = false;
             cx.notify();
             return;
         }
