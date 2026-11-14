@@ -45,6 +45,17 @@ fn opened_label(opened_at_ms: u64) -> String {
     }
 }
 
+/// `openedTitle()` in `StartPage.tsx`: the exact open time, empty when unknown.
+fn opened_title(opened_at_ms: u64) -> String {
+    chrono::DateTime::from_timestamp_millis(opened_at_ms as i64)
+        .map(|date| {
+            date.with_timezone(&chrono::Local)
+                .format("%-m/%-d/%Y, %-I:%M:%S %p")
+                .to_string()
+        })
+        .unwrap_or_default()
+}
+
 /// `editedAgo()` in `RecoveryList.tsx`: how long ago a recovery was edited.
 fn edited_ago(edited_at_ms: u64) -> String {
     let now = std::time::SystemTime::now()
@@ -825,6 +836,7 @@ impl AppView {
                 let pinned = entry["pinned"].as_bool().unwrap_or(false);
                 let opened = entry["openedAtMs"].as_u64().unwrap_or(0);
                 let group = SharedString::from(format!("recent-{path}"));
+                let name_tip = path.clone();
                 let open_path = path.clone();
                 let pin_path = path.clone();
                 let forget_path = path.clone();
@@ -880,6 +892,7 @@ impl AppView {
                                     theme::WEIGHT_MEDIUM
                                 })
                                 .truncate()
+                                .tooltip(ui::tip(name_tip))
                                 .track_focus(&open_focus)
                                 .when(open_focused, move |d| {
                                     d.border_2().border_color(t.focus)
@@ -922,7 +935,10 @@ impl AppView {
                                 .text_size(px(theme::TEXT_SM))
                                 .text_color(t.muted)
                                 .truncate()
-                                .child(opened_label(opened)),
+                                .child(opened_label(opened))
+                                .when(opened != 0, move |d| {
+                                    d.tooltip(ui::tip(opened_title(opened)))
+                                }),
                         )
                         .child(
                             div()
