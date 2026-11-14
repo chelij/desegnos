@@ -560,6 +560,7 @@ impl AppView {
             "commandPalette" => {
                 self.fields.reset("command-search");
                 self.palette_active = None;
+                self.palette_opens += 1;
                 self.palette_open = true;
             }
             "help" => self.show_panel("help", cx),

@@ -261,6 +261,8 @@ pub struct AppView {
     next_fade: u64,
     dismissed_recovery: BTreeSet<String>,
     palette_active: Option<String>,
+    /// The open each palette entrance fade is keyed by: it advances on every open.
+    palette_opens: u64,
     palette_open: bool,
     recent_commands: Vec<String>,
     preview_epoch: u64,
@@ -403,6 +405,7 @@ impl AppView {
             next_fade: 0,
             dismissed_recovery: BTreeSet::new(),
             palette_active: None,
+            palette_opens: 0,
             palette_open: false,
             recent_commands: vec![],
             preview_epoch: 0,

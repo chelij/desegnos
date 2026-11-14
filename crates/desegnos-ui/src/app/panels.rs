@@ -9,7 +9,7 @@ const TOAST_FADE_OUT: Duration = Duration::from_millis(200);
 
 /// `--ease-standard`, `cubic-bezier(0.2, 0, 0, 1)`: a sharp ease-out, which a cubic matches to
 /// within a percent over a fade this short.
-fn ease_standard(delta: f32) -> f32 {
+pub(super) fn ease_standard(delta: f32) -> f32 {
     1. - (1. - delta).powi(3)
 }
 
