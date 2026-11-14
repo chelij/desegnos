@@ -841,6 +841,7 @@ impl AppView {
                 let key_open_path = path.clone();
                 let key_pin_path = path.clone();
                 let key_forget_path = path.clone();
+                let row_path = path.clone();
                 table = table.child(
                     div()
                         .id(SharedString::from(format!("recent-{path}")))
@@ -852,6 +853,16 @@ impl AppView {
                         .border_color(t.border_soft)
                         .when(row_focused, move |d| d.bg(t.surface_muted))
                         .hover(move |d| d.bg(t.surface_muted))
+                        // `.start-recent` opens on a double click anywhere but the actions.
+                        .on_click(cx.listener(move |s, e: &ClickEvent, _, cx| {
+                            if matches!(e, ClickEvent::Mouse(mouse) if mouse.up.click_count >= 2) {
+                                s.invoke(
+                                    "open_recent_project",
+                                    json!({"path":row_path}),
+                                    cx,
+                                );
+                            }
+                        }))
                         .child(
                             div()
                                 .id(SharedString::from(format!("recent-open-{path}")))
@@ -921,6 +932,7 @@ impl AppView {
                                 .justify_end()
                                 .px(px(theme::SPACE_3))
                                 .gap(px(theme::SPACE_1))
+                                .on_click(|_, _, cx| cx.stop_propagation())
                                 .child(
                                     ui::icon_action(pin_id, "pin", 14., pin_colour, cx)
                                         .tooltip(ui::tip(if pinned { "Unpin" } else { "Pin" }))
