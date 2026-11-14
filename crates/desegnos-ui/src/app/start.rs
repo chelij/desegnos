@@ -20,37 +20,6 @@ fn folder_of(path: &str) -> String {
     }
 }
 
-/// `.recovery-details p`: "Edited 5 min ago · project.desegnos", or "· Never saved".
-fn recovery_detail(recovery: &Value) -> String {
-    let mut label = match recovery["editedAtMs"].as_u64() {
-        None | Some(0) => "Unsaved draft".to_owned(),
-        Some(edited_at_ms) => {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|elapsed| elapsed.as_millis() as u64)
-                .unwrap_or(0);
-            let minutes = now.saturating_sub(edited_at_ms) / 60_000;
-            if minutes < 1 {
-                "Edited just now".to_owned()
-            } else if minutes < 60 {
-                format!("Edited {minutes} min ago")
-            } else if minutes < 60 * 24 {
-                format!("Edited {} hr ago", minutes / 60)
-            } else {
-                format!("Edited {} days ago", minutes / (60 * 24))
-            }
-        }
-    };
-    match recovery["savedPath"].as_str().filter(|path| !path.is_empty()) {
-        Some(path) => {
-            label.push_str(" · ");
-            label.push_str(path.rsplit(['/', '\\']).next().unwrap_or(path));
-        }
-        None => label.push_str(" · Never saved"),
-    }
-    label
-}
-
 fn opened_label(opened_at_ms: u64) -> String {
     if opened_at_ms == 0 {
         return "Earlier".into();
@@ -701,15 +670,6 @@ impl AppView {
                         .font_weight(theme::WEIGHT_SEMIBOLD)
                         .child("Unsaved work"),
                 );
-            let all_ids: Vec<String> = recoveries
-                .iter()
-                .map(|recovery| {
-                    recovery["projectId"]
-                        .as_str()
-                        .unwrap_or_default()
-                        .to_owned()
-                })
-                .collect();
             for recovery in recoveries {
                 let id = recovery["projectId"].as_str().unwrap_or_default().to_owned();
                 let name = recovery["name"].as_str().unwrap_or("Untitled").to_owned();
@@ -970,6 +930,7 @@ impl AppView {
                         )
                         .child(
                             div()
+                                .id(SharedString::from(format!("recent-opened-{path}")))
                                 .w(px(opened_width))
                                 .px(px(theme::SPACE_4))
                                 .text_size(px(theme::TEXT_SM))
@@ -982,6 +943,7 @@ impl AppView {
                         )
                         .child(
                             div()
+                                .id(SharedString::from(format!("recent-actions-{path}")))
                                 .w(px(actions_width))
                                 .flex()
                                 .items_center()

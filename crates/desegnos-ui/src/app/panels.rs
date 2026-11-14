@@ -759,6 +759,7 @@ impl AppView {
             _ => notice.message.clone(),
         };
         let mut copy = div()
+            .id(SharedString::from(format!("notice-copy-{id}")))
             .flex_1()
             .min_w(px(0.))
             .flex()
@@ -1055,12 +1056,13 @@ impl AppView {
                     })),
                 );
         }
-        let dismiss =
-            ui::close_button("recovery-dismiss", cx).on_click(cx.listener(|s, _, _, cx| {
+        let dismiss = crate::ui::close_button("recovery-dismiss", cx).on_click(cx.listener(
+            |s, _, _, cx| {
                 s.pending_recovery = None;
                 s.recovery_confirm = false;
                 cx.notify();
-            }));
+            },
+        ));
         let row = div()
             .relative()
             .flex()
@@ -1093,12 +1095,13 @@ impl AppView {
                     .right(px(crate::theme::SPACE_1))
                     .child(dismiss),
             );
-        let close =
-            ui::close_button("close-recovery-banner", cx).on_click(cx.listener(|s, _, _, cx| {
+        let close = crate::ui::close_button("close-recovery-banner", cx).on_click(
+            cx.listener(|s, _, _, cx| {
                 s.pending_recovery = None;
                 s.recovery_confirm = false;
                 cx.notify();
-            }));
+            }),
+        );
         div()
             .id("recovery-banner")
             .absolute()
@@ -1194,7 +1197,7 @@ impl AppView {
         }
         let token = conflict["token"].clone();
         actions = actions.child(
-            ui::close_button("save-conflict-dismiss", cx).on_click(cx.listener(
+            crate::ui::close_button("save-conflict-dismiss", cx).on_click(cx.listener(
                 move |s, _, _, cx| {
                     s.save_conflict = None;
                     s.invoke(

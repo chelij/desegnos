@@ -76,6 +76,7 @@ impl AppView {
                     initial: source.to_owned(),
                     commit,
                     enter_commits: false,
+                    rule: None,
                 },
             );
             state

@@ -606,19 +606,6 @@ pub fn primary_small(
         .child(label.into())
 }
 
-/// `button.danger`: a bordered action that only colours itself with the danger ink.
-pub fn danger_button(
-    id: impl Into<SharedString>,
-    label: impl Into<SharedString>,
-    cx: &App,
-) -> Stateful<Div> {
-    let t = tokens(cx);
-    control(id, cx)
-        .text_color(t.danger)
-        .hover(move |d| d.border_color(t.danger).bg(t.danger_tint))
-        .child(label.into())
-}
-
 /// `.history-inline button.danger`: a 24px danger action.
 pub fn danger_small(
     id: impl Into<SharedString>,

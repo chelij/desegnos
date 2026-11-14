@@ -6,7 +6,7 @@ fn script_json(value: &Value) -> String {
 
 impl AppView {
     /// A website read is in flight, from the address or a picked source.
-    fn reading_website(&self) -> bool {
+    pub(super) fn reading_website(&self) -> bool {
         self.pending.iter().any(|p| {
             matches!(
                 p.command.as_str(),
