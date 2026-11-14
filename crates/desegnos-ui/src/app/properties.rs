@@ -7,7 +7,7 @@ use desegnos_core::{
     PendingRequest, ReferenceKind, RequestShape, RequestTarget, SizingMode, StackAlign,
     StackDirection, StackJustify, TextAlign, limits,
 };
-use gpui_component::{input::Input, slider::Slider};
+use gpui_component::input::Input;
 
 pub(super) fn number(text: &str) -> Option<f64> {
     let text = text.trim();
@@ -2077,7 +2077,7 @@ impl AppView {
         }
         let opacity = shared(hits, |e| e.style.opacity);
         let percent = opacity.map(|opacity| (opacity * 100.).round());
-        let busy = self.properties_busy();
+        let shown = self.property_fields.slider_preview.or(percent);
         let slider = self.field_slider(
             "property-opacity-slider",
             percent,
@@ -2102,7 +2102,7 @@ impl AppView {
                     "property-opacity",
                     "O",
                     Some("%"),
-                    percent,
+                    shown,
                     "Mixed",
                     {
                         let targets = targets.clone();
@@ -2124,15 +2124,7 @@ impl AppView {
                     div()
                         .flex_1()
                         .min_w(px(0.))
-                        .child(
-                    Slider::new(&slider)
-                        .horizontal()
-                        .w_full()
-                        .h(px(crate::theme::PROPS_FIELD))
-                        .bg(crate::theme::tokens(cx).border)
-                        .text_color(crate::theme::tokens(cx).accent)
-                        .disabled(busy),
-                ),
+                        .child(slider),
                 ),
         );
         body
