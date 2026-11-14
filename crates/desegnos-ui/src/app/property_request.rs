@@ -448,6 +448,7 @@ impl AppView {
             FieldMode::Multiline,
             false,
             Rc::new(commit),
+            None,
             window,
             cx,
         );

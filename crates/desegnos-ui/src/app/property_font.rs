@@ -95,6 +95,7 @@ impl AppView {
             FieldMode::Single,
             true,
             Rc::new(commit_draft),
+            None,
             window,
             cx,
         );
@@ -191,6 +192,7 @@ impl AppView {
                 FieldMode::Single,
                 false,
                 Rc::new(|_: &mut AppView, _: &str, _: &mut Context<AppView>| {}),
+                None,
                 window,
                 cx,
             );
