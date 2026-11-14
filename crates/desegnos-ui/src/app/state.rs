@@ -790,6 +790,22 @@ impl AppView {
             self.import_web = None;
             self.import_html = None;
             self.panel = None;
+            let pages = value["pages"].as_u64().unwrap_or_default();
+            let layers = value["layers"].as_u64().unwrap_or_default();
+            let left_out = value["warnings"].as_array().map_or(0, Vec::len);
+            let mut message = format!(
+                "Imported {pages} {} with {layers} {}",
+                if pages == 1 { "page" } else { "pages" },
+                if layers == 1 { "layer" } else { "layers" }
+            );
+            if left_out > 0 {
+                message.push_str(&format!(
+                    "; {left_out} item{} left out",
+                    if left_out == 1 { "" } else { "s" }
+                ));
+            }
+            message.push('.');
+            self.set_notice(&message, false, cx);
         }
         if name == "prepare_identity_selection" {
             self.cache
