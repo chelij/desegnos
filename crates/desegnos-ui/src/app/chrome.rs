@@ -111,6 +111,23 @@ impl AppView {
         })
     }
 
+    fn generation_working(&self) -> bool {
+        matches!(
+            self.generation_job()["status"].as_str(),
+            Some("generating" | "ready" | "applying")
+        ) || self.pending.iter().any(|p| {
+            matches!(
+                p.command.as_str(),
+                "prepare_generation"
+                    | "start_generation"
+                    | "retry_generation"
+                    | "apply_generation"
+                    | "discard_generation"
+                    | "cancel_generation"
+            )
+        })
+    }
+
     fn nothing_to_generate(&self) -> bool {
         !(self.workspace["canGenerateFromBrief"] == true
             || self
@@ -454,9 +471,12 @@ impl AppView {
                     }
                 })));
             } else {
-                let disabled = self.nothing_to_generate();
+                let working = self.generation_working();
+                let disabled = self.nothing_to_generate() || working;
                 let tooltip = if self.nothing_to_generate() {
                     "Describe at least one request first."
+                } else if working {
+                    "Wait for the current generation to finish."
                 } else if !ai_connected {
                     "Connect AI to generate"
                 } else {
@@ -482,20 +502,7 @@ impl AppView {
         let can_edit = project && !on_start;
         let recovery = self.recoveries();
         // React disables AI style only while a generation is in flight, not for a local save.
-        let working = matches!(
-            self.generation_job()["status"].as_str(),
-            Some("generating" | "ready" | "applying")
-        ) || self.pending.iter().any(|p| {
-            matches!(
-                p.command.as_str(),
-                "prepare_generation"
-                    | "start_generation"
-                    | "retry_generation"
-                    | "apply_generation"
-                    | "discard_generation"
-                    | "cancel_generation"
-            )
-        });
+        let working = self.generation_working();
         let recent = self
             .cache
             .get("get_recent_projects")
