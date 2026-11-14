@@ -531,6 +531,41 @@ impl AppView {
                     cx,
                 ));
             }
+            ReferenceKind::Image { name, .. } => {
+                let t = crate::theme::tokens(cx);
+                body = body.child(
+                    div()
+                        .w_full()
+                        .min_w(px(0.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(crate::theme::SPACE_3))
+                        .child(
+                            div()
+                                .text_size(px(crate::theme::TEXT_XS))
+                                .font_weight(crate::theme::WEIGHT_REGULAR)
+                                .text_color(t.muted)
+                                .child("Picture"),
+                        )
+                        .child(
+                            div()
+                                .h(px(crate::theme::CONTROL_MD))
+                                .w_full()
+                                .min_w(px(0.))
+                                .flex()
+                                .items_center()
+                                .px(px(crate::theme::SPACE_4))
+                                .rounded(px(crate::theme::RADIUS_SM))
+                                .border_1()
+                                .border_color(t.border)
+                                .bg(t.surface_raised)
+                                .text_size(px(crate::theme::TEXT_SM))
+                                .text_color(t.text)
+                                .truncate()
+                                .child(name.clone()),
+                        ),
+                );
+            }
             _ => {}
         }
         body.child(self.button(
