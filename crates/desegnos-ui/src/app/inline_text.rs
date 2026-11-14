@@ -49,6 +49,24 @@ impl AppView {
         cx.notify();
     }
 
+    /// The colour a Text-tool draft takes while typing, and the one its layer gets once
+    /// committed: light on a dark page, with the text colour last picked in Properties winning.
+    fn draft_text_colour(&self, page: Uuid) -> String {
+        if let Some(Some(colour)) = self.picked("text") {
+            return colour;
+        }
+        let dark = self
+            .session
+            .project()
+            .page(page)
+            .is_ok_and(|page| page.color_scheme() == "dark");
+        if dark {
+            super::gestures::DARK_TEXT_COLOUR.to_owned()
+        } else {
+            desegnos_core::ElementTextStyle::default().color
+        }
+    }
+
     /// Insert the typed draft as a layer sized to its text; nothing typed inserts nothing.
     pub(super) fn commit_text_draft(&mut self, cx: &mut Context<Self>) {
         let Some(draft) = self.text_draft.take() else {
@@ -77,19 +95,8 @@ impl AppView {
                 .map(|p| p.output)
                 .unwrap_or_default(),
         );
-        // Text typed on a dark page starts light, as in the reference.
-        if self
-            .session
-            .project()
-            .page(draft.page)
-            .is_ok_and(|page| page.color_scheme() == "dark")
-        {
-            element.style.text_style.color = super::gestures::DARK_TEXT_COLOUR.into();
-        }
-        // A text colour picked in Properties wins over the page default.
-        if let Some(colour) = self.picked("text").flatten() {
-            element.style.text_style.color = colour;
-        }
+        // Text typed on a dark page starts light, and a colour picked in Properties wins.
+        element.style.text_style.color = self.draft_text_colour(draft.page);
         // The core measures Hug text after the insert, so the box hugs what was typed.
         element.style.sizing.width = if draft.hugs {
             desegnos_core::SizingMode::Fit
@@ -178,7 +185,8 @@ impl AppView {
             .map(|p| p.output)
             .unwrap_or_default();
         let font_size = new_text_size(output) * zoom;
-        let colour = crate::theme::tokens(cx).text;
+        // The draft reads in the colour its layer gets, as the reference's editor does.
+        let colour = color(&self.draft_text_colour(draft.page));
         // The core measures a text layer the same way, so the draft box is the box it becomes.
         let width = if !draft.hugs {
             (draft.rect.width * zoom).max(2.)
@@ -194,7 +202,7 @@ impl AppView {
                         &[TextRun {
                             len: line.len(),
                             font: font(crate::theme::FONT_UI),
-                            color: colour.into(),
+                            color: colour,
                             background_color: None,
                             underline: None,
                             strikethrough: None,
@@ -330,7 +338,13 @@ impl AppView {
                 .border_1()
                 .border_color(rgb(0x0d99ff))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(Input::new(&input).appearance(false).w_full()),
+                .child(
+                    Input::new(&input)
+                        .appearance(false)
+                        .w_full()
+                        // The typing reads in the layer's own text colour, as the reference does.
+                        .text_color(color(&hit.element.style.text_style.color)),
+                ),
         )
     }
 }
