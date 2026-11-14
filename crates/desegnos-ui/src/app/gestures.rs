@@ -125,12 +125,53 @@ impl AppView {
         match item {
             DragItem::Boundary(page, size) | DragItem::BoundaryResize(page, size) => {
                 let mut size = size.clone();
-                if matches!(item, DragItem::BoundaryResize(..)) {
-                    size.width = (size.width as f64 + dx).round().clamp(1., 40000.) as u32;
-                    size.height = (size.height as f64 + dy).round().clamp(1., 40000.) as u32;
+                let boundaries = if drag.modifiers.control || drag.modifiers.platform {
+                    vec![]
                 } else {
-                    size.x += dx;
-                    size.y += dy;
+                    super::boundary_layout::boundary_rects(self.session.project())
+                };
+                let threshold = 6. / drag.camera[2];
+                if matches!(item, DragItem::BoundaryResize(..)) {
+                    let rect = Rect {
+                        x: size.x,
+                        y: size.y,
+                        width: (size.width as f64 + dx).max(1.),
+                        height: (size.height as f64 + dy).max(1.),
+                    };
+                    let snapped = super::boundary_layout::snap_boundary_rect(
+                        rect,
+                        &boundaries,
+                        threshold,
+                        super::boundary_layout::BoundarySnap {
+                            exclude: Some(size.id),
+                            fallback: rect,
+                            corner: Some((true, true)),
+                            from_centre: false,
+                        },
+                    );
+                    size.width = snapped.width.round().clamp(1., 40000.) as u32;
+                    size.height = snapped.height.round().clamp(1., 40000.) as u32;
+                } else {
+                    let rect = Rect {
+                        x: size.x + dx,
+                        y: size.y + dy,
+                        width: size.width as f64,
+                        height: size.height as f64,
+                    };
+                    let (x, y) = self.snap_point((rect.x, rect.y), Some(size.id));
+                    let snapped = super::boundary_layout::snap_boundary_rect(
+                        rect,
+                        &boundaries,
+                        threshold,
+                        super::boundary_layout::BoundarySnap {
+                            exclude: Some(size.id),
+                            fallback: Rect { x, y, ..rect },
+                            corner: None,
+                            from_centre: false,
+                        },
+                    );
+                    size.x = snapped.x;
+                    size.y = snapped.y;
                 }
                 let (placements, reference) =
                     super::boundary_layout::place(self.session.project(), *page, &size);
@@ -195,7 +236,11 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         let click = drag.dx.abs() + drag.dy.abs() < 4.;
-        let mut rect = self.drawn(drag);
+        let mut rect = if tool == "boundary" && !click {
+            self.boundary_draw_rect(drag)
+        } else {
+            self.drawn(drag)
+        };
         let (x, y) = (rect.x, rect.y);
         if tool == "boundary" {
             let (prefix, output, kind, default_width, default_height) = match self.boundary_kind {
