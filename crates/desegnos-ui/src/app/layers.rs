@@ -1182,18 +1182,23 @@ impl AppView {
                         s.execute(Command::UpdateTextStyle { style }, cx);
                     },
                 ));
-                for (field, label, value) in [
+                let mut grid = div()
+                    .grid()
+                    .grid_cols(2)
+                    .gap(px(crate::theme::PROPS_ROW))
+                    .w_full();
+                for (field, prefix, value) in [
                     ("size", "S", style.size),
-                    ("weight", "W", style.weight as f64),
+                    ("weight", "W", f64::from(style.weight)),
                     ("line-height", "LH", style.line_height),
                     ("letter-spacing", "LS", style.letter_spacing),
                 ] {
-                    details = details.child(self.commit_input(
+                    grid = grid.child(self.field_number(
                         &format!("text-style-{field}-{id}"),
-                        label,
-                        format!("{value}"),
-                        window,
-                        cx,
+                        prefix,
+                        None,
+                        Some(value),
+                        "",
                         move |s, text, cx| {
                             let Ok(value) = text.trim().parse::<f64>() else {
                                 return;
@@ -1217,8 +1222,11 @@ impl AppView {
                             }
                             s.execute(Command::UpdateTextStyle { style }, cx);
                         },
+                        window,
+                        cx,
                     ));
                 }
+                details = details.child(grid);
                 let italic = style.italic;
                 details = details.child(
                     crate::ui::check_row(format!("text-style-italic-{id}"), "Italic", italic, cx)
