@@ -553,7 +553,6 @@ impl AppView {
                 | "start_generation"
                 | "retry_generation"
                 | "get_generation"
-                | "get_past_generation"
                 | "cancel_generation"
                 | "discard_generation"
                 | "prepare_export"
@@ -584,7 +583,6 @@ impl AppView {
                 | "start_generation"
                 | "retry_generation"
                 | "get_generation"
-                | "get_past_generation"
                 | "cancel_generation"
                 | "discard_generation"
         ) && !value.is_null()
@@ -599,7 +597,7 @@ impl AppView {
             }
             // A finished result applies itself, including one restored with the project, as
             // React's automatic flow does. No suggested rule is accepted without the user.
-            if name != "get_past_generation" && value["status"] == "ready" {
+            if value["status"] == "ready" {
                 let attempts = value["attempts"].as_array().map_or(0, Vec::len);
                 let key = format!(
                     "{}:{attempts}",
@@ -622,6 +620,22 @@ impl AppView {
                     );
                 }
             }
+        }
+        // Viewing an earlier generation is a detour; the live job stays in `generation`, and the
+        // next real reply or refresh ends the detour.
+        if name == "get_past_generation" && !value.is_null() {
+            self.panel = Some("generation");
+        }
+        if matches!(
+            name,
+            "prepare_generation"
+                | "start_generation"
+                | "retry_generation"
+                | "get_generation"
+                | "cancel_generation"
+                | "discard_generation"
+        ) {
+            self.cache.remove("get_past_generation");
         }
         if matches!(
             name,
