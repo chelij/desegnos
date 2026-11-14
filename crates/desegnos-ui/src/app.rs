@@ -1469,13 +1469,16 @@ impl Render for AppView {
                     (size.width as f64 * z) as f32,
                     (size.height as f64 * z) as f32,
                 );
+                // React strokes the page edge with a 1px outside shadow, so it sits just
+                // outside the page rectangle. A border paints inside its box, so the box is
+                // grown by 1px on every side to put the stroke where React's shadow is.
                 canvas = canvas.child(
                     div()
                         .absolute()
-                        .left(px(left))
-                        .top(px(top))
-                        .w(px(w))
-                        .h(px(h))
+                        .left(px(left - 1.))
+                        .top(px(top - 1.))
+                        .w(px(w + 2.))
+                        .h(px(h + 2.))
                         .border_1()
                         .border_color(chrome_color(0xe6e6e6, cx)),
                 );
