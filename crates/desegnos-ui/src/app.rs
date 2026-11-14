@@ -320,7 +320,7 @@ pub struct AppView {
     paste_count: usize,
     fill_picker: Option<Entity<gpui_component::color_picker::ColorPickerState>>,
     layer_field: Option<(Uuid, Uuid, Uuid)>,
-    layer_handles: [FocusHandle; 4],
+    layer_handles: [FocusHandle; 8],
     reference_handles: [FocusHandle; 4],
     reference_resize: Option<(desegnos_core::ReferenceItem, i8, i8)>,
     minimap_drag: bool,

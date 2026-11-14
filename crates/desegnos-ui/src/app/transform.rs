@@ -182,11 +182,26 @@ pub(super) fn resized(
 ) -> Rect {
     let (hx, hy) = corner;
     let (dx, dy) = delta;
-    let mut width = (before.width + if hx < 0 { -dx } else { dx }).max(1.);
-    let mut height = (before.height + if hy < 0 { -dy } else { dy }).max(1.);
+    let mut width = if hx == 0 {
+        before.width
+    } else {
+        (before.width + if hx < 0 { -dx } else { dx }).max(1.)
+    };
+    let mut height = if hy == 0 {
+        before.height
+    } else {
+        (before.height + if hy < 0 { -dy } else { dy }).max(1.)
+    };
     if ratio && before.width > 0. && before.height > 0. {
         let aspect = before.width / before.height;
-        if width / aspect >= height {
+        let width_drives = if hy == 0 {
+            true
+        } else if hx == 0 {
+            false
+        } else {
+            width / aspect >= height
+        };
+        if width_drives {
             height = width / aspect;
         } else {
             width = height * aspect;
