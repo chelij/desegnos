@@ -30,6 +30,8 @@ const RIGHT: f64 = 264.;
 /// gap, so a blank canvas opens with the world origin clear of the floating card.
 const EMPTY_CAMERA_X: f64 = crate::theme::SPACE_4 as f64 + 44. + crate::theme::SPACE_3 as f64;
 const TOP: f64 = crate::theme::APP_BAR_HEIGHT as f64;
+/// A boundary's label sits in screen pixels above its top-left corner, one box this tall.
+const BOUNDARY_LABEL_HEIGHT: f64 = 22.;
 #[derive(Clone)]
 struct Surface {
     page: Uuid,
@@ -51,7 +53,6 @@ struct Hit {
 #[derive(Clone)]
 enum DragItem {
     Boundary(Uuid, desegnos_core::PageSize),
-    BoundaryResize(Uuid, desegnos_core::PageSize),
     Reference(desegnos_core::ReferenceItem),
     RequestArea(Uuid, desegnos_core::RequestArea),
     RequestResize(Uuid, desegnos_core::RequestArea, (i8, i8)),
@@ -80,7 +81,6 @@ struct Drag {
     origins: Vec<Hit>,
     copies: Vec<Hit>,
     references: Vec<desegnos_core::ReferenceItem>,
-    reference_copies: Vec<desegnos_core::ReferenceItem>,
     toggle: Option<(Uuid, Uuid, Uuid)>,
     toggle_item: Option<CanvasItem>,
     resize: Option<(i8, i8)>,
@@ -197,6 +197,11 @@ pub struct AppView {
     session: Session,
     display_project: Option<Project>,
     hits: Vec<Hit>,
+    /// The root layer under the pointer, which the canvas outlines at half strength as React's
+    /// `:hover` rule does.
+    hovered_layer: Option<(Uuid, Uuid, Uuid)>,
+    /// The canvas bounds from the last frame, so a pointer over the panels clears the hover.
+    canvas_bounds: Cell<(f64, f64, f64, f64)>,
     surfaces: Vec<Surface>,
     tiles: BTreeMap<TileKey, Arc<RenderImage>>,
     /// Bumped whenever the surfaces change, so stale tiles fall out of the map and their
@@ -305,6 +310,10 @@ pub struct AppView {
     history_group: usize,
     redo_group: usize,
     context_menu: Option<Point<Pixels>>,
+    /// The context menu's entries, one focus handle each, in the reference menu's order.
+    context_handles: [FocusHandle; 11],
+    /// The letters typed so far in the context menu, with the time of the last one.
+    context_search: (String, Option<Instant>),
     /// The inline linked-or-independent choice Ctrl+Shift+V opens at the pointer.
     paste_choice: Option<paste::PasteChoice>,
     /// The saved plain-paste choice, loaded from the app settings; unset means Unlinked.
@@ -313,7 +322,7 @@ pub struct AppView {
     paste_count: usize,
     fill_picker: Option<Entity<gpui_component::color_picker::ColorPickerState>>,
     layer_field: Option<(Uuid, Uuid, Uuid)>,
-    layer_handles: [FocusHandle; 4],
+    layer_handles: [FocusHandle; 8],
     reference_handles: [FocusHandle; 4],
     reference_resize: Option<(desegnos_core::ReferenceItem, i8, i8)>,
     minimap_drag: bool,
@@ -336,6 +345,8 @@ impl AppView {
                 .unwrap(),
             display_project: None,
             hits: vec![],
+            hovered_layer: None,
+            canvas_bounds: Cell::default(),
             surfaces: vec![],
             tiles: BTreeMap::new(),
             tile_generation: 0,
@@ -432,6 +443,8 @@ impl AppView {
             history_group: 0,
             redo_group: 0,
             context_menu: None,
+            context_handles: std::array::from_fn(|_| cx.focus_handle()),
+            context_search: (String::new(), None),
             paste_choice: None,
             paste_default: None,
             paste_count: 0,
@@ -1233,6 +1246,22 @@ impl AppView {
         )
     }
 
+    /// The canvas cursor for the active tool, held keys and drag, following the reference
+    /// app's `.project-canvas` rules: panning and Space win over every armed tool.
+    fn canvas_cursor(&self) -> CursorStyle {
+        if self.hold_pan || self.drag.as_ref().is_some_and(|d| d.pan) {
+            return CursorStyle::ClosedHand;
+        }
+        if self.paint_format {
+            return CursorStyle::DragCopy;
+        }
+        match self.tool {
+            "pan" => CursorStyle::OpenHand,
+            "request" | "boundary" | "pointer" | "text" | "image" | "insert" | "rectangle"
+            | "ellipse" | "line" => CursorStyle::Crosshair,
+            _ => CursorStyle::Arrow,
+        }
+    }
 }
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1329,13 +1358,18 @@ impl Render for AppView {
                 }),
             );
         let [x, y, z] = self.camera;
+        let canvas_width = (width - LEFT - self.right_inset()).max(100.);
+        let canvas_height = (height - TOP - 24.).max(100.);
+        self.canvas_bounds
+            .set((LEFT, TOP, LEFT + canvas_width, TOP + canvas_height));
         let canvas = div()
             .absolute()
             .left(px(LEFT as f32))
             .top(px(TOP as f32))
-            .w(px((width - LEFT - self.right_inset()).max(100.) as f32))
-            .h(px((height - TOP - 24.).max(100.) as f32))
-            .overflow_hidden();
+            .w(px(canvas_width as f32))
+            .h(px(canvas_height as f32))
+            .overflow_hidden()
+            .cursor(self.canvas_cursor());
         let mut canvas = canvas
             .id("canvas-interaction")
             .on_drop::<ExternalPaths>(cx.listener(|s, paths: &ExternalPaths, w, cx| {
@@ -1385,7 +1419,7 @@ impl Render for AppView {
                         div()
                             .absolute()
                             .left(px((x - LEFT + size.x * z) as f32))
-                            .top(px((y - TOP + size.y * z - 22.) as f32))
+                            .top(px((y - TOP + size.y * z - BOUNDARY_LABEL_HEIGHT) as f32))
                             .text_color(tint)
                             .id(SharedString::from(format!("boundary-label-{}", size.id)))
                             .cursor_pointer()
@@ -1420,29 +1454,6 @@ impl Render for AppView {
                             .bg(color(&p.background)),
                     );
             }
-        }
-        if let Some((page, size)) = self.boundary
-            && let Some(boundary) = self
-                .canvas_project()
-                .page(page)
-                .ok()
-                .and_then(|p| p.size(size))
-        {
-            canvas = canvas.child(
-                div()
-                    .absolute()
-                    .left(px(
-                        (x - LEFT + (boundary.x + boundary.width as f64) * z - 4.) as f32,
-                    ))
-                    .top(px(
-                        (y - TOP + (boundary.y + boundary.height as f64) * z - 4.) as f32,
-                    ))
-                    .w(px(8.))
-                    .h(px(8.))
-                    .bg(chrome_color(0xffffff, cx))
-                    .border_1()
-                    .border_color(rgb(0x0d99ff)),
-            );
         }
         for (image, rect) in self.visible_tiles(width, height, window) {
             canvas = canvas.child(
@@ -1527,6 +1538,28 @@ impl Render for AppView {
                 }
             }
         }
+        // React outlines the layer under the pointer at half strength, so the press target
+        // reads without looking selected. Only a boundary's root layers answer, as React's
+        // direct-child selector has it, and never while playing.
+        let hovered = self.hovered_layer.and_then(|(page, element, size)| {
+            self.hits
+                .iter()
+                .find(|h| h.page == page && h.element.id == element && h.size == size)
+        });
+        if self.play.is_none()
+            && let Some(h) = hovered
+        {
+            canvas = canvas.child(
+                div()
+                    .absolute()
+                    .left(px((x - LEFT + h.rect.x * z) as f32))
+                    .top(px((y - TOP + h.rect.y * z) as f32))
+                    .w(px((h.rect.width * z) as f32))
+                    .h(px((h.rect.height * z) as f32))
+                    .border_1()
+                    .border_color(rgba(0x0d99ff8c)),
+            );
+        }
         // React outlines a sole canvas item; a multi-selection shows only the union box and
         // its handles, counting reference items and pointers as well as layers.
         let outlines = self.selection();
@@ -1566,6 +1599,7 @@ impl Render for AppView {
                     .h(px(height as f32))
                     .bg(rgba(0x0d99ff1a))
                     .border_1()
+                    .border_dashed()
                     .border_color(rgb(0x0d99ff)),
             );
         }
@@ -1622,7 +1656,7 @@ impl Render for AppView {
                 div()
                     .absolute()
                     .left(px((x - LEFT + rect.x * z) as f32))
-                    .top(px((y - TOP + rect.y * z - 22.) as f32))
+                    .top(px((y - TOP + rect.y * z - BOUNDARY_LABEL_HEIGHT) as f32))
                     .flex()
                     .items_baseline()
                     .gap(px(crate::theme::SPACE_2))

@@ -37,15 +37,6 @@ impl AppView {
             .collect()
     }
     pub(super) fn reference_selected(&self, id: Uuid) -> bool {
-        if let Some(drag) = self.drag.as_ref().filter(|d| {
-            d.modifiers.alt
-                && d.resize.is_none()
-                && !d.pan
-                && d.dx.abs() + d.dy.abs() > 2.
-                && matches!(d.item, None | Some(DragItem::Reference(_)))
-        }) {
-            return drag.reference_copies.iter().any(|r| r.id == id);
-        }
         self.reference == Some(id) || self.selected_items.contains(&CanvasItem::Reference(id))
     }
     pub(super) fn selection_bounds(&self) -> Option<Rect> {
@@ -56,24 +47,5 @@ impl AppView {
                 .map(|h| h.rect)
                 .chain(self.selected_references().iter().map(|r| r.rect)),
         )
-    }
-
-    pub(super) fn reference_copies(&self) -> Vec<desegnos_core::ReferenceItem> {
-        self.selected_references()
-            .into_iter()
-            .map(|mut r| {
-                r.id = Uuid::new_v4();
-                if let desegnos_core::ReferenceKind::Element { element, .. } = &mut r.kind {
-                    fn renew(element: &mut Element) {
-                        element.id = Uuid::new_v4();
-                        for child in &mut element.children {
-                            renew(child);
-                        }
-                    }
-                    renew(element);
-                }
-                r
-            })
-            .collect()
     }
 }

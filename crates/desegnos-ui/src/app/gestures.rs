@@ -104,11 +104,6 @@ impl AppView {
             } else {
                 vec![]
             },
-            reference_copies: if matches!(item, DragItem::Reference(_)) {
-                self.reference_copies()
-            } else {
-                vec![]
-            },
             toggle: None,
             toggle_item: None,
             resize: None,
@@ -123,7 +118,7 @@ impl AppView {
         let dx = drag.dx / drag.camera[2];
         let dy = drag.dy / drag.camera[2];
         match item {
-            DragItem::Boundary(page, size) | DragItem::BoundaryResize(page, size) => {
+            DragItem::Boundary(page, size) => {
                 let mut size = size.clone();
                 let boundaries = if drag.modifiers.control || drag.modifiers.platform {
                     vec![]
@@ -131,67 +126,32 @@ impl AppView {
                     super::boundary_layout::boundary_rects(self.session.project())
                 };
                 let threshold = 6. / drag.camera[2];
-                if matches!(item, DragItem::BoundaryResize(..)) {
-                    let rect = Rect {
-                        x: size.x,
-                        y: size.y,
-                        width: (size.width as f64 + dx).max(1.),
-                        height: (size.height as f64 + dy).max(1.),
-                    };
-                    let snapped = super::boundary_layout::snap_boundary_rect(
-                        rect,
-                        &boundaries,
-                        threshold,
-                        super::boundary_layout::BoundarySnap {
-                            exclude: Some(size.id),
-                            fallback: rect,
-                            corner: Some((true, true)),
-                            from_centre: false,
-                        },
-                    );
-                    size.width = snapped.width.round().clamp(1., 40000.) as u32;
-                    size.height = snapped.height.round().clamp(1., 40000.) as u32;
-                } else {
-                    let rect = Rect {
-                        x: size.x + dx,
-                        y: size.y + dy,
-                        width: size.width as f64,
-                        height: size.height as f64,
-                    };
-                    let (x, y) = self.snap_point((rect.x, rect.y), Some(size.id));
-                    let snapped = super::boundary_layout::snap_boundary_rect(
-                        rect,
-                        &boundaries,
-                        threshold,
-                        super::boundary_layout::BoundarySnap {
-                            exclude: Some(size.id),
-                            fallback: Rect { x, y, ..rect },
-                            corner: None,
-                            from_centre: false,
-                        },
-                    );
-                    size.x = snapped.x;
-                    size.y = snapped.y;
-                }
+                let rect = Rect {
+                    x: size.x + dx,
+                    y: size.y + dy,
+                    width: size.width as f64,
+                    height: size.height as f64,
+                };
+                let (x, y) = self.snap_point((rect.x, rect.y), Some(size.id));
+                let snapped = super::boundary_layout::snap_boundary_rect(
+                    rect,
+                    &boundaries,
+                    threshold,
+                    super::boundary_layout::BoundarySnap {
+                        exclude: Some(size.id),
+                        fallback: Rect { x, y, ..rect },
+                        corner: None,
+                        from_centre: false,
+                    },
+                );
+                size.x = snapped.x;
+                size.y = snapped.y;
                 let (placements, reference) =
                     super::boundary_layout::place(self.session.project(), *page, &size);
-                if matches!(item, DragItem::BoundaryResize(..)) {
-                    vec![Command::UpdatePageSize {
-                        page_id: *page,
-                        size_id: size.id,
-                        label: None,
-                        width: Some(size.width),
-                        height: Some(size.height),
-                        kind: None,
-                        moves: placements,
-                        reference,
-                    }]
-                } else {
-                    vec![Command::SetCanvasLayout {
-                        placements,
-                        reference,
-                    }]
-                }
+                vec![Command::SetCanvasLayout {
+                    placements,
+                    reference,
+                }]
             }
             DragItem::Reference(item) => vec![Command::UpdateReferenceItem {
                 item_id: item.id,
