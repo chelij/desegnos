@@ -1387,7 +1387,7 @@ impl AppView {
                     });
                 }
             },
-            FieldRule::number(None, None),
+            FieldRule::number(None, None).normalised(normalize_angle),
             window,
             cx,
         ));

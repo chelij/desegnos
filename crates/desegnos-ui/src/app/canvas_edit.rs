@@ -497,6 +497,9 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.scrub_move(e, window, cx) {
+            return;
+        }
         if self.resize_dock(e, window, cx) {
             return;
         }

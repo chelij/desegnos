@@ -1318,18 +1318,20 @@ impl Render for AppView {
             .on_mouse_move(cx.listener(Self::movement))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|s, _, _, cx| {
+                cx.listener(|s, _, window, cx| {
                     s.minimap_drag = false;
                     s.finish_dock_resize(cx);
                     s.settle_slider_preview(cx);
+                    s.settle_scrub(window, cx);
                 }),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
-                cx.listener(|s, _, _, cx| {
+                cx.listener(|s, _, window, cx| {
                     s.minimap_drag = false;
                     s.finish_dock_resize(cx);
                     s.settle_slider_preview(cx);
+                    s.settle_scrub(window, cx);
                 }),
             );
         let [x, y, z] = self.camera;
@@ -1834,6 +1836,7 @@ mod imports;
 mod inline_text;
 mod insert;
 mod layers;
+mod number_expression;
 mod palette;
 mod panels;
 mod paste;

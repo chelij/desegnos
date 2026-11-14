@@ -889,6 +889,7 @@ impl AppView {
                         None,
                         &state,
                         false,
+                        None,
                         cx,
                     ))
                     .children(hint),
@@ -1157,10 +1158,12 @@ impl AppView {
                 Some(f64::from(linked.width)),
                 "W",
                 move |s, text, cx| {
-                    let Ok(width) = text.trim().parse::<u32>() else {
+                    let Ok(value) = text.trim().parse::<f64>() else {
                         return;
                     };
-                    if !(1..=desegnos_core::limits::MAX_VIEWPORT_SIDE).contains(&width) {
+                    let width = value.round();
+                    let (low, high) = (1., f64::from(desegnos_core::limits::MAX_VIEWPORT_SIDE));
+                    if !(low..=high).contains(&width) {
                         return;
                     }
                     let Ok(page) = s.session.project().page(page_id) else {
@@ -1169,6 +1172,7 @@ impl AppView {
                     let Some(mut resized) = page.size(linked_id).cloned() else {
                         return;
                     };
+                    let width = width as u32;
                     if resized.width == width {
                         return;
                     }
@@ -1203,10 +1207,12 @@ impl AppView {
                 Some(f64::from(linked.height)),
                 "H",
                 move |s, text, cx| {
-                    let Ok(height) = text.trim().parse::<u32>() else {
+                    let Ok(value) = text.trim().parse::<f64>() else {
                         return;
                     };
-                    if !(1..=desegnos_core::limits::MAX_VIEWPORT_SIDE).contains(&height) {
+                    let height = value.round();
+                    let (low, high) = (1., f64::from(desegnos_core::limits::MAX_VIEWPORT_SIDE));
+                    if !(low..=high).contains(&height) {
                         return;
                     }
                     let Ok(page) = s.session.project().page(page_id) else {
@@ -1215,6 +1221,7 @@ impl AppView {
                     let Some(mut resized) = page.size(linked_id).cloned() else {
                         return;
                     };
+                    let height = height as u32;
                     if resized.height == height {
                         return;
                     }
@@ -1399,6 +1406,7 @@ impl AppView {
                             Some("px"),
                             &width_state,
                             false,
+                            None,
                             cx,
                         )),
                 )
@@ -1412,6 +1420,7 @@ impl AppView {
                             Some("px"),
                             &height_state,
                             false,
+                            None,
                             cx,
                         )),
                 );
