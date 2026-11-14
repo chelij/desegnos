@@ -2318,8 +2318,14 @@ impl AppView {
             .project()
             .pointers
             .iter()
-            .map(|pointer| (pointer.id, self.pointer_label(pointer)))
-            .filter(|(_, label)| label.to_lowercase().contains(query))
+            .map(|pointer| {
+                (
+                    pointer.id,
+                    self.pointer_label(pointer),
+                    pointer.is_broken(self.session.project()),
+                )
+            })
+            .filter(|(_, label, _)| label.to_lowercase().contains(query))
             .collect::<Vec<_>>();
         if pointers.is_empty() {
             return div();
@@ -2330,10 +2336,11 @@ impl AppView {
             .gap_1()
             .w_full()
             .pl(px(crate::theme::SPACE_5));
-        for (id, label) in pointers {
+        for (id, label, broken) in pointers {
             let picked = self.pointer == Some(id)
                 || self.selected_items.contains(&CanvasItem::Pointer(id));
             let t = crate::theme::tokens(cx);
+            let colour = if broken { t.warning } else { t.muted };
             let mut row = div()
                 .id(SharedString::from(format!("pointer-{id}")))
                 .flex()
@@ -2343,7 +2350,7 @@ impl AppView {
                 .min_h(px(crate::theme::CONTROL_MD))
                 .rounded(px(crate::theme::RADIUS_SM))
                 .text_size(px(crate::theme::TEXT_XS))
-                .text_color(t.muted)
+                .text_color(colour)
                 .on_mouse_down(
                     MouseButton::Right,
                     cx.listener(move |s, e: &MouseDownEvent, window, cx| {
@@ -2375,7 +2382,7 @@ impl AppView {
                             d.bg(t.selected).border_color(t.accent)
                         })
                         .when(!picked, move |d| d.hover(move |d| d.bg(t.surface_muted)))
-                        .child(icon("arrow-right", 12., t.muted))
+                        .child(icon("arrow-right", 12., colour))
                         .tooltip(crate::ui::tip(label.clone()))
                         .child(div().truncate().child(label))
                         .on_click(cx.listener(move |s, _, w, cx| {
