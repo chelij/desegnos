@@ -36,6 +36,34 @@ fn edited_ago(created_at: i64, now: i64) -> String {
         .unwrap_or_else(|| "just now".into())
 }
 
+/// React's `<details>`/`<summary>`: a title with a caret that opens and closes its section.
+/// Both start collapsed, as they do in the reference panel.
+fn export_summary(id: &'static str, title: &'static str, open: bool, cx: &App) -> Stateful<Div> {
+    let t = crate::theme::tokens(cx);
+    div()
+        .id(id)
+        .w_full()
+        .flex()
+        .items_center()
+        .gap_1()
+        .cursor_pointer()
+        .child(if open {
+            icon("chevron-down", 12., t.muted)
+        } else {
+            icon("chevron-right", 12., t.muted)
+        })
+        .child(title)
+}
+
+fn export_open(view: &AppView, key: &str) -> bool {
+    view.cache.get(key).and_then(Value::as_bool).unwrap_or(false)
+}
+
+fn toggle_export_section(view: &mut AppView, key: &str) {
+    let open = export_open(view, key);
+    view.cache.insert(key.to_owned(), json!(!open));
+}
+
 impl AppView {
     pub(super) fn history_panel(
         &mut self,
@@ -859,13 +887,16 @@ impl AppView {
                 card = card.child(div().text_color(t.muted).child(line));
             }
             if let Some(summary) = job["summary"].as_str().filter(|text| !text.is_empty()) {
-                card = card
-                    .child(div().font_weight(FontWeight::BOLD).child("AI notes"))
-                    .child(
-                        div()
-                            .text_color(t.muted)
-                            .child(summary.to_owned()),
-                    );
+                let open = export_open(self, "export-notes-open");
+                card = card.child(export_summary("export-notes", "AI notes", open, cx).on_click(
+                    cx.listener(|s, _, _, cx| {
+                        toggle_export_section(s, "export-notes-open");
+                        cx.notify();
+                    }),
+                ));
+                if open {
+                    card = card.child(div().text_color(t.muted).child(summary.to_owned()));
+                }
             }
             if job["usage"].is_object() {
                 let input = job["usage"]["inputTokens"].as_u64().unwrap_or(0);
@@ -880,24 +911,29 @@ impl AppView {
             }
             let pages = job["pages"].as_array().cloned().unwrap_or_default();
             if !pages.is_empty() {
-                let mut files = div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(div().font_weight(FontWeight::BOLD).child("Files"));
-                for page in pages {
-                    let name = page["name"].as_str().unwrap_or("Boundary");
-                    let file = page["file"]
-                        .as_str()
-                        .filter(|file| !file.is_empty())
-                        .unwrap_or_else(|| page["output"].as_str().unwrap_or_default());
-                    files = files.child(
-                        div()
-                            .text_color(t.muted)
-                            .child(format!("{name} → {file}")),
-                    );
+                let open = export_open(self, "export-files-open");
+                card = card.child(export_summary("export-files", "Files", open, cx).on_click(
+                    cx.listener(|s, _, _, cx| {
+                        toggle_export_section(s, "export-files-open");
+                        cx.notify();
+                    }),
+                ));
+                if open {
+                    let mut files = div().flex().flex_col().gap_1();
+                    for page in pages {
+                        let name = page["name"].as_str().unwrap_or("Boundary");
+                        let file = page["file"]
+                            .as_str()
+                            .filter(|file| !file.is_empty())
+                            .unwrap_or_else(|| page["output"].as_str().unwrap_or_default());
+                        files = files.child(
+                            div()
+                                .text_color(t.muted)
+                                .child(format!("{name} → {file}")),
+                        );
+                    }
+                    card = card.child(files);
                 }
-                card = card.child(files);
             }
             for warning in job["warnings"].as_array().cloned().unwrap_or_default() {
                 if let Some(text) = warning.as_str() {
