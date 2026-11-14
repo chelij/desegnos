@@ -2,6 +2,7 @@ use super::*;
 use desegnos_core::{
     BoundaryKind, PageSize, Pointer, PointerKind, PointerSource, PointerTarget, ReferenceKind,
 };
+use gpui_component::input::Input;
 
 impl AppView {
     pub(super) fn pointer_points(
@@ -395,110 +396,139 @@ impl AppView {
             return body;
         };
         let id = item.id;
-        if let ReferenceKind::Note { text } = &item.kind {
-            body = body
-                .child(self.fields.surface_input(
-                    &format!("reference-{id}"),
-                    "Note",
-                    text.clone(),
+        match &item.kind {
+            ReferenceKind::Note { text } => {
+                let state = self.property_state(
+                    &format!("reference-{id}-note"),
+                    text,
+                    "Reference note",
                     FieldMode::Multiline,
-                    window,
-                    cx,
-                ))
-                .child(self.button(
-                    "save-note",
-                    "Save note",
-                    move |s, _, cx| {
-                        let text = s.fields.value(&format!("reference-{id}"), cx);
+                    false,
+                    Rc::new(move |s, text, cx| {
                         s.execute(
                             Command::UpdateReferenceItem {
                                 item_id: id,
                                 rect: None,
-                                text: Some(text),
+                                text: Some(text.to_owned()),
                                 url: None,
                                 title: None,
                                 color: None,
                             },
                             cx,
                         );
-                    },
-                    cx,
-                ));
-        }
-        for (field, label, value) in [
-            ("x", "X", item.rect.x),
-            ("y", "Y", item.rect.y),
-            ("width", "Width", item.rect.width),
-            ("height", "Height", item.rect.height),
-        ] {
-            body = body.child(self.fields.surface_input(
-                &format!("reference-{id}-{field}"),
-                label,
-                value.to_string(),
-                FieldMode::Single,
-                window,
-                cx,
-            ));
-        }
-        let editable = match &item.kind {
-            ReferenceKind::Link { url, title } => vec![
-                ("url", "Address", url.clone()),
-                ("title", "Title", title.clone()),
-            ],
-            ReferenceKind::Swatch { color } => vec![("color", "Colour", color.clone())],
-            _ => vec![],
-        };
-        for (field, label, value) in &editable {
-            body = body.child(self.fields.surface_input(
-                &format!("reference-{id}-{field}"),
-                label,
-                value.clone(),
-                FieldMode::Single,
-                window,
-                cx,
-            ));
-        }
-        body = body.child(self.button(
-            "apply-reference",
-            "Apply",
-            move |s, _, cx| {
-                let values = ["x", "y", "width", "height"].map(|field| {
-                    s.fields
-                        .value(&format!("reference-{id}-{field}"), cx)
-                        .parse::<f64>()
-                        .ok()
-                        .filter(|v| v.is_finite())
-                });
-                let [Some(x), Some(y), Some(width), Some(height)] = values else {
-                    s.error = Some("Enter valid reference dimensions.".into());
-                    cx.notify();
-                    return;
-                };
-                let field = |name| {
-                    editable
-                        .iter()
-                        .any(|(key, _, _)| *key == name)
-                        .then(|| s.fields.value(&format!("reference-{id}-{name}"), cx))
-                };
-                s.execute(
-                    Command::UpdateReferenceItem {
-                        item_id: id,
-                        rect: Some(Rect {
-                            x,
-                            y,
-                            width,
-                            height,
-                        }),
-                        text: None,
-                        url: field("url"),
-                        title: field("title"),
-                        color: field("color"),
-                    },
+                    }),
+                    window,
                     cx,
                 );
-            },
-            cx,
-        ));
+                let t = crate::theme::tokens(cx);
+                body = body.child(
+                    div()
+                        .w_full()
+                        .min_w(px(0.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(crate::theme::SPACE_3))
+                        .child(
+                            div()
+                                .text_size(px(crate::theme::TEXT_XS))
+                                .font_weight(crate::theme::WEIGHT_REGULAR)
+                                .text_color(t.muted)
+                                .child("Note"),
+                        )
+                        .child(
+                            Input::new(&state)
+                                .small()
+                                .h(px(84.))
+                                .w_full()
+                                .rounded(px(crate::theme::RADIUS_SM))
+                                .border_color(t.border)
+                                .bg(t.surface_raised)
+                                .text_size(px(crate::theme::TEXT_SM)),
+                        ),
+                );
+            }
+            ReferenceKind::Link { url, title } => {
+                body = body.child(self.field_labeled_text(
+                    property_fields::LabeledText {
+                        key: &format!("reference-{id}-url"),
+                        label: "Address",
+                        value: Some(url.as_str()),
+                        placeholder: "https://example.com",
+                    },
+                    move |s, text, cx| {
+                        let url = text.trim();
+                        if !desegnos_core::limits::valid_http_url(url) {
+                            s.error =
+                                Some("Enter an http or https address without credentials.".into());
+                            cx.notify();
+                            return;
+                        }
+                        s.execute(
+                            Command::UpdateReferenceItem {
+                                item_id: id,
+                                rect: None,
+                                text: None,
+                                url: Some(url.to_owned()),
+                                title: None,
+                                color: None,
+                            },
+                            cx,
+                        );
+                    },
+                    window,
+                    cx,
+                ));
+                body = body.child(self.field_labeled_text(
+                    property_fields::LabeledText {
+                        key: &format!("reference-{id}-title"),
+                        label: "Title",
+                        value: Some(title.as_str()),
+                        placeholder: "Title",
+                    },
+                    move |s, text, cx| {
+                        s.execute(
+                            Command::UpdateReferenceItem {
+                                item_id: id,
+                                rect: None,
+                                text: None,
+                                url: None,
+                                title: Some(text.to_owned()),
+                                color: None,
+                            },
+                            cx,
+                        );
+                    },
+                    window,
+                    cx,
+                ));
+            }
+            ReferenceKind::Swatch { color } => {
+                body = body.child(self.field_labeled_text(
+                    property_fields::LabeledText {
+                        key: &format!("reference-{id}-color"),
+                        label: "Colour",
+                        value: Some(color.as_str()),
+                        placeholder: "#000000",
+                    },
+                    move |s, text, cx| {
+                        s.execute(
+                            Command::UpdateReferenceItem {
+                                item_id: id,
+                                rect: None,
+                                text: None,
+                                url: None,
+                                title: None,
+                                color: Some(text.to_owned()),
+                            },
+                            cx,
+                        );
+                    },
+                    window,
+                    cx,
+                ));
+            }
+            _ => {}
+        }
         body.child(self.button(
             "remove-reference",
             "Delete reference",
