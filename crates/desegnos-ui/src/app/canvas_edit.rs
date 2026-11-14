@@ -176,7 +176,7 @@ impl AppView {
                         && wy <= h.rect.y + h.rect.height
                 })
                 .map(|h| (h.page, h.element.id, h.size));
-            if e.modifiers.shift {
+            if e.modifiers.shift || e.modifiers.control || e.modifiers.platform {
                 if let Some(target) = target {
                     if self.selected == Some(target) || self.additional.contains(&target) {
                         // A click removes it; dragging retains the selection for axis locking.
