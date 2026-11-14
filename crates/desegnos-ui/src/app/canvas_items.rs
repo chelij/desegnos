@@ -503,14 +503,18 @@ impl AppView {
                 ));
             }
             ReferenceKind::Swatch { color } => {
-                body = body.child(self.field_labeled_text(
-                    property_fields::LabeledText {
-                        key: &format!("reference-{id}-color"),
-                        label: "Colour",
-                        value: Some(color.as_str()),
-                        placeholder: "#000000",
-                    },
-                    move |s, text, cx| {
+                body = body.child(self.colour_field(
+                    &format!("reference-{id}-color"),
+                    "Colour",
+                    Some(color.as_str()),
+                    false,
+                    "#ffffff",
+                    false,
+                    "reference-colour",
+                    move |s, value, cx| {
+                        let Some(value) = value else {
+                            return;
+                        };
                         s.execute(
                             Command::UpdateReferenceItem {
                                 item_id: id,
@@ -518,7 +522,7 @@ impl AppView {
                                 text: None,
                                 url: None,
                                 title: None,
-                                color: Some(text.to_owned()),
+                                color: Some(value),
                             },
                             cx,
                         );
