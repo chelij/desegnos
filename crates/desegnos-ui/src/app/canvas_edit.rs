@@ -110,18 +110,6 @@ impl AppView {
         }
         let wx = (f64::from(e.position.x) - self.camera[0]) / self.camera[2];
         let wy = (f64::from(e.position.y) - self.camera[1]) / self.camera[2];
-        if !pan && self.tool == "select" {
-            if let Some((id, area, corner)) = self.request_handle_at(wx, wy) {
-                self.begin_item_drag(e, DragItem::RequestResize(id, area, corner));
-                cx.notify();
-                return;
-            }
-            if let Some((id, area)) = self.selected_request_under(wx, wy) {
-                self.begin_item_drag(e, DragItem::RequestArea(id, area));
-                cx.notify();
-                return;
-            }
-        }
         // React selects a text layer on a single click and only edits it on a double-click:
         // the second press of the burst edits, and a third press is a fresh single click.
         if self.tool == "select"
@@ -784,13 +772,6 @@ impl AppView {
                 self.additional = selection;
                 self.selected_items.clear();
                 self.reference = None;
-            }
-            if matches!(
-                drag.item,
-                Some(DragItem::RequestArea(..) | DragItem::RequestResize(..))
-            ) {
-                // A request update is burstable; clear the last one so each drag is one step.
-                self.invoke("end_history_step", json!({}), cx);
             }
             // React reselects the layers where they landed, so a cross-boundary drop keeps
             // them selected.

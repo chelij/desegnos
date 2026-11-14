@@ -54,8 +54,6 @@ struct Hit {
 enum DragItem {
     Boundary(Uuid, desegnos_core::PageSize),
     Reference(desegnos_core::ReferenceItem),
-    RequestArea(Uuid, desegnos_core::RequestArea),
-    RequestResize(Uuid, desegnos_core::RequestArea, (i8, i8)),
     Draw(&'static str),
 }
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
