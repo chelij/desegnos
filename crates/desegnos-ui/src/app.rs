@@ -129,6 +129,7 @@ enum NoticeActionKind {
     AiSettings,
     ChooseLocation,
     CopyLink(String),
+    CopyCrashLink(String),
     ReportCrash,
     DismissCrash,
     Undo,
