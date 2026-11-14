@@ -1223,6 +1223,7 @@ impl AppView {
                             }
                             s.execute(Command::UpdateTextStyle { style }, cx);
                         },
+                        property_fields::FieldRule::number(None, None),
                         window,
                         cx,
                     ));
@@ -1832,6 +1833,7 @@ impl AppView {
         if has_behaviour {
             line = line.child(
                 div()
+                    .id(SharedString::from(format!("layer-behaviour-{id}")))
                     .flex_none()
                     .w(px(18.))
                     .h(px(18.))
@@ -2556,7 +2558,7 @@ impl AppView {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
         for (index, action) in LAYER_MENU_ACTIONS.iter().enumerate() {
             let enabled = self.menu_action_enabled(action);
-            let (label, shortcut) = Self::action_binding(action).unwrap_or_else(|| (action.to_owned(), String::new()));
+            let (label, shortcut) = Self::action_binding(action).unwrap_or_else(|| (action.to_string(), String::new()));
             let mut row = div()
                 .id(SharedString::from(format!("layer-menu-{action}")))
                 .h(px(28.))

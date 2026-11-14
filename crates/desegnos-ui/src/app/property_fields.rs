@@ -11,6 +11,8 @@ use gpui_component::{
 };
 
 pub(super) type Commit = Rc<dyn Fn(&mut AppView, &str, &mut Context<AppView>)>;
+pub(super) type Resolve = Rc<dyn Fn(&str, &str) -> Option<String>>;
+pub(super) type SliderCommit = Rc<dyn Fn(&mut AppView, f64, &mut Context<AppView>)>;
 
 /// React's `useFieldDraft` constraint: what a draft must be before it commits, and the hint
 /// shown under the field when the last entry was rejected.
@@ -19,7 +21,7 @@ pub(super) struct FieldRule {
     valid: Rc<dyn Fn(&str) -> bool>,
     constraint: SharedString,
     /// React's `resolve`: turns a draft into the text to commit, or `None` when invalid.
-    resolve: Option<Rc<dyn Fn(&str, &str) -> Option<String>>>,
+    resolve: Option<Resolve>,
     /// The bounds the value is checked against and a scrub clamps to.
     min: Option<f64>,
     max: Option<f64>,
@@ -173,7 +175,7 @@ pub(super) struct PropertyFields {
     pub(super) sliders: BTreeMap<String, Entity<gpui_component::slider::SliderState>>,
     /// The slider's dragged value while the pointer is down; it commits once on release.
     pub(super) slider_preview: Option<f64>,
-    pub(super) slider_commit: Option<Rc<dyn Fn(&mut AppView, f64, &mut Context<AppView>)>>,
+    pub(super) slider_commit: Option<SliderCommit>,
     /// The number field whose prefix is being dragged, and the value it shows meanwhile.
     pub(super) scrub: Option<Scrub>,
     /// The hint under a field whose last entry was rejected, with the attempt that showed it so
@@ -271,6 +273,7 @@ impl AppView {
             let input = match mode {
                 FieldMode::Multiline => input.multi_line(true),
                 FieldMode::Password => input.masked(true),
+                FieldMode::SingleClearing => input.clean_on_escape(),
                 FieldMode::Single => input,
             };
             input.default_value(value.to_owned())
@@ -656,7 +659,7 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> Div {
         let busy = self.properties_busy();
-        let settle: Rc<dyn Fn(&mut AppView, f64, &mut Context<AppView>)> = Rc::new(commit);
+        let settle: SliderCommit = Rc::new(commit);
         self.property_fields.slider_commit = Some(settle);
         let shown = self.property_fields.slider_preview.or(percent).unwrap_or(0.);
         let state = match self.property_fields.sliders.get(key).cloned() {
@@ -742,7 +745,7 @@ impl AppView {
                 moved: false,
                 min,
                 max,
-                normalise,
+                normalise: normalise.clone(),
             });
             cx.notify();
         }))

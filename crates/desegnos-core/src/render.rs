@@ -822,9 +822,7 @@ fn paint_text(
     available: f64,
     out: &mut Vec<Item>,
 ) -> Option<Rect> {
-    let Some(text) = text_of(element) else {
-        return None;
-    };
+    let text = text_of(element)?;
     if text.trim().is_empty() {
         return None;
     }

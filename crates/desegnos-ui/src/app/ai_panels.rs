@@ -1712,7 +1712,7 @@ impl AppView {
                 generation_status_label(generation["status"].as_str().unwrap_or_default())
             );
             let mut row = div()
-                .id(format!("past-generation-{id}"))
+                .id(SharedString::from(format!("past-generation-{id}")))
                 .w_full()
                 .flex()
                 .flex_col()
