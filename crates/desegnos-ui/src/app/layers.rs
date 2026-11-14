@@ -31,20 +31,11 @@ type SectionAdd = Option<(
 struct LayerDrag {
     project: Uuid,
     targets: Vec<(Uuid, Uuid, Uuid)>,
-    label: String,
-    position: Point<Pixels>,
 }
 impl Render for LayerDrag {
+    /// React drags layers without a floating image, so the preview draws nothing.
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div().pl(self.position.x).pt(self.position.y).child(
-            div()
-                .px(px(crate::theme::SPACE_3))
-                .py(px(crate::theme::SPACE_2))
-                .rounded(px(crate::theme::RADIUS_SM))
-                .bg(rgb(0x0d99ff))
-                .text_color(rgb(0xffffff))
-                .child(self.label.clone()),
-        )
+        div()
     }
 }
 
@@ -1942,8 +1933,6 @@ impl AppView {
             } else {
                 vec![target]
             },
-            label: label.clone(),
-            position: Point::default(),
         };
         let can_contain = row.element.kind.holds_children();
         let model = row.clone();
@@ -1954,10 +1943,8 @@ impl AppView {
         if movable {
             line = line
                 .cursor(CursorStyle::OpenHand)
-                .on_drag(payload, |payload: &LayerDrag, position, _, cx| {
-                    let mut payload = payload.clone();
-                    payload.position = position;
-                    cx.new(|_| payload)
+                .on_drag(payload, |payload: &LayerDrag, _, _, cx| {
+                    cx.new(|_| payload.clone())
                 })
                 .on_drag_move::<LayerDrag>(cx.listener(move |s, e: &DragMoveEvent<LayerDrag>, _, cx| {
                     let offset = f32::from(e.event.position.y - e.bounds.top())
