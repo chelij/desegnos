@@ -76,7 +76,7 @@ impl AppView {
                     body = body
                         .child(self.fields.input(
                             "save-name",
-                            "Name",
+                            "Project name",
                             self.session.project().name.clone(),
                             FieldMode::Single,
                             window,
@@ -108,9 +108,14 @@ impl AppView {
                                     cx,
                                 )),
                         );
+                    // React's submit reads "Saving…" while a save it started is in flight.
+                    let saving = self
+                        .pending
+                        .iter()
+                        .any(|p| p.command == "save_untitled_project");
                     actions = actions.child(self.button(
                         "save-named",
-                        "Save",
+                        if saving { "Saving…" } else { "Save project" },
                         |s, _, cx| s.save_named(cx),
                         cx,
                     ));

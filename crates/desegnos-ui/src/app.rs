@@ -813,6 +813,13 @@ impl AppView {
                         .iter()
                         .any(|p| p.command == "edit_project")
             }
+            "save-named" => {
+                self.fields.value("save-name", cx).trim().is_empty()
+                    || self
+                        .pending
+                        .iter()
+                        .any(|p| p.command == "save_untitled_project")
+            }
             _ => false,
         };
         let button = crate::ui::button(id.to_owned(), label.to_owned(), cx);
