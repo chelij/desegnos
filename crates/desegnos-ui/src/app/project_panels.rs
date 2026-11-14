@@ -1188,12 +1188,16 @@ impl AppView {
             .px(px(crate::theme::SPACE_5))
             .border_b_1()
             .border_color(t.border_soft);
-        for (id, label) in [
+        let sections = [
             ("overview", "Overview"),
             ("brief", "Brief"),
             ("decisions", "Rules"),
             ("exceptions", "Exceptions"),
-        ] {
+        ];
+        for (index, (id, label)) in sections.into_iter().enumerate() {
+            // Roving focus: only the selected tab is a tab stop, as React's tabIndex does.
+            let handle = self.brief_handles[index].clone().tab_stop(tab == id);
+            let click_handle = handle.clone();
             nav = nav.child(
                 crate::ui::tab(
                     SharedString::from(format!("brief-tab-{id}")),
@@ -1201,9 +1205,25 @@ impl AppView {
                     tab == id,
                     cx,
                 )
-                .on_click(cx.listener(move |s, _, _, cx| {
+                .track_focus(&handle)
+                .on_click(cx.listener(move |s, _, window, cx| {
                     s.cache.insert("brief-tab".into(), json!(id));
+                    window.focus(&click_handle);
                     cx.notify();
+                }))
+                .on_key_down(cx.listener(move |s, e: &KeyDownEvent, window, cx| {
+                    let next = match e.keystroke.key.as_str() {
+                        "home" => 0,
+                        "end" => sections.len() - 1,
+                        "left" | "arrowleft" => (index + sections.len() - 1) % sections.len(),
+                        "right" | "arrowright" => (index + 1) % sections.len(),
+                        _ => return,
+                    };
+                    s.cache
+                        .insert("brief-tab".into(), json!(sections[next].0));
+                    window.focus(&s.brief_handles[next]);
+                    cx.notify();
+                    cx.stop_propagation();
                 })),
             );
         }
