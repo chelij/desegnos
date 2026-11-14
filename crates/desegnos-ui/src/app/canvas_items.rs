@@ -417,6 +417,7 @@ impl AppView {
                             cx,
                         );
                     }),
+                    None,
                     window,
                     cx,
                 );
@@ -616,6 +617,7 @@ impl AppView {
                     cx,
                 );
             }),
+            None,
             window,
             cx,
         );
@@ -869,17 +871,28 @@ impl AppView {
                         cx,
                     );
                 }),
+                Some(property_fields::FieldRule::new(
+                    |text| text.trim().starts_with('/'),
+                    "Start the path with /.",
+                )),
                 window,
                 cx,
             );
-            body = body.child(crate::ui::prefixed_field(
-                SharedString::from(format!("field-boundary-path-{page_id}")),
-                "URL",
-                None,
-                &state,
-                false,
-                cx,
-            ));
+            let hint = self.constraint_hint(&format!("boundary-path-{page_id}"), cx);
+            body = body.child(
+                div()
+                    .relative()
+                    .w_full()
+                    .child(crate::ui::prefixed_field(
+                        SharedString::from(format!("field-boundary-path-{page_id}")),
+                        "URL",
+                        None,
+                        &state,
+                        false,
+                        cx,
+                    ))
+                    .children(hint),
+            );
         }
         let request_text = self
             .boundary_request(page_id)
@@ -1176,6 +1189,10 @@ impl AppView {
                         cx,
                     );
                 },
+                property_fields::FieldRule::whole(
+                    1.,
+                    f64::from(desegnos_core::limits::MAX_VIEWPORT_SIDE),
+                ),
                 window,
                 cx,
             ));
@@ -1218,6 +1235,10 @@ impl AppView {
                         cx,
                     );
                 },
+                property_fields::FieldRule::whole(
+                    1.,
+                    f64::from(desegnos_core::limits::MAX_VIEWPORT_SIDE),
+                ),
                 window,
                 cx,
             ));

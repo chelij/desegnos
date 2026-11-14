@@ -1,5 +1,6 @@
 //! Colour rows and the colour/text-style reference pickers.
 use super::*;
+use super::property_fields::FieldRule;
 use gpui_component::{
     Colorize as _,
     color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState},
@@ -156,16 +157,29 @@ impl AppView {
                 commit(s, Some(hex), cx);
             }
         };
+        let hex_key = format!("{key}:hex");
         let hex = self.property_state(
-            &format!("{key}:hex"),
+            &hex_key,
             value.unwrap_or_default(),
             if mixed { "Mixed" } else { "None" },
             FieldMode::Single,
             true,
             Rc::new(hex_commit),
+            Some(FieldRule::new(
+                move |text| {
+                    let text = text.trim();
+                    (text.is_empty() && optional) || colour_hex(text).is_some()
+                },
+                if optional {
+                    "Enter a hex colour, such as #ff8800, or leave empty."
+                } else {
+                    "Enter a hex colour, such as #ff8800."
+                },
+            )),
             window,
             cx,
         );
+        let hint = self.constraint_hint(&hex_key, cx);
         let t = crate::theme::tokens(cx);
         let mut swatch = div()
             .id(SharedString::from(format!("{key}-swatch")))
@@ -201,6 +215,7 @@ impl AppView {
                 .featured_colors(remembered),
         );
         div()
+            .relative()
             .flex()
             .items_center()
             .gap(px(crate::theme::SPACE_2))
@@ -224,6 +239,7 @@ impl AppView {
                             .disabled(busy),
                     ),
             )
+            .children(hint)
     }
 
     /// Custom / project styles / create-from-this, the reference picker beside a colour or the

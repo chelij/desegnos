@@ -3,6 +3,7 @@
 //! the "Mixed" state of a multi-selection. Every control commits through a closure that gets
 //! the raw draft text, so one control can edit all selected layers.
 use super::*;
+use super::properties::number;
 use gpui_component::{
     input::{Input, InputEvent, InputState},
     select::SelectEvent,
@@ -10,6 +11,77 @@ use gpui_component::{
 };
 
 pub(super) type Commit = Rc<dyn Fn(&mut AppView, &str, &mut Context<AppView>)>;
+
+/// React's `useFieldDraft` constraint: what a draft must be before it commits, and the hint
+/// shown under the field when the last entry was rejected.
+#[derive(Clone)]
+pub(super) struct FieldRule {
+    valid: Rc<dyn Fn(&str) -> bool>,
+    constraint: SharedString,
+}
+
+impl FieldRule {
+    pub(super) fn new(
+        valid: impl Fn(&str) -> bool + 'static,
+        constraint: impl Into<SharedString>,
+    ) -> Self {
+        Self {
+            valid: Rc::new(valid),
+            constraint: constraint.into(),
+        }
+    }
+
+    /// React's `CompactNumberField`: a number within the field's bounds.
+    pub(super) fn number(min: Option<f64>, max: Option<f64>) -> Self {
+        Self::new(
+            move |text| number(text).is_some_and(|value| within(value, min, max)),
+            number_constraint(min, max),
+        )
+    }
+
+    /// A number field that accepts an empty draft to clear the value.
+    pub(super) fn optional_number(min: Option<f64>, max: Option<f64>) -> Self {
+        Self::new(
+            move |text| {
+                text.trim().is_empty() || number(text).is_some_and(|value| within(value, min, max))
+            },
+            number_constraint(min, max),
+        )
+    }
+
+    /// A boundary side: a whole number within `min..=max`.
+    pub(super) fn whole(min: f64, max: f64) -> Self {
+        Self::new(
+            move |text| {
+                text.trim()
+                    .parse::<u32>()
+                    .is_ok_and(|value| (min..=max).contains(&f64::from(value)))
+            },
+            format!(
+                "Enter a whole number from {} to {}.",
+                shown_number(min),
+                shown_number(max)
+            ),
+        )
+    }
+}
+
+fn within(value: f64, min: Option<f64>, max: Option<f64>) -> bool {
+    min.is_none_or(|min| value >= min) && max.is_none_or(|max| value <= max)
+}
+
+fn number_constraint(min: Option<f64>, max: Option<f64>) -> String {
+    match (min, max) {
+        (Some(min), Some(max)) => format!(
+            "Enter a number from {} to {}.",
+            shown_number(min),
+            shown_number(max)
+        ),
+        (Some(min), None) => format!("Enter a number ≥ {}.", shown_number(min)),
+        (None, Some(max)) => format!("Enter a number ≤ {}.", shown_number(max)),
+        (None, None) => "Enter a number.".to_owned(),
+    }
+}
 
 /// React's `PropsSection add`: a header '+' with its tooltip label, whether its row is open,
 /// and what pressing it does.
@@ -34,6 +106,8 @@ pub(super) struct PropertyInput {
     pub(super) commit: Commit,
     /// Multiline code editors keep Enter for newlines; ordinary fields commit on it.
     pub(super) enter_commits: bool,
+    /// What the field accepts, when a rejected entry must be explained rather than kept.
+    pub(super) rule: Option<FieldRule>,
 }
 
 #[derive(Default)]
@@ -43,6 +117,10 @@ pub(super) struct PropertyFields {
     pub(super) images: BTreeMap<Uuid, Option<Arc<Image>>>,
     pub(super) images_loading: usize,
     pub(super) sliders: BTreeMap<String, Entity<gpui_component::slider::SliderState>>,
+    /// The hint under a field whose last entry was rejected, with the attempt that showed it so
+    /// an older timer cannot clear a newer hint.
+    pub(super) constraints: BTreeMap<String, (u64, SharedString)>,
+    pub(super) constraint_attempt: u64,
 }
 
 impl PropertyFields {
@@ -51,6 +129,7 @@ impl PropertyFields {
         self.pickers.clear();
         self.sliders.clear();
         self.images.clear();
+        self.constraints.clear();
     }
 }
 
@@ -97,6 +176,7 @@ impl AppView {
         mode: FieldMode,
         enter_commits: bool,
         commit: Commit,
+        rule: Option<FieldRule>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<InputState> {
@@ -119,6 +199,7 @@ impl AppView {
                 }
                 existing.commit = commit;
                 existing.enter_commits = enter_commits;
+                existing.rule = rule;
             }
             return state;
         }
@@ -133,6 +214,11 @@ impl AppView {
         });
         let owned = key.to_owned();
         cx.subscribe_in(&state, window, move |s, input, event, _, cx| {
+            if matches!(event, InputEvent::Change)
+                && s.property_fields.constraints.remove(&owned).is_some()
+            {
+                cx.notify();
+            }
             let commit_now = match event {
                 InputEvent::Blur => true,
                 InputEvent::PressEnter { secondary: false } => s
@@ -145,18 +231,28 @@ impl AppView {
             if !commit_now {
                 return;
             }
-            let Some((text, initial, commit)) = s.property_fields.inputs.get(&owned).map(|field| {
-                (
-                    input.read(cx).value().to_string(),
-                    field.initial.clone(),
-                    field.commit.clone(),
-                )
-            }) else {
+            let Some((text, initial, commit, rule)) =
+                s.property_fields.inputs.get(&owned).map(|field| {
+                    (
+                        input.read(cx).value().to_string(),
+                        field.initial.clone(),
+                        field.commit.clone(),
+                        field.rule.clone(),
+                    )
+                })
+            else {
                 return;
             };
             if text == initial {
                 return;
             }
+            if let Some(rule) = rule
+                && !(rule.valid)(&text)
+            {
+                s.show_constraint(&owned, rule.constraint, cx);
+                return;
+            }
+            s.property_fields.constraints.remove(&owned);
             commit(s, &text, cx);
         })
         .detach();
@@ -167,9 +263,58 @@ impl AppView {
                 initial: value.to_owned(),
                 commit,
                 enter_commits,
+                rule,
             },
         );
         state
+    }
+
+    /// Keep the rejected draft, like React, and explain it under the field for a moment.
+    fn show_constraint(&mut self, key: &str, constraint: SharedString, cx: &mut Context<Self>) {
+        self.property_fields.constraint_attempt += 1;
+        let attempt = self.property_fields.constraint_attempt;
+        self.property_fields
+            .constraints
+            .insert(key.to_owned(), (attempt, constraint));
+        let field = key.to_owned();
+        cx.spawn(async move |s, cx| {
+            Timer::after(Duration::from_millis(2500)).await;
+            let _ = s.update(cx, |s, cx| {
+                let stale = s
+                    .property_fields
+                    .constraints
+                    .get(&field)
+                    .is_some_and(|(shown, _)| *shown == attempt);
+                if stale {
+                    s.property_fields.constraints.remove(&field);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// React's `.property-constraint`: the hint a rejected entry leaves under its field.
+    pub(super) fn constraint_hint(&self, key: &str, cx: &App) -> Option<Div> {
+        let (_, constraint) = self.property_fields.constraints.get(key)?;
+        let t = crate::theme::tokens(cx);
+        Some(
+            div()
+                .absolute()
+                .left(px(0.))
+                .top(px(crate::theme::PROPS_FIELD + 4.))
+                .max_w(px(220.))
+                .px(px(crate::theme::SPACE_4))
+                .py(px(crate::theme::SPACE_2))
+                .rounded(px(crate::theme::RADIUS_SM))
+                .border_1()
+                .border_color(t.danger)
+                .bg(t.surface_raised)
+                .text_size(px(crate::theme::TEXT_XS))
+                .text_color(t.text)
+                .child(constraint.clone()),
+        )
     }
 
     pub(super) fn field_text(
@@ -189,6 +334,7 @@ impl AppView {
             FieldMode::Single,
             true,
             Rc::new(commit),
+            None,
             window,
             cx,
         );
@@ -221,6 +367,7 @@ impl AppView {
             FieldMode::Single,
             true,
             Rc::new(commit),
+            None,
             window,
             cx,
         );
@@ -257,6 +404,7 @@ impl AppView {
             FieldMode::Multiline,
             true,
             Rc::new(commit),
+            None,
             window,
             cx,
         );
@@ -282,6 +430,7 @@ impl AppView {
         value: Option<f64>,
         placeholder: &str,
         commit: impl Fn(&mut AppView, &str, &mut Context<AppView>) + 'static,
+        rule: FieldRule,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -294,10 +443,13 @@ impl AppView {
             FieldMode::Single,
             true,
             Rc::new(commit),
+            Some(rule),
             window,
             cx,
         );
+        let hint = self.constraint_hint(key, cx);
         div()
+            .relative()
             .w_full()
             .when(busy, |field| field.opacity(0.4).cursor_default())
             .child(crate::ui::prefixed_field(
@@ -308,6 +460,7 @@ impl AppView {
                 busy,
                 cx,
             ))
+            .children(hint)
     }
 
     /// A `.props-num` whose prefix is an icon instead of a letter.
@@ -320,6 +473,7 @@ impl AppView {
         value: Option<f64>,
         placeholder: &str,
         commit: impl Fn(&mut AppView, &str, &mut Context<AppView>) + 'static,
+        rule: FieldRule,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -332,10 +486,13 @@ impl AppView {
             FieldMode::Single,
             true,
             Rc::new(commit),
+            Some(rule),
             window,
             cx,
         );
+        let hint = self.constraint_hint(key, cx);
         div()
+            .relative()
             .w_full()
             .when(busy, |field| field.opacity(0.4).cursor_default())
             .child(crate::ui::prefixed_icon_field(
@@ -346,6 +503,7 @@ impl AppView {
                 busy,
                 cx,
             ))
+            .children(hint)
     }
 
     /// A segmented row of mutually exclusive choices with a muted label on the left.

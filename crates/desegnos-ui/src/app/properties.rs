@@ -1,6 +1,7 @@
 //! Properties dock: layer fields that read "Mixed" across a selection and edit every selected
 //! layer, grouped into the same sections as the web editor.
 use super::*;
+use super::property_fields::FieldRule;
 use desegnos_core::{
     ElementLayout, ElementPadding, ElementPatch, ElementStyle, ElementTextStyle, InputType,
     PendingRequest, ReferenceKind, RequestShape, RequestTarget, SizingMode, StackAlign,
@@ -8,7 +9,7 @@ use desegnos_core::{
 };
 use gpui_component::{input::Input, slider::Slider};
 
-fn number(text: &str) -> Option<f64> {
+pub(super) fn number(text: &str) -> Option<f64> {
     let text = text.trim();
     let text = text.strip_suffix("px").unwrap_or(text).trim();
     text.parse::<f64>().ok().filter(|value| value.is_finite())
@@ -553,6 +554,7 @@ impl AppView {
                 request.text = text.to_owned();
                 s.execute(Command::UpdateRequest { request }, cx);
             }),
+            None,
             window,
             cx,
         );
@@ -1007,6 +1009,7 @@ impl AppView {
                     s.patch_style(&targets, cx, |style| style.references.text = None);
                 }
             },
+            FieldRule::number(Some(limits::TEXT_SIZE_RANGE.0), Some(limits::TEXT_SIZE_RANGE.1)),
             window,
             cx,
         ));
@@ -1027,6 +1030,7 @@ impl AppView {
                     s.patch_style(&targets, cx, |style| style.references.text = None);
                 }
             },
+            FieldRule::number(Some(1.), Some(f64::from(limits::MAX_FONT_WEIGHT))),
             window,
             cx,
         ));
@@ -1046,6 +1050,7 @@ impl AppView {
                     s.patch_style(&targets, cx, |style| style.references.text = None);
                 }
             },
+            FieldRule::number(Some(0.), None),
             window,
             cx,
         ));
@@ -1063,6 +1068,7 @@ impl AppView {
                     s.patch_style(&targets, cx, |style| style.references.text = None);
                 }
             },
+            FieldRule::number(None, None),
             window,
             cx,
         ));
@@ -1250,6 +1256,7 @@ impl AppView {
                     });
                 }
             },
+            FieldRule::number(None, None),
             window,
             cx,
         ));
@@ -1273,6 +1280,7 @@ impl AppView {
                     });
                 }
             },
+            FieldRule::number(None, None),
             window,
             cx,
         ));
@@ -1285,6 +1293,15 @@ impl AppView {
                 }
             });
             let mut cell = div().flex().items_center().gap(px(crate::theme::SPACE_1)).min_w(px(0.));
+            let minimum = if !width
+                && targets
+                    .first()
+                    .is_some_and(|hit| hit.element.kind == ElementKind::Line)
+            {
+                0.
+            } else {
+                1.
+            };
             cell = cell.child(div().flex_1().min_w(px(0.)).child(self.field_number(
                 if width {
                     "property-width"
@@ -1298,15 +1315,6 @@ impl AppView {
                 {
                     let targets = targets.clone();
                     move |s: &mut AppView, text: &str, cx| {
-                        let minimum = if !width
-                            && targets
-                                .first()
-                                .is_some_and(|hit| hit.element.kind == ElementKind::Line)
-                        {
-                            0.
-                        } else {
-                            1.
-                        };
                         let Some(value) =
                             bounded(text, minimum, f64::from(limits::MAX_VIEWPORT_SIDE))
                         else {
@@ -1327,6 +1335,7 @@ impl AppView {
                         });
                     }
                 },
+                FieldRule::number(Some(minimum), Some(f64::from(limits::MAX_VIEWPORT_SIDE))),
                 window,
                 cx,
             )));
@@ -1378,6 +1387,7 @@ impl AppView {
                     });
                 }
             },
+            FieldRule::number(None, None),
             window,
             cx,
         ));
@@ -1449,6 +1459,7 @@ impl AppView {
                                 });
                             }
                         },
+                        FieldRule::optional_number(Some(0.), None),
                         window,
                         cx,
                     ));
@@ -1573,6 +1584,7 @@ impl AppView {
                                 });
                             }
                         },
+                        FieldRule::number(Some(0.), None),
                         window,
                         cx,
                     ));
@@ -1715,6 +1727,7 @@ impl AppView {
                                 });
                             }
                         },
+                        FieldRule::number(Some(1.), Some(f64::from(limits::MAX_GRID_COLUMNS))),
                         window,
                         cx,
                     ));
@@ -1743,6 +1756,7 @@ impl AppView {
                                 });
                             }
                         },
+                        FieldRule::number(Some(0.), None),
                         window,
                         cx,
                     ));
@@ -1791,6 +1805,7 @@ impl AppView {
             uniform,
             "Mixed",
             commit,
+            FieldRule::number(Some(0.), None),
             window,
             cx,
         )));
@@ -1859,6 +1874,7 @@ impl AppView {
                     value,
                     "Mixed",
                     commit,
+                    FieldRule::number(Some(0.), None),
                     window,
                     cx,
                 ));
@@ -2027,6 +2043,7 @@ impl AppView {
                             s.patch_style(&targets, cx, move |style| style.stroke.width = value);
                         }
                     },
+                    FieldRule::number(Some(0.), None),
                     window,
                     cx,
                 )),
@@ -2053,6 +2070,7 @@ impl AppView {
                         s.patch_style(&targets, cx, move |style| style.radius = value);
                     }
                 },
+                FieldRule::number(Some(0.), None),
                 window,
                 cx,
             ));
@@ -2098,6 +2116,7 @@ impl AppView {
                             });
                         }
                     },
+                    FieldRule::number(Some(0.), Some(100.)),
                     window,
                     cx,
                 )))
@@ -2343,6 +2362,7 @@ impl AppView {
                         });
                     }
                 },
+                FieldRule::number((axis == 2).then_some(0.), None),
                 window,
                 cx,
             ));
