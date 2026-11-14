@@ -1036,48 +1036,37 @@ impl AppView {
                         .flex()
                         .items_center()
                         .gap_1()
-                        .child(
-                            div()
-                                .w(px(crate::theme::PROPS_FIELD))
-                                .h(px(crate::theme::PROPS_FIELD))
-                                .flex_none()
-                                .rounded(px(crate::theme::RADIUS_SM))
-                                .border_1()
-                                .border_color(crate::theme::tokens(cx).border)
-                                .bg(color(&value)),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .child(self.commit_input(
-                                    &format!("style-value-{id}"),
-                                    "",
-                                    value.clone(),
-                                    window,
-                                    cx,
-                                    move |s, value, cx| {
-                                        s.execute(
-                                            Command::UpdateColourStyle {
-                                                style: ColourStyle {
-                                                    id,
-                                                    name: s
-                                                        .session
-                                                        .project()
-                                                        .styles
-                                                        .colours
-                                                        .iter()
-                                                        .find(|style| style.id == id)
-                                                        .map(|style| style.name.clone())
-                                                        .unwrap_or_default(),
-                                                    value,
-                                                },
-                                            },
-                                            cx,
-                                        );
+                        .child(div().flex_1().min_w_0().child(self.colour_field(
+                            &format!("style-value-{id}"),
+                            &format!("{name} colour"),
+                            Some(value.as_str()),
+                            false,
+                            "#ffffff",
+                            false,
+                            "colour-style",
+                            move |s: &mut AppView, value: Option<String>, cx| {
+                                s.execute(
+                                    Command::UpdateColourStyle {
+                                        style: ColourStyle {
+                                            id,
+                                            name: s
+                                                .session
+                                                .project()
+                                                .styles
+                                                .colours
+                                                .iter()
+                                                .find(|style| style.id == id)
+                                                .map(|style| style.name.clone())
+                                                .unwrap_or_default(),
+                                            value: value.unwrap_or_default(),
+                                        },
                                     },
-                                )),
-                        )
+                                    cx,
+                                );
+                            },
+                            window,
+                            cx,
+                        )))
                         .child(self.row_toggle(
                             format!("delete-colour-{id}"),
                             "close", 13.,
