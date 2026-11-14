@@ -1380,7 +1380,7 @@ impl Render for AppView {
                 let tint = if accent_labels.contains(&(p.id, size.id)) {
                     t.accent_ink
                 } else {
-                    t.faint
+                    t.muted
                 };
                 canvas = canvas
                     .child(
@@ -1605,6 +1605,36 @@ impl Render for AppView {
                     .bg(rgba(0x0d99ff18))
                     .border_1()
                     .border_color(rgb(0x0d99ff)),
+            );
+        }
+        // A boundary being drawn is labelled with its kind and live size, as React's draft
+        // label is.
+        if let Some(d) = self
+            .drag
+            .as_ref()
+            .filter(|d| matches!(d.item, Some(DragItem::Draw("boundary"))))
+        {
+            let rect = self.drawn(d);
+            let kind = match self.boundary_kind {
+                "slide" => "Slide",
+                "image" => "Image",
+                _ => "Page",
+            };
+            canvas = canvas.child(
+                div()
+                    .absolute()
+                    .left(px((x - LEFT + rect.x * z) as f32))
+                    .top(px((y - TOP + rect.y * z - 22.) as f32))
+                    .flex()
+                    .items_baseline()
+                    .gap(px(crate::theme::SPACE_2))
+                    .text_color(t.accent_ink)
+                    .child(kind)
+                    .child(format!(
+                        "{} × {}",
+                        rect.width.round() as i64,
+                        rect.height.round() as i64
+                    )),
             );
         }
         if let Some(d) = self
