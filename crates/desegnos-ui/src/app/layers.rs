@@ -2003,7 +2003,12 @@ impl AppView {
         if requests.is_empty() {
             return div();
         }
-        let mut body = div().flex().flex_col().gap_1().w_full();
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .w_full()
+            .pl(px(crate::theme::SPACE_5));
         for request in requests {
             let id = request.id;
             let picked = self.selected_items.contains(&CanvasItem::Request(id));
@@ -2117,7 +2122,12 @@ impl AppView {
         if items.is_empty() {
             return div();
         }
-        let mut body = div().flex().flex_col().gap_1().w_full();
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .w_full()
+            .pl(px(crate::theme::SPACE_5));
         for item in items {
             let id = item.id;
             let label = reference_label(&item);
@@ -2228,7 +2238,12 @@ impl AppView {
         if linked.is_empty() {
             return div();
         }
-        let mut body = div().flex().flex_col().gap_1().w_full();
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .w_full()
+            .pl(px(crate::theme::SPACE_5));
         for definition in linked {
             let id = definition.id;
             let name = definition.name.clone();
@@ -2307,7 +2322,12 @@ impl AppView {
         if pointers.is_empty() {
             return div();
         }
-        let mut body = div().flex().flex_col().gap_1().w_full();
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .w_full()
+            .pl(px(crate::theme::SPACE_5));
         for (id, label) in pointers {
             let picked = self.pointer == Some(id)
                 || self.selected_items.contains(&CanvasItem::Pointer(id));
