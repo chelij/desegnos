@@ -319,6 +319,10 @@ pub struct AppView {
     paste_count: usize,
     fill_picker: Option<Entity<gpui_component::color_picker::ColorPickerState>>,
     layer_field: Option<(Uuid, Uuid, Uuid)>,
+    /// The layer context menu's own focus, so its keys come before the tree's.
+    layer_menu_focus: FocusHandle,
+    /// What held the keyboard when the layer menu opened, restored when it closes.
+    layer_menu_return: Option<FocusHandle>,
     layer_handles: [FocusHandle; 4],
     reference_handles: [FocusHandle; 4],
     reference_resize: Option<(desegnos_core::ReferenceItem, i8, i8)>,
@@ -445,6 +449,8 @@ impl AppView {
             paste_count: 0,
             fill_picker: None,
             layer_field: None,
+            layer_menu_focus: cx.focus_handle(),
+            layer_menu_return: None,
             layer_handles: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             reference_handles: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             reference_resize: None,
