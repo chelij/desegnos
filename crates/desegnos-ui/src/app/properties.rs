@@ -433,34 +433,6 @@ impl AppView {
             .flex()
             .flex_col()
             .gap(px(crate::theme::PROPS_ROW));
-        let item_ids = self
-            .selected_references()
-            .iter()
-            .map(|r| r.id)
-            .collect::<Vec<_>>();
-        let request_ids = self
-            .session
-            .project()
-            .requests
-            .iter()
-            .filter(|r| self.selected_items.contains(&CanvasItem::Request(r.id)))
-            .map(|r| r.id)
-            .collect::<Vec<_>>();
-        if !item_ids.is_empty() && !request_ids.is_empty() {
-            body = body.child(div().w_full().flex().child(crate::ui::dock_action(
-                "attach-selected-context",
-                "Attach references to requests",
-                cx,
-            ).on_click(cx.listener(move |s, _, _, cx| {
-                s.execute(
-                    Command::AttachReferenceContext {
-                        request_ids: request_ids.clone(),
-                        item_ids: item_ids.clone(),
-                    },
-                    cx,
-                );
-            }))));
-        }
         if self.reference.is_some() {
             return self.reference_properties(body, window, cx);
         }
@@ -658,6 +630,92 @@ impl AppView {
                 .text_color(t.muted)
                 .child(area),
         );
+        let attachable = {
+            let project = self.session.project();
+            project
+                .reference
+                .iter()
+                .filter(|item| {
+                    let ReferenceKind::Note { text } = &item.kind else {
+                        return true;
+                    };
+                    !request.attachments.iter().any(|attachment| {
+                        attachment
+                            .text
+                            .as_deref()
+                            .is_some_and(|attached| !attached.is_empty() && attached == text)
+                    })
+                })
+                .map(|item| {
+                    let target = RequestTarget::Reference { id: item.id };
+                    (item.id, request_target_label(project, &target))
+                })
+                .collect::<Vec<_>>()
+        };
+        if !attachable.is_empty() {
+            let mut list = div().w_full().flex().flex_col().gap(px(1.));
+            for (item_id, label) in attachable {
+                list = list.child(
+                    div().w_full().flex().child(
+                        crate::ui::dock_action(
+                            format!("property-attach-reference-{item_id}"),
+                            format!("Attach {label}"),
+                            cx,
+                        )
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            s.execute(
+                                Command::AttachReferenceContext {
+                                    request_ids: vec![id],
+                                    item_ids: vec![item_id],
+                                },
+                                cx,
+                            );
+                        })),
+                    ),
+                );
+            }
+            body = body.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(crate::theme::SPACE_3))
+                    .child(
+                        div()
+                            .text_size(px(crate::theme::TEXT_XS))
+                            .font_weight(crate::theme::WEIGHT_REGULAR)
+                            .text_color(t.muted)
+                            .child("Attach reference"),
+                    )
+                    .child(list),
+            );
+        }
+        if !request.attachments.is_empty() {
+            let mut list = div().w_full().flex().flex_col().gap(px(1.));
+            for attachment in &request.attachments {
+                list = list.child(
+                    div()
+                        .text_size(px(crate::theme::TEXT_XS))
+                        .text_color(t.muted)
+                        .child(attachment.name.clone()),
+                );
+            }
+            body = body.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(crate::theme::SPACE_3))
+                    .child(
+                        div()
+                            .text_size(px(crate::theme::TEXT_XS))
+                            .font_weight(crate::theme::WEIGHT_REGULAR)
+                            .text_color(t.muted)
+                            .child("Attachments"),
+                    )
+                    .child(list),
+            );
+        }
         body = body.child(
             div().w_full().flex().child(
                 crate::ui::dock_action("property-delete-request", "Delete request", cx)
