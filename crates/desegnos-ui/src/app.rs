@@ -129,6 +129,7 @@ enum NoticeActionKind {
     AiSettings,
     ChooseLocation,
     CopyLink(String),
+    CopyCrashLink(String),
     ReportCrash,
     DismissCrash,
     Undo,
@@ -178,7 +179,6 @@ struct OpenFailure {
 #[derive(Clone)]
 enum Modal {
     Save,
-    SaveConflict(Value),
     Quit,
     UpdateInstalled,
     CloseProject(String),
@@ -263,6 +263,14 @@ pub struct AppView {
     notice_fades: BTreeMap<u64, u64>,
     next_fade: u64,
     dismissed_recovery: BTreeSet<String>,
+    /// Opening a project that holds unsaved work from an earlier session, as React's recovery
+    /// banner shows: the project id and file path it offers to recover or replace.
+    pending_recovery: Option<(String, String)>,
+    /// The recovery banner's "Discard recovered changes?" step.
+    recovery_confirm: bool,
+    /// The start page's "Discard recovered changes?" step: the recovery rows it would
+    /// discard, one for a row's own confirmation or all of them for the bulk action.
+    start_discard: Option<Vec<String>>,
     palette_active: Option<String>,
     /// The open each palette entrance fade is keyed by: it advances on every open.
     palette_opens: u64,
@@ -293,6 +301,9 @@ pub struct AppView {
     /// The Menu button, which takes the keyboard when the menu opens or closes.
     menu_focus: FocusHandle,
     modal: Option<Modal>,
+    /// The save the backend is waiting on: React's save-conflict notice, shown in the banner
+    /// place rather than a dialog (`src/SaveConflict.tsx`).
+    save_conflict: Option<Value>,
     /// The grid settings form's draft: every control edits it, and only `Save grid settings`
     /// writes it to the project. Reset whenever the surface opens.
     grid_draft: Option<grid::GridDraft>,
@@ -413,6 +424,9 @@ impl AppView {
             notice_fades: BTreeMap::new(),
             next_fade: 0,
             dismissed_recovery: BTreeSet::new(),
+            pending_recovery: None,
+            recovery_confirm: false,
+            start_discard: None,
             palette_active: None,
             palette_opens: 0,
             palette_open: false,
@@ -434,6 +448,7 @@ impl AppView {
             menu_search_at: Instant::now(),
             menu_focus: cx.focus_handle(),
             modal: None,
+            save_conflict: None,
             grid_draft: None,
             fields: Fields::default(),
             property_fields: property_fields::PropertyFields::default(),
@@ -486,6 +501,8 @@ impl AppView {
                     if !app.allow_close
                         && (app.workspace["anyDirty"].as_bool().unwrap_or(false) || app.working())
                     {
+                        app.cache.remove("identity-unavailable");
+                        app.invoke("get_identity_analysis", json!({}), cx);
                         app.modal = Some(Modal::Quit);
                         cx.notify();
                         return false;
@@ -828,6 +845,18 @@ impl AppView {
                         .pending
                         .iter()
                         .any(|p| p.command == "edit_project")
+            }
+            "read-website" => {
+                self.fields.value("import-url", cx).trim().is_empty()
+                    || self.working()
+                    || self.reading_website()
+            }
+            "save-named" => {
+                self.fields.value("save-name", cx).trim().is_empty()
+                    || self
+                        .pending
+                        .iter()
+                        .any(|p| p.command == "save_untitled_project")
             }
             _ => false,
         };

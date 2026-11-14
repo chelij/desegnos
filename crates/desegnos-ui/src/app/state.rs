@@ -5,6 +5,12 @@ impl AppView {
             self.history_group = 0;
             self.redo_group = 0;
         }
+        // Each project open replaces any recovery banner still up, as React's
+        // `requestProjectOpen` clears it before trying.
+        if matches!(command, "open_project" | "open_recent_project") {
+            self.pending_recovery = None;
+            self.recovery_confirm = false;
+        }
         if matches!(
             command,
             "__page" | "edit_project" | "undo_project" | "redo_project"
@@ -288,10 +294,26 @@ impl AppView {
                         .as_str()
                         .map(str::to_owned)
                         .unwrap_or_else(|| error.to_string());
-                    self.error = Some(message.clone());
-                    self.error_kind = error["kind"]
-                        .as_str()
-                        .map(|kind| (message.clone(), kind.to_owned()));
+                    // React's untitled-save form catches its own pick and save failures and
+                    // shows them inside the dialog (`src/dock/properties.tsx`).
+                    if matches!(name.as_str(), "save_untitled_project" | "pick_project_save_path") {
+                        self.cache.insert("save-error".into(), json!(message.clone()));
+                    } else if matches!(name.as_str(), "open_project" | "open_recent_project")
+                        && error["code"] == "pendingRecovery"
+                    {
+                        self.pending_recovery = Some((
+                            error["projectId"].as_str().unwrap_or_default().to_owned(),
+                            error["path"].as_str().unwrap_or_default().to_owned(),
+                        ));
+                        self.recovery_confirm = false;
+                        self.error = None;
+                        self.error_kind = None;
+                    } else {
+                        self.error = Some(message.clone());
+                        self.error_kind = error["kind"]
+                            .as_str()
+                            .map(|kind| (message.clone(), kind.to_owned()));
+                    }
                     if matches!(name.as_str(), "open_in_browser" | "open_preview_link")
                         && let Some(url) = error["url"].as_str()
                     {
@@ -317,6 +339,10 @@ impl AppView {
                     }
                     if error["kind"] == "aiSettings" {
                         self.panel = Some("ai");
+                    }
+                    if name == "get_identity_analysis" {
+                        self.cache
+                            .insert("identity-unavailable".into(), json!(true));
                     }
                     cx.notify();
                 }
@@ -472,6 +498,9 @@ impl AppView {
         if name == "copy_text" && self.cache.remove("copy-link").is_some() {
             self.set_notice("Link copied.", false, cx);
         }
+        if name == "copy_text" && self.cache.remove("crash-link").is_some() {
+            self.cache.insert("crash-link-copied".into(), json!(true));
+        }
         if matches!(name, "undo_project" | "redo_project") {
             self.set_notice(
                 if name == "undo_project" {
@@ -537,7 +566,10 @@ impl AppView {
             }
         }
         if value["status"] == "conflict" {
-            self.modal = Some(Modal::SaveConflict(value["conflict"].clone()));
+            // React swaps the save dialog for the conflict notice (`saving.kind` becomes
+            // `conflict`), so the modal it was shown from closes.
+            self.modal = None;
+            self.save_conflict = Some(value["conflict"].clone());
         }
         if value.get("catalogue").is_some() && value.get("credential").is_some() {
             self.cache.insert("ai".into(), value.clone());
@@ -741,7 +773,12 @@ impl AppView {
             self.set_notice("Switched project.", false, cx);
         }
         if name == "recover_project" || name == "dismiss_recovery" {
+            self.start_discard = None;
             self.invoke("get_workspace", json!({}), cx);
+        }
+        if name == "recover_project" {
+            self.pending_recovery = None;
+            self.recovery_confirm = false;
         }
         if matches!(
             name,
@@ -762,11 +799,30 @@ impl AppView {
             "analyze_identity" | "get_identity_analysis" | "cancel_identity_analysis"
         ) {
             self.cache.insert("identity-analysis".into(), value.clone());
+            if name == "get_identity_analysis" {
+                self.cache.remove("identity-unavailable");
+            }
         }
         if name == "import_website_pages" {
             self.import_web = None;
             self.import_html = None;
             self.panel = None;
+            let pages = value["pages"].as_u64().unwrap_or_default();
+            let layers = value["layers"].as_u64().unwrap_or_default();
+            let left_out = value["warnings"].as_array().map_or(0, Vec::len);
+            let mut message = format!(
+                "Imported {pages} {} with {layers} {}",
+                if pages == 1 { "page" } else { "pages" },
+                if layers == 1 { "layer" } else { "layers" }
+            );
+            if left_out > 0 {
+                message.push_str(&format!(
+                    "; {left_out} item{} left out",
+                    if left_out == 1 { "" } else { "s" }
+                ));
+            }
+            message.push('.');
+            self.set_notice(&message, false, cx);
         }
         if name == "prepare_identity_selection" {
             self.cache
@@ -997,6 +1053,9 @@ impl AppView {
         }
         if self.workspace["untitled"] == true {
             self.fields.reset("save-name");
+            // A fresh form starts with no chosen file, as React's `useState(null)` does.
+            self.cache.remove("save-path");
+            self.cache.remove("save-error");
             self.modal = Some(Modal::Save);
             cx.notify();
         } else {
@@ -1012,6 +1071,7 @@ impl AppView {
         self.invoke("save_project_checked", json!({"saveAs":true}), cx);
     }
     pub(super) fn save_named(&mut self, cx: &mut Context<Self>) {
+        self.cache.remove("save-error");
         let name = self.fields.value("save-name", cx);
         let path = self.cache.get("save-path").cloned().unwrap_or(Value::Null);
         self.invoke(
