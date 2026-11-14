@@ -434,7 +434,7 @@ impl AppView {
             actions =
                 actions.child(export.on_click(cx.listener(|s, _, _, cx| s.show_panel("export", cx))));
         }
-        if !ai_connected {
+        if !ai_connected && self.panel != Some("ai") {
             actions = actions.child(
                 ui::button("bar-connect-ai", "Connect AI", cx)
                     .px(px(theme::SPACE_4))
