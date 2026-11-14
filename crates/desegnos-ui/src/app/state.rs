@@ -592,7 +592,7 @@ impl AppView {
             self.cache.insert("generation".into(), value.clone());
             self.panel = Some("generation");
             if name == "prepare_generation" {
-                self.modal = Some(Modal::GenerationReview);
+                self.invoke("start_generation", json!({"jobId":value["jobId"]}), cx);
             }
             if matches!(name, "start_generation" | "retry_generation") {
                 let mut started = self

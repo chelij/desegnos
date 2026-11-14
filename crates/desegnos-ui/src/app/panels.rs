@@ -212,48 +212,6 @@ impl AppView {
                                 )
                             })));
                 }
-                Modal::GenerationReview => {
-                    let job = self.cache.get("generation").cloned().unwrap_or_default();
-                    let id = job["jobId"].clone();
-                    title = "Generate design".into();
-                    body = body.child(format!(
-                        "Estimated cost: ${:.4}",
-                        job["estimateUsd"].as_f64().unwrap_or(0.)
-                    ));
-                    actions = actions.child(self.button(
-                        "start-generation",
-                        "Generate",
-                        move |s, _, cx| {
-                            if let Some(retry) = s.cache.remove("retry-generation") {
-                                s.invoke("retry_generation", json!({"jobId":retry}), cx);
-                            } else {
-                                s.invoke("start_generation", json!({"jobId":id}), cx);
-                            }
-                        },
-                        cx,
-                    ));
-                }
-                Modal::ExportReview => {
-                    let job = self.cache.get("export").cloned().unwrap_or_default();
-                    let id = job["jobId"].clone();
-                    title = if job["kind"] == "comment" {
-                        "Update comment from code".to_owned()
-                    } else {
-                        "Build export".to_owned()
-                    };
-                    body = body
-                        .child(job["message"].as_str().unwrap_or("").to_owned())
-                        .child(format!(
-                            "Estimated cost: ${:.4}",
-                            job["estimateUsd"].as_f64().unwrap_or(0.)
-                        ));
-                    actions = actions.child(self.button(
-                        "start-export",
-                        "Continue",
-                        move |s, _, cx| s.invoke("start_export", json!({"jobId":id}), cx),
-                        cx,
-                    ));
-                }
                 Modal::Confirm {
                     title: heading,
                     command,
@@ -284,7 +242,6 @@ impl AppView {
                         s.cache.remove("quit-after-flush");
                         s.cache.remove("update-version");
                         s.cache.remove("close-after-save");
-                        s.cache.remove("retry-generation");
                         s.cache.remove("playing-preview");
                         cx.notify();
                     },
@@ -337,7 +294,6 @@ impl AppView {
                                 s.cache.remove("quit-save-after-flush");
                                 s.cache.remove("quit-after-flush");
                                 s.cache.remove("update-version");
-                                s.cache.remove("retry-generation");
                                 s.cache.remove("playing-preview");
                                 cx.stop_propagation();
                                 cx.notify();

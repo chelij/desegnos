@@ -90,15 +90,13 @@ impl AppView {
             if matches!(status, "failed" | "unknown" | "blocked" | "cancelled") {
                 pill = pill.child(self.button(
                     "activity-retry",
-                    "Review retry",
+                    "Try again",
                     move |s, _, cx| {
                         if kind == "generation" {
-                            s.cache.insert("retry-generation".into(), json!(id));
-                            s.modal = Some(Modal::GenerationReview);
+                            s.invoke("retry_generation", json!({"jobId":id}), cx);
                         } else {
-                            s.modal = Some(Modal::ExportReview);
+                            s.invoke("start_export", json!({"jobId":id}), cx);
                         }
-                        cx.notify();
                     },
                     cx,
                 ));
