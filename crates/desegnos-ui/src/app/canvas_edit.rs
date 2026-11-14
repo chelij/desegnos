@@ -128,7 +128,7 @@ impl AppView {
             && e.click_count == 2
             && let Some(hit) = self.hits.iter().rev().find(|h| {
                 h.editable
-                    && h.element.kind == ElementKind::Text
+                    && super::properties::is_text_kind(&h.element.kind)
                     && wx >= h.rect.x
                     && wx <= h.rect.x + h.rect.width
                     && wy >= h.rect.y

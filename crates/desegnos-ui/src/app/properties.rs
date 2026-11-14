@@ -167,7 +167,7 @@ fn kind_label(element: &Element) -> String {
     }
 }
 
-fn is_text_kind(kind: &ElementKind) -> bool {
+pub(super) fn is_text_kind(kind: &ElementKind) -> bool {
     matches!(
         kind,
         ElementKind::Text
