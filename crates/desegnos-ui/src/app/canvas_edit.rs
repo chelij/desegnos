@@ -491,12 +491,45 @@ impl AppView {
         }]
     }
 
+    /// Keeps the canvas hover outline on the topmost root layer under the pointer. React
+    /// outlines only a boundary's direct children, never the layers nested inside them, and
+    /// none at all while playing.
+    fn track_hover(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let (left, top, right, bottom) = self.canvas_bounds.get();
+        let (mx, my) = (f64::from(position.x), f64::from(position.y));
+        let hovered = if self.play.is_some() || mx < left || mx > right || my < top || my > bottom {
+            None
+        } else {
+            let (wx, wy) = (
+                (mx - self.camera[0]) / self.camera[2],
+                (my - self.camera[1]) / self.camera[2],
+            );
+            self.hits
+                .iter()
+                .rev()
+                .find(|h| {
+                    h.parent.is_none()
+                        && h.painted
+                        && wx >= h.rect.x
+                        && wx <= h.rect.x + h.rect.width
+                        && wy >= h.rect.y
+                        && wy <= h.rect.y + h.rect.height
+                })
+                .map(|h| (h.page, h.element.id, h.size))
+        };
+        if hovered != self.hovered_layer {
+            self.hovered_layer = hovered;
+            cx.notify();
+        }
+    }
+
     pub(super) fn movement(
         &mut self,
         e: &MouseMoveEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.track_hover(e.position, cx);
         if self.resize_dock(e, window, cx) {
             return;
         }
