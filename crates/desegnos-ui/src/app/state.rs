@@ -650,6 +650,9 @@ impl AppView {
                     self.web = None;
                 }
                 self.preview_url = Some(url.into());
+                if args["preview"] == true {
+                    self.preview_revision = Some(self.session.project().revision);
+                }
             }
         }
         if name == "pick_export_destination"
