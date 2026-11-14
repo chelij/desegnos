@@ -38,10 +38,33 @@ impl AppView {
             })
             .detach();
         }
+        let can_refresh = ai["readiness"]["canRefreshModels"] == true
+            && ai["chatgpt"]["signIn"]["status"] != "awaitingBrowser"
+            && self.fields.value("ai-key", cx).trim().is_empty()
+            && (!self.fields.contains("ai-endpoint")
+                || self.fields.value("ai-endpoint", cx).trim()
+                    == ai["settings"]["endpoint"].as_str().unwrap_or_default());
+        let refresh = crate::ui::icon_button_sm("ai-refresh-models", "refresh", cx)
+            .tooltip(crate::ui::tip("Refresh models"));
+        let refresh = if can_refresh {
+            refresh.on_click(cx.listener(|s, _, _, cx| {
+                s.invoke("get_ai_settings", json!({"refreshModels":true}), cx)
+            }))
+        } else {
+            crate::ui::disabled(refresh)
+        };
         content = content.child(
-            crate::ui::props_select(&state, None, cx)
-                .placeholder("Choose a model")
-                .w_full(),
+            div()
+                .flex()
+                .items_center()
+                .gap(px(crate::theme::SPACE_3))
+                .child(
+                    crate::ui::props_select(&state, None, cx)
+                        .placeholder("Choose a model")
+                        .flex_1()
+                        .min_w(px(0.)),
+                )
+                .child(refresh),
         );
         let info = catalogue
             .as_array()
