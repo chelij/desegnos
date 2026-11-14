@@ -322,6 +322,12 @@ pub struct AppView {
     job_started: BTreeMap<Uuid, Instant>,
     preview_url: Option<String>,
     preview_wait: Option<Instant>,
+    /// The open preview timed out, so its page stays hidden under a Retry button.
+    preview_failed: bool,
+    /// The page the open preview rendered and the project revision it was generated from,
+    /// so the bar can say when the project has moved past it and regenerate it.
+    preview_page: Option<Uuid>,
+    preview_revision: Option<u64>,
     import_images: BTreeMap<String, Arc<Image>>,
     asset_thumbnails: BTreeMap<Uuid, Option<Arc<Image>>>,
     asset_loading: usize,
@@ -355,6 +361,7 @@ pub struct AppView {
     layer_menu_return: Option<FocusHandle>,
     layer_handles: [FocusHandle; 8],
     reference_handles: [FocusHandle; 4],
+    brief_handles: [FocusHandle; 4],
     reference_resize: Option<(desegnos_core::ReferenceItem, i8, i8)>,
     minimap_drag: bool,
     /// The canvas dot grid's bitmap, rebuilt only when its size, step or colour changes.
@@ -472,6 +479,9 @@ impl AppView {
             job_started: BTreeMap::new(),
             preview_url: None,
             preview_wait: None,
+            preview_failed: false,
+            preview_page: None,
+            preview_revision: None,
             import_images: BTreeMap::new(),
             asset_thumbnails: BTreeMap::new(),
             asset_loading: 0,
@@ -498,6 +508,7 @@ impl AppView {
             layer_menu_return: None,
             layer_handles: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             reference_handles: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
+            brief_handles: std::array::from_fn(|_| cx.focus_handle()),
             reference_resize: None,
             minimap_drag: false,
             grid_image: Rc::default(),
@@ -587,6 +598,7 @@ impl AppView {
             return;
         }
         self.preview_epoch += 1;
+        self.preview_failed = false;
         let p = self.session.project();
         let page = self
             .boundary
@@ -603,10 +615,36 @@ impl AppView {
             cx.notify();
             return;
         };
+        self.preview_page = Some(page);
         let pages = vec![page];
         self.invoke(
             "prepare_export",
             json!({"projectId":p.id,"revision":p.revision,"pageIds":pages,"preview":true}),
+            cx,
+        );
+    }
+    /// The open preview was generated before the project's latest revision.
+    fn preview_stale(&self) -> bool {
+        self.preview_url.is_some()
+            && self
+                .preview_revision
+                .is_some_and(|revision| revision != self.session.project().revision)
+    }
+    /// Regenerates the open preview in place, keeping a playing preview playing.
+    fn refresh_preview(&mut self, cx: &mut Context<Self>) {
+        let Some(page) = self.preview_page else {
+            return;
+        };
+        self.flush_properties(cx);
+        self.preview_epoch += 1;
+        self.preview_wait = None;
+        self.preview_failed = false;
+        self.web = None;
+        self.preview_url = None;
+        let p = self.session.project();
+        self.invoke(
+            "prepare_export",
+            json!({"projectId":p.id,"revision":p.revision,"pageIds":vec![page],"preview":true}),
             cx,
         );
     }
@@ -626,6 +664,7 @@ impl AppView {
         // A later prepare_export reply belongs to the dismissed request and must not reopen it.
         self.preview_epoch += 1;
         self.preview_wait = None;
+        self.preview_failed = false;
         self.native_queue
             .retain(|(name, args, _)| !(name == "prepare_export" && args["preview"] == true));
         self.cache.remove("playing-preview");
@@ -1772,7 +1811,10 @@ impl Render for AppView {
         if self.preview_open() {
             let t = crate::theme::tokens(cx);
             let (left, top, right, bottom) = self.preview_overlay(window);
-            let loading = self.web.is_none() || self.preview_wait.is_some();
+            // The frame only shows once the page reports ready, as React hides its iframe
+            // until then and offers Retry if that never happens.
+            let failed = self.preview_failed;
+            let loading = !failed && (self.web.is_none() || self.preview_wait.is_some());
             let mut content = div().relative().flex_1().min_h(px(0.));
             if loading {
                 content = content.child(
@@ -1787,6 +1829,61 @@ impl Render for AppView {
                         .child("Loading…"),
                 );
             }
+            if failed {
+                content = content.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(self.button(
+                            "retry-preview",
+                            "Retry",
+                            |s, _, cx| s.refresh_preview(cx),
+                            cx,
+                        )),
+                );
+            }
+            let mut bar = div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(crate::theme::SPACE_2))
+                .px(px(crate::theme::SPACE_2))
+                .py(px(3.))
+                .border_b_1()
+                .border_color(t.border_soft)
+                .bg(t.surface)
+                .child(
+                    div()
+                        .text_size(px(crate::theme::TEXT_XS))
+                        .font_weight(crate::theme::WEIGHT_MEDIUM)
+                        .child("Preview"),
+                );
+            if self.preview_stale() {
+                bar = bar.child(
+                    div()
+                        .text_size(px(crate::theme::TEXT_XS))
+                        .text_color(t.warning)
+                        .child("Preview is out of date"),
+                );
+            }
+            bar = bar.child(div().flex_1());
+            if self.preview_stale() {
+                bar = bar.child(self.button(
+                    "refresh-preview",
+                    "Refresh",
+                    |s, _, cx| s.refresh_preview(cx),
+                    cx,
+                ));
+            }
+            bar = bar.child(self.button(
+                "close-preview",
+                "Close (Esc)",
+                |s, _, cx| s.dismiss_preview(cx),
+                cx,
+            ));
             root = root.child(
                 div()
                     .absolute()
@@ -1802,31 +1899,7 @@ impl Render for AppView {
                     .border_color(t.border)
                     .bg(t.surface_raised)
                     .shadow(t.shadow_2())
-                    .child(
-                        div()
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .gap(px(crate::theme::SPACE_2))
-                            .px(px(crate::theme::SPACE_2))
-                            .py(px(3.))
-                            .border_b_1()
-                            .border_color(t.border_soft)
-                            .bg(t.surface)
-                            .child(
-                                div()
-                                    .text_size(px(crate::theme::TEXT_XS))
-                                    .font_weight(crate::theme::WEIGHT_MEDIUM)
-                                    .child("Preview"),
-                            )
-                            .child(div().flex_1())
-                            .child(self.button(
-                                "close-preview",
-                                "Close (Esc)",
-                                |s, _, cx| s.dismiss_preview(cx),
-                                cx,
-                            )),
-                    )
+                    .child(bar)
                     .child(content),
             );
         }

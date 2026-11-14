@@ -285,6 +285,9 @@ impl AppView {
                         self.modal = None;
                         self.cache.remove("update-version");
                     }
+                    if name == "edit_project" && args["command"]["type"] == "set_grid_settings" {
+                        self.cache.remove("grid-save");
+                    }
                     if matches!(name.as_str(), "prepare_export" | "start_export")
                         && self.preview_url.is_none()
                     {
@@ -294,6 +297,16 @@ impl AppView {
                         .as_str()
                         .map(str::to_owned)
                         .unwrap_or_else(|| error.to_string());
+                    // Export failures stay in the export panel, as React's `exportError` does;
+                    // its app-wide banner only carries the other errors.
+                    let export_failure = matches!(
+                        name.as_str(),
+                        "prepare_export"
+                            | "start_export"
+                            | "get_export_job"
+                            | "cancel_export"
+                            | "pick_export_destination"
+                    ) && !(name == "prepare_export" && args["preview"] == true);
                     // React's untitled-save form catches its own pick and save failures and
                     // shows them inside the dialog (`src/dock/properties.tsx`).
                     if matches!(name.as_str(), "save_untitled_project" | "pick_project_save_path") {
@@ -308,6 +321,9 @@ impl AppView {
                         self.recovery_confirm = false;
                         self.error = None;
                         self.error_kind = None;
+                    } else if export_failure {
+                        self.cache
+                            .insert("export-error".into(), Value::String(message.clone()));
                     } else {
                         self.error = Some(message.clone());
                         self.error_kind = error["kind"]
@@ -358,12 +374,9 @@ impl AppView {
         {
             self.preview_wait = None;
             if self.web.is_some() {
-                self.web = None;
-                self.preview_url = None;
-                self.error = Some(
-                    "The website preview did not finish loading. Open Preview to try again.".into(),
-                );
-                self.invoke("close_preview", json!({}), cx);
+                // The page never reported ready: keep the overlay, hide the frame and
+                // offer a retry, as React's failed state does.
+                self.preview_failed = true;
                 cx.notify();
             }
         }
@@ -524,6 +537,13 @@ impl AppView {
         {
             self.panel = None;
         }
+        if name == "edit_project"
+            && args["command"]["type"] == "set_grid_settings"
+            && self.cache.remove("grid-save").is_some()
+            && self.panel == Some("grid")
+        {
+            self.panel = None;
+        }
         let previous_project = self.session.project().id;
         self.cache.insert(name.into(), value.clone());
         if value.get("project").is_some() && value.get("openProjects").is_some() {
@@ -681,8 +701,18 @@ impl AppView {
             // A preview renders its own temporary folder; it never replaces the export job.
             if args["preview"] != true {
                 self.cache.insert("export".into(), value.clone());
+                if matches!(name, "prepare_export" | "start_export") {
+                    self.cache.remove("export-error");
+                }
                 if matches!(name, "start_export" | "cancel_export") {
                     self.modal = None;
+                }
+                // A job that fails after it starts reports itself in the panel too.
+                if name == "start_export"
+                    && matches!(value["status"].as_str(), Some("failed" | "cancelled"))
+                    && let Some(message) = value["message"].as_str().filter(|text| !text.is_empty())
+                {
+                    self.cache.insert("export-error".into(), json!(message));
                 }
             }
             if value["status"] == "ready" {
@@ -696,6 +726,10 @@ impl AppView {
                     self.web = None;
                 }
                 self.preview_url = Some(url.into());
+                self.preview_failed = false;
+                if args["preview"] == true {
+                    self.preview_revision = Some(self.session.project().revision);
+                }
             }
         }
         if name == "pick_export_destination"
@@ -897,6 +931,13 @@ impl AppView {
     fn accept_workspace(&mut self, name: &str, view: &Value) {
         let before = self.session.project().id;
         let revision = self.session.project().revision;
+        let before_pages = self
+            .session
+            .project()
+            .pages
+            .iter()
+            .map(|page| page.id)
+            .collect::<Vec<_>>();
         // The native host also throttles recovery writes. Start the idle interval
         // after the latest committed edit, so its next tick cannot fall just
         // before a native write becomes due and leave the last edit waiting.
@@ -915,6 +956,17 @@ impl AppView {
                     self.error = Some(format!("The native project could not be read: {e}"));
                     return;
                 }
+            }
+            let after_pages = self
+                .session
+                .project()
+                .pages
+                .iter()
+                .map(|page| page.id)
+                .collect::<Vec<_>>();
+            // An error about a boundary that was added or removed no longer describes the export.
+            if after_pages != before_pages {
+                self.cache.remove("export-error");
             }
             if before != self.session.project().id {
                 self.import_web = None;
@@ -951,6 +1003,7 @@ impl AppView {
                 // The export folder is per project, so the field takes the new project's.
                 self.fields.reset("export-folder");
                 self.cache.remove("export-folder-watch");
+                self.cache.remove("export-error");
                 self.property_fields.clear();
                 for prefix in [
                     "canvas-text:",
@@ -1125,7 +1178,8 @@ impl AppView {
             let show = self.modal.is_none()
                 && self.panel.is_none()
                 && !self.home
-                && self.preview_wait.is_none();
+                && self.preview_wait.is_none()
+                && !self.preview_failed;
             if let Some(web) = &self.web {
                 let _ = web.set_visible(show);
             }

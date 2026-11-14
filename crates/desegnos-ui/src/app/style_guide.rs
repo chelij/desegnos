@@ -301,7 +301,11 @@ impl AppView {
             "Open project brief",
             false,
             false,
-            |s, _, cx| s.show_panel("project", cx),
+            |s, _, cx| {
+                // React's Style guide opens the brief on Rules, not the last-used tab.
+                s.cache.insert("brief-tab".into(), json!("decisions"));
+                s.show_panel("project", cx)
+            },
             cx,
         ))
     }

@@ -36,6 +36,34 @@ fn edited_ago(created_at: i64, now: i64) -> String {
         .unwrap_or_else(|| "just now".into())
 }
 
+/// React's `<details>`/`<summary>`: a title with a caret that opens and closes its section.
+/// Both start collapsed, as they do in the reference panel.
+fn export_summary(id: &'static str, title: &'static str, open: bool, cx: &App) -> Stateful<Div> {
+    let t = crate::theme::tokens(cx);
+    div()
+        .id(id)
+        .w_full()
+        .flex()
+        .items_center()
+        .gap_1()
+        .cursor_pointer()
+        .child(if open {
+            icon("chevron-down", 12., t.muted)
+        } else {
+            icon("chevron-right", 12., t.muted)
+        })
+        .child(title)
+}
+
+fn export_open(view: &AppView, key: &str) -> bool {
+    view.cache.get(key).and_then(Value::as_bool).unwrap_or(false)
+}
+
+fn toggle_export_section(view: &mut AppView, key: &str) {
+    let open = export_open(view, key);
+    view.cache.insert(key.to_owned(), json!(!open));
+}
+
 impl AppView {
     pub(super) fn history_panel(
         &mut self,
@@ -790,24 +818,62 @@ impl AppView {
                             .child("Folder"),
                     )
                     .child(
-                        Input::new(&folder)
-                            .small()
-                            .h(px(crate::theme::CONTROL_MD))
-                            .w_full()
-                            .rounded(px(crate::theme::RADIUS_SM))
-                            .border_color(t.border)
-                            .bg(t.surface_raised)
-                            .text_size(px(crate::theme::TEXT_SM)),
+                        div()
+                            .capture_key_down(cx.listener(
+                                |s, event: &KeyDownEvent, window, cx| {
+                                    if event.keystroke.key == "escape" {
+                                        let destination = s.export_destination();
+                                        let folder = s.fields.state(
+                                            "export-folder",
+                                            destination.clone(),
+                                            FieldMode::Single,
+                                            window,
+                                            cx,
+                                        );
+                                        folder.update(cx, |input, cx| {
+                                            input.set_value(destination, window, cx)
+                                        });
+                                        cx.notify();
+                                    }
+                                },
+                            ))
+                            .child(
+                                Input::new(&folder)
+                                    .small()
+                                    .h(px(crate::theme::CONTROL_MD))
+                                    .w_full()
+                                    .rounded(px(crate::theme::RADIUS_SM))
+                                    .border_color(t.border)
+                                    .bg(t.surface_raised)
+                                    .text_size(px(crate::theme::TEXT_SM))
+                                    .disabled(exporting),
+                            ),
                     ),
             )
-            .child(
-                div().flex().child(
-                    crate::ui::button("export-pick-folder", "Choose folder…", cx)
-                        .on_click(cx.listener(|s, _, _, cx| {
-                            s.invoke("pick_export_destination", json!({}), cx)
-                        })),
-                ),
+            .child(div().flex().child(if exporting {
+                crate::ui::disabled(crate::ui::button(
+                    "export-pick-folder",
+                    "Choose folder…",
+                    cx,
+                ))
+            } else {
+                crate::ui::button("export-pick-folder", "Choose folder…", cx).on_click(
+                    cx.listener(|s, _, _, cx| {
+                        s.invoke("pick_export_destination", json!({}), cx)
+                    }),
+                )
+            }));
+        if let Some(error) = self.cache.get("export-error").and_then(Value::as_str)
+            && !job["providerError"].is_object()
+        {
+            content = content.child(
+                div()
+                    .w_full()
+                    .text_size(px(crate::theme::TEXT_SM))
+                    .text_color(t.text)
+                    .child(error.to_owned()),
             );
+        }
         if !job.is_null() {
             let writing = prepared && sending && !preview_busy;
             let mut headline = div().flex().items_center().gap_1().child(
@@ -859,13 +925,16 @@ impl AppView {
                 card = card.child(div().text_color(t.muted).child(line));
             }
             if let Some(summary) = job["summary"].as_str().filter(|text| !text.is_empty()) {
-                card = card
-                    .child(div().font_weight(FontWeight::BOLD).child("AI notes"))
-                    .child(
-                        div()
-                            .text_color(t.muted)
-                            .child(summary.to_owned()),
-                    );
+                let open = export_open(self, "export-notes-open");
+                card = card.child(export_summary("export-notes", "AI notes", open, cx).on_click(
+                    cx.listener(|s, _, _, cx| {
+                        toggle_export_section(s, "export-notes-open");
+                        cx.notify();
+                    }),
+                ));
+                if open {
+                    card = card.child(div().text_color(t.muted).child(summary.to_owned()));
+                }
             }
             if job["usage"].is_object() {
                 let input = job["usage"]["inputTokens"].as_u64().unwrap_or(0);
@@ -880,24 +949,29 @@ impl AppView {
             }
             let pages = job["pages"].as_array().cloned().unwrap_or_default();
             if !pages.is_empty() {
-                let mut files = div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(div().font_weight(FontWeight::BOLD).child("Files"));
-                for page in pages {
-                    let name = page["name"].as_str().unwrap_or("Boundary");
-                    let file = page["file"]
-                        .as_str()
-                        .filter(|file| !file.is_empty())
-                        .unwrap_or_else(|| page["output"].as_str().unwrap_or_default());
-                    files = files.child(
-                        div()
-                            .text_color(t.muted)
-                            .child(format!("{name} → {file}")),
-                    );
+                let open = export_open(self, "export-files-open");
+                card = card.child(export_summary("export-files", "Files", open, cx).on_click(
+                    cx.listener(|s, _, _, cx| {
+                        toggle_export_section(s, "export-files-open");
+                        cx.notify();
+                    }),
+                ));
+                if open {
+                    let mut files = div().flex().flex_col().gap_1();
+                    for page in pages {
+                        let name = page["name"].as_str().unwrap_or("Boundary");
+                        let file = page["file"]
+                            .as_str()
+                            .filter(|file| !file.is_empty())
+                            .unwrap_or_else(|| page["output"].as_str().unwrap_or_default());
+                        files = files.child(
+                            div()
+                                .text_color(t.muted)
+                                .child(format!("{name} → {file}")),
+                        );
+                    }
+                    card = card.child(files);
                 }
-                card = card.child(files);
             }
             for warning in job["warnings"].as_array().cloned().unwrap_or_default() {
                 if let Some(text) = warning.as_str() {
@@ -949,10 +1023,7 @@ impl AppView {
             .w_full()
             .flex()
             .flex_wrap()
-            .gap(px(crate::theme::SPACE_2))
-            .pt(px(crate::theme::SPACE_3))
-            .border_t_1()
-            .border_color(t.border_soft);
+            .gap(px(crate::theme::SPACE_2));
         if !sending {
             let label = if prepared {
                 "Start a new export"
@@ -999,10 +1070,21 @@ impl AppView {
             actions = actions.child(send);
         }
         if prepared || sending {
-            actions = actions.child(
-                crate::ui::button("export-cancel", "Cancel", cx)
-                    .on_click(cx.listener(|s, _, _, cx| s.cancel_export(cx))),
-            );
+            // React keeps Cancel usable while an export is sending so it can stop the job;
+            // it only goes inert while a project edit is queued or a preview is running.
+            let busy = self.pending.iter().any(|pending| {
+                matches!(pending.command.as_str(), "edit_project" | "__page")
+            }) || self
+                .native_queue
+                .iter()
+                .any(|(name, _, _)| matches!(name.as_str(), "edit_project" | "__page"));
+            let cancel = crate::ui::button("export-cancel", "Cancel", cx);
+            let cancel = if busy || preview_busy {
+                crate::ui::disabled(cancel)
+            } else {
+                cancel.on_click(cx.listener(|s, _, _, cx| s.cancel_export(cx)))
+            };
+            actions = actions.child(cancel);
         }
         if matches!(status, "failed" | "cancelled" | "stale") {
             let settings =
@@ -1025,7 +1107,27 @@ impl AppView {
             };
             actions = actions.child(retry);
         }
-        content.child(actions)
+        // React pins this row to the panel bottom (`.export-panel-actions`) so it stays
+        // reachable while the export details scroll; keep it outside the scrolling content.
+        div()
+            .id("export-panel")
+            .w_full()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(content)
+            .child(
+                div()
+                    .w_full()
+                    .flex_none()
+                    .px(px(crate::theme::SPACE_5))
+                    .py(px(crate::theme::SPACE_3))
+                    .border_t_1()
+                    .border_color(t.border_soft)
+                    .bg(t.surface)
+                    .child(actions),
+            )
     }
 
     fn commit_export_folder(&mut self, cx: &mut Context<Self>) {
@@ -1036,12 +1138,14 @@ impl AppView {
             return;
         }
         if !is_folder_path(value) {
-            self.error = Some("Enter the full path of the folder.".into());
+            self.cache
+                .insert("export-error".into(), json!("Enter the full path of the folder."));
             cx.notify();
             return;
         }
         let trimmed = value.trim_end_matches(['/', '\\']);
         let folder = if trimmed.is_empty() { value } else { trimmed };
+        self.cache.remove("export-error");
         self.remember_export_folder(folder.to_owned(), cx);
     }
 
@@ -1051,6 +1155,7 @@ impl AppView {
             return;
         };
         let id = id.to_owned();
+        self.cache.remove("export-error");
         self.invoke("start_export", json!({"jobId":id}), cx);
     }
 
@@ -1083,12 +1188,16 @@ impl AppView {
             .px(px(crate::theme::SPACE_5))
             .border_b_1()
             .border_color(t.border_soft);
-        for (id, label) in [
+        let sections = [
             ("overview", "Overview"),
             ("brief", "Brief"),
             ("decisions", "Rules"),
             ("exceptions", "Exceptions"),
-        ] {
+        ];
+        for (index, (id, label)) in sections.into_iter().enumerate() {
+            // Roving focus: only the selected tab is a tab stop, as React's tabIndex does.
+            let handle = self.brief_handles[index].clone().tab_stop(tab == id);
+            let click_handle = handle.clone();
             nav = nav.child(
                 crate::ui::tab(
                     SharedString::from(format!("brief-tab-{id}")),
@@ -1096,9 +1205,25 @@ impl AppView {
                     tab == id,
                     cx,
                 )
-                .on_click(cx.listener(move |s, _, _, cx| {
+                .track_focus(&handle)
+                .on_click(cx.listener(move |s, _, window, cx| {
                     s.cache.insert("brief-tab".into(), json!(id));
+                    window.focus(&click_handle);
                     cx.notify();
+                }))
+                .on_key_down(cx.listener(move |s, e: &KeyDownEvent, window, cx| {
+                    let next = match e.keystroke.key.as_str() {
+                        "home" => 0,
+                        "end" => sections.len() - 1,
+                        "left" | "arrowleft" => (index + sections.len() - 1) % sections.len(),
+                        "right" | "arrowright" => (index + 1) % sections.len(),
+                        _ => return,
+                    };
+                    s.cache
+                        .insert("brief-tab".into(), json!(sections[next].0));
+                    window.focus(&s.brief_handles[next]);
+                    cx.notify();
+                    cx.stop_propagation();
                 })),
             );
         }
@@ -1373,21 +1498,54 @@ impl AppView {
                     overview = overview.child(summary);
                 }
                 if let Some(identity) = &project.imported_identity {
-                    overview = overview.child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(crate::theme::SPACE_1))
-                            .child(crate::ui::section_label("Imported brand", cx))
-                            .child(div().child(identity.summary.clone()))
-                            .child(
+                    let mut section = div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(crate::theme::SPACE_1))
+                        .child(crate::ui::section_label("Imported brand", cx))
+                        .child(div().child(identity.summary.clone()))
+                        .child(
+                            div()
+                                .text_size(px(crate::theme::TEXT_SM))
+                                .line_height(px(17.))
+                                .text_color(muted)
+                                .child(format!("From {}", identity.source_name)),
+                        );
+                    if !identity.assets.is_empty() {
+                        let mut logos = div().flex().flex_wrap().gap(px(crate::theme::SPACE_5));
+                        for asset in &identity.assets {
+                            let mut picture = div()
+                                .h(px(96.))
+                                .w_full()
+                                .p(px(crate::theme::SPACE_5))
+                                .bg(chrome_color(0xf0f0f0, cx))
+                                .rounded(px(crate::theme::RADIUS_MD));
+                            if let Some(image) =
+                                self.overview_logo(&asset.id.to_string(), &asset.data_uri)
+                            {
+                                picture = picture.child(
+                                    img(image).size_full().object_fit(ObjectFit::Contain),
+                                );
+                            }
+                            logos = logos.child(
                                 div()
-                                    .text_size(px(crate::theme::TEXT_SM))
-                                    .line_height(px(17.))
-                                    .text_color(muted)
-                                    .child(format!("From {}", identity.source_name)),
-                            ),
-                    );
+                                    .flex_1()
+                                    .min_w(px(120.))
+                                    .max_w(px(180.))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(crate::theme::SPACE_3))
+                                    .child(picture)
+                                    .child(
+                                        div()
+                                            .text_size(px(crate::theme::TEXT_SM))
+                                            .child(asset.name.clone()),
+                                    ),
+                            );
+                        }
+                        section = section.child(logos);
+                    }
+                    overview = overview.child(section);
                 }
                 if project.latest_generation.is_some() {
                     overview = overview.child(
@@ -1415,6 +1573,17 @@ impl AppView {
         content
     }
 
+    fn overview_logo(&mut self, id: &str, uri: &str) -> Option<Arc<Image>> {
+        let key = format!("dossier-logo-{id}");
+        if !self.import_images.contains_key(&key) {
+            let (mime, bytes) = desegnos_core::limits::decode_image_data_uri(uri).ok()?;
+            let format = ImageFormat::from_mime_type(mime)?;
+            self.import_images
+                .insert(key.clone(), Arc::new(Image::from_bytes(format, bytes)));
+        }
+        self.import_images.get(&key).cloned()
+    }
+
     fn brief_field(
         &mut self,
         key: &str,
@@ -1435,7 +1604,7 @@ impl AppView {
             entry.insert(json!(true));
             let state = self.fields.state(key, "", FieldMode::Single, window, cx);
             cx.subscribe_in(&state, window, |s, _, event, _, cx| {
-                if matches!(event, InputEvent::Blur) {
+                if matches!(event, InputEvent::Change | InputEvent::Blur) {
                     s.commit_brief(cx);
                 }
             })
