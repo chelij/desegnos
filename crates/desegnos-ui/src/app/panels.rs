@@ -101,6 +101,7 @@ impl AppView {
                                     "choose-save-location",
                                     "Choose location…",
                                     |s, _, cx| {
+                                        s.cache.remove("save-error");
                                         let name = s.fields.value("save-name", cx);
                                         s.invoke(
                                             "pick_project_save_path",
@@ -111,6 +112,12 @@ impl AppView {
                                     cx,
                                 )),
                         );
+                    // React's untitled-save form keeps a failed pick or save in the dialog
+                    // (`src/dock/properties.tsx`), not in the shell's error notice.
+                    if let Some(error) = self.cache.get("save-error").and_then(Value::as_str) {
+                        body = body
+                            .child(div().text_sm().text_color(t.muted).child(error.to_owned()));
+                    }
                     // React's submit reads "Saving…" while a save it started is in flight.
                     let saving = self
                         .pending

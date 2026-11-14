@@ -294,9 +294,11 @@ impl AppView {
                         .as_str()
                         .map(str::to_owned)
                         .unwrap_or_else(|| error.to_string());
-                    // A project with unsaved work from an earlier session is not an error the
-                    // user has to dismiss: React shows the recovery banner in its place.
-                    if matches!(name.as_str(), "open_project" | "open_recent_project")
+                    // React's untitled-save form catches its own pick and save failures and
+                    // shows them inside the dialog (`src/dock/properties.tsx`).
+                    if matches!(name.as_str(), "save_untitled_project" | "pick_project_save_path") {
+                        self.cache.insert("save-error".into(), json!(message.clone()));
+                    } else if matches!(name.as_str(), "open_project" | "open_recent_project")
                         && error["code"] == "pendingRecovery"
                     {
                         self.pending_recovery = Some((
@@ -1020,6 +1022,7 @@ impl AppView {
             self.fields.reset("save-name");
             // A fresh form starts with no chosen file, as React's `useState(null)` does.
             self.cache.remove("save-path");
+            self.cache.remove("save-error");
             self.modal = Some(Modal::Save);
             cx.notify();
         } else {
@@ -1035,6 +1038,7 @@ impl AppView {
         self.invoke("save_project_checked", json!({"saveAs":true}), cx);
     }
     pub(super) fn save_named(&mut self, cx: &mut Context<Self>) {
+        self.cache.remove("save-error");
         let name = self.fields.value("save-name", cx);
         let path = self.cache.get("save-path").cloned().unwrap_or(Value::Null);
         self.invoke(
