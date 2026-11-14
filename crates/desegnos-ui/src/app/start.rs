@@ -773,7 +773,6 @@ impl AppView {
                         .h(px(44.))
                         .flex()
                         .items_center()
-                        .px(px(theme::SPACE_4))
                         .border_b_1()
                         .border_color(t.border_soft)
                         .when(row_focused, move |d| d.bg(t.surface_muted))
@@ -845,6 +844,7 @@ impl AppView {
                                 .flex()
                                 .items_center()
                                 .justify_end()
+                                .px(px(theme::SPACE_3))
                                 .gap(px(theme::SPACE_1))
                                 .child(
                                     ui::icon_action(pin_id, "pin", 14., pin_colour, cx)
