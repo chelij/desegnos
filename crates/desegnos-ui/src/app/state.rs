@@ -498,6 +498,9 @@ impl AppView {
         if name == "copy_text" && self.cache.remove("copy-link").is_some() {
             self.set_notice("Link copied.", false, cx);
         }
+        if name == "copy_text" && self.cache.remove("crash-link").is_some() {
+            self.cache.insert("crash-link-copied".into(), json!(true));
+        }
         if matches!(name, "undo_project" | "redo_project") {
             self.set_notice(
                 if name == "undo_project" {

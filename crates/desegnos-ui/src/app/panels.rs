@@ -482,15 +482,19 @@ impl AppView {
             });
         }
         if let Some(failure) = &self.crash_failure {
+            let copied = self
+                .cache
+                .get("crash-link-copied")
+                .is_some_and(|value| value.as_bool() == Some(true));
             notices.push(Notice {
                 id: u64::MAX - 2,
                 variant: NoticeVariant::Warning,
                 title: Some("Couldn't open your browser".into()),
                 message: failure.url.clone(),
                 action: Some(NoticeAction {
-                    label: "Copy link".into(),
-                    kind: NoticeActionKind::CopyLink(failure.url.clone()),
-                    disabled: false,
+                    label: if copied { "Copied".into() } else { "Copy link".into() },
+                    kind: NoticeActionKind::CopyCrashLink(failure.url.clone()),
+                    disabled: copied,
                 }),
                 secondary: None,
                 undo: false,
@@ -669,6 +673,10 @@ impl AppView {
             }
             NoticeActionKind::CopyLink(url) => {
                 self.cache.insert("copy-link".into(), json!(true));
+                self.invoke("copy_text", json!({"text":url}), cx);
+            }
+            NoticeActionKind::CopyCrashLink(url) => {
+                self.cache.insert("crash-link".into(), json!(true));
                 self.invoke("copy_text", json!({"text":url}), cx);
             }
             NoticeActionKind::ReportCrash => {
