@@ -39,6 +39,15 @@ impl AppView {
             .collect()
     }
 
+    /// React counts a layer once however many linked sizes draw it.
+    pub(super) fn selection_layer_count(&self) -> usize {
+        self.selection()
+            .iter()
+            .map(|hit| (hit.page, hit.element.id))
+            .collect::<BTreeSet<_>>()
+            .len()
+    }
+
     /// The text layer an in-place edit starts on: the second press of a Select-tool
     /// double-click, over an editable text layer.
     fn inline_target(&self, e: &MouseDownEvent) -> Option<(Uuid, Uuid, Uuid)> {
