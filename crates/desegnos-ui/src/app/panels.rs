@@ -178,12 +178,13 @@ impl AppView {
                             "Downloading update…".to_owned()
                         });
                     } else {
-                        title = if updating {
-                            "Install update and restart?".into()
+                        let action = if updating {
+                            "Install and restart Desegnos"
                         } else {
-                            "Close Desegnos?".into()
+                            "Close Desegnos"
                         };
-                        body = body.child("Your open projects can be saved or kept for recovery.");
+                        title = format!("{action}?");
+                        body = body.child(self.quit_message(action));
                         actions = actions
                             .child(self.button(
                                 "save-all-close",
@@ -386,6 +387,58 @@ impl AppView {
             );
         }
         root
+    }
+    /// React's `confirmExit` message before closing or restarting
+    /// (`src/session/useWindowClose.ts`).
+    fn quit_message(&self, action: &str) -> String {
+        let generation = self.cache.get("generation").cloned().unwrap_or_default();
+        let identity = self
+            .cache
+            .get("identity-analysis")
+            .cloned()
+            .unwrap_or_default();
+        let analyzing = identity["status"] == "analyzing";
+        let generating = generation["status"] == "generating" || analyzing;
+        let plan = if analyzing {
+            identity["authentication"].as_str().or_else(|| {
+                self.cache
+                    .get("ai")
+                    .and_then(|ai| ai["authentication"].as_str())
+            }) == Some("chatgpt")
+        } else {
+            generation["authentication"] == "chatgpt"
+        };
+        let leaving = if action == "Close Desegnos" {
+            "Closing"
+        } else {
+            "Restarting"
+        };
+        let dirty = self.workspace["anyDirty"] == true || self.workspace["dirty"] == true;
+        let mut message = String::new();
+        if self
+            .cache
+            .get("identity-unavailable")
+            .is_some_and(|unavailable| unavailable.as_bool() == Some(true))
+        {
+            message.push_str(&format!(
+                "Identity analysis status could not be checked. {leaving} may interrupt submitted work, which may still use your plan or credits. "
+            ));
+        }
+        if generating {
+            let charge = if plan {
+                "submitted work may still use your ChatGPT plan or credits"
+            } else {
+                "OpenAI may still charge for submitted work"
+            };
+            message.push_str(&format!(
+                "Generation is still running. {leaving} may interrupt the request, and {charge}. Its outcome will be shown as uncertain when you return. "
+            ));
+        }
+        if dirty {
+            message.push_str("There are changes that have not been saved to their files. ");
+        }
+        message.push_str(&format!("{action}?"));
+        message
     }
     fn error_action(&self) -> Option<NoticeAction> {
         let (message, kind) = self.error_kind.as_ref()?;
@@ -1368,6 +1421,8 @@ impl AppView {
                             move |s, _, cx| {
                                 s.flush_properties(cx);
                                 s.cache.insert("update-version".into(), json!(version));
+                                s.cache.remove("identity-unavailable");
+                                s.invoke("get_identity_analysis", json!({}), cx);
                                 s.modal = Some(Modal::Quit);
                                 cx.notify();
                             },
