@@ -643,6 +643,9 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         self.track_hover(e.position, cx);
+        if self.scrub_move(e, window, cx) {
+            return;
+        }
         if self.resize_dock(e, window, cx) {
             return;
         }

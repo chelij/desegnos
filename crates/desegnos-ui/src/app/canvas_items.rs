@@ -2,6 +2,7 @@ use super::*;
 use desegnos_core::{
     BoundaryKind, PageSize, Pointer, PointerKind, PointerSource, PointerTarget, ReferenceKind,
 };
+use gpui_component::input::Input;
 
 impl AppView {
     pub(super) fn pointer_points(
@@ -377,113 +378,182 @@ impl AppView {
             return body;
         };
         let id = item.id;
-        if let ReferenceKind::Note { text } = &item.kind {
-            body = body
-                .child(self.fields.surface_input(
-                    &format!("reference-{id}"),
-                    "Note",
-                    text.clone(),
+        match &item.kind {
+            ReferenceKind::Note { text } => {
+                let state = self.property_state(
+                    &format!("reference-{id}-note"),
+                    text,
+                    "Reference note",
                     FieldMode::Multiline,
-                    window,
-                    cx,
-                ))
-                .child(self.button(
-                    "save-note",
-                    "Save note",
-                    move |s, _, cx| {
-                        let text = s.fields.value(&format!("reference-{id}"), cx);
+                    false,
+                    Rc::new(move |s, text, cx| {
                         s.execute(
                             Command::UpdateReferenceItem {
                                 item_id: id,
                                 rect: None,
-                                text: Some(text),
+                                text: Some(text.to_owned()),
                                 url: None,
                                 title: None,
                                 color: None,
                             },
                             cx,
                         );
-                    },
-                    cx,
-                ));
-        }
-        for (field, label, value) in [
-            ("x", "X", item.rect.x),
-            ("y", "Y", item.rect.y),
-            ("width", "Width", item.rect.width),
-            ("height", "Height", item.rect.height),
-        ] {
-            body = body.child(self.fields.surface_input(
-                &format!("reference-{id}-{field}"),
-                label,
-                value.to_string(),
-                FieldMode::Single,
-                window,
-                cx,
-            ));
-        }
-        let editable = match &item.kind {
-            ReferenceKind::Link { url, title } => vec![
-                ("url", "Address", url.clone()),
-                ("title", "Title", title.clone()),
-            ],
-            ReferenceKind::Swatch { color } => vec![("color", "Colour", color.clone())],
-            _ => vec![],
-        };
-        for (field, label, value) in &editable {
-            body = body.child(self.fields.surface_input(
-                &format!("reference-{id}-{field}"),
-                label,
-                value.clone(),
-                FieldMode::Single,
-                window,
-                cx,
-            ));
-        }
-        body = body.child(self.button(
-            "apply-reference",
-            "Apply",
-            move |s, _, cx| {
-                let values = ["x", "y", "width", "height"].map(|field| {
-                    s.fields
-                        .value(&format!("reference-{id}-{field}"), cx)
-                        .parse::<f64>()
-                        .ok()
-                        .filter(|v| v.is_finite())
-                });
-                let [Some(x), Some(y), Some(width), Some(height)] = values else {
-                    s.error = Some("Enter valid reference dimensions.".into());
-                    cx.notify();
-                    return;
-                };
-                let field = |name| {
-                    editable
-                        .iter()
-                        .any(|(key, _, _)| *key == name)
-                        .then(|| s.fields.value(&format!("reference-{id}-{name}"), cx))
-                };
-                s.execute(
-                    Command::UpdateReferenceItem {
-                        item_id: id,
-                        rect: Some(Rect {
-                            x,
-                            y,
-                            width,
-                            height,
-                        }),
-                        text: None,
-                        url: field("url"),
-                        title: field("title"),
-                        color: field("color"),
-                    },
+                    }),
+                    None,
+                    window,
                     cx,
                 );
-            },
-            cx,
-        ));
+                let t = crate::theme::tokens(cx);
+                body = body.child(
+                    div()
+                        .w_full()
+                        .min_w(px(0.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(crate::theme::SPACE_3))
+                        .child(
+                            div()
+                                .text_size(px(crate::theme::TEXT_XS))
+                                .font_weight(crate::theme::WEIGHT_REGULAR)
+                                .text_color(t.muted)
+                                .child("Note"),
+                        )
+                        .child(
+                            Input::new(&state)
+                                .small()
+                                .h(px(84.))
+                                .w_full()
+                                .rounded(px(crate::theme::RADIUS_SM))
+                                .border_color(t.border)
+                                .bg(t.surface_raised)
+                                .text_size(px(crate::theme::TEXT_SM)),
+                        ),
+                );
+            }
+            ReferenceKind::Link { url, title } => {
+                body = body.child(self.field_labeled_text(
+                    property_fields::LabeledText {
+                        key: &format!("reference-{id}-url"),
+                        label: "Address",
+                        value: Some(url.as_str()),
+                        placeholder: "https://example.com",
+                    },
+                    move |s, text, cx| {
+                        let url = text.trim();
+                        if !desegnos_core::limits::valid_http_url(url) {
+                            s.error =
+                                Some("Enter an http or https address without credentials.".into());
+                            cx.notify();
+                            return;
+                        }
+                        s.execute(
+                            Command::UpdateReferenceItem {
+                                item_id: id,
+                                rect: None,
+                                text: None,
+                                url: Some(url.to_owned()),
+                                title: None,
+                                color: None,
+                            },
+                            cx,
+                        );
+                    },
+                    window,
+                    cx,
+                ));
+                body = body.child(self.field_labeled_text(
+                    property_fields::LabeledText {
+                        key: &format!("reference-{id}-title"),
+                        label: "Title",
+                        value: Some(title.as_str()),
+                        placeholder: "Title",
+                    },
+                    move |s, text, cx| {
+                        s.execute(
+                            Command::UpdateReferenceItem {
+                                item_id: id,
+                                rect: None,
+                                text: None,
+                                url: None,
+                                title: Some(text.to_owned()),
+                                color: None,
+                            },
+                            cx,
+                        );
+                    },
+                    window,
+                    cx,
+                ));
+            }
+            ReferenceKind::Swatch { color } => {
+                body = body.child(self.colour_field(
+                    &format!("reference-{id}-color"),
+                    "Colour",
+                    Some(color.as_str()),
+                    false,
+                    "#ffffff",
+                    false,
+                    "reference-colour",
+                    move |s, value, cx| {
+                        let Some(value) = value else {
+                            return;
+                        };
+                        s.execute(
+                            Command::UpdateReferenceItem {
+                                item_id: id,
+                                rect: None,
+                                text: None,
+                                url: None,
+                                title: None,
+                                color: Some(value),
+                            },
+                            cx,
+                        );
+                    },
+                    window,
+                    cx,
+                ));
+            }
+            ReferenceKind::Image { name, .. } => {
+                let t = crate::theme::tokens(cx);
+                body = body.child(
+                    div()
+                        .w_full()
+                        .min_w(px(0.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(crate::theme::SPACE_3))
+                        .child(
+                            div()
+                                .text_size(px(crate::theme::TEXT_XS))
+                                .font_weight(crate::theme::WEIGHT_REGULAR)
+                                .text_color(t.muted)
+                                .child("Picture"),
+                        )
+                        .child(
+                            div()
+                                .h(px(crate::theme::CONTROL_MD))
+                                .w_full()
+                                .min_w(px(0.))
+                                .flex()
+                                .items_center()
+                                .px(px(crate::theme::SPACE_4))
+                                .rounded(px(crate::theme::RADIUS_SM))
+                                .border_1()
+                                .border_color(t.border)
+                                .bg(t.surface_raised)
+                                .text_size(px(crate::theme::TEXT_SM))
+                                .text_color(t.text)
+                                .truncate()
+                                .child(name.clone()),
+                        ),
+                );
+            }
+            _ => {}
+        }
         body.child(self.button(
             "remove-reference",
-            "Delete reference",
+            "Remove",
             move |s, _, cx| {
                 s.execute(Command::RemoveReferenceItems { ids: vec![id] }, cx);
                 s.reference = None;
@@ -509,65 +579,79 @@ impl AppView {
             return body;
         };
         let id = pointer.id;
+        let broken = pointer.is_broken(self.session.project());
         body = self.pointer_endpoints(body, &pointer, window, cx);
-        body = body
-            .child(self.fields.surface_input(
-                &format!("pointer-comment-{id}"),
-                "Comment",
-                pointer.comment,
-                FieldMode::Multiline,
-                window,
-                cx,
-            ))
-            .child(self.button(
-                "save-pointer",
-                "Save comment",
-                move |s, _, cx| {
-                    let comment = s.fields.value(&format!("pointer-comment-{id}"), cx);
-                    s.execute(
-                        Command::UpdatePointer {
-                            pointer_id: id,
-                            from: None,
-                            to: None,
-                            comment: Some(comment),
-                            kind: None,
-                        },
-                        cx,
-                    );
-                },
-                cx,
-            ));
-        for (kind, label) in [
-            (PointerKind::Reference, "Read only"),
-            (PointerKind::Change, "May change"),
-        ] {
-            body = body.child(self.button(
-                &format!("pointer-kind-{label}"),
-                label,
-                move |s, _, cx| {
-                    s.execute(
-                        Command::UpdatePointer {
-                            pointer_id: id,
-                            from: None,
-                            to: None,
-                            comment: None,
-                            kind: Some(kind),
-                        },
-                        cx,
-                    )
-                },
-                cx,
-            ));
-        }
-        body.child(self.button(
-            "remove-pointer",
-            "Delete pointer",
-            move |s, _, cx| {
-                s.execute(Command::RemovePointers { ids: vec![id] }, cx);
-                s.pointer = None;
-            },
+        let state = self.property_state(
+            &format!("pointer-comment-{id}"),
+            &pointer.comment,
+            "What should this pointer do?",
+            FieldMode::Multiline,
+            false,
+            Rc::new(move |s, text, cx| {
+                s.execute(
+                    Command::UpdatePointer {
+                        pointer_id: id,
+                        from: None,
+                        to: None,
+                        comment: Some(text.to_owned()),
+                        kind: None,
+                    },
+                    cx,
+                );
+            }),
+            None,
+            window,
             cx,
-        ))
+        );
+        let t = crate::theme::tokens(cx);
+        body = body.child(
+            div()
+                .w_full()
+                .min_w(px(0.))
+                .flex()
+                .flex_col()
+                .gap(px(crate::theme::SPACE_3))
+                .child(
+                    div()
+                        .text_size(px(crate::theme::TEXT_XS))
+                        .font_weight(crate::theme::WEIGHT_REGULAR)
+                        .text_color(t.muted)
+                        .child("Comment"),
+                )
+                .child(
+                    Input::new(&state)
+                        .small()
+                        .h(px(84.))
+                        .w_full()
+                        .rounded(px(crate::theme::RADIUS_SM))
+                        .border_color(t.border)
+                        .bg(t.surface_raised)
+                        .text_size(px(crate::theme::TEXT_SM)),
+                ),
+        );
+        let note = if broken {
+            None
+        } else {
+            match self.workspace["pointerStates"]
+                .as_array()
+                .and_then(|states| states.iter().find(|state| state["id"] == json!(id)))
+                .and_then(|state| state["state"].as_str())
+            {
+                Some("needsGenerating") => Some("Needs generating."),
+                Some("needsExporting") => Some("Needs exporting. The next export rebuilds its code."),
+                Some("wired") => Some("Wired to its generated code."),
+                _ => None,
+            }
+        };
+        if let Some(note) = note {
+            body = body.child(
+                div()
+                    .text_size(px(crate::theme::TEXT_SM))
+                    .text_color(crate::theme::tokens(cx).muted)
+                    .child(note),
+            );
+        }
+        body
     }
 
     /// React keeps the Sizes add row closed until its header '+' is pressed.
@@ -769,16 +853,29 @@ impl AppView {
                         cx,
                     );
                 }),
+                Some(property_fields::FieldRule::new(
+                    |text| text.trim().starts_with('/'),
+                    "Start the path with /.",
+                )),
                 window,
                 cx,
             );
-            body = body.child(crate::ui::prefixed_field(
-                SharedString::from(format!("field-boundary-path-{page_id}")),
-                "URL",
-                None,
-                &state,
-                cx,
-            ));
+            let hint = self.constraint_hint(&format!("boundary-path-{page_id}"), cx);
+            body = body.child(
+                div()
+                    .relative()
+                    .w_full()
+                    .child(crate::ui::prefixed_field(
+                        SharedString::from(format!("field-boundary-path-{page_id}")),
+                        "URL",
+                        None,
+                        &state,
+                        false,
+                        None,
+                        cx,
+                    ))
+                    .children(hint),
+            );
         }
         let request_text = self
             .boundary_request(page_id)
@@ -1043,10 +1140,12 @@ impl AppView {
                 Some(f64::from(linked.width)),
                 "W",
                 move |s, text, cx| {
-                    let Ok(width) = text.trim().parse::<u32>() else {
+                    let Ok(value) = text.trim().parse::<f64>() else {
                         return;
                     };
-                    if !(1..=desegnos_core::limits::MAX_VIEWPORT_SIDE).contains(&width) {
+                    let width = value.round();
+                    let (low, high) = (1., f64::from(desegnos_core::limits::MAX_VIEWPORT_SIDE));
+                    if !(low..=high).contains(&width) {
                         return;
                     }
                     let Ok(page) = s.session.project().page(page_id) else {
@@ -1055,6 +1154,7 @@ impl AppView {
                     let Some(mut resized) = page.size(linked_id).cloned() else {
                         return;
                     };
+                    let width = width as u32;
                     if resized.width == width {
                         return;
                     }
@@ -1075,6 +1175,10 @@ impl AppView {
                         cx,
                     );
                 },
+                property_fields::FieldRule::whole(
+                    1.,
+                    f64::from(desegnos_core::limits::MAX_VIEWPORT_SIDE),
+                ),
                 window,
                 cx,
             ));
@@ -1085,10 +1189,12 @@ impl AppView {
                 Some(f64::from(linked.height)),
                 "H",
                 move |s, text, cx| {
-                    let Ok(height) = text.trim().parse::<u32>() else {
+                    let Ok(value) = text.trim().parse::<f64>() else {
                         return;
                     };
-                    if !(1..=desegnos_core::limits::MAX_VIEWPORT_SIDE).contains(&height) {
+                    let height = value.round();
+                    let (low, high) = (1., f64::from(desegnos_core::limits::MAX_VIEWPORT_SIDE));
+                    if !(low..=high).contains(&height) {
                         return;
                     }
                     let Ok(page) = s.session.project().page(page_id) else {
@@ -1097,6 +1203,7 @@ impl AppView {
                     let Some(mut resized) = page.size(linked_id).cloned() else {
                         return;
                     };
+                    let height = height as u32;
                     if resized.height == height {
                         return;
                     }
@@ -1117,6 +1224,10 @@ impl AppView {
                         cx,
                     );
                 },
+                property_fields::FieldRule::whole(
+                    1.,
+                    f64::from(desegnos_core::limits::MAX_VIEWPORT_SIDE),
+                ),
                 window,
                 cx,
             ));
@@ -1276,6 +1387,8 @@ impl AppView {
                             "W",
                             Some("px"),
                             &width_state,
+                            false,
+                            None,
                             cx,
                         )),
                 )
@@ -1288,6 +1401,8 @@ impl AppView {
                             "H",
                             Some("px"),
                             &height_state,
+                            false,
+                            None,
                             cx,
                         )),
                 );
@@ -1343,14 +1458,7 @@ impl AppView {
             .text_color(t.danger)
             .border_color(rgba(0x00000000))
             .bg(rgba(0x00000000))
-            .on_click(cx.listener(move |s, _, _, cx| {
-                s.modal = Some(Modal::Confirm {
-                    title: "Delete this boundary and its linked sizes?".into(),
-                    command: "edit_project".into(),
-                    args: json!({"command":Command::DeletePage{page_id}}),
-                });
-                cx.notify();
-            })),
+            .on_click(cx.listener(move |s, _, _, cx| s.delete_boundary(page_id, size_id, cx))),
         ));
         body
     }
