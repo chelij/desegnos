@@ -199,6 +199,11 @@ pub struct AppView {
     session: Session,
     display_project: Option<Project>,
     hits: Vec<Hit>,
+    /// The root layer under the pointer, which the canvas outlines at half strength as React's
+    /// `:hover` rule does.
+    hovered_layer: Option<(Uuid, Uuid, Uuid)>,
+    /// The canvas bounds from the last frame, so a pointer over the panels clears the hover.
+    canvas_bounds: Cell<(f64, f64, f64, f64)>,
     surfaces: Vec<Surface>,
     tiles: BTreeMap<TileKey, Arc<RenderImage>>,
     /// Bumped whenever the surfaces change, so stale tiles fall out of the map and their
@@ -338,6 +343,8 @@ impl AppView {
                 .unwrap(),
             display_project: None,
             hits: vec![],
+            hovered_layer: None,
+            canvas_bounds: Cell::default(),
             surfaces: vec![],
             tiles: BTreeMap::new(),
             tile_generation: 0,
@@ -1347,12 +1354,16 @@ impl Render for AppView {
                 }),
             );
         let [x, y, z] = self.camera;
+        let canvas_width = (width - LEFT - self.right_inset()).max(100.);
+        let canvas_height = (height - TOP - 24.).max(100.);
+        self.canvas_bounds
+            .set((LEFT, TOP, LEFT + canvas_width, TOP + canvas_height));
         let canvas = div()
             .absolute()
             .left(px(LEFT as f32))
             .top(px(TOP as f32))
-            .w(px((width - LEFT - self.right_inset()).max(100.) as f32))
-            .h(px((height - TOP - 24.).max(100.) as f32))
+            .w(px(canvas_width as f32))
+            .h(px(canvas_height as f32))
             .overflow_hidden()
             .cursor(self.canvas_cursor());
         let mut canvas = canvas
@@ -1545,6 +1556,28 @@ impl Render for AppView {
                     );
                 }
             }
+        }
+        // React outlines the layer under the pointer at half strength, so the press target
+        // reads without looking selected. Only a boundary's root layers answer, as React's
+        // direct-child selector has it, and never while playing.
+        let hovered = self.hovered_layer.and_then(|(page, element, size)| {
+            self.hits
+                .iter()
+                .find(|h| h.page == page && h.element.id == element && h.size == size)
+        });
+        if self.play.is_none()
+            && let Some(h) = hovered
+        {
+            canvas = canvas.child(
+                div()
+                    .absolute()
+                    .left(px((x - LEFT + h.rect.x * z) as f32))
+                    .top(px((y - TOP + h.rect.y * z) as f32))
+                    .w(px((h.rect.width * z) as f32))
+                    .h(px((h.rect.height * z) as f32))
+                    .border_1()
+                    .border_color(rgba(0x0d99ff8c)),
+            );
         }
         // React outlines a sole canvas item; a multi-selection shows only the union box and
         // its handles, counting reference items and pointers as well as layers.
