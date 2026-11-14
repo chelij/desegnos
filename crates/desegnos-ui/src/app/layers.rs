@@ -1211,27 +1211,25 @@ impl AppView {
                         },
                     ));
                 }
-                let italic = !style.italic;
-                details = details.child(self.button(
-                    &format!("text-style-italic-{id}"),
-                    if style.italic { "✓ Italic" } else { "Italic" },
-                    move |s, _, cx| {
-                        let Some(mut style) = s
-                            .session
-                            .project()
-                            .styles
-                            .text
-                            .iter()
-                            .find(|style| style.id == id)
-                            .cloned()
-                        else {
-                            return;
-                        };
-                        style.italic = italic;
-                        s.execute(Command::UpdateTextStyle { style }, cx);
-                    },
-                    cx,
-                ));
+                let italic = style.italic;
+                details = details.child(
+                    crate::ui::check_row(format!("text-style-italic-{id}"), "Italic", italic, cx)
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            let Some(mut style) = s
+                                .session
+                                .project()
+                                .styles
+                                .text
+                                .iter()
+                                .find(|style| style.id == id)
+                                .cloned()
+                            else {
+                                return;
+                            };
+                            style.italic = !italic;
+                            s.execute(Command::UpdateTextStyle { style }, cx);
+                        })),
+                );
                 body = body.child(details);
             }
         }
