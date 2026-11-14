@@ -64,32 +64,27 @@ impl AppView {
         if let Some(reason) = ai["imageAccess"]["reason"].as_str() {
             content = content.child(reason.to_owned());
         }
-        if ai["authentication"] != "chatgpt" {
-            content = content.child(
-                div()
-                    .mt_3()
-                    .font_weight(FontWeight::BOLD)
-                    .child("Price ceilings (USD)"),
-            );
+        if ai["authentication"] != "chatgpt" && info["pricingRequired"] == true {
             let pricing = &ai["settings"]["pricing"];
-            for (key, label, field) in [
+            let mut ceilings = vec![
                 (
                     "ai-price-input",
-                    "Input per million tokens",
+                    "Input ceiling (USD / million)",
                     "inputUsdPerMillion",
                 ),
                 (
                     "ai-price-output",
-                    "Output per million tokens",
+                    "Output ceiling (USD / million)",
                     "outputUsdPerMillion",
                 ),
-                ("ai-price-request", "Per request", "requestUsd"),
-                ("ai-price-image", "Per image", "imageUsd"),
-            ] {
+            ];
+            if ai["provider"] == "openrouter" {
+                ceilings.push(("ai-price-request", "Request ceiling (USD)", "requestUsd"));
+                ceilings.push(("ai-price-image", "Image ceiling (USD)", "imageUsd"));
+            }
+            for (key, label, field) in ceilings {
                 let value = if pricing["model"] == selected {
                     pricing[field].as_f64()
-                } else if info["pricingRequired"] != true {
-                    info[field].as_f64().or(Some(0.))
                 } else {
                     None
                 };
@@ -102,22 +97,6 @@ impl AppView {
                     cx,
                 ));
             }
-            content = content.child(self.button(
-                "ai-subscription-prices",
-                "Use subscription with no extra charges",
-                |s, window, cx| {
-                    for key in [
-                        "ai-price-input",
-                        "ai-price-output",
-                        "ai-price-request",
-                        "ai-price-image",
-                    ] {
-                        let input = s.fields.state(key, "0", FieldMode::Single, window, cx);
-                        input.update(cx, |input, cx| input.set_value("0", window, cx));
-                    }
-                },
-                cx,
-            ));
         }
         content
     }
