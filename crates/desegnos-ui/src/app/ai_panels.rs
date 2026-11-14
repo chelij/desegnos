@@ -718,6 +718,14 @@ impl AppView {
         } else {
             "Couldn't check"
         };
+        let tone = if checking {
+            crate::ui::ChipTone::Info
+        } else if status == "Available" || status == "Not connected" {
+            crate::ui::ChipTone::Neutral
+        } else {
+            crate::ui::ChipTone::Warning
+        };
+        let can_test = ai["readiness"]["canTest"] == true && !checking && !self.ai_dirty(ai, cx);
         let t = crate::theme::tokens(cx);
         let mut features = div()
             .mt(px(crate::theme::SPACE_3))
@@ -742,9 +750,22 @@ impl AppView {
                             .child("Image generation")
                             .child(
                                 div()
-                                    .text_size(px(11.))
-                                    .text_color(chrome_color(0x666666, cx))
-                                    .child(status),
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(crate::theme::SPACE_3))
+                                    .child(crate::ui::chip("ai-image-status", status, tone, cx))
+                                    .child({
+                                        let refresh =
+                                            crate::ui::icon_button_sm("ai-refresh", "refresh", cx)
+                                                .tooltip(crate::ui::tip("Check again"));
+                                        if can_test {
+                                            refresh.on_click(cx.listener(|s, _, _, cx| {
+                                                s.invoke("test_ai_access", json!({}), cx);
+                                            }))
+                                        } else {
+                                            crate::ui::disabled(refresh)
+                                        }
+                                    }),
                             ),
                     )
                     .child({
