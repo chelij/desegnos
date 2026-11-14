@@ -145,7 +145,8 @@ impl AppView {
             return;
         }
         if key == "escape" {
-            if self.cache.remove("layer-menu").is_some() {
+            if self.cache.contains_key("layer-menu") {
+                self.close_layer_menu(window);
                 cx.notify();
                 return;
             }
