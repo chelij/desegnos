@@ -25,6 +25,9 @@ impl AppView {
         if self.pending_recovery.is_some() {
             root = root.child(self.recovery_banner(cx));
         }
+        if self.save_conflict.is_some() {
+            root = root.child(self.save_conflict_banner(cx));
+        }
         if self.panel == Some("palette") {
             root = root.child(self.palette_overlay(window, cx));
         } else if let Some(panel) = self.panel {
@@ -119,42 +122,6 @@ impl AppView {
                         |s, _, cx| s.save_named(cx),
                         cx,
                     ));
-                }
-                Modal::SaveConflict(conflict) => {
-                    title = "Save conflict".into();
-                    body = body.child(
-                        conflict["message"]
-                            .as_str()
-                            .unwrap_or("Choose how to save.")
-                            .to_owned(),
-                    );
-                    let token = conflict["token"].clone();
-                    actions = actions.child(self.button(
-                        "save-conflict-copy",
-                        "Save as copy",
-                        move |s, _, cx| {
-                            s.invoke(
-                                "resolve_save_conflict",
-                                json!({"token":token,"choice":"copy"}),
-                                cx,
-                            )
-                        },
-                        cx,
-                    ));
-                    if conflict["canReplace"] == true {
-                        let token = conflict["token"].clone();
-                        actions = actions.child(crate::ui::button(
-                            "save-conflict-replace",
-                            "Replace it",
-                            cx,
-                        ).on_click(cx.listener(move |s, _, _, cx| {
-                            s.invoke(
-                                "resolve_save_conflict",
-                                json!({"token":token,"choice":"replace"}),
-                                cx,
-                            )
-                        })));
-                    }
                 }
                 Modal::Quit => {
                     let updating = self.cache.contains_key("update-version");
@@ -1193,6 +1160,113 @@ impl AppView {
                 div()
                     .flex()
                     .flex_col()
+                    .px(px(crate::theme::SPACE_5))
+                    .py(px(crate::theme::SPACE_4))
+                    .child(row),
+            )
+            .into_any_element()
+    }
+    /// React's save conflict (`src/SaveConflict.tsx`): a warning notice in the banner place with
+    /// no header, whose sentence names the file rather than repeating the backend's message.
+    fn save_conflict_banner(&self, cx: &Context<Self>) -> AnyElement {
+        let t = crate::theme::tokens(cx);
+        let Some(conflict) = self.save_conflict.clone() else {
+            return div().into_any_element();
+        };
+        let file = conflict["fileName"].as_str().unwrap_or_default();
+        let sentence = match conflict["kind"].as_str() {
+            Some("changed") => format!("“{file}” changed on disk."),
+            Some("differentProject") => format!("“{file}” belongs to another project."),
+            _ => "This file cannot be replaced.".to_owned(),
+        };
+        let mut actions = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(crate::theme::SPACE_3))
+            .ml_auto()
+            .whitespace_nowrap();
+        let token = conflict["token"].clone();
+        actions = actions.child(
+            notice_button("save-conflict-copy".into(), "Save as copy", true, cx).on_click(
+                cx.listener(move |s, _, _, cx| {
+                    s.save_conflict = None;
+                    s.invoke(
+                        "resolve_save_conflict",
+                        json!({"token":token,"choice":"copy"}),
+                        cx,
+                    )
+                }),
+            ),
+        );
+        if conflict["canReplace"] == true {
+            let token = conflict["token"].clone();
+            actions = actions.child(
+                notice_button("save-conflict-replace".into(), "Replace it", false, cx).on_click(
+                    cx.listener(move |s, _, _, cx| {
+                        s.save_conflict = None;
+                        s.invoke(
+                            "resolve_save_conflict",
+                            json!({"token":token,"choice":"replace"}),
+                            cx,
+                        )
+                    }),
+                ),
+            );
+        }
+        let token = conflict["token"].clone();
+        actions = actions.child(
+            ui::close_button("save-conflict-dismiss", cx).on_click(cx.listener(
+                move |s, _, _, cx| {
+                    s.save_conflict = None;
+                    s.invoke(
+                        "resolve_save_conflict",
+                        json!({"token":token,"choice":"cancel"}),
+                        cx,
+                    )
+                },
+            )),
+        );
+        // `.notice.floating-bar`: the bar's own raised surface and border win over the warning
+        // tint, leaving the sentence in body text with the notice's buttons inside it.
+        let row = div()
+            .flex()
+            .items_center()
+            .gap(px(1.))
+            .min_w(px(0.))
+            .min_h(px(crate::theme::CONTROL_MD + crate::theme::SPACE_1 * 2. + 2.))
+            .my(px(crate::theme::SPACE_3))
+            .mx(px(crate::theme::SPACE_5))
+            .p(px(crate::theme::SPACE_1))
+            .border_1()
+            .border_color(t.border)
+            .rounded(px(crate::theme::RADIUS_XL))
+            .bg(t.surface_raised)
+            .shadow(t.shadow_2())
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .truncate()
+                    .px(px(crate::theme::SPACE_3))
+                    .text_size(px(crate::theme::TEXT_SM))
+                    .text_color(t.text)
+                    .child(sentence),
+            )
+            .child(actions);
+        div()
+            .id("save-conflict-banner")
+            .absolute()
+            .top(px(TOP as f32))
+            .left_0()
+            .w_full()
+            .flex()
+            .flex_col()
+            .border_b_1()
+            .border_color(t.border)
+            .bg(t.surface_raised)
+            .child(
+                div()
                     .px(px(crate::theme::SPACE_5))
                     .py(px(crate::theme::SPACE_4))
                     .child(row),
