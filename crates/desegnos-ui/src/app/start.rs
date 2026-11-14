@@ -287,7 +287,9 @@ impl AppView {
         } else {
             theme::SPACE_9
         };
-        let content_width = width - rail_width - padding * 2.;
+        // `.start-content-inner` caps the column at 1280 px, and the tile grid is 1fr
+        // inside it, so tiles stop growing once the window passes that width.
+        let content_width = (width - rail_width - padding * 2.).min(1280.);
         let tile_width = ((content_width - gap * (columns as f32 - 1.)) / columns as f32).max(80.);
         // React's 180x120 preview drawing sets the height: it fills the padded width at 3:2,
         // which overrides the bed's nominal 8:5.
