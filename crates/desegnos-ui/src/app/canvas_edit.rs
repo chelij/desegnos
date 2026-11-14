@@ -643,10 +643,10 @@ impl AppView {
             let height = drag.dy.abs() / self.camera[2];
             for hit in &self.hits {
                 if !hit.element.locked
-                    && hit.rect.x >= x
-                    && hit.rect.y >= y
-                    && hit.rect.x + hit.rect.width <= x + width
-                    && hit.rect.y + hit.rect.height <= y + height
+                    && hit.rect.x < x + width
+                    && hit.rect.x + hit.rect.width > x
+                    && hit.rect.y < y + height
+                    && hit.rect.y + hit.rect.height > y
                 {
                     self.additional.insert((hit.page, hit.element.id, hit.size));
                 }
