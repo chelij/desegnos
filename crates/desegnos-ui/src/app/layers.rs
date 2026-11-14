@@ -1471,9 +1471,11 @@ impl AppView {
                 true
             };
             let rows = flatten_layers(&elements, &collapsed, keep.as_ref());
-            let selected = self.boundary == Some((page_id, size.id))
-                && self.selection().is_empty()
-                && self.selected_items.is_empty();
+            // React lights a boundary head whenever its page is focused and no layer on
+            // that page is selected, so every size of the focused page shows selected.
+            let selected = self.boundary.is_some_and(|(focused, _)| focused == page_id)
+                && !self.selected.is_some_and(|(page, _, _)| page == page_id)
+                && !self.additional.iter().any(|&(page, _, _)| page == page_id);
             let theme = crate::theme::tokens(cx);
             let mut head = div()
                 .id(SharedString::from(format!("boundary-{}", size.id)))
@@ -1611,6 +1613,13 @@ impl AppView {
         }
         groups
     }
+    /// React marks a layer row selected by element id alone: a layer picked in one size
+    /// lights the same row in every boundary that draws it, and a target made at all
+    /// sizes lights every row, so the size (and page) of the stored target do not matter.
+    fn layer_picked(&self, id: Uuid) -> bool {
+        self.selected.is_some_and(|(_, element, _)| element == id)
+            || self.additional.iter().any(|&(_, element, _)| element == id)
+    }
     #[allow(clippy::too_many_arguments)]
     fn element_row(
         &mut self,
@@ -1644,7 +1653,7 @@ impl AppView {
             title = format!("{title} · double-click to rename");
         }
         let target = (page, id, size);
-        let picked = self.selected == Some(target) || self.additional.contains(&target);
+        let picked = self.layer_picked(id);
         let hint = self
             .cache
             .get("layer-drop")
