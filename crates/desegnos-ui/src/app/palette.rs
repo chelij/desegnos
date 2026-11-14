@@ -5,6 +5,8 @@ use gpui_component::input::{Input, InputEvent};
 
 const RECENT_LIMIT: usize = 6;
 const MAX_ROWS: usize = 80;
+/// `--duration-fast`, the length of the palette's `palette-in`.
+const PALETTE_IN: Duration = Duration::from_millis(100);
 
 gpui::actions!(desegnos, [PaletteFirst, PaletteLast]);
 
@@ -373,6 +375,55 @@ impl AppView {
                     .child(format!("No commands match “{}”", query.trim())),
             );
         }
+        let card = div()
+            .w_full()
+            .max_w(px(560.))
+            .max_h(px((f32::from(window.viewport_size().height) * 0.6).min(460.)))
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .rounded(px(crate::theme::RADIUS_XL))
+            .border_1()
+            .border_color(t.border)
+            .bg(t.surface_raised)
+            .shadow(t.shadow_2())
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .flex_none()
+                    .h(px(crate::theme::CONTROL_LG))
+                    .min_h(px(crate::theme::CONTROL_LG))
+                    .flex()
+                    .items_center()
+                    .px(px(crate::theme::SPACE_5))
+                    .border_b_1()
+                    .border_color(t.border_soft)
+                    .child(
+                        Input::new(&input)
+                            .appearance(false)
+                            .h(px(crate::theme::CONTROL_SM - 2.))
+                            .w_full(),
+                    ),
+            )
+            .child(list);
+        // `palette-in` fades the card in while it slides down 4px, and reduced motion drops
+        // both. GPUI keeps an animation's progress by element id, so the id carries the open it
+        // arrived on: a palette opened again after being closed fades in again instead of
+        // inheriting the finished fade.
+        let card = if crate::platform::prefers_reduced_motion() {
+            card.into_any_element()
+        } else {
+            card.id(SharedString::from(format!(
+                "command-palette-{}",
+                self.palette_opens
+            )))
+            .with_animation(
+                SharedString::from(format!("palette-in-{}", self.palette_opens)),
+                Animation::new(PALETTE_IN).with_easing(super::panels::ease_standard),
+                |element, delta| element.opacity(delta).top(px(-4. * (1. - delta))),
+            )
+            .into_any_element()
+        };
         div()
             .absolute()
             .inset_0()
@@ -395,39 +446,7 @@ impl AppView {
                     cx.notify();
                 }
             }))
-            .child(
-                div()
-                    .w_full()
-                    .max_w(px(560.))
-                    .max_h(px((f32::from(window.viewport_size().height) * 0.6).min(460.)))
-                    .flex()
-                    .flex_col()
-                    .overflow_hidden()
-                    .rounded(px(crate::theme::RADIUS_XL))
-                    .border_1()
-                    .border_color(t.border)
-                    .bg(t.surface_raised)
-                    .shadow(t.shadow_2())
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(
-                        div()
-                            .flex_none()
-                            .h(px(crate::theme::CONTROL_LG))
-                            .min_h(px(crate::theme::CONTROL_LG))
-                            .flex()
-                            .items_center()
-                            .px(px(crate::theme::SPACE_5))
-                            .border_b_1()
-                            .border_color(t.border_soft)
-                            .child(
-                                Input::new(&input)
-                                    .appearance(false)
-                                    .h(px(crate::theme::CONTROL_SM - 2.))
-                                    .w_full(),
-                            ),
-                    )
-                    .child(list),
-            )
+            .child(card)
     }
     pub(super) fn edit_panel(
         &self,
