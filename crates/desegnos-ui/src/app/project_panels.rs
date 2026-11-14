@@ -1062,10 +1062,21 @@ impl AppView {
             actions = actions.child(send);
         }
         if prepared || sending {
-            actions = actions.child(
-                crate::ui::button("export-cancel", "Cancel", cx)
-                    .on_click(cx.listener(|s, _, _, cx| s.cancel_export(cx))),
-            );
+            // React keeps Cancel usable while an export is sending so it can stop the job;
+            // it only goes inert while a project edit is queued or a preview is running.
+            let busy = self.pending.iter().any(|pending| {
+                matches!(pending.command.as_str(), "edit_project" | "__page")
+            }) || self
+                .native_queue
+                .iter()
+                .any(|(name, _, _)| matches!(name.as_str(), "edit_project" | "__page"));
+            let cancel = crate::ui::button("export-cancel", "Cancel", cx);
+            let cancel = if busy || preview_busy {
+                crate::ui::disabled(cancel)
+            } else {
+                cancel.on_click(cx.listener(|s, _, _, cx| s.cancel_export(cx)))
+            };
+            actions = actions.child(cancel);
         }
         if matches!(status, "failed" | "cancelled" | "stale") {
             let settings =
