@@ -1114,15 +1114,6 @@ impl AppView {
                         .text_color(t.text)
                         .child(name.clone()),
                 )
-                .child(self.row_toggle(
-                    format!("delete-text-style-{id}"),
-                    "close", 13.,
-                    false,
-                    move |s, cx| {
-                        s.execute(Command::RemoveTextStyle { id }, cx);
-                    },
-                    cx,
-                ))
                 .on_click(cx.listener({
                     let key = format!("text-style-{id}");
                     move |s, _, _, cx| s.toggle_layer_section(&key, cx)
@@ -1130,28 +1121,45 @@ impl AppView {
             body = body.child(head);
             if open_style {
                 let mut details = div().flex().flex_col().gap_1().w_full().pl_2();
-                details = details.child(self.commit_input(
-                    &format!("text-style-name-{id}"),
-                    "",
-                    name,
-                    window,
-                    cx,
-                    move |s, name, cx| {
-                        let Some(mut style) = s
-                            .session
-                            .project()
-                            .styles
-                            .text
-                            .iter()
-                            .find(|style| style.id == id)
-                            .cloned()
-                        else {
-                            return;
-                        };
-                        style.name = name.trim().to_owned();
-                        s.execute(Command::UpdateTextStyle { style }, cx);
-                    },
-                ));
+                details = details.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .w_full()
+                        .child(div().flex_1().min_w_0().child(self.commit_input(
+                            &format!("text-style-name-{id}"),
+                            "",
+                            name,
+                            window,
+                            cx,
+                            move |s, name, cx| {
+                                let Some(mut style) = s
+                                    .session
+                                    .project()
+                                    .styles
+                                    .text
+                                    .iter()
+                                    .find(|style| style.id == id)
+                                    .cloned()
+                                else {
+                                    return;
+                                };
+                                style.name = name.trim().to_owned();
+                                s.execute(Command::UpdateTextStyle { style }, cx);
+                            },
+                        )))
+                        .child(self.row_toggle(
+                            format!("delete-text-style-{id}"),
+                            "close",
+                            13.,
+                            false,
+                            move |s, cx| {
+                                s.execute(Command::RemoveTextStyle { id }, cx);
+                            },
+                            cx,
+                        )),
+                );
                 details = details.child(self.commit_input(
                     &format!("text-style-font-{id}"),
                     "Font family",
