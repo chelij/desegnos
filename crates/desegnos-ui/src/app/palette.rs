@@ -245,7 +245,7 @@ impl AppView {
         self.recent_commands.insert(0, command.id.clone());
         self.recent_commands.truncate(RECENT_LIMIT);
         self.save_recent_commands(cx);
-        self.panel = None;
+        self.palette_open = false;
         self.palette_active = None;
         window.focus(&self.focus);
         match command.run {
@@ -390,8 +390,8 @@ impl AppView {
             .pt(px((TOP + crate::theme::SPACE_3 as f64) as f32))
             .px(px(crate::theme::SPACE_4))
             .on_mouse_down(MouseButton::Left, cx.listener(|s, _, _, cx| {
-                if s.panel == Some("palette") {
-                    s.panel = None;
+                if s.palette_open {
+                    s.palette_open = false;
                     cx.notify();
                 }
             }))

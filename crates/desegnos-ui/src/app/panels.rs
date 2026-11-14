@@ -22,10 +22,11 @@ impl AppView {
     ) -> Div {
         let mut root = root;
         root = root.child(self.render_notices(cx));
-        if self.panel == Some("palette") {
-            root = root.child(self.palette_overlay(window, cx));
-        } else if let Some(panel) = self.panel {
+        if let Some(panel) = self.panel {
             root = root.child(self.render_panel(panel, window, cx));
+        }
+        if self.palette_open {
+            root = root.child(self.palette_overlay(window, cx));
         }
         if self.paste_choice.is_some() {
             root = root.child(self.render_paste_choice(window, cx));
@@ -954,7 +955,6 @@ impl AppView {
                 "updates" => "Updates",
                 "layout" => "Layout",
                 "styles" => "Styles",
-                "palette" => "Commands",
                 "edit" => "Edit and arrange",
                 "views" => "Saved views",
                 "insert" => "Insert",

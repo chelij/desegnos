@@ -46,10 +46,10 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         let key = event.keystroke.key.as_str();
-        if self.panel == Some("palette") {
+        if self.palette_open {
             let handled = match key {
                 "escape" => {
-                    self.panel = None;
+                    self.palette_open = false;
                     window.focus(&self.focus);
                     true
                 }
@@ -560,7 +560,7 @@ impl AppView {
             "commandPalette" => {
                 self.fields.reset("command-search");
                 self.palette_active = None;
-                self.show_panel("palette", cx);
+                self.palette_open = true;
             }
             "help" => self.show_panel("help", cx),
             _ => return false,
