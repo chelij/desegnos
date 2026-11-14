@@ -93,18 +93,22 @@ pub fn icon_button(id: impl Into<SharedString>, name: &str, cx: &App) -> Statefu
     tinted_icon_button(id, name, t.text, cx)
 }
 
-/// An icon button whose glyph stays muted until the button is hovered.
+/// An icon button whose glyph takes the text colour while the button is hovered.
 pub fn tinted_icon_button(
     id: impl Into<SharedString>,
     name: &str,
     color: Rgba,
     cx: &App,
 ) -> Stateful<Div> {
+    let t = tokens(cx);
+    let id = id.into();
+    let group = SharedString::from(format!("tinted-glyph-{id}"));
     hoverable(control(id, cx), cx)
+        .group(group.clone())
         .w(px(CONTROL_MD))
         .flex_none()
         .px(px(0.))
-        .child(icon(name, ICON_MD, color))
+        .child(icon(name, ICON_MD, color).group_hover(group, move |d| d.text_color(t.text)))
 }
 
 /// The small `icon-button sm` used inside project tabs.
