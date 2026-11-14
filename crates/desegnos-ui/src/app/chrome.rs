@@ -248,6 +248,7 @@ impl AppView {
                     .pl(px(theme::SPACE_3))
                     .pr(px(theme::SPACE_2))
                     .cursor_pointer()
+                    .tooltip(ui::tip(name.clone()))
                     .child(
                         div()
                             .w(px(8.))
@@ -286,6 +287,7 @@ impl AppView {
                         )
                         .group_hover(group, |d| d.opacity(1.))
                         .opacity(if active { 1. } else { 0.65 })
+                        .tooltip(ui::tip(format!("Close {name}")))
                         .on_click(cx.listener(move |s, _, _, cx| s.close_tab(close.clone(), cx))),
                     );
                 tabs = tabs.child(row);
