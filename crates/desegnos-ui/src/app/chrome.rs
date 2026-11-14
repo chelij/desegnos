@@ -289,10 +289,26 @@ impl AppView {
                 .left_0()
                 .size_full(),
             )
-            .tooltip(ui::tip("Editor menu"));
-        bar = bar.child(menu.on_click(cx.listener(|s, _, _, cx| {
-            s.menu_sub = None;
-            s.toggle_panel("menu", cx);
+            .tooltip(ui::tip("Editor menu"))
+            .track_focus(&self.menu_focus)
+            .on_key_down(cx.listener(|s, event: &KeyDownEvent, window, cx| {
+                if s.panel == Some("menu") {
+                    return;
+                }
+                let key = event.keystroke.key.as_str();
+                if matches!(key, "arrowdown" | "arrowup" | "enter") {
+                    cx.stop_propagation();
+                    window.focus(&s.menu_focus);
+                    s.open_menu(key == "arrowup", cx);
+                }
+            }));
+        bar = bar.child(menu.on_click(cx.listener(|s, _, window, cx| {
+            if s.panel == Some("menu") {
+                s.close_menu(window, cx);
+            } else {
+                window.focus(&s.menu_focus);
+                s.open_menu(false, cx);
+            }
         })));
         let mut actions = div()
             .flex()
@@ -718,6 +734,9 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         self.panel = None;
+        self.menu_sub = None;
+        self.menu_active = None;
+        self.menu_search.clear();
         match action {
             MenuAction::Home => {
                 self.flush_properties(cx);
@@ -791,6 +810,180 @@ impl AppView {
         cx.notify();
     }
 
+    /// Opens the editor menu, highlighting its first or last row as ArrowDown/ArrowUp do.
+    pub(super) fn open_menu(&mut self, last: bool, cx: &mut Context<Self>) {
+        let rows = menu_rows(&self.menu_entries(), false);
+        self.panel = Some("menu");
+        self.menu_sub = None;
+        self.menu_search.clear();
+        self.menu_search_at = Instant::now();
+        self.menu_active = if last {
+            rows.last().map(|row| row.id.clone())
+        } else {
+            rows.first().map(|row| row.id.clone())
+        };
+        cx.notify();
+    }
+
+    fn close_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.panel = None;
+        self.menu_sub = None;
+        self.menu_active = None;
+        self.menu_search.clear();
+        window.focus(&self.menu_focus);
+        cx.notify();
+    }
+
+    fn open_submenu(&mut self, entry: &MenuEntry, cx: &mut Context<Self>) {
+        self.menu_sub = Some(entry.id.clone());
+        self.menu_search.clear();
+        self.menu_search_at = Instant::now();
+        self.menu_active = menu_rows(&entry.children, true)
+            .first()
+            .map(|row| row.id.clone());
+        cx.notify();
+    }
+
+    fn menu_back(&mut self, cx: &mut Context<Self>) {
+        if let Some(sub) = self.menu_sub.take() {
+            self.menu_active = Some(sub);
+            self.menu_search.clear();
+            self.menu_search_at = Instant::now();
+            cx.notify();
+        }
+    }
+
+    fn menu_activate(
+        &mut self,
+        entry: &MenuEntry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !entry.children.is_empty() {
+            self.open_submenu(entry, cx);
+            return;
+        }
+        if let Some(action) = entry.action.clone() {
+            // React's close restores the trigger's focus before running the command.
+            window.focus(&self.menu_focus);
+            self.run_menu(action, window, cx);
+        }
+    }
+
+    /// React's editor-menu keyboard: arrows, Home/End, submenu in and out, Tab and type-ahead.
+    pub(super) fn menu_key(
+        &mut self,
+        key: &str,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let entries = self.menu_entries();
+        let (level, inline) = match self
+            .menu_sub
+            .as_deref()
+            .and_then(|id| find_submenu(&entries, id, 0.).map(|(entry, _)| entry))
+        {
+            Some(entry) => (entry.children, true),
+            None => (entries, false),
+        };
+        let rows = menu_rows(&level, inline);
+        let active = rows
+            .iter()
+            .position(|row| self.menu_active.as_deref() == Some(row.id.as_str()))
+            .unwrap_or(0);
+        match key {
+            "arrowdown" | "arrowup" => {
+                if rows.is_empty() {
+                    return true;
+                }
+                let next = if key == "arrowdown" {
+                    (active + 1) % rows.len()
+                } else {
+                    (active + rows.len() - 1) % rows.len()
+                };
+                self.menu_active = Some(rows[next].id.clone());
+                self.menu_search.clear();
+                cx.notify();
+                true
+            }
+            "home" | "end" => {
+                let row = if key == "home" { rows.first() } else { rows.last() };
+                self.menu_active = row.map(|row| row.id.clone());
+                self.menu_search.clear();
+                cx.notify();
+                true
+            }
+            "arrowright" => {
+                if inline {
+                    return false;
+                }
+                match rows.get(active) {
+                    Some(row) if !row.children.is_empty() => {
+                        let entry = row.clone();
+                        self.open_submenu(&entry, cx);
+                        true
+                    }
+                    _ => true,
+                }
+            }
+            // A submenu goes back to the row that opened it; the root menu has nowhere to go.
+            "arrowleft" => {
+                if inline {
+                    self.menu_back(cx);
+                }
+                true
+            }
+            "escape" => {
+                if inline {
+                    self.menu_back(cx);
+                } else {
+                    self.close_menu(window, cx);
+                }
+                true
+            }
+            "tab" => {
+                self.close_menu(window, cx);
+                true
+            }
+            "enter" => match rows.get(active) {
+                Some(row) => {
+                    let entry = row.clone();
+                    self.menu_activate(&entry, window, cx);
+                    true
+                }
+                None => true,
+            },
+            _ => {
+                let modifiers = event.keystroke.modifiers;
+                if key.chars().count() != 1
+                    || key == " "
+                    || modifiers.control
+                    || modifiers.platform
+                    || modifiers.alt
+                    || rows.is_empty()
+                {
+                    return false;
+                }
+                let now = Instant::now();
+                if now.duration_since(self.menu_search_at) > Duration::from_millis(700) {
+                    self.menu_search.clear();
+                }
+                self.menu_search.push_str(&key.to_lowercase());
+                self.menu_search_at = now;
+                for offset in 0..rows.len() {
+                    let row = &rows[(active + 1 + offset) % rows.len()];
+                    if row.label.to_lowercase().starts_with(&self.menu_search) {
+                        self.menu_active = Some(row.id.clone());
+                        cx.notify();
+                        return true;
+                    }
+                }
+                false
+            }
+        }
+    }
+
     /// `.editor-menu`: the dropdown under the Menu button, its submenus opening beside it.
     pub(super) fn render_menu_dropdown(
         &self,
@@ -813,6 +1006,8 @@ impl AppView {
                 cx.listener(|s, _, _, cx| {
                     s.panel = None;
                     s.menu_sub = None;
+                    s.menu_active = None;
+                    s.menu_search.clear();
                     cx.notify();
                 }),
             );
@@ -937,6 +1132,7 @@ impl AppView {
     fn menu_row(&self, entry: &MenuEntry, cx: &Context<Self>) -> Stateful<Div> {
         let t = crate::theme::tokens(cx);
         let row_id = SharedString::from(format!("menu-row-{}", entry.id));
+        let active = self.menu_active.as_deref() == Some(entry.id.as_str());
         let mut row = div()
             .id(row_id)
             .h(px(crate::theme::CONTROL_MD))
@@ -949,7 +1145,11 @@ impl AppView {
             .rounded(px(crate::theme::RADIUS_SM))
             .border_1()
             .border_color(rgba(0x00000000))
-            .bg(rgba(0x00000000))
+            .bg(if active {
+                t.selected
+            } else {
+                rgba(0x00000000)
+            })
             .text_size(px(crate::theme::TEXT_SM))
             .text_color(t.text)
             .child(
@@ -993,14 +1193,11 @@ impl AppView {
             if opened {
                 row = row.bg(t.selected);
             }
-            let submenu = entry.id.clone();
+            let submenu = entry.clone();
             return row
                 .cursor_pointer()
                 .hover(move |d| d.bg(t.selected))
-                .on_click(cx.listener(move |s, _, _, cx| {
-                    s.menu_sub = Some(submenu.clone());
-                    cx.notify();
-                }));
+                .on_click(cx.listener(move |s, _, _, cx| s.open_submenu(&submenu, cx)));
         }
         if let Some(action) = entry.action.clone() {
             row = row
@@ -1008,7 +1205,7 @@ impl AppView {
                 .hover(move |d| d.bg(t.selected))
                 .active(move |d| d.bg(t.accent_tint))
                 .on_click(cx.listener(move |s, _, w, cx| {
-                    s.menu_sub = None;
+                    w.focus(&s.menu_focus);
                     s.run_menu(action.clone(), w, cx);
                 }));
         }
@@ -1088,6 +1285,28 @@ fn checked_menu_item(
         checked,
         ..menu_item(id, label, action, disabled)
     }
+}
+/// The rows a menu level can highlight with the keyboard, in render order. A submenu draws
+/// its third level inline, so those child rows stand in for their header.
+fn menu_rows(entries: &[MenuEntry], inline: bool) -> Vec<MenuEntry> {
+    let mut rows = vec![];
+    for entry in entries {
+        if entry.separator || entry.disabled {
+            continue;
+        }
+        if inline && !entry.children.is_empty() {
+            rows.extend(
+                entry
+                    .children
+                    .iter()
+                    .filter(|child| !child.separator && !child.disabled)
+                    .cloned(),
+            );
+        } else {
+            rows.push(entry.clone());
+        }
+    }
+    rows
 }
 /// The open submenu's entry and its row offset, so the flyout lines up with its parent.
 fn find_submenu(entries: &[MenuEntry], id: &str, top: f32) -> Option<(MenuEntry, f32)> {
