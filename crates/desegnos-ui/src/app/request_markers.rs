@@ -214,6 +214,11 @@ impl AppView {
                 .text_size(px(TEXT_XS))
                 .font_weight(WEIGHT_MEDIUM)
                 .cursor_pointer()
+                .tooltip(crate::ui::tip(if request.text.is_empty() {
+                    "Empty request".to_string()
+                } else {
+                    request.text.clone()
+                }))
                 .hover(move |d| d.border_color(t.annotation))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(move |s, _, w, cx| {
