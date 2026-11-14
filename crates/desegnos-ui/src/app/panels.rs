@@ -60,6 +60,19 @@ impl AppView {
             match modal {
                 Modal::Save => {
                     title = "Save project".into();
+                    // React's untitled-save form prints the picked file, else the default project
+                    // location, else a prompt (`src/dock/properties.tsx`).
+                    let location = self
+                        .cache
+                        .get("save-path")
+                        .and_then(Value::as_str)
+                        .or_else(|| {
+                            self.cache
+                                .get("get_project_location")
+                                .and_then(|l| l["path"].as_str())
+                        })
+                        .unwrap_or("Choose a location…")
+                        .to_owned();
                     body = body
                         .child(self.fields.input(
                             "save-name",
@@ -69,15 +82,32 @@ impl AppView {
                             window,
                             cx,
                         ))
-                        .child(self.button(
-                            "choose-save-location",
-                            "Choose location…",
-                            |s, _, cx| {
-                                let name = s.fields.value("save-name", cx);
-                                s.invoke("pick_project_save_path", json!({"name":name}), cx);
-                            },
-                            cx,
-                        ));
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(crate::theme::SPACE_3))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(t.muted)
+                                        .child("Location"),
+                                )
+                                .child(div().text_sm().text_color(t.muted).child(location))
+                                .child(self.button(
+                                    "choose-save-location",
+                                    "Choose location…",
+                                    |s, _, cx| {
+                                        let name = s.fields.value("save-name", cx);
+                                        s.invoke(
+                                            "pick_project_save_path",
+                                            json!({"name":name}),
+                                            cx,
+                                        );
+                                    },
+                                    cx,
+                                )),
+                        );
                     actions = actions.child(self.button(
                         "save-named",
                         "Save",

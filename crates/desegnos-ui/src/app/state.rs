@@ -1008,6 +1008,8 @@ impl AppView {
         }
         if self.workspace["untitled"] == true {
             self.fields.reset("save-name");
+            // A fresh form starts with no chosen file, as React's `useState(null)` does.
+            self.cache.remove("save-path");
             self.modal = Some(Modal::Save);
             cx.notify();
         } else {
