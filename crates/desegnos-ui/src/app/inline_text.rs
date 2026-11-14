@@ -2,7 +2,7 @@ use super::*;
 use gpui_component::input::{Input, InputEvent, InputState};
 
 /// Ctrl/Cmd+Enter commits, so the line break the key typed comes back out of the text first.
-fn drop_entered_newline(input: &Entity<InputState>, window: &mut Window, cx: &mut App) {
+pub(super) fn drop_entered_newline(input: &Entity<InputState>, window: &mut Window, cx: &mut App) {
     let (value, cursor) = {
         let state = input.read(cx);
         (state.value(), state.cursor())

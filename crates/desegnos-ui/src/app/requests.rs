@@ -2,6 +2,9 @@ use super::*;
 use desegnos_core::{PendingRequest, RequestTarget};
 use gpui_component::input::{Input, InputEvent};
 
+const REQUEST_EDITOR_WIDTH: f64 = 280.;
+const REQUEST_EDITOR_HEIGHT: f64 = 84.;
+
 impl AppView {
     fn attach_files(&mut self, cx: &mut Context<Self>) {
         let project = self.session.project().id;
@@ -292,12 +295,25 @@ impl AppView {
         if self.fields.contains("request-draft") {
             let input = self
                 .fields
-                .state("request-draft", "", FieldMode::Single, window, cx);
+                .state("request-draft", "", FieldMode::Multiline, window, cx);
             input.update(cx, |input, cx| input.focus(window, cx));
         }
         cx.notify();
     }
-    /// The draft's purple-bordered text box, anchored at the area's top-left corner.
+    /// Queue the inline draft's text, then close the box and hand the keyboard back to
+    /// the canvas; an empty draft saves nothing.
+    fn save_request_draft(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.request_draft.is_none() || text.trim().is_empty() {
+            return;
+        }
+        self.queue_request(text, cx);
+        if self.request_draft.is_none() {
+            self.fields.reset("request-draft");
+            window.focus(&self.focus);
+        }
+        cx.notify();
+    }
+    /// The draft's multi-line text box beside its targets, as the reference draws it.
     pub(super) fn request_draft_editor(
         &mut self,
         window: &mut Window,
@@ -327,42 +343,93 @@ impl AppView {
             })?;
         let key = "request-draft";
         let fresh = !self.fields.contains(key);
-        let input = self
-            .fields
-            .state(key, "", FieldMode::Single, window, cx);
+        let input = self.fields.state(key, "", FieldMode::Multiline, window, cx);
         if fresh {
+            input.update(cx, |input, cx| {
+                input.set_placeholder("What should happen here?", window, cx)
+            });
             cx.subscribe_in(&input, window, |s, input, event, window, cx| {
                 if s.request_draft.is_none() {
                     return;
                 }
                 // Focus moving to the canvas keeps the draft open: a shift-click extends it.
-                if let InputEvent::PressEnter { secondary: false } = event {
-                    let text = input.read(cx).value().to_string();
-                    s.queue_request(text, cx);
-                    if s.request_draft.is_none() {
-                        s.fields.reset("request-draft");
-                        window.focus(&s.focus);
+                match event {
+                    InputEvent::Change => cx.notify(),
+                    InputEvent::PressEnter { .. } => {
+                        // The multi-line field typed the line break Enter saves without.
+                        super::inline_text::drop_entered_newline(input, window, cx);
+                        s.save_request_draft(input.read(cx).value().to_string(), window, cx);
                     }
-                    cx.notify();
+                    _ => {}
                 }
             })
             .detach();
             input.update(cx, |input, cx| input.focus(window, cx));
         }
-        let [x, y, zoom] = self.camera;
+        let [to_x, to_y, zoom] = self.camera;
+        let view_width =
+            (f64::from(window.viewport_size().width) - LEFT - self.right_inset()).max(0.);
+        let view_height = (f64::from(window.viewport_size().height) - TOP - 24.).max(0.);
+        let target_left = to_x - LEFT + bounds.x * zoom;
+        let target_top = to_y - TOP + bounds.y * zoom;
+        let width = REQUEST_EDITOR_WIDTH.min((view_width - 16.).max(180.));
+        // Prefer the right side so the box never covers the layers it targets or the next click.
+        let right = target_left + bounds.width * zoom + 10.;
+        let left = if right + width <= view_width - 8. {
+            right
+        } else if target_left - width - 10. >= 8. {
+            target_left - width - 10.
+        } else {
+            target_left.min(view_width - width - 8.).max(8.)
+        };
+        let above = target_top - REQUEST_EDITOR_HEIGHT - 6.;
+        let top = if above >= 8. {
+            above
+        } else {
+            (target_top + bounds.height * zoom + 6.).min(view_height - REQUEST_EDITOR_HEIGHT - 8.)
+        };
+        let top = top.max(8.);
+        let text = input.read(cx).value().to_string();
+        let save = crate::ui::primary_button("request-draft-save", "Save", cx);
+        let save = if text.trim().is_empty() {
+            crate::ui::disabled(save)
+        } else {
+            let save_input = input.clone();
+            save.on_click(cx.listener(move |s, _, window, cx| {
+                let text = save_input.read(cx).value().to_string();
+                s.save_request_draft(text, window, cx);
+            }))
+        };
+        let shift_input = input.clone();
         Some(
             div()
                 .absolute()
-                .left(px((x - LEFT + bounds.x * zoom) as f32))
-                .top(px((y - TOP + bounds.y * zoom) as f32))
-                .w(px(240.))
+                .left(px(left as f32))
+                .top(px(top as f32))
+                .w(px(width as f32))
+                .min_h(px(REQUEST_EDITOR_HEIGHT as f32))
+                .flex()
+                .flex_col()
+                .gap(px(crate::theme::SPACE_1))
                 .bg(chrome_color(0xffffff, cx))
                 .border_1()
                 .border_color(rgb(0x8366cc))
                 .rounded(px(4.))
                 .p(px(4.))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(Input::new(&input).appearance(false).w_full()),
+                .on_key_down(cx.listener(move |s, event: &KeyDownEvent, window, cx| {
+                    // Shift+Enter types a newline, as the reference's textarea does.
+                    if s.request_draft.is_none()
+                        || event.keystroke.key != "enter"
+                        || !event.keystroke.modifiers.shift
+                    {
+                        return;
+                    }
+                    shift_input.update(cx, |input, cx| input.insert("\n", window, cx));
+                    cx.stop_propagation();
+                }))
+                .child(Input::new(&input).appearance(false).w_full().h(px(44.)))
+                .child(div().flex().justify_end().child(save)),
         )
     }
     pub(super) fn request_panel(
