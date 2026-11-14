@@ -18,6 +18,13 @@ pub(super) type Commit = Rc<dyn Fn(&mut AppView, &str, &mut Context<AppView>)>;
 pub(super) struct FieldRule {
     valid: Rc<dyn Fn(&str) -> bool>,
     constraint: SharedString,
+    /// React's `resolve`: turns a draft into the text to commit, or `None` when invalid.
+    resolve: Option<Rc<dyn Fn(&str, &str) -> Option<String>>>,
+    /// The bounds the value is checked against and a scrub clamps to.
+    min: Option<f64>,
+    max: Option<f64>,
+    /// React's `normalise`, for values such as an angle that has a natural range.
+    normalise: Option<Rc<dyn Fn(f64) -> f64>>,
 }
 
 impl FieldRule {
@@ -28,6 +35,10 @@ impl FieldRule {
         Self {
             valid: Rc::new(valid),
             constraint: constraint.into(),
+            resolve: None,
+            min: None,
+            max: None,
+            normalise: None,
         }
     }
 
@@ -37,6 +48,8 @@ impl FieldRule {
             move |text| number(text).is_some_and(|value| within(value, min, max)),
             number_constraint(min, max),
         )
+        .range(min, max)
+        .arithmetic()
     }
 
     /// A number field that accepts an empty draft to clear the value.
@@ -47,6 +60,8 @@ impl FieldRule {
             },
             number_constraint(min, max),
         )
+        .range(min, max)
+        .arithmetic()
     }
 
     /// A boundary side: a whole number within `min..=max`.
@@ -63,11 +78,35 @@ impl FieldRule {
                 shown_number(max)
             ),
         )
+        .range(Some(min), Some(max))
+        .arithmetic()
+    }
+
+    /// Apply `normalise` to a scrubbed value before it commits.
+    pub(super) fn normalised(mut self, normalise: impl Fn(f64) -> f64 + 'static) -> Self {
+        self.normalise = Some(Rc::new(normalise));
+        self
+    }
+
+    fn range(mut self, min: Option<f64>, max: Option<f64>) -> Self {
+        self.min = min;
+        self.max = max;
+        self
+    }
+
+    fn arithmetic(mut self) -> Self {
+        self.resolve = Some(Rc::new(super::number_expression::resolve));
+        self
     }
 }
 
 fn within(value: f64, min: Option<f64>, max: Option<f64>) -> bool {
     min.is_none_or(|min| value >= min) && max.is_none_or(|max| value <= max)
+}
+
+fn clamp_number(value: f64, min: Option<f64>, max: Option<f64>) -> f64 {
+    let value = min.map_or(value, |min| value.max(min));
+    max.map_or(value, |max| value.min(max))
 }
 
 fn number_constraint(min: Option<f64>, max: Option<f64>) -> String {
@@ -110,6 +149,19 @@ pub(super) struct PropertyInput {
     pub(super) rule: Option<FieldRule>,
 }
 
+/// React's prefix scrub: dragging a number field's label changes its value by one unit per
+/// two pixels, ten while Shift is held, and commits once on release.
+pub(super) struct Scrub {
+    key: String,
+    start: f64,
+    origin: f64,
+    value: f64,
+    moved: bool,
+    min: Option<f64>,
+    max: Option<f64>,
+    normalise: Option<Rc<dyn Fn(f64) -> f64>>,
+}
+
 #[derive(Default)]
 pub(super) struct PropertyFields {
     pub(super) inputs: BTreeMap<String, PropertyInput>,
@@ -120,6 +172,8 @@ pub(super) struct PropertyFields {
     /// The slider's dragged value while the pointer is down; it commits once on release.
     pub(super) slider_preview: Option<f64>,
     pub(super) slider_commit: Option<Rc<dyn Fn(&mut AppView, f64, &mut Context<AppView>)>>,
+    /// The number field whose prefix is being dragged, and the value it shows meanwhile.
+    pub(super) scrub: Option<Scrub>,
     /// The hint under a field whose last entry was rejected, with the attempt that showed it so
     /// an older timer cannot clear a newer hint.
     pub(super) constraints: BTreeMap<String, (u64, SharedString)>,
@@ -133,6 +187,7 @@ impl PropertyFields {
         self.sliders.clear();
         self.slider_preview = None;
         self.slider_commit = None;
+        self.scrub = None;
         self.images.clear();
         self.constraints.clear();
     }
@@ -218,7 +273,7 @@ impl AppView {
             input.default_value(value.to_owned())
         });
         let owned = key.to_owned();
-        cx.subscribe_in(&state, window, move |s, input, event, _, cx| {
+        cx.subscribe_in(&state, window, move |s, input, event, window, cx| {
             if matches!(event, InputEvent::Change)
                 && s.property_fields.constraints.remove(&owned).is_some()
             {
@@ -251,14 +306,33 @@ impl AppView {
             if text == initial {
                 return;
             }
-            if let Some(rule) = rule
-                && !(rule.valid)(&text)
-            {
-                s.show_constraint(&owned, rule.constraint, cx);
+            let resolved = match rule {
+                Some(rule) => {
+                    let resolved = match &rule.resolve {
+                        Some(resolve) => resolve(&text, &initial),
+                        None => Some(text.clone()),
+                    };
+                    match resolved.filter(|resolved| (rule.valid)(resolved)) {
+                        Some(resolved) => resolved,
+                        None => {
+                            s.show_constraint(&owned, rule.constraint, cx);
+                            return;
+                        }
+                    }
+                }
+                None => text.clone(),
+            };
+            if resolved == initial {
                 return;
             }
+            if resolved != text {
+                // Show the resolved expression before the edit lands, like React.
+                input.update(cx, |input, cx| {
+                    input.set_value(resolved.clone(), window, cx)
+                });
+            }
             s.property_fields.constraints.remove(&owned);
-            commit(s, &text, cx);
+            commit(s, &resolved, cx);
         })
         .detach();
         self.property_fields.inputs.insert(
@@ -448,10 +522,15 @@ impl AppView {
             FieldMode::Single,
             true,
             Rc::new(commit),
-            Some(rule),
+            Some(rule.clone()),
             window,
             cx,
         );
+        let scrub = if busy {
+            None
+        } else {
+            Some(self.scrub_start(key, &rule, &state, cx))
+        };
         let hint = self.constraint_hint(key, cx);
         div()
             .relative()
@@ -463,6 +542,7 @@ impl AppView {
                 unit,
                 &state,
                 busy,
+                scrub,
                 cx,
             ))
             .children(hint)
@@ -491,10 +571,15 @@ impl AppView {
             FieldMode::Single,
             true,
             Rc::new(commit),
-            Some(rule),
+            Some(rule.clone()),
             window,
             cx,
         );
+        let scrub = if busy {
+            None
+        } else {
+            Some(self.scrub_start(key, &rule, &state, cx))
+        };
         let hint = self.constraint_hint(key, cx);
         div()
             .relative()
@@ -506,6 +591,7 @@ impl AppView {
                 unit,
                 &state,
                 busy,
+                scrub,
                 cx,
             ))
             .children(hint)
@@ -623,6 +709,99 @@ impl AppView {
             return;
         };
         commit(self, percent, cx);
+    }
+
+    /// React's `beginScrub`: a press on a number field's prefix starts a drag that changes the
+    /// value, from the draft it shows or this bound when the draft is not a number.
+    fn scrub_start(
+        &self,
+        key: &str,
+        rule: &FieldRule,
+        state: &Entity<InputState>,
+        cx: &mut Context<Self>,
+    ) -> crate::ui::ScrubStart {
+        let key = key.to_owned();
+        let state = state.clone();
+        let (min, max, normalise) = (rule.min, rule.max, rule.normalise.clone());
+        Rc::new(cx.listener(move |s, e: &MouseDownEvent, _, cx| {
+            let draft = state.read(cx).value().to_string();
+            let current = draft
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|value| value.is_finite());
+            let origin = current.unwrap_or(min.unwrap_or(0.));
+            s.property_fields.scrub = Some(Scrub {
+                key: key.clone(),
+                start: f64::from(e.position.x),
+                origin,
+                value: clamp_number(origin, min, max),
+                moved: false,
+                min,
+                max,
+                normalise,
+            });
+            cx.notify();
+        }))
+    }
+
+    /// Continue a prefix scrub, showing its value without committing it; returns whether the
+    /// move belonged to one, like React's pointer capture.
+    pub(super) fn scrub_move(
+        &mut self,
+        e: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let (key, text) = {
+            let Some(scrub) = self.property_fields.scrub.as_mut() else {
+                return false;
+            };
+            let distance = f64::from(e.position.x) - scrub.start;
+            if !scrub.moved && distance.abs() < 1. {
+                return true;
+            }
+            scrub.moved = true;
+            let steps = distance / 2. * (if e.modifiers.shift { 10. } else { 1. });
+            scrub.value = clamp_number(scrub.origin + steps, scrub.min, scrub.max);
+            (scrub.key.clone(), shown_number(scrub.value))
+        };
+        if let Some(field) = self.property_fields.inputs.get(&key) {
+            field
+                .state
+                .update(cx, |input, cx| input.set_value(text, window, cx));
+        }
+        cx.notify();
+        true
+    }
+
+    /// React's `endScrub`: a release commits the scrubbed value once, and a plain press focuses
+    /// the field instead.
+    pub(super) fn settle_scrub(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(scrub) = self.property_fields.scrub.take() else {
+            return;
+        };
+        let Some(field) = self.property_fields.inputs.get(&scrub.key) else {
+            return;
+        };
+        let state = field.state.clone();
+        let initial = field.initial.clone();
+        let commit = field.commit.clone();
+        if !scrub.moved {
+            let focus = state.read(cx).focus_handle(cx);
+            window.focus(&focus);
+            return;
+        }
+        let value = match &scrub.normalise {
+            Some(normalise) => normalise(scrub.value),
+            None => scrub.value,
+        };
+        let next = shown_number(value);
+        state.update(cx, |input, cx| input.set_value(next.clone(), window, cx));
+        if next == initial {
+            return;
+        }
+        commit(self, &next, cx);
     }
 
     /// Segmented buttons without a label, sized to their text; used inside titles.
