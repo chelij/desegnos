@@ -2059,6 +2059,7 @@ impl AppView {
         }
         let opacity = shared(hits, |e| e.style.opacity);
         let percent = opacity.map(|opacity| (opacity * 100.).round());
+        let busy = self.properties_busy();
         let slider = self.field_slider(
             "property-opacity-slider",
             percent,
@@ -2110,7 +2111,8 @@ impl AppView {
                         .w_full()
                         .h(px(crate::theme::PROPS_FIELD))
                         .bg(crate::theme::tokens(cx).border)
-                        .text_color(crate::theme::tokens(cx).accent),
+                        .text_color(crate::theme::tokens(cx).accent)
+                        .disabled(busy),
                 ),
                 ),
         );
@@ -2163,10 +2165,11 @@ impl AppView {
                     .text_color(crate::theme::tokens(cx).muted)
                     .child(name),
             );
-            row = row.child(
-                crate::ui::dock_action("property-replace-picture", "Replace", cx)
-                    .on_click(cx.listener(|s, _, _, cx| s.replace_image(cx))),
-            );
+            row = row.child(self.property_action(
+                crate::ui::dock_action("property-replace-picture", "Replace", cx),
+                |s, cx| s.replace_image(cx),
+                cx,
+            ));
             body = body.child(row);
         }
         if *kind == ElementKind::Embed
@@ -2397,19 +2400,19 @@ impl AppView {
         ));
         if hit.element.url.is_some() {
             let target = hit.clone();
-            body = body.child(div().w_full().flex().child(crate::ui::dock_action(
-                "property-remove-link",
-                "Remove link",
+            body = body.child(div().w_full().flex().child(self.property_action(
+                crate::ui::dock_action("property-remove-link", "Remove link", cx),
+                move |s, cx| {
+                    s.patch_targets(std::slice::from_ref(&target), false, cx, |hit| {
+                        ElementPatch {
+                            id: hit.element.id,
+                            url: Some(None),
+                            ..Default::default()
+                        }
+                    });
+                },
                 cx,
-            ).on_click(cx.listener(move |s, _, _, cx| {
-                s.patch_targets(std::slice::from_ref(&target), false, cx, |hit| {
-                    ElementPatch {
-                        id: hit.element.id,
-                        url: Some(None),
-                        ..Default::default()
-                    }
-                });
-            }))));
+            )));
         }
         body
     }
@@ -2423,6 +2426,7 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
+        let busy = self.properties_busy();
         let pages = self.session.project().pages.clone();
         let selected = pages
             .iter()
@@ -2457,6 +2461,7 @@ impl AppView {
             .flex()
             .flex_col()
             .gap(px(crate::theme::SPACE_3))
+            .when(busy, |column| column.opacity(0.4).cursor_default())
             .child(
                 div()
                     .text_size(px(crate::theme::TEXT_XS))
@@ -2473,7 +2478,8 @@ impl AppView {
                     .border_color(t.border)
                     .bg(t.surface_raised)
                     .text_size(px(crate::theme::TEXT_SM))
-                    .w_full(),
+                    .w_full()
+                    .disabled(busy),
             )
     }
 
@@ -2534,10 +2540,11 @@ impl AppView {
                     .text_color(crate::theme::tokens(cx).muted)
                     .child(format!("Linked · {name}")),
             );
-            row = row.child(
-                crate::ui::dock_action("property-unlink", "Unlink", cx)
-                    .on_click(cx.listener(|s, _, _, cx| s.edit_selection("unlink", cx))),
-            );
+            row = row.child(self.property_action(
+                crate::ui::dock_action("property-unlink", "Unlink", cx),
+                |s, cx| s.edit_selection("unlink", cx),
+                cx,
+            ));
             return Some(row);
         }
         if can_link || make_linkable {
@@ -2546,16 +2553,18 @@ impl AppView {
             } else {
                 "Create linked element".to_owned()
             };
-            row = row.child(
-                crate::ui::dock_action("property-link", &label, cx)
-                    .on_click(cx.listener(|s, _, _, cx| s.edit_selection("link", cx))),
-            );
+            row = row.child(self.property_action(
+                crate::ui::dock_action("property-link", &label, cx),
+                |s, cx| s.edit_selection("link", cx),
+                cx,
+            ));
         }
         if can_unlink {
-            row = row.child(
-                crate::ui::dock_action("property-unlink", "Unlink", cx)
-                    .on_click(cx.listener(|s, _, _, cx| s.edit_selection("unlink", cx))),
-            );
+            row = row.child(self.property_action(
+                crate::ui::dock_action("property-unlink", "Unlink", cx),
+                |s, cx| s.edit_selection("unlink", cx),
+                cx,
+            ));
         }
         Some(row)
     }

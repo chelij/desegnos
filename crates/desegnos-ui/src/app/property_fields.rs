@@ -65,6 +65,29 @@ pub(super) fn shown_number(value: f64) -> String {
 }
 
 impl AppView {
+    /// React's `busy`: an edit is in flight or queued, so every property field and action is
+    /// inert until it lands.
+    pub(super) fn properties_busy(&self) -> bool {
+        self.pending.iter().any(|p| p.command == "edit_project")
+            || self
+                .native_queue
+                .iter()
+                .any(|(command, ..)| command == "edit_project")
+    }
+
+    /// A dock action that goes inert while an edit is in flight, like React's `disabled`.
+    pub(super) fn property_action(
+        &self,
+        action: Stateful<Div>,
+        click: impl Fn(&mut AppView, &mut Context<AppView>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        if self.properties_busy() {
+            return crate::ui::disabled(action);
+        }
+        action.on_click(cx.listener(move |s, _, _, cx| click(s, cx)))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn property_state(
         &mut self,
@@ -158,6 +181,7 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
+        let busy = self.properties_busy();
         let state = self.property_state(
             key,
             value.unwrap_or_default(),
@@ -171,7 +195,8 @@ impl AppView {
         div()
             .w_full()
             .min_w(px(0.))
-            .child(crate::ui::field_input(&state, cx))
+            .when(busy, |field| field.opacity(0.4).cursor_default())
+            .child(crate::ui::field_input(&state, cx).disabled(busy))
     }
 
     /// A `.dock-field`: a muted label above a full-width text input.
@@ -188,6 +213,7 @@ impl AppView {
             value,
             placeholder,
         } = field;
+        let busy = self.properties_busy();
         let state = self.property_state(
             key,
             value.unwrap_or_default(),
@@ -204,6 +230,7 @@ impl AppView {
             .flex()
             .flex_col()
             .gap(px(crate::theme::SPACE_3))
+            .when(busy, |field| field.opacity(0.4).cursor_default())
             .child(
                 div()
                     .text_size(px(crate::theme::TEXT_XS))
@@ -211,7 +238,7 @@ impl AppView {
                     .text_color(crate::theme::tokens(cx).muted)
                     .child(label.to_owned()),
             )
-            .child(crate::ui::field_input(&state, cx))
+            .child(crate::ui::field_input(&state, cx).disabled(busy))
     }
 
     pub(super) fn field_long_text(
@@ -259,6 +286,7 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> Div {
         let text = value.map(shown_number).unwrap_or_default();
+        let busy = self.properties_busy();
         let state = self.property_state(
             key,
             &text,
@@ -269,13 +297,17 @@ impl AppView {
             window,
             cx,
         );
-        div().w_full().child(crate::ui::prefixed_field(
-            SharedString::from(format!("field-{key}")),
-            prefix.to_owned(),
-            unit,
-            &state,
-            cx,
-        ))
+        div()
+            .w_full()
+            .when(busy, |field| field.opacity(0.4).cursor_default())
+            .child(crate::ui::prefixed_field(
+                SharedString::from(format!("field-{key}")),
+                prefix.to_owned(),
+                unit,
+                &state,
+                busy,
+                cx,
+            ))
     }
 
     /// A `.props-num` whose prefix is an icon instead of a letter.
@@ -292,6 +324,7 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> Div {
         let text = value.map(shown_number).unwrap_or_default();
+        let busy = self.properties_busy();
         let state = self.property_state(
             key,
             &text,
@@ -302,13 +335,17 @@ impl AppView {
             window,
             cx,
         );
-        div().w_full().child(crate::ui::prefixed_icon_field(
-            SharedString::from(format!("field-{key}")),
-            icon_name,
-            unit,
-            &state,
-            cx,
-        ))
+        div()
+            .w_full()
+            .when(busy, |field| field.opacity(0.4).cursor_default())
+            .child(crate::ui::prefixed_icon_field(
+                SharedString::from(format!("field-{key}")),
+                icon_name,
+                unit,
+                &state,
+                busy,
+                cx,
+            ))
     }
 
     /// A segmented row of mutually exclusive choices with a muted label on the left.
@@ -321,22 +358,25 @@ impl AppView {
         choose: impl Fn(&mut AppView, &str, &mut Context<AppView>) + 'static,
         cx: &mut Context<Self>,
     ) -> Div {
+        let busy = self.properties_busy();
         let choose = Rc::new(choose);
         let mut segmented = crate::ui::segmented_track(cx);
         for (id, text) in choices {
             let selected = value == Some(*id);
             let picked = (*id).to_owned();
             let choose = choose.clone();
-            segmented = segmented.child(
-                crate::ui::segmented_button(
-                    SharedString::from(format!("{key}-{id}")),
-                    *text,
-                    selected,
-                    22.,
-                    cx,
-                )
-                .on_click(cx.listener(move |s, _, _, cx| choose(s, &picked, cx))),
+            let button = crate::ui::segmented_button(
+                SharedString::from(format!("{key}-{id}")),
+                *text,
+                selected,
+                22.,
+                cx,
             );
+            segmented = segmented.child(if busy {
+                button
+            } else {
+                button.on_click(cx.listener(move |s, _, _, cx| choose(s, &picked, cx)))
+            });
         }
         let mut row = div().w_full().min_w(px(0.)).flex().items_center().gap(px(crate::theme::SPACE_4));
         if !label.is_empty() {
@@ -349,7 +389,8 @@ impl AppView {
                     .child(label.to_owned()),
             );
         }
-        row.child(div().flex_1().min_w(px(0.)).child(segmented))
+        row.when(busy, |row| row.opacity(0.4).cursor_default())
+            .child(div().flex_1().min_w(px(0.)).child(segmented))
     }
 
     /// A slim slider for percentages; commits on each change like the web editor's preview.
@@ -375,6 +416,10 @@ impl AppView {
                 let commit = Rc::new(commit);
                 cx.subscribe(&state, move |s, _, event: &SliderEvent, cx| {
                     let SliderEvent::Change(value) = event;
+                    // A change made while an edit is in flight must not queue another.
+                    if s.properties_busy() {
+                        return;
+                    }
                     commit(s, f64::from(value.start()), cx);
                 })
                 .detach();
@@ -399,27 +444,30 @@ impl AppView {
         choose: impl Fn(&mut AppView, &str, &mut Context<AppView>) + 'static,
         cx: &mut Context<Self>,
     ) -> Div {
+        let busy = self.properties_busy();
         let choose = Rc::new(choose);
         let mut row = crate::ui::segmented_track(cx).flex_none();
         for (id, text) in choices {
             let selected = value == Some(*id);
             let picked = (*id).to_owned();
             let choose = choose.clone();
-            row = row.child(
-                crate::ui::segmented_button(
-                    SharedString::from(format!("{key}-{id}")),
-                    *text,
-                    selected,
-                    20.,
-                    cx,
-                )
-                .flex_none()
-                .px(px(crate::theme::SPACE_3))
-                .text_size(px(crate::theme::TEXT_XS))
-                .on_click(cx.listener(move |s, _, _, cx| choose(s, &picked, cx))),
-            );
+            let button = crate::ui::segmented_button(
+                SharedString::from(format!("{key}-{id}")),
+                *text,
+                selected,
+                20.,
+                cx,
+            )
+            .flex_none()
+            .px(px(crate::theme::SPACE_3))
+            .text_size(px(crate::theme::TEXT_XS));
+            row = row.child(if busy {
+                button
+            } else {
+                button.on_click(cx.listener(move |s, _, _, cx| choose(s, &picked, cx)))
+            });
         }
-        row
+        row.when(busy, |row| row.opacity(0.4).cursor_default())
     }
 
     pub(super) fn field_check(
@@ -431,6 +479,7 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let t = crate::theme::tokens(cx);
+        let busy = self.properties_busy();
         let boxed = if checked {
             div()
                 .size_full()
@@ -448,7 +497,8 @@ impl AppView {
             .flex()
             .items_center()
             .gap(px(crate::theme::SPACE_4))
-            .cursor_pointer()
+            .when(busy, |row| row.opacity(0.4).cursor_default())
+            .when(!busy, |row| row.cursor_pointer())
             .child(
                 div()
                     .flex_none()
@@ -467,7 +517,9 @@ impl AppView {
                     .text_color(t.muted)
                     .child(label.to_owned()),
             )
-            .on_click(cx.listener(move |s, _, _, cx| toggle(s, cx)))
+            .when(!busy, |row| {
+                row.on_click(cx.listener(move |s, _, _, cx| toggle(s, cx)))
+            })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -481,6 +533,7 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
+        let busy = self.properties_busy();
         let (state, fresh) = self.fields.labelled_choice(
             key,
             choices
@@ -497,17 +550,19 @@ impl AppView {
         if fresh {
             let choose = Rc::new(choose);
             cx.subscribe_in(&state, window, move |s, _, event, _, cx| {
+                if s.properties_busy() {
+                    return;
+                }
                 if let SelectEvent::Confirm(Some(value)) = event {
                     choose(s, value, cx);
                 }
             })
             .detach();
         }
-        div().flex_none().child(crate::ui::props_caret(
-            &state,
-            width.unwrap_or(px(32.)),
-            cx,
-        ))
+        div()
+            .flex_none()
+            .when(busy, |row| row.opacity(0.4).cursor_default())
+            .child(crate::ui::props_caret(&state, width.unwrap_or(px(32.)), cx).disabled(busy))
     }
 
     /// A collapsible Properties section: muted title with a caret on the right.

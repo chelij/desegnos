@@ -75,6 +75,7 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> Div {
         let commit = Rc::new(commit);
+        let busy = self.properties_busy();
         let open_key = format!("property:{key}:fonts");
         let search_key = format!("{key}:font-search");
         let commit_draft = {
@@ -135,7 +136,8 @@ impl AppView {
                             .rounded(px(crate::theme::RADIUS_SM))
                             .border_color(t.border)
                             .bg(t.surface_raised)
-                            .text_size(px(crate::theme::TEXT_SM)),
+                            .text_size(px(crate::theme::TEXT_SM))
+                            .disabled(busy),
                     ),
             )
             .child(
@@ -155,23 +157,25 @@ impl AppView {
                     .cursor_pointer()
                     .hover(move |style| style.bg(t.surface_muted))
                     .child(icon("chevron-down", 12., t.muted))
-                    .on_click(cx.listener({
-                        let open_key = open_key.clone();
-                        let search_key = search_key.clone();
-                        move |s, _, window, cx| {
-                            let open = s
-                                .cache
-                                .get(&open_key)
-                                .and_then(Value::as_bool)
-                                .unwrap_or(false);
-                            s.cache.insert(open_key.clone(), json!(!open));
-                            if !open {
-                                s.property_fields.inputs.remove(&search_key);
+                    .when(!busy, |toggle| {
+                        toggle.on_click(cx.listener({
+                            let open_key = open_key.clone();
+                            let search_key = search_key.clone();
+                            move |s, _, window, cx| {
+                                let open = s
+                                    .cache
+                                    .get(&open_key)
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false);
+                                s.cache.insert(open_key.clone(), json!(!open));
+                                if !open {
+                                    s.property_fields.inputs.remove(&search_key);
+                                }
+                                toggle_state.update(cx, |input, cx| input.focus(window, cx));
+                                cx.notify();
                             }
-                            toggle_state.update(cx, |input, cx| input.focus(window, cx));
-                            cx.notify();
-                        }
-                    })),
+                        }))
+                    }),
             );
         let field = div()
             .relative()
@@ -223,25 +227,27 @@ impl AppView {
                 let commit = commit.clone();
                 let state = state.clone();
                 let open_key = open_key.clone();
-                list = list.child(
-                    div()
-                        .id(SharedString::from(format!("{key}-font-{name}")))
-                        .w_full()
-                        .px(px(crate::theme::SPACE_3))
-                        .py(px(5.))
-                        .rounded(px(crate::theme::RADIUS_XS))
-                        .text_size(px(crate::theme::TEXT_SM))
-                        .text_color(t.text)
-                        .cursor_pointer()
-                        .hover(move |style| style.bg(t.surface_muted))
-                        .child(name.clone())
-                        .on_click(cx.listener(move |s, _, window, cx| {
-                            state.update(cx, |input, cx| input.set_value(name.clone(), window, cx));
-                            s.cache.insert(open_key.clone(), json!(false));
-                            commit(s, Some(name.clone()), cx);
-                            cx.notify();
-                        })),
-                );
+                let row = div()
+                    .id(SharedString::from(format!("{key}-font-{name}")))
+                    .w_full()
+                    .px(px(crate::theme::SPACE_3))
+                    .py(px(5.))
+                    .rounded(px(crate::theme::RADIUS_XS))
+                    .text_size(px(crate::theme::TEXT_SM))
+                    .text_color(t.text)
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(t.surface_muted))
+                    .child(name.clone());
+                list = list.child(if busy {
+                    row
+                } else {
+                    row.on_click(cx.listener(move |s, _, window, cx| {
+                        state.update(cx, |input, cx| input.set_value(name.clone(), window, cx));
+                        s.cache.insert(open_key.clone(), json!(false));
+                        commit(s, Some(name.clone()), cx);
+                        cx.notify();
+                    }))
+                });
             }
             if empty {
                 list = list.child(
@@ -273,18 +279,24 @@ impl AppView {
                         .rounded(px(crate::theme::RADIUS_SM))
                         .border_color(t.border)
                         .bg(t.surface_raised)
-                        .text_size(px(crate::theme::TEXT_SM)),
+                        .text_size(px(crate::theme::TEXT_SM))
+                        .disabled(busy),
                 )
                 .child(list);
-            return column.child(field).child(deferred(
-                anchored()
-                    .anchor(Corner::TopLeft)
-                    .position_mode(AnchoredPositionMode::Local)
-                    .position(point(px(0.), px(crate::theme::PROPS_FIELD + 4.)))
-                    .child(popover),
-            ));
+            return column
+                .when(busy, |column| column.opacity(0.4).cursor_default())
+                .child(field)
+                .child(deferred(
+                    anchored()
+                        .anchor(Corner::TopLeft)
+                        .position_mode(AnchoredPositionMode::Local)
+                        .position(point(px(0.), px(crate::theme::PROPS_FIELD + 4.)))
+                        .child(popover),
+                ));
         }
-        column.child(field)
+        column
+            .when(busy, |column| column.opacity(0.4).cursor_default())
+            .child(field)
     }
 
     /// A family the project names but this machine cannot draw reads in Archivo instead.

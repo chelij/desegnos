@@ -200,8 +200,10 @@ pub fn disabled(control: Stateful<Div>) -> Stateful<Div> {
 ///
 /// `Input` has an inherent `h()` that only sizes multi-line fields and shadows `Styled::h`,
 /// so a single-line field has to be sized through the style refinement instead.
-fn row_input(state: &Entity<InputState>, height: f32) -> Input {
-    Styled::h(Input::new(state).appearance(false), px(height)).text_size(px(TEXT_SM))
+fn row_input(state: &Entity<InputState>, height: f32, disabled: bool) -> Input {
+    Styled::h(Input::new(state).appearance(false), px(height))
+        .text_size(px(TEXT_SM))
+        .disabled(disabled)
 }
 
 /// A field with an inline prefix label, as used for `X`, `Y`, `W` and `H`.
@@ -210,6 +212,7 @@ pub fn prefixed_field(
     prefix: impl Into<SharedString>,
     unit: Option<&str>,
     state: &Entity<InputState>,
+    disabled: bool,
     cx: &App,
 ) -> Stateful<Div> {
     let t = tokens(cx);
@@ -240,8 +243,9 @@ pub fn prefixed_field(
             div()
                 .flex_1()
                 .min_w(px(0.))
-                .child(row_input(state, PROPS_FIELD - 2.)),
-        );
+                .child(row_input(state, PROPS_FIELD - 2., disabled)),
+        )
+        .when(disabled, |row| row.opacity(0.4).cursor_default());
     if let Some(unit) = unit {
         row = row.child(
             div()
@@ -260,6 +264,7 @@ pub fn prefixed_icon_field(
     name: &str,
     unit: Option<&str>,
     state: &Entity<InputState>,
+    disabled: bool,
     cx: &App,
 ) -> Stateful<Div> {
     let t = tokens(cx);
@@ -290,8 +295,9 @@ pub fn prefixed_icon_field(
             div()
                 .flex_1()
                 .min_w(px(0.))
-                .child(row_input(state, PROPS_FIELD - 2.)),
-        );
+                .child(row_input(state, PROPS_FIELD - 2., disabled)),
+        )
+        .when(disabled, |row| row.opacity(0.4).cursor_default());
     if let Some(unit) = unit {
         row = row.child(
             div()

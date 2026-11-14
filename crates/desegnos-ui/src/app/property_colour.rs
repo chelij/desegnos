@@ -92,6 +92,7 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> Div {
         let commit = Rc::new(commit);
+        let busy = self.properties_busy();
         let remembered = self.remembered(kind);
         let empty = value.map(str::trim).filter(|text| !text.is_empty()).is_none();
         let mut desired = colour_hsla(value.unwrap_or_default())
@@ -115,6 +116,9 @@ impl AppView {
                 });
                 let chosen = commit.clone();
                 cx.subscribe(&state, move |s, _, event: &ColorPickerEvent, cx| {
+                    if s.properties_busy() {
+                        return;
+                    }
                     if let ColorPickerEvent::Change(Some(colour)) = event {
                         let hex = colour.to_hex().to_ascii_lowercase();
                         s.remember_colour(kind, &hex);
@@ -202,6 +206,7 @@ impl AppView {
             .gap(px(crate::theme::SPACE_2))
             .w_full()
             .min_w(px(0.))
+            .when(busy, |row| row.opacity(0.4).cursor_default())
             .child(swatch)
             .child(
                 div()
@@ -215,7 +220,8 @@ impl AppView {
                             .rounded(px(crate::theme::RADIUS_SM))
                             .border_color(t.border)
                             .bg(t.surface_raised)
-                            .text_size(px(crate::theme::TEXT_SM)),
+                            .text_size(px(crate::theme::TEXT_SM))
+                            .disabled(busy),
                     ),
             )
     }
@@ -265,12 +271,16 @@ impl AppView {
             value: "__create".into(),
         });
         let selected = value.map(|id| id.to_string()).unwrap_or_default();
+        let busy = self.properties_busy();
         let (state, fresh) = self
             .fields
             .labelled_choice(key, items, &selected, window, cx);
         if fresh {
             let targets = targets.to_vec();
             cx.subscribe_in(&state, window, move |s, _, event, _, cx| {
+                if s.properties_busy() {
+                    return;
+                }
                 if let gpui_component::select::SelectEvent::Confirm(Some(value)) = event {
                     if value == "__create" {
                         if let Some(hit) = targets.first() {
@@ -284,7 +294,14 @@ impl AppView {
             })
             .detach();
         }
-        div().flex_none().w(px(100.)).child(crate::ui::props_select(&state, Some(px(100.)), cx))
+        div()
+            .flex_none()
+            .w(px(100.))
+            .when(busy, |row| row.opacity(0.4).cursor_default())
+            .child(
+                crate::ui::props_select(&state, Some(px(100.)), cx)
+                    .disabled(busy),
+            )
     }
 
     /// A style born from the current layer, then referenced so later colour edits follow it.
