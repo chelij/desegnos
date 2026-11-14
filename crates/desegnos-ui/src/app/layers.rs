@@ -1368,7 +1368,24 @@ impl AppView {
                         move |s, cx| s.execute(Command::RemoveNamedView { view_id: id }, cx),
                         cx,
                     )
-                    .tooltip(crate::ui::tip("Delete view")));
+                    .tooltip(crate::ui::tip("Delete view")))
+                    // React presses the row's jump button, which also opens the menu.
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |s, e: &MouseDownEvent, _, cx| {
+                            let view = s
+                                .session
+                                .project()
+                                .views
+                                .iter()
+                                .find(|view| view.id == id)
+                                .cloned();
+                            if let Some(view) = view {
+                                s.camera = [view.x + LEFT, view.y + TOP, view.zoom];
+                            }
+                            s.open_layer_menu(e, cx);
+                        }),
+                    );
             }
             body = body.child(row);
         }
@@ -1487,7 +1504,7 @@ impl AppView {
                         })),
                 );
             }
-            let mut label = div()
+            let label = div()
                 .id(SharedString::from(format!("boundary-select-{}", size.id)))
                 .flex_1()
                 .min_w(px(0.))
@@ -1523,22 +1540,6 @@ impl AppView {
                     w.focus(&s.focus);
                     cx.notify();
                 }));
-            label = label.on_mouse_down(
-                MouseButton::Right,
-                cx.listener(move |s, e: &MouseDownEvent, _, cx| {
-                    s.flush_properties(cx);
-                    s.selected = None;
-                    s.additional.clear();
-                    s.selected_items.clear();
-                    s.boundary = Some((page_id, size.id));
-                    s.cache.insert(
-                        "layer-menu".into(),
-                        json!({"x": f32::from(e.position.x), "y": f32::from(e.position.y)}),
-                    );
-                    cx.stop_propagation();
-                    cx.notify();
-                }),
-            );
             head = head.child(label).child(self.row_toggle(
                 format!("delete-boundary-{}", size.id),
                 "trash", 13.,
@@ -1555,6 +1556,20 @@ impl AppView {
                     cx,
                 );
             }));
+            // React opens the menu from anywhere on the row, selecting it first.
+            head = head.on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |s, e: &MouseDownEvent, _, cx| {
+                    s.flush_properties(cx);
+                    s.selected = None;
+                    s.additional.clear();
+                    s.selected_items.clear();
+                    s.reference = None;
+                    s.pointer = None;
+                    s.boundary = Some((page_id, size.id));
+                    s.open_layer_menu(e, cx);
+                }),
+            );
             if let Some(overlay) = self.reveal_overlay(LayerReveal::Boundary(size.id)) {
                 head = head.relative().child(overlay);
             }
@@ -1681,6 +1696,21 @@ impl AppView {
                 cx.notify();
             }),
         );
+        // React opens the menu from anywhere on the row; renaming has no row button to press.
+        line = line.on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |s, e: &MouseDownEvent, _, cx| {
+                if !renaming && s.selected != Some(target) && !s.additional.contains(&target) {
+                    s.selected = Some(target);
+                    s.additional.clear();
+                    s.selected_items.clear();
+                    s.reference = None;
+                    s.pointer = None;
+                    s.boundary = Some((page, size));
+                }
+                s.open_layer_menu(e, cx);
+            }),
+        );
         if row.element.kind.holds_children() && !row.element.children.is_empty() {
             let collapsed = !row.open;
             line = line.child(
@@ -1785,24 +1815,7 @@ impl AppView {
                             || e.modifiers().control
                             || e.modifiers().platform;
                         s.select_element(page, size, id, additive, w, cx);
-                    }))
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(move |s, e: &MouseDownEvent, _, cx| {
-                            if s.selected != Some(target) && !s.additional.contains(&target) {
-                                s.selected = Some(target);
-                                s.additional.clear();
-                                s.selected_items.clear();
-                                s.boundary = Some((page, size));
-                            }
-                            s.cache.insert(
-                                "layer-menu".into(),
-                                json!({"x": f32::from(e.position.x), "y": f32::from(e.position.y)}),
-                            );
-                            cx.stop_propagation();
-                            cx.notify();
-                        }),
-                    ),
+                    })),
             );
         }
         if has_behaviour {
@@ -1989,7 +2002,15 @@ impl AppView {
                 .gap(px(1.))
                 .h(px(crate::theme::CONTROL_MD))
                 .min_h(px(crate::theme::CONTROL_MD))
-                .rounded(px(crate::theme::RADIUS_SM));
+                .rounded(px(crate::theme::RADIUS_SM))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |s, e: &MouseDownEvent, _, cx| {
+                        s.flush_properties(cx);
+                        s.select_item(CanvasItem::Request(id), false);
+                        s.open_layer_menu(e, cx);
+                    }),
+                );
             if picked {
                 row = row.bg(t.selected);
             }
@@ -2098,7 +2119,15 @@ impl AppView {
                 .h(px(crate::theme::CONTROL_MD))
                 .min_h(px(crate::theme::CONTROL_MD))
                 .rounded(px(crate::theme::RADIUS_SM))
-                .text_size(px(crate::theme::TEXT_SM));
+                .text_size(px(crate::theme::TEXT_SM))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |s, e: &MouseDownEvent, _, cx| {
+                        s.flush_properties(cx);
+                        s.select_item(CanvasItem::Reference(id), false);
+                        s.open_layer_menu(e, cx);
+                    }),
+                );
             if picked {
                 row = row.bg(t.selected);
             }
@@ -2200,6 +2229,10 @@ impl AppView {
                     .min_h(px(crate::theme::CONTROL_MD))
                     .rounded(px(crate::theme::RADIUS_SM))
                     .text_size(px(crate::theme::TEXT_SM))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|s, e: &MouseDownEvent, _, cx| s.open_layer_menu(e, cx)),
+                    )
                     .child(
                         div()
                             .id(SharedString::from(format!("linked-row-{id}")))
@@ -2271,7 +2304,15 @@ impl AppView {
                 .h(px(crate::theme::CONTROL_MD))
                 .min_h(px(crate::theme::CONTROL_MD))
                 .rounded(px(crate::theme::RADIUS_SM))
-                .text_size(px(crate::theme::TEXT_SM));
+                .text_size(px(crate::theme::TEXT_SM))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |s, e: &MouseDownEvent, _, cx| {
+                        s.flush_properties(cx);
+                        s.select_item(CanvasItem::Pointer(id), false);
+                        s.open_layer_menu(e, cx);
+                    }),
+                );
             if picked {
                 row = row.bg(t.selected);
             }
@@ -2360,6 +2401,15 @@ impl AppView {
     }
     fn endpoint_name(&self, endpoint: &impl Endpoint) -> String {
         endpoint.name(self)
+    }
+    /// Opens the layers context menu where the pointer pressed.
+    fn open_layer_menu(&mut self, e: &MouseDownEvent, cx: &mut Context<Self>) {
+        self.cache.insert(
+            "layer-menu".into(),
+            json!({"x": f32::from(e.position.x), "y": f32::from(e.position.y)}),
+        );
+        cx.stop_propagation();
+        cx.notify();
     }
     /// The layers context menu, at the pointer, over the whole window so it never clips.
     pub(super) fn render_layer_menu(&self, window: &Window, cx: &Context<Self>) -> Div {
