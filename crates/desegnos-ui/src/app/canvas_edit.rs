@@ -324,6 +324,10 @@ impl AppView {
         let ((dx, dy), _) = self.drag_translation(drag);
         let mut moves = Vec::with_capacity(drag.origins.len());
         for hit in &drag.origins {
+            // A top-level layer dropped clear of every boundary becomes a reference note.
+            if target.is_none() && hit.parent.is_none() {
+                continue;
+            }
             let page_changed = target.as_ref().is_some_and(|(page, _)| *page != hit.page);
             let page_id = target.as_ref().map_or(hit.page, |(page, _)| *page);
             let size_id = if page_changed {
@@ -383,6 +387,37 @@ impl AppView {
             });
         }
         moves
+    }
+
+    /// React turns a top-level layer let go outside every boundary into a reference note,
+    /// placed where it was dropped.
+    fn reference_drops(&self, drag: &Drag) -> Vec<Command> {
+        if drag.resize.is_some() {
+            return vec![];
+        }
+        let [offset_x, offset_y, zoom] = drag.camera;
+        let point = (
+            (f64::from(drag.start.x) - offset_x + drag.dx) / zoom,
+            (f64::from(drag.start.y) - offset_y + drag.dy) / zoom,
+        );
+        if self.boundary_at(point.0, point.1).is_some() {
+            return vec![];
+        }
+        let ((dx, dy), _) = self.drag_translation(drag);
+        drag.origins
+            .iter()
+            .filter(|hit| hit.parent.is_none())
+            .map(|hit| Command::ElementToReference {
+                page_id: hit.page,
+                element_id: hit.element.id,
+                rect: Rect {
+                    x: hit.rect.x + dx,
+                    y: hit.rect.y + dy,
+                    ..hit.rect
+                },
+                size_id: Some(hit.size),
+            })
+            .collect()
     }
 
     fn gesture_commands(&self, drag: &Drag, commit: bool) -> Vec<Command> {
@@ -447,7 +482,7 @@ impl AppView {
                     )
                 })
                 .collect::<Vec<_>>();
-            let mut commands = vec![];
+            let mut commands = self.reference_drops(drag);
             if !moves.is_empty() {
                 commands.push(Command::MoveElements { moves });
             }
@@ -800,11 +835,14 @@ impl AppView {
             }
             // React reselects the layers where they landed, so a cross-boundary drop keeps
             // them selected.
-            let moved = if drag.resize.is_none() && !drag.modifiers.alt {
+            let dropped = drag.resize.is_none() && !drag.modifiers.alt;
+            let moved = if dropped {
                 self.dragged_moves(&drag)
             } else {
                 vec![]
             };
+            // React clears the selection once any layer has left the boundaries.
+            let converted = dropped && !self.reference_drops(&drag).is_empty();
             let commands = self.gesture_commands(&drag, true);
             let mut destinations = BTreeMap::new();
             for movement in &moved {
@@ -819,6 +857,13 @@ impl AppView {
                 if let Some(size) = size {
                     destinations.insert(movement.id, (movement.to_page_id, size));
                 }
+            }
+            if converted {
+                self.selected = None;
+                self.additional.clear();
+                self.selected_items.clear();
+                self.reference = None;
+                self.pointer = None;
             }
             if let Some((_, element, _)) = self.selected
                 && let Some(&(page, size)) = destinations.get(&element)
