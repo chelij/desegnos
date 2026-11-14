@@ -7,7 +7,11 @@ use gpui_component::input::{Input, InputEvent};
 
 const ROW_HEIGHT: f32 = 28.;
 const MENU_WIDTH: f32 = 200.;
-type SectionAdd = Option<(&'static str, fn(&mut AppView, &mut Context<AppView>))>;
+type SectionAdd = Option<(
+    &'static str,
+    &'static str,
+    fn(&mut AppView, &mut Context<AppView>),
+)>;
 
 #[derive(Clone)]
 struct LayerDrag {
@@ -436,7 +440,7 @@ impl AppView {
                     .text_color(t.muted)
                     .child(title.to_owned()),
             );
-        if let Some((id, action)) = add {
+        if let Some((id, label, action)) = add {
             head = head.child(
                 div()
                     .id(id)
@@ -449,6 +453,7 @@ impl AppView {
                     .rounded(px(2.))
                     .cursor_pointer()
                     .hover(move |d| d.bg(t.surface_muted))
+                    .tooltip(crate::ui::tip(label))
                     .child(icon("plus", 12., t.muted))
                     .on_click(cx.listener(move |s, _, _, cx| {
                         action(s, cx);
@@ -468,6 +473,10 @@ impl AppView {
                 .rounded(px(2.))
                 .cursor_pointer()
                 .hover(move |d| d.bg(t.surface_muted))
+                .tooltip(crate::ui::tip(format!(
+                    "{} {title}",
+                    if open { "Collapse" } else { "Expand" }
+                )))
                 .child(if open {
                     icon("chevron-down", 12., t.muted)
                 } else {
@@ -1327,6 +1336,9 @@ impl AppView {
                             .truncate()
                             .text_size(px(crate::theme::TEXT_XS))
                             .cursor_pointer()
+                            .tooltip(crate::ui::tip(format!(
+                                "Go to {name} · double-click to rename"
+                            )))
                             .child(icon("canvas", 12., t.muted))
                             .child(name.clone())
                             .on_click(cx.listener(move |s, e: &ClickEvent, _, cx| {
@@ -1355,7 +1367,8 @@ impl AppView {
                         false,
                         move |s, cx| s.execute(Command::RemoveNamedView { view_id: id }, cx),
                         cx,
-                    ));
+                    )
+                    .tooltip(crate::ui::tip("Delete view")));
             }
             body = body.child(row);
         }
@@ -1368,7 +1381,9 @@ impl AppView {
         section = section.child(self.layer_section_header(
             "views",
             "Views",
-            Some(("layers-add-view", |s, cx| s.save_view("", cx))),
+            Some(("layers-add-view", "Save the current view", |s, cx| {
+                s.save_view("", cx)
+            })),
             cx,
         ));
         if open && has_views {
@@ -1488,6 +1503,7 @@ impl AppView {
                 .text_size(px(crate::theme::TEXT_SM))
                 .text_color(theme.text)
                 .cursor_pointer()
+                .tooltip(crate::ui::tip(page.path.clone()))
                 .when(selected, |d| {
                     d.bg(theme.selected).border_color(theme.accent)
                 })
@@ -1529,7 +1545,8 @@ impl AppView {
                 false,
                 move |s, cx| s.delete_boundary(page_id, size.id, cx),
                 cx,
-            ));
+            )
+            .tooltip(crate::ui::tip("Delete boundary")));
             let count = elements.len();
             head = head.on_drop(cx.listener(move |s, drag: &LayerDrag, _, cx| {
                 s.drop_layer(
@@ -1581,7 +1598,24 @@ impl AppView {
         let id = row.element.id;
         let label = row.element.label();
         let linked = row.element.link.is_some();
+        let linked_name = desegnos_core::link_location(self.session.project(), id)
+            .filter(|at| at.path.is_empty())
+            .and_then(|at| {
+                self.session
+                    .project()
+                    .linked
+                    .get(&at.definition)
+                    .map(|definition| definition.name.clone())
+            });
+        // React titles the row with the linked group it comes from, then its rename gesture.
         let movable = !fixed.contains(&id);
+        let mut title = label.clone();
+        if let Some(name) = &linked_name {
+            title = format!("{title} · linked as {name}");
+        }
+        if movable {
+            title = format!("{title} · double-click to rename");
+        }
         let target = (page, id, size);
         let picked = self.selected == Some(target) || self.additional.contains(&target);
         let hint = self
@@ -1612,7 +1646,8 @@ impl AppView {
             .gap(px(1.))
             .pr(px(crate::theme::SPACE_2))
             .rounded(px(crate::theme::RADIUS_SM))
-            .overflow_hidden();
+            .overflow_hidden()
+            .tooltip(crate::ui::tip(title));
         if picked {
             line = line
                 .bg(t.selected)
@@ -1780,6 +1815,7 @@ impl AppView {
                     .items_center()
                     .justify_center()
                     .text_color(t.annotation)
+                    .tooltip(crate::ui::tip("Has a behaviour"))
                     .child(icon("code", 12., t.annotation)),
             );
         }
@@ -1816,7 +1852,7 @@ impl AppView {
                 );
             },
             cx,
-        ).opacity(locks).group_hover(group.clone(), |d| d.opacity(1.)));
+        ).tooltip(crate::ui::tip(if locked { "Unlock" } else { "Lock" })).opacity(locks).group_hover(group.clone(), |d| d.opacity(1.)));
         line = line.child(self.row_toggle(
             format!("layer-eye-{id}"),
             if visible { "eye" } else { "eye-off" }, 13.,
@@ -1844,7 +1880,7 @@ impl AppView {
                 );
             },
             cx,
-        ).opacity(eyes).group_hover(group.clone(), |d| d.opacity(1.)));
+        ).tooltip(crate::ui::tip(if visible { "Hide" } else { "Show" })).opacity(eyes).group_hover(group.clone(), |d| d.opacity(1.)));
         line = line.child(self.row_toggle(
             format!("layer-delete-{id}"),
             "trash", 13.,
@@ -1864,7 +1900,7 @@ impl AppView {
                 );
             },
             cx,
-        ).opacity(0.).group_hover(group, |d| d.opacity(1.)));
+        ).tooltip(crate::ui::tip("Delete layer")).opacity(0.).group_hover(group, |d| d.opacity(1.)));
         let payload = LayerDrag {
             project: self.session.project().id,
             targets: if picked {
@@ -2001,7 +2037,8 @@ impl AppView {
                         );
                     },
                     cx,
-                )),
+                )
+                .tooltip(crate::ui::tip("Delete request"))),
             );
         }
         let mut section = div()
@@ -2110,7 +2147,8 @@ impl AppView {
                         );
                     },
                     cx,
-                )),
+                )
+                .tooltip(crate::ui::tip("Delete reference item"))),
             );
         }
         let mut section = div()
@@ -2170,6 +2208,7 @@ impl AppView {
                             .gap(px(crate::theme::SPACE_3))
                             .px(px(crate::theme::SPACE_3))
                             .cursor_pointer()
+                            .tooltip(crate::ui::tip(format!("Linked element {name}")))
                             .child(icon("linked-copies", 12., t.muted))
                             .child(div().truncate().child(name))
                             .on_click(cx.listener(move |s, _, _, cx| {
@@ -2185,7 +2224,8 @@ impl AppView {
                             s.execute(Command::RemoveLinkedDefinition { id }, cx);
                         },
                         cx,
-                    )),
+                    )
+                    .tooltip(crate::ui::tip("Delete linked element"))),
             );
         }
         let mut section = div()
@@ -2253,6 +2293,7 @@ impl AppView {
                         })
                         .when(!picked, move |d| d.hover(move |d| d.bg(t.surface_muted)))
                         .child(icon("arrow-right", 12., t.muted))
+                        .tooltip(crate::ui::tip(label.clone()))
                         .child(div().truncate().child(label))
                         .on_click(cx.listener(move |s, _, w, cx| {
                             s.flush_properties(cx);
@@ -2280,7 +2321,8 @@ impl AppView {
                         );
                     },
                     cx,
-                )),
+                )
+                .tooltip(crate::ui::tip("Delete pointer"))),
             );
         }
         let mut section = div()
