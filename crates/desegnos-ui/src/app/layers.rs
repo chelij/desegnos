@@ -853,7 +853,7 @@ impl AppView {
         if !self.fields.contains("layers-search") {
             let input = self
                 .fields
-                .state("layers-search", "", FieldMode::Single, window, cx);
+                .state("layers-search", "", FieldMode::SingleClearing, window, cx);
             cx.subscribe_in(&input, window, |_, _, event, _, cx| {
                 if matches!(event, InputEvent::Change) {
                     cx.notify();
@@ -863,7 +863,7 @@ impl AppView {
         }
         let search = self
             .fields
-            .state("layers-search", "", FieldMode::Single, window, cx);
+            .state("layers-search", "", FieldMode::SingleClearing, window, cx);
         if !self.cache.contains_key("layers-search-placeholder") {
             search.update(cx, |input, cx| {
                 input.set_placeholder("Search layers", window, cx)
