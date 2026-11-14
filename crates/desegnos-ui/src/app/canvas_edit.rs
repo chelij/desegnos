@@ -19,6 +19,7 @@ impl AppView {
             d.modifiers.alt
                 && d.resize.is_none()
                 && !d.pan
+                && !d.origins.is_empty()
                 && matches!(d.item, None | Some(DragItem::Reference(_)))
                 && d.dx.abs() + d.dy.abs() > 2.
         });
@@ -222,7 +223,6 @@ impl AppView {
             origins,
             copies,
             references: self.selected_references(),
-            reference_copies: self.reference_copies(),
             toggle,
             toggle_item: None,
             resize,
@@ -427,7 +427,7 @@ impl AppView {
             return self.item_gesture(item, drag);
         }
         let ((dx, dy), _) = self.drag_translation(drag);
-        if drag.modifiers.alt && drag.resize.is_none() {
+        if drag.modifiers.alt && drag.resize.is_none() && !drag.origins.is_empty() {
             let mut groups: BTreeMap<(Uuid, Option<Uuid>, Uuid), CopyInsertion> = BTreeMap::new();
             for hit in &drag.copies {
                 let mut element = hit.element.clone();
@@ -449,19 +449,9 @@ impl AppView {
                     },
                 )
                 .collect();
-            let reference = drag
-                .reference_copies
-                .iter()
-                .map(|reference| {
-                    let mut item = reference.clone();
-                    item.rect.x += dx;
-                    item.rect.y += dy;
-                    item
-                })
-                .collect();
             return vec![Command::PasteCanvas {
                 insertions,
-                reference,
+                reference: vec![],
                 requests: vec![],
                 pictures: BTreeMap::new(),
             }];
@@ -733,7 +723,6 @@ impl AppView {
         if let Some(DragItem::Reference(item)) = &drag.item
             && drag.origins.is_empty()
             && drag.references.len() == 1
-            && !drag.modifiers.alt
             && drag.dx.abs() + drag.dy.abs() > 2.
         {
             let x = item.rect.x + drag.dx / drag.camera[2];
@@ -781,6 +770,7 @@ impl AppView {
             if matches!(drag.item, None | Some(DragItem::Reference(_)))
                 && drag.modifiers.alt
                 && drag.resize.is_none()
+                && !drag.origins.is_empty()
             {
                 let mut selection = drag
                     .copies
@@ -789,12 +779,8 @@ impl AppView {
                     .collect::<BTreeSet<_>>();
                 self.selected = selection.pop_first();
                 self.additional = selection;
-                self.selected_items = drag
-                    .reference_copies
-                    .iter()
-                    .map(|r| CanvasItem::Reference(r.id))
-                    .collect();
-                self.reference = drag.reference_copies.first().map(|r| r.id);
+                self.selected_items.clear();
+                self.reference = None;
             }
             if matches!(
                 drag.item,
