@@ -185,7 +185,7 @@ impl AppView {
     /// The width of the open surface column, which sits between the canvas and the dock.
     pub(super) fn side_panel_width(&self) -> f64 {
         match self.panel {
-            Some(panel) if !matches!(panel, "menu" | "palette" | "ai" | "history" | "export") => 400.,
+            Some(panel) if !matches!(panel, "menu" | "ai" | "history" | "export") => 400.,
             _ => 0.,
         }
     }
