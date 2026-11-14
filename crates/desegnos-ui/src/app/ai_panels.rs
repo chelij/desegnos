@@ -1549,6 +1549,53 @@ impl AppView {
                 );
         }
         messages = messages.child(reply);
+        let request_details = self.cache.get("generation-request-details") == Some(&json!(true));
+        messages = messages.child(self.panel_button(
+            "generation-request-details",
+            if request_details {
+                "▾ Request details"
+            } else {
+                "▸ Request details"
+            },
+            false,
+            false,
+            move |s, _, cx| {
+                s.cache
+                    .insert("generation-request-details".into(), json!(!request_details));
+                cx.notify();
+            },
+            cx,
+        ));
+        if request_details {
+            let style = if job["generationMode"] == "strict" {
+                "Precise"
+            } else {
+                "Flexible"
+            };
+            let id = job["settings"]["model"].as_str().unwrap_or_default().to_owned();
+            let name = self
+                .cache
+                .get("ai")
+                .and_then(|ai| ai["catalogue"].as_array())
+                .and_then(|items| items.iter().find(|model| model["id"] == json!(id)))
+                .and_then(|model| model["name"].as_str())
+                .map(str::to_owned)
+                .unwrap_or(id);
+            for (label, value) in [("AI style", style.to_owned()), ("Model", name)] {
+                messages = messages.child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(chrome_color(0x666666, cx))
+                                .child(label),
+                        )
+                        .child(div().child(value)),
+                );
+            }
+        }
         if let Some(usage) = job["usage"].as_object() {
             messages = messages.child(
                 div()
