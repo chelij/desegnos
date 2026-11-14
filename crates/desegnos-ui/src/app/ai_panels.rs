@@ -11,6 +11,7 @@ struct Area {
     page: String,
     label: String,
     prompt: String,
+    attachments: Vec<String>,
     exists: bool,
     done: bool,
     edited: bool,
@@ -1194,16 +1195,13 @@ impl AppView {
             if !area.prompt.trim().is_empty() {
                 item = item.child(div().child(area.prompt.clone()));
             }
-            if area.exists && !working {
-                let element_id = area.element_id;
-                item = item.child(div().flex().gap_2().child(self.panel_button(
-                    &format!("generation-change-{element_id}"),
-                    "Change request",
-                    false,
-                    false,
-                    move |s, _, cx| s.edit_area_request(element_id, cx),
-                    cx,
-                )));
+            if !area.attachments.is_empty() {
+                item = item.child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(chrome_color(0x666666, cx))
+                        .child(format!("Attached: {}", area.attachments.join(", "))),
+                );
             }
             sent_block = sent_block.child(item);
         }
@@ -1614,7 +1612,7 @@ impl AppView {
 
     fn generation_areas(&self, job: &Value) -> Vec<Area> {
         let project = self.session.project();
-        let prompts = sent_prompts(job["requirements"]["markdown"].as_str().unwrap_or_default());
+        let sent = sent_requests(job["requirements"]["markdown"].as_str().unwrap_or_default());
         let mut areas = vec![];
         for area in job["areas"].as_array().cloned().unwrap_or_default() {
             let Some(page_id) = area["pageId"]
@@ -1640,16 +1638,37 @@ impl AppView {
                     )
                 })
                 .map(|request| request.text.clone());
-            let edited = prompts.get(&element_id).is_some_and(|sent| {
+            let edited = sent.get(&element_id).is_some_and(|(sent, _)| {
                 current
                     .as_ref()
                     .is_some_and(|current| sent.trim() != current.trim())
             });
-            let prompt = prompts
+            let prompt = sent
                 .get(&element_id)
-                .cloned()
+                .map(|(text, _)| text.clone())
                 .or(current)
                 .unwrap_or_default();
+            let attachments = sent.get(&element_id).map_or_else(
+                || {
+                    project
+                        .requests
+                        .iter()
+                        .find(|request| {
+                            request.targets.iter().any(|target| {
+                                matches!(target, RequestTarget::Element { id, .. } if *id == element_id)
+                            })
+                        })
+                        .map(|request| {
+                            request
+                                .attachments
+                                .iter()
+                                .map(|attachment| attachment.name.clone())
+                                .collect::<Vec<String>>()
+                        })
+                        .unwrap_or_default()
+                },
+                |(_, attachments)| attachments.clone(),
+            );
             let outcome = job["candidate"]["requests"]
                 .as_array()
                 .and_then(|requests| {
@@ -1669,6 +1688,7 @@ impl AppView {
                     .map(|element| element.label())
                     .unwrap_or_else(|| "Removed layer".into()),
                 prompt,
+                attachments,
                 exists: element.is_some(),
                 done: outcome["status"] == "implemented",
                 edited,
@@ -2166,30 +2186,40 @@ fn json_blocks(markdown: &str) -> Vec<Value> {
     blocks
 }
 
-fn sent_prompts(markdown: &str) -> std::collections::BTreeMap<Uuid, String> {
-    let mut prompts = std::collections::BTreeMap::new();
+/// The requests a generation snapshot carries, by target layer: text and attachment names.
+fn sent_requests(markdown: &str) -> std::collections::BTreeMap<Uuid, (String, Vec<String>)> {
+    let mut sent = std::collections::BTreeMap::new();
     for block in json_blocks(markdown) {
         for request in block["requests"].as_array().cloned().unwrap_or_default() {
             let Some(text) = request["text"].as_str() else {
                 continue;
             };
+            let attachments: Vec<String> = request["attachments"]
+                .as_array()
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| item["name"].as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
             for target in request["targets"].as_array().cloned().unwrap_or_default() {
                 if target["kind"] == "element"
                     && let Some(id) = target["elementId"]
                         .as_str()
                         .and_then(|value| Uuid::parse_str(value).ok())
                 {
-                    prompts.insert(id, text.to_owned());
+                    sent.insert(id, (text.to_owned(), attachments.clone()));
                 }
             }
         }
     }
-    prompts
+    sent
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{json_blocks, review_reason, sent_prompts, service_name, stale_result};
+    use super::{json_blocks, review_reason, sent_requests, service_name, stale_result};
     use serde_json::json;
     use uuid::Uuid;
 
@@ -2217,8 +2247,8 @@ mod tests {
             "```json\n{{\"requests\":[{{\"text\":\"Bigger heading\",\"targets\":[{{\"kind\":\"element\",\"elementId\":\"{id}\"}}]}}]}}\n```"
         );
         assert_eq!(
-            sent_prompts(&markdown).get(&id),
-            Some(&"Bigger heading".to_owned())
+            sent_requests(&markdown).get(&id).map(|(text, _)| text.as_str()),
+            Some("Bigger heading")
         );
     }
 
