@@ -675,7 +675,7 @@ impl AppView {
             cx,
         );
     }
-    fn delete_boundary(&mut self, page: Uuid, size: Uuid, cx: &mut Context<Self>) {
+    pub(super) fn delete_boundary(&mut self, page: Uuid, size: Uuid, cx: &mut Context<Self>) {
         let Some(found) = self.session.project().page(page).ok().cloned() else {
             return;
         };
