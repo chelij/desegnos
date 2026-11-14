@@ -334,6 +334,9 @@ impl AppView {
                 if draft.visible != s.session.project().show_grid {
                     s.execute(Command::SetGrid { enabled: draft.visible }, cx);
                 }
+                // React closes the surface once this save lands, so mark the save the
+                // form started; the dock's own grid writes must leave the surface alone.
+                s.cache.insert("grid-save".into(), json!(true));
                 s.execute(
                     Command::SetGridSettings {
                         settings: GridSettings {
