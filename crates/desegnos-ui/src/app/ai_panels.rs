@@ -1417,106 +1417,27 @@ impl AppView {
             }
             reply = reply.child(actions);
         }
-        if status == "ready" {
-            let id = job["jobId"].clone();
-            let key = format!("generation-decisions-{id}");
-            if !self.cache.contains_key(&key) {
-                let recommended = job["recommendedDecisionIndices"].clone();
-                self.cache.insert(key.clone(), recommended);
-            }
-            for (index, proposal) in candidate["decisionProposals"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default()
-                .into_iter()
-                .enumerate()
-            {
-                let selected = self
-                    .cache
-                    .get(&key)
-                    .and_then(Value::as_array)
-                    .is_some_and(|items| items.contains(&json!(index)));
+        let proposals = candidate["decisionProposals"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        if !proposals.is_empty() {
+            // Suggestions are listed for review only; applying a result never accepts them.
+            reply = reply.child(
+                div()
+                    .font_weight(FontWeight::BOLD)
+                    .child(format!("Suggested rules ({})", proposals.len())),
+            );
+            for proposal in proposals {
                 let topic = proposal["topic"]
                     .as_str()
                     .unwrap_or("Suggested rule")
                     .to_owned();
-                let cache_key = key.clone();
+                let text = proposal["value"].as_str().unwrap_or_default().to_owned();
                 reply = reply
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(self.check_box(
-                                &format!("generation-rule-{index}"),
-                                selected,
-                                false,
-                                move |s, _, cx| {
-                                    let mut items = s
-                                        .cache
-                                        .get(&cache_key)
-                                        .and_then(Value::as_array)
-                                        .cloned()
-                                        .unwrap_or_default();
-                                    if selected {
-                                        items.retain(|value| value != &json!(index));
-                                    } else {
-                                        items.push(json!(index));
-                                    }
-                                    s.cache.insert(cache_key.clone(), json!(items));
-                                    cx.notify();
-                                },
-                                cx,
-                            ))
-                            .child(div().font_weight(FontWeight::BOLD).child(topic)),
-                    )
-                    .child(div().child(proposal["value"].as_str().unwrap_or_default().to_owned()));
+                    .child(div().font_weight(FontWeight::BOLD).child(topic))
+                    .child(div().child(text));
             }
-            if let Some(error) = job["dossierError"].as_str() {
-                reply = reply.child(
-                    div()
-                        .text_color(crate::theme::tokens(cx).danger)
-                        .child(error.to_owned()),
-                );
-            }
-            let accepted_key = key.clone();
-            reply = reply.child(
-                div()
-                    .flex()
-                    .gap_2()
-                    .child(self.panel_button(
-                        "apply-generation",
-                        "Apply design",
-                        true,
-                        false,
-                        {
-                            let id = id.clone();
-                            move |s, _, cx| {
-                                let accepted =
-                                    s.cache.get(&accepted_key).cloned().unwrap_or(json!([]));
-                                s.invoke(
-                                    "apply_generation",
-                                    json!({"jobId":id,"acceptedDecisionIndices":accepted}),
-                                    cx,
-                                );
-                            }
-                        },
-                        cx,
-                    ))
-                    .child(self.panel_button(
-                        "generation-discard",
-                        "Discard",
-                        false,
-                        false,
-                        {
-                            let id = job["jobId"].clone();
-                            move |s, _, cx| {
-                                s.invoke("discard_generation", json!({"jobId":id}), cx);
-                            }
-                        },
-                        cx,
-                    )),
-            );
         }
         if !working && !areas.is_empty() {
             reply = reply
