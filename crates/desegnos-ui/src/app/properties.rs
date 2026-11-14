@@ -690,6 +690,11 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
+        let mut seen = BTreeSet::new();
+        let hits: Vec<Hit> = hits
+            .into_iter()
+            .filter(|hit| seen.insert((hit.page, hit.element.id)))
+            .collect();
         let single = (hits.len() == 1).then(|| hits[0].clone());
         let multi = hits.len() > 1;
         let same_kind = shared(&hits, |e| e.kind.clone());

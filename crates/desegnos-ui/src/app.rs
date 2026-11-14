@@ -1532,7 +1532,7 @@ impl Render for AppView {
         // React outlines a sole canvas item; a multi-selection shows only the union box and
         // its handles, counting reference items and pointers as well as layers.
         let outlines = self.selection();
-        let items = outlines.len()
+        let items = self.selection_layer_count()
             + self
                 .selected_items
                 .iter()

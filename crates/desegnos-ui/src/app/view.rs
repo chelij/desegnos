@@ -368,7 +368,7 @@ impl AppView {
         cx.notify();
     }
     fn selection_count(&self) -> usize {
-        self.selection().len()
+        self.selection_layer_count()
             + self
                 .selected_items
                 .iter()
