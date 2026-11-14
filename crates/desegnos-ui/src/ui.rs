@@ -19,6 +19,7 @@ use gpui_component::{
     input::{Input, InputState},
     select::{SearchableVec, Select},
 };
+use std::rc::Rc;
 
 /// `color-mix(in srgb, color 10%, transparent)` for tinted hover fills.
 fn alpha(color: Rgba, a: f32) -> Rgba {
@@ -221,16 +222,41 @@ pub fn disabled(control: Stateful<Div>) -> Stateful<Div> {
 ///
 /// `Input` has an inherent `h()` that only sizes multi-line fields and shadows `Styled::h`,
 /// so a single-line field has to be sized through the style refinement instead.
-fn row_input(state: &Entity<InputState>, height: f32) -> Input {
-    Styled::h(Input::new(state).appearance(false), px(height)).text_size(px(TEXT_SM))
+fn row_input(state: &Entity<InputState>, height: f32, disabled: bool) -> Input {
+    Styled::h(Input::new(state).appearance(false), px(height))
+        .text_size(px(TEXT_SM))
+        .disabled(disabled)
+}
+
+/// What pressing a number field's prefix starts: React's scrub drag.
+pub type ScrubStart = Rc<dyn Fn(&MouseDownEvent, &mut Window, &mut App)>;
+
+/// React's `.props-num-prefix`: a label inside a field, scrubby when dragging changes the value.
+fn prefix_label(prefix: impl IntoElement, scrub: Option<ScrubStart>, colours: (Rgba, Rgba)) -> Div {
+    let (colour, hover) = colours;
+    let label = div()
+        .flex_none()
+        .min_w(px(10.))
+        .text_size(px(TEXT_XS))
+        .text_color(colour)
+        .child(prefix);
+    match scrub {
+        Some(scrub) => label
+            .cursor(CursorStyle::ResizeLeftRight)
+            .hover(move |d| d.text_color(hover))
+            .on_mouse_down(MouseButton::Left, move |e, window, cx| scrub(e, window, cx)),
+        None => label,
+    }
 }
 
 /// A field with an inline prefix label, as used for `X`, `Y`, `W` and `H`.
 pub fn prefixed_field(
     key: impl Into<SharedString>,
-    prefix: impl Into<SharedString>,
+    prefix: impl IntoElement,
     unit: Option<&str>,
     state: &Entity<InputState>,
+    disabled: bool,
+    scrub: Option<ScrubStart>,
     cx: &App,
 ) -> Stateful<Div> {
     let t = tokens(cx);
@@ -249,20 +275,14 @@ pub fn prefixed_field(
         .border_color(t.border)
         .bg(t.surface_raised)
         .hover(move |d| d.border_color(t.text))
-        .child(
-            div()
-                .flex_none()
-                .min_w(px(10.))
-                .text_size(px(TEXT_XS))
-                .text_color(t.muted)
-                .child(prefix.into()),
-        )
+        .child(prefix_label(prefix, scrub, (t.muted, t.text)))
         .child(
             div()
                 .flex_1()
                 .min_w(px(0.))
-                .child(row_input(state, PROPS_FIELD - 2.)),
-        );
+                .child(row_input(state, PROPS_FIELD - 2., disabled)),
+        )
+        .when(disabled, |row| row.opacity(0.4).cursor_default());
     if let Some(unit) = unit {
         row = row.child(
             div()
@@ -281,6 +301,8 @@ pub fn prefixed_icon_field(
     name: &str,
     unit: Option<&str>,
     state: &Entity<InputState>,
+    disabled: bool,
+    scrub: Option<ScrubStart>,
     cx: &App,
 ) -> Stateful<Div> {
     let t = tokens(cx);
@@ -299,20 +321,23 @@ pub fn prefixed_icon_field(
         .border_color(t.border)
         .bg(t.surface_raised)
         .hover(move |d| d.border_color(t.text))
-        .child(
+        .child(prefix_label(
             div()
                 .flex_none()
                 .flex()
                 .items_center()
                 .justify_center()
                 .child(icon(name, 12., t.muted)),
-        )
+            scrub,
+            (t.muted, t.text),
+        ))
         .child(
             div()
                 .flex_1()
                 .min_w(px(0.))
-                .child(row_input(state, PROPS_FIELD - 2.)),
-        );
+                .child(row_input(state, PROPS_FIELD - 2., disabled)),
+        )
+        .when(disabled, |row| row.opacity(0.4).cursor_default());
     if let Some(unit) = unit {
         row = row.child(
             div()

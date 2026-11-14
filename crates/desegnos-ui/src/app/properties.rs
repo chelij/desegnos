@@ -1,14 +1,15 @@
 //! Properties dock: layer fields that read "Mixed" across a selection and edit every selected
 //! layer, grouped into the same sections as the web editor.
 use super::*;
+use super::property_fields::FieldRule;
 use desegnos_core::{
     ElementLayout, ElementPadding, ElementPatch, ElementStyle, ElementTextStyle, InputType,
     PendingRequest, ReferenceKind, RequestShape, RequestTarget, SizingMode, StackAlign,
     StackDirection, StackJustify, TextAlign, limits,
 };
-use gpui_component::{input::Input, slider::Slider};
+use gpui_component::input::Input;
 
-fn number(text: &str) -> Option<f64> {
+pub(super) fn number(text: &str) -> Option<f64> {
     let text = text.trim();
     let text = text.strip_suffix("px").unwrap_or(text).trim();
     text.parse::<f64>().ok().filter(|value| value.is_finite())
@@ -433,34 +434,6 @@ impl AppView {
             .flex()
             .flex_col()
             .gap(px(crate::theme::PROPS_ROW));
-        let item_ids = self
-            .selected_references()
-            .iter()
-            .map(|r| r.id)
-            .collect::<Vec<_>>();
-        let request_ids = self
-            .session
-            .project()
-            .requests
-            .iter()
-            .filter(|r| self.selected_items.contains(&CanvasItem::Request(r.id)))
-            .map(|r| r.id)
-            .collect::<Vec<_>>();
-        if !item_ids.is_empty() && !request_ids.is_empty() {
-            body = body.child(div().w_full().flex().child(crate::ui::dock_action(
-                "attach-selected-context",
-                "Attach references to requests",
-                cx,
-            ).on_click(cx.listener(move |s, _, _, cx| {
-                s.execute(
-                    Command::AttachReferenceContext {
-                        request_ids: request_ids.clone(),
-                        item_ids: item_ids.clone(),
-                    },
-                    cx,
-                );
-            }))));
-        }
         if self.reference.is_some() {
             return self.reference_properties(body, window, cx);
         }
@@ -581,6 +554,7 @@ impl AppView {
                 request.text = text.to_owned();
                 s.execute(Command::UpdateRequest { request }, cx);
             }),
+            None,
             window,
             cx,
         );
@@ -658,6 +632,92 @@ impl AppView {
                 .text_color(t.muted)
                 .child(area),
         );
+        let attachable = {
+            let project = self.session.project();
+            project
+                .reference
+                .iter()
+                .filter(|item| {
+                    let ReferenceKind::Note { text } = &item.kind else {
+                        return true;
+                    };
+                    !request.attachments.iter().any(|attachment| {
+                        attachment
+                            .text
+                            .as_deref()
+                            .is_some_and(|attached| !attached.is_empty() && attached == text)
+                    })
+                })
+                .map(|item| {
+                    let target = RequestTarget::Reference { id: item.id };
+                    (item.id, request_target_label(project, &target))
+                })
+                .collect::<Vec<_>>()
+        };
+        if !attachable.is_empty() {
+            let mut list = div().w_full().flex().flex_col().gap(px(1.));
+            for (item_id, label) in attachable {
+                list = list.child(
+                    div().w_full().flex().child(
+                        crate::ui::dock_action(
+                            format!("property-attach-reference-{item_id}"),
+                            format!("Attach {label}"),
+                            cx,
+                        )
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            s.execute(
+                                Command::AttachReferenceContext {
+                                    request_ids: vec![id],
+                                    item_ids: vec![item_id],
+                                },
+                                cx,
+                            );
+                        })),
+                    ),
+                );
+            }
+            body = body.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(crate::theme::SPACE_3))
+                    .child(
+                        div()
+                            .text_size(px(crate::theme::TEXT_XS))
+                            .font_weight(crate::theme::WEIGHT_REGULAR)
+                            .text_color(t.muted)
+                            .child("Attach reference"),
+                    )
+                    .child(list),
+            );
+        }
+        if !request.attachments.is_empty() {
+            let mut list = div().w_full().flex().flex_col().gap(px(1.));
+            for attachment in &request.attachments {
+                list = list.child(
+                    div()
+                        .text_size(px(crate::theme::TEXT_XS))
+                        .text_color(t.muted)
+                        .child(attachment.name.clone()),
+                );
+            }
+            body = body.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(crate::theme::SPACE_3))
+                    .child(
+                        div()
+                            .text_size(px(crate::theme::TEXT_XS))
+                            .font_weight(crate::theme::WEIGHT_REGULAR)
+                            .text_color(t.muted)
+                            .child("Attachments"),
+                    )
+                    .child(list),
+            );
+        }
         body = body.child(
             div().w_full().flex().child(
                 crate::ui::dock_action("property-delete-request", "Delete request", cx)
@@ -954,6 +1014,7 @@ impl AppView {
                     s.patch_style(&targets, cx, |style| style.references.text = None);
                 }
             },
+            FieldRule::number(Some(limits::TEXT_SIZE_RANGE.0), Some(limits::TEXT_SIZE_RANGE.1)),
             window,
             cx,
         ));
@@ -974,6 +1035,7 @@ impl AppView {
                     s.patch_style(&targets, cx, |style| style.references.text = None);
                 }
             },
+            FieldRule::number(Some(1.), Some(f64::from(limits::MAX_FONT_WEIGHT))),
             window,
             cx,
         ));
@@ -993,6 +1055,7 @@ impl AppView {
                     s.patch_style(&targets, cx, |style| style.references.text = None);
                 }
             },
+            FieldRule::number(Some(0.), None),
             window,
             cx,
         ));
@@ -1010,6 +1073,7 @@ impl AppView {
                     s.patch_style(&targets, cx, |style| style.references.text = None);
                 }
             },
+            FieldRule::number(None, None),
             window,
             cx,
         ));
@@ -1197,6 +1261,7 @@ impl AppView {
                     });
                 }
             },
+            FieldRule::number(None, None),
             window,
             cx,
         ));
@@ -1220,6 +1285,7 @@ impl AppView {
                     });
                 }
             },
+            FieldRule::number(None, None),
             window,
             cx,
         ));
@@ -1232,6 +1298,15 @@ impl AppView {
                 }
             });
             let mut cell = div().flex().items_center().gap(px(crate::theme::SPACE_1)).min_w(px(0.));
+            let minimum = if !width
+                && targets
+                    .first()
+                    .is_some_and(|hit| hit.element.kind == ElementKind::Line)
+            {
+                0.
+            } else {
+                1.
+            };
             cell = cell.child(div().flex_1().min_w(px(0.)).child(self.field_number(
                 if width {
                     "property-width"
@@ -1245,15 +1320,6 @@ impl AppView {
                 {
                     let targets = targets.clone();
                     move |s: &mut AppView, text: &str, cx| {
-                        let minimum = if !width
-                            && targets
-                                .first()
-                                .is_some_and(|hit| hit.element.kind == ElementKind::Line)
-                        {
-                            0.
-                        } else {
-                            1.
-                        };
                         let Some(value) =
                             bounded(text, minimum, f64::from(limits::MAX_VIEWPORT_SIDE))
                         else {
@@ -1274,6 +1340,7 @@ impl AppView {
                         });
                     }
                 },
+                FieldRule::number(Some(minimum), Some(f64::from(limits::MAX_VIEWPORT_SIDE))),
                 window,
                 cx,
             )));
@@ -1325,6 +1392,7 @@ impl AppView {
                     });
                 }
             },
+            FieldRule::number(None, None).normalised(normalize_angle),
             window,
             cx,
         ));
@@ -1396,6 +1464,7 @@ impl AppView {
                                 });
                             }
                         },
+                        FieldRule::optional_number(Some(0.), None),
                         window,
                         cx,
                     ));
@@ -1520,6 +1589,7 @@ impl AppView {
                                 });
                             }
                         },
+                        FieldRule::number(Some(0.), None),
                         window,
                         cx,
                     ));
@@ -1662,6 +1732,7 @@ impl AppView {
                                 });
                             }
                         },
+                        FieldRule::number(Some(1.), Some(f64::from(limits::MAX_GRID_COLUMNS))),
                         window,
                         cx,
                     ));
@@ -1690,6 +1761,7 @@ impl AppView {
                                 });
                             }
                         },
+                        FieldRule::number(Some(0.), None),
                         window,
                         cx,
                     ));
@@ -1738,6 +1810,7 @@ impl AppView {
             uniform,
             "Mixed",
             commit,
+            FieldRule::number(Some(0.), None),
             window,
             cx,
         )));
@@ -1806,6 +1879,7 @@ impl AppView {
                     value,
                     "Mixed",
                     commit,
+                    FieldRule::number(Some(0.), None),
                     window,
                     cx,
                 ));
@@ -1974,6 +2048,7 @@ impl AppView {
                             s.patch_style(&targets, cx, move |style| style.stroke.width = value);
                         }
                     },
+                    FieldRule::number(Some(0.), None),
                     window,
                     cx,
                 )),
@@ -2000,12 +2075,14 @@ impl AppView {
                         s.patch_style(&targets, cx, move |style| style.radius = value);
                     }
                 },
+                FieldRule::number(Some(0.), None),
                 window,
                 cx,
             ));
         }
         let opacity = shared(hits, |e| e.style.opacity);
         let percent = opacity.map(|opacity| (opacity * 100.).round());
+        let shown = self.property_fields.slider_preview.or(percent);
         let slider = self.field_slider(
             "property-opacity-slider",
             percent,
@@ -2030,7 +2107,7 @@ impl AppView {
                     "property-opacity",
                     "O",
                     Some("%"),
-                    percent,
+                    shown,
                     "Mixed",
                     {
                         let targets = targets.clone();
@@ -2044,6 +2121,7 @@ impl AppView {
                             });
                         }
                     },
+                    FieldRule::number(Some(0.), Some(100.)),
                     window,
                     cx,
                 )))
@@ -2051,14 +2129,7 @@ impl AppView {
                     div()
                         .flex_1()
                         .min_w(px(0.))
-                        .child(
-                    Slider::new(&slider)
-                        .horizontal()
-                        .w_full()
-                        .h(px(crate::theme::PROPS_FIELD))
-                        .bg(crate::theme::tokens(cx).border)
-                        .text_color(crate::theme::tokens(cx).accent),
-                ),
+                        .child(slider),
                 ),
         );
         body
@@ -2110,10 +2181,11 @@ impl AppView {
                     .text_color(crate::theme::tokens(cx).muted)
                     .child(name),
             );
-            row = row.child(
-                crate::ui::dock_action("property-replace-picture", "Replace", cx)
-                    .on_click(cx.listener(|s, _, _, cx| s.replace_image(cx))),
-            );
+            row = row.child(self.property_action(
+                crate::ui::dock_action("property-replace-picture", "Replace", cx),
+                |s, cx| s.replace_image(cx),
+                cx,
+            ));
             body = body.child(row);
         }
         if *kind == ElementKind::Embed
@@ -2287,6 +2359,7 @@ impl AppView {
                         });
                     }
                 },
+                FieldRule::number((axis == 2).then_some(0.), None),
                 window,
                 cx,
             ));
@@ -2344,19 +2417,19 @@ impl AppView {
         ));
         if hit.element.url.is_some() {
             let target = hit.clone();
-            body = body.child(div().w_full().flex().child(crate::ui::dock_action(
-                "property-remove-link",
-                "Remove link",
+            body = body.child(div().w_full().flex().child(self.property_action(
+                crate::ui::dock_action("property-remove-link", "Remove link", cx),
+                move |s, cx| {
+                    s.patch_targets(std::slice::from_ref(&target), false, cx, |hit| {
+                        ElementPatch {
+                            id: hit.element.id,
+                            url: Some(None),
+                            ..Default::default()
+                        }
+                    });
+                },
                 cx,
-            ).on_click(cx.listener(move |s, _, _, cx| {
-                s.patch_targets(std::slice::from_ref(&target), false, cx, |hit| {
-                    ElementPatch {
-                        id: hit.element.id,
-                        url: Some(None),
-                        ..Default::default()
-                    }
-                });
-            }))));
+            )));
         }
         body
     }
@@ -2370,6 +2443,7 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
+        let busy = self.properties_busy();
         let pages = self.session.project().pages.clone();
         let selected = pages
             .iter()
@@ -2404,6 +2478,7 @@ impl AppView {
             .flex()
             .flex_col()
             .gap(px(crate::theme::SPACE_3))
+            .when(busy, |column| column.opacity(0.4).cursor_default())
             .child(
                 div()
                     .text_size(px(crate::theme::TEXT_XS))
@@ -2420,7 +2495,8 @@ impl AppView {
                     .border_color(t.border)
                     .bg(t.surface_raised)
                     .text_size(px(crate::theme::TEXT_SM))
-                    .w_full(),
+                    .w_full()
+                    .disabled(busy),
             )
     }
 
@@ -2481,10 +2557,11 @@ impl AppView {
                     .text_color(crate::theme::tokens(cx).muted)
                     .child(format!("Linked · {name}")),
             );
-            row = row.child(
-                crate::ui::dock_action("property-unlink", "Unlink", cx)
-                    .on_click(cx.listener(|s, _, _, cx| s.edit_selection("unlink", cx))),
-            );
+            row = row.child(self.property_action(
+                crate::ui::dock_action("property-unlink", "Unlink", cx),
+                |s, cx| s.edit_selection("unlink", cx),
+                cx,
+            ));
             return Some(row);
         }
         if can_link || make_linkable {
@@ -2493,16 +2570,18 @@ impl AppView {
             } else {
                 "Create linked element".to_owned()
             };
-            row = row.child(
-                crate::ui::dock_action("property-link", &label, cx)
-                    .on_click(cx.listener(|s, _, _, cx| s.edit_selection("link", cx))),
-            );
+            row = row.child(self.property_action(
+                crate::ui::dock_action("property-link", &label, cx),
+                |s, cx| s.edit_selection("link", cx),
+                cx,
+            ));
         }
         if can_unlink {
-            row = row.child(
-                crate::ui::dock_action("property-unlink", "Unlink", cx)
-                    .on_click(cx.listener(|s, _, _, cx| s.edit_selection("unlink", cx))),
-            );
+            row = row.child(self.property_action(
+                crate::ui::dock_action("property-unlink", "Unlink", cx),
+                |s, cx| s.edit_selection("unlink", cx),
+                cx,
+            ));
         }
         Some(row)
     }
@@ -2527,7 +2606,7 @@ impl AppView {
             })
     }
 
-    fn picture_name(&self, id: Uuid) -> String {
+    pub(super) fn picture_name(&self, id: Uuid) -> String {
         if let Some(identity) = self.session.project().imported_identity.as_ref() {
             if let Some(asset) = identity.assets.iter().find(|asset| asset.id == id) {
                 return asset.name.clone();

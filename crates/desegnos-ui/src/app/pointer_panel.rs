@@ -1,84 +1,7 @@
 use super::*;
-use crate::widgets::ChoiceOption;
-use desegnos_core::{PointerSource, PointerTarget};
-use gpui_component::select::{Select, SelectEvent};
+use desegnos_core::PointerTarget;
 
 impl AppView {
-    fn pointer_choices(&self, source: bool) -> Vec<ChoiceOption> {
-        let mut items = vec![];
-        for page in &self.session.project().pages {
-            for size in &page.sizes {
-                let value = if source {
-                    json!(PointerSource::Boundary {
-                        page_id: page.id,
-                        size_id: Some(size.id)
-                    })
-                } else {
-                    json!(PointerTarget::Boundary {
-                        page_id: page.id,
-                        size_id: Some(size.id)
-                    })
-                };
-                items.push(ChoiceOption {
-                    label: format!("{} · {}", page.name, size.label),
-                    value: value.to_string(),
-                });
-                for hit in self
-                    .hits
-                    .iter()
-                    .filter(|h| h.page == page.id && h.size == size.id)
-                {
-                    let label = format!(
-                        "{} · {} / {}",
-                        page.name,
-                        size.label,
-                        hit.element
-                            .name
-                            .clone()
-                            .unwrap_or_else(|| hit.element.kind.label().into())
-                    );
-                    let value = if source {
-                        json!(PointerSource::Element {
-                            page_id: page.id,
-                            element_id: hit.element.id,
-                            size_id: Some(size.id)
-                        })
-                    } else {
-                        json!(PointerTarget::Element {
-                            page_id: page.id,
-                            element_id: hit.element.id,
-                            size_id: Some(size.id)
-                        })
-                    };
-                    items.push(ChoiceOption {
-                        label,
-                        value: value.to_string(),
-                    });
-                }
-            }
-        }
-        if !source {
-            for item in &self.session.project().reference {
-                let label = match &item.kind {
-                    desegnos_core::ReferenceKind::Note { text } => {
-                        text.lines().next().unwrap_or("Note").to_owned()
-                    }
-                    desegnos_core::ReferenceKind::Link { title, .. } => title.clone(),
-                    desegnos_core::ReferenceKind::Image { name, .. } => name.clone(),
-                    desegnos_core::ReferenceKind::Swatch { color } => color.clone(),
-                    desegnos_core::ReferenceKind::Element { element, .. } => element
-                        .name
-                        .clone()
-                        .unwrap_or_else(|| element.kind.label().into()),
-                };
-                items.push(ChoiceOption {
-                    label: format!("Reference / {label}"),
-                    value: json!(PointerTarget::Reference { item_id: item.id }).to_string(),
-                });
-            }
-        }
-        items
-    }
     pub(super) fn pointer_endpoints(
         &mut self,
         mut body: Stateful<Div>,
@@ -87,62 +10,34 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let id = pointer.id;
-        if self.cache.get("pointer-inspected") != Some(&json!(id)) {
-            self.fields.reset_prefix("pointer-from-");
-            self.fields.reset_prefix("pointer-to-");
-            self.cache.insert("pointer-inspected".into(), json!(id));
-        }
-        for (source, label, key, value) in [
-            (
-                true,
-                "From",
-                format!("pointer-from-{id}"),
-                json!(pointer.from),
-            ),
-            (false, "To", format!("pointer-to-{id}"), json!(pointer.to)),
+        let t = crate::theme::tokens(cx);
+        let mut endpoints = div()
+            .flex()
+            .flex_col()
+            .gap(px(crate::theme::SPACE_1))
+            .w_full();
+        for (label, name) in [
+            ("From", self.endpoint_name(&pointer.from)),
+            ("To", self.endpoint_name(&pointer.to)),
         ] {
-            let (state, fresh) = self.fields.labelled_choice(
-                &key,
-                self.pointer_choices(source),
-                &value.to_string(),
-                window,
-                cx,
-            );
-            if fresh {
-                cx.subscribe_in(&state, window, move |s, _, event, _, cx| {
-                    if let SelectEvent::Confirm(Some(value)) = event {
-                        let from = if source {
-                            serde_json::from_str::<PointerSource>(value).ok()
-                        } else {
-                            None
-                        };
-                        let to = if source {
-                            None
-                        } else {
-                            serde_json::from_str::<PointerTarget>(value).ok()
-                        };
-                        if from.is_some() || to.is_some() {
-                            s.execute(
-                                Command::UpdatePointer {
-                                    pointer_id: id,
-                                    from,
-                                    to,
-                                    comment: None,
-                                    kind: None,
-                                },
-                                cx,
-                            );
-                        }
-                    }
-                })
-                .detach();
-            }
-            body = body.child(label).child(
-                Select::new(&state)
-                    .placeholder("Choose a layer or boundary")
-                    .w_full(),
+            endpoints = endpoints.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(crate::theme::SPACE_3))
+                    .min_w(px(0.))
+                    .text_size(px(crate::theme::TEXT_SM))
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(px(34.))
+                            .text_color(t.muted)
+                            .child(label),
+                    )
+                    .child(div().flex_1().min_w(px(0.)).truncate().child(name)),
             );
         }
+        body = body.child(endpoints);
         body = body
             .child(self.fields.surface_input(
                 &format!("pointer-url-{id}"),
