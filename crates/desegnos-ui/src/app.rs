@@ -219,6 +219,10 @@ pub struct AppView {
     layers_reveal_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// The layers selection as of the tree's last frame, so a change can ask for a reveal.
     layers_selection: Option<LayerReveal>,
+    /// The layer row keyboard navigation moves from, as React's focused row does.
+    layers_cursor: Option<Uuid>,
+    /// Focus for the layer rows, so their arrow keys are handled before the editor's.
+    layers_focus: FocusHandle,
     tool: &'static str,
     boundary_kind: &'static str,
     tool_menu: Option<(&'static str, f32)>,
@@ -345,6 +349,10 @@ pub struct AppView {
     paste_count: usize,
     fill_picker: Option<Entity<gpui_component::color_picker::ColorPickerState>>,
     layer_field: Option<(Uuid, Uuid, Uuid)>,
+    /// The layer context menu's own focus, so its keys come before the tree's.
+    layer_menu_focus: FocusHandle,
+    /// What held the keyboard when the layer menu opened, restored when it closes.
+    layer_menu_return: Option<FocusHandle>,
     layer_handles: [FocusHandle; 8],
     reference_handles: [FocusHandle; 4],
     reference_resize: Option<(desegnos_core::ReferenceItem, i8, i8)>,
@@ -384,6 +392,8 @@ impl AppView {
             layers_reveal: None,
             layers_reveal_bounds: Rc::default(),
             layers_selection: None,
+            layers_cursor: None,
+            layers_focus: cx.focus_handle(),
             tool: "select",
             boundary_kind: "page",
             tool_menu: None,
@@ -484,6 +494,8 @@ impl AppView {
             paste_count: 0,
             fill_picker: None,
             layer_field: None,
+            layer_menu_focus: cx.focus_handle(),
+            layer_menu_return: None,
             layer_handles: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             reference_handles: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             reference_resize: None,

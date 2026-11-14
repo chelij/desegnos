@@ -7,26 +7,35 @@ use gpui_component::input::{Input, InputEvent};
 
 const ROW_HEIGHT: f32 = 28.;
 const MENU_WIDTH: f32 = 200.;
-type SectionAdd = Option<(&'static str, fn(&mut AppView, &mut Context<AppView>))>;
+/// The layer context menu's entries, in React's order.
+const LAYER_MENU_ACTIONS: [&str; 11] = [
+    "cut",
+    "copy",
+    "paste",
+    "duplicate",
+    "delete",
+    "group",
+    "ungroup",
+    "forward",
+    "backward",
+    "renameLayer",
+    "selectAll",
+];
+type SectionAdd = Option<(
+    &'static str,
+    &'static str,
+    fn(&mut AppView, &mut Context<AppView>),
+)>;
 
 #[derive(Clone)]
 struct LayerDrag {
     project: Uuid,
     targets: Vec<(Uuid, Uuid, Uuid)>,
-    label: String,
-    position: Point<Pixels>,
 }
 impl Render for LayerDrag {
+    /// React drags layers without a floating image, so the preview draws nothing.
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div().pl(self.position.x).pt(self.position.y).child(
-            div()
-                .px(px(crate::theme::SPACE_3))
-                .py(px(crate::theme::SPACE_2))
-                .rounded(px(crate::theme::RADIUS_SM))
-                .bg(rgb(0x0d99ff))
-                .text_color(rgb(0xffffff))
-                .child(self.label.clone()),
-        )
+        div()
     }
 }
 
@@ -436,7 +445,7 @@ impl AppView {
                     .text_color(t.muted)
                     .child(title.to_owned()),
             );
-        if let Some((id, action)) = add {
+        if let Some((id, label, action)) = add {
             head = head.child(
                 div()
                     .id(id)
@@ -449,6 +458,7 @@ impl AppView {
                     .rounded(px(2.))
                     .cursor_pointer()
                     .hover(move |d| d.bg(t.surface_muted))
+                    .tooltip(crate::ui::tip(label))
                     .child(icon("plus", 12., t.muted))
                     .on_click(cx.listener(move |s, _, _, cx| {
                         action(s, cx);
@@ -468,6 +478,10 @@ impl AppView {
                 .rounded(px(2.))
                 .cursor_pointer()
                 .hover(move |d| d.bg(t.surface_muted))
+                .tooltip(crate::ui::tip(format!(
+                    "{} {title}",
+                    if open { "Collapse" } else { "Expand" }
+                )))
                 .child(if open {
                     icon("chevron-down", 12., t.muted)
                 } else {
@@ -590,6 +604,69 @@ impl AppView {
             cx,
         );
     }
+    /// The layer rows the keyboard can walk in the boundary the selection sits in, in the
+    /// order they are shown, as React's per-boundary tree does.
+    fn layer_rows(&self, cx: &App) -> Option<(Uuid, Uuid, Vec<LayerRow>)> {
+        let (page_id, size_id) = self.boundary?;
+        let project = self.session.project();
+        let page = project.page(page_id).ok()?;
+        let size = page.sizes.iter().find(|size| size.id == size_id)?;
+        let query = self.fields.value("layers-search", cx).trim().to_lowercase();
+        if query.is_empty() && !self.section_open(&format!("boundary:{size_id}")) {
+            return None;
+        }
+        let elements = desegnos_core::resolve_for_size(project, page, size.id);
+        let named = boundary_label(page, size).to_lowercase().contains(&query);
+        let keep = if !query.is_empty() && !named {
+            Some(matching_ids(&elements, &query))
+        } else {
+            None
+        };
+        let rows = flatten_layers(&elements, &self.collapsed_layers, keep.as_ref());
+        Some((page_id, size_id, rows))
+    }
+    /// Walks the focused boundary's rows with the arrows and collapses or expands with the
+    /// sideways arrows, as React's layer tree does.
+    fn layers_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let modifiers = event.keystroke.modifiers;
+        if modifiers.alt
+            || modifiers.control
+            || modifiers.platform
+            || self.cache.contains_key("layer-rename")
+        {
+            return;
+        }
+        let Some((page, size, rows)) = self.layer_rows(cx) else {
+            return;
+        };
+        let current = self
+            .layers_cursor
+            .and_then(|id| rows.iter().position(|row| row.element.id == id));
+        let Some(index) = current else {
+            return;
+        };
+        let row = &rows[index];
+        let last = rows.len().saturating_sub(1);
+        let next = match event.keystroke.key.as_str() {
+            "arrowdown" => (index + 1).min(last),
+            "arrowup" => index.saturating_sub(1),
+            "home" => 0,
+            "end" => last,
+            "arrowright" if !row.element.children.is_empty() && !row.open => {
+                self.collapsed_layers.remove(&row.element.id);
+                index
+            }
+            "arrowleft" if !row.element.children.is_empty() && row.open => {
+                self.collapsed_layers.insert(row.element.id);
+                index
+            }
+            _ => return,
+        };
+        let id = rows[next].element.id;
+        self.layers_cursor = Some(id);
+        self.select_element(page, size, id, modifiers.shift, window, cx);
+        cx.stop_propagation();
+    }
     fn select_element(
         &mut self,
         page: Uuid,
@@ -612,12 +689,12 @@ impl AppView {
             self.additional.clear();
             self.selected_items.clear();
         }
-        // React focuses the layer's page, so Properties and Layers fall back to it when
-        // the layer is deselected or removed.
+        // React focuses the layer row inside the tree, so its arrow keys come before the
+        // editor's shortcuts.
         self.boundary = Some((page, size));
         self.reference = None;
         self.pointer = None;
-        window.focus(&self.focus);
+        window.focus(&self.layers_focus);
         cx.notify();
     }
     fn add_boundary(&mut self, cx: &mut Context<Self>) {
@@ -781,7 +858,7 @@ impl AppView {
         if !self.fields.contains("layers-search") {
             let input = self
                 .fields
-                .state("layers-search", "", FieldMode::Single, window, cx);
+                .state("layers-search", "", FieldMode::SingleClearing, window, cx);
             cx.subscribe_in(&input, window, |_, _, event, _, cx| {
                 if matches!(event, InputEvent::Change) {
                     cx.notify();
@@ -791,7 +868,7 @@ impl AppView {
         }
         let search = self
             .fields
-            .state("layers-search", "", FieldMode::Single, window, cx);
+            .state("layers-search", "", FieldMode::SingleClearing, window, cx);
         if !self.cache.contains_key("layers-search-placeholder") {
             search.update(cx, |input, cx| {
                 input.set_placeholder("Search layers", window, cx)
@@ -830,7 +907,11 @@ impl AppView {
             .gap(px(1.));
         tree = tree.child(self.styles_section(window, cx));
         tree = tree.child(self.views_section(window, cx));
-        tree = tree.child(self.boundary_sections(&query, window, cx));
+        tree = tree.child(
+            self.boundary_sections(&query, window, cx)
+                .track_focus(&self.layers_focus)
+                .on_key_down(cx.listener(Self::layers_key)),
+        );
         tree = tree.child(self.request_section(&query, cx));
         tree = tree.child(self.reference_section(&query, cx));
         tree = tree.child(self.linked_section(&query, cx));
@@ -956,48 +1037,37 @@ impl AppView {
                         .flex()
                         .items_center()
                         .gap_1()
-                        .child(
-                            div()
-                                .w(px(crate::theme::PROPS_FIELD))
-                                .h(px(crate::theme::PROPS_FIELD))
-                                .flex_none()
-                                .rounded(px(crate::theme::RADIUS_SM))
-                                .border_1()
-                                .border_color(crate::theme::tokens(cx).border)
-                                .bg(color(&value)),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .child(self.commit_input(
-                                    &format!("style-value-{id}"),
-                                    "",
-                                    value.clone(),
-                                    window,
-                                    cx,
-                                    move |s, value, cx| {
-                                        s.execute(
-                                            Command::UpdateColourStyle {
-                                                style: ColourStyle {
-                                                    id,
-                                                    name: s
-                                                        .session
-                                                        .project()
-                                                        .styles
-                                                        .colours
-                                                        .iter()
-                                                        .find(|style| style.id == id)
-                                                        .map(|style| style.name.clone())
-                                                        .unwrap_or_default(),
-                                                    value,
-                                                },
-                                            },
-                                            cx,
-                                        );
+                        .child(div().flex_1().min_w_0().child(self.colour_field(
+                            &format!("style-value-{id}"),
+                            &format!("{name} colour"),
+                            Some(value.as_str()),
+                            false,
+                            "#ffffff",
+                            false,
+                            "colour-style",
+                            move |s: &mut AppView, value: Option<String>, cx| {
+                                s.execute(
+                                    Command::UpdateColourStyle {
+                                        style: ColourStyle {
+                                            id,
+                                            name: s
+                                                .session
+                                                .project()
+                                                .styles
+                                                .colours
+                                                .iter()
+                                                .find(|style| style.id == id)
+                                                .map(|style| style.name.clone())
+                                                .unwrap_or_default(),
+                                            value: value.unwrap_or_default(),
+                                        },
                                     },
-                                )),
-                        )
+                                    cx,
+                                );
+                            },
+                            window,
+                            cx,
+                        )))
                         .child(self.row_toggle(
                             format!("delete-colour-{id}"),
                             "close", 13.,
@@ -1045,15 +1115,6 @@ impl AppView {
                         .text_color(t.text)
                         .child(name.clone()),
                 )
-                .child(self.row_toggle(
-                    format!("delete-text-style-{id}"),
-                    "close", 13.,
-                    false,
-                    move |s, cx| {
-                        s.execute(Command::RemoveTextStyle { id }, cx);
-                    },
-                    cx,
-                ))
                 .on_click(cx.listener({
                     let key = format!("text-style-{id}");
                     move |s, _, _, cx| s.toggle_layer_section(&key, cx)
@@ -1061,28 +1122,45 @@ impl AppView {
             body = body.child(head);
             if open_style {
                 let mut details = div().flex().flex_col().gap_1().w_full().pl_2();
-                details = details.child(self.commit_input(
-                    &format!("text-style-name-{id}"),
-                    "",
-                    name,
-                    window,
-                    cx,
-                    move |s, name, cx| {
-                        let Some(mut style) = s
-                            .session
-                            .project()
-                            .styles
-                            .text
-                            .iter()
-                            .find(|style| style.id == id)
-                            .cloned()
-                        else {
-                            return;
-                        };
-                        style.name = name.trim().to_owned();
-                        s.execute(Command::UpdateTextStyle { style }, cx);
-                    },
-                ));
+                details = details.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .w_full()
+                        .child(div().flex_1().min_w_0().child(self.commit_input(
+                            &format!("text-style-name-{id}"),
+                            "",
+                            name,
+                            window,
+                            cx,
+                            move |s, name, cx| {
+                                let Some(mut style) = s
+                                    .session
+                                    .project()
+                                    .styles
+                                    .text
+                                    .iter()
+                                    .find(|style| style.id == id)
+                                    .cloned()
+                                else {
+                                    return;
+                                };
+                                style.name = name.trim().to_owned();
+                                s.execute(Command::UpdateTextStyle { style }, cx);
+                            },
+                        )))
+                        .child(self.row_toggle(
+                            format!("delete-text-style-{id}"),
+                            "close",
+                            13.,
+                            false,
+                            move |s, cx| {
+                                s.execute(Command::RemoveTextStyle { id }, cx);
+                            },
+                            cx,
+                        )),
+                );
                 details = details.child(self.commit_input(
                     &format!("text-style-font-{id}"),
                     "Font family",
@@ -1105,18 +1183,23 @@ impl AppView {
                         s.execute(Command::UpdateTextStyle { style }, cx);
                     },
                 ));
-                for (field, label, value) in [
+                let mut grid = div()
+                    .grid()
+                    .grid_cols(2)
+                    .gap(px(crate::theme::PROPS_ROW))
+                    .w_full();
+                for (field, prefix, value) in [
                     ("size", "S", style.size),
-                    ("weight", "W", style.weight as f64),
+                    ("weight", "W", f64::from(style.weight)),
                     ("line-height", "LH", style.line_height),
                     ("letter-spacing", "LS", style.letter_spacing),
                 ] {
-                    details = details.child(self.commit_input(
+                    grid = grid.child(self.field_number(
                         &format!("text-style-{field}-{id}"),
-                        label,
-                        format!("{value}"),
-                        window,
-                        cx,
+                        prefix,
+                        None,
+                        Some(value),
+                        "",
                         move |s, text, cx| {
                             let Ok(value) = text.trim().parse::<f64>() else {
                                 return;
@@ -1140,29 +1223,30 @@ impl AppView {
                             }
                             s.execute(Command::UpdateTextStyle { style }, cx);
                         },
+                        window,
+                        cx,
                     ));
                 }
-                let italic = !style.italic;
-                details = details.child(self.button(
-                    &format!("text-style-italic-{id}"),
-                    if style.italic { "✓ Italic" } else { "Italic" },
-                    move |s, _, cx| {
-                        let Some(mut style) = s
-                            .session
-                            .project()
-                            .styles
-                            .text
-                            .iter()
-                            .find(|style| style.id == id)
-                            .cloned()
-                        else {
-                            return;
-                        };
-                        style.italic = italic;
-                        s.execute(Command::UpdateTextStyle { style }, cx);
-                    },
-                    cx,
-                ));
+                details = details.child(grid);
+                let italic = style.italic;
+                details = details.child(
+                    crate::ui::check_row(format!("text-style-italic-{id}"), "Italic", italic, cx)
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            let Some(mut style) = s
+                                .session
+                                .project()
+                                .styles
+                                .text
+                                .iter()
+                                .find(|style| style.id == id)
+                                .cloned()
+                            else {
+                                return;
+                            };
+                            style.italic = !italic;
+                            s.execute(Command::UpdateTextStyle { style }, cx);
+                        })),
+                );
                 body = body.child(details);
             }
         }
@@ -1171,7 +1255,8 @@ impl AppView {
             .flex_col()
             .gap(px(1.))
             .w_full()
-            .pt(px(crate::theme::SPACE_2));
+            .border_t_1()
+            .border_color(crate::theme::tokens(cx).border_soft);
         section = section.child(self.layer_section_header("styles", "Styles", None, cx));
         if open {
             section = section.child(body);
@@ -1260,7 +1345,11 @@ impl AppView {
                             .px(px(crate::theme::SPACE_3))
                             .truncate()
                             .text_size(px(crate::theme::TEXT_XS))
+                            .text_color(t.muted)
                             .cursor_pointer()
+                            .tooltip(crate::ui::tip(format!(
+                                "Go to {name} · double-click to rename"
+                            )))
                             .child(icon("canvas", 12., t.muted))
                             .child(name.clone())
                             .on_click(cx.listener(move |s, e: &ClickEvent, _, cx| {
@@ -1289,7 +1378,25 @@ impl AppView {
                         false,
                         move |s, cx| s.execute(Command::RemoveNamedView { view_id: id }, cx),
                         cx,
-                    ));
+                    )
+                    .tooltip(crate::ui::tip("Delete view")))
+                    // React presses the row's jump button, which also opens the menu.
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |s, e: &MouseDownEvent, window, cx| {
+                            let view = s
+                                .session
+                                .project()
+                                .views
+                                .iter()
+                                .find(|view| view.id == id)
+                                .cloned();
+                            if let Some(view) = view {
+                                s.camera = [view.x + LEFT, view.y + TOP, view.zoom];
+                            }
+                            s.open_layer_menu(e, window, cx);
+                        }),
+                    );
             }
             body = body.child(row);
         }
@@ -1302,7 +1409,9 @@ impl AppView {
         section = section.child(self.layer_section_header(
             "views",
             "Views",
-            Some(("layers-add-view", |s, cx| s.save_view("", cx))),
+            Some(("layers-add-view", "Save the current view", |s, cx| {
+                s.save_view("", cx)
+            })),
             cx,
         ));
         if open && has_views {
@@ -1406,7 +1515,7 @@ impl AppView {
                         })),
                 );
             }
-            let mut label = div()
+            let label = div()
                 .id(SharedString::from(format!("boundary-select-{}", size.id)))
                 .flex_1()
                 .min_w(px(0.))
@@ -1422,6 +1531,7 @@ impl AppView {
                 .text_size(px(crate::theme::TEXT_SM))
                 .text_color(theme.text)
                 .cursor_pointer()
+                .tooltip(crate::ui::tip(page.path.clone()))
                 .when(selected, |d| {
                     d.bg(theme.selected).border_color(theme.accent)
                 })
@@ -1441,29 +1551,14 @@ impl AppView {
                     w.focus(&s.focus);
                     cx.notify();
                 }));
-            label = label.on_mouse_down(
-                MouseButton::Right,
-                cx.listener(move |s, e: &MouseDownEvent, _, cx| {
-                    s.flush_properties(cx);
-                    s.selected = None;
-                    s.additional.clear();
-                    s.selected_items.clear();
-                    s.boundary = Some((page_id, size.id));
-                    s.cache.insert(
-                        "layer-menu".into(),
-                        json!({"x": f32::from(e.position.x), "y": f32::from(e.position.y)}),
-                    );
-                    cx.stop_propagation();
-                    cx.notify();
-                }),
-            );
             head = head.child(label).child(self.row_toggle(
                 format!("delete-boundary-{}", size.id),
                 "trash", 13.,
                 false,
                 move |s, cx| s.delete_boundary(page_id, size.id, cx),
                 cx,
-            ));
+            )
+            .tooltip(crate::ui::tip("Delete boundary")));
             let count = elements.len();
             head = head.on_drop(cx.listener(move |s, drag: &LayerDrag, _, cx| {
                 s.drop_layer(
@@ -1472,6 +1567,20 @@ impl AppView {
                     cx,
                 );
             }));
+            // React opens the menu from anywhere on the row, selecting it first.
+            head = head.on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |s, e: &MouseDownEvent, window, cx| {
+                    s.flush_properties(cx);
+                    s.selected = None;
+                    s.additional.clear();
+                    s.selected_items.clear();
+                    s.reference = None;
+                    s.pointer = None;
+                    s.boundary = Some((page_id, size.id));
+                    s.open_layer_menu(e, window, cx);
+                }),
+            );
             if let Some(overlay) = self.reveal_overlay(LayerReveal::Boundary(size.id)) {
                 head = head.relative().child(overlay);
             }
@@ -1515,7 +1624,24 @@ impl AppView {
         let id = row.element.id;
         let label = row.element.label();
         let linked = row.element.link.is_some();
+        let linked_name = desegnos_core::link_location(self.session.project(), id)
+            .filter(|at| at.path.is_empty())
+            .and_then(|at| {
+                self.session
+                    .project()
+                    .linked
+                    .get(&at.definition)
+                    .map(|definition| definition.name.clone())
+            });
+        // React titles the row with the linked group it comes from, then its rename gesture.
         let movable = !fixed.contains(&id);
+        let mut title = label.clone();
+        if let Some(name) = &linked_name {
+            title = format!("{title} · linked as {name}");
+        }
+        if movable {
+            title = format!("{title} · double-click to rename");
+        }
         let target = (page, id, size);
         let picked = self.selected == Some(target) || self.additional.contains(&target);
         let hint = self
@@ -1546,7 +1672,8 @@ impl AppView {
             .gap(px(1.))
             .pr(px(crate::theme::SPACE_2))
             .rounded(px(crate::theme::RADIUS_SM))
-            .overflow_hidden();
+            .overflow_hidden()
+            .tooltip(crate::ui::tip(title));
         if picked {
             line = line
                 .bg(t.selected)
@@ -1569,6 +1696,32 @@ impl AppView {
             }
             None => {}
         }
+        line = line.on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |s, _, window, cx| {
+                if renaming {
+                    return;
+                }
+                s.layers_cursor = Some(id);
+                window.focus(&s.layers_focus);
+                cx.notify();
+            }),
+        );
+        // React opens the menu from anywhere on the row; renaming has no row button to press.
+        line = line.on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |s, e: &MouseDownEvent, window, cx| {
+                if !renaming && s.selected != Some(target) && !s.additional.contains(&target) {
+                    s.selected = Some(target);
+                    s.additional.clear();
+                    s.selected_items.clear();
+                    s.reference = None;
+                    s.pointer = None;
+                    s.boundary = Some((page, size));
+                }
+                s.open_layer_menu(e, window, cx);
+            }),
+        );
         if row.element.kind.holds_children() && !row.element.children.is_empty() {
             let collapsed = !row.open;
             line = line.child(
@@ -1673,24 +1826,7 @@ impl AppView {
                             || e.modifiers().control
                             || e.modifiers().platform;
                         s.select_element(page, size, id, additive, w, cx);
-                    }))
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(move |s, e: &MouseDownEvent, _, cx| {
-                            if s.selected != Some(target) && !s.additional.contains(&target) {
-                                s.selected = Some(target);
-                                s.additional.clear();
-                                s.selected_items.clear();
-                                s.boundary = Some((page, size));
-                            }
-                            s.cache.insert(
-                                "layer-menu".into(),
-                                json!({"x": f32::from(e.position.x), "y": f32::from(e.position.y)}),
-                            );
-                            cx.stop_propagation();
-                            cx.notify();
-                        }),
-                    ),
+                    })),
             );
         }
         if has_behaviour {
@@ -1703,6 +1839,7 @@ impl AppView {
                     .items_center()
                     .justify_center()
                     .text_color(t.annotation)
+                    .tooltip(crate::ui::tip("Has a behaviour"))
                     .child(icon("code", 12., t.annotation)),
             );
         }
@@ -1710,8 +1847,11 @@ impl AppView {
         let visible = row.element.visible;
         let group = SharedString::from(format!("layer-row-{id}"));
         line = line.group(group.clone());
-        let locks = if locked { 1. } else { 0. };
-        let eyes = if visible { 0. } else { 1. };
+        // React reveals the row's controls on hover or while anything inside the row has
+        // focus; the focused row here is the tree's keyboard cursor.
+        let focused = self.layers_cursor == Some(id) && self.layers_focus.is_focused(window);
+        let locks = if locked || focused { 1. } else { 0. };
+        let eyes = if !visible || focused { 1. } else { 0. };
         line = line.child(self.row_toggle(
             format!("layer-lock-{id}"),
             if locked { "lock" } else { "unlock" }, 13.,
@@ -1739,7 +1879,7 @@ impl AppView {
                 );
             },
             cx,
-        ).opacity(locks).group_hover(group.clone(), |d| d.opacity(1.)));
+        ).tooltip(crate::ui::tip(if locked { "Unlock" } else { "Lock" })).opacity(locks).group_hover(group.clone(), |d| d.opacity(1.)));
         line = line.child(self.row_toggle(
             format!("layer-eye-{id}"),
             if visible { "eye" } else { "eye-off" }, 13.,
@@ -1767,7 +1907,7 @@ impl AppView {
                 );
             },
             cx,
-        ).opacity(eyes).group_hover(group.clone(), |d| d.opacity(1.)));
+        ).tooltip(crate::ui::tip(if visible { "Hide" } else { "Show" })).opacity(eyes).group_hover(group.clone(), |d| d.opacity(1.)));
         line = line.child(self.row_toggle(
             format!("layer-delete-{id}"),
             "trash", 13.,
@@ -1787,7 +1927,7 @@ impl AppView {
                 );
             },
             cx,
-        ).opacity(0.).group_hover(group, |d| d.opacity(1.)));
+        ).tooltip(crate::ui::tip("Delete layer")).opacity(if focused { 1. } else { 0. }).group_hover(group, |d| d.opacity(1.)));
         let payload = LayerDrag {
             project: self.session.project().id,
             targets: if picked {
@@ -1798,8 +1938,6 @@ impl AppView {
             } else {
                 vec![target]
             },
-            label: label.clone(),
-            position: Point::default(),
         };
         let can_contain = row.element.kind.holds_children();
         let model = row.clone();
@@ -1810,10 +1948,8 @@ impl AppView {
         if movable {
             line = line
                 .cursor(CursorStyle::OpenHand)
-                .on_drag(payload, |payload: &LayerDrag, position, _, cx| {
-                    let mut payload = payload.clone();
-                    payload.position = position;
-                    cx.new(|_| payload)
+                .on_drag(payload, |payload: &LayerDrag, _, _, cx| {
+                    cx.new(|_| payload.clone())
                 })
                 .on_drag_move::<LayerDrag>(cx.listener(move |s, e: &DragMoveEvent<LayerDrag>, _, cx| {
                     let offset = f32::from(e.event.position.y - e.bounds.top())
@@ -1860,7 +1996,12 @@ impl AppView {
         if requests.is_empty() {
             return div();
         }
-        let mut body = div().flex().flex_col().gap_1().w_full();
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .w_full()
+            .pl(px(crate::theme::SPACE_5));
         for request in requests {
             let id = request.id;
             let picked = self.selected_items.contains(&CanvasItem::Request(id));
@@ -1873,7 +2014,15 @@ impl AppView {
                 .gap(px(1.))
                 .h(px(crate::theme::CONTROL_MD))
                 .min_h(px(crate::theme::CONTROL_MD))
-                .rounded(px(crate::theme::RADIUS_SM));
+                .rounded(px(crate::theme::RADIUS_SM))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |s, e: &MouseDownEvent, window, cx| {
+                        s.flush_properties(cx);
+                        s.select_item(CanvasItem::Request(id), false);
+                        s.open_layer_menu(e, window, cx);
+                    }),
+                );
             if picked {
                 row = row.bg(t.selected);
             }
@@ -1924,7 +2073,8 @@ impl AppView {
                         );
                     },
                     cx,
-                )),
+                )
+                .tooltip(crate::ui::tip("Delete request"))),
             );
         }
         let mut section = div()
@@ -1965,7 +2115,12 @@ impl AppView {
         if items.is_empty() {
             return div();
         }
-        let mut body = div().flex().flex_col().gap_1().w_full();
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .w_full()
+            .pl(px(crate::theme::SPACE_5));
         for item in items {
             let id = item.id;
             let label = reference_label(&item);
@@ -1981,7 +2136,15 @@ impl AppView {
                 .h(px(crate::theme::CONTROL_MD))
                 .min_h(px(crate::theme::CONTROL_MD))
                 .rounded(px(crate::theme::RADIUS_SM))
-                .text_size(px(crate::theme::TEXT_SM));
+                .text_size(px(crate::theme::TEXT_SM))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |s, e: &MouseDownEvent, window, cx| {
+                        s.flush_properties(cx);
+                        s.select_item(CanvasItem::Reference(id), false);
+                        s.open_layer_menu(e, window, cx);
+                    }),
+                );
             if picked {
                 row = row.bg(t.selected);
             }
@@ -2033,7 +2196,8 @@ impl AppView {
                         );
                     },
                     cx,
-                )),
+                )
+                .tooltip(crate::ui::tip("Delete reference item"))),
             );
         }
         let mut section = div()
@@ -2067,7 +2231,12 @@ impl AppView {
         if linked.is_empty() {
             return div();
         }
-        let mut body = div().flex().flex_col().gap_1().w_full();
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .w_full()
+            .pl(px(crate::theme::SPACE_5));
         for definition in linked {
             let id = definition.id;
             let name = definition.name.clone();
@@ -2081,7 +2250,14 @@ impl AppView {
                     .h(px(crate::theme::CONTROL_MD))
                     .min_h(px(crate::theme::CONTROL_MD))
                     .rounded(px(crate::theme::RADIUS_SM))
-                    .text_size(px(crate::theme::TEXT_SM))
+                    .text_size(px(crate::theme::TEXT_XS))
+                    .text_color(t.muted)
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|s, e: &MouseDownEvent, window, cx| {
+                            s.open_layer_menu(e, window, cx)
+                        }),
+                    )
                     .child(
                         div()
                             .id(SharedString::from(format!("linked-row-{id}")))
@@ -2093,6 +2269,7 @@ impl AppView {
                             .gap(px(crate::theme::SPACE_3))
                             .px(px(crate::theme::SPACE_3))
                             .cursor_pointer()
+                            .tooltip(crate::ui::tip(format!("Linked element {name}")))
                             .child(icon("linked-copies", 12., t.muted))
                             .child(div().truncate().child(name))
                             .on_click(cx.listener(move |s, _, _, cx| {
@@ -2108,7 +2285,8 @@ impl AppView {
                             s.execute(Command::RemoveLinkedDefinition { id }, cx);
                         },
                         cx,
-                    )),
+                    )
+                    .tooltip(crate::ui::tip("Delete linked element"))),
             );
         }
         let mut section = div()
@@ -2132,17 +2310,29 @@ impl AppView {
             .project()
             .pointers
             .iter()
-            .map(|pointer| (pointer.id, self.pointer_label(pointer)))
-            .filter(|(_, label)| label.to_lowercase().contains(query))
+            .map(|pointer| {
+                (
+                    pointer.id,
+                    self.pointer_label(pointer),
+                    pointer.is_broken(self.session.project()),
+                )
+            })
+            .filter(|(_, label, _)| label.to_lowercase().contains(query))
             .collect::<Vec<_>>();
         if pointers.is_empty() {
             return div();
         }
-        let mut body = div().flex().flex_col().gap_1().w_full();
-        for (id, label) in pointers {
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .w_full()
+            .pl(px(crate::theme::SPACE_5));
+        for (id, label, broken) in pointers {
             let picked = self.pointer == Some(id)
                 || self.selected_items.contains(&CanvasItem::Pointer(id));
             let t = crate::theme::tokens(cx);
+            let colour = if broken { t.warning } else { t.muted };
             let mut row = div()
                 .id(SharedString::from(format!("pointer-{id}")))
                 .flex()
@@ -2151,7 +2341,16 @@ impl AppView {
                 .h(px(crate::theme::CONTROL_MD))
                 .min_h(px(crate::theme::CONTROL_MD))
                 .rounded(px(crate::theme::RADIUS_SM))
-                .text_size(px(crate::theme::TEXT_SM));
+                .text_size(px(crate::theme::TEXT_XS))
+                .text_color(colour)
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |s, e: &MouseDownEvent, window, cx| {
+                        s.flush_properties(cx);
+                        s.select_item(CanvasItem::Pointer(id), false);
+                        s.open_layer_menu(e, window, cx);
+                    }),
+                );
             if picked {
                 row = row.bg(t.selected);
             }
@@ -2175,7 +2374,8 @@ impl AppView {
                             d.bg(t.selected).border_color(t.accent)
                         })
                         .when(!picked, move |d| d.hover(move |d| d.bg(t.surface_muted)))
-                        .child(icon("arrow-right", 12., t.muted))
+                        .child(icon("arrow-right", 12., colour))
+                        .tooltip(crate::ui::tip(label.clone()))
                         .child(div().truncate().child(label))
                         .on_click(cx.listener(move |s, _, w, cx| {
                             s.flush_properties(cx);
@@ -2203,7 +2403,8 @@ impl AppView {
                         );
                     },
                     cx,
-                )),
+                )
+                .tooltip(crate::ui::tip("Delete pointer"))),
             );
         }
         let mut section = div()
@@ -2239,6 +2440,92 @@ impl AppView {
     fn endpoint_name(&self, endpoint: &impl Endpoint) -> String {
         endpoint.name(self)
     }
+    /// Opens the layers context menu where the pointer pressed, focusing its first entry as
+    /// React's menu does.
+    fn open_layer_menu(
+        &mut self,
+        e: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.cache.contains_key("layer-menu") {
+            self.layer_menu_return = window.focused(cx);
+        }
+        let cursor = LAYER_MENU_ACTIONS
+            .iter()
+            .position(|action| self.menu_action_enabled(action))
+            .unwrap_or_default();
+        self.cache.insert(
+            "layer-menu".into(),
+            json!({
+                "x": f32::from(e.position.x),
+                "y": f32::from(e.position.y),
+                "cursor": cursor,
+            }),
+        );
+        window.focus(&self.layer_menu_focus);
+        cx.stop_propagation();
+        cx.notify();
+    }
+    pub(super) fn close_layer_menu(&mut self, window: &mut Window) {
+        self.cache.remove("layer-menu");
+        if let Some(handle) = self.layer_menu_return.take() {
+            window.focus(&handle);
+        }
+    }
+    /// Walks the layer menu's enabled entries and runs the focused one, as React's menu does.
+    fn layer_menu_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let enabled = LAYER_MENU_ACTIONS
+            .iter()
+            .enumerate()
+            .filter(|(_, action)| self.menu_action_enabled(action))
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>();
+        if enabled.is_empty() {
+            return;
+        }
+        let cursor = self
+            .cache
+            .get("layer-menu")
+            .and_then(|menu| menu["cursor"].as_u64())
+            .unwrap_or_default() as usize;
+        let current = enabled
+            .iter()
+            .position(|&index| index == cursor)
+            .unwrap_or_default();
+        let next = match event.keystroke.key.as_str() {
+            "escape" => {
+                self.close_layer_menu(window);
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+            "enter" => {
+                let action = LAYER_MENU_ACTIONS[enabled[current]].to_owned();
+                self.close_layer_menu(window);
+                self.perform(&action, "", window, cx);
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+            "arrowdown" => (current + 1) % enabled.len(),
+            "arrowup" => (current + enabled.len() - 1) % enabled.len(),
+            "home" => 0,
+            "end" => enabled.len() - 1,
+            _ => return,
+        };
+        let cursor = enabled[next];
+        if let Some(menu) = self.cache.get_mut("layer-menu") {
+            menu["cursor"] = json!(cursor);
+        }
+        cx.stop_propagation();
+        cx.notify();
+    }
     /// The layers context menu, at the pointer, over the whole window so it never clips.
     pub(super) fn render_layer_menu(&self, window: &Window, cx: &Context<Self>) -> Div {
         let Some(menu) = self.cache.get("layer-menu") else {
@@ -2252,6 +2539,7 @@ impl AppView {
         let y = (menu["y"].as_f64().unwrap_or_default() as f32)
             .max(8.)
             .min(f32::from(size.height) - (items * 28. + 16.) - 8.);
+        let cursor = menu["cursor"].as_u64().unwrap_or_default();
         let mut panel = div()
             .absolute()
             .left(px(x))
@@ -2263,20 +2551,10 @@ impl AppView {
             .border_1()
             .border_color(crate::theme::tokens(cx).border)
             .shadow_lg()
+            .track_focus(&self.layer_menu_focus)
+            .on_key_down(cx.listener(Self::layer_menu_key))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
-        for action in [
-            "cut",
-            "copy",
-            "paste",
-            "duplicate",
-            "delete",
-            "group",
-            "ungroup",
-            "forward",
-            "backward",
-            "renameLayer",
-            "selectAll",
-        ] {
+        for (index, action) in LAYER_MENU_ACTIONS.iter().enumerate() {
             let enabled = self.menu_action_enabled(action);
             let (label, shortcut) = Self::action_binding(action).unwrap_or_else(|| (action.to_owned(), String::new()));
             let mut row = div()
@@ -2295,11 +2573,14 @@ impl AppView {
                         .child(shortcut),
                 );
             if enabled {
+                row = row.cursor_pointer();
+                if index as u64 == cursor {
+                    row = row.bg(crate::theme::tokens(cx).selected);
+                }
                 row = row
-                    .cursor_pointer()
                     .hover(move |d| d.bg(crate::theme::tokens(cx).surface_muted))
                     .on_click(cx.listener(move |s, _, w, cx| {
-                        s.cache.remove("layer-menu");
+                        s.close_layer_menu(w);
                         s.perform(action, "", w, cx);
                     }));
             } else {
@@ -2312,8 +2593,8 @@ impl AppView {
             .inset_0()
             .child(div().absolute().inset_0().on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|s, _, _, cx| {
-                    s.cache.remove("layer-menu");
+                cx.listener(|s, _, w, cx| {
+                    s.close_layer_menu(w);
                     cx.notify();
                 }),
             ))
