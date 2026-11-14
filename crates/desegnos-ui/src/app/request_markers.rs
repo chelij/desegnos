@@ -217,13 +217,8 @@ impl AppView {
                 .hover(move |d| d.border_color(t.annotation))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(move |s, _, w, cx| {
-                    if w.modifiers().shift {
-                        s.select_item(CanvasItem::Request(id), true);
-                        cx.notify();
-                    } else {
-                        s.select_item(CanvasItem::Request(id), false);
-                        s.edit_request(id, cx);
-                    }
+                    s.select_item(CanvasItem::Request(id), w.modifiers().shift);
+                    cx.notify();
                 }))
                 .child(
                     div()
