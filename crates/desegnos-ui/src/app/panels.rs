@@ -1006,7 +1006,7 @@ impl AppView {
             "style" => content = self.style_guide_panel(content, window, cx),
             "help" => {
                 let t = crate::theme::tokens(cx);
-                let bindings = self.available_bindings();
+                let bindings = keymap();
                 for group in [
                     "Tools",
                     "Edit",
