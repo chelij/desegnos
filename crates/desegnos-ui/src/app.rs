@@ -51,7 +51,6 @@ struct Hit {
 #[derive(Clone)]
 enum DragItem {
     Boundary(Uuid, desegnos_core::PageSize),
-    BoundaryResize(Uuid, desegnos_core::PageSize),
     Reference(desegnos_core::ReferenceItem),
     RequestArea(Uuid, desegnos_core::RequestArea),
     RequestResize(Uuid, desegnos_core::RequestArea, (i8, i8)),
@@ -1449,29 +1448,6 @@ impl Render for AppView {
                             .bg(color(&p.background)),
                     );
             }
-        }
-        if let Some((page, size)) = self.boundary
-            && let Some(boundary) = self
-                .canvas_project()
-                .page(page)
-                .ok()
-                .and_then(|p| p.size(size))
-        {
-            canvas = canvas.child(
-                div()
-                    .absolute()
-                    .left(px(
-                        (x - LEFT + (boundary.x + boundary.width as f64) * z - 4.) as f32,
-                    ))
-                    .top(px(
-                        (y - TOP + (boundary.y + boundary.height as f64) * z - 4.) as f32,
-                    ))
-                    .w(px(8.))
-                    .h(px(8.))
-                    .bg(chrome_color(0xffffff, cx))
-                    .border_1()
-                    .border_color(rgb(0x0d99ff)),
-            );
         }
         for (image, rect) in self.visible_tiles(width, height, window) {
             canvas = canvas.child(

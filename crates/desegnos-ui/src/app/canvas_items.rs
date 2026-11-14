@@ -89,24 +89,6 @@ impl AppView {
         }
         let x = (f64::from(e.position.x) - self.camera[0]) / self.camera[2];
         let y = (f64::from(e.position.y) - self.camera[1]) / self.camera[2];
-        if self.tool == "select"
-            && let Some((page, size_id)) = self.boundary
-            && let Some(size) = self
-                .session
-                .project()
-                .page(page)
-                .ok()
-                .and_then(|p| p.size(size_id))
-                .cloned()
-        {
-            let edge = 8. / self.camera[2];
-            if (x - size.x - size.width as f64).abs() < edge
-                && (y - size.y - size.height as f64).abs() < edge
-            {
-                self.begin_item_drag(e, DragItem::BoundaryResize(page, size));
-                return true;
-            }
-        }
         if matches!(self.tool, "boundary" | "note" | "request") {
             return false;
         }
