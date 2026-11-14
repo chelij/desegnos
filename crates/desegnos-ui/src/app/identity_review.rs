@@ -110,7 +110,7 @@ impl AppView {
             content = content.child(self.review_choice(
                 format!("review-page-{path}"),
                 page["title"].as_str().unwrap_or(path),
-                false,
+                true,
                 cx,
             ));
         }
@@ -137,7 +137,7 @@ impl AppView {
             let logos=source["files"].as_array().cloned().unwrap_or_default().iter().filter_map(|f|f["asset"]["id"].as_str()).filter(|id|enabled(&format!("review-logo-{id}"),candidate["logoAssetIds"].as_array().is_some_and(|ids|ids.contains(&json!(id))))).map(str::to_owned).collect::<Vec<_>>();
             let photos=source["photos"].as_array().cloned().unwrap_or_default().iter().filter_map(|p|p["id"].as_str()).filter(|id|enabled(&format!("review-photo-{id}"),true)).map(str::to_owned).collect::<Vec<_>>();
             let items=candidate["content"].as_array().cloned().unwrap_or_default().iter().enumerate().filter(|(i,_)|enabled(&format!("review-item-{i}"),true)).map(|(i,_)|i).collect::<Vec<_>>();
-            let pages=source["pages"].as_array().cloned().unwrap_or_default().iter().filter_map(|p|p["path"].as_str()).filter(|path|enabled(&format!("review-page-{path}"),false)).map(str::to_owned).collect::<Vec<_>>();
+            let pages=source["pages"].as_array().cloned().unwrap_or_default().iter().filter_map(|p|p["path"].as_str()).filter(|path|enabled(&format!("review-page-{path}"),true)).map(str::to_owned).collect::<Vec<_>>();
             let attach=enabled("review-attach-pages",true);
             s.invoke("import_context",json!({"revision":s.session.project().revision,"identityAnalysisId":analysis["jobId"],"identityFindingIndices":findings,"identityAssetIds":logos,"identityPhotoIds":photos,"identityItemIndices":items,"identityPagePaths":pages,"attachMatchingPages":attach}),cx);
         },cx))
