@@ -5,6 +5,59 @@ use gpui_component::input::{Input, InputEvent};
 const REQUEST_EDITOR_WIDTH: f64 = 280.;
 const REQUEST_EDITOR_HEIGHT: f64 = 84.;
 
+/// Reads chosen files into validated request attachments, as React's reader does.
+pub(super) fn read_attachments(
+    paths: Vec<std::path::PathBuf>,
+) -> anyhow::Result<Vec<desegnos_core::RequestAttachment>> {
+    use std::io::Read;
+    let mut attachments = vec![];
+    for path in paths.into_iter().take(32) {
+        let mut bytes = vec![];
+        std::fs::File::open(&path)?
+            .take(desegnos_core::limits::MAX_REQUEST_FILE_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        anyhow::ensure!(
+            bytes.len() <= desegnos_core::limits::MAX_REQUEST_FILE_BYTES,
+            "That attachment is too large."
+        );
+        let name = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .chars()
+            .take(120)
+            .collect::<String>();
+        let id = Uuid::new_v4().simple().to_string()[..12].to_owned();
+        let attachment = if let Ok(format) = image::guess_format(&bytes) {
+            desegnos_core::RequestAttachment {
+                id,
+                name,
+                kind: desegnos_core::AttachmentKind::Image,
+                data_uri: Some(Arc::from(desegnos_core::limits::image_data_uri(
+                    format.to_mime_type(),
+                    &bytes,
+                ))),
+                text: None,
+                url: None,
+            }
+        } else {
+            desegnos_core::RequestAttachment {
+                id,
+                name,
+                kind: desegnos_core::AttachmentKind::Text,
+                data_uri: None,
+                text: Some(String::from_utf8(bytes)?),
+                url: None,
+            }
+        };
+        attachment
+            .validate()
+            .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+        attachments.push(attachment);
+    }
+    Ok(attachments)
+}
+
 impl AppView {
     fn attach_files(&mut self, cx: &mut Context<Self>) {
         let project = self.session.project().id;
@@ -20,55 +73,7 @@ impl AppView {
             };
             let result = cx
                 .background_executor()
-                .spawn(async move {
-                    use std::io::Read;
-                    let mut attachments = vec![];
-                    for path in paths.into_iter().take(32) {
-                        let mut bytes = vec![];
-                        std::fs::File::open(&path)?
-                            .take(desegnos_core::limits::MAX_REQUEST_FILE_BYTES as u64 + 1)
-                            .read_to_end(&mut bytes)?;
-                        anyhow::ensure!(
-                            bytes.len() <= desegnos_core::limits::MAX_REQUEST_FILE_BYTES,
-                            "That attachment is too large."
-                        );
-                        let name = path
-                            .file_name()
-                            .unwrap_or_default()
-                            .to_string_lossy()
-                            .chars()
-                            .take(120)
-                            .collect::<String>();
-                        let id = Uuid::new_v4().simple().to_string()[..12].to_owned();
-                        let attachment = if let Ok(format) = image::guess_format(&bytes) {
-                            desegnos_core::RequestAttachment {
-                                id,
-                                name,
-                                kind: desegnos_core::AttachmentKind::Image,
-                                data_uri: Some(Arc::from(desegnos_core::limits::image_data_uri(
-                                    format.to_mime_type(),
-                                    &bytes,
-                                ))),
-                                text: None,
-                                url: None,
-                            }
-                        } else {
-                            desegnos_core::RequestAttachment {
-                                id,
-                                name,
-                                kind: desegnos_core::AttachmentKind::Text,
-                                data_uri: None,
-                                text: Some(String::from_utf8(bytes)?),
-                                url: None,
-                            }
-                        };
-                        attachment
-                            .validate()
-                            .map_err(|e| anyhow::anyhow!(e.to_string()))?;
-                        attachments.push(attachment);
-                    }
-                    Ok::<_, anyhow::Error>(attachments)
-                })
+                .spawn(async move { read_attachments(paths) })
                 .await;
             let _ = app.update(cx, |s, cx| {
                 if s.session.project().id != project {

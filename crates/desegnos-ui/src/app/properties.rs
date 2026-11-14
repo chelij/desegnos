@@ -159,7 +159,7 @@ fn request_area_label(area: Option<&desegnos_core::RequestArea>) -> &'static str
 }
 
 /// The element's own label, with a box reading as a rectangle.
-fn kind_label(element: &Element) -> String {
+pub(super) fn kind_label(element: &Element) -> String {
     match &element.kind {
         ElementKind::Box => "Rectangle".into(),
         ElementKind::Input { input_type } => format!("{} input", input_type_label(input_type)),
@@ -868,15 +868,9 @@ impl AppView {
             if let Some(note) = self.behaviour_note(&source, cx) {
                 body = body.child(self.property_section("props-behaviour", "Behaviour", note, cx));
             }
-            let element = hit.element.id;
-            let text = self
-                .element_request(element)
-                .map(|request| request.text)
-                .unwrap_or_default();
-            body = body.child(self.request_box(
+            body = body.child(self.element_request_area(
                 "property-request",
-                &text,
-                move |s, text, cx| s.set_element_request(element, text, cx),
+                &hit.element,
                 window,
                 cx,
             ));

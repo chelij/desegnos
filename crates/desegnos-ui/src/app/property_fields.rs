@@ -41,6 +41,8 @@ pub(super) struct PropertyFields {
     pub(super) inputs: BTreeMap<String, PropertyInput>,
     pub(super) pickers: BTreeMap<String, Entity<gpui_component::color_picker::ColorPickerState>>,
     pub(super) images: BTreeMap<Uuid, Option<Arc<Image>>>,
+    /// Decoded thumbnails for request attachment chips, by attachment id.
+    pub(super) attachment_images: BTreeMap<String, Option<Arc<Image>>>,
     pub(super) images_loading: usize,
     pub(super) sliders: BTreeMap<String, Entity<gpui_component::slider::SliderState>>,
 }
@@ -51,6 +53,7 @@ impl PropertyFields {
         self.pickers.clear();
         self.sliders.clear();
         self.images.clear();
+        self.attachment_images.clear();
     }
 }
 
