@@ -166,31 +166,6 @@ impl AppView {
                 .next()
                 .filter(|s| !s.is_empty())
                 .unwrap_or("Request");
-            if selected && request.area.is_some() {
-                root = root.child(
-                    div()
-                        .absolute()
-                        .left(px((x - LEFT + rect.x * z) as f32))
-                        .top(px((y - TOP + rect.y * z) as f32))
-                        .w(px((rect.width * z) as f32))
-                        .h(px((rect.height * z) as f32))
-                        .border_1()
-                        .border_color(rgb(0x0d99ff)),
-                );
-                for (hx, hy) in [(0., 0.), (1., 0.), (0., 1.), (1., 1.)] {
-                    root = root.child(
-                        div()
-                            .absolute()
-                            .left(px((x - LEFT + (rect.x + rect.width * hx) * z - 3.) as f32))
-                            .top(px((y - TOP + (rect.y + rect.height * hy) * z - 3.) as f32))
-                            .w(px(6.))
-                            .h(px(6.))
-                            .bg(rgb(0xffffff))
-                            .border_1()
-                            .border_color(rgb(0x0d99ff)),
-                    );
-                }
-            }
             let marker = div()
                 .id(SharedString::from(format!("request-marker-{id}")))
                 .absolute()
