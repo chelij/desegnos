@@ -22,6 +22,12 @@ impl AppView {
     ) -> Div {
         let mut root = root;
         root = root.child(self.render_notices(cx));
+        if self.pending_recovery.is_some() {
+            root = root.child(self.recovery_banner(cx));
+        }
+        if self.save_conflict.is_some() {
+            root = root.child(self.save_conflict_banner(cx));
+        }
         if let Some(panel) = self.panel {
             root = root.child(self.render_panel(panel, window, cx));
         }
@@ -58,66 +64,72 @@ impl AppView {
             match modal {
                 Modal::Save => {
                     title = "Save project".into();
+                    // React's untitled-save form prints the picked file, else the default project
+                    // location, else a prompt (`src/dock/properties.tsx`).
+                    let location = self
+                        .cache
+                        .get("save-path")
+                        .and_then(Value::as_str)
+                        .or_else(|| {
+                            self.cache
+                                .get("get_project_location")
+                                .and_then(|l| l["path"].as_str())
+                        })
+                        .unwrap_or("Choose a location…")
+                        .to_owned();
                     body = body
                         .child(self.fields.input(
                             "save-name",
-                            "Name",
+                            "Project name",
                             self.session.project().name.clone(),
                             FieldMode::Single,
                             window,
                             cx,
                         ))
-                        .child(self.button(
-                            "choose-save-location",
-                            "Choose location…",
-                            |s, _, cx| {
-                                let name = s.fields.value("save-name", cx);
-                                s.invoke("pick_project_save_path", json!({"name":name}), cx);
-                            },
-                            cx,
-                        ));
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(crate::theme::SPACE_3))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(t.muted)
+                                        .child("Location"),
+                                )
+                                .child(div().text_sm().text_color(t.muted).child(location))
+                                .child(self.button(
+                                    "choose-save-location",
+                                    "Choose location…",
+                                    |s, _, cx| {
+                                        s.cache.remove("save-error");
+                                        let name = s.fields.value("save-name", cx);
+                                        s.invoke(
+                                            "pick_project_save_path",
+                                            json!({"name":name}),
+                                            cx,
+                                        );
+                                    },
+                                    cx,
+                                )),
+                        );
+                    // React's untitled-save form keeps a failed pick or save in the dialog
+                    // (`src/dock/properties.tsx`), not in the shell's error notice.
+                    if let Some(error) = self.cache.get("save-error").and_then(Value::as_str) {
+                        body = body
+                            .child(div().text_sm().text_color(t.muted).child(error.to_owned()));
+                    }
+                    // React's submit reads "Saving…" while a save it started is in flight.
+                    let saving = self
+                        .pending
+                        .iter()
+                        .any(|p| p.command == "save_untitled_project");
                     actions = actions.child(self.button(
                         "save-named",
-                        "Save",
+                        if saving { "Saving…" } else { "Save project" },
                         |s, _, cx| s.save_named(cx),
                         cx,
                     ));
-                }
-                Modal::SaveConflict(conflict) => {
-                    title = "Save conflict".into();
-                    body = body.child(
-                        conflict["message"]
-                            .as_str()
-                            .unwrap_or("Choose how to save.")
-                            .to_owned(),
-                    );
-                    let token = conflict["token"].clone();
-                    actions = actions.child(self.button(
-                        "save-conflict-copy",
-                        "Save as copy",
-                        move |s, _, cx| {
-                            s.invoke(
-                                "resolve_save_conflict",
-                                json!({"token":token,"choice":"copy"}),
-                                cx,
-                            )
-                        },
-                        cx,
-                    ));
-                    if conflict["canReplace"] == true {
-                        let token = conflict["token"].clone();
-                        actions = actions.child(crate::ui::button(
-                            "save-conflict-replace",
-                            "Replace it",
-                            cx,
-                        ).on_click(cx.listener(move |s, _, _, cx| {
-                            s.invoke(
-                                "resolve_save_conflict",
-                                json!({"token":token,"choice":"replace"}),
-                                cx,
-                            )
-                        })));
-                    }
                 }
                 Modal::Quit => {
                     let updating = self.cache.contains_key("update-version");
@@ -141,12 +153,13 @@ impl AppView {
                             "Downloading update…".to_owned()
                         });
                     } else {
-                        title = if updating {
-                            "Install update and restart?".into()
+                        let action = if updating {
+                            "Install and restart Desegnos"
                         } else {
-                            "Close Desegnos?".into()
+                            "Close Desegnos"
                         };
-                        body = body.child("Your open projects can be saved or kept for recovery.");
+                        title = format!("{action}?");
+                        body = body.child(self.quit_message(action));
                         actions = actions
                             .child(self.button(
                                 "save-all-close",
@@ -187,12 +200,22 @@ impl AppView {
                     ));
                 }
                 Modal::CloseProject(id) => {
+                    let name = self.workspace["openProjects"]
+                        .as_array()
+                        .and_then(|tabs| {
+                            tabs.iter()
+                                .find(|tab| tab["id"].as_str() == Some(id.as_str()))
+                                .and_then(|tab| tab["name"].as_str())
+                        })
+                        .unwrap_or("Untitled")
+                        .to_owned();
                     let save_id = id.clone();
-                    title = "Save changes before closing?".into();
+                    title = "Save your changes?".into();
+                    body = body.child(format!("Save “{name}” before you close this project?"));
                     actions = actions
                         .child(self.button(
                             "save-close-project",
-                            "Save and close",
+                            "Save",
                             move |s, _, cx| {
                                 s.cache.insert("close-after-save".into(), json!(save_id));
                                 if s.session.project().id.to_string() == save_id {
@@ -306,6 +329,58 @@ impl AppView {
         }
         root
     }
+    /// React's `confirmExit` message before closing or restarting
+    /// (`src/session/useWindowClose.ts`).
+    fn quit_message(&self, action: &str) -> String {
+        let generation = self.cache.get("generation").cloned().unwrap_or_default();
+        let identity = self
+            .cache
+            .get("identity-analysis")
+            .cloned()
+            .unwrap_or_default();
+        let analyzing = identity["status"] == "analyzing";
+        let generating = generation["status"] == "generating" || analyzing;
+        let plan = if analyzing {
+            identity["authentication"].as_str().or_else(|| {
+                self.cache
+                    .get("ai")
+                    .and_then(|ai| ai["authentication"].as_str())
+            }) == Some("chatgpt")
+        } else {
+            generation["authentication"] == "chatgpt"
+        };
+        let leaving = if action == "Close Desegnos" {
+            "Closing"
+        } else {
+            "Restarting"
+        };
+        let dirty = self.workspace["anyDirty"] == true || self.workspace["dirty"] == true;
+        let mut message = String::new();
+        if self
+            .cache
+            .get("identity-unavailable")
+            .is_some_and(|unavailable| unavailable.as_bool() == Some(true))
+        {
+            message.push_str(&format!(
+                "Identity analysis status could not be checked. {leaving} may interrupt submitted work, which may still use your plan or credits. "
+            ));
+        }
+        if generating {
+            let charge = if plan {
+                "submitted work may still use your ChatGPT plan or credits"
+            } else {
+                "OpenAI may still charge for submitted work"
+            };
+            message.push_str(&format!(
+                "Generation is still running. {leaving} may interrupt the request, and {charge}. Its outcome will be shown as uncertain when you return. "
+            ));
+        }
+        if dirty {
+            message.push_str("There are changes that have not been saved to their files. ");
+        }
+        message.push_str(&format!("{action}?"));
+        message
+    }
     fn error_action(&self) -> Option<NoticeAction> {
         let (message, kind) = self.error_kind.as_ref()?;
         if self.error.as_deref() != Some(message.as_str()) {
@@ -364,15 +439,19 @@ impl AppView {
             });
         }
         if let Some(failure) = &self.crash_failure {
+            let copied = self
+                .cache
+                .get("crash-link-copied")
+                .is_some_and(|value| value.as_bool() == Some(true));
             notices.push(Notice {
                 id: u64::MAX - 2,
                 variant: NoticeVariant::Warning,
                 title: Some("Couldn't open your browser".into()),
                 message: failure.url.clone(),
                 action: Some(NoticeAction {
-                    label: "Copy link".into(),
-                    kind: NoticeActionKind::CopyLink(failure.url.clone()),
-                    disabled: false,
+                    label: if copied { "Copied".into() } else { "Copy link".into() },
+                    kind: NoticeActionKind::CopyCrashLink(failure.url.clone()),
+                    disabled: copied,
                 }),
                 secondary: None,
                 undo: false,
@@ -553,6 +632,10 @@ impl AppView {
                 self.cache.insert("copy-link".into(), json!(true));
                 self.invoke("copy_text", json!({"text":url}), cx);
             }
+            NoticeActionKind::CopyCrashLink(url) => {
+                self.cache.insert("crash-link".into(), json!(true));
+                self.invoke("copy_text", json!({"text":url}), cx);
+            }
             NoticeActionKind::ReportCrash => {
                 self.invoke("open_crash_report", json!({}), cx);
             }
@@ -670,6 +753,11 @@ impl AppView {
                     })),
             );
         }
+        // React sets `title` on the copy so text cut by the ellipsis can still be read.
+        let tip_text = match &notice.title {
+            Some(title) if !title.is_empty() => format!("{title} · {}", notice.message),
+            _ => notice.message.clone(),
+        };
         let mut copy = div()
             .flex_1()
             .min_w(px(0.))
@@ -678,7 +766,8 @@ impl AppView {
             .gap(px(crate::theme::SPACE_4))
             .px(px(crate::theme::SPACE_3))
             .overflow_hidden()
-            .whitespace_nowrap();
+            .whitespace_nowrap()
+            .tooltip(crate::ui::tip(tip_text));
         if let Some(title) = &notice.title {
             copy = copy.child(
                 div()
@@ -881,6 +970,286 @@ impl AppView {
             );
         }
         stack
+    }
+    /// React's recovery banner (`workspace-banner` over `RecoveryChoice`): it appears when
+    /// opening a project returns `pendingRecovery` and offers the unsaved work or the saved file.
+    fn recovery_banner(&self, cx: &Context<Self>) -> AnyElement {
+        let t = crate::theme::tokens(cx);
+        let Some((project_id, path)) = self.pending_recovery.clone() else {
+            return div().into_any_element();
+        };
+        let busy = self.native_busy || !self.pending.is_empty();
+        let mut actions = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(crate::theme::SPACE_2));
+        if self.recovery_confirm {
+            actions = actions
+                .child(
+                    div()
+                        .text_size(px(crate::theme::TEXT_XS))
+                        .child("Discard recovered changes?"),
+                )
+                .child(
+                    recovery_button(
+                        "recovery-discard",
+                        "Discard recovered changes",
+                        RecoveryTone::Danger,
+                        busy,
+                        cx,
+                    )
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        if s.native_busy || !s.pending.is_empty() {
+                            return;
+                        }
+                        s.recovery_confirm = false;
+                        s.invoke(
+                            "open_project",
+                            json!({"folder":false,"path":path,"discardRecovery":true}),
+                            cx,
+                        );
+                    })),
+                )
+                .child(
+                    recovery_button("recovery-cancel", "Cancel", RecoveryTone::Plain, busy, cx)
+                        .on_click(cx.listener(|s, _, _, cx| {
+                            if s.native_busy || !s.pending.is_empty() {
+                                return;
+                            }
+                            s.recovery_confirm = false;
+                            cx.notify();
+                        })),
+                );
+        } else {
+            actions = actions
+                .child(
+                    recovery_button(
+                        "recovery-recover",
+                        "Recover",
+                        RecoveryTone::Primary,
+                        busy,
+                        cx,
+                    )
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        if s.native_busy || !s.pending.is_empty() {
+                            return;
+                        }
+                        s.invoke("recover_project", json!({"projectId":project_id}), cx)
+                    })),
+                )
+                .child(
+                    recovery_button(
+                        "recovery-open-saved",
+                        "Open saved version",
+                        RecoveryTone::Plain,
+                        busy,
+                        cx,
+                    )
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        if s.native_busy || !s.pending.is_empty() {
+                            return;
+                        }
+                        s.recovery_confirm = true;
+                        cx.notify();
+                    })),
+                );
+        }
+        let dismiss =
+            ui::close_button("recovery-dismiss", cx).on_click(cx.listener(|s, _, _, cx| {
+                s.pending_recovery = None;
+                s.recovery_confirm = false;
+                cx.notify();
+            }));
+        let row = div()
+            .relative()
+            .flex()
+            .items_center()
+            .gap(px(crate::theme::SPACE_4))
+            .min_w(px(0.))
+            .py(px(crate::theme::SPACE_2))
+            .pl(px(crate::theme::SPACE_4))
+            .pr(px(34.))
+            .rounded(px(crate::theme::RADIUS_LG))
+            .border_1()
+            .border_color(t.notice_warning_border)
+            .bg(t.warning_tint)
+            .text_color(t.warning)
+            .child(
+                div()
+                    .min_w(px(0.))
+                    .truncate()
+                    .text_size(px(crate::theme::TEXT_XS))
+                    .font_weight(crate::theme::WEIGHT_SEMIBOLD)
+                    .line_height(px(18.))
+                    .child("Unsaved changes from an earlier session"),
+            )
+            .child(div().flex_1())
+            .child(actions)
+            .child(
+                div()
+                    .absolute()
+                    .top(px(crate::theme::SPACE_1))
+                    .right(px(crate::theme::SPACE_1))
+                    .child(dismiss),
+            );
+        let close =
+            ui::close_button("close-recovery-banner", cx).on_click(cx.listener(|s, _, _, cx| {
+                s.pending_recovery = None;
+                s.recovery_confirm = false;
+                cx.notify();
+            }));
+        div()
+            .id("recovery-banner")
+            .absolute()
+            .top(px(TOP as f32))
+            .left_0()
+            .w_full()
+            .flex()
+            .flex_col()
+            .border_b_1()
+            .border_color(t.border)
+            .bg(t.surface_raised)
+            .child(
+                div()
+                    .h(px(36.))
+                    .min_h(px(36.))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(crate::theme::SPACE_4))
+                    .px(px(crate::theme::SPACE_4))
+                    .border_b_1()
+                    .border_color(t.border_soft)
+                    .bg(t.surface_header)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .truncate()
+                            .text_size(px(crate::theme::TEXT_MD))
+                            .font_weight(crate::theme::WEIGHT_SEMIBOLD)
+                            .child("Unsaved changes"),
+                    )
+                    .child(close),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .px(px(crate::theme::SPACE_5))
+                    .py(px(crate::theme::SPACE_4))
+                    .child(row),
+            )
+            .into_any_element()
+    }
+    /// React's save conflict (`src/SaveConflict.tsx`): a warning notice in the banner place with
+    /// no header, whose sentence names the file rather than repeating the backend's message.
+    fn save_conflict_banner(&self, cx: &Context<Self>) -> AnyElement {
+        let t = crate::theme::tokens(cx);
+        let Some(conflict) = self.save_conflict.clone() else {
+            return div().into_any_element();
+        };
+        let file = conflict["fileName"].as_str().unwrap_or_default();
+        let sentence = match conflict["kind"].as_str() {
+            Some("changed") => format!("“{file}” changed on disk."),
+            Some("differentProject") => format!("“{file}” belongs to another project."),
+            _ => "This file cannot be replaced.".to_owned(),
+        };
+        let mut actions = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(crate::theme::SPACE_3))
+            .ml_auto()
+            .whitespace_nowrap();
+        let token = conflict["token"].clone();
+        actions = actions.child(
+            notice_button("save-conflict-copy".into(), "Save as copy", true, cx).on_click(
+                cx.listener(move |s, _, _, cx| {
+                    s.save_conflict = None;
+                    s.invoke(
+                        "resolve_save_conflict",
+                        json!({"token":token,"choice":"copy"}),
+                        cx,
+                    )
+                }),
+            ),
+        );
+        if conflict["canReplace"] == true {
+            let token = conflict["token"].clone();
+            actions = actions.child(
+                notice_button("save-conflict-replace".into(), "Replace it", false, cx).on_click(
+                    cx.listener(move |s, _, _, cx| {
+                        s.save_conflict = None;
+                        s.invoke(
+                            "resolve_save_conflict",
+                            json!({"token":token,"choice":"replace"}),
+                            cx,
+                        )
+                    }),
+                ),
+            );
+        }
+        let token = conflict["token"].clone();
+        actions = actions.child(
+            ui::close_button("save-conflict-dismiss", cx).on_click(cx.listener(
+                move |s, _, _, cx| {
+                    s.save_conflict = None;
+                    s.invoke(
+                        "resolve_save_conflict",
+                        json!({"token":token,"choice":"cancel"}),
+                        cx,
+                    )
+                },
+            )),
+        );
+        // `.notice.floating-bar`: the bar's own raised surface and border win over the warning
+        // tint, leaving the sentence in body text with the notice's buttons inside it.
+        let row = div()
+            .flex()
+            .items_center()
+            .gap(px(1.))
+            .min_w(px(0.))
+            .min_h(px(crate::theme::CONTROL_MD + crate::theme::SPACE_1 * 2. + 2.))
+            .my(px(crate::theme::SPACE_3))
+            .mx(px(crate::theme::SPACE_5))
+            .p(px(crate::theme::SPACE_1))
+            .border_1()
+            .border_color(t.border)
+            .rounded(px(crate::theme::RADIUS_XL))
+            .bg(t.surface_raised)
+            .shadow(t.shadow_2())
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .truncate()
+                    .px(px(crate::theme::SPACE_3))
+                    .text_size(px(crate::theme::TEXT_SM))
+                    .text_color(t.text)
+                    .child(sentence),
+            )
+            .child(actions);
+        div()
+            .id("save-conflict-banner")
+            .absolute()
+            .top(px(TOP as f32))
+            .left_0()
+            .w_full()
+            .flex()
+            .flex_col()
+            .border_b_1()
+            .border_color(t.border)
+            .bg(t.surface_raised)
+            .child(
+                div()
+                    .px(px(crate::theme::SPACE_5))
+                    .py(px(crate::theme::SPACE_4))
+                    .child(row),
+            )
+            .into_any_element()
     }
     fn render_panel(
         &mut self,
@@ -1117,6 +1486,8 @@ impl AppView {
                             move |s, _, cx| {
                                 s.flush_properties(cx);
                                 s.cache.insert("update-version".into(), json!(version));
+                                s.cache.remove("identity-unavailable");
+                                s.invoke("get_identity_analysis", json!({}), cx);
                                 s.modal = Some(Modal::Quit);
                                 cx.notify();
                             },
@@ -1312,5 +1683,56 @@ fn notice_button(
             .bg(t.surface_raised)
             .text_color(t.text)
             .hover(move |d| d.bg(t.surface_muted))
+    }
+}
+
+#[derive(Clone, Copy)]
+enum RecoveryTone {
+    Plain,
+    Primary,
+    Danger,
+}
+
+/// `.recovery-choice button`: 24px high on the warning tint, primary filled and danger in red.
+fn recovery_button(
+    id: &'static str,
+    label: &str,
+    tone: RecoveryTone,
+    disabled: bool,
+    cx: &Context<AppView>,
+) -> Stateful<Div> {
+    let t = crate::theme::tokens(cx);
+    let button = div()
+        .id(id)
+        .h(px(crate::theme::CONTROL_SM))
+        .min_h(px(crate::theme::CONTROL_SM))
+        .flex()
+        .items_center()
+        .justify_center()
+        .px(px(crate::theme::SPACE_3))
+        .rounded(px(crate::theme::RADIUS_SM))
+        .border_1()
+        .border_color(t.notice_warning_border)
+        .bg(rgba(0x00000000))
+        .text_color(t.warning)
+        .text_size(px(crate::theme::TEXT_XS))
+        .font_weight(crate::theme::WEIGHT_SEMIBOLD)
+        .whitespace_nowrap()
+        .child(label.to_owned());
+    let button = match tone {
+        RecoveryTone::Primary => button
+            .bg(t.warning)
+            .text_color(t.warning_tint)
+            .border_color(t.warning)
+            .hover(move |d| d.opacity(0.92)),
+        RecoveryTone::Danger => button
+            .text_color(t.danger)
+            .hover(move |d| d.bg(t.danger_tint).border_color(t.danger)),
+        RecoveryTone::Plain => button.hover(move |d| d.bg(t.warning_tint)),
+    };
+    if disabled {
+        crate::ui::disabled(button)
+    } else {
+        button.cursor_pointer()
     }
 }
