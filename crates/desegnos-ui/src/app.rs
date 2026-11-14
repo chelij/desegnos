@@ -239,6 +239,8 @@ pub struct AppView {
     pointer_start: Option<desegnos_core::PointerSource>,
     drag: Option<Drag>,
     focus: FocusHandle,
+    /// The Home page's keyboard focus handles, by control, so Tab keeps its place.
+    start_focus: BTreeMap<String, FocusHandle>,
     web: Option<wry::WebView>,
     import_web: Option<wry::WebView>,
     import_html: Option<String>,
@@ -377,6 +379,7 @@ impl AppView {
             pointer_start: None,
             drag: None,
             focus: cx.focus_handle(),
+            start_focus: BTreeMap::new(),
             web: None,
             import_web: None,
             import_html: None,

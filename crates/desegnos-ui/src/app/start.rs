@@ -63,7 +63,32 @@ fn edited_ago(edited_at_ms: u64) -> String {
     }
 }
 
+/// Enter and Space activate a focused control, as a native button does.
+fn pressed(event: &KeyDownEvent) -> bool {
+    matches!(event.keystroke.key.as_str(), "enter" | "space" | " ")
+}
+
 impl AppView {
+    /// The focus handle for one Home control, reused across frames so Tab keeps its place.
+    fn start_handle(&mut self, key: &str, cx: &mut Context<Self>) -> FocusHandle {
+        if let Some(handle) = self.start_focus.get(key) {
+            return handle.clone();
+        }
+        let handle = cx.focus_handle().tab_stop(true);
+        self.start_focus.insert(key.to_owned(), handle.clone());
+        handle
+    }
+
+    fn toggle_start_preferences(&mut self, cx: &mut Context<Self>) {
+        let open = self
+            .cache
+            .get("start-preferences")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        self.cache.insert("start-preferences".into(), json!(!open));
+        cx.notify();
+    }
+
     fn start_busy(&self) -> bool {
         self.native_busy || !self.pending.is_empty() || !self.native_queue.is_empty()
     }
@@ -115,6 +140,7 @@ impl AppView {
         &self,
         kind: CanvasTemplate,
         group: SharedString,
+        focused: bool,
         cx: &Context<Self>,
     ) -> Div {
         let t = theme::tokens(cx);
@@ -165,22 +191,25 @@ impl AppView {
                     .path(preview_asset(kind))
                     .w_full()
                     .h_full()
-                    .text_color(t.muted)
+                    .text_color(if focused { t.text } else { t.muted })
                     .group_hover(group, move |d| d.text_color(t.text)),
             )
     }
 
     fn start_tile(
-        &self,
+        &mut self,
         template: CanvasTemplate,
         label: &'static str,
-        tile_width: f32,
-        preview_height: f32,
+        tile: (f32, f32),
         busy: bool,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
+        let (tile_width, preview_height) = tile;
         let t = theme::tokens(cx);
         let group = SharedString::from(format!("start-tile-{label}"));
+        let handle = self.start_handle(&format!("start-tile-{label}"), cx);
+        let focused = !busy && handle.is_focused(window);
         let tile = div()
             .id(SharedString::from(format!("start-tile-{label}")))
             .group(group.clone())
@@ -194,13 +223,16 @@ impl AppView {
             .border_color(t.border)
             .bg(t.surface_raised)
             .cursor_pointer()
+            .when(focused, move |d| {
+                d.border_2().border_color(t.focus)
+            })
             .hover(move |d| d.border_color(t.accent).shadow(t.shadow_2()))
             .active(move |d| d.border_color(t.accent_strong))
             .child(
                 div()
                     .w_full()
                     .h(px(preview_height))
-                    .child(self.start_preview(template, group, cx)),
+                    .child(self.start_preview(template, group, focused, cx)),
             )
             .child(
                 div()
@@ -219,7 +251,17 @@ impl AppView {
                     .child(label),
             )
             .on_click(cx.listener(move |s, _, _, cx| s.new_project(template, cx)));
-        if busy { ui::disabled(tile) } else { tile }
+        if busy {
+            ui::disabled(tile)
+        } else {
+            tile.track_focus(&handle)
+                .on_key_down(cx.listener(move |s, event: &KeyDownEvent, _, cx| {
+                    if pressed(event) {
+                        cx.stop_propagation();
+                        s.new_project(template, cx);
+                    }
+                }))
+        }
     }
 
     pub(super) fn render_home(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
@@ -305,6 +347,8 @@ impl AppView {
             ("start-new", "plus", "New", "new"),
             ("start-open", "folder", "Open", "open"),
         ] {
+            let handle = self.start_handle(id, cx);
+            let focused = !busy && handle.is_focused(window);
             let row = div()
                 .id(id)
                 .h(px(36.))
@@ -321,19 +365,35 @@ impl AppView {
                 .font_weight(theme::WEIGHT_MEDIUM)
                 .text_color(t.text)
                 .cursor_pointer()
+                .when(focused, move |d| {
+                    d.border_2().border_color(t.focus)
+                })
                 .hover(move |d| d.bg(t.surface_muted))
                 .active(move |d| d.bg(t.surface_sunken))
                 .child(icon(icon_name, 16., t.muted))
                 .child(label);
-            let row = if busy { ui::disabled(row) } else { row };
             nav = nav.child(if busy {
-                row
+                ui::disabled(row)
             } else if action == "new" {
-                row.on_click(cx.listener(|s, _, _, cx| {
-                    s.new_project(CanvasTemplate::Blank, cx)
-                }))
+                row.track_focus(&handle)
+                    .on_key_down(cx.listener(|s, event: &KeyDownEvent, _, cx| {
+                        if pressed(event) {
+                            cx.stop_propagation();
+                            s.new_project(CanvasTemplate::Blank, cx);
+                        }
+                    }))
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        s.new_project(CanvasTemplate::Blank, cx)
+                    }))
             } else {
-                row.on_click(cx.listener(|s, _, w, cx| s.open(w, cx)))
+                row.track_focus(&handle)
+                    .on_key_down(cx.listener(|s, event: &KeyDownEvent, window, cx| {
+                        if pressed(event) {
+                            cx.stop_propagation();
+                            s.open(window, cx);
+                        }
+                    }))
+                    .on_click(cx.listener(|s, _, w, cx| s.open(w, cx)))
             });
         }
         rail = rail.child(nav);
@@ -359,6 +419,8 @@ impl AppView {
         } else {
             icon("chevron-right", 14., t.muted)
         };
+        let preferences_handle = self.start_handle("start-preferences", cx);
+        let preferences_focused = preferences_handle.is_focused(window);
         preferences = preferences.child(
             div()
                 .id("start-preferences")
@@ -373,22 +435,26 @@ impl AppView {
                 .text_size(px(theme::TEXT_SM))
                 .font_weight(theme::WEIGHT_MEDIUM)
                 .cursor_pointer()
+                .track_focus(&preferences_handle)
+                .when(preferences_focused, move |d| {
+                    d.border_2().border_color(t.focus)
+                })
                 .hover(move |d| d.bg(t.surface_muted))
                 .child(icon("properties", 16., t.muted))
                 .child("Preferences")
                 .child(div().flex_1())
                 .child(chevron)
-                .on_click(cx.listener(|s, _, _, cx| {
-                    let open = s
-                        .cache
-                        .get("start-preferences")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
-                    s.cache.insert("start-preferences".into(), json!(!open));
-                    cx.notify();
-                })),
+                .on_key_down(cx.listener(|s, event: &KeyDownEvent, _, cx| {
+                    if pressed(event) {
+                        cx.stop_propagation();
+                        s.toggle_start_preferences(cx);
+                    }
+                }))
+                .on_click(cx.listener(|s, _, _, cx| s.toggle_start_preferences(cx))),
         );
         if preferences_open {
+            let launch_handle = self.start_handle("start-show-launch", cx);
+            let launch_focused = launch_handle.is_focused(window);
             let check = div()
                 .w(px(14.))
                 .h(px(14.))
@@ -396,6 +462,9 @@ impl AppView {
                 .rounded(px(theme::RADIUS_XS))
                 .border_1()
                 .border_color(if show_start { t.focus } else { t.border })
+                .when(launch_focused, move |d| {
+                    d.border_2().border_color(t.focus)
+                })
                 .bg(if show_start { t.accent } else { t.surface_raised })
                 .flex()
                 .items_center()
@@ -417,8 +486,19 @@ impl AppView {
                     .text_size(px(theme::TEXT_SM))
                     .text_color(t.muted)
                     .cursor_pointer()
+                    .track_focus(&launch_handle)
                     .child(check.mt(px(1.)))
                     .child("Show start page on launch")
+                    .on_key_down(cx.listener(|s, event: &KeyDownEvent, _, cx| {
+                        if matches!(event.keystroke.key.as_str(), "space" | " ") {
+                            cx.stop_propagation();
+                            let value = s
+                                .cache
+                                .get("get_app_settings")
+                                .is_none_or(|settings| settings["showStartPage"] != false);
+                            s.invoke("set_show_start_page", json!({"value":!value}), cx);
+                        }
+                    }))
                     .on_click(cx.listener(move |s, _, _, cx| {
                         s.invoke("set_show_start_page", json!({"value":!show_start}), cx)
                     })),
@@ -457,41 +537,41 @@ impl AppView {
                             .child(self.start_tile(
                                 CanvasTemplate::Blank,
                                 "Blank canvas",
-                                tile_width,
-                                preview_height,
+                                (tile_width, preview_height),
                                 busy,
+                                window,
                                 cx,
                             ))
                             .child(self.start_tile(
                                 CanvasTemplate::Website,
                                 "Website",
-                                tile_width,
-                                preview_height,
+                                (tile_width, preview_height),
                                 busy,
+                                window,
                                 cx,
                             ))
                             .child(self.start_tile(
                                 CanvasTemplate::AppScreen,
                                 "App screen",
-                                tile_width,
-                                preview_height,
+                                (tile_width, preview_height),
                                 busy,
+                                window,
                                 cx,
                             ))
                             .child(self.start_tile(
                                 CanvasTemplate::SlideDeck,
                                 "Slide deck",
-                                tile_width,
-                                preview_height,
+                                (tile_width, preview_height),
                                 busy,
+                                window,
                                 cx,
                             ))
                             .child(self.start_tile(
                                 CanvasTemplate::SocialImage,
                                 "Social image",
-                                tile_width,
-                                preview_height,
+                                (tile_width, preview_height),
                                 busy,
+                                window,
                                 cx,
                             )),
                     ),
@@ -674,6 +754,16 @@ impl AppView {
                 let pin_colour = if pinned { t.accent_ink } else { t.muted };
                 let pin_id = SharedString::from(format!("recent-pin-{path}"));
                 let forget_id = SharedString::from(format!("recent-forget-{path}"));
+                let open_focus = self.start_handle(&format!("recent-open-{path}"), cx);
+                let pin_focus = self.start_handle(&format!("recent-pin-{path}"), cx);
+                let forget_focus = self.start_handle(&format!("recent-forget-{path}"), cx);
+                let open_focused = open_focus.is_focused(window);
+                let pin_focused = pin_focus.is_focused(window);
+                let forget_focused = forget_focus.is_focused(window);
+                let row_focused = open_focused || pin_focused || forget_focused;
+                let key_open_path = path.clone();
+                let key_pin_path = path.clone();
+                let key_forget_path = path.clone();
                 table = table.child(
                     div()
                         .id(SharedString::from(format!("recent-{path}")))
@@ -684,6 +774,7 @@ impl AppView {
                         .px(px(theme::SPACE_4))
                         .border_b_1()
                         .border_color(t.border_soft)
+                        .when(row_focused, move |d| d.bg(t.surface_muted))
                         .hover(move |d| d.bg(t.surface_muted))
                         .child(
                             div()
@@ -702,7 +793,23 @@ impl AppView {
                                     theme::WEIGHT_MEDIUM
                                 })
                                 .truncate()
+                                .track_focus(&open_focus)
+                                .when(open_focused, move |d| {
+                                    d.border_2().border_color(t.focus)
+                                })
                                 .child(name)
+                                .on_key_down(cx.listener(
+                                    move |s, event: &KeyDownEvent, _, cx| {
+                                        if pressed(event) {
+                                            cx.stop_propagation();
+                                            s.invoke(
+                                                "open_recent_project",
+                                                json!({"path":key_open_path}),
+                                                cx,
+                                            );
+                                        }
+                                    },
+                                ))
                                 .on_click(cx.listener(move |s, _, _, cx| {
                                     s.invoke(
                                         "open_recent_project",
@@ -740,6 +847,22 @@ impl AppView {
                                 .child(
                                     ui::icon_action(pin_id, "pin", 14., pin_colour, cx)
                                         .tooltip(ui::tip(if pinned { "Unpin" } else { "Pin" }))
+                                        .track_focus(&pin_focus)
+                                        .when(pin_focused, move |d| {
+                                            d.border_2().border_color(t.focus)
+                                        })
+                                        .on_key_down(cx.listener(
+                                            move |s, event: &KeyDownEvent, _, cx| {
+                                                if pressed(event) {
+                                                    cx.stop_propagation();
+                                                    s.invoke(
+                                                        "set_recent_project_pin",
+                                                        json!({"path":key_pin_path,"pinned":!pinned}),
+                                                        cx,
+                                                    );
+                                                }
+                                            },
+                                        ))
                                         .on_click(cx.listener(move |s, _, _, cx| {
                                             s.invoke(
                                                 "set_recent_project_pin",
@@ -757,8 +880,25 @@ impl AppView {
                                         cx,
                                     )
                                     .opacity(0.)
+                                    .when(row_focused, |d| d.opacity(1.))
                                     .group_hover(group, |d| d.opacity(1.))
                                     .tooltip(ui::tip("Remove from recent projects"))
+                                    .track_focus(&forget_focus)
+                                    .when(forget_focused, move |d| {
+                                        d.border_2().border_color(t.focus)
+                                    })
+                                    .on_key_down(cx.listener(
+                                        move |s, event: &KeyDownEvent, _, cx| {
+                                            if pressed(event) {
+                                                cx.stop_propagation();
+                                                s.invoke(
+                                                    "forget_recent_project",
+                                                    json!({"path":key_forget_path}),
+                                                    cx,
+                                                );
+                                            }
+                                        },
+                                    ))
                                     .on_click(cx.listener(move |s, _, _, cx| {
                                         s.invoke(
                                             "forget_recent_project",
