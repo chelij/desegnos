@@ -292,6 +292,8 @@ pub struct AppView {
     job_started: BTreeMap<Uuid, Instant>,
     preview_url: Option<String>,
     preview_wait: Option<Instant>,
+    /// The open preview timed out, so its page stays hidden under a Retry button.
+    preview_failed: bool,
     /// The page the open preview rendered and the project revision it was generated from,
     /// so the bar can say when the project has moved past it and regenerate it.
     preview_page: Option<Uuid>,
@@ -423,6 +425,7 @@ impl AppView {
             job_started: BTreeMap::new(),
             preview_url: None,
             preview_wait: None,
+            preview_failed: false,
             preview_page: None,
             preview_revision: None,
             import_images: BTreeMap::new(),
@@ -534,6 +537,7 @@ impl AppView {
             return;
         }
         self.preview_epoch += 1;
+        self.preview_failed = false;
         let p = self.session.project();
         let page = self
             .boundary
@@ -573,6 +577,7 @@ impl AppView {
         self.flush_properties(cx);
         self.preview_epoch += 1;
         self.preview_wait = None;
+        self.preview_failed = false;
         self.web = None;
         self.preview_url = None;
         let p = self.session.project();
@@ -598,6 +603,7 @@ impl AppView {
         // A later prepare_export reply belongs to the dismissed request and must not reopen it.
         self.preview_epoch += 1;
         self.preview_wait = None;
+        self.preview_failed = false;
         self.native_queue
             .retain(|(name, args, _)| !(name == "prepare_export" && args["preview"] == true));
         self.cache.remove("playing-preview");
@@ -1711,7 +1717,10 @@ impl Render for AppView {
         if self.preview_open() {
             let t = crate::theme::tokens(cx);
             let (left, top, right, bottom) = self.preview_overlay(window);
-            let loading = self.web.is_none() || self.preview_wait.is_some();
+            // The frame only shows once the page reports ready, as React hides its iframe
+            // until then and offers Retry if that never happens.
+            let failed = self.preview_failed;
+            let loading = !failed && (self.web.is_none() || self.preview_wait.is_some());
             let mut content = div().relative().flex_1().min_h(px(0.));
             if loading {
                 content = content.child(
@@ -1724,6 +1733,22 @@ impl Render for AppView {
                         .text_size(px(crate::theme::TEXT_SM))
                         .text_color(t.muted)
                         .child("Loading…"),
+                );
+            }
+            if failed {
+                content = content.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(self.button(
+                            "retry-preview",
+                            "Retry",
+                            |s, _, cx| s.refresh_preview(cx),
+                            cx,
+                        )),
                 );
             }
             let mut bar = div()
