@@ -265,8 +265,9 @@ pub struct AppView {
     pending_recovery: Option<(String, String)>,
     /// The recovery banner's "Discard recovered changes?" step.
     recovery_confirm: bool,
-    /// The start page's "Discard recovered changes?" step for one recovery row.
-    start_discard: Option<String>,
+    /// The start page's "Discard recovered changes?" step: the recovery rows it would
+    /// discard, one for a row's own confirmation or all of them for the bulk action.
+    start_discard: Option<Vec<String>>,
     palette_active: Option<String>,
     recent_commands: Vec<String>,
     preview_epoch: u64,
