@@ -1751,7 +1751,7 @@ impl Render for AppView {
                     .child(content),
             );
         }
-        root = root.child(self.render_header(cx));
+        root = root.child(self.render_header(window, cx));
         if !self.panels_hidden {
             root = root.child(self.render_tool_strip(window, cx));
             if let Some(menu) = self.render_tool_menu(cx) {

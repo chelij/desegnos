@@ -172,8 +172,10 @@ impl AppView {
     }
 
     /// The single 44px app bar from `src/AppBar.tsx`.
-    pub(super) fn render_header(&self, cx: &Context<Self>) -> Div {
+    pub(super) fn render_header(&self, window: &Window, cx: &Context<Self>) -> Div {
         let t = theme::tokens(cx);
+        // `@media (max-width: 1100px)` in `src/shell.css`: the labelled actions square up.
+        let compact = f32::from(window.viewport_size().width) <= 1100.;
         let on_start = self.home || self.workspace["project"].is_null();
         let project_open = self.workspace["project"].is_object();
         let open_projects = self.workspace["openProjects"]
@@ -354,7 +356,7 @@ impl AppView {
         }
         let ai_connected = self.ai_connected();
         if project_open {
-            let import = ui::labeled_icon("bar-import", "folder", "Import", cx);
+            let import = ui::labeled_icon("bar-import", "folder", "Import", compact, cx);
             let import = if self.panel == Some("import") {
                 ui::active(import, cx)
             } else {
@@ -407,6 +409,7 @@ impl AppView {
                 "bar-play",
                 if playing { "stop" } else { "play" },
                 if playing { "Stop" } else { "Play" },
+                compact,
                 cx,
             )
             .tooltip(ui::tip(format!(
@@ -423,7 +426,7 @@ impl AppView {
                 .child(play.on_click(cx.listener(|s, _, w, cx| s.toggle_play(w, cx))));
         }
         if !on_start && project_open && self.preview_available() {
-            let preview = ui::labeled_icon("bar-preview", "monitor", "Preview", cx)
+            let preview = ui::labeled_icon("bar-preview", "monitor", "Preview", compact, cx)
                 .tooltip(ui::tip(format!(
                     "Preview export · {}",
                     super::actions::shortcut_label("preview")
@@ -437,7 +440,7 @@ impl AppView {
                 .child(preview.on_click(cx.listener(|s, _, w, cx| s.preview(w, cx))));
         }
         if !on_start && project_open {
-            let export = ui::labeled_icon("bar-export", "download", "Export", cx)
+            let export = ui::labeled_icon("bar-export", "download", "Export", compact, cx)
                 .tooltip(ui::tip(format!(
                     "Export · {}",
                     super::actions::shortcut_label("export")
