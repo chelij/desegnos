@@ -9,6 +9,8 @@ use std::collections::BTreeMap;
 #[derive(Clone, Copy)]
 pub enum FieldMode {
     Single,
+    /// Single line whose Escape key clears the text instead of propagating.
+    SingleClearing,
     Multiline,
     Password,
 }
@@ -139,6 +141,7 @@ impl Fields {
                     let input = match mode {
                         FieldMode::Multiline => input.multi_line(true),
                         FieldMode::Password => input.masked(true),
+                        FieldMode::SingleClearing => input.clean_on_escape(),
                         FieldMode::Single => input,
                     };
                     input.default_value(value)
