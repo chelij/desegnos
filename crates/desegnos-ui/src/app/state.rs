@@ -338,6 +338,10 @@ impl AppView {
                     if error["kind"] == "aiSettings" {
                         self.panel = Some("ai");
                     }
+                    if name == "get_identity_analysis" {
+                        self.cache
+                            .insert("identity-unavailable".into(), json!(true));
+                    }
                     cx.notify();
                 }
             }
@@ -773,6 +777,9 @@ impl AppView {
             "analyze_identity" | "get_identity_analysis" | "cancel_identity_analysis"
         ) {
             self.cache.insert("identity-analysis".into(), value.clone());
+            if name == "get_identity_analysis" {
+                self.cache.remove("identity-unavailable");
+            }
         }
         if name == "import_website_pages" {
             self.import_web = None;

@@ -470,6 +470,8 @@ impl AppView {
                     if !app.allow_close
                         && (app.workspace["anyDirty"].as_bool().unwrap_or(false) || app.working())
                     {
+                        app.cache.remove("identity-unavailable");
+                        app.invoke("get_identity_analysis", json!({}), cx);
                         app.modal = Some(Modal::Quit);
                         cx.notify();
                         return false;
