@@ -66,21 +66,25 @@ pub fn button(id: impl Into<SharedString>, label: impl Into<SharedString>, cx: &
 }
 
 /// A bordered button carrying an icon before its label.
+///
+/// `compact` drops the label and squares the control, the app bar's
+/// `@media (max-width: 1100px)` rule from `src/shell.css`.
 pub fn labeled_icon(
     id: impl Into<SharedString>,
     name: &str,
     label: impl Into<SharedString>,
+    compact: bool,
     cx: &App,
 ) -> Stateful<Div> {
     let t = tokens(cx);
-    hoverable(control(id, cx), cx)
-        .px(px(SPACE_3))
-        .child(icon(name, ICON_MD, t.text))
-        .child(
-            div()
-                .font_weight(WEIGHT_MEDIUM)
-                .child(label.into()),
-        )
+    let button = hoverable(control(id, cx), cx).child(icon(name, ICON_MD, t.text));
+    if compact {
+        button.w(px(CONTROL_MD)).flex_none().px(px(0.))
+    } else {
+        button
+            .px(px(SPACE_3))
+            .child(div().font_weight(WEIGHT_MEDIUM).child(label.into()))
+    }
 }
 
 /// The square `/button.icon-button` control.

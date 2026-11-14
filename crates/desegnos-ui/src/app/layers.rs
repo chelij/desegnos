@@ -813,6 +813,7 @@ impl AppView {
                         "layers-add-boundary",
                         "plus",
                         format!("Add {}", prefix.to_lowercase()),
+                        false,
                         cx,
                     )
                     .on_click(cx.listener(|s, _, _, cx| s.add_boundary(cx))),
