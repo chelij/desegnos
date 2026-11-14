@@ -245,7 +245,7 @@ impl AppView {
                 .child(self.scope_name(&original_scope));
         } else {
             content = content
-                .child(self.fields.input(
+                .child(self.fields.surface_input(
                     "rule-input-topic",
                     if exception { "Rule" } else { "Topic" },
                     topic,
@@ -256,7 +256,7 @@ impl AppView {
                 .child("Applies to")
                 .child(Select::new(&state).w_full());
         }
-        content = content.child(self.fields.input(
+        content = content.child(self.fields.surface_input(
             "rule-input-value",
             if exception { "Reason" } else { "Value" },
             value,

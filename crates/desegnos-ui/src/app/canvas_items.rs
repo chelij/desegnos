@@ -397,7 +397,7 @@ impl AppView {
         let id = item.id;
         if let ReferenceKind::Note { text } = &item.kind {
             body = body
-                .child(self.fields.input(
+                .child(self.fields.surface_input(
                     &format!("reference-{id}"),
                     "Note",
                     text.clone(),
@@ -431,7 +431,7 @@ impl AppView {
             ("width", "Width", item.rect.width),
             ("height", "Height", item.rect.height),
         ] {
-            body = body.child(self.fields.input(
+            body = body.child(self.fields.surface_input(
                 &format!("reference-{id}-{field}"),
                 label,
                 value.to_string(),
@@ -449,7 +449,7 @@ impl AppView {
             _ => vec![],
         };
         for (field, label, value) in &editable {
-            body = body.child(self.fields.input(
+            body = body.child(self.fields.surface_input(
                 &format!("reference-{id}-{field}"),
                 label,
                 value.clone(),
@@ -529,7 +529,7 @@ impl AppView {
         let id = pointer.id;
         body = self.pointer_endpoints(body, &pointer, window, cx);
         body = body
-            .child(self.fields.input(
+            .child(self.fields.surface_input(
                 &format!("pointer-comment-{id}"),
                 "Comment",
                 pointer.comment,

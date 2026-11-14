@@ -402,7 +402,7 @@ impl AppView {
                 "Project request".into()
             })
             .child(
-                self.fields.input(
+                self.fields.surface_input(
                     "request-text",
                     "Request",
                     self.cache
@@ -437,7 +437,7 @@ impl AppView {
                 |s, _, cx| s.attach_files(cx),
                 cx,
             ))
-            .child(self.fields.input(
+            .child(self.fields.surface_input(
                 "request-link",
                 "Context link",
                 "",
