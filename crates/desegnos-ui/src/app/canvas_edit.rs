@@ -19,6 +19,7 @@ impl AppView {
             d.modifiers.alt
                 && d.resize.is_none()
                 && !d.pan
+                && !d.origins.is_empty()
                 && matches!(d.item, None | Some(DragItem::Reference(_)))
                 && d.dx.abs() + d.dy.abs() > 2.
         });
@@ -128,7 +129,7 @@ impl AppView {
             && e.click_count == 2
             && let Some(hit) = self.hits.iter().rev().find(|h| {
                 h.editable
-                    && h.element.kind == ElementKind::Text
+                    && super::properties::is_text_kind(&h.element.kind)
                     && wx >= h.rect.x
                     && wx <= h.rect.x + h.rect.width
                     && wy >= h.rect.y
@@ -149,22 +150,9 @@ impl AppView {
             None
         } else {
             self.selection_bounds().and_then(|rect| {
-                let edge = 7. / self.camera[2];
-                let horizontal = if (wx - rect.x).abs() < edge {
-                    -1
-                } else if (wx - rect.x - rect.width).abs() < edge {
-                    1
-                } else {
-                    0
-                };
-                let vertical = if (wy - rect.y).abs() < edge {
-                    -1
-                } else if (wy - rect.y - rect.height).abs() < edge {
-                    1
-                } else {
-                    0
-                };
-                (horizontal != 0 && vertical != 0).then_some((horizontal, vertical))
+                let corner = layer_handle_at(rect, (wx, wy), 7. / self.camera[2]);
+                let elements = !self.selection().is_empty();
+                corner.filter(|handle| layer_handle_shown(*handle, elements))
             })
         };
         if resize.is_none() && self.item_tool(e, window, cx) {
@@ -189,7 +177,7 @@ impl AppView {
                         && wy <= h.rect.y + h.rect.height
                 })
                 .map(|h| (h.page, h.element.id, h.size));
-            if e.modifiers.shift {
+            if e.modifiers.shift || e.modifiers.control || e.modifiers.platform {
                 if let Some(target) = target {
                     if self.selected == Some(target) || self.additional.contains(&target) {
                         // A click removes it; dragging retains the selection for axis locking.
@@ -235,7 +223,6 @@ impl AppView {
             origins,
             copies,
             references: self.selected_references(),
-            reference_copies: self.reference_copies(),
             toggle,
             toggle_item: None,
             resize,
@@ -325,14 +312,122 @@ impl AppView {
         ((dx, dy), guides)
     }
 
-    fn gesture_commands(&self, drag: &Drag) -> Vec<Command> {
+    /// React's drop retargets a dragged layer to the boundary under the pointer, moving it to
+    /// that page and linked size and measuring it from that boundary's own origin.
+    fn dragged_moves(&self, drag: &Drag) -> Vec<desegnos_core::ElementMove> {
+        let [offset_x, offset_y, zoom] = drag.camera;
+        let point = (
+            (f64::from(drag.start.x) - offset_x + drag.dx) / zoom,
+            (f64::from(drag.start.y) - offset_y + drag.dy) / zoom,
+        );
+        let target = self.boundary_at(point.0, point.1);
+        let ((dx, dy), _) = self.drag_translation(drag);
+        let mut moves = Vec::with_capacity(drag.origins.len());
+        for hit in &drag.origins {
+            // A top-level layer dropped clear of every boundary becomes a reference note.
+            if target.is_none() && hit.parent.is_none() {
+                continue;
+            }
+            let page_changed = target.as_ref().is_some_and(|(page, _)| *page != hit.page);
+            let page_id = target.as_ref().map_or(hit.page, |(page, _)| *page);
+            let size_id = if page_changed {
+                None
+            } else {
+                Some(target.as_ref().map_or(hit.size, |(_, size)| size.id))
+            };
+            let page = self.session.project().page(page_id).ok();
+            // A layer dropped on another boundary takes the destination page's base
+            // boundary, even when the pointer landed on one of its linked sizes.
+            let boundary = if page_changed {
+                page.and_then(|page| page.sizes.first())
+            } else {
+                size_id.and_then(|size_id| page.and_then(|page| page.size(size_id)))
+            };
+            let Some(boundary) = boundary else {
+                continue;
+            };
+            // A same-page move keeps the layer in its parent, so only the boundary origins
+            // differ; a page change drops it at that page's root.
+            let rect = if page_changed {
+                Rect {
+                    x: hit.rect.x + dx - boundary.x,
+                    y: hit.rect.y + dy - boundary.y,
+                    width: hit.element.rect.width,
+                    height: hit.element.rect.height,
+                }
+            } else {
+                let from = self
+                    .session
+                    .project()
+                    .page(hit.page)
+                    .ok()
+                    .and_then(|page| page.size(hit.size))
+                    .map_or((0., 0.), |size| (size.x, size.y));
+                Rect {
+                    x: hit.element.rect.x + dx + from.0 - boundary.x,
+                    y: hit.element.rect.y + dy + from.1 - boundary.y,
+                    width: hit.element.rect.width,
+                    height: hit.element.rect.height,
+                }
+            };
+            moves.push(desegnos_core::ElementMove {
+                id: hit.element.id,
+                to_page_id: page_id,
+                to_parent_id: if page_changed { None } else { hit.parent },
+                index: if page_changed {
+                    page.map_or(0, |page| page.elements.len())
+                } else {
+                    hit.index
+                },
+                rect,
+                size_id,
+                all_sizes: !page_changed
+                    && self.edit_all_sizes
+                    && target.as_ref().is_none_or(|(_, size)| size.id == hit.size),
+            });
+        }
+        moves
+    }
+
+    /// React turns a top-level layer let go outside every boundary into a reference note,
+    /// placed where it was dropped.
+    fn reference_drops(&self, drag: &Drag) -> Vec<Command> {
+        if drag.resize.is_some() {
+            return vec![];
+        }
+        let [offset_x, offset_y, zoom] = drag.camera;
+        let point = (
+            (f64::from(drag.start.x) - offset_x + drag.dx) / zoom,
+            (f64::from(drag.start.y) - offset_y + drag.dy) / zoom,
+        );
+        if self.boundary_at(point.0, point.1).is_some() {
+            return vec![];
+        }
+        let ((dx, dy), _) = self.drag_translation(drag);
+        drag.origins
+            .iter()
+            .filter(|hit| hit.parent.is_none())
+            .map(|hit| Command::ElementToReference {
+                page_id: hit.page,
+                element_id: hit.element.id,
+                rect: Rect {
+                    x: hit.rect.x + dx,
+                    y: hit.rect.y + dy,
+                    ..hit.rect
+                },
+                size_id: Some(hit.size),
+            })
+            .collect()
+    }
+
+    fn gesture_commands(&self, drag: &Drag, commit: bool) -> Vec<Command> {
         if let Some(item) = &drag.item
             && !matches!(item, DragItem::Reference(_))
         {
             return self.item_gesture(item, drag);
         }
         let ((dx, dy), _) = self.drag_translation(drag);
-        if drag.modifiers.alt && drag.resize.is_none() {
+        if drag.modifiers.alt && drag.resize.is_none() && !drag.origins.is_empty() {
             let mut groups: BTreeMap<(Uuid, Option<Uuid>, Uuid), CopyInsertion> = BTreeMap::new();
             for hit in &drag.copies {
                 let mut element = hit.element.clone();
@@ -354,22 +449,40 @@ impl AppView {
                     },
                 )
                 .collect();
-            let reference = drag
-                .reference_copies
-                .iter()
-                .map(|reference| {
-                    let mut item = reference.clone();
-                    item.rect.x += dx;
-                    item.rect.y += dy;
-                    item
-                })
-                .collect();
             return vec![Command::PasteCanvas {
                 insertions,
-                reference,
+                reference: vec![],
                 requests: vec![],
                 pictures: BTreeMap::new(),
             }];
+        }
+        if drag.resize.is_none() && commit {
+            let moves = self.dragged_moves(drag);
+            let reference = drag
+                .references
+                .iter()
+                .map(|reference| {
+                    (
+                        reference.id,
+                        Rect {
+                            x: reference.rect.x + dx,
+                            y: reference.rect.y + dy,
+                            ..reference.rect
+                        },
+                    )
+                })
+                .collect::<Vec<_>>();
+            let mut commands = self.reference_drops(drag);
+            if !moves.is_empty() {
+                commands.push(Command::MoveElements { moves });
+            }
+            if !reference.is_empty() {
+                commands.push(Command::TransformCanvas {
+                    elements: vec![],
+                    reference,
+                });
+            }
+            return commands;
         }
         let mut pages: BTreeMap<Uuid, Vec<ElementPatch>> = BTreeMap::new();
         let before = transform::bounds_rects(
@@ -491,12 +604,45 @@ impl AppView {
         }]
     }
 
+    /// Keeps the canvas hover outline on the topmost root layer under the pointer. React
+    /// outlines only a boundary's direct children, never the layers nested inside them, and
+    /// none at all while playing.
+    fn track_hover(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let (left, top, right, bottom) = self.canvas_bounds.get();
+        let (mx, my) = (f64::from(position.x), f64::from(position.y));
+        let hovered = if self.play.is_some() || mx < left || mx > right || my < top || my > bottom {
+            None
+        } else {
+            let (wx, wy) = (
+                (mx - self.camera[0]) / self.camera[2],
+                (my - self.camera[1]) / self.camera[2],
+            );
+            self.hits
+                .iter()
+                .rev()
+                .find(|h| {
+                    h.parent.is_none()
+                        && h.painted
+                        && wx >= h.rect.x
+                        && wx <= h.rect.x + h.rect.width
+                        && wy >= h.rect.y
+                        && wy <= h.rect.y + h.rect.height
+                })
+                .map(|h| (h.page, h.element.id, h.size))
+        };
+        if hovered != self.hovered_layer {
+            self.hovered_layer = hovered;
+            cx.notify();
+        }
+    }
+
     pub(super) fn movement(
         &mut self,
         e: &MouseMoveEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.track_hover(e.position, cx);
         if self.resize_dock(e, window, cx) {
             return;
         }
@@ -540,7 +686,7 @@ impl AppView {
             && !matches!(drag.item, Some(DragItem::Draw(_)))
             && drag.dx.abs() + drag.dy.abs() > 2.
         {
-            let commands = self.gesture_commands(self.drag.as_ref().unwrap());
+            let commands = self.gesture_commands(self.drag.as_ref().unwrap(), false);
             let mut preview = self.session.project().clone();
             for command in commands {
                 if let Ok(next) = preview.apply(preview.revision, command) {
@@ -577,7 +723,6 @@ impl AppView {
         if let Some(DragItem::Reference(item)) = &drag.item
             && drag.origins.is_empty()
             && drag.references.len() == 1
-            && !drag.modifiers.alt
             && drag.dx.abs() + drag.dy.abs() > 2.
         {
             let x = item.rect.x + drag.dx / drag.camera[2];
@@ -610,42 +755,12 @@ impl AppView {
             let height = drag.dy.abs() / self.camera[2];
             for hit in &self.hits {
                 if !hit.element.locked
-                    && hit.rect.x >= x
-                    && hit.rect.y >= y
-                    && hit.rect.x + hit.rect.width <= x + width
-                    && hit.rect.y + hit.rect.height <= y + height
+                    && hit.rect.x < x + width
+                    && hit.rect.x + hit.rect.width > x
+                    && hit.rect.y < y + height
+                    && hit.rect.y + hit.rect.height > y
                 {
                     self.additional.insert((hit.page, hit.element.id, hit.size));
-                }
-            }
-            for item in &self.session.project().reference {
-                if item.rect.x >= x
-                    && item.rect.y >= y
-                    && item.rect.x + item.rect.width <= x + width
-                    && item.rect.y + item.rect.height <= y + height
-                {
-                    self.selected_items.insert(CanvasItem::Reference(item.id));
-                }
-            }
-            for pointer in &self.session.project().pointers {
-                if let Some((from, to)) = self.pointer_points(pointer)
-                    && [from, to]
-                        .iter()
-                        .all(|p| p.x >= x && p.y >= y && p.x <= x + width && p.y <= y + height)
-                {
-                    self.selected_items.insert(CanvasItem::Pointer(pointer.id));
-                }
-            }
-            for request in &self.session.project().requests {
-                if let Some(area) = &request.area {
-                    let rect = area.shape.bounds();
-                    if rect.x >= x
-                        && rect.y >= y
-                        && rect.x + rect.width <= x + width
-                        && rect.y + rect.height <= y + height
-                    {
-                        self.selected_items.insert(CanvasItem::Request(request.id));
-                    }
                 }
             }
             if self.selected.is_none() {
@@ -655,6 +770,7 @@ impl AppView {
             if matches!(drag.item, None | Some(DragItem::Reference(_)))
                 && drag.modifiers.alt
                 && drag.resize.is_none()
+                && !drag.origins.is_empty()
             {
                 let mut selection = drag
                     .copies
@@ -663,12 +779,8 @@ impl AppView {
                     .collect::<BTreeSet<_>>();
                 self.selected = selection.pop_first();
                 self.additional = selection;
-                self.selected_items = drag
-                    .reference_copies
-                    .iter()
-                    .map(|r| CanvasItem::Reference(r.id))
-                    .collect();
-                self.reference = drag.reference_copies.first().map(|r| r.id);
+                self.selected_items.clear();
+                self.reference = None;
             }
             if matches!(
                 drag.item,
@@ -677,8 +789,53 @@ impl AppView {
                 // A request update is burstable; clear the last one so each drag is one step.
                 self.invoke("end_history_step", json!({}), cx);
             }
-            let commands = self.gesture_commands(&drag);
-            if drag.resize.is_some() {
+            // React reselects the layers where they landed, so a cross-boundary drop keeps
+            // them selected.
+            let dropped = drag.resize.is_none() && !drag.modifiers.alt;
+            let moved = if dropped {
+                self.dragged_moves(&drag)
+            } else {
+                vec![]
+            };
+            // React clears the selection once any layer has left the boundaries.
+            let converted = dropped && !self.reference_drops(&drag).is_empty();
+            let commands = self.gesture_commands(&drag, true);
+            let mut destinations = BTreeMap::new();
+            for movement in &moved {
+                let size = movement.size_id.or_else(|| {
+                    self.session
+                        .project()
+                        .page(movement.to_page_id)
+                        .ok()
+                        .and_then(|page| page.sizes.first())
+                        .map(|size| size.id)
+                });
+                if let Some(size) = size {
+                    destinations.insert(movement.id, (movement.to_page_id, size));
+                }
+            }
+            if converted {
+                self.selected = None;
+                self.additional.clear();
+                self.selected_items.clear();
+                self.reference = None;
+                self.pointer = None;
+            }
+            if let Some((_, element, _)) = self.selected
+                && let Some(&(page, size)) = destinations.get(&element)
+            {
+                self.selected = Some((page, element, size));
+            }
+            self.additional = self
+                .additional
+                .iter()
+                .map(|&(page, element, size)| {
+                    destinations
+                        .get(&element)
+                        .map_or((page, element, size), |&(page, size)| (page, element, size))
+                })
+                .collect();
+            if drag.resize.is_some() || commands.len() > 1 {
                 // A resize is one gesture: whatever it patches, layers and notes together,
                 // comes back with one undo.
                 self.execute_edit_commands(commands, cx);
@@ -703,8 +860,56 @@ impl AppView {
     }
 }
 
+/// The layer selection's eight handles, as the reference draws them: corners and edge midpoints.
+const LAYER_CORNERS: [(i8, i8); 8] = [
+    (-1, -1),
+    (0, -1),
+    (1, -1),
+    (1, 0),
+    (1, 1),
+    (0, 1),
+    (-1, 1),
+    (-1, 0),
+];
+const LAYER_NAMES: [&str; 8] = ["nw", "n", "ne", "e", "se", "s", "sw", "w"];
 const HANDLE_CORNERS: [(i8, i8); 4] = [(-1, -1), (1, -1), (-1, 1), (1, 1)];
 const CORNER_NAMES: [&str; 4] = ["nw", "ne", "sw", "se"];
+
+/// A handle's point on a rect: corners sit on the corners, edges at the midpoints.
+fn handle_point(rect: Rect, corner: (i8, i8)) -> (f64, f64) {
+    let (hx, hy) = corner;
+    (
+        rect.x
+            + if hx < 0 {
+                0.
+            } else if hx > 0 {
+                rect.width
+            } else {
+                rect.width / 2.
+            },
+        rect.y
+            + if hy < 0 {
+                0.
+            } else if hy > 0 {
+                rect.height
+            } else {
+                rect.height / 2.
+            },
+    )
+}
+
+/// The edge handles belong to layer selections; a selected reference keeps its four corners.
+fn layer_handle_shown(corner: (i8, i8), elements: bool) -> bool {
+    elements || (corner.0 != 0 && corner.1 != 0)
+}
+
+/// The layer handle under a world point, forgiving a few screen pixels.
+fn layer_handle_at(rect: Rect, point: (f64, f64), tolerance: f64) -> Option<(i8, i8)> {
+    LAYER_CORNERS.into_iter().find(|corner| {
+        let (x, y) = handle_point(rect, *corner);
+        (point.0 - x).abs() < tolerance && (point.1 - y).abs() < tolerance
+    })
+}
 const BAR_HEIGHT: f64 = 33.;
 /// The selection bar's border-box height: 27px buttons in a 29px align track, 2px padding, 1px border.
 const SELECTION_BAR_HEIGHT: f64 = 35.;
@@ -846,13 +1051,17 @@ fn corner_resized(rect: Rect, corner: (i8, i8), point: (f64, f64)) -> Rect {
     let mut y = if top { point.1 } else { rect.y };
     let mut width = if left {
         rect.x + rect.width - point.0
-    } else {
+    } else if hx > 0 {
         point.0 - rect.x
+    } else {
+        rect.width
     };
     let mut height = if top {
         rect.y + rect.height - point.1
-    } else {
+    } else if hy > 0 {
         point.1 - rect.y
+    } else {
+        rect.height
     };
     if width < 1. {
         if left {
@@ -1015,7 +1224,7 @@ impl AppView {
         })
     }
 
-    /// The blue bounds, the corner handles, the reference grips and the floating bar.
+    /// The blue bounds, the resize handles, the reference grips and the floating bar.
     pub(super) fn render_selection_chrome(
         &mut self,
         window: &mut Window,
@@ -1040,22 +1249,23 @@ impl AppView {
                     .border_1()
                     .border_color(rgb(0x0d99ff)),
             );
-            for (index, (hx, hy)) in HANDLE_CORNERS.into_iter().enumerate() {
+            let edges = !self.selection().is_empty();
+            for (index, corner) in LAYER_CORNERS.into_iter().enumerate() {
+                if !layer_handle_shown(corner, edges) {
+                    continue;
+                }
                 let handle = self.layer_handles[index].clone();
                 let focused = handle.is_focused(window);
+                let (hx, hy) = handle_point(screen, corner);
                 chrome = chrome.child(
                     div()
                         .id(SharedString::from(format!(
                             "layer-handle-{}",
-                            CORNER_NAMES[index]
+                            LAYER_NAMES[index]
                         )))
                         .absolute()
-                        .left(px(
-                            (screen.x + if hx < 0 { 0. } else { screen.width } - 6.) as f32
-                        ))
-                        .top(px(
-                            (screen.y + if hy < 0 { 0. } else { screen.height } - 6.) as f32,
-                        ))
+                        .left(px((hx - 6.) as f32))
+                        .top(px((hy - 6.) as f32))
                         .w(px(12.))
                         .h(px(12.))
                         .flex()
@@ -1239,6 +1449,24 @@ impl AppView {
         field.into_any_element()
     }
 
+    /// Whether the bar's place above the selection would land on a boundary's label, as React's
+    /// bar does when it measures every label before choosing to drop underneath.
+    fn selection_bar_hits_label(&self, left: f64, top: f64, width: f64) -> bool {
+        let [x, y, zoom] = self.camera;
+        let right = left + width;
+        let bottom = top + SELECTION_BAR_HEIGHT;
+        self.canvas_project().pages.iter().any(|page| {
+            page.sizes.iter().any(|size| {
+                let label_left = x - LEFT + size.x * zoom;
+                let label_top = y - TOP + size.y * zoom - BOUNDARY_LABEL_HEIGHT;
+                label_left < right
+                    && label_left + size.width as f64 * zoom > left
+                    && label_top < bottom
+                    && label_top + BOUNDARY_LABEL_HEIGHT > top
+            })
+        })
+    }
+
     /// The floating bar above the selection: fill, arrange, request and layer actions.
     pub(super) fn render_selection_bar(
         &mut self,
@@ -1282,12 +1510,13 @@ impl AppView {
         let centre = (screen.x + screen.width / 2.)
             .max(half)
             .min((view_width - half).max(half));
-        let below = screen.y < 52.;
         let left = centre - width / 2.;
+        let above = screen.y - 8. - SELECTION_BAR_HEIGHT;
+        let below = screen.y < 52. || self.selection_bar_hits_label(left, above, width);
         let top = if below {
             screen.y + screen.height + 8.
         } else {
-            screen.y - 8. - SELECTION_BAR_HEIGHT
+            above
         };
         let text: Hsla = crate::theme::tokens(cx).text.into();
         let fill = self.selection_fill();
@@ -1587,7 +1816,7 @@ impl AppView {
 }
 
 impl AppView {
-    /// Arrow keys on a focused corner handle resize the layer selection by one, or ten, pixels.
+    /// Arrow keys on a focused resize handle resize the layer selection by one, or ten, pixels.
     pub(super) fn resize_selection_keys(
         &mut self,
         index: usize,
@@ -1595,7 +1824,9 @@ impl AppView {
         dy: f64,
         cx: &mut Context<Self>,
     ) {
-        let (hx, hy) = HANDLE_CORNERS[index.min(3)];
+        let Some(&(hx, hy)) = LAYER_CORNERS.get(index) else {
+            return;
+        };
         let Some(before) = self.selection_bounds() else {
             return;
         };
@@ -1603,10 +1834,8 @@ impl AppView {
         if selection.is_empty() {
             return;
         }
-        let point = (
-            before.x + if hx < 0 { 0. } else { before.width } + dx,
-            before.y + if hy < 0 { 0. } else { before.height } + dy,
-        );
+        let (x, y) = handle_point(before, (hx, hy));
+        let point = (x + dx, y + dy);
         let mut after = corner_resized(before, (hx, hy), point);
         let keep_ratio = selection.len() > 1
             || selection
@@ -1853,12 +2082,13 @@ impl AppView {
                 width: bounds.width * zoom,
                 height: bounds.height * zoom,
             };
-            for (hx, hy) in HANDLE_CORNERS {
-                boxes.push((
-                    screen.x + if hx < 0 { 0. } else { screen.width },
-                    screen.y + if hy < 0 { 0. } else { screen.height },
-                    6.,
-                ));
+            let edges = !self.selection().is_empty();
+            for corner in LAYER_CORNERS {
+                if !layer_handle_shown(corner, edges) {
+                    continue;
+                }
+                let (hx, hy) = handle_point(screen, corner);
+                boxes.push((hx, hy, 6.));
             }
         }
         let references = self.selected_references();
@@ -1909,7 +2139,7 @@ impl AppView {
                 && x <= bounds.x + bounds.width + edge
                 && y <= bounds.y + bounds.height + edge
             {
-                self.context_menu = Some(e.position);
+                self.open_context_menu(e.position, window);
                 cx.stop_propagation();
                 cx.notify();
                 return;
@@ -1979,18 +2209,27 @@ impl AppView {
             self.reference = None;
             self.pointer = None;
         }
-        self.context_menu = Some(e.position);
+        self.open_context_menu(e.position, window);
         cx.stop_propagation();
         cx.notify();
     }
 
-    /// The canvas context menu, with the same entries and order as the reference menu.
-    pub(super) fn render_context_menu(
-        &self,
-        window: &Window,
-        cx: &Context<Self>,
-    ) -> Option<AnyElement> {
-        let position = self.context_menu?;
+    /// Opens the context menu at a pointer position with its first enabled entry focused, as the
+    /// reference menu does.
+    fn open_context_menu(&mut self, position: Point<Pixels>, window: &mut Window) {
+        self.context_menu = Some(position);
+        self.context_search = (String::new(), None);
+        if let Some(index) = self
+            .context_entries()
+            .iter()
+            .position(|(_, enabled)| *enabled)
+        {
+            window.focus(&self.context_handles[index]);
+        }
+    }
+
+    /// Which context-menu entries are enabled, in the reference menu's order.
+    fn context_entries(&self) -> [(&'static str, bool); 11] {
         let selection = self.selection();
         let copyable = !selection.is_empty()
             || self.reference.is_some()
@@ -2002,7 +2241,7 @@ impl AppView {
             !selection.is_empty() && selection.iter().all(|hit| hit.page == selection[0].page);
         let ungroup = self.ungroup_target().is_some();
         let focused_boundary = self.boundary.is_some();
-        let items = [
+        [
             ("cut", copyable),
             ("copy", copyable),
             ("paste", true),
@@ -2014,7 +2253,88 @@ impl AppView {
             ("backward", !selection.is_empty()),
             ("renameLayer", selection.len() == 1),
             ("selectAll", true),
-        ];
+        ]
+    }
+
+    /// Arrow keys, Home/End and type-ahead move through the open context menu and Escape or Tab
+    /// closes it, as the reference menu does.
+    fn context_key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let entries = self.context_entries();
+        let enabled: Vec<usize> = entries
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, entry_enabled))| *entry_enabled)
+            .map(|(index, _)| index)
+            .collect();
+        if enabled.is_empty() {
+            return;
+        }
+        let current = enabled
+            .iter()
+            .position(|index| self.context_handles[*index].is_focused(window))
+            .unwrap_or(0);
+        let key = e.keystroke.key.as_str();
+        let next = match key {
+            "escape" | "tab" => {
+                self.context_menu = None;
+                window.focus(&self.focus);
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+            "arrowdown" => Some((current + 1) % enabled.len()),
+            "arrowup" => Some((current + enabled.len() - 1) % enabled.len()),
+            "home" => Some(0),
+            "end" => Some(enabled.len() - 1),
+            _ => None,
+        };
+        if let Some(next) = next {
+            window.focus(&self.context_handles[enabled[next]]);
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        if key.chars().count() != 1
+            || e.keystroke.modifiers.control
+            || e.keystroke.modifiers.alt
+            || e.keystroke.modifiers.platform
+        {
+            return;
+        }
+        let now = Instant::now();
+        let recent = self
+            .context_search
+            .1
+            .is_some_and(|at| now.duration_since(at).as_millis() < 700);
+        let typed = if recent {
+            format!("{}{}", self.context_search.0, key.to_lowercase())
+        } else {
+            key.to_lowercase()
+        };
+        self.context_search = (typed.clone(), Some(now));
+        let found = (1..=enabled.len())
+            .map(|step| enabled[(current + step) % enabled.len()])
+            .find(|index| {
+                let action = entries[*index].0;
+                let (label, _) = Self::action_binding(action)
+                    .unwrap_or_else(|| (action.to_owned(), String::new()));
+                label.to_lowercase().starts_with(typed.as_str())
+            });
+        if let Some(index) = found {
+            window.focus(&self.context_handles[index]);
+            cx.stop_propagation();
+            cx.notify();
+        }
+    }
+
+    /// The canvas context menu, with the same entries and order as the reference menu.
+    pub(super) fn render_context_menu(
+        &self,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        let position = self.context_menu?;
+        let items = self.context_entries();
         let row_height = 28.;
         let width = 220.;
         let height = items.len() as f64 * row_height + 10.;
@@ -2039,18 +2359,12 @@ impl AppView {
             .bg(crate::theme::tokens(cx).surface_raised)
             .shadow(crate::theme::tokens(cx).shadow_2())
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
-        for (action, enabled) in items {
-            let label = keymap()
-                .iter()
-                .find(|binding| binding["action"] == action)
-                .map(|binding| {
-                    (
-                        binding["label"].as_str().unwrap_or_default().to_owned(),
-                        binding["display"].as_str().unwrap_or_default().to_owned(),
-                    )
-                })
-                .unwrap_or_else(|| (action.to_owned(), String::new()));
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .on_key_down(cx.listener(Self::context_key));
+        for (index, (action, enabled)) in items.into_iter().enumerate() {
+            let label =
+                Self::action_binding(action).unwrap_or_else(|| (action.to_owned(), String::new()));
+            let focused = self.context_handles[index].is_focused(window);
             let name = action.to_owned();
             let mut row = div()
                 .id(SharedString::from(format!("context-menu-{action}")))
@@ -2074,6 +2388,8 @@ impl AppView {
             if enabled {
                 row = row
                     .cursor_pointer()
+                    .track_focus(&self.context_handles[index])
+                    .when(focused, |d| d.bg(crate::theme::tokens(cx).selected))
                     .hover(|d| d.bg(crate::theme::tokens(cx).selected))
                     .active(|d| d.bg(crate::theme::tokens(cx).accent_tint))
                     .on_click(cx.listener(move |s, _, w, cx| {
