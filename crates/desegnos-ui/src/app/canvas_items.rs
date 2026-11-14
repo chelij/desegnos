@@ -877,6 +877,7 @@ impl AppView {
                 "URL",
                 None,
                 &state,
+                false,
                 cx,
             ));
         }
@@ -1376,6 +1377,7 @@ impl AppView {
                             "W",
                             Some("px"),
                             &width_state,
+                            false,
                             cx,
                         )),
                 )
@@ -1388,6 +1390,7 @@ impl AppView {
                             "H",
                             Some("px"),
                             &height_state,
+                            false,
                             cx,
                         )),
                 );

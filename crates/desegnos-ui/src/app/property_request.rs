@@ -451,6 +451,7 @@ impl AppView {
             window,
             cx,
         );
+        let busy = self.properties_busy();
         let t = crate::theme::tokens(cx);
         div()
             .w_full()
@@ -458,6 +459,7 @@ impl AppView {
             .flex()
             .flex_col()
             .gap(px(crate::theme::SPACE_3))
+            .when(busy, |box| box.opacity(0.4).cursor_default())
             .child(
                 div()
                     .text_size(px(crate::theme::TEXT_XS))
@@ -473,7 +475,8 @@ impl AppView {
                     .rounded(px(crate::theme::RADIUS_SM))
                     .border_color(t.border)
                     .bg(t.surface_raised)
-                    .text_size(px(crate::theme::TEXT_SM)),
+                    .text_size(px(crate::theme::TEXT_SM))
+                    .disabled(busy),
             )
     }
 }
