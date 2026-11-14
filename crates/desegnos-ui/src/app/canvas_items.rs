@@ -1471,6 +1471,14 @@ impl AppView {
                 height: height.max(1) as f64 * scale,
             },
         );
+        // A pasted picture follows the page it lands on and the colours picked in
+        // Properties, as React's `placeElement` applies them.
+        let page_ref = self.session.project().page(page).ok();
+        let element = Self::for_background(element, page_ref);
+        let element = self.with_picked_colours(
+            element,
+            page_ref.map(|page| page.background.as_str()),
+        );
         let id = element.id;
         let index = self
             .session

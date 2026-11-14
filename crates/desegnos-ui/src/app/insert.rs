@@ -165,11 +165,20 @@ impl AppView {
         ) {
             element.url = Some(self.fields.value("insert-url", cx));
         }
+        // A new layer must not repeat the fill of the box, or boundary, it is drawn into,
+        // and on a dark page it starts with light text and lines.
+        let container = self.hit().filter(|h| h.element.kind.holds_children());
+        let surface = container.map(|h| h.element.style.fill.clone()).or_else(|| {
+            self.session
+                .project()
+                .page(page)
+                .ok()
+                .map(|p| p.background.clone())
+        });
+        let element = Self::for_background(element, self.session.project().page(page).ok());
+        let element = self.with_picked_colours(element, surface.as_deref());
         let id = element.id;
-        let parent = self
-            .hit()
-            .filter(|h| h.element.kind.holds_children())
-            .map(|h| h.element.id);
+        let parent = container.map(|h| h.element.id);
         let index = self
             .hit()
             .filter(|_| parent.is_some())

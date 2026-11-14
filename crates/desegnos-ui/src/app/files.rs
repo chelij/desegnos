@@ -84,6 +84,10 @@ impl AppView {
             rect.y -= size.y;
             let mut element = empty_element(ElementKind::Image, rect);
             element.name = Some(name.chars().take(120).collect());
+            // A dropped picture follows the page it lands on and the colours picked in
+            // Properties, as React's native drop applies them.
+            let element = Self::for_background(element, self.session.project().page(page).ok());
+            let element = self.with_picked_colours(element, None);
             let id = element.id;
             let index = self
                 .session
