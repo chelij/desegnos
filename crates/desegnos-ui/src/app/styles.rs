@@ -62,7 +62,7 @@ impl AppView {
                     layout["padding"].as_f64().unwrap_or(16.),
                 ),
             ] {
-                content = content.child(self.fields.input(
+                content = content.child(self.fields.surface_input(
                     key,
                     label,
                     value.to_string(),
@@ -72,7 +72,7 @@ impl AppView {
                 ));
             }
             if layout["kind"] == "grid" {
-                content = content.child(self.fields.input(
+                content = content.child(self.fields.surface_input(
                     "layout-columns",
                     "Columns",
                     layout["columns"].as_u64().unwrap_or(2).to_string(),
@@ -266,7 +266,7 @@ impl AppView {
             content = content.child(row);
         }
         content = content
-            .child(self.fields.input(
+            .child(self.fields.surface_input(
                 "colour-style-name",
                 "Colour name",
                 "",
@@ -274,7 +274,7 @@ impl AppView {
                 window,
                 cx,
             ))
-            .child(self.fields.input(
+            .child(self.fields.surface_input(
                 "colour-style-value",
                 "Colour",
                 "#0d99ff",
@@ -366,7 +366,7 @@ impl AppView {
                     )),
             );
         }
-        content = content.child(self.fields.input(
+        content = content.child(self.fields.surface_input(
             "text-style-name",
             "Style name",
             "",
@@ -443,7 +443,7 @@ impl AppView {
                 Value::String(v) => v.clone(),
                 v => v.to_string(),
             };
-            content = content.child(self.fields.input(
+            content = content.child(self.fields.surface_input(
                 &format!("style-edit-{field}"),
                 label,
                 value,

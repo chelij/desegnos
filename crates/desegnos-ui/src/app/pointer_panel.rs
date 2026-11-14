@@ -144,7 +144,7 @@ impl AppView {
             );
         }
         body = body
-            .child(self.fields.input(
+            .child(self.fields.surface_input(
                 &format!("pointer-url-{id}"),
                 "Web address",
                 match &pointer.to {
@@ -235,7 +235,7 @@ impl AppView {
                     },
                     cx,
                 ))
-                .child(self.fields.input(
+                .child(self.fields.surface_input(
                     &format!("pointer-merge-{id}"),
                     "Merged instruction",
                     pointer.comment.clone(),
