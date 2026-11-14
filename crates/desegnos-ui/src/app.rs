@@ -216,6 +216,10 @@ pub struct AppView {
     layers_reveal_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// The layers selection as of the tree's last frame, so a change can ask for a reveal.
     layers_selection: Option<LayerReveal>,
+    /// The layer row keyboard navigation moves from, as React's focused row does.
+    layers_cursor: Option<Uuid>,
+    /// Focus for the layer rows, so their arrow keys are handled before the editor's.
+    layers_focus: FocusHandle,
     tool: &'static str,
     boundary_kind: &'static str,
     tool_menu: Option<(&'static str, f32)>,
@@ -352,6 +356,8 @@ impl AppView {
             layers_reveal: None,
             layers_reveal_bounds: Rc::default(),
             layers_selection: None,
+            layers_cursor: None,
+            layers_focus: cx.focus_handle(),
             tool: "select",
             boundary_kind: "page",
             tool_menu: None,

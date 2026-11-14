@@ -590,6 +590,69 @@ impl AppView {
             cx,
         );
     }
+    /// The layer rows the keyboard can walk in the boundary the selection sits in, in the
+    /// order they are shown, as React's per-boundary tree does.
+    fn layer_rows(&self, cx: &App) -> Option<(Uuid, Uuid, Vec<LayerRow>)> {
+        let (page_id, size_id) = self.boundary?;
+        let project = self.session.project();
+        let page = project.page(page_id).ok()?;
+        let size = page.sizes.iter().find(|size| size.id == size_id)?;
+        let query = self.fields.value("layers-search", cx).trim().to_lowercase();
+        if query.is_empty() && !self.section_open(&format!("boundary:{size_id}")) {
+            return None;
+        }
+        let elements = desegnos_core::resolve_for_size(project, page, size.id);
+        let named = boundary_label(page, size).to_lowercase().contains(&query);
+        let keep = if !query.is_empty() && !named {
+            Some(matching_ids(&elements, &query))
+        } else {
+            None
+        };
+        let rows = flatten_layers(&elements, &self.collapsed_layers, keep.as_ref());
+        Some((page_id, size_id, rows))
+    }
+    /// Walks the focused boundary's rows with the arrows and collapses or expands with the
+    /// sideways arrows, as React's layer tree does.
+    fn layers_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let modifiers = event.keystroke.modifiers;
+        if modifiers.alt
+            || modifiers.control
+            || modifiers.platform
+            || self.cache.contains_key("layer-rename")
+        {
+            return;
+        }
+        let Some((page, size, rows)) = self.layer_rows(cx) else {
+            return;
+        };
+        let current = self
+            .layers_cursor
+            .and_then(|id| rows.iter().position(|row| row.element.id == id));
+        let Some(index) = current else {
+            return;
+        };
+        let row = &rows[index];
+        let last = rows.len().saturating_sub(1);
+        let next = match event.keystroke.key.as_str() {
+            "arrowdown" => (index + 1).min(last),
+            "arrowup" => index.saturating_sub(1),
+            "home" => 0,
+            "end" => last,
+            "arrowright" if !row.element.children.is_empty() && !row.open => {
+                self.collapsed_layers.remove(&row.element.id);
+                index
+            }
+            "arrowleft" if !row.element.children.is_empty() && row.open => {
+                self.collapsed_layers.insert(row.element.id);
+                index
+            }
+            _ => return,
+        };
+        let id = rows[next].element.id;
+        self.layers_cursor = Some(id);
+        self.select_element(page, size, id, modifiers.shift, window, cx);
+        cx.stop_propagation();
+    }
     fn select_element(
         &mut self,
         page: Uuid,
@@ -612,12 +675,12 @@ impl AppView {
             self.additional.clear();
             self.selected_items.clear();
         }
-        // React focuses the layer's page, so Properties and Layers fall back to it when
-        // the layer is deselected or removed.
+        // React focuses the layer row inside the tree, so its arrow keys come before the
+        // editor's shortcuts.
         self.boundary = Some((page, size));
         self.reference = None;
         self.pointer = None;
-        window.focus(&self.focus);
+        window.focus(&self.layers_focus);
         cx.notify();
     }
     fn add_boundary(&mut self, cx: &mut Context<Self>) {
@@ -829,7 +892,11 @@ impl AppView {
             .gap(px(1.));
         tree = tree.child(self.styles_section(window, cx));
         tree = tree.child(self.views_section(window, cx));
-        tree = tree.child(self.boundary_sections(&query, window, cx));
+        tree = tree.child(
+            self.boundary_sections(&query, window, cx)
+                .track_focus(&self.layers_focus)
+                .on_key_down(cx.listener(Self::layers_key)),
+        );
         tree = tree.child(self.request_section(&query, cx));
         tree = tree.child(self.reference_section(&query, cx));
         tree = tree.child(self.linked_section(&query, cx));
@@ -1568,6 +1635,17 @@ impl AppView {
             }
             None => {}
         }
+        line = line.on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |s, _, window, cx| {
+                if renaming {
+                    return;
+                }
+                s.layers_cursor = Some(id);
+                window.focus(&s.layers_focus);
+                cx.notify();
+            }),
+        );
         if row.element.kind.holds_children() && !row.element.children.is_empty() {
             let collapsed = !row.open;
             line = line.child(
