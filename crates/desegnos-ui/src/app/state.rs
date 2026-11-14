@@ -332,12 +332,9 @@ impl AppView {
         {
             self.preview_wait = None;
             if self.web.is_some() {
-                self.web = None;
-                self.preview_url = None;
-                self.error = Some(
-                    "The website preview did not finish loading. Open Preview to try again.".into(),
-                );
-                self.invoke("close_preview", json!({}), cx);
+                // The page never reported ready: keep the overlay, hide the frame and
+                // offer a retry, as React's failed state does.
+                self.preview_failed = true;
                 cx.notify();
             }
         }
@@ -650,6 +647,7 @@ impl AppView {
                     self.web = None;
                 }
                 self.preview_url = Some(url.into());
+                self.preview_failed = false;
                 if args["preview"] == true {
                     self.preview_revision = Some(self.session.project().revision);
                 }
@@ -1054,7 +1052,8 @@ impl AppView {
             let show = self.modal.is_none()
                 && self.panel.is_none()
                 && !self.home
-                && self.preview_wait.is_none();
+                && self.preview_wait.is_none()
+                && !self.preview_failed;
             if let Some(web) = &self.web {
                 let _ = web.set_visible(show);
             }
