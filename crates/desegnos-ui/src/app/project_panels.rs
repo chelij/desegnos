@@ -1373,21 +1373,54 @@ impl AppView {
                     overview = overview.child(summary);
                 }
                 if let Some(identity) = &project.imported_identity {
-                    overview = overview.child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(crate::theme::SPACE_1))
-                            .child(crate::ui::section_label("Imported brand", cx))
-                            .child(div().child(identity.summary.clone()))
-                            .child(
+                    let mut section = div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(crate::theme::SPACE_1))
+                        .child(crate::ui::section_label("Imported brand", cx))
+                        .child(div().child(identity.summary.clone()))
+                        .child(
+                            div()
+                                .text_size(px(crate::theme::TEXT_SM))
+                                .line_height(px(17.))
+                                .text_color(muted)
+                                .child(format!("From {}", identity.source_name)),
+                        );
+                    if !identity.assets.is_empty() {
+                        let mut logos = div().flex().flex_wrap().gap(px(crate::theme::SPACE_5));
+                        for asset in &identity.assets {
+                            let mut picture = div()
+                                .h(px(96.))
+                                .w_full()
+                                .p(px(crate::theme::SPACE_5))
+                                .bg(chrome_color(0xf0f0f0, cx))
+                                .rounded(px(crate::theme::RADIUS_MD));
+                            if let Some(image) =
+                                self.overview_logo(&asset.id.to_string(), &asset.data_uri)
+                            {
+                                picture = picture.child(
+                                    img(image).size_full().object_fit(ObjectFit::Contain),
+                                );
+                            }
+                            logos = logos.child(
                                 div()
-                                    .text_size(px(crate::theme::TEXT_SM))
-                                    .line_height(px(17.))
-                                    .text_color(muted)
-                                    .child(format!("From {}", identity.source_name)),
-                            ),
-                    );
+                                    .flex_1()
+                                    .min_w(px(120.))
+                                    .max_w(px(180.))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(crate::theme::SPACE_3))
+                                    .child(picture)
+                                    .child(
+                                        div()
+                                            .text_size(px(crate::theme::TEXT_SM))
+                                            .child(asset.name.clone()),
+                                    ),
+                            );
+                        }
+                        section = section.child(logos);
+                    }
+                    overview = overview.child(section);
                 }
                 if project.latest_generation.is_some() {
                     overview = overview.child(
@@ -1413,6 +1446,17 @@ impl AppView {
             }
         }
         content
+    }
+
+    fn overview_logo(&mut self, id: &str, uri: &str) -> Option<Arc<Image>> {
+        let key = format!("dossier-logo-{id}");
+        if !self.import_images.contains_key(&key) {
+            let (mime, bytes) = desegnos_core::limits::decode_image_data_uri(uri).ok()?;
+            let format = ImageFormat::from_mime_type(mime)?;
+            self.import_images
+                .insert(key.clone(), Arc::new(Image::from_bytes(format, bytes)));
+        }
+        self.import_images.get(&key).cloned()
     }
 
     fn brief_field(
