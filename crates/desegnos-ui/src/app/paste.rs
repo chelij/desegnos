@@ -323,7 +323,7 @@ impl AppView {
                     .py(px(3.))
                     .px(px(crate::theme::SPACE_2))
                     .rounded(px(crate::theme::RADIUS_SM))
-                    .border_1()
+                    .border(px(if active { 2. } else { 1. }))
                     .border_color(if active { t.accent } else { t.border_soft })
                     .bg(t.surface)
                     .text_size(px(crate::theme::TEXT_SM))
