@@ -264,6 +264,9 @@ pub struct AppView {
     next_fade: u64,
     dismissed_recovery: BTreeSet<String>,
     palette_active: Option<String>,
+    /// The open each palette entrance fade is keyed by: it advances on every open.
+    palette_opens: u64,
+    palette_open: bool,
     recent_commands: Vec<String>,
     preview_epoch: u64,
     needs_fit: bool,
@@ -282,6 +285,13 @@ pub struct AppView {
     menu_width: Rc<Cell<Pixels>>,
     /// The menu's open submenu, by entry id.
     menu_sub: Option<String>,
+    /// The keyboard-highlighted row in the menu level on screen.
+    menu_active: Option<String>,
+    /// The type-ahead text and when its last key arrived, so a pause starts a new search.
+    menu_search: String,
+    menu_search_at: Instant,
+    /// The Menu button, which takes the keyboard when the menu opens or closes.
+    menu_focus: FocusHandle,
     modal: Option<Modal>,
     /// The grid settings form's draft: every control edits it, and only `Save grid settings`
     /// writes it to the project. Reset whenever the surface opens.
@@ -404,6 +414,8 @@ impl AppView {
             next_fade: 0,
             dismissed_recovery: BTreeSet::new(),
             palette_active: None,
+            palette_opens: 0,
+            palette_open: false,
             recent_commands: vec![],
             preview_epoch: 0,
             needs_fit: true,
@@ -417,6 +429,10 @@ impl AppView {
             menu_bounds: Rc::new(Cell::new(Bounds::default())),
             menu_width: Rc::new(Cell::new(px(220.))),
             menu_sub: None,
+            menu_active: None,
+            menu_search: String::new(),
+            menu_search_at: Instant::now(),
+            menu_focus: cx.focus_handle(),
             modal: None,
             grid_draft: None,
             fields: Fields::default(),
@@ -1770,7 +1786,7 @@ impl Render for AppView {
                     .child(content),
             );
         }
-        root = root.child(self.render_header(cx));
+        root = root.child(self.render_header(window, cx));
         if !self.panels_hidden {
             root = root.child(self.render_tool_strip(window, cx));
             if let Some(menu) = self.render_tool_menu(cx) {

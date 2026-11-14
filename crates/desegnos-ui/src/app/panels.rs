@@ -9,7 +9,7 @@ const TOAST_FADE_OUT: Duration = Duration::from_millis(200);
 
 /// `--ease-standard`, `cubic-bezier(0.2, 0, 0, 1)`: a sharp ease-out, which a cubic matches to
 /// within a percent over a fade this short.
-fn ease_standard(delta: f32) -> f32 {
+pub(super) fn ease_standard(delta: f32) -> f32 {
     1. - (1. - delta).powi(3)
 }
 
@@ -22,10 +22,11 @@ impl AppView {
     ) -> Div {
         let mut root = root;
         root = root.child(self.render_notices(cx));
-        if self.panel == Some("palette") {
-            root = root.child(self.palette_overlay(window, cx));
-        } else if let Some(panel) = self.panel {
+        if let Some(panel) = self.panel {
             root = root.child(self.render_panel(panel, window, cx));
+        }
+        if self.palette_open {
+            root = root.child(self.palette_overlay(window, cx));
         }
         if self.paste_choice.is_some() {
             root = root.child(self.render_paste_choice(window, cx));
@@ -910,7 +911,6 @@ impl AppView {
                 "updates" => "Updates",
                 "layout" => "Layout",
                 "styles" => "Styles",
-                "palette" => "Commands",
                 "edit" => "Edit and arrange",
                 "views" => "Saved views",
                 "insert" => "Insert",
@@ -962,7 +962,11 @@ impl AppView {
             "style" => content = self.style_guide_panel(content, window, cx),
             "help" => {
                 let t = crate::theme::tokens(cx);
-                let bindings = self.available_bindings();
+                let bindings = super::actions::keymap()
+                    .iter()
+                    .filter(|binding| !binding["display"].as_str().unwrap_or_default().is_empty())
+                    .cloned()
+                    .collect::<Vec<_>>();
                 for group in [
                     "Tools",
                     "Edit",
