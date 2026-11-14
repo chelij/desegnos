@@ -108,6 +108,131 @@ fn rows(project: &Project) -> Vec<(Uuid, PageSize, Rect)> {
     result
 }
 
+/// Every page boundary's rectangle, for aligning a drawn or moved boundary to its neighbours.
+pub(super) fn boundary_rects(project: &Project) -> Vec<(Uuid, Rect)> {
+    project
+        .pages
+        .iter()
+        .flat_map(|page| {
+            page.sizes.iter().map(|size| {
+                (
+                    size.id,
+                    Rect {
+                        x: size.x,
+                        y: size.y,
+                        width: size.width as f64,
+                        height: size.height as f64,
+                    },
+                )
+            })
+        })
+        .collect()
+}
+
+/// React's snapBoundaryRect options: the rectangle an unmatched axis keeps, the moving corner
+/// of a draw, and whether Alt grows it from the press point.
+pub(super) struct BoundarySnap {
+    pub(super) exclude: Option<Uuid>,
+    pub(super) fallback: Rect,
+    pub(super) corner: Option<(bool, bool)>,
+    pub(super) from_centre: bool,
+}
+
+/// React's snapBoundaryRect: match moving edges to other boundaries' edges before falling back
+/// to the grid, one axis at a time. A match replaces that axis's fallback geometry.
+pub(super) fn snap_boundary_rect(
+    rect: Rect,
+    boundaries: &[(Uuid, Rect)],
+    threshold: f64,
+    options: BoundarySnap,
+) -> Rect {
+    let mut result = options.fallback;
+    for axis in 0..2 {
+        let (start, length) = if axis == 0 {
+            (rect.x, rect.width)
+        } else {
+            (rect.y, rect.height)
+        };
+        // A draw moves only the pressed corner; a move slides the whole rectangle.
+        let direction = match options.corner {
+            Some(corner) => {
+                let high = if axis == 0 { corner.0 } else { corner.1 };
+                if high { 1. } else { -1. }
+            }
+            None => 0.,
+        };
+        let moving = if direction == 0. {
+            vec![0., 0.5, 1.]
+        } else {
+            vec![if direction > 0. { 1. } else { 0. }]
+        };
+        let mut best: Option<f64> = None;
+        for (id, boundary) in boundaries {
+            if options.exclude == Some(*id) {
+                continue;
+            }
+            let (edge_start, edge_length) = if axis == 0 {
+                (boundary.x, boundary.width)
+            } else {
+                (boundary.y, boundary.height)
+            };
+            for edge in [0., 0.5, 1.] {
+                let value = edge_start + edge_length * edge;
+                for moving_edge in &moving {
+                    let offset = value - start - length * moving_edge;
+                    let growth = offset * direction * if options.from_centre { 2. } else { 1. };
+                    if length + growth < 1. {
+                        continue;
+                    }
+                    if offset.abs() <= threshold
+                        && best.is_none_or(|best| offset.abs() < best.abs())
+                    {
+                        best = Some(offset);
+                    }
+                }
+            }
+        }
+        let Some(offset) = best else {
+            continue;
+        };
+        if axis == 0 {
+            result.x = rect.x;
+            result.width = rect.width;
+        } else {
+            result.y = rect.y;
+            result.height = rect.height;
+        }
+        if direction == 0. {
+            if axis == 0 {
+                result.x += offset;
+            } else {
+                result.y += offset;
+            }
+            continue;
+        }
+        let growth = direction * offset * if options.from_centre { 2. } else { 1. };
+        if axis == 0 {
+            result.width += growth;
+        } else {
+            result.height += growth;
+        }
+        if options.from_centre {
+            if axis == 0 {
+                result.x -= direction * offset;
+            } else {
+                result.y -= direction * offset;
+            }
+        } else if direction < 0. {
+            if axis == 0 {
+                result.x += offset;
+            } else {
+                result.y += offset;
+            }
+        }
+    }
+    result
+}
+
 /// React's push-apart: the anchored row stays put and each overlapping pair pushes the boundary
 /// farther from it, so a new size never drifts away from its page.
 fn separate(rects: &mut [Rect], anchor: usize, gap: f64) {

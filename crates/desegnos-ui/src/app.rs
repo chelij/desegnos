@@ -1572,7 +1572,11 @@ impl Render for AppView {
             d.marquee
                 || matches!(d.item, Some(DragItem::Draw(tool)) if !matches!(tool,"request"|"line"))
         }) {
-            let rect = self.drawn(d);
+            let rect = if matches!(d.item, Some(DragItem::Draw("boundary"))) {
+                self.boundary_draw_rect(d)
+            } else {
+                self.drawn(d)
+            };
             let (left, top, width, height) = if d.marquee {
                 (
                     f64::from(d.start.x) + d.dx.min(0.),
