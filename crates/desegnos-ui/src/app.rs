@@ -260,6 +260,8 @@ pub struct AppView {
     notice_fades: BTreeMap<u64, u64>,
     next_fade: u64,
     dismissed_recovery: BTreeSet<String>,
+    /// The recovery rows an inline discard confirmation is open for, as React's `confirmIds`.
+    recovery_confirm: Option<Vec<String>>,
     palette_active: Option<String>,
     recent_commands: Vec<String>,
     preview_epoch: u64,
@@ -394,6 +396,7 @@ impl AppView {
             notice_fades: BTreeMap::new(),
             next_fade: 0,
             dismissed_recovery: BTreeSet::new(),
+            recovery_confirm: None,
             palette_active: None,
             recent_commands: vec![],
             preview_epoch: 0,

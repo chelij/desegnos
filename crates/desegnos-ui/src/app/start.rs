@@ -45,9 +45,69 @@ fn opened_label(opened_at_ms: u64) -> String {
     }
 }
 
+/// `editedAgo()` in `RecoveryList.tsx`: how long ago a recovery was edited.
+fn edited_ago(edited_at_ms: u64) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as u64)
+        .unwrap_or(0);
+    let minutes = now.saturating_sub(edited_at_ms) / 60_000;
+    if minutes < 1 {
+        "Edited just now".into()
+    } else if minutes < 60 {
+        format!("Edited {minutes} min ago")
+    } else if minutes < 60 * 24 {
+        format!("Edited {} hr ago", minutes / 60)
+    } else {
+        format!("Edited {} days ago", minutes / (60 * 24))
+    }
+}
+
 impl AppView {
     fn start_busy(&self) -> bool {
         self.native_busy || !self.pending.is_empty() || !self.native_queue.is_empty()
+    }
+
+    /// `.recovery-confirmation`: the inline warning that replaces a row's discard actions.
+    fn recovery_confirmation(ids: &[String], busy: bool, cx: &Context<Self>) -> Div {
+        let ids = ids.to_vec();
+        let discard =
+            ui::danger_button("confirm-discard-recovery", "Discard recovered changes", cx);
+        let discard = if busy {
+            ui::disabled(discard)
+        } else {
+            discard.on_click(cx.listener(move |s, _, _, cx| {
+                for id in &ids {
+                    s.invoke("dismiss_recovery", json!({"projectId": id}), cx);
+                }
+                s.recovery_confirm = None;
+                cx.notify();
+            }))
+        };
+        let cancel = ui::button("cancel-discard-recovery", "Cancel", cx);
+        let cancel = if busy {
+            ui::disabled(cancel)
+        } else {
+            cancel.on_click(cx.listener(|s, _, _, cx| {
+                s.recovery_confirm = None;
+                cx.notify();
+            }))
+        };
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(theme::SPACE_4))
+            .text_size(px(theme::TEXT_SM))
+            .child("Discard recovered changes? This cannot be undone.")
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap(px(theme::SPACE_3))
+                    .child(discard)
+                    .child(cancel),
+            )
     }
 
     /// `.start-preview`: an 8/5 tile on the canvas dot bed with the template outline on top.
@@ -438,6 +498,12 @@ impl AppView {
             );
         let recoveries = self.recoveries();
         if !recoveries.is_empty() {
+            let multiple = recoveries.len() >= 2;
+            let all_ids = recoveries
+                .iter()
+                .filter_map(|recovery| recovery["projectId"].as_str().map(str::to_owned))
+                .collect::<Vec<_>>();
+            let confirming = self.recovery_confirm.clone().unwrap_or_default();
             let mut section = div()
                 .flex()
                 .flex_col()
@@ -449,34 +515,109 @@ impl AppView {
                         .child("Unsaved work"),
                 );
             for recovery in recoveries {
-                let id = recovery["projectId"].clone();
-                let discard_id = id.clone();
+                let id = recovery["projectId"].as_str().unwrap_or_default().to_owned();
                 let name = recovery["name"].as_str().unwrap_or("Untitled").to_owned();
-                section = section.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(theme::SPACE_3))
-                        .p(px(theme::SPACE_4))
-                        .rounded(px(theme::RADIUS_MD))
-                        .border_1()
-                        .border_color(t.border_soft)
-                        .bg(t.surface_raised)
-                        .child(div().flex_1().min_w(px(0.)).truncate().child(name))
-                        .child(ui::button(
-                            SharedString::from(format!("discard-recovery-{discard_id}")),
-                            "Discard",
-                            cx,
-                        ))
-                        .child(ui::button(
-                            SharedString::from(format!("recover-{id}")),
-                            "Recover",
-                            cx,
-                        )
-                        .on_click(cx.listener(move |s, _, _, cx| {
-                            s.invoke("recover_project", json!({"projectId":id}), cx)
-                        }))),
-                );
+                let edited = edited_ago(recovery["editedAtMs"].as_u64().unwrap_or(0));
+                let saved = recovery["savedPath"].as_str().map(str::to_owned);
+                let subtitle = match &saved {
+                    Some(path) => format!(
+                        "{edited} · {}",
+                        path.rsplit(['/', '\\']).next().unwrap_or(path)
+                    ),
+                    None => format!("{edited} · Never saved"),
+                };
+                let mut line = div()
+                    .id(SharedString::from(format!("recovery-note-{id}")))
+                    .mt(px(3.))
+                    .truncate()
+                    .text_size(px(theme::TEXT_SM))
+                    .text_color(t.muted)
+                    .child(subtitle);
+                if let Some(path) = saved {
+                    line = line.tooltip(ui::tip(path));
+                }
+                let details = div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .child(
+                        div()
+                            .truncate()
+                            .font_weight(theme::WEIGHT_BOLD)
+                            .child(name),
+                    )
+                    .child(line);
+                let confirming_this = confirming.len() == 1 && confirming[0] == id;
+                let mut header = div()
+                    .flex()
+                    .items_center()
+                    .gap(px(theme::SPACE_3))
+                    .child(details);
+                if !confirming_this {
+                    let recover_id = id.clone();
+                    let selected = id.clone();
+                    let recover = ui::primary_button(
+                        SharedString::from(format!("recover-{recover_id}")),
+                        "Recover",
+                        cx,
+                    );
+                    let recover = if busy {
+                        ui::disabled(recover)
+                    } else {
+                        recover.on_click(cx.listener(move |s, _, _, cx| {
+                            s.invoke("recover_project", json!({"projectId": recover_id}), cx)
+                        }))
+                    };
+                    let discard = ui::button(
+                        SharedString::from(format!("discard-recovery-{selected}")),
+                        "Discard recovered changes",
+                        cx,
+                    );
+                    let discard = if busy {
+                        ui::disabled(discard)
+                    } else {
+                        discard.on_click(cx.listener(move |s, _, _, cx| {
+                            s.recovery_confirm = Some(vec![selected.clone()]);
+                            cx.notify();
+                        }))
+                    };
+                    header = header.child(recover).child(discard);
+                }
+                let mut row = div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(theme::SPACE_3))
+                    .p(px(theme::SPACE_4))
+                    .rounded(px(theme::RADIUS_MD))
+                    .border_1()
+                    .border_color(t.border_soft)
+                    .bg(t.surface_raised)
+                    .child(header);
+                if confirming_this {
+                    row = row.child(Self::recovery_confirmation(&confirming, busy, cx));
+                }
+                section = section.child(row);
+            }
+            if multiple {
+                section = section.child(if confirming.len() > 1 {
+                    Self::recovery_confirmation(&confirming, busy, cx)
+                } else {
+                    let discard = ui::button(
+                        "discard-all-recoveries",
+                        "Discard all recovered changes",
+                        cx,
+                    );
+                    let discard = if busy {
+                        ui::disabled(discard)
+                    } else {
+                        discard.on_click(cx.listener(move |s, _, _, cx| {
+                            s.recovery_confirm = Some(all_ids.clone());
+                            cx.notify();
+                        }))
+                    };
+                    div().flex().justify_end().child(discard)
+                });
             }
             inner = inner.child(section);
         }
