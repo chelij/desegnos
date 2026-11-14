@@ -1023,10 +1023,7 @@ impl AppView {
             .w_full()
             .flex()
             .flex_wrap()
-            .gap(px(crate::theme::SPACE_2))
-            .pt(px(crate::theme::SPACE_3))
-            .border_t_1()
-            .border_color(t.border_soft);
+            .gap(px(crate::theme::SPACE_2));
         if !sending {
             let label = if prepared {
                 "Start a new export"
@@ -1110,7 +1107,27 @@ impl AppView {
             };
             actions = actions.child(retry);
         }
-        content.child(actions)
+        // React pins this row to the panel bottom (`.export-panel-actions`) so it stays
+        // reachable while the export details scroll; keep it outside the scrolling content.
+        div()
+            .id("export-panel")
+            .w_full()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(content)
+            .child(
+                div()
+                    .w_full()
+                    .flex_none()
+                    .px(px(crate::theme::SPACE_5))
+                    .py(px(crate::theme::SPACE_3))
+                    .border_t_1()
+                    .border_color(t.border_soft)
+                    .bg(t.surface)
+                    .child(actions),
+            )
     }
 
     fn commit_export_folder(&mut self, cx: &mut Context<Self>) {
