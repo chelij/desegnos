@@ -39,40 +39,6 @@ impl AppView {
             )
         })
     }
-    pub(super) fn available_bindings(&self) -> Vec<Value> {
-        keymap()
-            .iter()
-            .filter(|b| {
-                b["palette"] != false
-                    && b["scope"].is_null()
-                    && (!self.home && self.workspace["project"].is_object()
-                        || b["withoutProject"] == true)
-            })
-            .flat_map(|binding| {
-                if matches!(binding["action"].as_str(), Some("nudge" | "nudgeFar")) {
-                    [
-                        ("left", "left"),
-                        ("right", "right"),
-                        ("up", "up"),
-                        ("down", "down"),
-                    ]
-                    .into_iter()
-                    .map(|(key, direction)| {
-                        let mut item = binding.clone();
-                        item["label"] = json!(format!(
-                            "{} {direction}",
-                            binding["label"].as_str().unwrap_or("Nudge")
-                        ));
-                        item["paletteKey"] = json!(key);
-                        item
-                    })
-                    .collect::<Vec<_>>()
-                } else {
-                    vec![binding.clone()]
-                }
-            })
-            .collect()
-    }
     pub(super) fn key(
         &mut self,
         event: &KeyDownEvent,
