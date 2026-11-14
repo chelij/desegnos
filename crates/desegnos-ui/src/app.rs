@@ -1618,6 +1618,7 @@ impl Render for AppView {
                     .h(px(height as f32))
                     .bg(rgba(0x0d99ff1a))
                     .border_1()
+                    .border_dashed()
                     .border_color(rgb(0x0d99ff)),
             );
         }
