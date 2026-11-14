@@ -2235,7 +2235,7 @@ impl AppView {
             self.endpoint_name(&pointer.to)
         )
     }
-    fn endpoint_name(&self, endpoint: &impl Endpoint) -> String {
+    pub(super) fn endpoint_name(&self, endpoint: &impl Endpoint) -> String {
         endpoint.name(self)
     }
     /// The layers context menu, at the pointer, over the whole window so it never clips.
@@ -2489,7 +2489,7 @@ impl AppView {
     }
 }
 
-trait Endpoint {
+pub(super) trait Endpoint {
     fn name(&self, app: &AppView) -> String;
 }
 
