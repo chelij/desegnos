@@ -561,7 +561,10 @@ impl AppView {
             }
         }
         if value["status"] == "conflict" {
-            self.modal = Some(Modal::SaveConflict(value["conflict"].clone()));
+            // React swaps the save dialog for the conflict notice (`saving.kind` becomes
+            // `conflict`), so the modal it was shown from closes.
+            self.modal = None;
+            self.save_conflict = Some(value["conflict"].clone());
         }
         if value.get("catalogue").is_some() && value.get("credential").is_some() {
             self.cache.insert("ai".into(), value.clone());

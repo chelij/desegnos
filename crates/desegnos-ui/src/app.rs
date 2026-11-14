@@ -178,7 +178,6 @@ struct OpenFailure {
 #[derive(Clone)]
 enum Modal {
     Save,
-    SaveConflict(Value),
     Quit,
     UpdateInstalled,
     CloseProject(String),
@@ -288,6 +287,9 @@ pub struct AppView {
     /// The menu's open submenu, by entry id.
     menu_sub: Option<String>,
     modal: Option<Modal>,
+    /// The save the backend is waiting on: React's save-conflict notice, shown in the banner
+    /// place rather than a dialog (`src/SaveConflict.tsx`).
+    save_conflict: Option<Value>,
     /// The grid settings form's draft: every control edits it, and only `Save grid settings`
     /// writes it to the project. Reset whenever the surface opens.
     grid_draft: Option<grid::GridDraft>,
@@ -420,6 +422,7 @@ impl AppView {
             menu_width: Rc::new(Cell::new(px(220.))),
             menu_sub: None,
             modal: None,
+            save_conflict: None,
             grid_draft: None,
             fields: Fields::default(),
             property_fields: property_fields::PropertyFields::default(),
