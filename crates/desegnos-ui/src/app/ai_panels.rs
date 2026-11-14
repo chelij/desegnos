@@ -13,6 +13,7 @@ struct Area {
     prompt: String,
     exists: bool,
     done: bool,
+    edited: bool,
     conflict: String,
 }
 
@@ -1337,18 +1338,66 @@ impl AppView {
                 reply = reply.child(row);
             }
         }
-        let blocked = areas
-            .iter()
-            .filter(|area| terminal && !stale && !area.conflict.is_empty())
-            .collect::<Vec<_>>();
+        // Only an AI-declared gap, plainly worded and not yet reworded, needs the user's input.
+        let rejected = matches!(status.as_str(), "blocked" | "failed" | "unknown")
+            && (job["validationEvents"].as_array().is_some_and(|events| {
+                events
+                    .iter()
+                    .any(|event| event["elementId"].is_null() && event["kind"] == "replyStructure")
+            }) || job["problemKind"] == "rejected");
+        let mut blocked = vec![];
+        if terminal && !rejected {
+            for area in &areas {
+                if area.edited {
+                    continue;
+                }
+                if let Some(reason) = plain_reason(&area.conflict) {
+                    blocked.push((area, reason));
+                }
+            }
+        }
         if !blocked.is_empty() {
             reply = reply.child(
                 div()
                     .font_weight(FontWeight::BOLD)
                     .child("Needs your input"),
             );
-            for area in blocked {
+            for (area, reason) in blocked {
                 let element_id = area.element_id;
+                let fix = resolution_action(&area.conflict);
+                let mut actions = div().flex().flex_wrap().gap_2().child(self.panel_button(
+                    &format!("generation-resend-{element_id}"),
+                    "Resend this request",
+                    true,
+                    false,
+                    move |s, _, cx| {
+                        let project = s.session.project();
+                        s.invoke(
+                            "prepare_generation",
+                            json!({"projectId":project.id,"revision":project.revision,"elementIds":[element_id]}),
+                            cx,
+                        );
+                    },
+                    cx,
+                ));
+                actions = actions.child(self.panel_button(
+                    &format!("generation-input-change-{element_id}"),
+                    "Change request",
+                    false,
+                    false,
+                    move |s, _, cx| s.edit_area_request(element_id, cx),
+                    cx,
+                ));
+                if let Some(fix) = fix {
+                    actions = actions.child(self.panel_button(
+                        &format!("generation-fix-{element_id}"),
+                        fix_label(fix),
+                        false,
+                        false,
+                        move |s, _, cx| s.open_generation_fix(fix, cx),
+                        cx,
+                    ));
+                }
                 reply = reply
                     .child(
                         div()
@@ -1356,24 +1405,8 @@ impl AppView {
                             .text_color(chrome_color(0x666666, cx))
                             .child(format!("{} · {}", area.page, area.label)),
                     )
-                    .child(div().child(area.conflict.clone()))
-                    .child(
-                        div().flex().gap_2().child(self.panel_button(
-                            &format!("generation-resend-{element_id}"),
-                            "Resend this request",
-                            true,
-                            false,
-                            move |s, _, cx| {
-                                let project = s.session.project();
-                                s.invoke(
-                                    "prepare_generation",
-                                    json!({"projectId":project.id,"revision":project.revision,"elementIds":[element_id]}),
-                                    cx,
-                                );
-                            },
-                            cx,
-                        )),
-                    );
+                    .child(div().child(reason))
+                    .child(actions);
             }
         }
         if working && status == "generating" {
@@ -1607,6 +1640,11 @@ impl AppView {
                     )
                 })
                 .map(|request| request.text.clone());
+            let edited = prompts.get(&element_id).is_some_and(|sent| {
+                current
+                    .as_ref()
+                    .is_some_and(|current| sent.trim() != current.trim())
+            });
             let prompt = prompts
                 .get(&element_id)
                 .cloned()
@@ -1633,6 +1671,7 @@ impl AppView {
                 prompt,
                 exists: element.is_some(),
                 done: outcome["status"] == "implemented",
+                edited,
                 conflict: if outcome["status"] == "conflict" {
                     outcome["explanation"]
                         .as_str()
@@ -1644,6 +1683,18 @@ impl AppView {
             });
         }
         areas
+    }
+
+    /// Open the surface a plain-language reason names as the place to fix it.
+    fn open_generation_fix(&mut self, fix: &'static str, cx: &mut Context<Self>) {
+        match fix {
+            "aiSettings" => self.show_panel("ai", cx),
+            "import" => self.show_panel("import", cx),
+            _ => {
+                self.cache.insert("brief-tab".into(), json!("decisions"));
+                self.show_panel("project", cx);
+            }
+        }
     }
 
     fn edit_area_request(&mut self, element_id: Uuid, cx: &mut Context<Self>) {
@@ -1790,6 +1841,219 @@ fn bytes(received: u64) -> String {
 
 fn stale_result(job: &Value) -> bool {
     job["status"] == "blocked" && job["problemKind"] == "stale"
+}
+
+fn reason_text(reason: &str) -> String {
+    reason.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn reason_words(text: &str) -> Vec<&str> {
+    text.split(|value: char| !(value.is_alphanumeric() || value == '_'))
+        .filter(|word| !word.is_empty())
+        .collect()
+}
+
+/// A model explanation may use punctuation freely but must not leak internals.
+fn technical_reason(reason: &str) -> bool {
+    let text = reason_text(reason);
+    text.chars().any(|value| {
+        matches!(
+            value,
+            '\n' | '\r' | '<' | '>' | '`' | '{' | '}' | '[' | ']' | '\\'
+        )
+    }) || text.to_ascii_lowercase().contains("data-desegnos")
+        || has_uuid(&text)
+        || reason_words(&text).into_iter().any(jargon_word)
+        || has_camel_case(&text)
+}
+
+fn jargon_word(word: &str) -> bool {
+    matches!(
+        word.to_ascii_lowercase().as_str(),
+        "region"
+            | "regions"
+            | "candidate"
+            | "candidates"
+            | "schema"
+            | "schemas"
+            | "validate"
+            | "validated"
+            | "validates"
+            | "validation"
+            | "validator"
+            | "selector"
+            | "selectors"
+            | "dossier"
+            | "dossiers"
+            | "revision"
+            | "revisions"
+            | "excerpt"
+            | "excerpts"
+            | "dom"
+            | "css"
+            | "html"
+            | "javascript"
+            | "stack"
+            | "finite"
+    )
+}
+
+/// `\b[\da-f]{8}-[\da-f-]{27,}\b`
+fn has_uuid(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let word = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
+    for start in 0..bytes.len() {
+        if start > 0 && word(bytes[start - 1]) {
+            continue;
+        }
+        let head = &bytes[start..];
+        if head.len() < 36 || !head[..8].iter().all(u8::is_ascii_hexdigit) || head[8] != b'-' {
+            continue;
+        }
+        let tail = &head[9..];
+        let mut run = 0;
+        while run < tail.len() && (tail[run].is_ascii_hexdigit() || tail[run] == b'-') {
+            run += 1;
+        }
+        if run >= 27 && tail.get(run).is_none_or(|byte| !word(*byte)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// `\b[a-z]+[A-Z]\w*\b`: camelCase identifiers such as pageId leak implementation names.
+fn has_camel_case(text: &str) -> bool {
+    for word in reason_words(text) {
+        let mut lowercase = 0;
+        for value in word.chars() {
+            if value.is_ascii_lowercase() {
+                lowercase += 1;
+            } else if value.is_ascii_uppercase() && lowercase > 0 {
+                return true;
+            } else {
+                break;
+            }
+        }
+    }
+    false
+}
+
+/// The AI's own plain-language reason for an area, trimmed to its first sentence.
+fn plain_reason(explanation: &str) -> Option<String> {
+    let text = reason_text(explanation);
+    if text.is_empty() || technical_reason(&text) {
+        return None;
+    }
+    let mut rest = text.as_str();
+    for (index, value) in text.char_indices() {
+        if matches!(value, '.' | '!' | '?') {
+            let end = index + value.len_utf8();
+            let following = &text[end..];
+            if following.is_empty() || following.starts_with(char::is_whitespace) {
+                rest = &text[..end];
+                break;
+            }
+        }
+    }
+    let sentence = if rest.chars().count() > 200 {
+        format!("{}…", rest.chars().take(197).collect::<String>().trim_end())
+    } else {
+        rest.to_owned()
+    };
+    if sentence.ends_with(['.', '!', '?', '…']) {
+        Some(sentence)
+    } else {
+        Some(format!("{sentence}."))
+    }
+}
+
+/// Map a plain-language reason to the surface that can resolve it, when one applies.
+fn resolution_action(reason: &str) -> Option<&'static str> {
+    let lowered = reason_text(reason).to_ascii_lowercase();
+    let words = reason_words(&lowered);
+    let any = |list: &[&str]| words.iter().any(|word| list.contains(word));
+    let pair = |first: &str, second: &str| {
+        words
+            .windows(2)
+            .any(|window| window[0] == first && window[1] == second)
+    };
+    if any(&[
+        "api",
+        "credential",
+        "account",
+        "connect",
+        "service",
+        "payment",
+        "booking",
+        "database",
+        "server",
+        "backend",
+        "hosting",
+        "subscription",
+        "component",
+        "package",
+        "library",
+        "plugin",
+        "dependency",
+        "module",
+        "signin",
+        "login",
+        "integrat",
+        "capabilit",
+    ]) || pair("sign", "in")
+        || pair("log", "in")
+    {
+        return Some("aiSettings");
+    }
+    if any(&[
+        "which",
+        "choose",
+        "prefer",
+        "decide",
+        "decision",
+        "direction",
+        "identity",
+        "brand",
+        "business",
+        "company",
+        "contact",
+        "phone",
+        "address",
+        "email",
+        "audience",
+        "tone",
+        "legal",
+        "copyright",
+    ]) {
+        return Some("brief");
+    }
+    if any(&[
+        "file",
+        "asset",
+        "photo",
+        "image",
+        "logo",
+        "font",
+        "icon",
+        "screenshot",
+        "document",
+        "pdf",
+        "upload",
+        "template",
+        "source",
+    ]) {
+        return Some("import");
+    }
+    None
+}
+
+fn fix_label(fix: &str) -> &'static str {
+    match fix {
+        "aiSettings" => "AI settings",
+        "import" => "Import…",
+        _ => "Project brief",
+    }
 }
 
 fn review_reason(job: &Value) -> String {
