@@ -818,24 +818,51 @@ impl AppView {
                             .child("Folder"),
                     )
                     .child(
-                        Input::new(&folder)
-                            .small()
-                            .h(px(crate::theme::CONTROL_MD))
-                            .w_full()
-                            .rounded(px(crate::theme::RADIUS_SM))
-                            .border_color(t.border)
-                            .bg(t.surface_raised)
-                            .text_size(px(crate::theme::TEXT_SM)),
+                        div()
+                            .capture_key_down(cx.listener(
+                                |s, event: &KeyDownEvent, window, cx| {
+                                    if event.keystroke.key == "escape" {
+                                        let destination = s.export_destination();
+                                        let folder = s.fields.state(
+                                            "export-folder",
+                                            destination.clone(),
+                                            FieldMode::Single,
+                                            window,
+                                            cx,
+                                        );
+                                        folder.update(cx, |input, cx| {
+                                            input.set_value(destination, window, cx)
+                                        });
+                                        cx.notify();
+                                    }
+                                },
+                            ))
+                            .child(
+                                Input::new(&folder)
+                                    .small()
+                                    .h(px(crate::theme::CONTROL_MD))
+                                    .w_full()
+                                    .rounded(px(crate::theme::RADIUS_SM))
+                                    .border_color(t.border)
+                                    .bg(t.surface_raised)
+                                    .text_size(px(crate::theme::TEXT_SM))
+                                    .disabled(exporting),
+                            ),
                     ),
             )
-            .child(
-                div().flex().child(
-                    crate::ui::button("export-pick-folder", "Choose folder…", cx)
-                        .on_click(cx.listener(|s, _, _, cx| {
-                            s.invoke("pick_export_destination", json!({}), cx)
-                        })),
-                ),
-            );
+            .child(div().flex().child(if exporting {
+                crate::ui::disabled(crate::ui::button(
+                    "export-pick-folder",
+                    "Choose folder…",
+                    cx,
+                ))
+            } else {
+                crate::ui::button("export-pick-folder", "Choose folder…", cx).on_click(
+                    cx.listener(|s, _, _, cx| {
+                        s.invoke("pick_export_destination", json!({}), cx)
+                    }),
+                )
+            }));
         if !job.is_null() {
             let writing = prepared && sending && !preview_busy;
             let mut headline = div().flex().items_center().gap_1().child(
