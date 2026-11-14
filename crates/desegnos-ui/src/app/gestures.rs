@@ -6,6 +6,7 @@ use desegnos_core::{
 /// New-layer colours, named as the reference canvas names them.
 const SHAPE_FILL: &str = "#d9d9d9";
 const BORDER_COLOUR: &str = "#d2d2d2";
+const SURFACE_COLOUR: &str = "#ffffff";
 const TEXT_COLOUR: &str = "#1a1a1a";
 /// New text and lines take this on a dark page so they stay readable, as in the reference.
 pub(super) const DARK_TEXT_COLOUR: &str = "#f2f2f2";
@@ -23,6 +24,55 @@ impl AppView {
             }
             picked => picked,
         }
+    }
+    /// The fill, stroke and text colour last picked in Properties, applied to a layer that
+    /// was not drawn: shapes take the fill and stroke, lines the stroke, text the text
+    /// colour. `surface` is the fill of the box, or the page background, a new shape is
+    /// drawn into, whose fill it must not repeat, as React's `withPickedColours` has it.
+    pub(super) fn with_picked_colours(
+        &self,
+        mut element: Element,
+        surface: Option<&str>,
+    ) -> Element {
+        let shape = matches!(element.kind, ElementKind::Box | ElementKind::Ellipse);
+        if shape {
+            element.style.fill = self.shape_fill(surface.unwrap_or_default());
+        }
+        if (shape || element.kind == ElementKind::Line)
+            && let Some(stroke) = self.picked("stroke")
+        {
+            element.style.stroke.color = stroke;
+        }
+        if element.kind == ElementKind::Text
+            && let Some(colour) = self.picked("text").flatten()
+        {
+            element.style.text_style.color = colour;
+        }
+        element
+    }
+    /// New layers on a dark page start with light text and lines so they stay readable, as
+    /// React's `forBackground` does.
+    pub(super) fn for_background(
+        mut element: Element,
+        page: Option<&desegnos_core::Page>,
+    ) -> Element {
+        if !page.is_some_and(|page| page.color_scheme() == "dark") {
+            return element;
+        }
+        // On a dark page the default button turns light so it does not disappear.
+        if element.kind == ElementKind::Button && element.style.fill.as_deref() == Some(TEXT_COLOUR)
+        {
+            element.style.fill = Some(SURFACE_COLOUR.into());
+            element.style.text_style.color = TEXT_COLOUR.into();
+            return element;
+        }
+        if element.style.stroke.color.as_deref() == Some(TEXT_COLOUR) {
+            element.style.stroke.color = Some(DARK_TEXT_COLOUR.into());
+        }
+        if element.style.text_style.color == TEXT_COLOUR {
+            element.style.text_style.color = DARK_TEXT_COLOUR.into();
+        }
+        element
     }
     /// Switch tools, dropping the request draft when the request tool is left.
     pub(super) fn set_tool(&mut self, tool: &'static str) {
