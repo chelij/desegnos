@@ -325,7 +325,80 @@ impl AppView {
         ((dx, dy), guides)
     }
 
-    fn gesture_commands(&self, drag: &Drag) -> Vec<Command> {
+    /// React's drop retargets a dragged layer to the boundary under the pointer, moving it to
+    /// that page and linked size and measuring it from that boundary's own origin.
+    fn dragged_moves(&self, drag: &Drag) -> Vec<desegnos_core::ElementMove> {
+        let [offset_x, offset_y, zoom] = drag.camera;
+        let point = (
+            (f64::from(drag.start.x) - offset_x + drag.dx) / zoom,
+            (f64::from(drag.start.y) - offset_y + drag.dy) / zoom,
+        );
+        let target = self.boundary_at(point.0, point.1);
+        let ((dx, dy), _) = self.drag_translation(drag);
+        let mut moves = Vec::with_capacity(drag.origins.len());
+        for hit in &drag.origins {
+            let page_changed = target.as_ref().is_some_and(|(page, _)| *page != hit.page);
+            let page_id = target.as_ref().map_or(hit.page, |(page, _)| *page);
+            let size_id = if page_changed {
+                None
+            } else {
+                Some(target.as_ref().map_or(hit.size, |(_, size)| size.id))
+            };
+            let page = self.session.project().page(page_id).ok();
+            // A layer dropped on another boundary takes the destination page's base
+            // boundary, even when the pointer landed on one of its linked sizes.
+            let boundary = if page_changed {
+                page.and_then(|page| page.sizes.first())
+            } else {
+                size_id.and_then(|size_id| page.and_then(|page| page.size(size_id)))
+            };
+            let Some(boundary) = boundary else {
+                continue;
+            };
+            // A same-page move keeps the layer in its parent, so only the boundary origins
+            // differ; a page change drops it at that page's root.
+            let rect = if page_changed {
+                Rect {
+                    x: hit.rect.x + dx - boundary.x,
+                    y: hit.rect.y + dy - boundary.y,
+                    width: hit.element.rect.width,
+                    height: hit.element.rect.height,
+                }
+            } else {
+                let from = self
+                    .session
+                    .project()
+                    .page(hit.page)
+                    .ok()
+                    .and_then(|page| page.size(hit.size))
+                    .map_or((0., 0.), |size| (size.x, size.y));
+                Rect {
+                    x: hit.element.rect.x + dx + from.0 - boundary.x,
+                    y: hit.element.rect.y + dy + from.1 - boundary.y,
+                    width: hit.element.rect.width,
+                    height: hit.element.rect.height,
+                }
+            };
+            moves.push(desegnos_core::ElementMove {
+                id: hit.element.id,
+                to_page_id: page_id,
+                to_parent_id: if page_changed { None } else { hit.parent },
+                index: if page_changed {
+                    page.map_or(0, |page| page.elements.len())
+                } else {
+                    hit.index
+                },
+                rect,
+                size_id,
+                all_sizes: !page_changed
+                    && self.edit_all_sizes
+                    && target.as_ref().is_none_or(|(_, size)| size.id == hit.size),
+            });
+        }
+        moves
+    }
+
+    fn gesture_commands(&self, drag: &Drag, commit: bool) -> Vec<Command> {
         if let Some(item) = &drag.item
             && !matches!(item, DragItem::Reference(_))
         {
@@ -370,6 +443,34 @@ impl AppView {
                 requests: vec![],
                 pictures: BTreeMap::new(),
             }];
+        }
+        if drag.resize.is_none() && commit {
+            let moves = self.dragged_moves(drag);
+            let reference = drag
+                .references
+                .iter()
+                .map(|reference| {
+                    (
+                        reference.id,
+                        Rect {
+                            x: reference.rect.x + dx,
+                            y: reference.rect.y + dy,
+                            ..reference.rect
+                        },
+                    )
+                })
+                .collect::<Vec<_>>();
+            let mut commands = vec![];
+            if !moves.is_empty() {
+                commands.push(Command::MoveElements { moves });
+            }
+            if !reference.is_empty() {
+                commands.push(Command::TransformCanvas {
+                    elements: vec![],
+                    reference,
+                });
+            }
+            return commands;
         }
         let mut pages: BTreeMap<Uuid, Vec<ElementPatch>> = BTreeMap::new();
         let before = transform::bounds_rects(
@@ -573,7 +674,7 @@ impl AppView {
             && !matches!(drag.item, Some(DragItem::Draw(_)))
             && drag.dx.abs() + drag.dy.abs() > 2.
         {
-            let commands = self.gesture_commands(self.drag.as_ref().unwrap());
+            let commands = self.gesture_commands(self.drag.as_ref().unwrap(), false);
             let mut preview = self.session.project().clone();
             for command in commands {
                 if let Ok(next) = preview.apply(preview.revision, command) {
@@ -710,8 +811,43 @@ impl AppView {
                 // A request update is burstable; clear the last one so each drag is one step.
                 self.invoke("end_history_step", json!({}), cx);
             }
-            let commands = self.gesture_commands(&drag);
-            if drag.resize.is_some() {
+            // React reselects the layers where they landed, so a cross-boundary drop keeps
+            // them selected.
+            let moved = if drag.resize.is_none() && !drag.modifiers.alt {
+                self.dragged_moves(&drag)
+            } else {
+                vec![]
+            };
+            let commands = self.gesture_commands(&drag, true);
+            let mut destinations = BTreeMap::new();
+            for movement in &moved {
+                let size = movement.size_id.or_else(|| {
+                    self.session
+                        .project()
+                        .page(movement.to_page_id)
+                        .ok()
+                        .and_then(|page| page.sizes.first())
+                        .map(|size| size.id)
+                });
+                if let Some(size) = size {
+                    destinations.insert(movement.id, (movement.to_page_id, size));
+                }
+            }
+            if let Some((_, element, _)) = self.selected
+                && let Some(&(page, size)) = destinations.get(&element)
+            {
+                self.selected = Some((page, element, size));
+            }
+            self.additional = self
+                .additional
+                .iter()
+                .map(|&(page, element, size)| {
+                    destinations
+                        .get(&element)
+                        .map_or((page, element, size), |&(page, size)| (page, element, size))
+                })
+                .collect();
+            if drag.resize.is_some() || commands.len() > 1 {
                 // A resize is one gesture: whatever it patches, layers and notes together,
                 // comes back with one undo.
                 self.execute_edit_commands(commands, cx);
