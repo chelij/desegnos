@@ -774,36 +774,6 @@ impl AppView {
                     self.additional.insert((hit.page, hit.element.id, hit.size));
                 }
             }
-            for item in &self.session.project().reference {
-                if item.rect.x >= x
-                    && item.rect.y >= y
-                    && item.rect.x + item.rect.width <= x + width
-                    && item.rect.y + item.rect.height <= y + height
-                {
-                    self.selected_items.insert(CanvasItem::Reference(item.id));
-                }
-            }
-            for pointer in &self.session.project().pointers {
-                if let Some((from, to)) = self.pointer_points(pointer)
-                    && [from, to]
-                        .iter()
-                        .all(|p| p.x >= x && p.y >= y && p.x <= x + width && p.y <= y + height)
-                {
-                    self.selected_items.insert(CanvasItem::Pointer(pointer.id));
-                }
-            }
-            for request in &self.session.project().requests {
-                if let Some(area) = &request.area {
-                    let rect = area.shape.bounds();
-                    if rect.x >= x
-                        && rect.y >= y
-                        && rect.x + rect.width <= x + width
-                        && rect.y + rect.height <= y + height
-                    {
-                        self.selected_items.insert(CanvasItem::Request(request.id));
-                    }
-                }
-            }
             if self.selected.is_none() {
                 self.selected = self.additional.pop_first();
             }
