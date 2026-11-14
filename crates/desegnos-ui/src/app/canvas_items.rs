@@ -608,28 +608,6 @@ impl AppView {
                     .child(note),
             );
         }
-        for (kind, label) in [
-            (PointerKind::Reference, "Read only"),
-            (PointerKind::Change, "May change"),
-        ] {
-            body = body.child(self.button(
-                &format!("pointer-kind-{label}"),
-                label,
-                move |s, _, cx| {
-                    s.execute(
-                        Command::UpdatePointer {
-                            pointer_id: id,
-                            from: None,
-                            to: None,
-                            comment: None,
-                            kind: Some(kind),
-                        },
-                        cx,
-                    )
-                },
-                cx,
-            ));
-        }
         body.child(self.button(
             "remove-pointer",
             "Delete pointer",
