@@ -595,32 +595,32 @@ impl AppView {
                 self.invoke("start_generation", json!({"jobId":value["jobId"]}), cx);
             }
             if matches!(name, "start_generation" | "retry_generation") {
-                let mut started = self
+                self.modal = None;
+            }
+            // A finished result applies itself, including one restored with the project, as
+            // React's automatic flow does. No suggested rule is accepted without the user.
+            if name != "get_past_generation" && value["status"] == "ready" {
+                let attempts = value["attempts"].as_array().map_or(0, Vec::len);
+                let key = format!(
+                    "{}:{attempts}",
+                    value["jobId"].as_str().unwrap_or_default()
+                );
+                let mut applied = self
                     .cache
-                    .get("started-generations")
+                    .get("applied-generations")
                     .and_then(Value::as_array)
                     .cloned()
                     .unwrap_or_default();
-                started.push(value["jobId"].clone());
-                self.cache
-                    .insert("started-generations".into(), json!(started));
-                self.modal = None;
-            }
-            if value["status"] == "ready"
-                && self
-                    .cache
-                    .get("started-generations")
-                    .and_then(Value::as_array)
-                    .is_some_and(|jobs| jobs.contains(&value["jobId"]))
-            {
-                if let Some(jobs) = self
-                    .cache
-                    .get_mut("started-generations")
-                    .and_then(Value::as_array_mut)
-                {
-                    jobs.retain(|id| id != &value["jobId"]);
+                if !applied.contains(&json!(key)) {
+                    applied.push(json!(key));
+                    self.cache
+                        .insert("applied-generations".into(), json!(applied));
+                    self.invoke(
+                        "apply_generation",
+                        json!({"jobId":value["jobId"],"acceptedDecisionIndices":json!([])}),
+                        cx,
+                    );
                 }
-                self.invoke("apply_generation",json!({"jobId":value["jobId"],"acceptedDecisionIndices":value.get("recommendedDecisionIndices").cloned().unwrap_or(json!([]))}),cx);
             }
         }
         if matches!(
