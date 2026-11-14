@@ -1364,6 +1364,15 @@ impl AppView {
 }
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // A Home control that opened a project leaves with the start page; the keyboard goes
+        // to the editor, as the page does in React once the pressed button is gone.
+        if !self.home
+            && window
+                .focused(cx)
+                .is_some_and(|focused| self.start_focus.values().any(|h| *h == focused))
+        {
+            window.focus(&self.focus);
+        }
         let mode = match self
             .cache
             .get("get_app_settings")

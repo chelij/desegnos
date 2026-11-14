@@ -31,8 +31,8 @@ if(!process.argv.includes('--isolated')){
   await key('z',['Control']);await delay(400);await key('z',['Control','Shift']);await delay(500);
   await click(370,320);await key('F2');await delay(600);await key('a',['Control']);await input({action:'text',text:'Hero block'});await key('Return');await delay(1000);await shot('renamed-layer');await click(200,700);await delay(1000);
   await key('s',['Control']);await delay(500);await shot('save-dialog');
-  await click(width/2,height/2-11);await key('a',['Control']);await input({action:'text',text:'Native GPUI project'});await delay(2500);await shot('save-name');
-  await click(width/2+94,height/2+60);await delay(2500);await shot('saved-editor');
+  await click(width/2,height/2-36);await key('a',['Control']);await input({action:'text',text:'Native GPUI project'});await delay(2500);await shot('save-name');
+  await click(width/2+76,height/2+86);await delay(2500);await shot('saved-editor');
   const files=await readdir(join(folder,'projects'),{recursive:true});const project=files.find(f=>f.endsWith('.desegnos'));assert.ok(project,'Save did not produce a project file');
   const inspectProject=async()=>JSON.parse((await exec('python3',['-c',`import sys,sqlite3,json
 c=sqlite3.connect('file:'+sys.argv[1]+'?mode=ro',uri=True)
@@ -79,7 +79,7 @@ print(json.dumps(parts))`,join(folder,'projects',project)])).stdout);
   await click(width-18,68);await delay(400);assert.equal((await settings()).editorLayout.propertiesCollapsed,true);
   await click(width-18,92);await delay(400);assert.equal((await settings()).editorLayout.layersCollapsed,true);await shot('collapsed-dock');
   await click(width-18,68);await delay(350);await click(width-18,height-40);await delay(400);assert.equal((await settings()).editorLayout.propertiesCollapsed,false);assert.equal((await settings()).editorLayout.layersCollapsed,false);
-  const selected=screen({x:after[0].rect.x+after[0].rect.width/2,y:after[0].rect.y+after[0].rect.height/2});await input({action:'click',point:selected});await key('F2');await delay(600);await key('a',['Control']);await input({action:'text',text:'Autosaved first edit'});await delay(300);await key('Return');await delay(400);await click(width-150,128);await delay(600);await key('a',['Control']);await input({action:'text',text:'Autosaved final edit'});await delay(300);await shot('autosave-draft');await key('Return');
+  const selected=screen({x:after[0].rect.x+after[0].rect.width/2,y:after[0].rect.y+after[0].rect.height/2});await input({action:'click',point:selected});await key('F2');await delay(600);await key('a',['Control']);await input({action:'text',text:'Autosaved first edit'});await delay(1500);await key('Return');await delay(1500);await click(width-150,128);await delay(1000);await key('a',['Control']);await input({action:'text',text:'Autosaved final edit'});await delay(1500);await shot('autosave-draft');await key('Return');
   const readAutosave=async()=>JSON.parse((await exec('python3',['-c',`import sqlite3,json,sys
 c=sqlite3.connect('file:'+sys.argv[1]+'?mode=ro',uri=True)
 r=c.execute("select v.manifest from versions v join branches b on b.head=v.id where b.name='__autosave'").fetchone()

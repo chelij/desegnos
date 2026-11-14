@@ -32,8 +32,8 @@ The port is feature-complete on Linux against the previous frontend's smoke flow
 Last full pass: 2026-11-14, on Linux (X11 via Xvfb), debug and release builds.
 
 - Full workspace: **533 Rust tests passed**. Workspace Clippy with warnings denied is clean. Generated contracts are current (`npm run generate:contract`).
-- Private native-service check (`tests/native/gpui-services.mjs`): passes. Evidence: `test-results/gpui-services-WCAImY`.
-- Normal entry point (`tests/native/gpui-editor.mjs`): passes. Evidence: `test-results/gpui-editor-cfS7Pc`. It covers startup, saving, rename, native and inline text entry, undo/redo, resizing, mixed clipboard/deletion/resizing with one-step undo, autosave recovery, responsive-width preview, dark appearance and dock persistence. The debug build applies typed text slowly under software rendering, so the check waits about 1.5 s around inline text edits.
+- Private native-service check (`tests/native/gpui-services.mjs`): passes. Evidence: `test-results/gpui-services-ywFb4P`.
+- Normal entry point (`tests/native/gpui-editor.mjs`): passes. Evidence: `test-results/gpui-editor-3mQCsi`. It covers startup, saving, rename, native and inline text entry, undo/redo, resizing, mixed clipboard/deletion/resizing with one-step undo, autosave recovery, responsive-width preview, dark appearance and dock persistence. The debug build applies typed text slowly under software rendering, so the check waits about 1.5 s around inline text edits.
 - Release build (`npm run release:local`): passes, including the same editor workflow through the release `desegnos` entry point. It does not install a distribution package.
 - Visual parity: `tests/native/gpui-visual.mjs` drives the GPUI app through the same 41 states as the Tauri reference (`test-results/visual-audit/tauri/`, captured from the previous frontend) and writes same-named shots to `test-results/visual-audit/gpui/`. All 41 states capture without a crash. All 41 pairs were read on 2026-11-13; the 13 differences found were fixed and the affected pairs re-read. All 41 dark pairs were read too; the four differences found there were fixed. `GPUI_VISUAL_THEME=dark` captures the dark theme into `gpui-dark/`, against `tauri-dark/` (from `DESEGNOS_SMOKE_SHOTS=1 DESEGNOS_SMOKE_THEME=dark node tests/native/canvas-smoke.mjs --skip-build`). The capture clicks by window coordinates, so layout changes need its constants updated.
 - GUI checks run on guarded virtual displays with private data and a private session bus. They check the original desktop connection after cleanup.
@@ -42,15 +42,17 @@ Last full pass: 2026-11-14, on Linux (X11 via Xvfb), debug and release builds.
 
 Parity with the previous frontend comes first; GPUI-only improvements wait until this list is empty.
 
-- Keyboard shortcuts section headings and the Home heading have no letter spacing: this GPUI build cannot render it.
-- A narrowed text layer keeps its saved width and does not re-wrap, as before, but its selection box follows the saved width where the previous frontend's box hugs the glyphs.
-- Reduced motion is read from GTK's animation setting; desktops that do not mirror it there still get the fades.
-- On a dark page the new-text draft is drawn dark until it is committed; the previous frontend shows the light colour while typing.
-- Remembered stroke and text colours and the dark-page defaults apply to drawn layers only, not to panel insert, paste or drop.
-- Boundary-to-boundary alignment snapping while drawing a page is not ported.
-- Matched from the previous frontend's source on 2026-11-14 but not exercised in the running app: fit selection, zoom rectangle and Play fit margins, staged Escape, notice fades and replay, the disabled Grid Save button (invalid, busy, saving), palette Home/End, Ctrl+Enter in text, Alt while drawing a page, remembered stroke and text colours, light defaults on dark pages, the per-project export folder, and pasting the HTML clipboard entry from another window.
+On 2026-11-14 eight read-only audits (Properties, Layers, canvas, commands and shortcuts, Home and Preferences, side panels, AI surfaces, dialogs and notices) compared the two frontends' source and reported 115 differences. Each went to its own fix run, which first re-checked the claim against the previous frontend: 105 were fixed and 10 skipped as wrong or already fixed. One fix was wrong and was reverted after measurement: the Home tile preview follows the 180x120 drawing (138 px), not the CSS 8:5 bed.
 
-Not differences: the reference shots show the canvas 65 px further left from state 28 on. Nothing in the previous frontend's source pans the canvas when a panel opens; the shift comes from the smoke test's own focus calls scrolling the canvas container.
+Still different or unproven:
+
+- Headings have no letter spacing: this GPUI build cannot render it.
+- Reduced motion is read from GTK's animation setting; desktops that do not mirror it there still get the fades.
+- A drawn request area shows selection handles in GPUI; the previous frontend shows only its dashed outline.
+- With several layers selected, Layers highlights fewer rows than the previous frontend does.
+- Most audit fixes, and the earlier behavioural parity fixes, were matched from the previous frontend's source and are covered only by the captures and the editor check, not exercised one by one in the running app. Pasting the HTML clipboard entry from another window is untested.
+
+Not differences: the reference shots show the canvas 65 px further left from state 28 on. Nothing in the previous frontend's source pans the canvas when a panel opens.
 
 ## Remaining work
 
