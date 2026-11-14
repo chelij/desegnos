@@ -39,40 +39,6 @@ impl AppView {
             )
         })
     }
-    pub(super) fn available_bindings(&self) -> Vec<Value> {
-        keymap()
-            .iter()
-            .filter(|b| {
-                b["palette"] != false
-                    && b["scope"].is_null()
-                    && (!self.home && self.workspace["project"].is_object()
-                        || b["withoutProject"] == true)
-            })
-            .flat_map(|binding| {
-                if matches!(binding["action"].as_str(), Some("nudge" | "nudgeFar")) {
-                    [
-                        ("left", "left"),
-                        ("right", "right"),
-                        ("up", "up"),
-                        ("down", "down"),
-                    ]
-                    .into_iter()
-                    .map(|(key, direction)| {
-                        let mut item = binding.clone();
-                        item["label"] = json!(format!(
-                            "{} {direction}",
-                            binding["label"].as_str().unwrap_or("Nudge")
-                        ));
-                        item["paletteKey"] = json!(key);
-                        item
-                    })
-                    .collect::<Vec<_>>()
-                } else {
-                    vec![binding.clone()]
-                }
-            })
-            .collect()
-    }
     pub(super) fn key(
         &mut self,
         event: &KeyDownEvent,
@@ -80,10 +46,10 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         let key = event.keystroke.key.as_str();
-        if self.panel == Some("palette") {
+        if self.palette_open {
             let handled = match key {
                 "escape" => {
-                    self.panel = None;
+                    self.palette_open = false;
                     window.focus(&self.focus);
                     true
                 }
@@ -139,6 +105,10 @@ impl AppView {
                 cx.notify();
                 return;
             }
+        }
+        if self.panel == Some("menu") && self.menu_key(key, event, window, cx) {
+            cx.stop_propagation();
+            return;
         }
         if key == "enter" && !self.polygon_points.is_empty() {
             self.finish_polygon(cx);
@@ -589,7 +559,8 @@ impl AppView {
             "commandPalette" => {
                 self.fields.reset("command-search");
                 self.palette_active = None;
-                self.show_panel("palette", cx);
+                self.palette_opens += 1;
+                self.palette_open = true;
             }
             "help" => self.show_panel("help", cx),
             _ => return false,

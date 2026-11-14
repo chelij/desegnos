@@ -1418,13 +1418,5 @@
     "scope": "presentation",
     "palette": false,
     "display": "Escape"
-  },
-  {
-    "action": "styleGuide",
-    "repeat": false,
-    "label": "Style guide",
-    "group": "View",
-    "keys": [],
-    "display": ""
   }
 ]

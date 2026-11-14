@@ -203,7 +203,7 @@ impl AppView {
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
             .on_key_up(cx.listener(Self::key_up));
-        body = body.child(self.render_header(cx));
+        body = body.child(self.render_header(window, cx));
         body = body.child(div().h(px(TOP as f32)).flex_none());
         let mut rail = div()
             .id("start-rail")
