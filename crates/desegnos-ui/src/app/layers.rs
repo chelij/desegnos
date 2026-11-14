@@ -1349,6 +1349,7 @@ impl AppView {
                             .px(px(crate::theme::SPACE_3))
                             .truncate()
                             .text_size(px(crate::theme::TEXT_XS))
+                            .text_color(t.muted)
                             .cursor_pointer()
                             .tooltip(crate::ui::tip(format!(
                                 "Go to {name} · double-click to rename"
@@ -2257,7 +2258,8 @@ impl AppView {
                     .h(px(crate::theme::CONTROL_MD))
                     .min_h(px(crate::theme::CONTROL_MD))
                     .rounded(px(crate::theme::RADIUS_SM))
-                    .text_size(px(crate::theme::TEXT_SM))
+                    .text_size(px(crate::theme::TEXT_XS))
+                    .text_color(t.muted)
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(|s, e: &MouseDownEvent, window, cx| {
@@ -2340,7 +2342,8 @@ impl AppView {
                 .h(px(crate::theme::CONTROL_MD))
                 .min_h(px(crate::theme::CONTROL_MD))
                 .rounded(px(crate::theme::RADIUS_SM))
-                .text_size(px(crate::theme::TEXT_SM))
+                .text_size(px(crate::theme::TEXT_XS))
+                .text_color(t.muted)
                 .on_mouse_down(
                     MouseButton::Right,
                     cx.listener(move |s, e: &MouseDownEvent, window, cx| {
