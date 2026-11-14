@@ -557,6 +557,7 @@ impl AppView {
             return body;
         };
         let id = pointer.id;
+        let broken = pointer.is_broken(self.session.project());
         body = self.pointer_endpoints(body, &pointer, window, cx);
         body = body
             .child(self.fields.surface_input(
@@ -585,6 +586,28 @@ impl AppView {
                 },
                 cx,
             ));
+        let note = if broken {
+            None
+        } else {
+            match self.workspace["pointerStates"]
+                .as_array()
+                .and_then(|states| states.iter().find(|state| state["id"] == json!(id)))
+                .and_then(|state| state["state"].as_str())
+            {
+                Some("needsGenerating") => Some("Needs generating."),
+                Some("needsExporting") => Some("Needs exporting. The next export rebuilds its code."),
+                Some("wired") => Some("Wired to its generated code."),
+                _ => None,
+            }
+        };
+        if let Some(note) = note {
+            body = body.child(
+                div()
+                    .text_size(px(crate::theme::TEXT_SM))
+                    .text_color(crate::theme::tokens(cx).muted)
+                    .child(note),
+            );
+        }
         for (kind, label) in [
             (PointerKind::Reference, "Read only"),
             (PointerKind::Change, "May change"),
