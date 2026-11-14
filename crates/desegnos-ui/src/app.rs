@@ -1320,14 +1320,16 @@ impl Render for AppView {
                 MouseButton::Left,
                 cx.listener(|s, _, _, cx| {
                     s.minimap_drag = false;
-                    s.finish_dock_resize(cx)
+                    s.finish_dock_resize(cx);
+                    s.settle_slider_preview(cx);
                 }),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
                 cx.listener(|s, _, _, cx| {
                     s.minimap_drag = false;
-                    s.finish_dock_resize(cx)
+                    s.finish_dock_resize(cx);
+                    s.settle_slider_preview(cx);
                 }),
             );
         let [x, y, z] = self.camera;

@@ -7,7 +7,7 @@ use super::properties::number;
 use gpui_component::{
     input::{Input, InputEvent, InputState},
     select::SelectEvent,
-    slider::{SliderEvent, SliderState},
+    slider::{Slider, SliderEvent, SliderState},
 };
 
 pub(super) type Commit = Rc<dyn Fn(&mut AppView, &str, &mut Context<AppView>)>;
@@ -117,6 +117,9 @@ pub(super) struct PropertyFields {
     pub(super) images: BTreeMap<Uuid, Option<Arc<Image>>>,
     pub(super) images_loading: usize,
     pub(super) sliders: BTreeMap<String, Entity<gpui_component::slider::SliderState>>,
+    /// The slider's dragged value while the pointer is down; it commits once on release.
+    pub(super) slider_preview: Option<f64>,
+    pub(super) slider_commit: Option<Rc<dyn Fn(&mut AppView, f64, &mut Context<AppView>)>>,
     /// The hint under a field whose last entry was rejected, with the attempt that showed it so
     /// an older timer cannot clear a newer hint.
     pub(super) constraints: BTreeMap<String, (u64, SharedString)>,
@@ -128,6 +131,8 @@ impl PropertyFields {
         self.inputs.clear();
         self.pickers.clear();
         self.sliders.clear();
+        self.slider_preview = None;
+        self.slider_commit = None;
         self.images.clear();
         self.constraints.clear();
     }
@@ -551,7 +556,8 @@ impl AppView {
             .child(div().flex_1().min_w(px(0.)).child(segmented))
     }
 
-    /// A slim slider for percentages; commits on each change like the web editor's preview.
+    /// A slim slider for percentages; it previews while dragging and commits once on release,
+    /// like the web editor's opacity slider.
     pub(super) fn field_slider(
         &mut self,
         key: &str,
@@ -559,8 +565,11 @@ impl AppView {
         commit: impl Fn(&mut AppView, f64, &mut Context<AppView>) + 'static,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Entity<gpui_component::slider::SliderState> {
-        let shown = percent.unwrap_or(0.);
+    ) -> Div {
+        let busy = self.properties_busy();
+        let settle: Rc<dyn Fn(&mut AppView, f64, &mut Context<AppView>)> = Rc::new(commit);
+        self.property_fields.slider_commit = Some(settle);
+        let shown = self.property_fields.slider_preview.or(percent).unwrap_or(0.);
         let state = match self.property_fields.sliders.get(key).cloned() {
             Some(state) => state,
             None => {
@@ -571,14 +580,17 @@ impl AppView {
                         .step(1.)
                         .default_value(shown as f32)
                 });
-                let commit = Rc::new(commit);
                 cx.subscribe(&state, move |s, _, event: &SliderEvent, cx| {
                     let SliderEvent::Change(value) = event;
                     // A change made while an edit is in flight must not queue another.
                     if s.properties_busy() {
                         return;
                     }
-                    commit(s, f64::from(value.start()), cx);
+                    let percent = f64::from(value.start());
+                    if s.property_fields.slider_preview != Some(percent) {
+                        s.property_fields.slider_preview = Some(percent);
+                        cx.notify();
+                    }
                 })
                 .detach();
                 self.property_fields
@@ -590,7 +602,27 @@ impl AppView {
         if (state.read(cx).value().start() - shown as f32).abs() > 0.5 {
             state.update(cx, |state, cx| state.set_value(shown as f32, window, cx));
         }
-        state
+        let t = crate::theme::tokens(cx);
+        div().w_full().when(busy, |el| el.opacity(0.4)).child(
+            Slider::new(&state)
+                .horizontal()
+                .w_full()
+                .h(px(crate::theme::PROPS_FIELD))
+                .bg(t.border)
+                .text_color(t.accent)
+                .disabled(busy),
+        )
+    }
+
+    /// React settles the opacity slider on release, so the whole drag is one undo step.
+    pub(super) fn settle_slider_preview(&mut self, cx: &mut Context<Self>) {
+        let Some(percent) = self.property_fields.slider_preview.take() else {
+            return;
+        };
+        let Some(commit) = self.property_fields.slider_commit.clone() else {
+            return;
+        };
+        commit(self, percent, cx);
     }
 
     /// Segmented buttons without a label, sized to their text; used inside titles.
