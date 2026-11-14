@@ -265,6 +265,8 @@ pub struct AppView {
     pending_recovery: Option<(String, String)>,
     /// The recovery banner's "Discard recovered changes?" step.
     recovery_confirm: bool,
+    /// The start page's "Discard recovered changes?" step for one recovery row.
+    start_discard: Option<String>,
     palette_active: Option<String>,
     recent_commands: Vec<String>,
     preview_epoch: u64,
@@ -401,6 +403,7 @@ impl AppView {
             dismissed_recovery: BTreeSet::new(),
             pending_recovery: None,
             recovery_confirm: false,
+            start_discard: None,
             palette_active: None,
             recent_commands: vec![],
             preview_epoch: 0,
