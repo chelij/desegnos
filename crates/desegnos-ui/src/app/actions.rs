@@ -247,6 +247,22 @@ impl AppView {
         }
         let input = window.has_focused_input(cx);
         let modifiers = event.keystroke.modifiers;
+        // React's Home page is a normal tab sequence; the body itself is not in it.
+        if self.home
+            && !input
+            && key == "tab"
+            && !modifiers.control
+            && !modifiers.platform
+            && !modifiers.alt
+        {
+            if modifiers.shift {
+                window.focus_prev();
+            } else {
+                window.focus_next();
+            }
+            cx.stop_propagation();
+            return;
+        }
         if !input
             && !self.home
             && !self.presenting()
