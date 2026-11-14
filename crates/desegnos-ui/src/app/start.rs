@@ -327,9 +327,10 @@ impl AppView {
         // inside it, so tiles stop growing once the window passes that width.
         let content_width = (width - rail_width - padding * 2.).min(1280.);
         let tile_width = ((content_width - gap * (columns as f32 - 1.)) / columns as f32).max(80.);
-        // `.start-preview` is `aspect-ratio: 8 / 5` of the tile's inner width, padding
-        // included, so the bed and the tile are shorter than a 3:2 drawing would be.
-        let preview_height = (tile_width - 2.) * 5. / 8.;
+        // React's 180x120 preview drawing sets the height: it fills the padded width at 3:2,
+        // which overrides the bed's nominal 8:5 (measured: 138 px in a 1380 px window).
+        let preview_inner = tile_width - 2. - theme::SPACE_3 * 2.;
+        let preview_height = preview_inner * 2. / 3. + theme::SPACE_3 * 2.;
         let mut body = div()
             .size_full()
             .relative()
