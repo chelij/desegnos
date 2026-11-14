@@ -312,6 +312,10 @@ pub struct AppView {
     history_group: usize,
     redo_group: usize,
     context_menu: Option<Point<Pixels>>,
+    /// The context menu's entries, one focus handle each, in the reference menu's order.
+    context_handles: [FocusHandle; 11],
+    /// The letters typed so far in the context menu, with the time of the last one.
+    context_search: (String, Option<Instant>),
     /// The inline linked-or-independent choice Ctrl+Shift+V opens at the pointer.
     paste_choice: Option<paste::PasteChoice>,
     /// The saved plain-paste choice, loaded from the app settings; unset means Unlinked.
@@ -441,6 +445,8 @@ impl AppView {
             history_group: 0,
             redo_group: 0,
             context_menu: None,
+            context_handles: std::array::from_fn(|_| cx.focus_handle()),
+            context_search: (String::new(), None),
             paste_choice: None,
             paste_default: None,
             paste_count: 0,
