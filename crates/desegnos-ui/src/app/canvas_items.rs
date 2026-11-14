@@ -531,7 +531,7 @@ impl AppView {
         }
         body.child(self.button(
             "remove-reference",
-            "Delete reference",
+            "Remove",
             move |s, _, cx| {
                 s.execute(Command::RemoveReferenceItems { ids: vec![id] }, cx);
                 s.reference = None;
@@ -559,33 +559,53 @@ impl AppView {
         let id = pointer.id;
         let broken = pointer.is_broken(self.session.project());
         body = self.pointer_endpoints(body, &pointer, window, cx);
-        body = body
-            .child(self.fields.surface_input(
-                &format!("pointer-comment-{id}"),
-                "Comment",
-                pointer.comment,
-                FieldMode::Multiline,
-                window,
-                cx,
-            ))
-            .child(self.button(
-                "save-pointer",
-                "Save comment",
-                move |s, _, cx| {
-                    let comment = s.fields.value(&format!("pointer-comment-{id}"), cx);
-                    s.execute(
-                        Command::UpdatePointer {
-                            pointer_id: id,
-                            from: None,
-                            to: None,
-                            comment: Some(comment),
-                            kind: None,
-                        },
-                        cx,
-                    );
-                },
-                cx,
-            ));
+        let state = self.property_state(
+            &format!("pointer-comment-{id}"),
+            &pointer.comment,
+            "What should this pointer do?",
+            FieldMode::Multiline,
+            false,
+            Rc::new(move |s, text, cx| {
+                s.execute(
+                    Command::UpdatePointer {
+                        pointer_id: id,
+                        from: None,
+                        to: None,
+                        comment: Some(text.to_owned()),
+                        kind: None,
+                    },
+                    cx,
+                );
+            }),
+            window,
+            cx,
+        );
+        let t = crate::theme::tokens(cx);
+        body = body.child(
+            div()
+                .w_full()
+                .min_w(px(0.))
+                .flex()
+                .flex_col()
+                .gap(px(crate::theme::SPACE_3))
+                .child(
+                    div()
+                        .text_size(px(crate::theme::TEXT_XS))
+                        .font_weight(crate::theme::WEIGHT_REGULAR)
+                        .text_color(t.muted)
+                        .child("Comment"),
+                )
+                .child(
+                    Input::new(&state)
+                        .small()
+                        .h(px(84.))
+                        .w_full()
+                        .rounded(px(crate::theme::RADIUS_SM))
+                        .border_color(t.border)
+                        .bg(t.surface_raised)
+                        .text_size(px(crate::theme::TEXT_SM)),
+                ),
+        );
         let note = if broken {
             None
         } else {
@@ -608,15 +628,7 @@ impl AppView {
                     .child(note),
             );
         }
-        body.child(self.button(
-            "remove-pointer",
-            "Delete pointer",
-            move |s, _, cx| {
-                s.execute(Command::RemovePointers { ids: vec![id] }, cx);
-                s.pointer = None;
-            },
-            cx,
-        ))
+        body
     }
 
     /// React keeps the Sizes add row closed until its header '+' is pressed.
