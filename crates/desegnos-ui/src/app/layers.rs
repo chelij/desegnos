@@ -1823,8 +1823,11 @@ impl AppView {
         let visible = row.element.visible;
         let group = SharedString::from(format!("layer-row-{id}"));
         line = line.group(group.clone());
-        let locks = if locked { 1. } else { 0. };
-        let eyes = if visible { 0. } else { 1. };
+        // React reveals the row's controls on hover or while anything inside the row has
+        // focus; the focused row here is the tree's keyboard cursor.
+        let focused = self.layers_cursor == Some(id) && self.layers_focus.is_focused(window);
+        let locks = if locked || focused { 1. } else { 0. };
+        let eyes = if !visible || focused { 1. } else { 0. };
         line = line.child(self.row_toggle(
             format!("layer-lock-{id}"),
             if locked { "lock" } else { "unlock" }, 13.,
@@ -1900,7 +1903,7 @@ impl AppView {
                 );
             },
             cx,
-        ).tooltip(crate::ui::tip("Delete layer")).opacity(0.).group_hover(group, |d| d.opacity(1.)));
+        ).tooltip(crate::ui::tip("Delete layer")).opacity(if focused { 1. } else { 0. }).group_hover(group, |d| d.opacity(1.)));
         let payload = LayerDrag {
             project: self.session.project().id,
             targets: if picked {
