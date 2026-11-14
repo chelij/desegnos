@@ -1,6 +1,6 @@
 //! The per-layer and per-boundary request box: one request that targets only this item.
 use super::*;
-use desegnos_core::{PendingRequest, RequestTarget};
+use desegnos_core::{AttachmentKind, PendingRequest, RequestAttachment, RequestTarget};
 use gpui_component::input::Input;
 
 fn now() -> String {
@@ -45,8 +45,23 @@ impl AppView {
         text: &str,
         cx: &mut Context<Self>,
     ) {
+        let attachments = self
+            .element_request(element_id)
+            .map(|request| request.attachments)
+            .unwrap_or_default();
+        self.save_element_request(element_id, text, attachments, cx);
+    }
+
+    /// Replace a layer's own request, dropping it only when it has neither words nor context.
+    fn save_element_request(
+        &mut self,
+        element_id: Uuid,
+        text: &str,
+        attachments: Vec<RequestAttachment>,
+        cx: &mut Context<Self>,
+    ) {
         let existing = self.element_request(element_id);
-        if text.trim().is_empty() {
+        if text.trim().is_empty() && attachments.is_empty() {
             if let Some(request) = existing {
                 self.execute(
                     desegnos_core::Command::RemoveRequests {
@@ -59,6 +74,7 @@ impl AppView {
         }
         if let Some(mut request) = existing {
             request.text = text.to_owned();
+            request.attachments = attachments;
             self.execute(desegnos_core::Command::UpdateRequest { request }, cx);
             return;
         }
@@ -69,7 +85,7 @@ impl AppView {
         let request = PendingRequest {
             id: Uuid::new_v4(),
             text: text.to_owned(),
-            attachments: vec![],
+            attachments,
             targets: vec![RequestTarget::Element {
                 page: page_id,
                 size: Some(size),
@@ -80,6 +96,82 @@ impl AppView {
             boundary_retry_order: vec![],
         };
         self.execute(desegnos_core::Command::AddRequest { request }, cx);
+    }
+
+    fn remove_element_attachment(
+        &mut self,
+        element_id: Uuid,
+        attachment_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(PendingRequest {
+            text, attachments, ..
+        }) = self.element_request(element_id)
+        else {
+            return;
+        };
+        let attachments = attachments
+            .into_iter()
+            .filter(|attachment| attachment.id != attachment_id)
+            .collect();
+        self.save_element_request(element_id, &text, attachments, cx);
+    }
+
+    fn pick_element_attachments(&mut self, element_id: Uuid, cx: &mut Context<Self>) {
+        let picker = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Attach context".into()),
+        });
+        cx.spawn(async move |app, cx| {
+            let Ok(Ok(Some(paths))) = picker.await else {
+                return;
+            };
+            let _ = app.update(cx, |s, cx| s.add_element_attachments(element_id, paths, cx));
+        })
+        .detach();
+    }
+
+    fn add_element_attachments(
+        &mut self,
+        element_id: Uuid,
+        paths: Vec<std::path::PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        let project = self.session.project().id;
+        cx.spawn(async move |app, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { super::requests::read_attachment_paths(paths) })
+                .await;
+            let _ = app.update(cx, |s, cx| {
+                if s.session.project().id != project {
+                    return;
+                }
+                match result {
+                    Ok(attachments) => {
+                        let request = s.element_request(element_id);
+                        let text = request
+                            .as_ref()
+                            .map(|request| request.text.clone())
+                            .unwrap_or_default();
+                        let mut all = request
+                            .map(|request| request.attachments)
+                            .unwrap_or_default();
+                        all.extend(attachments);
+                        if all.len() > desegnos_core::limits::MAX_REQUEST_ATTACHMENTS {
+                            s.error = Some("A request supports at most 32 attachments.".into());
+                        } else {
+                            s.save_element_request(element_id, &text, all, cx);
+                        }
+                    }
+                    Err(error) => s.error = Some(error.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(super) fn set_boundary_request(
@@ -119,6 +211,225 @@ impl AppView {
             boundary_retry_order: vec![],
         };
         self.execute(desegnos_core::Command::AddRequest { request }, cx);
+    }
+
+    /// React's RequestArea: the Request box, its past requests, its attachments and the hint
+    /// naming the picture or layer kind behind it.
+    pub(super) fn element_request_area(
+        &mut self,
+        hit: &Hit,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let element_id = hit.element.id;
+        let request = self.element_request(element_id);
+        let text = request
+            .as_ref()
+            .map(|request| request.text.clone())
+            .unwrap_or_default();
+        let attachments = request
+            .as_ref()
+            .map(|request| request.attachments.clone())
+            .unwrap_or_default();
+        let t = crate::theme::tokens(cx);
+        let mut body = div()
+            .w_full()
+            .min_w(px(0.))
+            .flex()
+            .flex_col()
+            .gap(px(crate::theme::SPACE_3))
+            .child(self.request_box(
+                "property-request",
+                &text,
+                move |s, text, cx| s.set_element_request(element_id, text, cx),
+                window,
+                cx,
+            ));
+        let records = &hit.element.meta.requests;
+        if !records.is_empty() {
+            let mut history = div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(crate::theme::SPACE_2))
+                .child(
+                    div()
+                        .text_size(px(crate::theme::TEXT_XS))
+                        .font_weight(crate::theme::WEIGHT_REGULAR)
+                        .text_color(t.muted)
+                        .child("Past requests"),
+                );
+            for record in records.iter().rev() {
+                let key = format!("request-history-{}", record.id);
+                let open = self.cache.get(&key) == Some(&json!(true));
+                let toggle = key.clone();
+                let summary = record.prompt.lines().next().unwrap_or_default().to_owned();
+                let mut entry = div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(crate::theme::SPACE_2))
+                    .child(
+                        div()
+                            .id(SharedString::from(key))
+                            .w_full()
+                            .truncate()
+                            .cursor_pointer()
+                            .text_size(px(crate::theme::TEXT_SM))
+                            .text_color(t.text)
+                            .child(summary)
+                            .on_click(cx.listener(move |s, _, _, cx| {
+                                let open = s.cache.get(&toggle) == Some(&json!(true));
+                                s.cache.insert(toggle.clone(), json!(!open));
+                                cx.notify();
+                            })),
+                    );
+                if open {
+                    entry = entry.child(
+                        div()
+                            .w_full()
+                            .text_size(px(crate::theme::TEXT_XS))
+                            .text_color(t.muted)
+                            .child(record.prompt.clone()),
+                    );
+                    if let Some(outcome) = &record.outcome {
+                        entry = entry.child(
+                            div()
+                                .w_full()
+                                .text_size(px(crate::theme::TEXT_XS))
+                                .text_color(t.muted)
+                                .child(outcome.clone()),
+                        );
+                    }
+                    if !record.attachments.is_empty() {
+                        let mut list = div()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .gap(px(crate::theme::SPACE_1));
+                        for attachment in &record.attachments {
+                            list = list.child(
+                                div()
+                                    .text_size(px(crate::theme::TEXT_XS))
+                                    .text_color(t.muted)
+                                    .child(attachment.name.clone()),
+                            );
+                        }
+                        entry = entry.child(list);
+                    }
+                }
+                history = history.child(entry);
+            }
+            body = body.child(history);
+        }
+        let mut context = div()
+            .id(SharedString::from(format!("property-context-{element_id}")))
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(crate::theme::SPACE_2))
+            .p(px(crate::theme::SPACE_3))
+            .rounded(px(crate::theme::RADIUS_SM))
+            .border_1()
+            .border_dashed()
+            .border_color(t.border)
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .text_size(px(crate::theme::TEXT_SM))
+                    .font_weight(crate::theme::WEIGHT_MEDIUM)
+                    .child("Attachments")
+                    .child(
+                        crate::ui::icon_button_sm(
+                            format!("property-attach-{element_id}"),
+                            "paperclip",
+                            cx,
+                        )
+                        .tooltip(crate::ui::tip("Attach pictures or text files"))
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            s.pick_element_attachments(element_id, cx)
+                        })),
+                    ),
+            )
+            .on_drop::<ExternalPaths>(cx.listener(move |s, paths: &ExternalPaths, _, cx| {
+                s.add_element_attachments(element_id, paths.paths().to_vec(), cx);
+            }));
+        if attachments.is_empty() {
+            context = context.child(
+                div()
+                    .text_size(px(crate::theme::TEXT_XS))
+                    .text_color(t.muted)
+                    .child("Drop files or links here"),
+            );
+        } else {
+            let mut list = div()
+                .w_full()
+                .flex()
+                .flex_wrap()
+                .gap(px(crate::theme::SPACE_2));
+            for attachment in &attachments {
+                let id = attachment.id.clone();
+                let name = attachment.name.clone();
+                let glyph = match attachment.kind {
+                    AttachmentKind::Image => "image",
+                    AttachmentKind::Link => "link",
+                    AttachmentKind::Text => "text",
+                };
+                list = list.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(crate::theme::SPACE_2))
+                        .min_w(px(0.))
+                        .max_w(relative(1.))
+                        .pl(px(crate::theme::SPACE_1))
+                        .pr(px(crate::theme::SPACE_2))
+                        .py(px(1.))
+                        .border_1()
+                        .border_color(t.border_soft)
+                        .rounded(px(crate::theme::RADIUS_MD))
+                        .bg(t.surface_muted)
+                        .text_size(px(crate::theme::TEXT_XS))
+                        .tooltip(crate::ui::tip(match (&attachment.kind, &attachment.url) {
+                            (AttachmentKind::Link, Some(url)) => url.clone(),
+                            _ => name.clone(),
+                        }))
+                        .child(icon(glyph, crate::theme::TEXT_SM, t.muted))
+                        .child(
+                            div()
+                                .min_w(px(0.))
+                                .truncate()
+                                .child(attachment.name.clone()),
+                        )
+                        .child(
+                            crate::ui::icon_button_sm(
+                                format!("property-remove-attachment-{id}"),
+                                "close",
+                                cx,
+                            )
+                            .tooltip(crate::ui::tip(format!("Remove {name}")))
+                            .on_click(cx.listener(
+                                move |s, _, _, cx| s.remove_element_attachment(element_id, &id, cx),
+                            )),
+                        ),
+                );
+            }
+            context = context.child(list);
+        }
+        body = body.child(context);
+        let hint = match hit.element.image {
+            Some(id) => self.picture_name(id),
+            None => super::properties::kind_label(&hit.element),
+        };
+        body.child(
+            div()
+                .text_size(px(crate::theme::TEXT_XS))
+                .text_color(t.muted)
+                .child(hint),
+        )
     }
 
     /// The Request control: a small text area that saves the item's own request.
