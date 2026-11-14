@@ -5,12 +5,37 @@ fn script_json(value: &Value) -> String {
 }
 
 impl AppView {
+    /// A website read is in flight, from the address or a picked source.
+    fn reading_website(&self) -> bool {
+        self.pending.iter().any(|p| {
+            matches!(
+                p.command.as_str(),
+                "prepare_website_import_url" | "pick_website_import_source"
+            )
+        })
+    }
+}
+
+impl AppView {
     pub(super) fn import_panel(
         &mut self,
         mut content: Stateful<Div>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
+        if !self.fields.contains("import-url") {
+            let address = self
+                .fields
+                .state("import-url", "", FieldMode::Single, window, cx);
+            // The Read button follows the address, as React's does.
+            cx.subscribe_in(&address, window, |_, _, event, _, cx| {
+                if matches!(event, gpui_component::input::InputEvent::Change) {
+                    cx.notify();
+                }
+            })
+            .detach();
+        }
+        let reading = self.reading_website();
         content = content
             .child(self.fields.surface_input(
                 "import-url",
@@ -22,7 +47,7 @@ impl AppView {
             ))
             .child(self.button(
                 "read-website",
-                "Read",
+                if reading { "Reading…" } else { "Read" },
                 |s, _, cx| {
                     let url = s.fields.value("import-url", cx);
                     s.invoke(

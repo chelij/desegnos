@@ -818,6 +818,11 @@ impl AppView {
                         .iter()
                         .any(|p| p.command == "edit_project")
             }
+            "read-website" => {
+                self.fields.value("import-url", cx).trim().is_empty()
+                    || self.working()
+                    || self.reading_website()
+            }
             "save-named" => {
                 self.fields.value("save-name", cx).trim().is_empty()
                     || self
