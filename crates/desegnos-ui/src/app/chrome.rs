@@ -1116,7 +1116,7 @@ impl AppView {
             if entry.separator {
                 panel = panel.child(
                     div()
-                        .my(px(8.))
+                        .my(px(crate::theme::SPACE_2))
                         .mx(px(6.))
                         .h(px(1.))
                         .w_full()
@@ -1140,7 +1140,7 @@ impl AppView {
                     if child.separator {
                         panel = panel.child(
                             div()
-                                .my(px(crate::theme::SPACE_4))
+                                .my(px(crate::theme::SPACE_2))
                                 .mx(px(6.))
                                 .h(px(1.))
                                 .w_full()
