@@ -748,7 +748,7 @@ impl AppView {
             rows = rows.child(row);
         }
         content = content.child(rows);
-        let _ = self.fields.input(
+        let _ = self.fields.surface_input(
             "export-folder",
             "Folder",
             destination.clone(),
@@ -1279,7 +1279,7 @@ impl AppView {
                     .border_t_1()
                     .border_color(chrome_color(0xe6e6e6, cx))
                     .child(crate::ui::section_label("Add an exception", cx))
-                    .child(self.fields.input(
+                    .child(self.fields.surface_input(
                         "brief-exception-rule",
                         "Which rule?",
                         "",
@@ -1287,7 +1287,7 @@ impl AppView {
                         window,
                         cx,
                     ))
-                    .child(self.fields.input(
+                    .child(self.fields.surface_input(
                         "brief-exception-reason",
                         "Why make an exception?",
                         "",
@@ -1429,7 +1429,7 @@ impl AppView {
         } else {
             FieldMode::Single
         };
-        let field = self.fields.input(key, label, value, mode, window, cx);
+        let field = self.fields.surface_input(key, label, value, mode, window, cx);
         let flag = format!("{key}-watch");
         if let std::collections::btree_map::Entry::Vacant(entry) = self.cache.entry(flag) {
             entry.insert(json!(true));
@@ -1606,7 +1606,7 @@ impl AppView {
                         .text_size(px(crate::theme::TEXT_SM))
                         .child(decision.topic.clone()),
                 ),
-            None => form.child(self.fields.input(
+            None => form.child(self.fields.surface_input(
                 "brief-rule-topic",
                 "Topic",
                 "",
@@ -1617,7 +1617,7 @@ impl AppView {
         };
         form = form
             .child(
-                self.fields.input(
+                self.fields.surface_input(
                     "brief-rule-value",
                     "Rule",
                     decision
