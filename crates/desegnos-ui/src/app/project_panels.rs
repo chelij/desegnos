@@ -1567,7 +1567,7 @@ impl AppView {
             entry.insert(json!(true));
             let state = self.fields.state(key, "", FieldMode::Single, window, cx);
             cx.subscribe_in(&state, window, |s, _, event, _, cx| {
-                if matches!(event, InputEvent::Blur) {
+                if matches!(event, InputEvent::Change | InputEvent::Blur) {
                     s.commit_brief(cx);
                 }
             })
