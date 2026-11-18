@@ -834,6 +834,7 @@ impl AppView {
                 cx,
             )
             .flex_none()
+            .flex_basis(gpui::auto())
             .px(px(crate::theme::SPACE_3))
             .text_size(px(crate::theme::TEXT_XS));
             row = row.child(if busy {

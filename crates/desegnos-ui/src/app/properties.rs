@@ -776,11 +776,11 @@ impl AppView {
             .w_full()
             .flex()
             .items_center()
+            .justify_between()
             .flex_wrap()
             .gap(px(crate::theme::SPACE_3));
         title = title.child(
             div()
-                .flex_1()
                 .min_w(px(0.))
                 .text_size(px(crate::theme::TEXT_SM))
                 .font_weight(crate::theme::WEIGHT_BOLD)
