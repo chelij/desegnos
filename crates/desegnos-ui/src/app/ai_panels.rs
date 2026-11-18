@@ -1214,7 +1214,11 @@ impl AppView {
             .child(
                 div()
                     .font_weight(FontWeight::BOLD)
-                    .child(format!("You → {provider}")),
+                    .child(crate::theme::tracked(
+                        format!("You → {provider}"),
+                        crate::theme::TEXT_SM,
+                        0.02,
+                    )),
             )
             .child(counted(sent, "request", "requests"));
         for area in &areas {
@@ -1261,7 +1265,11 @@ impl AppView {
             .child(
                 div()
                     .font_weight(FontWeight::BOLD)
-                    .child(provider.to_owned()),
+                    .child(crate::theme::tracked(
+                        provider.to_owned(),
+                        crate::theme::TEXT_SM,
+                        0.02,
+                    )),
             );
         if working && job["candidate"].is_null() {
             let received = job["receivedBytes"].as_u64().unwrap_or(0);
@@ -1401,7 +1409,11 @@ impl AppView {
             reply = reply.child(
                 div()
                     .font_weight(FontWeight::BOLD)
-                    .child("Needs your input"),
+                    .child(crate::theme::tracked(
+                        "Needs your input",
+                        crate::theme::TEXT_SM,
+                        0.02,
+                    )),
             );
             for (area, reason) in blocked {
                 let element_id = area.element_id;

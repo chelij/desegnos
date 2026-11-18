@@ -46,7 +46,6 @@ On 2026-11-14 eight read-only audits (Properties, Layers, canvas, commands and s
 
 Still different or unproven:
 
-- Headings have no letter spacing: this GPUI build cannot render it.
 - Reduced motion is read from GTK's animation setting; desktops that do not mirror it there still get the fades.
 - A drawn request area shows selection handles in GPUI; the previous frontend shows only its dashed outline.
 - With several layers selected, Layers highlights fewer rows than the previous frontend does.

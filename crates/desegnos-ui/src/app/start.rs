@@ -604,7 +604,7 @@ impl AppView {
                             // 15 px line, 21.75 px tall, not the text style's 1.618.
                             .line_height(px(theme::TEXT_LG * 1.45))
                             .font_weight(theme::WEIGHT_SEMIBOLD)
-                            .child("New"),
+                            .child(theme::tracked("New", theme::TEXT_LG, -0.01)),
                     )
                     .child(
                         div()
@@ -669,7 +669,7 @@ impl AppView {
                     div()
                         .text_size(px(theme::TEXT_LG))
                         .font_weight(theme::WEIGHT_SEMIBOLD)
-                        .child("Unsaved work"),
+                        .child(theme::tracked("Unsaved work", theme::TEXT_LG, -0.01)),
                 );
             for recovery in recoveries {
                 let id = recovery["projectId"].as_str().unwrap_or_default().to_owned();
@@ -1027,7 +1027,7 @@ impl AppView {
                         div()
                             .text_size(px(theme::TEXT_LG))
                             .font_weight(theme::WEIGHT_SEMIBOLD)
-                            .child("Recent"),
+                            .child(theme::tracked("Recent", theme::TEXT_LG, -0.01)),
                     )
                     .child(table),
             );
