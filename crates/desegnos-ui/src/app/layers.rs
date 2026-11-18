@@ -1,4 +1,5 @@
 use super::*;
+use super::actions::normalized;
 use desegnos_core::{
     BoundaryKind, CanvasTemplate, ColourStyle, ElementKind, OutputType, PageSize, PointerKind,
     PointerSource, PointerTarget, ReferenceKind,
@@ -647,16 +648,17 @@ impl AppView {
         };
         let row = &rows[index];
         let last = rows.len().saturating_sub(1);
-        let next = match event.keystroke.key.as_str() {
-            "arrowdown" => (index + 1).min(last),
-            "arrowup" => index.saturating_sub(1),
+        let key = normalized(event.keystroke.key.as_str());
+        let next = match key.as_str() {
+            "down" => (index + 1).min(last),
+            "up" => index.saturating_sub(1),
             "home" => 0,
             "end" => last,
-            "arrowright" if !row.element.children.is_empty() && !row.open => {
+            "right" if !row.element.children.is_empty() && !row.open => {
                 self.collapsed_layers.remove(&row.element.id);
                 index
             }
-            "arrowleft" if !row.element.children.is_empty() && row.open => {
+            "left" if !row.element.children.is_empty() && row.open => {
                 self.collapsed_layers.insert(row.element.id);
                 index
             }
@@ -1587,7 +1589,11 @@ impl AppView {
             if let Some(overlay) = self.reveal_overlay(LayerReveal::Boundary(size.id)) {
                 head = head.relative().child(overlay);
             }
+            // Each size renders its own copy of the same model elements. GPUI composes
+            // nested element identities from their parents, so this stable per-size id
+            // scopes the repeated row/control ids and keeps their hover state separate.
             let mut group = div()
+                .id(SharedString::from(format!("boundary-group-{}", size.id)))
                 .flex()
                 .flex_col()
                 .gap(px(1.))
@@ -1856,7 +1862,9 @@ impl AppView {
         }
         let locked = row.element.locked;
         let visible = row.element.visible;
-        let group = SharedString::from(format!("layer-row-{id}"));
+        // Hover groups are plain names, not scoped element ids, so include the size:
+        // the same model layer can be drawn by several linked boundary sizes at once.
+        let group = SharedString::from(format!("layer-row-{size}-{id}"));
         line = line.group(group.clone());
         // React reveals the row's controls on hover or while anything inside the row has
         // focus; the focused row here is the tree's keyboard cursor.
@@ -2509,7 +2517,8 @@ impl AppView {
             .iter()
             .position(|&index| index == cursor)
             .unwrap_or_default();
-        let next = match event.keystroke.key.as_str() {
+        let key = normalized(event.keystroke.key.as_str());
+        let next = match key.as_str() {
             "escape" => {
                 self.close_layer_menu(window);
                 cx.stop_propagation();
@@ -2524,8 +2533,8 @@ impl AppView {
                 cx.notify();
                 return;
             }
-            "arrowdown" => (current + 1) % enabled.len(),
-            "arrowup" => (current + enabled.len() - 1) % enabled.len(),
+            "down" => (current + 1) % enabled.len(),
+            "up" => (current + enabled.len() - 1) % enabled.len(),
             "home" => 0,
             "end" => enabled.len() - 1,
             _ => return,

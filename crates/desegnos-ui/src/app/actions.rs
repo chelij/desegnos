@@ -18,7 +18,7 @@ pub(super) fn shortcut_label(action: &str) -> String {
 fn binding_for(action: &str) -> Option<&'static Value> {
     keymap().iter().find(|binding| binding["action"] == action)
 }
-fn normalized(key: &str) -> String {
+pub(super) fn normalized(key: &str) -> String {
     match key.to_ascii_lowercase().as_str() {
         "arrowleft" => "left".into(),
         "arrowright" => "right".into(),
@@ -45,7 +45,10 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let key = event.keystroke.key.as_str();
+        // GPUI reports arrow keys as `up`/`down`/`left`/`right`; the keymap and
+        // older handlers use `arrowup`/etc. Normalise once so both spellings work.
+        let key = normalized(event.keystroke.key.as_str());
+        let key = key.as_str();
         if self.palette_open {
             let handled = match key {
                 "escape" => {
@@ -53,11 +56,11 @@ impl AppView {
                     window.focus(&self.focus);
                     true
                 }
-                "arrowdown" => {
+                "down" => {
                     self.palette_move(1, cx);
                     true
                 }
-                "arrowup" => {
+                "up" => {
                     self.palette_move(-1, cx);
                     true
                 }
@@ -92,7 +95,7 @@ impl AppView {
                     self.confirm_paste_choice(window, cx);
                     true
                 }
-                "arrowleft" | "arrowright" => {
+                "left" | "right" => {
                     if let Some(choice) = &mut self.paste_choice {
                         choice.linked = !choice.linked;
                     }
