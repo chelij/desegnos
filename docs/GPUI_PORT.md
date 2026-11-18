@@ -18,7 +18,7 @@ The port is feature-complete on Linux against the previous frontend's smoke flow
 - Home, templates, recent/pinned projects, project tabs, open/save/copy, save conflicts, recovery, dirty-close protection and idle autosave.
 - Boundaries, linked/custom sizes, output types, neighbour placement, elements, shapes, text, pictures, form/media/code settings, notes, references, pointers and clash review.
 - Selection across layers, references, pointers and requests; marquee; mixed layer/reference drag and resize; proportional selection/group resizing; Alt-drag duplication; alignment guides; modifier keys; pixel/percent grid; pan/zoom; ordering, alignment, grouping/linking, clipboard and file drop. Mixed paste and transforms validate together and undo as one edit.
-- Direct text editing on the canvas, including multiline input, focus commit and Escape cancellation. Multiline Properties fields retain newlines rather than committing on Enter.
+- Direct text editing on the canvas, including multiline input and committing edits on focus loss or Escape. Multiline Properties fields retain newlines rather than committing on Enter.
 - Native Properties and virtualized Layers, layer drag/reparent, editing scopes, layouts, sizing, typography, reusable styles, project brief and scoped design rules/exceptions.
 - Requests, area shapes, attachments, per-layer context, AI providers/accounts/access/models/pricing, explicit cost review, generation status/history, apply/discard/retry and decision review.
 - Website import/extraction and reviewed brand findings, logos, photos, content and source pages. The project picture gallery has searchable Pictures/Logos/Photos tabs, bounded background thumbnail loading and native insertion.
@@ -29,14 +29,13 @@ The port is feature-complete on Linux against the previous frontend's smoke flow
 
 ## Verification
 
-Last full pass: 2026-11-14, on Linux (X11 via Xvfb), debug and release builds.
+The November 18, 2026 Linux check used guarded X11 virtual displays, software Vulkan and private project data. Each automated GUI check verified the original desktop connection after cleanup.
 
-- Full workspace: **533 Rust tests passed**. Workspace Clippy with warnings denied is clean. Generated contracts are current (`npm run generate:contract`).
-- Private native-service check (`tests/native/gpui-services.mjs`): passes. Evidence: `test-results/gpui-services-ywFb4P`.
-- Normal entry point (`tests/native/gpui-editor.mjs`): passes. Evidence: `test-results/gpui-editor-3mQCsi`. It covers startup, saving, rename, native and inline text entry, undo/redo, resizing, mixed clipboard/deletion/resizing with one-step undo, autosave recovery, responsive-width preview, dark appearance and dock persistence. The debug build applies typed text slowly under software rendering, so the check waits about 1.5 s around inline text edits.
-- Release build (`npm run release:local`): passes, including the same editor workflow through the release `desegnos` entry point. It does not install a distribution package.
-- Visual parity: `tests/native/gpui-visual.mjs` drives the GPUI app through the same 41 states as the Tauri reference (`test-results/visual-audit/tauri/`, captured from the previous frontend) and writes same-named shots to `test-results/visual-audit/gpui/`. All 41 states capture without a crash. All 41 pairs were read on 2026-11-13; the 13 differences found were fixed and the affected pairs re-read. All 41 dark pairs were read too; the four differences found there were fixed. `GPUI_VISUAL_THEME=dark` captures the dark theme into `gpui-dark/`, against `tauri-dark/` (from `DESEGNOS_SMOKE_SHOTS=1 DESEGNOS_SMOKE_THEME=dark node tests/native/canvas-smoke.mjs --skip-build`). The capture clicks by window coordinates, so layout changes need its constants updated.
-- GUI checks run on guarded virtual displays with private data and a private session bus. They check the original desktop connection after cleanup.
+- All **533 Rust tests passed**, including two regressions for moving responsive layers between pages and undoing the move. Workspace Clippy passed with warnings denied.
+- The native services check passed. Debug and release builds passed the normal editor workflow, including inline multiline editing, undo/redo, responsive preview, idle recovery and saved project contents. The release check builds and runs the local binary. The evidence directories under `test-results/` are `gpui-services-SIoe6u`, `gpui-editor-zjcOMS` (debug) and `gpui-editor-xwanp7` (release).
+- The visual check captured **41/41 states in light and 41/41 in dark**. It verifies the queued requests and their targets, the saved project on disk and the reopened project title before capturing those states. Both runs produced the reference filenames and dimensions. Screenshots support visual comparison with the Tauri reference. See `test-results/gpui-visual-04FvC4` and `test-results/gpui-visual-MWTQnL`. The images are in `test-results/visual-audit/gpui` and `gpui-dark`, alongside the earlier Tauri captures.
+- In a multi-size Website project, the Properties scope buttons showed both full labels and switched scope. The click-through covered field arithmetic, scrubbing and validation, hover and marquee selection, modifier-click selection, linked-size highlighting, resize cursors, the command palette and the Layers context menu. In the Layers tree, Down and Up selected adjacent rows, and hovering a layer in a linked size showed the correct tooltip.
+- The clipboard check used a separate application offering only HTML and verified the pasted layer by its unique name. A private restart exposed the recovery and discard dialogs. Cancelling discard and recovering restored the edited project. Dragging a layer from the responsive page to a single-size page then saved it on the destination. See `test-results/manual-F1xjRp`, `manual-TppAeM`, `manual-fAfRM6` and `manual-DqVpgd`.
 
 ## Known differences from the previous frontend
 
@@ -46,10 +45,9 @@ On 2026-11-14 eight read-only audits (Properties, Layers, canvas, commands and s
 
 Still different or unproven:
 
+- Short labels use the reference letter spacing. Long names and complex scripts keep native text shaping.
 - Reduced motion is read from GTK's animation setting; desktops that do not mirror it there still get the fades.
-- A drawn request area shows selection handles in GPUI; the previous frontend shows only its dashed outline.
-- With several layers selected, Layers highlights fewer rows than the previous frontend does.
-- Most audit fixes, and the earlier behavioural parity fixes, were matched from the previous frontend's source and are covered only by the captures and the editor check, not exercised one by one in the running app. Pasting the HTML clipboard entry from another window is untested.
+- The November 14 source audit covered more interactions than the click-through above. Individual parity checks are still open for the rest of that audit.
 
 Not differences: the reference shots show the canvas 65 px further left from state 28 on. Nothing in the previous frontend's source pans the canvas when a panel opens.
 
