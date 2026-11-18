@@ -6,7 +6,7 @@ use crate::{
     theme::{
         CONTROL_MD, CONTROL_SM, ICON_MD, PROPS_FIELD, RADIUS_MD, RADIUS_PILL, RADIUS_SM, RADIUS_XS,
         SPACE_1, SPACE_2, SPACE_3, SPACE_4, SPACE_5, TEXT_MD, TEXT_SM, TEXT_XS, WEIGHT_MEDIUM,
-        WEIGHT_SEMIBOLD, tokens,
+        WEIGHT_SEMIBOLD, tokens, tracked,
     },
     widgets::{ChoiceOption, ChoiceState},
 };
@@ -807,17 +807,28 @@ pub fn h3(label: impl Into<SharedString>, cx: &App) -> Div {
         .text_size(px(TEXT_MD))
         .font_weight(WEIGHT_SEMIBOLD)
         .text_color(t.text)
-        .child(label.into())
+        .child(tracked(label, TEXT_MD, -0.015))
 }
 
 /// `.notes-section > h3` and `.style-guide h4`: an 11px semibold muted section label.
+/// `src/ui.css` overrides `shell.css` here, so common shell labels use an effective `.02em`.
 pub fn section_label(label: impl Into<SharedString>, cx: &App) -> Div {
+    section_label_tracked(label, 0.02, cx)
+}
+
+/// A section label with explicit tracking, for labels whose final `ui.css` rule differs from
+/// the common shell `.02em` (the shortcut help groups keep `.04em`).
+pub fn section_label_tracked(
+    label: impl Into<SharedString>,
+    tracking_em: f32,
+    cx: &App,
+) -> Div {
     let t = tokens(cx);
     div()
         .text_size(px(TEXT_XS))
         .font_weight(WEIGHT_SEMIBOLD)
         .text_color(t.muted)
-        .child(label.into())
+        .child(tracked(label, TEXT_XS, tracking_em))
 }
 
 /// `.badge`: the small outlined tag beside a record heading.

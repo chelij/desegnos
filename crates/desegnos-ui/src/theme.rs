@@ -4,7 +4,8 @@
 //! so the light and dark themes stay in step with `src/brand.css`.
 
 use gpui::{
-    App, BoxShadow, FontWeight, Rgba, point, px, rgb, rgba,
+    App, BoxShadow, FontWeight, IntoElement, Rgba, SharedString, div, point, prelude::*, px, rgb,
+    rgba,
 };
 use std::sync::LazyLock;
 
@@ -32,6 +33,8 @@ pub const TEXT_SM: f32 = 12.;
 pub const TEXT_MD: f32 = 13.;
 pub const TEXT_LG: f32 = 15.;
 
+/// `--tracking-label`, the 0.04em letter spacing of the small uppercase labels.
+pub const TRACKING_LABEL: f32 = 0.04;
 
 pub const WEIGHT_REGULAR: FontWeight = FontWeight::NORMAL;
 pub const WEIGHT_MEDIUM: FontWeight = FontWeight::MEDIUM;
@@ -72,6 +75,42 @@ pub fn apply_fonts(cx: &mut App) {
     theme.font_family = FONT_UI.into();
     theme.mono_font_family = FONT_MONO.into();
     theme.font_size = px(TEXT_SM);
+}
+
+/// CSS `letter-spacing`: GPUI text has no tracking, so short, simple ASCII labels get one box
+/// per character with the gap as a trailing right margin. As in CSS, the gap follows the last
+/// character too, and a negative spacing pulls the characters together. Font size, weight and
+/// colour are inherited from the parent; `font_size_px` and the `em` fraction only size the gap.
+///
+/// Splitting text into boxes is only shaping-safe for short static labels made of plain ASCII,
+/// plus a few standalone punctuation marks used by the fixed labels. Other non-ASCII text (marks,
+/// emoji and other grapheme clusters) and long dynamic names keep normal GPUI shaping and bidi by
+/// falling back to a single text run, trading the tracking for correctness.
+pub fn tracked(
+    text: impl Into<SharedString>,
+    font_size_px: f32,
+    tracking_em: f32,
+) -> impl IntoElement {
+    let text = text.into();
+    let spacing = px(font_size_px * tracking_em);
+    // Keep the per-character path for the small fixed labels this helper is meant for. Anything
+    // longer or complex non-ASCII stays one text run so shaping, spacing and intrinsic widths
+    // are intact. The extra marks are complete single graphemes in the app's fixed labels.
+    let simple = text.chars().count() <= 32
+        && text.chars().all(|ch| {
+            ch.is_ascii_graphic()
+                || ch == ' '
+                || matches!(ch, '→' | '×' | '·' | '…' | '–' | '—' | '“' | '”' | '‘' | '’')
+        });
+    let mut row = div();
+    if simple {
+        row = row
+            .flex()
+            .children(text.chars().map(move |ch| div().mr(spacing).child(ch.to_string())));
+    } else {
+        row = row.child(text);
+    }
+    row
 }
 
 pub struct Tokens {
