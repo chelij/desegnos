@@ -1052,7 +1052,17 @@ impl AppView {
                 .text_size(px(crate::theme::TEXT_XS))
                 .text_color(if is_base { t.muted } else { t.text });
             if let Some(label) = &label {
-                label_row = label_row.child(label.clone());
+                // The multi-size page's Base tag is the small tracked uppercase label; linked
+                // size names are arbitrary user text, so they keep normal shaping and spacing.
+                label_row = if is_base {
+                    label_row.child(crate::theme::tracked(
+                        label.to_uppercase(),
+                        crate::theme::TEXT_XS,
+                        crate::theme::TRACKING_LABEL,
+                    ))
+                } else {
+                    label_row.child(label.clone())
+                };
             }
             let mut head = div()
                 .w_full()
