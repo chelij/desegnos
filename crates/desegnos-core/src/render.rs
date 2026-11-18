@@ -342,10 +342,8 @@ fn paint_element(
     // The canvas cards name their kind in a small uppercase badge. Exports carry real media
     // and code output instead, so this editor chrome never reaches them. An Embed's badge
     // depends on whether it frames a page live, so it is painted after the embed itself.
-    if scene.editor_badges && element.kind != ElementKind::Embed {
-        if let Some(label) = badge_label(element) {
-            paint_badge(scene, fonts, content, &label, &mut content_items);
-        }
+    if scene.editor_badges && let Some(label) = badge_label(element) {
+        paint_badge(scene, fonts, content, &label, &mut content_items);
     }
     // A code card's source starts below its language label rather than under it.
     let text_content = if scene.editor_badges && matches!(element.kind, ElementKind::Code { .. }) {
@@ -859,7 +857,6 @@ fn badge_label(element: &Element) -> Option<String> {
     match &element.kind {
         ElementKind::Audio => Some("AUDIO".into()),
         ElementKind::Video => Some("VIDEO".into()),
-        ElementKind::Embed => Some("EMBED".into()),
         ElementKind::Code { language, .. } => {
             let language = language.trim();
             Some(if language.is_empty() {

@@ -1208,6 +1208,16 @@ impl AppView {
         })
     }
 
+    /// The resize cursor a handle away from the selection's centre shows.
+    fn resize_cursor((x, y): (i8, i8)) -> gpui::CursorStyle {
+        match (x, y) {
+            (0, _) => gpui::CursorStyle::ResizeUpDown,
+            (_, 0) => gpui::CursorStyle::ResizeLeftRight,
+            _ if x == y => gpui::CursorStyle::ResizeUpLeftDownRight,
+            _ => gpui::CursorStyle::ResizeUpRightDownLeft,
+        }
+    }
+
     /// The blue bounds, the resize handles, the reference grips and the floating bar.
     pub(super) fn render_selection_chrome(
         &mut self,
@@ -1241,6 +1251,7 @@ impl AppView {
                 let handle = self.layer_handles[index].clone();
                 let focused = handle.is_focused(window);
                 let (hx, hy) = handle_point(screen, corner);
+                let cursor = Self::resize_cursor(corner);
                 chrome = chrome.child(
                     div()
                         .id(SharedString::from(format!(
@@ -1252,6 +1263,7 @@ impl AppView {
                         .top(px((hy - 6.) as f32))
                         .w(px(12.))
                         .h(px(12.))
+                        .cursor(cursor)
                         .flex()
                         .items_center()
                         .justify_center()
@@ -1297,6 +1309,7 @@ impl AppView {
                 let handle = self.reference_handles[index].clone();
                 let focused = handle.is_focused(window);
                 let origin = item.clone();
+                let cursor = Self::resize_cursor((hx, hy));
                 chrome = chrome.child(
                     div()
                         .id(SharedString::from(format!(
@@ -1320,6 +1333,7 @@ impl AppView {
                             crate::theme::tokens(cx).annotation
                         })
                         .rounded(px(2.))
+                        .cursor(cursor)
                         .track_focus(&handle)
                         .on_mouse_down(
                             MouseButton::Left,
