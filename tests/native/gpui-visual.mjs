@@ -127,7 +127,8 @@ const GRID_BUTTON = {x: 1242, y: 888};         // status bar's "8 px grid" butto
 const HISTORY_BUTTON = {x: 966, y: 22};        // app bar clock, with the Preview button present
 const DOCK_CLOSE = {x: 1361, y: 60};           // dock section's close cross
 const LAYERS = {boundary: {x: 1200, y: 739}, top: {x: 1200, y: 768}};
-const SAVE = {name: {x: 690, y: 439}, submit: {x: 784, y: 510}};
+// The save dialog's name field and submit button, as the native editor smoke test drives them.
+const SAVE = {name: {x: WINDOW.width / 2, y: WINDOW.height / 2 - 36}, submit: {x: WINDOW.width / 2 + 76, y: WINDOW.height / 2 + 86}};
 const RECENT_ROW = {x: 300, y: 392};
 
 // Canvas points, all inside the first page boundary (300,180)-(900,620).
@@ -142,6 +143,7 @@ const MOVE = {from: {x: 170, y: 425}, to: {x: 230, y: 445}};
 const SECOND_RECT = {from: {x: 114, y: 129}, to: {x: 274, y: 209}};
 const DRAW_RECT_BUTTON = {x: 890, y: 110};     // request panel's "Draw rectangle" shape button
 const PASTE_INDEPENDENT = {x: 1108, y: 146};   // paste panel's second choice
+const REQUEST_LABEL = {x: 430, y: 102};        // queued request area's label, above REQUEST_AREA
 
 let app = spawn(binary, [], {
   cwd: root,
@@ -217,6 +219,108 @@ const chunk = (name, path) => new Promise((resolve, reject) => {
 });
 
 const shot = name => chunk(name, join(shots, name));
+
+// Read the latest autosaved settings from the private untitled project databases. The app commits
+// these asynchronously, so the request states below wait for the queued request instead of
+// assuming that a fixed delay has elapsed.
+async function readUntitledRequests() {
+  const script = `import sqlite3,json,sys,glob,os
+out=[]
+for path in glob.glob(os.path.join(sys.argv[1],'**','*.desegnos'),recursive=True):
+    try:
+        c=sqlite3.connect('file:'+path+'?mode=ro',uri=True)
+        row=c.execute('select manifest from versions order by id desc limit 1').fetchone()
+        if not row: continue
+        digest=json.loads(row[0]).get('settings')
+        if not digest: continue
+        blob=c.execute('select bytes from blobs where hash=?',(digest,)).fetchone()
+        if not blob: continue
+        settings=json.loads(blob[0])
+        if 'requests' in settings: out.append({'path':path,'requests':settings['requests']})
+    except Exception as error:
+        print(json.dumps({'path':path,'error':str(error)}),file=sys.stderr)
+print(json.dumps(out))`;
+  const {stdout} = await exec('python3', ['-c', script, join(process.env.DESEGNOS_DATA_DIR, 'untitled')],
+    {maxBuffer: 16 * 1024 * 1024});
+  return JSON.parse(stdout || '[]');
+}
+
+async function waitForRequest(text, predicate, label) {
+  const deadline = Date.now() + 15000;
+  let seen = [];
+  let lastError = null;
+  while (Date.now() < deadline) {
+    assertRunning();
+    try {
+      const projects = await readUntitledRequests();
+      seen = projects.flatMap(project => Array.isArray(project.requests) ? project.requests : []);
+      const match = seen.find(request => request.text === text && predicate(request));
+      if (match) return match;
+      lastError = null;
+    } catch (error) {
+      // A read-only snapshot can race the autosave commit; retry until the bounded deadline.
+      lastError = error;
+    }
+    await delay(250);
+  }
+  throw Error(`${label}: request ${JSON.stringify(text)} was not persisted` +
+    (lastError ? ` (${lastError.message})` : ` (saw ${JSON.stringify(seen.map(request => request.text))})`));
+}
+
+async function readProjectSettings(path) {
+  const script = `import sqlite3,json,sys
+c=sqlite3.connect('file:'+sys.argv[1]+'?mode=ro',uri=True)
+row=c.execute('select manifest from versions order by id desc limit 1').fetchone()
+if not row: print('{}')
+else:
+    digest=json.loads(row[0]).get('settings')
+    blob=c.execute('select bytes from blobs where hash=?',(digest,)).fetchone() if digest else None
+    print(json.dumps(json.loads(blob[0])) if blob else '{}')`;
+  const {stdout} = await exec('python3', ['-c', script, path]);
+  return JSON.parse(stdout || '{}');
+}
+
+async function waitForSavedProject(file, expectedName) {
+  const directory = join(evidence, 'projects');
+  const deadline = Date.now() + 20000;
+  let listing = [];
+  let lastError = null;
+  while (Date.now() < deadline) {
+    assertRunning();
+    listing = await readdir(directory, {recursive: true}).catch(() => []);
+    const match = listing.find(candidate => candidate === file || candidate.endsWith(`/${file}`));
+    if (match) {
+      const path = join(directory, match);
+      const info = await stat(path);
+      if (info.isFile() && info.size > 0) {
+        try {
+          const settings = await readProjectSettings(path);
+          assert.equal(settings.name, expectedName, `Saved project ${file} has the wrong name`);
+          return path;
+        } catch (error) {
+          // The project file appears just before its first committed version is readable.
+          lastError = error;
+        }
+      }
+    }
+    await delay(250);
+  }
+  throw Error(`Save did not produce a committed ${file} in ${directory}` +
+    (lastError ? ` (${lastError.message})` : ` (saw ${JSON.stringify(listing)})`));
+}
+
+async function waitForTitle(title, label) {
+  const deadline = Date.now() + 8000;
+  let seen = '';
+  while (Date.now() < deadline) {
+    assertRunning();
+    try { seen = (await inspect()).window?.title ?? ''; } catch { seen = ''; }
+    if (title instanceof RegExp ? title.test(seen) : seen === title) return seen;
+    await delay(150);
+  }
+  throw Error(`${label}: expected window title ${title}, saw ${JSON.stringify(seen)}`);
+}
+
 const debugShot = async label => {
   try { await chunk(label, join(evidence, `${label}.png`)); } catch {}
 };
@@ -367,7 +471,9 @@ try {
     await type('Make these two layers one card');
     await delay(300);
     await key('Return');
-    await delay(1500);
+    // The queued request must be autosaved with both selected layers before the capture.
+    await waitForRequest('Make these two layers one card',
+      request => request.targets.length >= 2, 'State 12');
   });
 
   await step('13-A-request-rectangle-drawn-over-a-layer-targets-it.png', async () => {
@@ -378,7 +484,13 @@ try {
     await type('Turn this ellipse into a badge');
     await delay(300);
     await key('Return');
-    await delay(1300);
+    // Wait for the autosaved request with its rectangular target, then select its queued marker
+    // as the React capture does so the shot shows the request rather than an unsubmitted draft.
+    await waitForRequest('Turn this ellipse into a badge',
+      request => request.targets.length >= 1 && request.area?.shape?.kind === 'rect', 'State 13');
+    await delay(500);
+    await click(REQUEST_LABEL.x, REQUEST_LABEL.y);
+    await delay(700);
   });
 
   await step('14-Select-the-text-layer-by-clicking-the-Select-button-and-move.png', async () => {
@@ -614,12 +726,18 @@ try {
     await type('Smoke canvas');
     await delay(300);
     await click(SAVE.submit.x, SAVE.submit.y);
-    await delay(2800);
+    // Only capture after the actual project file has landed in the evidence folder.
+    await waitForSavedProject('Smoke canvas.desegnos', 'Smoke canvas');
+    await delay(1200);
   });
 
   await step('40-Reopen-the-saved-project-from-Home.png', async () => {
     await goHome();
+    // Home must be on screen before the recent row click, otherwise the click lands on the
+    // previous surface (the save dialog in the failed runs).
+    await waitForTitle('Desegnos', 'State 40 did not reach Home');
     await click(RECENT_ROW.x, RECENT_ROW.y);
+    await waitForTitle(/Smoke canvas/, 'State 40 did not reopen the saved project');
     await delay(2000);
   });
 
