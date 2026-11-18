@@ -1,4 +1,5 @@
 use super::*;
+use super::actions::normalized;
 use crate::{
     icons::icon,
     theme,
@@ -317,11 +318,11 @@ impl AppView {
                 if s.panel == Some("menu") {
                     return;
                 }
-                let key = event.keystroke.key.as_str();
-                if matches!(key, "arrowdown" | "arrowup" | "enter") {
+                let key = normalized(event.keystroke.key.as_str());
+                if matches!(key.as_str(), "down" | "up" | "enter") {
                     cx.stop_propagation();
                     window.focus(&s.menu_focus);
-                    s.open_menu(key == "arrowup", cx);
+                    s.open_menu(key == "up", cx);
                 }
             }));
         bar = bar.child(menu.on_click(cx.listener(|s, _, window, cx| {
@@ -921,12 +922,13 @@ impl AppView {
             .iter()
             .position(|row| self.menu_active.as_deref() == Some(row.id.as_str()))
             .unwrap_or(0);
-        match key {
-            "arrowdown" | "arrowup" => {
+        let key = normalized(key);
+        match key.as_str() {
+            "down" | "up" => {
                 if rows.is_empty() {
                     return true;
                 }
-                let next = if key == "arrowdown" {
+                let next = if key == "down" {
                     (active + 1) % rows.len()
                 } else {
                     (active + rows.len() - 1) % rows.len()
@@ -943,7 +945,7 @@ impl AppView {
                 cx.notify();
                 true
             }
-            "arrowright" => {
+            "right" => {
                 if inline {
                     return false;
                 }
@@ -957,7 +959,7 @@ impl AppView {
                 }
             }
             // A submenu goes back to the row that opened it; the root menu has nowhere to go.
-            "arrowleft" => {
+            "left" => {
                 if inline {
                     self.menu_back(cx);
                 }

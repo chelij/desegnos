@@ -1,4 +1,4 @@
-use super::actions::keymap;
+use super::actions::{keymap, normalized};
 use super::*;
 use gpui_component::{
     Colorize as _,
@@ -2271,7 +2271,8 @@ impl AppView {
             .iter()
             .position(|index| self.context_handles[*index].is_focused(window))
             .unwrap_or(0);
-        let key = e.keystroke.key.as_str();
+        let key = normalized(e.keystroke.key.as_str());
+        let key = key.as_str();
         let next = match key {
             "escape" | "tab" => {
                 self.context_menu = None;
@@ -2280,8 +2281,8 @@ impl AppView {
                 cx.notify();
                 return;
             }
-            "arrowdown" => Some((current + 1) % enabled.len()),
-            "arrowup" => Some((current + enabled.len() - 1) % enabled.len()),
+            "down" => Some((current + 1) % enabled.len()),
+            "up" => Some((current + enabled.len() - 1) % enabled.len()),
             "home" => Some(0),
             "end" => Some(enabled.len() - 1),
             _ => None,
