@@ -17,7 +17,7 @@ try{
   await import('./prepare-gpui.mjs');
   if(!options.has('--no-build'))await runCommand('cargo',['build','-p','desegnos-ui','-p','desegnos-desktop',...(release?['--release','--features','custom-protocol']:[])],{cwd:root});
   if(command==='build')process.exit(0);
-  const env=xvfbEnvironment(toolchainEnvironment());
+  const env=xvfbEnvironment(toolchainEnvironment(),!options.has('--hardware'));
   // Keep the working Linux startup path explicit; hardware rendering is opt-in
   // until the user's Vulkan/WebKit driver combination has been verified.
   env.WEBKIT_DISABLE_DMABUF_RENDERER='1';
