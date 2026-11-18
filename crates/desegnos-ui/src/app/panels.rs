@@ -291,7 +291,11 @@ impl AppView {
                     div()
                         .text_size(px(crate::theme::TEXT_LG))
                         .font_weight(crate::theme::WEIGHT_SEMIBOLD)
-                        .child(title)
+                        .child(crate::theme::tracked(
+                            title,
+                            crate::theme::TEXT_LG,
+                            -0.015,
+                        ))
                         .into_any_element()
                 })
                 .child(
@@ -1362,8 +1366,14 @@ impl AppView {
                         .flex()
                         .flex_col()
                         .child(
-                            crate::ui::section_label(group.to_uppercase(), cx)
-                                .mb(px(crate::theme::SPACE_2)),
+                            // Shortcut help group headings keep the `.04em` tracking from
+                            // `shell.css`; only ordinary section labels use the final `.02em`.
+                            crate::ui::section_label_tracked(
+                                group.to_uppercase(),
+                                crate::theme::TRACKING_LABEL,
+                                cx,
+                            )
+                            .mb(px(crate::theme::SPACE_2)),
                         );
                     for binding in items {
                         section = section.child(
@@ -1559,6 +1569,9 @@ impl AppView {
                     .text_size(px(crate::theme::TEXT_MD))
                     .font_weight(crate::theme::WEIGHT_SEMIBOLD)
                     .text_color(t.text)
+                    // `.surface-title` keeps normal tracking in the final `ui.css`; this is not
+                    // the generic `h2`/`h3` heading tracking. The dialog titles below are the
+                    // actual headings and keep their `-.015em`.
                     .child(title.to_owned()),
             )
             .child(
@@ -1601,7 +1614,11 @@ impl AppView {
                     .text_size(px(crate::theme::TEXT_LG))
                     .font_weight(crate::theme::WEIGHT_SEMIBOLD)
                     .text_color(t.text)
-                    .child("AI settings"),
+                    .child(crate::theme::tracked(
+                        "AI settings",
+                        crate::theme::TEXT_LG,
+                        -0.015,
+                    )),
             )
             .child(
                 crate::ui::close_button("close-ai-settings", cx).on_click(cx.listener(

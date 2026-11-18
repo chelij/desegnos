@@ -373,10 +373,17 @@ fn samples(found: &SiteStyles, cx: &App) -> Div {
         ("Section heading", 18.),
         ("Small heading", 15.),
     ] {
+        // The main sample keeps React's `-.4px`, while section and small headings inherit the
+        // generic `-.015em` heading tracking.
+        let tracking = if text == "Main heading" {
+            -0.4 / size
+        } else {
+            -0.015
+        };
         let mut line = div()
             .text_size(px(size))
             .font_weight(FontWeight::BOLD)
-            .child(text);
+            .child(crate::theme::tracked(text, size, tracking));
         if !heading.is_empty() {
             line = line.font_family(heading.clone());
         }
