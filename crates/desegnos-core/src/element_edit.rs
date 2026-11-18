@@ -10,7 +10,7 @@ use crate::elements::{
 use crate::limits::{MAX_ELEMENT_CODE_CHARS, MAX_ELEMENT_CONTEXT, MAX_ELEMENT_NAME_CHARS};
 use crate::{
     Error, Result, attachments::RequestAttachment, limits::MAX_PROMPT_CHARS, model::Page,
-    model::Project, model::Rect, validation::ensure, validation::validate_text,
+    model::PageSize, model::Project, model::Rect, validation::ensure, validation::validate_text,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -709,14 +709,39 @@ impl Project {
         }
         let mut removed = Vec::with_capacity(stored.len());
         for (movement, _) in &stored {
-            let element = self
+            let (source_page_id, element) = self
                 .pages
                 .iter_mut()
-                .find_map(|page| remove_element(&mut page.elements, movement.id))
+                .find_map(|page| {
+                    remove_element(&mut page.elements, movement.id).map(|element| (page.id, element))
+                })
                 .ok_or_else(|| Error("This layer no longer exists.".into()))?;
-            removed.push(element);
+            removed.push((source_page_id, element));
         }
-        for ((movement, target), mut element) in stored.into_iter().zip(removed) {
+        for ((movement, target), (source_page_id, mut element)) in
+            stored.into_iter().zip(removed)
+        {
+            if source_page_id != movement.to_page_id {
+                let source = self
+                    .pages
+                    .iter()
+                    .find(|page| page.id == source_page_id)
+                    .ok_or_else(|| Error("This page no longer exists.".into()))?;
+                let destination = self
+                    .pages
+                    .iter()
+                    .find(|page| page.id == movement.to_page_id)
+                    .ok_or_else(|| Error("The destination page no longer exists.".into()))?;
+                let mapping = cross_page_size_mapping(source, destination);
+                let destination_sizes: BTreeSet<Uuid> =
+                    destination.sizes.iter().map(|size| size.id).collect();
+                normalize_moved_element(
+                    &mut element,
+                    &destination_sizes,
+                    destination.base_size_id(),
+                    &mapping,
+                );
+            }
             write_rect(&mut element, movement.rect, target);
             let page = self
                 .pages
@@ -1276,6 +1301,95 @@ pub(crate) fn apply_sized_patch(
             }
             Ok(())
         }
+    }
+}
+
+/// The linked sizes that correspond between two boundaries. Base sizes only correspond to
+/// base sizes; a linked size only corresponds to another linked size. A label match wins over
+/// an exact viewport match, and a size only maps when the destination match is unambiguous.
+fn cross_page_size_mapping(source: &Page, destination: &Page) -> BTreeMap<Uuid, Option<Uuid>> {
+    let source_base = source.base_size_id();
+    let destination_base = destination.base_size_id();
+    let same_role = |source_size: &PageSize, destination_size: &PageSize| {
+        (source_size.id == source_base) == (destination_size.id == destination_base)
+    };
+    let same_label = |source_size: &PageSize, destination_size: &PageSize| {
+        source_size.kind == destination_size.kind
+            && source_size
+                .label
+                .trim()
+                .eq_ignore_ascii_case(destination_size.label.trim())
+    };
+    let same_viewport = |source_size: &PageSize, destination_size: &PageSize| {
+        source_size.kind == destination_size.kind
+            && source_size.width == destination_size.width
+            && source_size.height == destination_size.height
+    };
+    let candidates = |source_size: &PageSize, matches: &dyn Fn(&PageSize, &PageSize) -> bool| {
+        destination
+            .sizes
+            .iter()
+            .filter(|destination_size| {
+                same_role(source_size, destination_size)
+                    && matches(source_size, destination_size)
+            })
+            .map(|destination_size| destination_size.id)
+            .collect::<Vec<_>>()
+    };
+    let mut mapping = BTreeMap::new();
+    for source_size in &source.sizes {
+        let mut matched = candidates(source_size, &same_label);
+        if matched.is_empty() {
+            matched = candidates(source_size, &same_viewport);
+        }
+        let destination_size = match matched.as_slice() {
+            [size_id] => Some(*size_id),
+            _ => None,
+        };
+        mapping.insert(source_size.id, destination_size);
+    }
+    // Two source sizes cannot both become one destination size.
+    let mut used = BTreeMap::new();
+    for destination_size in mapping.values().flatten() {
+        *used.entry(*destination_size).or_insert(0_usize) += 1;
+    }
+    for destination_size in mapping.values_mut() {
+        if destination_size.is_some_and(|id| used.get(&id).copied().unwrap_or(0) > 1) {
+            *destination_size = None;
+        }
+    }
+    mapping
+}
+
+/// Re-key or drop a moved subtree's size overrides. Destination sizes stay valid; a source
+/// size with an unambiguous destination match keeps its override. Base-size coordinates live
+/// on the element itself, so a mapped base override never carries a page-specific rect.
+fn normalize_moved_element(
+    element: &mut Element,
+    destination_sizes: &BTreeSet<Uuid>,
+    destination_base: Uuid,
+    mapping: &BTreeMap<Uuid, Option<Uuid>>,
+) {
+    let overrides = std::mem::take(&mut element.overrides);
+    for (size_id, mut over) in overrides {
+        let target = if destination_sizes.contains(&size_id) {
+            Some(size_id)
+        } else {
+            mapping.get(&size_id).copied().flatten()
+        };
+        let Some(target) = target else {
+            continue;
+        };
+        if target == destination_base {
+            over.rect = None;
+        }
+        if over.is_empty() {
+            continue;
+        }
+        element.overrides.entry(target).or_insert(over);
+    }
+    for child in &mut element.children {
+        normalize_moved_element(child, destination_sizes, destination_base, mapping);
     }
 }
 
