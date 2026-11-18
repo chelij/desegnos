@@ -1,7 +1,8 @@
 //! Element commands, linked definitions, linked sizes and their undo behaviour.
 use desegnos_core::{
-    Appearance, Command, Element, ElementKind, ElementMove, ElementPatch, PageSize, Project, Rect,
-    Session, Viewport, empty_element, nested_element_id, resolve_element, resolve_for_size,
+    Appearance, BoundaryKind, Command, Element, ElementKind, ElementMove, ElementPatch, OutputType,
+    Page, PageSize, Project, Rect, Session, Viewport, empty_element, nested_element_id,
+    resolve_element, resolve_for_size,
 };
 use serde_json::json;
 use uuid::Uuid;
@@ -519,6 +520,33 @@ fn project_with_phone() -> (Project, Uuid, Uuid, Uuid) {
     (project, page, base, phone)
 }
 
+fn add_page(project: &mut Project, path: &str, sizes: Vec<PageSize>) -> Uuid {
+    let id = Uuid::new_v4();
+    project.pages.push(Page {
+        id,
+        name: format!("Page {}", project.pages.len() + 1),
+        path: path.into(),
+        included: true,
+        output: OutputType::Webpage,
+        sizes,
+        background: "#ffffff".into(),
+        elements: vec![],
+    });
+    id
+}
+
+fn page_size(id: Uuid, label: &str, width: u32, height: u32, x: f64) -> PageSize {
+    PageSize {
+        id,
+        label: label.into(),
+        width,
+        height,
+        kind: BoundaryKind::Page,
+        x,
+        y: 0.0,
+    }
+}
+
 #[test]
 fn size_override_edits_only_that_size_and_all_sizes_edits_clear_overrides() {
     let (project, page, base, phone) = project_with_phone();
@@ -750,6 +778,170 @@ fn new_layers_adapt_in_the_insertion_transaction() {
     assert!(phone_small.rect.y >= phone_wide.rect.y + phone_wide.rect.height);
     assert!(project.element(wide).unwrap().1.overrides[&phone].automatic);
     assert!(phone_wide.visible && phone_small.visible && desktop_wide.visible);
+}
+
+#[test]
+fn cross_page_move_drops_source_only_size_overrides_and_undo_restores_them() {
+    let (project, source, _, phone) = project_with_phone();
+    let root_id = Uuid::new_v4();
+    let child_id = Uuid::new_v4();
+    let mut root = element(root_id, ElementKind::Box, rect(10.0, 20.0, 200.0, 100.0));
+    let mut child = text(child_id, "Nested");
+    child.rect = rect(5.0, 6.0, 80.0, 24.0);
+    root.children.push(child);
+    let project = insert(&project, vec![root]).unwrap();
+    let mut root_phone = patch(root_id);
+    root_phone.rect = Some(rect(7.0, 9.0, 180.0, 90.0));
+    root_phone.size_id = Some(phone);
+    let mut child_phone = patch(child_id);
+    child_phone.rect = Some(rect(3.0, 4.0, 70.0, 20.0));
+    child_phone.size_id = Some(phone);
+    let project = apply(
+        &project,
+        Command::UpdateElements {
+            page_id: source,
+            patches: vec![root_phone, child_phone],
+        },
+    )
+    .unwrap();
+    let mut project = project;
+    let destination = add_page(
+        &mut project,
+        "/page-2",
+        vec![page_size(Uuid::new_v4(), "Desktop", 1440, 900, 2000.0)],
+    );
+    let mut session = Session::new(project).unwrap();
+    let before = step(&session);
+    let moved_rect = rect(30.0, 40.0, 220.0, 120.0);
+    session
+        .execute(
+            session.project().revision,
+            Command::MoveElements {
+                moves: vec![ElementMove {
+                    id: root_id,
+                    to_page_id: destination,
+                    to_parent_id: None,
+                    index: 0,
+                    rect: moved_rect,
+                    size_id: None,
+                    all_sizes: false,
+                }],
+            },
+        )
+        .unwrap();
+    assert_eq!(step(&session), before + 1);
+    let (page, moved) = session.project().element(root_id).unwrap();
+    assert_eq!(page.id, destination);
+    assert_eq!(moved.rect, moved_rect);
+    assert!(
+        moved.overrides.is_empty(),
+        "source-only size overrides do not follow the layer"
+    );
+    assert!(
+        moved.children[0].overrides.is_empty(),
+        "nested source-only size overrides do not follow the layer"
+    );
+    assert!(
+        session
+            .project()
+            .page(source)
+            .unwrap()
+            .elements
+            .iter()
+            .all(|element| element.id != root_id)
+    );
+    session.project().validate().unwrap();
+
+    session.undo().unwrap();
+    let (page, restored) = session.project().element(root_id).unwrap();
+    assert_eq!(page.id, source);
+    assert_eq!(restored.rect, rect(10.0, 20.0, 200.0, 100.0));
+    assert_eq!(
+        restored.overrides[&phone].rect,
+        Some(rect(7.0, 9.0, 180.0, 90.0))
+    );
+    assert_eq!(
+        restored.children[0].overrides[&phone].rect,
+        Some(rect(3.0, 4.0, 70.0, 20.0))
+    );
+}
+
+#[test]
+fn cross_page_move_remaps_matching_size_overrides_and_undo_restores_source_ids() {
+    let (project, source, _, phone) = project_with_phone();
+    let root_id = Uuid::new_v4();
+    let child_id = Uuid::new_v4();
+    let mut root = element(root_id, ElementKind::Box, rect(10.0, 20.0, 200.0, 100.0));
+    let mut child = text(child_id, "Nested");
+    child.rect = rect(5.0, 6.0, 80.0, 24.0);
+    root.children.push(child);
+    let project = insert(&project, vec![root]).unwrap();
+    let mut root_phone = patch(root_id);
+    root_phone.rect = Some(rect(7.0, 9.0, 180.0, 90.0));
+    root_phone.size_id = Some(phone);
+    let mut child_phone = patch(child_id);
+    child_phone.rect = Some(rect(3.0, 4.0, 70.0, 20.0));
+    child_phone.size_id = Some(phone);
+    let project = apply(
+        &project,
+        Command::UpdateElements {
+            page_id: source,
+            patches: vec![root_phone, child_phone],
+        },
+    )
+    .unwrap();
+    let mut project = project;
+    let destination_base = Uuid::new_v4();
+    let destination_phone = Uuid::new_v4();
+    let destination = add_page(
+        &mut project,
+        "/page-2",
+        vec![
+            page_size(destination_base, "Desktop", 1440, 900, 2000.0),
+            page_size(destination_phone, "Phone", 390, 844, 3600.0),
+        ],
+    );
+    let mut session = Session::new(project).unwrap();
+    let before = step(&session);
+    let moved_rect = rect(30.0, 40.0, 220.0, 120.0);
+    session
+        .execute(
+            session.project().revision,
+            Command::MoveElements {
+                moves: vec![ElementMove {
+                    id: root_id,
+                    to_page_id: destination,
+                    to_parent_id: None,
+                    index: 0,
+                    rect: moved_rect,
+                    size_id: None,
+                    all_sizes: false,
+                }],
+            },
+        )
+        .unwrap();
+    assert_eq!(step(&session), before + 1);
+    let moved = session.project().element(root_id).unwrap().1;
+    assert_eq!(moved.rect, moved_rect);
+    assert_eq!(
+        moved.overrides[&destination_phone].rect,
+        Some(rect(7.0, 9.0, 180.0, 90.0))
+    );
+    assert!(!moved.overrides.contains_key(&phone));
+    assert_eq!(
+        moved.children[0].overrides[&destination_phone].rect,
+        Some(rect(3.0, 4.0, 70.0, 20.0))
+    );
+    assert!(!moved.children[0].overrides.contains_key(&phone));
+    session.project().validate().unwrap();
+
+    session.undo().unwrap();
+    let restored = session.project().element(root_id).unwrap().1;
+    assert_eq!(
+        restored.overrides[&phone].rect,
+        Some(rect(7.0, 9.0, 180.0, 90.0))
+    );
+    assert!(!restored.overrides.contains_key(&destination_phone));
 }
 
 #[test]
