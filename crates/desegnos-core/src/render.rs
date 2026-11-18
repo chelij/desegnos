@@ -101,6 +101,7 @@ pub struct Scene {
     pub background: Rgba,
     pub(crate) paths: Vec<Path>,
     pub(crate) items: Vec<Item>,
+    editor_badges: bool,
     bounds: std::collections::BTreeMap<uuid::Uuid, Rect>,
 }
 
@@ -135,7 +136,7 @@ impl<'a> RenderPage<'a> {
 
 pub fn boundary_svg(project: &Project, page: &Page, size_id: uuid::Uuid) -> Result<String> {
     let render = RenderPage::new(project, page, size_id)?;
-    let scene = build_scene(project, &render);
+    let scene = build_scene(project, &render, false);
     Ok(scene_svg(&scene))
 }
 
@@ -156,7 +157,7 @@ pub fn canvas_snapshot_for_elements(project:&Project,page_id:uuid::Uuid,size_id:
     let page=project.page(page_id)?;
     let size=page.size(size_id).ok_or_else(||Error("This size no longer exists.".into()))?;
     let render=RenderPage{page,width:size.width as f64,height:size.height as f64,elements};
-    let scene=build_scene(project,&render);
+    let scene=build_scene(project,&render,true);
     Ok(CanvasSnapshot {svg:scene_svg(&scene),bounds:scene.bounds})
 }
 
@@ -169,14 +170,14 @@ pub fn reference_canvas_snapshot(project:&Project,item_id:uuid::Uuid)->Result<Ca
     crate::elements::resolve_shared_styles(project,&mut elements);
     elements[0].rect=Rect{x:0.,y:0.,width:item.rect.width,height:item.rect.height};
     let page=Page{id:item.id,name:String::new(),path:"/".into(),included:false,output:crate::OutputType::Image,sizes:vec![],background:"transparent".into(),elements:vec![]};
-    let scene=build_scene(project,&RenderPage{page:&page,width:item.rect.width,height:item.rect.height,elements});
+    let scene=build_scene(project,&RenderPage{page:&page,width:item.rect.width,height:item.rect.height,elements},true);
     Ok(CanvasSnapshot{svg:scene_svg(&scene),bounds:scene.bounds})
 }
 
 /// A boundary as a PNG, rasterised from its SVG so both agree exactly.
 pub fn boundary_png(project: &Project, page: &Page, size_id: uuid::Uuid) -> Result<Vec<u8>> {
     let render = RenderPage::new(project, page, size_id)?;
-    let scene = build_scene(project, &render);
+    let scene = build_scene(project, &render, false);
     rasterize(&scene_svg(&scene), scene.width, scene.height)
 }
 
@@ -186,7 +187,7 @@ pub fn slide_pdf(project: &Project, slides: &[RenderPage<'_>]) -> Result<Vec<u8>
     }
     let mut scenes = Vec::with_capacity(slides.len());
     for slide in slides {
-        scenes.push(build_scene(project, slide));
+        scenes.push(build_scene(project, slide, false));
     }
     pdf::deck(&scenes)
 }
@@ -220,7 +221,7 @@ fn rasterize(svg: &str, width: f64, height: f64) -> Result<Vec<u8>> {
 // Scene building
 // ---------------------------------------------------------------------------
 
-fn build_scene(project: &Project, page: &RenderPage<'_>) -> Scene {
+fn build_scene(project: &Project, page: &RenderPage<'_>, editor: bool) -> Scene {
     let background = Rgba::parse(&page.page.background).expect("validated boundary background");
     let mut scene = Scene {
         width: page.width,
@@ -228,6 +229,7 @@ fn build_scene(project: &Project, page: &RenderPage<'_>) -> Scene {
         background,
         paths: Vec::new(),
         items: Vec::new(),
+        editor_badges: editor,
         bounds: Default::default(),
     };
     let mut fonts = FontSet::new();
@@ -337,7 +339,33 @@ fn paint_element(
         }));
     }
     let mut content_items: Vec<Item> = Vec::new();
-    let painted = paint_text(scene, fonts, element, content, available, &mut content_items);
+    // The canvas cards name their kind in a small uppercase badge. Exports carry real media
+    // and code output instead, so this editor chrome never reaches them. An Embed's badge
+    // depends on whether it frames a page live, so it is painted after the embed itself.
+    if scene.editor_badges && element.kind != ElementKind::Embed {
+        if let Some(label) = badge_label(element) {
+            paint_badge(scene, fonts, content, &label, &mut content_items);
+        }
+    }
+    // A code card's source starts below its language label rather than under it.
+    let text_content = if scene.editor_badges && matches!(element.kind, ElementKind::Code { .. }) {
+        let height = badge_height();
+        Rect {
+            y: content.y + height,
+            height: (content.height - height).max(1.0),
+            ..content
+        }
+    } else {
+        content
+    };
+    let painted = paint_text(
+        scene,
+        fonts,
+        element,
+        text_content,
+        available,
+        &mut content_items,
+    );
     if stack.len() == 1 {
         // Selection and hit testing measure the painted box, as React measures its DOM node: a
         // plain text layer hugs its glyphs even when its stored rect was narrowed.
@@ -366,7 +394,7 @@ fn paint_element(
         stack,
     );
     if element.kind == ElementKind::Embed {
-        paint_embedded_page(
+        let live = paint_embedded_page(
             project,
             scene,
             fonts,
@@ -375,6 +403,9 @@ fn paint_element(
             stack,
             &mut content_items,
         );
+        if scene.editor_badges && !live {
+            paint_badge(scene, fonts, content, "EMBED", &mut content_items);
+        }
     }
     if !content_items.is_empty() {
         // Boxes, groups and lines let content overflow, matching the canvas.
@@ -419,16 +450,16 @@ fn paint_embedded_page(
     at: Rect,
     stack: &[uuid::Uuid],
     out: &mut Vec<Item>,
-) {
+) -> bool {
     let Some(page) = element
         .url
         .as_deref()
         .and_then(|url| project.pages.iter().find(|page| page.path == url))
     else {
-        return;
+        return false;
     };
     if stack.len() >= crate::limits::MAX_EMBED_DEPTH || stack.contains(&page.id) {
-        return;
+        return false;
     }
     let size = page
         .sizes
@@ -436,10 +467,10 @@ fn paint_embedded_page(
         .filter(|size| f64::from(size.width) <= at.width)
         .max_by_key(|size| size.width)
         .or_else(|| page.sizes.iter().min_by_key(|size| size.width));
-    let Some(size) = size else { return };
+    let Some(size) = size else { return false };
     let scale = at.width / f64::from(size.width).max(1.0);
     if !scale.is_finite() || scale <= 0.0 {
-        return;
+        return false;
     }
     let page_rect = Rect {
         x: 0.0,
@@ -484,6 +515,7 @@ fn paint_embedded_page(
         alpha: 1.0,
         items,
     }));
+    true
 }
 
 fn layer_radius(element: &Element) -> f64 {
@@ -813,6 +845,59 @@ fn paint_children(
 // ---------------------------------------------------------------------------
 // Text
 // ---------------------------------------------------------------------------
+
+const BADGE_FONT_SIZE: f64 = 11.0;
+const BADGE_PADDING_X: f64 = 8.0;
+const BADGE_PADDING_Y: f64 = 4.0;
+
+fn badge_height() -> f64 {
+    BADGE_PADDING_Y * 2.0 + BADGE_FONT_SIZE * 1.2
+}
+
+/// The editor-only card badge, matching `.canvas-media-kind` and `.canvas-code-language`.
+fn badge_label(element: &Element) -> Option<String> {
+    match &element.kind {
+        ElementKind::Audio => Some("AUDIO".into()),
+        ElementKind::Video => Some("VIDEO".into()),
+        ElementKind::Embed => Some("EMBED".into()),
+        ElementKind::Code { language, .. } => {
+            let language = language.trim();
+            Some(if language.is_empty() {
+                "CODE".into()
+            } else {
+                language.to_uppercase()
+            })
+        }
+        _ => None,
+    }
+}
+
+fn paint_badge(
+    scene: &mut Scene,
+    fonts: &mut FontSet,
+    content: Rect,
+    label: &str,
+    out: &mut Vec<Item>,
+) {
+    let at = Rect {
+        x: content.x + BADGE_PADDING_X,
+        y: content.y + BADGE_PADDING_Y,
+        width: (content.width - BADGE_PADDING_X * 2.0).max(1.0),
+        height: (content.height - BADGE_PADDING_Y * 2.0).max(1.0),
+    };
+    let mut badge = crate::element_edit::empty_element(ElementKind::Text, at);
+    badge.text = label.to_owned();
+    badge.style.text_style = ElementTextStyle {
+        font_family: "system-ui".into(),
+        size: BADGE_FONT_SIZE,
+        weight: 600,
+        line_height: 1.2,
+        letter_spacing: BADGE_FONT_SIZE * 0.04,
+        color: "#8a8a8a".into(),
+        ..Default::default()
+    };
+    paint_text(scene, fonts, &badge, at, at.width, out);
+}
 
 fn paint_text(
     scene: &mut Scene,
@@ -1211,6 +1296,76 @@ mod tests {
         assert!(svg.matches("<path").count() <= 1, "{svg}");
     }
 
+    fn first_badge_glyph(element: &Element, label: &str) -> String {
+        let mut fonts = FontSet::new();
+        let mut target = scene();
+        let mut items = Vec::new();
+        paint_badge(&mut target, &mut fonts, element.rect, label, &mut items);
+        items
+            .iter()
+            .find_map(|item| match item {
+                Item::Shape(Shape { path_ref, .. }) => Some(target.paths[*path_ref].svg_data()),
+                _ => None,
+            })
+            .expect("badge glyph outline")
+    }
+
+    #[test]
+    fn canvas_snapshots_paint_card_badges_but_exports_do_not() {
+        let mut project = Project::new(
+            "Cards".into(),
+            crate::model::Viewport {
+                width: 400,
+                height: 600,
+            },
+            crate::model::Appearance::Light,
+        )
+        .unwrap();
+        let mut elements = vec![
+            crate::element_edit::empty_element(
+                ElementKind::Code {
+                    language: "Rust".into(),
+                    source: String::new(),
+                },
+                rect(10.0, 10.0, 200.0, 100.0),
+            ),
+            crate::element_edit::empty_element(
+                ElementKind::Video,
+                rect(10.0, 130.0, 200.0, 100.0),
+            ),
+            crate::element_edit::empty_element(
+                ElementKind::Audio,
+                rect(10.0, 250.0, 200.0, 100.0),
+            ),
+            crate::element_edit::empty_element(
+                ElementKind::Embed,
+                rect(10.0, 370.0, 200.0, 100.0),
+            ),
+        ];
+        for element in &mut elements {
+            element.style.fill = None;
+            element.style.stroke.color = None;
+        }
+        // No page matches this address, so the embed shows its MediaCard rather than a frame.
+        elements[3].url = Some("https://example.com/embed".into());
+        project.pages[0].elements = elements.clone();
+        let page = &project.pages[0];
+        let canvas = canvas_snapshot_for_elements(
+            &project,
+            page.id,
+            page.base_size_id(),
+            elements.clone(),
+        )
+        .unwrap()
+        .svg;
+        let export = boundary_svg(&project, page, page.base_size_id()).unwrap();
+        for (element, label) in elements.iter().zip(["RUST", "VIDEO", "AUDIO", "EMBED"]) {
+            let glyph = first_badge_glyph(element, label);
+            assert!(canvas.contains(&glyph), "{label} badge glyph in canvas");
+            assert!(!export.contains(&glyph), "{label} badge stays editor-only");
+        }
+    }
+
     #[test]
     fn boundary_png_zero_height_line_preserves_six_pixel_stroke() {
         let mut project = Project::new(
@@ -1259,6 +1414,7 @@ mod tests {
             },
             paths: Vec::new(),
             items: Vec::new(),
+            editor_badges: false,
             bounds: Default::default(),
         }
     }

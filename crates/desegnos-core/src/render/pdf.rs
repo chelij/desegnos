@@ -747,6 +747,7 @@ mod tests {
             paths: Vec::new(),
             bounds:Default::default(),
             items,
+            editor_badges: false,
         }
     }
 
