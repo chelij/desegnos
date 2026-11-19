@@ -11,7 +11,7 @@ The port is feature-complete on Linux against the previous frontend's smoke flow
 - `src-tauri/build.rs` generates dispatch from the same command registry and Rust function signatures. The host creates **zero editor webviews** in `--gpui-backend` mode.
 - WebKit/Wry browser children render exported websites and website import captures. React does not render the editor.
 - Canvas drawing uses the core's exact SVG/export renderer, including glyph outlines, images and layouts. Visible tiles bound texture size. The native frontend never substitutes benchmark rectangles for project content.
-- Linux launch uses the verified X11 path for browser children. A pure Wayland browser embedding path remains unverified.
+- Linux uses the embedded browser on X11. On pure Wayland, the preview opens in a native window and website extraction runs in a GTK container with no mapped window.
 
 ## Implemented
 
@@ -37,6 +37,13 @@ The November 18, 2026 Linux check used guarded X11 virtual displays, software Vu
 - In a multi-size Website project, the Properties scope buttons showed both full labels and switched scope. The click-through covered field arithmetic, scrubbing and validation, hover and marquee selection, modifier-click selection, linked-size highlighting, resize cursors, the command palette and the Layers context menu. In the Layers tree, Down and Up selected adjacent rows, and hovering a layer in a linked size showed the correct tooltip.
 - The clipboard check used a separate application offering only HTML and verified the pasted layer by its unique name. A private restart exposed the recovery and discard dialogs. Cancelling discard and recovering restored the edited project. Dragging a layer from the responsive page to a single-size page then saved it on the destination. See `test-results/manual-F1xjRp`, `manual-TppAeM`, `manual-fAfRM6` and `manual-DqVpgd`.
 
+### Linux browser and interaction checks, November 19
+
+- The normal launcher opened the editor on a private headless Sway output with Xwayland disabled, no `DISPLAY`, and software Vulkan. Importing a local HTML file produced an autosaved page with Desktop and Phone sizes and the expected text layer. Sway showed only the editor after import. The preview rendered the imported text in its own `xdg_shell` window. Escape with the page focused and the window manager’s Close action returned to the editor. See `test-results/wayland-audit-n19/`.
+- The interaction check on X11 verified canvas context menu navigation, keyboard tabs in Project brief, the palette over Grid settings, saving Grid settings, dropping a layer outside all pages, Alt-dragging a note, the pointer dock and opacity drag with one-step Undo. The saved project confirms the outside-page conversion, the note keeping its ID and moving, and the opacity changing from 100% to 47% and back. The shortcut bundle includes all 91 bindings from the reference, and the shortcut panel was exercised through its last group. See `test-results/drive-J8dKdU/verified/`.
+- Reduced-motion support reads the desktop’s Settings portal in addition to GTK’s animation preference. A change applies when the next palette or notice animation starts. The editor queried a simulated Settings portal on a private session bus. The Rust tests cover both portal reply forms, setting changes, unknown values and precedence.
+- The debug build, all 538 Rust tests, Clippy, the native service check and the local release editor check passed. The X11 visual checks recorded all 41 states in each theme. The GUI checks confirmed the desktop connection after cleanup.
+
 ## Known differences from the previous frontend
 
 Parity with the previous frontend comes first; GPUI-only improvements wait until this list is empty.
@@ -46,15 +53,14 @@ On 2026-11-14 eight read-only audits (Properties, Layers, canvas, commands and s
 Still different or unproven:
 
 - Short labels use the reference letter spacing. Long names and complex scripts keep native text shaping.
-- Reduced motion is read from GTK's animation setting; desktops that do not mirror it there still get the fades.
-- The November 14 source audit covered more interactions than the click-through above. Individual parity checks are still open for the rest of that audit.
+- Individual interaction verification is still open for parts of the November 14 audit, including the AI model refresh and generation history flows and parts of the Home, Layers style and export workflows.
 
 Not differences: the reference shots show the canvas 65 px further left from state 28 on. Nothing in the previous frontend's source pans the canvas when a panel opens.
 
 ## Remaining work
 
 - Finish Windows updater process handoff and validate real signed-package installation/restart on supported platforms. A real signed update has not been downloaded or installed.
-- Validate installer contents and runtime behavior on macOS/Windows and pure Wayland. Linux is the verified runtime environment.
+- Validate installer contents and runtime behavior on macOS and Windows.
 - Paid AI provider calls have not been made as part of this migration; generation is verified up to the cost review and the not-connected error path.
 - Keep this status honest; do not describe the entire frontend migration as finished while these items remain.
 
