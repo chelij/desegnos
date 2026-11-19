@@ -285,6 +285,9 @@ impl AppView {
                         self.modal = None;
                         self.cache.remove("update-version");
                     }
+                    if name == "import_website_pages" {
+                        self.clear_import_progress();
+                    }
                     if name == "edit_project" && args["command"]["type"] == "set_grid_settings" {
                         self.cache.remove("grid-save");
                     }
@@ -840,6 +843,7 @@ impl AppView {
         if name == "import_website_pages" {
             self.import_web = None;
             self.import_html = None;
+            self.clear_import_progress();
             self.panel = None;
             let pages = value["pages"].as_u64().unwrap_or_default();
             let layers = value["layers"].as_u64().unwrap_or_default();
@@ -1209,7 +1213,10 @@ frame.src={source};
         );
         let messages = self.messages.clone();
         let popups = self.messages.clone();
-        match wry::WebViewBuilder::new()
+        // Choose the native host before the builder: on Wayland the WebView is built into a
+        // GTK window, while X11 and other platforms keep Wry's embedded child.
+        let host = browser::BrowserHost::preview(self.messages.clone(), token.clone());
+        let builder = wry::WebViewBuilder::new()
             .with_html(html)
             .with_new_window_req_handler(move |url, _| {
                 popups
@@ -1222,9 +1229,15 @@ frame.src={source};
                 if let Ok(value) = serde_json::from_str(r.body()) {
                     messages.borrow_mut().push(value);
                 }
-            })
-            .build_as_child(window)
-        {
+            });
+        let built = if host.is_gtk() {
+            host.build(builder)
+        } else {
+            builder
+                .build_as_child(window)
+                .map(browser::BrowserView::embedded)
+        };
+        match built {
             Ok(web) => {
                 let _ = web.set_visible(false);
                 self.web = Some(web);
