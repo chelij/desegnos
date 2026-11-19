@@ -246,8 +246,8 @@ pub struct AppView {
     focus: FocusHandle,
     /// The Home page's keyboard focus handles, by control, so Tab keeps its place.
     start_focus: BTreeMap<String, FocusHandle>,
-    web: Option<wry::WebView>,
-    import_web: Option<wry::WebView>,
+    web: Option<browser::BrowserView>,
+    import_web: Option<browser::BrowserView>,
     import_html: Option<String>,
     messages: Rc<RefCell<Vec<Value>>>,
     error: Option<String>,
@@ -1826,6 +1826,10 @@ impl Render for AppView {
             // until then and offers Retry if that never happens.
             let failed = self.preview_failed;
             let loading = !failed && (self.web.is_none() || self.preview_wait.is_some());
+            // A Wayland preview is a separate native top-level window. Only its controls bar
+            // belongs to the editor; painting the full overlay would leave a blank panel
+            // underneath the detached window.
+            let detached = self.web.as_ref().is_some_and(|web| web.detached());
             let mut content = div().relative().flex_1().min_h(px(0.));
             if loading {
                 content = content.child(
@@ -1895,7 +1899,20 @@ impl Render for AppView {
                 |s, _, cx| s.dismiss_preview(cx),
                 cx,
             ));
-            root = root.child(
+            let frame = if detached && !loading && !failed {
+                div()
+                    .absolute()
+                    .left(px(left as f32))
+                    .top(px(top as f32))
+                    .w(px(460.))
+                    .overflow_hidden()
+                    .rounded(px(crate::theme::RADIUS_LG))
+                    .border_1()
+                    .border_color(t.border)
+                    .bg(t.surface_raised)
+                    .shadow(t.shadow_2())
+                    .child(bar)
+            } else {
                 div()
                     .absolute()
                     .left(px(left as f32))
@@ -1911,8 +1928,9 @@ impl Render for AppView {
                     .bg(t.surface_raised)
                     .shadow(t.shadow_2())
                     .child(bar)
-                    .child(content),
-            );
+                    .child(content)
+            };
+            root = root.child(frame);
         }
         root = root.child(self.render_header(window, cx));
         if !self.panels_hidden {
@@ -1994,6 +2012,7 @@ mod ai_models;
 mod ai_panels;
 mod assets;
 mod boundary_layout;
+mod browser;
 mod canvas_edit;
 mod canvas_items;
 mod canvas_tiles;

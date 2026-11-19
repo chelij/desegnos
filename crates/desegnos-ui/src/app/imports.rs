@@ -128,6 +128,7 @@ impl AppView {
                     s.import_web = None;
                     s.import_html = None;
                     s.cache.remove("import-token");
+                    s.clear_import_progress();
                     s.invoke("cancel_website_import", json!({}), cx);
                 },
                 cx,
@@ -284,6 +285,7 @@ impl AppView {
         if self.import_web.is_some() || self.import_html.is_some() {
             return;
         }
+        self.clear_import_progress();
         let source = self
             .cache
             .get("website-import")
@@ -315,7 +317,7 @@ impl AppView {
         self.import_html = Some(format!(
             r#"<!doctype html><style>body{{margin:0}}iframe{{border:0}}</style><script>
 const config={config};const post=(event,payload={{}})=>window.ipc.postMessage(JSON.stringify({{event,token:config.token,...payload}}));
-async function capture(page,width){{return new Promise((resolve,reject)=>{{const id=crypto.randomUUID(),frame=document.createElement('iframe');frame.width=width;frame.height=width>=700?900:844;frame.sandbox='allow-scripts allow-same-origin';let timer=setTimeout(()=>done('That page took too long to render.'),32000);
+async function capture(page,width){{return new Promise((resolve,reject)=>{{const id=Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,'0')).join(''),frame=document.createElement('iframe');frame.width=width;frame.height=width>=700?900:844;frame.sandbox='allow-scripts allow-same-origin';let timer=setTimeout(()=>done('That page took too long to render.'),32000);
 function done(error,value){{clearTimeout(timer);removeEventListener('message',message);frame.remove();error?reject(Error(error)):resolve(value);}}
 function message(e){{if(e.source!==frame.contentWindow||e.origin!==new URL(config.source.extractorUrl).origin||e.data?.id!==id)return;if(e.data.type==='desegnos-extract'){{let c=e.data.capture;c.site=config.source.name;c.route=page.route;c.scripts=c.scripts.map(s=>({{...s,src:s.src?.startsWith(config.source.baseUrl)?s.src.slice(config.source.baseUrl.length):s.src}}));done(null,c);}}else if(e.data.type==='desegnos-extract-error')done(e.data.message);}}
 addEventListener('message',message);frame.src=config.source.extractorUrl+'?id='+encodeURIComponent(id)+'&url='+encodeURIComponent(page.url)+'&width='+width;document.body.append(frame);}});}}
@@ -324,12 +326,18 @@ addEventListener('DOMContentLoaded',async()=>{{let captures=[],warnings=[];for(l
         ));
         cx.notify();
     }
+    pub(super) fn clear_import_progress(&mut self) {
+        self.cache.remove("import-progress");
+    }
     pub(super) fn open_import_browser(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(html) = self.import_html.take() else {
             return;
         };
         let messages = self.messages.clone();
-        match wry::WebViewBuilder::new()
+        // The import renders in the background: an invisible GTK widget on Wayland, and the
+        // existing hidden embedded child on X11 and the other platforms.
+        let host = browser::BrowserHost::background();
+        let builder = wry::WebViewBuilder::new()
             .with_html(html)
             .with_bounds(wry::Rect {
                 position: wry::dpi::LogicalPosition::new(0., 0.).into(),
@@ -339,9 +347,15 @@ addEventListener('DOMContentLoaded',async()=>{{let captures=[],warnings=[];for(l
                 if let Ok(value) = serde_json::from_str(r.body()) {
                     messages.borrow_mut().push(value);
                 }
-            })
-            .build_as_child(window)
-        {
+            });
+        let built = if host.is_gtk() {
+            host.build(builder)
+        } else {
+            builder
+                .build_as_child(window)
+                .map(browser::BrowserView::embedded)
+        };
+        match built {
             Ok(web) => {
                 let _ = web.set_visible(false);
                 self.import_web = Some(web);
@@ -389,6 +403,7 @@ addEventListener('DOMContentLoaded',async()=>{{let captures=[],warnings=[];for(l
         if row["event"] == "import-captured" {
             self.import_web = None;
             self.cache.remove("import-token");
+            self.clear_import_progress();
             if self.cache.get("import-project") != Some(&json!(self.session.project().id)) {
                 self.error = Some(
                     "The active project changed. Import those pages again in the intended project."
