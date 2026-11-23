@@ -57,6 +57,15 @@ impl AppView {
             (f64::from(window.viewport_size().height) - TOP - 24.).max(100.),
         )
     }
+    /// Shared activation for the canvas's first-page action: click, Enter and Space all come
+    /// here, and the guard drops activations that are already queued.
+    pub(super) fn activate_add_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.native_busy || !layers::first_run_blank(self.session.project()) {
+            return;
+        }
+        self.add_boundary(Some(window), cx);
+        window.focus(&self.focus);
+    }
     fn canvas_centre(&self, window: &Window) -> (f64, f64) {
         let (width, height) = self.canvas_view(window);
         (LEFT + width / 2., TOP + height / 2.)

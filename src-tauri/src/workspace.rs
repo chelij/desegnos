@@ -310,7 +310,32 @@ impl Workspace {
         &mut self,
         record: desegnos_core::ExportRecord,
     ) -> NativeResult<()> {
-        self.with_session(|session| session.record_export(record))
+        let open = self
+            .active
+            .as_mut()
+            .ok_or("Create or open a project first.")?;
+        let project = open.session.project();
+        let file = open
+            .file
+            .as_ref()
+            .ok_or("Save this project before exporting it.")?;
+        if record.project_id != project.id
+            || file.project_id().map_err(message)? != record.project_id
+        {
+            return Err("This export belongs to a different project.".into());
+        }
+        if record.version != file.head_version().map_err(message)? {
+            return Err(
+                "The project was saved after this export was prepared. Export it again.".into(),
+            );
+        }
+        let clean = !open.dirty();
+        file.record_export(&record).map_err(message)?;
+        open.session.record_export(record).map_err(message)?;
+        if clean {
+            open.saved_revision = Some(open.session.project().revision);
+        }
+        Ok(())
     }
 
     pub(super) fn import_website(

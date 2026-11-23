@@ -1,0 +1,26 @@
+{"event":"webview-created","baseline":true}
+{"event":"ready","renderer":"react-webkit","layers":640,"display":":90","window":"Ok(WindowHandle(Xcb(XcbWindowHandle { window: 4194305, visual_id: None })))","gpui":"0.2.2"}
+{"event":"first-render","size":"Size { 1200px × 900px }"}
+{"event":"web-ready","renderer":"react-webkit","layers":640}
+{"event":"command","value":"{\"action\":\"benchmark\",\"phase\":\"pan\",\"serial\":13}"}
+{"event":"benchmark","renderer":"react-webkit","phase":"pan","layers":640,"intervalsMs":[30,29,31,30,30,31,31,31,30,31,30,31,31,32,32,32,31,31,32,31,31,31,32,31,32,31,31,31,31,31,30,31,31,30,31,31,30,31,32,32,33,31,31,31,31,30,31,30,30,30,30,30,29,29,30,29,29,29,29,29,30,29,28,29,29,29,29,29,30,31,29,29,29,29,30,29,30,30,31,29,32,29,30,32,30,31,32,32,31,32,32,31,32,31,31,32,31,30,32,32,32,33,31,31,31,30,31,31,32,31,32,30,31,30,32,31,34,31,31,30,33,32,30,30,30,31,31,31,30,29,31,30,31,31,31,30,30,31,30,31,31,31,31,31,31,31,31,31,32,31,31,32,32,31,32,33,32,32,31,33,33,33,31,32,32,31,32,31,31,31,31,30,31,30,32,31,30,30,30,30],"dragPositions":[],"camera":{"zoom":0.75,"x":-100.7513215954672,"y":140.31218034746436},"moved":"0px","metric":"requestAnimationFrame callback cadence; not input-to-photon latency"}
+{"event":"command","value":"{\"action\":\"benchmark\",\"phase\":\"zoom\",\"serial\":14}"}
+{"event":"benchmark","renderer":"react-webkit","phase":"zoom","layers":640,"intervalsMs":[47,47,47,47,47,47,47,48,48,47,47,46,48,47,46,47,47,47,46,49,50,47,47,48,47,47,43,43,42,43,43,41,43,42,43,42,45,43,43,42,43,43,44,42,43,42,42,44,42,40,39,38,37,37,36,36,34,33,34,34,34,32,33,29,27,27,27,26,26,26,27,26,25,26,25,24,24,24,25,25,25,24,26,26,26,23,24,24,26,24,27,24,24,25,26,24,24,25,25,24,25,25,26,26,27,26,26,27,27,27,27,28,28,29,32,32,33,34,33,34,36,39,38,37,40,39,39,39,40,41,42,43,41,42,43,42,42,43,42,42,41,44,45,48,42,45,44,42,43,42,43,47,47,47,47,48,48,47,47,46,47,47,47,46,47,49,47,47,47,46,47,46,47,46,46,48,46,47,47,46],"dragPositions":[],"camera":{"zoom":1.0136497270220701,"x":40,"y":80},"moved":"0px","metric":"requestAnimationFrame callback cadence; not input-to-photon latency"}
+{"event":"command","value":"{\"action\":\"benchmark\",\"phase\":\"drag\",\"serial\":15}"}
+{"event":"benchmark","renderer":"react-webkit","phase":"drag","layers":640,"intervalsMs":[16,16,16,16,16,16,16,16,17,16,16,16,16,16,16,16,16,16,16,16,16,16,16,17,16,16,16,16,16,16,16,16,16,16,16,16,16,17,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,17,16,16,16,16,16,16,16,16,16,16,16,16,16,16,17,16,16,16,16,16,16,16,16,16,16,16,17,16,17,16,15,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,17,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,17,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,17,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,17,16,16,16,16,16,16,16,16,16,16,16,16,16,17,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,17],"dragPositions":[0,66.5,66.5,4,-60.544201,-76.713943,-19.5,47,82,39,-39],"camera":{"zoom":0.75,"x":40,"y":80},"moved":"0px","metric":"requestAnimationFrame callback cadence; not input-to-photon latency"}
+{"event":"command","value":"{\"action\":\"eval\",\"script\":\"window.openPreview()\",\"serial\":16}"}
+{"prototype":true,"event":"website-resize","width":1174,"height":839,"narrow":false}
+{"prototype":true,"event":"website-ready","width":1174,"exportedElements":640,"controls":{"counter":{"x":196,"y":13.5,"width":72,"height":32},"name":{"x":284,"y":12,"width":166,"height":34},"link":{"x":450,"y":20.5,"width":107,"height":17}}}
+{"event":"command","value":"{\"action\":\"eval\",\"script\":\"const f=document.querySelector('iframe').getBoundingClientRect();window.ipc.postMessage(JSON.stringify({event:'host-geometry',frame:{x:f.x,y:f.y,width:f.width,height:f.height}}))\",\"serial\":17}"}
+{"event":"host-geometry","frame":{"x":13,"y":48,"width":1174,"height":839}}
+{"prototype":true,"event":"preview-click","clicks":1}
+{"prototype":true,"event":"preview-input","value":"L"}
+{"prototype":true,"event":"preview-input","value":"Li"}
+{"prototype":true,"event":"preview-input","value":"Lin"}
+{"prototype":true,"event":"preview-input","value":"Linu"}
+{"prototype":true,"event":"preview-input","value":"Linux"}
+{"prototype":true,"event":"preview-link"}
+{"prototype":true,"event":"preview-key","key":"Escape"}
+{"event":"command","value":"{\"action\":\"eval\",\"script\":\"window.ipc.postMessage(JSON.stringify({event:'preview-closed-state',closed:!document.querySelector('iframe')}))\",\"serial\":18}"}
+{"event":"preview-closed-state","closed":true}
+{"event":"command","value":"{\"action\":\"quit\",\"serial\":19}"}

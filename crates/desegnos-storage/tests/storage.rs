@@ -436,6 +436,39 @@ fn save_amends_recent_versions_and_restore_creates_a_new_one() {
 }
 
 #[test]
+fn restore_keeps_the_branch_export_record_on_the_new_head() {
+    let directory = TempDir::new("restore-export-record");
+    let original = project_with_element();
+    let database = create_database(&directory, &original);
+    let created = database.load().unwrap();
+    let mut later = original.clone();
+    later.name = "Later".into();
+    database
+        .save(&later, &[], Some("Later"), now_millis())
+        .unwrap();
+    let record = desegnos_core::ExportRecord {
+        id: Uuid::new_v4(),
+        project_id: original.id,
+        version: database.head_version().unwrap(),
+        destination: directory.path("site").to_string_lossy().into_owned(),
+        exported_at: "2026-01-01T00:00:00Z".into(),
+        pages: vec![],
+        pointers: Default::default(),
+        behaviours: Default::default(),
+    };
+    database.record_export(&record).unwrap();
+    database.restore(created.version, now_millis()).unwrap();
+
+    drop(database);
+    let reopened = ProjectDatabase::open(&directory.path("project.desegnos")).unwrap();
+    assert_eq!(
+        reopened.load().unwrap().project.last_export.as_ref(),
+        Some(&record),
+        "the restored head keeps the branch's latest export on reopen"
+    );
+}
+
+#[test]
 fn restoring_a_version_is_one_undo_step_in_the_session() {
     let project = project_with_element();
     let mut renamed = project.clone();
@@ -449,6 +482,64 @@ fn restoring_a_version_is_one_undo_step_in_the_session() {
     assert_eq!(session.project().name, "Later");
     session.redo().unwrap();
     assert_eq!(session.project().name, "Storage");
+}
+
+#[test]
+fn export_metadata_reopens_without_changing_history_or_revision() {
+    let directory = TempDir::new("export-record");
+    let original = project_with_element();
+    let database = create_database(&directory, &original);
+    let before = database.load().unwrap();
+    let head = database.head_version().unwrap();
+    let record = desegnos_core::ExportRecord {
+        id: Uuid::new_v4(),
+        project_id: original.id,
+        version: head,
+        destination: directory.path("site").to_string_lossy().into_owned(),
+        exported_at: "2026-01-01T00:00:00Z".into(),
+        pages: vec![],
+        pointers: Default::default(),
+        behaviours: Default::default(),
+    };
+    database.record_export(&record).unwrap();
+    assert_eq!(database.head_version().unwrap(), head);
+    assert_eq!(database.history().unwrap().versions.len(), 1);
+
+    let reopened = database.load().unwrap();
+    assert_eq!(reopened.version, before.version);
+    assert_eq!(reopened.project.revision, before.project.revision);
+    assert_eq!(reopened.project.last_export.as_ref(), Some(&record));
+    let mut expected = before.project.clone();
+    expected.last_export = Some(record.clone());
+    assert_eq!(reopened.project, expected);
+
+    database.create_branch("Export branch").unwrap();
+    assert_eq!(
+        database.load().unwrap().project.last_export.as_ref(),
+        Some(&record),
+        "a new alternative carries the branch's export metadata"
+    );
+    database.rename_branch("Export branch", "Renamed").unwrap();
+    assert_eq!(
+        database.load().unwrap().project.last_export.as_ref(),
+        Some(&record),
+        "renaming an alternative keeps its export metadata"
+    );
+
+    let mut saved = database.load().unwrap().project;
+    saved.last_export = None;
+    database
+        .save(&saved, &[], Some("Save newer metadata"), now_millis())
+        .unwrap();
+    assert_eq!(
+        database.load().unwrap().project.last_export,
+        None,
+        "an explicit save supersedes the branch's export overlay"
+    );
+
+    drop(database);
+    let reopened = ProjectDatabase::open(&directory.path("project.desegnos")).unwrap();
+    assert_eq!(reopened.load().unwrap().project.last_export, None);
 }
 
 #[test]
@@ -542,6 +633,40 @@ fn autosave_is_detected_as_recovery_and_cleared_by_save() {
         .unwrap();
     assert!(database.autosave_work().unwrap().is_none());
     assert_eq!(database.load().unwrap().project.name, "Unsaved");
+}
+
+#[test]
+fn recovery_keeps_an_autosaved_export_record_with_the_same_id() {
+    let directory = TempDir::new("recovery-export-record");
+    let project = project_with_element();
+    let database = create_database(&directory, &project);
+    let head = database.head_version().unwrap();
+    let original = desegnos_core::ExportRecord {
+        id: Uuid::new_v4(),
+        project_id: project.id,
+        version: head,
+        destination: directory.path("site").to_string_lossy().into_owned(),
+        exported_at: "2026-01-01T00:00:00Z".into(),
+        pages: vec![],
+        pointers: Default::default(),
+        behaviours: Default::default(),
+    };
+    database.record_export(&original).unwrap();
+
+    let mut snapshot = project.clone();
+    snapshot.name = "Recovered".into();
+    let mut updated = original.clone();
+    updated.destination = directory.path("later-site").to_string_lossy().into_owned();
+    updated.exported_at = "2026-01-02T00:00:00Z".into();
+    snapshot.last_export = Some(updated.clone());
+    database.autosave(&snapshot, now_millis()).unwrap();
+
+    let recovery = database.autosave_work().unwrap().expect("unsaved work");
+    assert_eq!(
+        recovery.project, snapshot,
+        "recovery keeps later edits to the autosaved export record"
+    );
+    assert_eq!(recovery.project.last_export.as_ref(), Some(&updated));
 }
 
 #[test]
