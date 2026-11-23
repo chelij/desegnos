@@ -250,6 +250,16 @@ fn project_kind(project: &Project) -> (&'static str, OutputType, BoundaryKind, (
     }
 }
 
+/// A fresh Blank project has no boundaries or other canvas content, so the canvas can offer
+/// its first page without covering anything already there.
+pub(super) fn first_run_blank(project: &Project) -> bool {
+    project.template == CanvasTemplate::Blank
+        && project.pages.is_empty()
+        && project.reference.is_empty()
+        && project.pointers.is_empty()
+        && project.requests.is_empty()
+}
+
 pub(super) fn next_boundary_name(project: &Project, prefix: &str) -> String {
     let numbers = project
         .pages
@@ -699,7 +709,7 @@ impl AppView {
         window.focus(&self.layers_focus);
         cx.notify();
     }
-    fn add_boundary(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn add_boundary(&mut self, window: Option<&Window>, cx: &mut Context<Self>) {
         let project = self.session.project();
         let (prefix, output, kind, (mut width, mut height)) = project_kind(project);
         if let Some(size) = project
@@ -735,6 +745,19 @@ impl AppView {
         let (moves, reference) = super::boundary_layout::place(project, Uuid::nil(), &size);
         let name = next_boundary_name(project, prefix);
         let path = new_page_path(project, &name);
+        // The canvas first-page action frames the page it creates; Layers keeps its unframed
+        // add semantics.
+        if let Some(window) = window {
+            self.camera = self.fit_camera(
+                window,
+                Rect {
+                    x: size.x,
+                    y: size.y,
+                    width: f64::from(size.width),
+                    height: f64::from(size.height),
+                },
+            );
+        }
         self.execute(
             Command::CreateBoundary {
                 page: desegnos_core::Page {
@@ -895,7 +918,7 @@ impl AppView {
                         false,
                         cx,
                     )
-                    .on_click(cx.listener(|s, _, _, cx| s.add_boundary(cx))),
+                    .on_click(cx.listener(|s, _, _, cx| s.add_boundary(None, cx))),
                 ),
             );
         let mut tree = div()
@@ -2861,10 +2884,13 @@ impl Endpoint for PointerTarget {
 #[cfg(test)]
 mod tests {
     use super::{
-        DropAt, LayerRow, drop_position, drop_target_at, flatten_layers, matching_ids,
-        resolve_drop, suggested_page_path,
+        DropAt, LayerRow, drop_position, drop_target_at, first_run_blank, flatten_layers,
+        matching_ids, resolve_drop, suggested_page_path,
     };
-    use desegnos_core::{Element, ElementKind, Rect, empty_element};
+    use desegnos_core::{
+        Appearance, CanvasTemplate, Element, ElementKind, PendingRequest, Project, Rect,
+        ReferenceItem, ReferenceKind, empty_element,
+    };
     use std::collections::BTreeSet;
     use uuid::Uuid;
 
@@ -2961,6 +2987,47 @@ mod tests {
         assert!(keep.contains(&parent.id) && keep.contains(&child.id));
         let keep = matching_ids(std::slice::from_ref(&parent), "nothing");
         assert!(keep.is_empty());
+    }
+
+    #[test]
+    fn first_run_action_only_appears_on_an_empty_blank_canvas() {
+        let mut blank = Project::blank("Untitled".into(), Appearance::Light).unwrap();
+        assert!(first_run_blank(&blank));
+        blank.reference.push(ReferenceItem {
+            id: Uuid::new_v4(),
+            rect: Rect {
+                x: 0.,
+                y: 0.,
+                width: 100.,
+                height: 100.,
+            },
+            kind: ReferenceKind::Note {
+                text: "Reference only".into(),
+            },
+        });
+        assert!(!first_run_blank(&blank));
+        blank.reference.clear();
+        blank.requests.push(PendingRequest {
+            id: Uuid::new_v4(),
+            text: "Make a landing page".into(),
+            attachments: vec![],
+            targets: vec![],
+            area: None,
+            requested_at: "2026-01-01T00:00:00Z".into(),
+            boundary_retry_order: vec![],
+        });
+        assert!(!first_run_blank(&blank));
+        blank.requests.clear();
+        blank.pages = CanvasTemplate::SocialImage.pages();
+        assert!(!first_run_blank(&blank));
+        let mut other = Project::untitled(
+            "Website".into(),
+            Appearance::Light,
+            CanvasTemplate::Website,
+        )
+        .unwrap();
+        other.pages.clear();
+        assert!(!first_run_blank(&other));
     }
 
     #[test]

@@ -1,0 +1,630 @@
+{
+  "startedAt": "2026-11-10T08:52:52.187Z",
+  "profile": "release",
+  "display": ":90",
+  "counts": [
+    640,
+    2560
+  ],
+  "environment": {
+    "vulkan": "==========\nVULKANINFO\n==========\n\nVulkan Instance Version: 1.4.363\n\n\nInstance Extensions: count = 20\n-------------------------------\nVK_EXT_debug_report                    : extension revision 10\nVK_EXT_debug_utils                     : extension revision 2\nVK_EXT_headless_surface                : extension revision 1\nVK_EXT_layer_settings                  : extension revision 2\nVK_EXT_surface_maintenance1            : extension revision 1\nVK_EXT_swapchain_colorspace            : extension revision 5\nVK_KHR_device_group_creation           : extension revision 1\nVK_KHR_external_fence_capabilities     : extension revision 1\nVK_KHR_external_memory_capabilities    : extension revision 1\nVK_KHR_external_semaphore_capabilities : extension revision 1\nVK_KHR_get_physical_device_properties2 : extension revision 2\nVK_KHR_get_surface_capabilities2       : extension revision 1\nVK_KHR_portability_enumeration         : extension revision 1\nVK_KHR_surface                         : extension revision 25\nVK_KHR_surface_maintenance1            : extension revision 1\nVK_KHR_surface_protected_capabilities  : extension revision 1\nVK_KHR_wayland_surface                 : extension revision 6\nVK_KHR_xcb_surface                     : extension revision 6\nVK_KHR_xlib_surface                    : extension revision 6\nVK_LUNARG_direct_driver_loading        : extension revision 1\n\nInstance Layers: count = 6\n--------------------------\nVK_LAYER_MANGOHUD_overlay_x86    Vulkan Hud Overlay                                           1.3.0    version 1\nVK_LAYER_MANGOHUD_overlay_x86_64 Vulkan Hud Overlay                                           1.3.0    version 1\nVK_LAYER_MESA_anti_lag           Open-source implementation of the VK_AMD_anti_lag extension. 1.4.303  version 1\nVK_LAYER_MESA_device_select      Linux device selection layer                                 1.4.303  version 1\nVK_LAYER_NV_optimus              NVIDIA Optimus layer                                         1.4.351  version 1\nVK_LAYER_NV_present              NVIDIA Presentation Layer                                    1.4.351  version 1\n\nDevices:\n========\nGPU0:\n\tapiVersion         = 1.4.354\n\tdriverVersion      = 26.2.6\n\tvendorID           = 0x10005\n\tdeviceID           = 0x0000\n\tdeviceType         = PHYSICAL_DEVICE_TYPE_CPU\n\tdeviceName         = llvmpipe (LLVM 23.1.4, 256 bits)\n\tdriverID           = DRIVER_ID_MESA_LLVMPIPE\n\tdriverName         = llvmpipe\n\tdriverInfo         = Mesa 26.2.6-arch1.1 (LLVM 23.1.4)\n\tconformanceVersion = 1.3.1.1\n\tdeviceUUID         = 6d657361-3236-2e32-2e36-2d6172636800\n\tdriverUUID         = 6c6c766d-7069-7065-5555-494400000000\n",
+    "softwareForced": true
+  },
+  "runs": [
+    {
+      "renderer": "gpui",
+      "count": 640,
+      "phase": "pan",
+      "samples": 180,
+      "medianMs": 15.999547999999999,
+      "p95Ms": 16.010409,
+      "over25ms": 0,
+      "metric": "view render callback cadence; not input-to-photon latency"
+    },
+    {
+      "renderer": "gpui",
+      "count": 640,
+      "phase": "zoom",
+      "samples": 180,
+      "medianMs": 15.999959,
+      "p95Ms": 16.010997999999997,
+      "over25ms": 0,
+      "metric": "view render callback cadence; not input-to-photon latency"
+    },
+    {
+      "renderer": "gpui",
+      "count": 640,
+      "phase": "drag",
+      "samples": 180,
+      "medianMs": 15.999689000000002,
+      "p95Ms": 16.012659,
+      "over25ms": 0,
+      "metric": "view render callback cadence; not input-to-photon latency"
+    },
+    {
+      "renderer": "react-webkit",
+      "count": 640,
+      "phase": "pan",
+      "samples": 180,
+      "medianMs": 31,
+      "p95Ms": 33,
+      "over25ms": 180,
+      "metric": "requestAnimationFrame callback cadence; not input-to-photon latency",
+      "moved": "0px"
+    },
+    {
+      "renderer": "react-webkit",
+      "count": 640,
+      "phase": "zoom",
+      "samples": 180,
+      "medianMs": 42,
+      "p95Ms": 48,
+      "over25ms": 169,
+      "metric": "requestAnimationFrame callback cadence; not input-to-photon latency",
+      "moved": "0px"
+    },
+    {
+      "renderer": "react-webkit",
+      "count": 640,
+      "phase": "drag",
+      "samples": 180,
+      "medianMs": 16,
+      "p95Ms": 17,
+      "over25ms": 0,
+      "metric": "requestAnimationFrame callback cadence; not input-to-photon latency",
+      "moved": "0px"
+    },
+    {
+      "renderer": "react-webkit",
+      "count": 2560,
+      "phase": "pan",
+      "samples": 180,
+      "medianMs": 37,
+      "p95Ms": 41,
+      "over25ms": 180,
+      "metric": "requestAnimationFrame callback cadence; not input-to-photon latency",
+      "moved": "0px"
+    },
+    {
+      "renderer": "react-webkit",
+      "count": 2560,
+      "phase": "zoom",
+      "samples": 180,
+      "medianMs": 65,
+      "p95Ms": 71,
+      "over25ms": 180,
+      "metric": "requestAnimationFrame callback cadence; not input-to-photon latency",
+      "moved": "0px"
+    },
+    {
+      "renderer": "react-webkit",
+      "count": 2560,
+      "phase": "drag",
+      "samples": 180,
+      "medianMs": 16,
+      "p95Ms": 27,
+      "over25ms": 16,
+      "metric": "requestAnimationFrame callback cadence; not input-to-photon latency",
+      "moved": "0px"
+    },
+    {
+      "renderer": "gpui",
+      "count": 2560,
+      "phase": "pan",
+      "samples": 180,
+      "medianMs": 16.002029,
+      "p95Ms": 32.003996,
+      "over25ms": 48,
+      "metric": "view render callback cadence; not input-to-photon latency"
+    },
+    {
+      "renderer": "gpui",
+      "count": 2560,
+      "phase": "zoom",
+      "samples": 180,
+      "medianMs": 32.000437,
+      "p95Ms": 32.020987,
+      "over25ms": 180,
+      "metric": "view render callback cadence; not input-to-photon latency"
+    },
+    {
+      "renderer": "gpui",
+      "count": 2560,
+      "phase": "drag",
+      "samples": 180,
+      "medianMs": 16.002098,
+      "p95Ms": 32.005347,
+      "over25ms": 48,
+      "metric": "view render callback cadence; not input-to-photon latency"
+    }
+  ],
+  "checks": [
+    {
+      "tag": "gpui-640",
+      "check": "owned isolated window",
+      "window": {
+        "display": ":90",
+        "pid": 257194,
+        "window": {
+          "id": 4194305,
+          "pid": 257194,
+          "title": "",
+          "mapped": true,
+          "transientFor": null,
+          "x": 2,
+          "y": 0,
+          "width": 1200,
+          "height": 900
+        },
+        "windows": [
+          {
+            "id": 4194305,
+            "pid": 257194,
+            "title": "",
+            "mapped": true,
+            "transientFor": null,
+            "x": 2,
+            "y": 0,
+            "width": 1200,
+            "height": 900
+          }
+        ],
+        "libraries": {
+          "X11": "libX11.so.6",
+          "Xtst": "libXtst.so.6"
+        },
+        "screen": {
+          "width": 1600,
+          "height": 1100
+        },
+        "xtest": {
+          "major": 2,
+          "minor": 2
+        }
+      }
+    },
+    {
+      "tag": "gpui-640",
+      "check": "real pointer drag",
+      "state": {
+        "event": "state",
+        "camera": [
+          40,
+          80,
+          0.75
+        ],
+        "selected": 0,
+        "editing": false,
+        "text": "0",
+        "rect": {
+          "x": 0,
+          "y": 0,
+          "width": 39,
+          "height": 25
+        },
+        "position": [
+          80.001220703125,
+          40.0006103515625
+        ],
+        "preview": false
+      }
+    },
+    {
+      "tag": "gpui-640",
+      "check": "native text edit",
+      "state": {
+        "event": "state",
+        "camera": [
+          40,
+          80,
+          0.75
+        ],
+        "selected": 0,
+        "editing": true,
+        "text": "0gpui",
+        "rect": {
+          "x": 0,
+          "y": 0,
+          "width": 39,
+          "height": 25
+        },
+        "position": [
+          80.001220703125,
+          40.0006103515625
+        ],
+        "preview": false
+      }
+    },
+    {
+      "tag": "gpui-640",
+      "check": "embedded exported website ready",
+      "state": {
+        "prototype": true,
+        "event": "website-ready",
+        "width": 1040,
+        "exportedElements": 0,
+        "controls": {
+          "counter": {
+            "x": 196,
+            "y": 13.5,
+            "width": 72,
+            "height": 32
+          },
+          "name": {
+            "x": 284,
+            "y": 12,
+            "width": 166,
+            "height": 34
+          },
+          "link": {
+            "x": 450,
+            "y": 20.5,
+            "width": 107,
+            "height": 17
+          }
+        }
+      }
+    },
+    {
+      "tag": "gpui-640",
+      "check": "native browser occludes GPUI overlay",
+      "observed": true,
+      "exposed": [
+        244,
+        63,
+        94
+      ],
+      "covered": [
+        255,
+        255,
+        255
+      ]
+    },
+    {
+      "tag": "gpui-640",
+      "check": "real browser click and text input",
+      "passed": true
+    },
+    {
+      "tag": "gpui-640",
+      "check": "preview resize narrow",
+      "state": {
+        "prototype": true,
+        "event": "website-resize",
+        "width": 660,
+        "height": 451,
+        "narrow": true
+      }
+    },
+    {
+      "tag": "gpui-640",
+      "check": "Escape exits focused preview",
+      "passed": true
+    },
+    {
+      "tag": "gpui-640",
+      "check": "preview interactions observed",
+      "events": [
+        {
+          "event": "preview-wrapper-ready"
+        },
+        {
+          "prototype": true,
+          "event": "website-resize",
+          "width": 1040,
+          "height": 651,
+          "narrow": false
+        },
+        {
+          "event": "preview-resize",
+          "width": 938,
+          "height": 626
+        },
+        {
+          "event": "preview-resize",
+          "width": 1040,
+          "height": 690
+        },
+        {
+          "prototype": true,
+          "event": "website-resize",
+          "width": 938,
+          "height": 587,
+          "narrow": false
+        },
+        {
+          "prototype": true,
+          "event": "website-resize",
+          "width": 1040,
+          "height": 651,
+          "narrow": false
+        },
+        {
+          "prototype": true,
+          "event": "preview-click",
+          "clicks": 1
+        },
+        {
+          "prototype": true,
+          "event": "preview-input",
+          "value": "L"
+        },
+        {
+          "prototype": true,
+          "event": "preview-input",
+          "value": "Li"
+        },
+        {
+          "prototype": true,
+          "event": "preview-input",
+          "value": "Lin"
+        },
+        {
+          "prototype": true,
+          "event": "preview-input",
+          "value": "Linu"
+        },
+        {
+          "prototype": true,
+          "event": "preview-input",
+          "value": "Linux"
+        },
+        {
+          "prototype": true,
+          "event": "preview-link"
+        },
+        {
+          "event": "preview-resize",
+          "width": 660,
+          "height": 490
+        },
+        {
+          "prototype": true,
+          "event": "website-resize",
+          "width": 660,
+          "height": 451,
+          "narrow": true
+        },
+        {
+          "prototype": true,
+          "event": "preview-key",
+          "key": "Escape"
+        },
+        {
+          "event": "preview-escape",
+          "prototype": true
+        }
+      ]
+    },
+    {
+      "tag": "react-webkit-640",
+      "check": "owned isolated window",
+      "window": {
+        "display": ":90",
+        "pid": 257611,
+        "window": {
+          "id": 4194305,
+          "pid": 257611,
+          "title": "",
+          "mapped": true,
+          "transientFor": null,
+          "x": 2,
+          "y": 0,
+          "width": 1200,
+          "height": 900
+        },
+        "windows": [
+          {
+            "id": 4194305,
+            "pid": 257611,
+            "title": "",
+            "mapped": true,
+            "transientFor": null,
+            "x": 2,
+            "y": 0,
+            "width": 1200,
+            "height": 900
+          }
+        ],
+        "libraries": {
+          "X11": "libX11.so.6",
+          "Xtst": "libXtst.so.6"
+        },
+        "screen": {
+          "width": 1600,
+          "height": 1100
+        },
+        "xtest": {
+          "major": 2,
+          "minor": 2
+        }
+      }
+    },
+    {
+      "tag": "react-webkit-640",
+      "check": "embedded exported website ready",
+      "state": {
+        "prototype": true,
+        "event": "website-ready",
+        "width": 1174,
+        "exportedElements": 0,
+        "controls": {
+          "counter": {
+            "x": 196,
+            "y": 13.5,
+            "width": 72,
+            "height": 32
+          },
+          "name": {
+            "x": 284,
+            "y": 12,
+            "width": 166,
+            "height": 34
+          },
+          "link": {
+            "x": 450,
+            "y": 20.5,
+            "width": 107,
+            "height": 17
+          }
+        }
+      }
+    },
+    {
+      "tag": "react-webkit-640",
+      "check": "real browser click and text input",
+      "passed": true
+    },
+    {
+      "tag": "react-webkit-640",
+      "check": "Escape exits focused preview",
+      "passed": true
+    },
+    {
+      "tag": "react-webkit-640",
+      "check": "preview interactions observed",
+      "events": [
+        {
+          "prototype": true,
+          "event": "website-resize",
+          "width": 1174,
+          "height": 839,
+          "narrow": false
+        },
+        {
+          "prototype": true,
+          "event": "preview-click",
+          "clicks": 1
+        },
+        {
+          "prototype": true,
+          "event": "preview-input",
+          "value": "L"
+        },
+        {
+          "prototype": true,
+          "event": "preview-input",
+          "value": "Li"
+        },
+        {
+          "prototype": true,
+          "event": "preview-input",
+          "value": "Lin"
+        },
+        {
+          "prototype": true,
+          "event": "preview-input",
+          "value": "Linu"
+        },
+        {
+          "prototype": true,
+          "event": "preview-input",
+          "value": "Linux"
+        },
+        {
+          "prototype": true,
+          "event": "preview-link"
+        },
+        {
+          "prototype": true,
+          "event": "preview-key",
+          "key": "Escape"
+        },
+        {
+          "event": "preview-closed-state",
+          "closed": true
+        }
+      ]
+    },
+    {
+      "tag": "react-webkit-2560",
+      "check": "owned isolated window",
+      "window": {
+        "display": ":90",
+        "pid": 258093,
+        "window": {
+          "id": 4194305,
+          "pid": 258093,
+          "title": "",
+          "mapped": true,
+          "transientFor": null,
+          "x": 2,
+          "y": 0,
+          "width": 1200,
+          "height": 900
+        },
+        "windows": [
+          {
+            "id": 4194305,
+            "pid": 258093,
+            "title": "",
+            "mapped": true,
+            "transientFor": null,
+            "x": 2,
+            "y": 0,
+            "width": 1200,
+            "height": 900
+          }
+        ],
+        "libraries": {
+          "X11": "libX11.so.6",
+          "Xtst": "libXtst.so.6"
+        },
+        "screen": {
+          "width": 1600,
+          "height": 1100
+        },
+        "xtest": {
+          "major": 2,
+          "minor": 2
+        }
+      }
+    },
+    {
+      "tag": "gpui-2560",
+      "check": "owned isolated window",
+      "window": {
+        "display": ":90",
+        "pid": 258578,
+        "window": {
+          "id": 4194305,
+          "pid": 258578,
+          "title": "",
+          "mapped": true,
+          "transientFor": null,
+          "x": 2,
+          "y": 0,
+          "width": 1200,
+          "height": 900
+        },
+        "windows": [
+          {
+            "id": 4194305,
+            "pid": 258578,
+            "title": "",
+            "mapped": true,
+            "transientFor": null,
+            "x": 2,
+            "y": 0,
+            "width": 1200,
+            "height": 900
+          }
+        ],
+        "libraries": {
+          "X11": "libX11.so.6",
+          "Xtst": "libXtst.so.6"
+        },
+        "screen": {
+          "width": 1600,
+          "height": 1100
+        },
+        "xtest": {
+          "major": 2,
+          "minor": 2
+        }
+      }
+    }
+  ],
+  "passed": true,
+  "finishedAt": "2026-11-10T08:54:14.764Z"
+}

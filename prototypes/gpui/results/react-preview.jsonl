@@ -1,0 +1,19 @@
+{"event":"webview-created","baseline":true}
+{"event":"ready","renderer":"react-webkit","layers":640,"display":":90","window":"Ok(WindowHandle(Xcb(XcbWindowHandle { window: 4194305, visual_id: None })))","gpui":"0.2.2"}
+{"event":"first-render","size":"Size { 1200px × 900px }"}
+{"event":"web-ready","renderer":"react-webkit","layers":640}
+{"event":"command","value":"{\"action\":\"eval\",\"script\":\"window.openPreview()\",\"serial\":10}"}
+{"prototype":true,"event":"website-resize","width":1174,"height":839,"narrow":false}
+{"prototype":true,"event":"website-ready","width":1174,"exportedElements":640,"controls":{"counter":{"x":196,"y":13.5,"width":72,"height":32},"name":{"x":284,"y":12,"width":166,"height":34},"link":{"x":450,"y":20.5,"width":107,"height":17}}}
+{"event":"command","value":"{\"action\":\"eval\",\"script\":\"const f=document.querySelector('iframe').getBoundingClientRect();window.ipc.postMessage(JSON.stringify({event:'host-geometry',frame:{x:f.x,y:f.y,width:f.width,height:f.height}}))\",\"serial\":11}"}
+{"event":"host-geometry","frame":{"x":13,"y":48,"width":1174,"height":839}}
+{"prototype":true,"event":"preview-click","clicks":1}
+{"prototype":true,"event":"preview-input","value":"L"}
+{"prototype":true,"event":"preview-input","value":"Li"}
+{"prototype":true,"event":"preview-input","value":"Lin"}
+{"prototype":true,"event":"preview-input","value":"Linu"}
+{"prototype":true,"event":"preview-input","value":"Linux"}
+{"prototype":true,"event":"preview-link"}
+{"prototype":true,"event":"preview-key","key":"Escape"}
+{"event":"command","value":"{\"action\":\"eval\",\"script\":\"(()=>{const start=performance.now();function check(){const closed=!document.querySelector('iframe');if(closed||performance.now()-start>5000)window.ipc.postMessage(JSON.stringify({event:'preview-closed-state',closed}));else setTimeout(check,20)}check()})()\",\"serial\":12}"}
+{"event":"preview-closed-state","closed":true}

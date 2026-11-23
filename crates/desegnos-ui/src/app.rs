@@ -32,6 +32,8 @@ const EMPTY_CAMERA_X: f64 = crate::theme::SPACE_4 as f64 + 44. + crate::theme::S
 const TOP: f64 = crate::theme::APP_BAR_HEIGHT as f64;
 /// A boundary's label sits in screen pixels above its top-left corner, one box this tall.
 const BOUNDARY_LABEL_HEIGHT: f64 = 22.;
+/// The first-page canvas action keeps a stable size, so centring it needs no second layout.
+const FIRST_PAGE_ACTION_WIDTH: f32 = 104.;
 #[derive(Clone)]
 struct Surface {
     page: Uuid,
@@ -244,6 +246,8 @@ pub struct AppView {
     pointer_start: Option<desegnos_core::PointerSource>,
     drag: Option<Drag>,
     focus: FocusHandle,
+    /// The empty Blank canvas's first-page action, reachable with Tab before it is clicked.
+    first_page_focus: FocusHandle,
     /// The Home page's keyboard focus handles, by control, so Tab keeps its place.
     start_focus: BTreeMap<String, FocusHandle>,
     web: Option<browser::BrowserView>,
@@ -422,6 +426,7 @@ impl AppView {
             pointer_start: None,
             drag: None,
             focus: cx.focus_handle(),
+            first_page_focus: cx.focus_handle().tab_stop(true),
             start_focus: BTreeMap::new(),
             web: None,
             import_web: None,
@@ -1511,6 +1516,51 @@ impl Render for AppView {
         // The dot bed sits under every boundary and layer, as the reference app's canvas
         // background does; painted last it dotted the layers themselves.
         canvas = canvas.child(self.render_grid());
+        // A fresh Blank canvas has no boundary to draw into, so offer the Layers panel's Add
+        // page action here too. It disappears as soon as the project has a page or any other
+        // canvas content, and never covers a drawing click or a held pan/zoom.
+        if self.tool == "select"
+            && !self.hold_pan
+            && !self.hold_zoom
+            && layers::first_run_blank(self.session.project())
+        {
+            let t = crate::theme::tokens(cx);
+            let focused = self.first_page_focus.is_focused(window);
+            let action = crate::ui::labeled_icon(
+                "canvas-add-page",
+                "plus",
+                "Add page",
+                false,
+                cx,
+            )
+            .w(px(FIRST_PAGE_ACTION_WIDTH))
+            .track_focus(&self.first_page_focus)
+            .when(focused, move |d| d.border_2().border_color(t.focus))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_key_down(cx.listener(|s, event: &KeyDownEvent, window, cx| {
+                // Enter and Space activate the focused action, but held repeats and modifier
+                // combinations belong to the app's shortcuts.
+                let modifiers = event.keystroke.modifiers;
+                if !event.is_held
+                    && matches!(event.keystroke.key.as_str(), "enter" | "space" | " ")
+                    && !modifiers.control
+                    && !modifiers.platform
+                    && !modifiers.alt
+                    && !modifiers.shift
+                {
+                    cx.stop_propagation();
+                    s.activate_add_page(window, cx);
+                }
+            }))
+            .on_click(cx.listener(|s, _, window, cx| s.activate_add_page(window, cx)));
+            canvas = canvas.child(
+                div()
+                    .absolute()
+                    .left(px(((canvas_width as f32 - FIRST_PAGE_ACTION_WIDTH) / 2.).max(0.)))
+                    .top(px(((canvas_height as f32 - crate::theme::CONTROL_MD) / 2.).max(0.)))
+                    .child(action),
+            );
+        }
         // React tints a boundary's label with the accent while the boundary is focused or one
         // of its layers is selected, and leaves it grey otherwise.
         let mut accent_labels: BTreeSet<(Uuid, Uuid)> = self.boundary.into_iter().collect();

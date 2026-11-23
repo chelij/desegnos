@@ -983,39 +983,6 @@ impl AppView {
                     );
                 }
             }
-            if job["result"].is_object() {
-                let path = job["result"]["path"].clone();
-                let browser = crate::ui::button("export-in-browser", "Open in browser", cx);
-                let browser = if exporting {
-                    crate::ui::disabled(browser)
-                } else {
-                    browser.on_click(cx.listener(|s, _, _, cx| {
-                        s.invoke(
-                            "open_in_browser",
-                            json!({"projectId":s.session.project().id}),
-                            cx,
-                        );
-                    }))
-                };
-                card = card.child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap(px(crate::theme::SPACE_2))
-                        .child(
-                            crate::ui::button("open-export-folder", "Open folder", cx).on_click(
-                                cx.listener(move |s, _, _, cx| {
-                                    s.invoke(
-                                        "open_export_folder",
-                                        json!({"projectId":s.session.project().id,"path":path}),
-                                        cx,
-                                    )
-                                }),
-                            ),
-                        )
-                        .child(browser),
-                );
-            }
             content = content.child(card);
         }
         let included_any = project.pages.iter().any(|page| page.included);
@@ -1024,6 +991,33 @@ impl AppView {
             .flex()
             .flex_wrap()
             .gap(px(crate::theme::SPACE_2));
+        // Result actions live in the pinned footer too, so they stay visible without
+        // scrolling the export details; opening the result comes first.
+        if job["result"].is_object() {
+            let path = job["result"]["path"].clone();
+            let browser = crate::ui::button("export-in-browser", "Open in browser", cx);
+            let browser = if exporting {
+                crate::ui::disabled(browser)
+            } else {
+                browser.on_click(cx.listener(|s, _, _, cx| {
+                    s.invoke(
+                        "open_in_browser",
+                        json!({"projectId":s.session.project().id}),
+                        cx,
+                    );
+                }))
+            };
+            let folder = crate::ui::button("open-export-folder", "Open folder", cx).on_click(
+                cx.listener(move |s, _, _, cx| {
+                    s.invoke(
+                        "open_export_folder",
+                        json!({"projectId":s.session.project().id,"path":path}),
+                        cx,
+                    );
+                }),
+            );
+            actions = actions.child(browser).child(folder);
+        }
         if !sending {
             let label = if prepared {
                 "Start a new export"

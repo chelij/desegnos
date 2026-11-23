@@ -8,7 +8,7 @@
 //! Tauri commands stay thin.
 use crate::ensure;
 use crate::project_parts::{self, PartData};
-use desegnos_core::{Error, Project, Result, digest};
+use desegnos_core::{Command, Error, ExportRecord, Project, Result, digest};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params, types::Value as SqlValue};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -291,11 +291,19 @@ impl ProjectDatabase {
         Ok(current_head(&self.connection)?.0)
     }
 
+    /// Record export metadata on the current branch without adding a version. The record is
+    /// overlaid when the branch is loaded, so it never dirties an explicitly saved design.
+    pub fn record_export(&self, record: &ExportRecord) -> Result<()> {
+        let (branch, _) = current_head(&self.connection)?;
+        record_export_meta(&self.connection, &branch, record)
+    }
+
     pub fn load(&self) -> Result<LoadedProject> {
         let (branch, version) = current_head(&self.connection)?;
         let row = version_row(&self.connection, version)?
             .ok_or_else(|| Error("This project's current version is missing.".into()))?;
         let project = project_from_manifest(&self.connection, &row.manifest)?;
+        let project = overlay_export_record(&self.connection, &branch, project)?;
         Ok(LoadedProject {
             project,
             branch,
@@ -487,6 +495,8 @@ impl ProjectDatabase {
     /// Restore a version as a new version on the current branch. History is never rewritten.
     pub fn restore(&self, version: i64, now: i64) -> Result<Project> {
         let project = self.version_project(version)?;
+        let (branch, _) = current_head(&self.connection)?;
+        let project = overlay_export_record(&self.connection, &branch, project)?;
         let transaction = self.connection.unchecked_transaction().map_err(io)?;
         save_in(
             &transaction,
@@ -514,6 +524,7 @@ impl ProjectDatabase {
         let row = version_row(&self.connection, head)?
             .ok_or_else(|| Error("That alternative's version is missing.".into()))?;
         let project = project_from_manifest(&self.connection, &row.manifest)?;
+        let project = overlay_export_record(&self.connection, name, project)?;
         Ok(LoadedProject {
             project,
             branch: name.to_owned(),
@@ -525,7 +536,7 @@ impl ProjectDatabase {
     /// Start an alternative at the current version and make it the file's branch.
     pub fn create_branch(&self, name: &str) -> Result<String> {
         let name = valid_branch_name(name)?;
-        let (_, head) = current_head(&self.connection)?;
+        let (current, head) = current_head(&self.connection)?;
         ensure(
             branch_head(&self.connection, &name)?.is_none(),
             "An alternative with that name already exists.".to_string(),
@@ -538,6 +549,9 @@ impl ProjectDatabase {
             )
             .map_err(io)?;
         set_head(&transaction, &name, head)?;
+        if let Some(record) = meta(&transaction, &export_record_key(&current))? {
+            set_meta(&transaction, &export_record_key(&name), &record)?;
+        }
         transaction.commit().map_err(io)?;
         Ok(name)
     }
@@ -557,6 +571,7 @@ impl ProjectDatabase {
             "An alternative with that name already exists.".to_string(),
         )?;
         let transaction = self.connection.unchecked_transaction().map_err(io)?;
+        let export_record = meta(&transaction, &export_record_key(from))?;
         transaction
             .execute(
                 "UPDATE branches SET name = ?1 WHERE name = ?2",
@@ -578,6 +593,15 @@ impl ProjectDatabase {
         if meta(&transaction, "primary_branch")?.as_deref() == Some(from) {
             set_meta(&transaction, "primary_branch", &to)?;
         }
+        if let Some(record) = export_record {
+            set_meta(&transaction, &export_record_key(&to), &record)?;
+        }
+        transaction
+            .execute(
+                "DELETE FROM meta WHERE key = ?1",
+                params![export_record_key(from)],
+            )
+            .map_err(io)?;
         transaction.commit().map_err(io)?;
         Ok(to)
     }
@@ -645,6 +669,12 @@ impl ProjectDatabase {
         transaction
             .execute("DELETE FROM branches WHERE name = ?1", params![name])
             .map_err(io)?;
+        transaction
+            .execute(
+                "DELETE FROM meta WHERE key = ?1",
+                params![export_record_key(name)],
+            )
+            .map_err(io)?;
         transaction.commit().map_err(io)?;
         Ok(())
     }
@@ -700,10 +730,11 @@ impl ProjectDatabase {
 /// Read a project without taking the writing lock, e.g. while it is open in another window.
 pub fn load_project(path: &Path) -> Result<Project> {
     let connection = open_connection(path, true)?;
-    let (_, version) = current_head(&connection)?;
+    let (branch, version) = current_head(&connection)?;
     let row = version_row(&connection, version)?
         .ok_or_else(|| Error("This project's current version is missing.".into()))?;
-    project_from_manifest(&connection, &row.manifest)
+    let project = project_from_manifest(&connection, &row.manifest)?;
+    overlay_export_record(&connection, &branch, project)
 }
 
 /// Read a project's unsaved work without taking the writing lock, for the recovery list.
@@ -864,6 +895,47 @@ fn set_meta(connection: &Connection, key: &str, value: &str) -> Result<()> {
         )
         .map_err(io)?;
     Ok(())
+}
+
+fn export_record_key(branch: &str) -> String {
+    format!("export_record:{branch}")
+}
+
+fn record_export_meta(connection: &Connection, branch: &str, record: &ExportRecord) -> Result<()> {
+    record.validate()?;
+    let stored_id = meta(connection, "project_id")?
+        .and_then(|value| Uuid::parse_str(&value).ok())
+        .ok_or_else(|| Error("This project has no identity.".into()))?;
+    ensure(
+        stored_id == record.project_id,
+        "This export belongs to a different project.".to_string(),
+    )?;
+    let serialized = serde_json::to_string(record)
+        .map_err(|error| Error(format!("An export record could not be stored: {error}")))?;
+    set_meta(connection, &export_record_key(branch), &serialized)
+}
+
+fn overlay_export_record(
+    connection: &Connection,
+    branch: &str,
+    project: Project,
+) -> Result<Project> {
+    let Some(value) = meta(connection, &export_record_key(branch))? else {
+        return Ok(project);
+    };
+    let record: ExportRecord = serde_json::from_str(&value)
+        .map_err(|error| Error(format!("An export record is damaged: {error}")))?;
+    ensure(
+        record.project_id == project.id,
+        "An export record belongs to a different project.".to_string(),
+    )?;
+    if project.last_export.as_ref().map(|saved| saved.id) == Some(record.id) {
+        return Ok(project);
+    }
+    let revision = project.revision;
+    let mut next = project.apply(revision, Command::RecordExport { record })?;
+    next.revision = revision;
+    Ok(next)
 }
 
 fn current_head(connection: &Connection) -> Result<(String, i64)> {
@@ -1052,6 +1124,14 @@ fn save_in(
         id
     };
     clear_autosave(connection)?;
+    // An explicit save writes the live metadata into the version, so it supersedes the
+    // export overlay for this branch.
+    connection
+        .execute(
+            "DELETE FROM meta WHERE key = ?1",
+            params![export_record_key(&branch)],
+        )
+        .map_err(io)?;
     set_meta(connection, "name", &project.name)?;
     set_meta(connection, "updated_at", &now.to_string())?;
     let row = version_row(connection, id)?
@@ -1095,7 +1175,7 @@ fn read_autosave_work(connection: &Connection) -> Result<Option<AutosaveProject>
     };
     // A save clears the autosave in its own transaction, so an autosave that differs from the
     // head is unsaved work from after it.
-    let (_, head) = current_head(connection)?;
+    let (branch, head) = current_head(connection)?;
     let Some(head_row) = version_row(connection, head)? else {
         return Ok(None);
     };
@@ -1108,6 +1188,7 @@ fn read_autosave_work(connection: &Connection) -> Result<Option<AutosaveProject>
                 .into(),
         )
     })?;
+    let project = overlay_export_record(connection, &branch, project)?;
     Ok(Some(AutosaveProject {
         project,
         created_at,
