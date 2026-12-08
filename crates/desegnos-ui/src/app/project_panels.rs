@@ -1165,6 +1165,39 @@ impl AppView {
             content = content.child(card);
         }
         let included_any = project.pages.iter().any(|page| page.included);
+        let has_slides = project
+            .pages
+            .iter()
+            .any(|page| page.included && page.output == desegnos_core::OutputType::Slide);
+        if has_slides {
+            let pdf_mode = self
+                .cache
+                .get("export-pdf-mode")
+                .and_then(Value::as_str)
+                .unwrap_or(if cfg!(target_os = "linux") {
+                    "pixel"
+                } else {
+                    "text"
+                })
+                .to_owned();
+            let mode_row = self.field_choice(
+                "export-pdf-mode",
+                "PDF",
+                Some(pdf_mode.as_str()),
+                &[
+                    ("pixel", "Pixel"),
+                    ("vector", "Vector"),
+                    ("text", "Text"),
+                ],
+                |s, value, cx| {
+                    s.cache
+                        .insert("export-pdf-mode".into(), json!(value));
+                    cx.notify();
+                },
+                cx,
+            );
+            content = content.child(mode_row);
+        }
         let mut actions = div()
             .w_full()
             .flex()

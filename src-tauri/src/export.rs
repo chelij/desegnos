@@ -108,6 +108,7 @@ struct ExportJob {
     preview_folder: Option<PathBuf>,
     connection: Option<Connection>,
     mode: GenerationMode,
+    pdf_mode: String,
     cancellation: CancellationToken,
 }
 
@@ -388,6 +389,7 @@ pub async fn prepare_export(
     preview: bool,
     build_behaviours: Option<bool>,
     background: Option<bool>,
+    pdf_mode: Option<String>,
 ) -> Result<ExportJobView, crate::native_error::NativeFailure> {
     crate::native_error::NativeErrorKind::Command
         .run_async(async {
@@ -399,6 +401,7 @@ pub async fn prepare_export(
                 }
                 project.clone()
             };
+            let pdf_mode = normalize_pdf_mode(pdf_mode.as_deref());
             let background = background.unwrap_or(false);
             if background && !preview {
                 return Err("Background code requires a preview page.".into());
@@ -493,7 +496,8 @@ pub async fn prepare_export(
                     estimate_export(&ai, &plan, &snapshot, project.generation_mode)?;
                 Some(connection)
             } else {
-                let (rendered, warnings) = render_static(&app, &project, &plan, preview);
+                let (rendered, warnings) =
+                    render_static(&app, &project, &plan, preview, &pdf_mode);
                 let mut bundle =
                     desegnos_core::direct_export_bundle_with_rendered(&project, &plan, rendered)
                         .map_err(message)?;
@@ -538,6 +542,7 @@ pub async fn prepare_export(
                     preview_folder,
                     connection,
                     mode: project.generation_mode,
+                    pdf_mode,
                     cancellation: CancellationToken::new(),
                 },
             );
@@ -592,17 +597,55 @@ fn export_record(
     }
 }
 
+fn normalize_pdf_mode(raw: Option<&str>) -> String {
+    match raw {
+        Some("vector") => "vector".to_owned(),
+        Some("text") => "text".to_owned(),
+        Some("pixel") => "pixel".to_owned(),
+        _ => {
+            #[cfg(target_os = "linux")]
+            {
+                "pixel".to_owned()
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                "text".to_owned()
+            }
+        }
+    }
+}
+
 fn render_static(
     _app: &AppHandle,
-    _project: &Project,
-    _plan: &ExportPlan,
-    _preview: bool,
+    project: &Project,
+    plan: &ExportPlan,
+    preview: bool,
+    pdf_mode: &str,
 ) -> (BTreeMap<String, Vec<u8>>, Vec<String>) {
-    #[cfg(target_os = "linux")]
-    if !_preview {
-        return crate::canvas_capture::render(_app, _project, _plan);
+    if preview {
+        return (BTreeMap::new(), Vec::new());
     }
-    (BTreeMap::new(), Vec::new())
+    #[cfg(target_os = "linux")]
+    {
+        match pdf_mode {
+            "vector" => crate::canvas_capture::render(_app, project, plan, false),
+            "text" => {
+                let (mut files, mut warnings) =
+                    crate::canvas_capture::render(_app, project, plan, false);
+                let (pdf_files, pdf_warnings) =
+                    crate::browser_capture::render_static(project, plan, true, false);
+                files.extend(pdf_files);
+                warnings.extend(pdf_warnings);
+                (files, warnings)
+            }
+            _ => crate::canvas_capture::render(_app, project, plan, true),
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let include_slides = pdf_mode != "vector";
+        crate::browser_capture::render_static(project, plan, include_slides, true)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -863,7 +906,14 @@ fn finish(
                     ExportPlanKind::Code => {
                         let parsed = desegnos_core::parse_export_reply(&plan, &response.text)
                             .and_then(|reply| {
-                                let (rendered, warnings) = render_static(app, &project, &plan, preview);
+                                let pdf_mode = service
+                                    .locked()
+                                    .jobs
+                                    .get(&job_id)
+                                    .map(|j| j.pdf_mode.clone())
+                                    .unwrap_or_else(|| normalize_pdf_mode(None));
+                                let (rendered, warnings) =
+                                    render_static(app, &project, &plan, preview, &pdf_mode);
                                 let mut bundle = desegnos_core::ai_export_bundle_with_rendered(
                                     &project, &plan, &reply, rendered,
                                 )?;
@@ -1162,6 +1212,7 @@ pub async fn keep_pointer_code(
                     preview_folder: None,
                     connection: Some(connection),
                     mode: project.generation_mode,
+                    pdf_mode: normalize_pdf_mode(None),
                     cancellation: CancellationToken::new(),
                 },
             );
@@ -1343,6 +1394,7 @@ mod tests {
                     preview_folder: None,
                     connection: None,
                     mode: project.generation_mode,
+                    pdf_mode: normalize_pdf_mode(None),
                     cancellation: CancellationToken::new(),
                 },
             );
