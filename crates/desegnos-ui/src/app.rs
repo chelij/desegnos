@@ -929,6 +929,41 @@ impl AppView {
                 })
                 .unwrap_or(true)
         });
+        let undo_entity = cx.entity().downgrade();
+        cx.intercept_keystrokes(move |event, _window, cx| {
+            let ks = &event.keystroke;
+            if !ks.key.eq_ignore_ascii_case("z")
+                || !(ks.modifiers.control || ks.modifiers.platform)
+                || ks.modifiers.alt
+            {
+                return;
+            }
+            let handled = undo_entity
+                .update(cx, |app, cx| {
+                    if app.home
+                        || app.modal.is_some()
+                        || app.panel == Some("settings")
+                        || app.inline_text.is_some()
+                        || app.text_draft.is_some()
+                        || app.code_drawer_open
+                    {
+                        return false;
+                    }
+                    app.flush_properties(cx);
+                    if ks.modifiers.shift {
+                        app.redo(cx);
+                    } else {
+                        app.undo(cx);
+                    }
+                    cx.notify();
+                    true
+                })
+                .unwrap_or(false);
+            if handled {
+                cx.stop_propagation();
+            }
+        })
+        .detach();
         let wake = app.wake.clone();
         cx.spawn_in(window, async move |entity, cx| {
             loop {
