@@ -446,7 +446,7 @@ impl AppView {
                     .flex()
                     .flex_col()
                     .gap(px(crate::theme::PROPS_ROW))
-                    .child(self.brief_tabs(cx))
+                    .child(self.brief_dock_tabs(cx))
                     .child(brief_body),
                 cx,
             );
