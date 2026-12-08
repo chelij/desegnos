@@ -1450,6 +1450,7 @@ pub fn import_website(
             output: OutputType::Webpage,
             sizes,
             background: "#ffffff".into(),
+            appearance: None,
             elements: base_elements.into(),
             code: None,
         };

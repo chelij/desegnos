@@ -491,6 +491,7 @@ pub(super) fn boundary_command(
             output,
             sizes: vec![size],
             background: "#ffffff".into(),
+            appearance: None,
             elements: vec![].into(),
             code: None,
         },
@@ -1325,7 +1326,7 @@ impl AppView {
         self.execute(Command::UpdateColourStyle { style }, cx);
     }
 
-    fn styles_section(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+    pub(super) fn styles_section(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let open = self.section_open("styles");
         let styles = self.session.project().styles.clone();
         let mut body = div().flex().flex_col().gap_2().w_full();

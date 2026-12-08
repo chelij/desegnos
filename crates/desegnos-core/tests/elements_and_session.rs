@@ -510,6 +510,7 @@ fn add_page(project: &mut Project, path: &str, sizes: Vec<PageSize>) -> Uuid {
         output: OutputType::Webpage,
         sizes,
         background: "#ffffff".into(),
+        appearance: None,
         elements: vec![].into(),
         code: None,
     });

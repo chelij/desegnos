@@ -521,6 +521,7 @@ impl CanvasTemplate {
             output,
             sizes,
             background: crate::limits::DEFAULT_PAGE_BACKGROUND.into(),
+            appearance: None,
             elements: vec![].into(),
             code: None,
         }
@@ -1120,6 +1121,8 @@ pub struct Page {
     pub output: OutputType,
     pub sizes: Vec<PageSize>,
     pub background: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub appearance: Option<Appearance>,
     pub elements: RootElements,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code: Option<crate::PageCode>,
@@ -1127,6 +1130,11 @@ pub struct Page {
 
 impl Page {
     pub fn color_scheme(&self) -> &'static str {
+        match self.appearance {
+            Some(Appearance::Light) => return "light",
+            Some(Appearance::Dark) => return "dark",
+            None => {}
+        }
         if !crate::limits::is_hex_colour(&self.background) {
             return "light";
         }
