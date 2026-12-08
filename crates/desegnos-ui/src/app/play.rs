@@ -440,6 +440,7 @@ impl AppView {
             },
             window,
             cx,
+            None,
         );
         root = root.child(super::canvas_tiles::paint_canvas_tiles(tiles, [x, y], z));
         let controls = div()

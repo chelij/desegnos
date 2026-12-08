@@ -156,6 +156,7 @@ impl AppView {
                 return;
             }
             if self.context_menu.take().is_some() {
+                window.focus(&self.focus);
                 cx.notify();
                 return;
             }
