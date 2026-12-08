@@ -5,7 +5,24 @@ use std::sync::{Arc, RwLock};
 use wry::http::{Method, Response, StatusCode, Uri};
 
 use desegnos_core::CanvasDocument;
-use super::canvas_overlay::{Overlay, RULER};
+use super::canvas_overlay::Overlay;
+
+fn parse_hex_rgb(hex: &str) -> Option<(u8, u8, u8)> {
+    let h = hex.trim().strip_prefix('#')?;
+    if h.len() == 3 {
+        let r = u8::from_str_radix(&h[0..1], 16).ok()?;
+        let g = u8::from_str_radix(&h[1..2], 16).ok()?;
+        let b = u8::from_str_radix(&h[2..3], 16).ok()?;
+        return Some((r * 17, g * 17, b * 17));
+    }
+    if h.len() >= 6 {
+        let r = u8::from_str_radix(&h[0..2], 16).ok()?;
+        let g = u8::from_str_radix(&h[2..4], 16).ok()?;
+        let b = u8::from_str_radix(&h[4..6], 16).ok()?;
+        return Some((r, g, b));
+    }
+    None
+}
 
 const SCHEME: &str = CanvasDocument::SCHEME;
 const ORIGIN: &str = CanvasDocument::ORIGIN;
@@ -135,6 +152,7 @@ impl CanvasPane {
     fn open(
         reply: DocumentReply,
         layout: Layout,
+        reply_bg: Option<&str>,
         window: &Window,
         wake: Rc<Cell<bool>>,
         input: Rc<RefCell<Vec<PlatformInput>>>,
@@ -153,11 +171,12 @@ impl CanvasPane {
         let page = json!(page_url);
         let secret = json!(token);
         let place = layout.placement();
+        let bg_hex = reply_bg.unwrap_or("#1e1e1e");
         let host = format!(
             r#"<!doctype html><meta charset="utf-8"><title>Canvas</title>
 <style>
-html,body{{margin:0;overflow:hidden}}
-iframe{{position:absolute;border:0;transform-origin:top left}}
+html,body{{margin:0;overflow:hidden;background:{bg_hex}}}
+iframe{{position:absolute;border:0;transform-origin:top left;background:{bg_hex}}}
 canvas{{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}}
 </style>
 <iframe sandbox="allow-scripts" title="Canvas page"></iframe><canvas aria-hidden="true"></canvas>
@@ -168,9 +187,11 @@ canvas{{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}}
         let hits = Rc::new(RefCell::new(None));
         let hit_reply = hits.clone();
         let nav_host = host_url.clone();
+        let (br, bg_g, bb) = parse_hex_rgb(bg_hex).unwrap_or((30, 30, 30));
         let builder = wry::WebViewBuilder::new()
             .with_incognito(true)
             .with_visible(false)
+            .with_background_color((br, bg_g, bb, 255))
             .with_bounds(layout.bounds())
             .with_url(host_url)
             .with_initialization_script_for_main_only(include_str!("canvas_pane.js"), false)
@@ -194,6 +215,7 @@ canvas{{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}}
                 }
             });
         let browser = browser::BrowserView::build_embedded(window, builder)?;
+        browser.ensure_opaque_backing();
         let origin = Rc::new(Cell::new((0, 0, layout.scale)));
         browser.connect_canvas_input(origin.clone(), input);
         Ok(Self {
@@ -620,6 +642,7 @@ impl AppView {
                 0
             },
         };
+        let page_bg = page.background.clone();
         let size_id = size.id;
         let [x, y, zoom] = self.camera;
         let artwork = Rect {
@@ -680,6 +703,14 @@ impl AppView {
             || self.width_preview.is_some()
             || self.play.is_some()
             || self.layer_field.is_some()
+            || self.eyedropper.is_some()
+            || self.guide_drag.is_some()
+            || !self.polygon_points.is_empty()
+            || !matches!(self.tool, "select" | "pan")
+            || self.zoom_detail_deadline.is_some()
+            || self.drag.as_ref().is_some_and(|d| {
+                d.pan || d.zoom || matches!(d.item, Some(DragItem::Draw(_)))
+            })
             || !self.selected_items.is_empty();
 
         let viewport = window.viewport_size();
@@ -760,8 +791,15 @@ impl AppView {
                 }
             }
         } else if let Some(reply) = web.reply.take() {
-            web.pane =
-                CanvasPane::open(reply, layout, window, web.wake.clone(), web.input.clone()).ok();
+            web.pane = CanvasPane::open(
+                reply,
+                layout,
+                Some(page_bg.as_str()),
+                window,
+                web.wake.clone(),
+                web.input.clone(),
+            )
+            .ok();
         }
         None
     }
@@ -899,6 +937,7 @@ mod tests {
                     let mut pane = CanvasPane::open(
                         fixture(0, "body.ready { background: rgb(18,110,34) }", "initial"),
                         layout,
+                        Some("#ffffff"),
                         window, Rc::new(Cell::new(false)), Rc::new(RefCell::new(Vec::new())),
                     ).unwrap();
                     let handle = window.window_handle();

@@ -531,8 +531,10 @@ fn declarations(element: &Element, parent: &ElementLayout, fonts: &mut Fonts) ->
     let line = matches!(element.kind, ElementKind::Line);
     let control = matches!(element.kind, ElementKind::Checkbox | ElementKind::Radio);
     let text_control = matches!(element.kind, ElementKind::Button | ElementKind::Link);
+    let text_has_v_align = matches!(element.kind, ElementKind::Text)
+        && text.vertical_align != crate::elements::VerticalAlign::Top;
     let display = match &element.layout {
-        ElementLayout::Free if control || text_control => "flex",
+        ElementLayout::Free if control || text_control || text_has_v_align => "flex",
         ElementLayout::Free => "block",
         ElementLayout::Stack { .. } => "flex",
         ElementLayout::Grid { .. } => "grid",
@@ -586,10 +588,14 @@ fn declarations(element: &Element, parent: &ElementLayout, fonts: &mut Fonts) ->
     css.set("height", height);
     let mut sizing = style.sizing.clone();
     if matches!(element.kind, ElementKind::Text) {
-        if sizing.width == crate::elements::SizingMode::Fixed {
+        let needs_box_width = text.align != TextAlign::Left
+            || text.vertical_align != crate::elements::VerticalAlign::Top;
+        if sizing.width == crate::elements::SizingMode::Fixed && !needs_box_width {
             sizing.width = crate::elements::SizingMode::Fit;
         }
-        sizing.height = crate::elements::SizingMode::Fit;
+        if text.vertical_align == crate::elements::VerticalAlign::Top {
+            sizing.height = crate::elements::SizingMode::Fit;
+        }
     }
     let main_fill = match parent {
         ElementLayout::Stack {
@@ -809,6 +815,38 @@ fn declarations(element: &Element, parent: &ElementLayout, fonts: &mut Fonts) ->
             );
         } else {
             css.reset("text-align", "left");
+        }
+        if text_has_v_align && matches!(element.layout, ElementLayout::Free) {
+            css.set("flex-direction", "column");
+            css.set(
+                "justify-content",
+                match text.vertical_align {
+                    crate::elements::VerticalAlign::Top => "flex-start",
+                    crate::elements::VerticalAlign::Middle => "center",
+                    crate::elements::VerticalAlign::Bottom => "flex-end",
+                },
+            );
+        } else if text_control && matches!(element.layout, ElementLayout::Free) {
+            if text.align != TextAlign::Left {
+                css.set(
+                    "justify-content",
+                    match text.align {
+                        TextAlign::Left => "flex-start",
+                        TextAlign::Center => "center",
+                        TextAlign::Right => "flex-end",
+                    },
+                );
+            }
+            if text.vertical_align != crate::elements::VerticalAlign::Top {
+                css.set(
+                    "align-items",
+                    match text.vertical_align {
+                        crate::elements::VerticalAlign::Top => "flex-start",
+                        crate::elements::VerticalAlign::Middle => "center",
+                        crate::elements::VerticalAlign::Bottom => "flex-end",
+                    },
+                );
+            }
         }
         if text.color.eq_ignore_ascii_case(&defaults.color) {
             css.reset("color", defaults.color.clone());
@@ -2392,5 +2430,35 @@ mod tests {
         );
         assert!(!html.contains("src=\"/\""), "{html}");
         assert!(!html.contains("allow-same-origin"), "{html}");
+    }
+
+    #[test]
+    fn text_alignment_and_vertical_position_keep_box_dimensions_and_flex_justify() {
+        let mut el = crate::empty_element(
+            ElementKind::Text,
+            Rect {
+                x: 40.,
+                y: 80.,
+                width: 320.,
+                height: 120.,
+            },
+        );
+        el.text = "Centered".into();
+        el.style.text_style.align = TextAlign::Center;
+        el.style.text_style.vertical_align = crate::elements::VerticalAlign::Middle;
+
+        let mut fonts = Fonts::default();
+        let css = declarations(&el, &ElementLayout::Free, &mut fonts);
+        let map: BTreeMap<&str, &str> = css
+            .entries
+            .iter()
+            .map(|(k, v, _)| (k.as_str(), v.as_str()))
+            .collect();
+        assert_eq!(map.get("width"), Some(&length(320.).as_str()));
+        assert_eq!(map.get("height"), Some(&length(120.).as_str()));
+        assert_eq!(map.get("display"), Some(&"flex"));
+        assert_eq!(map.get("flex-direction"), Some(&"column"));
+        assert_eq!(map.get("justify-content"), Some(&"center"));
+        assert_eq!(map.get("text-align"), Some(&"center"));
     }
 }
