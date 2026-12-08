@@ -6,7 +6,7 @@
 //! owns the state; the GTK window only draws the page, and closing it reports the same event
 //! as pressing Escape inside the page.
 #[cfg(target_os = "linux")]
-use gtk::prelude::{GtkWindowExt, WidgetExt};
+use gtk::prelude::{GtkWindowExt, WidgetExt, WidgetExtManual};
 use serde_json::Value;
 #[cfg(target_os = "linux")]
 use serde_json::json;
@@ -42,7 +42,14 @@ enum Host {
 }
 
 impl BrowserView {
-    pub(super) fn embedded(web: wry::WebView) -> Self {
+    pub(super) fn build_embedded(
+        window: &gpui::Window,
+        builder: wry::WebViewBuilder<'_>,
+    ) -> wry::Result<Self> {
+        builder.build_as_child(window).map(Self::embedded)
+    }
+
+    fn embedded(web: wry::WebView) -> Self {
         Self {
             web: Some(web),
             host: Host::Embedded,
@@ -355,4 +362,125 @@ fn gdk_wayland() -> bool {
     // DISPLAY/WAYLAND_DISPLAY: a Wayland session can still expose an Xwayland display.
     gtk::gdk::Display::default()
         .is_some_and(|display| gtk::glib::ObjectExt::type_(&display).name() == "GdkWaylandDisplay")
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn supports_embedded(window: &gpui::Window) -> bool {
+    use wry::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    !gdk_wayland()
+        && HasWindowHandle::window_handle(window)
+            .is_ok_and(|handle| matches!(handle.as_raw(), RawWindowHandle::Xlib(_)))
+}
+
+#[cfg(target_os = "linux")]
+impl BrowserView {
+    pub(super) fn evaluate(&self, script: &str) -> wry::Result<()> {
+        self.web().evaluate_script(script)
+    }
+
+    #[cfg(test)]
+    pub(super) fn screen_origin(&self) -> Option<(i32, i32)> {
+        use wry::WebViewExtUnix;
+        let (_, x, y) = self.web().webview().toplevel()?.window()?.origin();
+        Some((x, y))
+    }
+
+    pub(super) fn connect_canvas_input(
+        &self,
+        position: Rc<Cell<(i32, i32)>>,
+        input: Rc<RefCell<Vec<gpui::PlatformInput>>>,
+    ) {
+        use gpui::*;
+        use gtk::gdk::{
+            EventButton, EventMask, EventMotion, EventScroll, EventType, ModifierType,
+            ScrollDirection,
+        };
+        use gtk::glib::{Propagation, object::CastNone};
+        use wry::WebViewExtUnix;
+
+        fn modifiers(state: ModifierType) -> Modifiers {
+            Modifiers {
+                control: state.contains(ModifierType::CONTROL_MASK),
+                shift: state.contains(ModifierType::SHIFT_MASK),
+                alt: state.contains(ModifierType::MOD1_MASK),
+                platform: state.contains(ModifierType::SUPER_MASK),
+                ..Default::default()
+            }
+        }
+
+        let widget = self.web().webview();
+        widget.set_can_focus(false);
+        if let Some(window) = widget.toplevel().and_downcast::<gtk::Window>() {
+            window.set_accept_focus(false);
+            window.set_focus_on_map(false);
+        }
+        widget.add_events(
+            EventMask::BUTTON_PRESS_MASK
+                | EventMask::BUTTON_RELEASE_MASK
+                | EventMask::POINTER_MOTION_MASK
+                | EventMask::SCROLL_MASK
+                | EventMask::SMOOTH_SCROLL_MASK,
+        );
+        widget.connect_event(move |_, event| {
+            let position_in_editor = |(x, y): (f64, f64)| {
+                let (left, top) = position.get();
+                point(px(left as f32 + x as f32), px(top as f32 + y as f32))
+            };
+            let kind = event.event_type();
+            let translated = if let Some(event) = event.downcast_ref::<EventButton>() {
+                let button = match event.button() {
+                    1 => MouseButton::Left,
+                    2 => MouseButton::Middle,
+                    3 => MouseButton::Right,
+                    _ => return Propagation::Proceed,
+                };
+                let position = position_in_editor(event.position());
+                let modifiers = modifiers(event.state());
+                match kind {
+                    EventType::ButtonPress | EventType::DoubleButtonPress => {
+                        PlatformInput::MouseDown(MouseDownEvent {
+                            button, position, modifiers, first_mouse: false,
+                            click_count: if kind == EventType::DoubleButtonPress { 2 } else { 1 },
+                        })
+                    }
+                    EventType::ButtonRelease => PlatformInput::MouseUp(MouseUpEvent {
+                        button, position, modifiers, click_count: 1,
+                    }),
+                    _ => return Propagation::Proceed,
+                }
+            } else if let Some(event) = event.downcast_ref::<EventMotion>() {
+                let state = event.state();
+                let pressed_button = [
+                    (ModifierType::BUTTON1_MASK, MouseButton::Left),
+                    (ModifierType::BUTTON2_MASK, MouseButton::Middle),
+                    (ModifierType::BUTTON3_MASK, MouseButton::Right),
+                ].into_iter().find_map(|(mask, button)| state.contains(mask).then_some(button));
+                PlatformInput::MouseMove(MouseMoveEvent {
+                    position: position_in_editor(event.position()),
+                    pressed_button, modifiers: modifiers(state),
+                })
+            } else if let Some(event) = event.downcast_ref::<EventScroll>() {
+                let (dx, dy) = match event.direction() {
+                    ScrollDirection::Up => (0., -1.),
+                    ScrollDirection::Down => (0., 1.),
+                    ScrollDirection::Left => (-1., 0.),
+                    ScrollDirection::Right => (1., 0.),
+                    ScrollDirection::Smooth => event.delta(),
+                    _ => return Propagation::Proceed,
+                };
+                PlatformInput::ScrollWheel(ScrollWheelEvent {
+                    position: position_in_editor(event.position()),
+                    delta: ScrollDelta::Lines(point(-3. * dx as f32, -3. * dy as f32)),
+                    modifiers: modifiers(event.state()),
+                    touch_phase: TouchPhase::Moved,
+                })
+            } else {
+                return Propagation::Proceed;
+            };
+            let handled = matches!(translated, PlatformInput::ScrollWheel(_))
+                || matches!(&translated, PlatformInput::MouseDown(e) if e.button == MouseButton::Right);
+            input.borrow_mut().push(translated);
+            if handled { Propagation::Stop } else { Propagation::Proceed }
+        });
+    }
 }
