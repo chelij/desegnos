@@ -20,6 +20,7 @@ pub(super) fn render(
     app: &AppHandle,
     project: &Project,
     plan: &ExportPlan,
+    include_slides: bool,
 ) -> (BTreeMap<String, Vec<u8>>, Vec<String>) {
     let mut files = BTreeMap::new();
     let mut warnings = Vec::new();
@@ -41,10 +42,11 @@ pub(super) fn render(
             (size.width, size.height),
         )
     };
-    if let Some(output) = plan
-        .pages
-        .iter()
-        .find(|page| page.output == OutputType::Slide)
+    if include_slides
+        && let Some(output) = plan
+            .pages
+            .iter()
+            .find(|page| page.output == OutputType::Slide)
     {
         let requested: BTreeSet<_> = plan.pages.iter().map(|page| page.page_id).collect();
         // Use the same navigation-aware deck order and the same sizes as the fallback.

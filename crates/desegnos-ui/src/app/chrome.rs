@@ -106,8 +106,22 @@ impl AppView {
         self.flush_properties(cx);
         self.cache.remove("export-error");
         let destination = self.export_destination();
+        let pdf_mode = self
+            .cache
+            .get("export-pdf-mode")
+            .and_then(Value::as_str)
+            .unwrap_or(if cfg!(target_os = "linux") {
+                "pixel"
+            } else {
+                "text"
+            })
+            .to_owned();
         let project = self.session.project();
-        self.invoke("prepare_export", json!({"projectId":project.id,"revision":project.revision,"preview":false,"destination":destination}), cx);
+        self.invoke(
+            "prepare_export",
+            json!({"projectId":project.id,"revision":project.revision,"preview":false,"destination":destination,"pdfMode":pdf_mode}),
+            cx,
+        );
     }
 
     fn ai_connected(&self) -> bool {
