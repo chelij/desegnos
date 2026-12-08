@@ -2209,7 +2209,47 @@ impl AppView {
                 .and_then(|p| p.code.as_ref())
                 .map(|c| c.css.as_str())
                 .unwrap_or("");
-            let (anim_preset, anim_dur) = desegnos_core::read_animation_preset(current_css, &elem_id);
+            let (anim_preset, anim_dur, anim_delay, anim_loop) =
+                desegnos_core::read_animation_spec(current_css, &elem_id);
+            let hover_effect = desegnos_core::read_hover_effect(current_css, &elem_id);
+            let target_ids: Vec<String> = targets
+                .iter()
+                .map(|t| t.element.id.to_string())
+                .collect();
+            let apply_anim = {
+                let targets = targets.clone();
+                move |s: &mut AppView,
+                      preset: &str,
+                      dur: f64,
+                      delay: f64,
+                      loop_forever: bool,
+                      cx: &mut Context<AppView>| {
+                    s.web_preview_css = None;
+                    let project = s.session.project();
+                    let mut code = project
+                        .page(page_id)
+                        .ok()
+                        .and_then(|p| p.code.clone())
+                        .or_else(|| desegnos_core::generate_page_code(project, page_id).ok())
+                        .unwrap_or_default();
+                    if preset != "none" {
+                        code.css = desegnos_core::ensure_animation_keyframes(&code.css, preset);
+                    }
+                    let decl_val =
+                        desegnos_core::animation_declaration_full(preset, dur, delay, loop_forever);
+                    for target in &targets {
+                        let mut decls = BTreeMap::new();
+                        decls.insert("animation".into(), decl_val.clone());
+                        code.css = desegnos_core::patch_managed_css(
+                            &code.css,
+                            &target.element.id.to_string(),
+                            None,
+                            &decls,
+                        );
+                    }
+                    s.execute(Command::SetPageCode { page_id, code }, cx);
+                }
+            };
             let anim_select = self.field_select(
                 "property-css-animation",
                 None,
@@ -2224,36 +2264,38 @@ impl AppView {
                     ("slide-up", "Slide up"),
                 ],
                 {
-                    let targets = targets.clone();
+                    let apply_anim = apply_anim.clone();
                     move |s, value, cx| {
-                        let project = s.session.project();
-                        let mut code = project
-                            .page(page_id)
-                            .ok()
-                            .and_then(|p| p.code.clone())
-                            .or_else(|| desegnos_core::generate_page_code(project, page_id).ok())
-                            .unwrap_or_default();
-                        if value != "none" {
-                            code.css = desegnos_core::ensure_animation_keyframes(&code.css, value);
-                        }
-                        let decl_val = desegnos_core::animation_declaration(value, anim_dur);
-                        for target in &targets {
-                            let mut decls = BTreeMap::new();
-                            decls.insert("animation".into(), decl_val.clone());
-                            code.css = desegnos_core::patch_managed_css(
-                                &code.css,
-                                &target.element.id.to_string(),
-                                None,
-                                &decls,
-                            );
-                        }
-                        s.execute(Command::SetPageCode { page_id, code }, cx);
+                        let default_loop = !matches!(value, "fade-in" | "slide-up");
+                        apply_anim(s, value, anim_dur, anim_delay, default_loop, cx);
                     }
                 },
                 window,
                 cx,
             );
-            body = body.child(anim_select);
+            let anim_row = div()
+                .id("property-css-animation-row")
+                .w_full()
+                .on_hover({
+                    let target_ids = target_ids.clone();
+                    let preset = anim_preset.to_owned();
+                    cx.listener(move |s, hovered: &bool, _, cx| {
+                        if *hovered && preset != "none" {
+                            s.web_preview_css = desegnos_core::animation_preview_css(
+                                &target_ids,
+                                &preset,
+                                anim_dur,
+                                0.0,
+                                anim_loop,
+                            );
+                            cx.notify();
+                        } else if !*hovered && s.web_preview_css.take().is_some() {
+                            cx.notify();
+                        }
+                    })
+                })
+                .child(anim_select);
+            body = body.child(anim_row);
             if anim_preset != "none" {
                 let dur_field = self.field_number(
                     "property-css-animation-dur",
@@ -2262,40 +2304,100 @@ impl AppView {
                     Some(anim_dur),
                     "1.2",
                     {
-                        let targets = targets.clone();
+                        let apply_anim = apply_anim.clone();
                         let preset = anim_preset.to_owned();
                         move |s, text, cx| {
                             let Some(dur) = bounded(text, 0.1, 20.0) else {
                                 return;
                             };
-                            let project = s.session.project();
-                            let mut code = project
-                                .page(page_id)
-                                .ok()
-                                .and_then(|p| p.code.clone())
-                                .or_else(|| desegnos_core::generate_page_code(project, page_id).ok())
-                                .unwrap_or_default();
-                            code.css = desegnos_core::ensure_animation_keyframes(&code.css, &preset);
-                            let decl_val = desegnos_core::animation_declaration(&preset, dur);
-                            for target in &targets {
-                                let mut decls = BTreeMap::new();
-                                decls.insert("animation".into(), decl_val.clone());
-                                code.css = desegnos_core::patch_managed_css(
-                                    &code.css,
-                                    &target.element.id.to_string(),
-                                    None,
-                                    &decls,
-                                );
-                            }
-                            s.execute(Command::SetPageCode { page_id, code }, cx);
+                            apply_anim(s, &preset, dur, anim_delay, anim_loop, cx);
                         }
                     },
                     FieldRule::number(Some(0.1), Some(20.0)),
                     window,
                     cx,
                 );
-                body = body.child(dur_field);
+                let delay_field = self.field_number(
+                    "property-css-animation-delay",
+                    "Delay",
+                    Some("s"),
+                    Some(anim_delay),
+                    "0",
+                    {
+                        let apply_anim = apply_anim.clone();
+                        let preset = anim_preset.to_owned();
+                        move |s, text, cx| {
+                            let Some(delay) = bounded(text, 0.0, 20.0) else {
+                                return;
+                            };
+                            apply_anim(s, &preset, anim_dur, delay, anim_loop, cx);
+                        }
+                    },
+                    FieldRule::number(Some(0.0), Some(20.0)),
+                    window,
+                    cx,
+                );
+                let loop_choice = self.field_choice(
+                    "property-css-animation-loop",
+                    "",
+                    Some(if anim_loop { "loop" } else { "once" }),
+                    &[("once", "Once"), ("loop", "Loop")],
+                    {
+                        let apply_anim = apply_anim.clone();
+                        let preset = anim_preset.to_owned();
+                        move |s, value, cx| {
+                            apply_anim(s, &preset, anim_dur, anim_delay, value == "loop", cx);
+                        }
+                    },
+                    cx,
+                );
+                body = body
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .gap(px(crate::theme::SPACE_2))
+                            .child(div().flex_1().min_w(px(0.)).child(dur_field))
+                            .child(div().flex_1().min_w(px(0.)).child(delay_field)),
+                    )
+                    .child(loop_choice);
             }
+            let hover_select = self.field_select(
+                "property-css-hover",
+                None,
+                hover_effect,
+                &[
+                    ("none", "No hover"),
+                    ("lift", "Hover: Lift"),
+                    ("scale", "Hover: Scale"),
+                    ("fade", "Hover: Fade"),
+                ],
+                {
+                    let targets = targets.clone();
+                    move |s, value, cx| {
+                        s.web_preview_css = None;
+                        let project = s.session.project();
+                        let mut code = project
+                            .page(page_id)
+                            .ok()
+                            .and_then(|p| p.code.clone())
+                            .or_else(|| desegnos_core::generate_page_code(project, page_id).ok())
+                            .unwrap_or_default();
+                        for target in &targets {
+                            code.css = desegnos_core::patch_hover_effect(
+                                &code.css,
+                                &target.element.id.to_string(),
+                                value,
+                            );
+                        }
+                        s.execute(Command::SetPageCode { page_id, code }, cx);
+                    }
+                },
+                window,
+                cx,
+            );
+            body = body.child(hover_select);
         }
         body
     }

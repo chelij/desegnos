@@ -444,7 +444,8 @@ fn property_burst_key(page_id: Uuid, patches: &[ElementPatch], project: &Project
     let page = project.page(page_id).ok();
     let mut parts = Vec::with_capacity(patches.len());
     for patch in patches {
-        if patch.text.is_some()
+        if patch.rect.is_some()
+            || patch.text.is_some()
             || patch.image.is_some()
             || patch.url.is_some()
             || patch.visible.is_some()
@@ -455,25 +456,6 @@ fn property_burst_key(page_id: Uuid, patches: &[ElementPatch], project: &Project
         }
         let existing = page.and_then(|p| find_element(&p.elements, patch.id));
         let mut fields = Vec::new();
-        if let Some(next_rect) = patch.rect {
-            if let Some(prev) = existing.map(|e| e.rect) {
-                if (next_rect.x - prev.x).abs() > 1e-6 {
-                    fields.push("rx".to_owned());
-                }
-                if (next_rect.y - prev.y).abs() > 1e-6 {
-                    fields.push("ry".to_owned());
-                }
-                if (next_rect.width - prev.width).abs() > 1e-6 {
-                    fields.push("rw".to_owned());
-                }
-                if (next_rect.height - prev.height).abs() > 1e-6 {
-                    fields.push("rh".to_owned());
-                }
-            }
-            if fields.is_empty() {
-                fields.push("rect".to_owned());
-            }
-        }
         if patch.rotation.is_some() {
             fields.push("rot".to_owned());
         }

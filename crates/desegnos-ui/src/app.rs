@@ -556,6 +556,8 @@ struct CanvasTile {
 pub struct AppView {
     session: Session,
     display_project: Option<Project>,
+    preview_generation: u64,
+    web_preview_css: Option<String>,
     hits: Vec<Hit>,
     hovered_layer: Option<(Uuid, Uuid, Uuid)>,
     canvas_bounds: Cell<(f64, f64, f64, f64)>,
@@ -731,6 +733,8 @@ impl AppView {
             session: Session::new(Project::blank("Untitled".into(), Appearance::Light).unwrap())
                 .unwrap(),
             display_project: None,
+            preview_generation: 0,
+            web_preview_css: None,
             hits: vec![],
             hovered_layer: None,
             canvas_bounds: Cell::default(),
@@ -1120,6 +1124,7 @@ impl AppView {
     }
     fn refresh(&mut self) {
         self.display_project = None;
+        self.web_preview_css = None;
         self.drag_preview_page = None;
         self.drag_dirty_rect = None;
         self.released_geometry_preview = None;
@@ -1132,6 +1137,7 @@ impl AppView {
             .unwrap_or_else(|| self.session.project().clone());
         self.refresh_canvas(&project);
         if self.width_preview.is_some() {
+            self.preview_generation = self.preview_generation.wrapping_add(1).max(1);
             self.display_project = Some(project);
         }
     }
@@ -1234,6 +1240,7 @@ impl AppView {
             self.refresh_canvas(&preview);
         }
         self.drag_preview_page = page;
+        self.preview_generation = self.preview_generation.wrapping_add(1).max(1);
         self.display_project = Some(preview);
     }
 

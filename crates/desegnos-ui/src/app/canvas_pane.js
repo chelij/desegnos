@@ -23,6 +23,44 @@
                     }
                     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
                     ctx.clearRect(0, 0, w, h);
+                    if (state.grid) {
+                        const g = state.grid;
+                        const sx = g.step_x, sy = g.step_y;
+                        const startX = g.origin_x + Math.floor((0 - g.origin_x) / sx) * sx;
+                        const startY = g.origin_y + Math.floor((0 - g.origin_y) / sy) * sy;
+                        ctx.fillStyle = g.color;
+                        ctx.strokeStyle = g.color;
+                        if (g.kind === "lines") {
+                            ctx.beginPath();
+                            for (let gx = startX; gx <= w; gx += sx) {
+                                const px = Math.round(gx) + .5;
+                                ctx.moveTo(px, 0); ctx.lineTo(px, h);
+                            }
+                            for (let gy = startY; gy <= h; gy += sy) {
+                                const py = Math.round(gy) + .5;
+                                ctx.moveTo(0, py); ctx.lineTo(w, py);
+                            }
+                            ctx.stroke();
+                        } else if (g.kind === "crosses") {
+                            ctx.beginPath();
+                            for (let gx = startX; gx <= w; gx += sx) {
+                                const px = Math.round(gx) + .5;
+                                for (let gy = startY; gy <= h; gy += sy) {
+                                    const py = Math.round(gy) + .5;
+                                    ctx.moveTo(px - 2.5, py); ctx.lineTo(px + 2.5, py);
+                                    ctx.moveTo(px, py - 2.5); ctx.lineTo(px, py + 2.5);
+                                }
+                            }
+                            ctx.stroke();
+                        } else {
+                            for (let gx = startX; gx <= w; gx += sx) {
+                                const px = Math.round(gx);
+                                for (let gy = startY; gy <= h; gy += sy) {
+                                    ctx.fillRect(px, Math.round(gy), 1.5, 1.5);
+                                }
+                            }
+                        }
+                    }
                     const stroke = (r, color, inset = 0) => {
                         if (!r) return;
                         ctx.strokeStyle = color;
@@ -100,7 +138,7 @@
                 send({css, html, js, clearDraft, scriptChanged});
             window.overlayCanvas = next => {
                 state = next;
-                send({draft: next.draft});
+                send({draft: next.draft, previewCss: next.preview_css ?? null});
                 repaint();
             };
             window.pickCanvas = (request, x, y) => send({
@@ -124,8 +162,22 @@
     const reply = parent.postMessage.bind(parent);
     addEventListener("load", () => reply("canvas-ready", editor), {once: true});
     let draftStyle;
+    let previewStyle;
     let draft = [];
     let renderDraft = 0;
+
+    function patch_preview_css(css) {
+        if (!css) {
+            if (previewStyle) previewStyle.textContent = "";
+            return;
+        }
+        if (!previewStyle) {
+            previewStyle = document.createElement("style");
+            previewStyle.id = "desegnos-preview-style";
+            document.head.append(previewStyle);
+        }
+        previewStyle.textContent = css;
+    }
 
     function patch_css(css) {
         let style = document.getElementById("desegnos-canvas-style");
@@ -216,6 +268,7 @@
         if (Array.isArray(data.draft)) {
             draft = data.draft;
             if (!renderDraft) renderDraft = requestAnimationFrame(drawDraft);
+            if (Object.hasOwn(data, "previewCss")) patch_preview_css(data.previewCss);
             return;
         }
         const {css, html, js, clearDraft, scriptChanged} = data;

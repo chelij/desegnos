@@ -1715,7 +1715,12 @@
     "exceptions": [],
     "generationMode": "fuzzy",
     "gridSettings": {
+      "kind": "dots",
       "snap": true,
+      "snapElements": true,
+      "snapGrid": true,
+      "snapGuides": true,
+      "snapPage": true,
       "spacing": 8.0,
       "unit": "pixels"
     },

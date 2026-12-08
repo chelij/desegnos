@@ -47,8 +47,10 @@ pub use code_index::{
 };
 pub use commands::{CanvasInsertion, Command};
 pub use page_code::{
-    PageCode, animation_declaration, ensure_animation_keyframes, generate_page_code,
-    migrate_project_to_code, patch_managed_css, read_animation_preset, read_managed_css,
+    PageCode, animation_declaration, animation_declaration_full, animation_preview_css,
+    ensure_animation_keyframes, generate_page_code, migrate_project_to_code, patch_hover_effect,
+    patch_managed_css, read_animation_preset, read_animation_spec, read_hover_effect,
+    read_managed_css,
 };
 pub use dossier::{
     DossierTarget, GenerationApplicationStatus, GenerationDossier, GenerationDossierContext,
