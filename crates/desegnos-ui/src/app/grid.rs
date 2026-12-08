@@ -71,11 +71,14 @@ fn number_field(
         .on_scroll_wheel({
             let state = state.clone();
             move |e: &ScrollWheelEvent, window, cx| {
-                cx.stop_propagation();
+                if !state.read(cx).focus_handle(cx).is_focused(window) {
+                    return;
+                }
                 let dy = f64::from(e.delta.pixel_delta(px(16.)).y);
                 if dy.abs() < 0.01 {
                     return;
                 }
+                cx.stop_propagation();
                 let dir = if dy > 0. { 1. } else { -1. };
                 let step = if e.modifiers.shift { 10. } else { 1. };
                 let (min, max) = spacing_bounds(unit);

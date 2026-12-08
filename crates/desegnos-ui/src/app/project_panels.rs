@@ -99,9 +99,9 @@ fn brief_form_frame(cx: &App) -> Div {
         .w_full()
         .flex()
         .flex_col()
-        .gap(px(crate::theme::SPACE_5))
-        .mt(px(crate::theme::SPACE_6))
-        .pt(px(crate::theme::SPACE_6))
+        .gap(px(crate::theme::SPACE_3))
+        .mt(px(crate::theme::SPACE_4))
+        .pt(px(crate::theme::SPACE_4))
         .border_t_1()
         .border_color(chrome_color(0xe6e6e6, cx))
 }
@@ -1369,6 +1369,14 @@ impl AppView {
     }
 
     pub(super) fn brief_tabs(&self, cx: &Context<Self>) -> Div {
+        self.brief_tab_row(false, cx)
+    }
+
+    pub(super) fn brief_dock_tabs(&self, cx: &Context<Self>) -> Div {
+        self.brief_tab_row(true, cx)
+    }
+
+    fn brief_tab_row(&self, compact: bool, cx: &Context<Self>) -> Div {
         let t = crate::theme::tokens(cx);
         let tab = self
             .cache
@@ -1380,10 +1388,13 @@ impl AppView {
             .flex_none()
             .w_full()
             .flex()
-            .flex_wrap()
+            .items_center()
             .gap(px(2.))
-            .pt(px(crate::theme::SPACE_4))
-            .px(px(crate::theme::SPACE_5))
+            .when(!compact, |nav| {
+                nav.flex_wrap()
+                    .pt(px(crate::theme::SPACE_4))
+                    .px(px(crate::theme::SPACE_5))
+            })
             .border_b_1()
             .border_color(t.border_soft);
         let sections = [
@@ -1402,6 +1413,12 @@ impl AppView {
                     tab == id,
                     cx,
                 )
+                .when(compact, |tab| {
+                    tab.flex_grow()
+                        .px(px(2.))
+                        .text_size(px(crate::theme::TEXT_XS))
+                        .justify_center()
+                })
                 .track_focus(&handle)
                 .on_click(cx.listener(move |s, _, window, cx| {
                     s.cache.insert("brief-tab".into(), json!(id));
@@ -1584,7 +1601,7 @@ impl AppView {
                         window,
                         cx,
                     ))
-                    .child(self.fields.surface_input(
+                    .child(self.fields.input(
                         "brief-exception-reason",
                         "Why make an exception?",
                         "",
@@ -1723,7 +1740,7 @@ impl AppView {
                     overview = overview.child(
                         crate::ui::button(
                             "review-latest-generation",
-                            "Latest generation · AI conversation",
+                            "Latest generation",
                             cx,
                         )
                         .child(crate::icons::icon("chevron-right", 14., muted))
@@ -1770,7 +1787,11 @@ impl AppView {
         } else {
             FieldMode::Single
         };
-        let field = self.fields.surface_input(key, label, value, mode, window, cx);
+        let field = if multiline {
+            self.fields.input(key, label, value, mode, window, cx)
+        } else {
+            self.fields.surface_input(key, label, value, mode, window, cx)
+        };
         let flag = format!("{key}-watch");
         if let std::collections::btree_map::Entry::Vacant(entry) = self.cache.entry(flag) {
             entry.insert(json!(true));
@@ -1949,7 +1970,7 @@ impl AppView {
         };
         form = form
             .child(
-                self.fields.surface_input(
+                self.fields.input(
                     "brief-rule-value",
                     "Rule",
                     decision
@@ -1987,15 +2008,17 @@ impl AppView {
                 .flex()
                 .flex_wrap()
                 .items_center()
-                .gap(px(crate::theme::SPACE_4))
-                .child(self.panel_button(
-                    "brief-rule-discard",
-                    "Discard draft",
-                    false,
-                    !has_draft,
-                    |s, _, cx| s.discard_brief_rule(cx),
-                    cx,
-                ))
+                .gap(px(crate::theme::SPACE_2))
+                .when(has_draft, |actions| {
+                    actions.child(self.panel_button(
+                        "brief-rule-discard",
+                        "Discard draft",
+                        false,
+                        false,
+                        |s, _, cx| s.discard_brief_rule(cx),
+                        cx,
+                    ))
+                })
                 .child(self.panel_button(
                     "brief-rule-save",
                     if has_draft { "Save rule" } else { "Add rule" },
