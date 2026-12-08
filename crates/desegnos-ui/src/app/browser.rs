@@ -334,6 +334,15 @@ impl BrowserView {
         self.web().webview().scale_factor().max(1)
     }
 
+    pub(super) fn ensure_opaque_backing(&self) {
+        use gtk::prelude::CastNone;
+        use wry::WebViewExtUnix;
+        let webview = self.web().webview();
+        if let Some(window) = webview.toplevel().and_downcast::<gtk::Window>() {
+            window.set_app_paintable(false);
+        }
+    }
+
     pub(super) fn default_gtk_scale_factor() -> i32 {
         use gtk::prelude::MonitorExt;
         gtk::gdk::Display::default()
