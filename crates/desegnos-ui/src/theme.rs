@@ -1,7 +1,3 @@
-//! The editor's visual vocabulary, copied from the React app's CSS variables.
-//!
-//! Everything visual in the GPUI frontend should come from here instead of a literal,
-//! so the light and dark themes stay in step with `src/brand.css`.
 
 use gpui::{
     App, BoxShadow, FontWeight, IntoElement, Rgba, SharedString, div, point, prelude::*, px, rgb,
@@ -33,7 +29,6 @@ pub const TEXT_SM: f32 = 12.;
 pub const TEXT_MD: f32 = 13.;
 pub const TEXT_LG: f32 = 15.;
 
-/// `--tracking-label`, the 0.04em letter spacing of the small uppercase labels.
 pub const TRACKING_LABEL: f32 = 0.04;
 
 pub const WEIGHT_REGULAR: FontWeight = FontWeight::NORMAL;
@@ -46,16 +41,13 @@ pub const CONTROL_MD: f32 = 28.;
 pub const CONTROL_LG: f32 = 32.;
 pub const ICON_MD: f32 = 16.;
 
-/// `.props`: the row gap and control height every Properties section uses.
 pub const PROPS_ROW: f32 = SPACE_4;
 pub const PROPS_FIELD: f32 = 26.;
 
-/// The single-row chrome height shared by the app bar and the canvas origin.
 pub const APP_BAR_HEIGHT: f32 = 44.;
 pub const STATUS_BAR_HEIGHT: f32 = 24.;
 pub const START_RAIL_WIDTH: f32 = 196.;
 
-/// Register the Archivo faces the React app loads from `archivo-variable.woff2`.
 pub fn load_fonts(cx: &mut App) {
     let faces = [
         include_bytes!("../assets/fonts/Archivo-Regular.ttf").as_slice(),
@@ -69,7 +61,6 @@ pub fn load_fonts(cx: &mut App) {
     apply_fonts(cx);
 }
 
-/// Theme changes reapply the component library's own defaults; keep Archivo and the CSS size.
 pub fn apply_fonts(cx: &mut App) {
     let theme = gpui_component::Theme::global_mut(cx);
     theme.font_family = FONT_UI.into();
@@ -77,15 +68,6 @@ pub fn apply_fonts(cx: &mut App) {
     theme.font_size = px(TEXT_SM);
 }
 
-/// CSS `letter-spacing`: GPUI text has no tracking, so short, simple ASCII labels get one box
-/// per character with the gap as a trailing right margin. As in CSS, the gap follows the last
-/// character too, and a negative spacing pulls the characters together. Font size, weight and
-/// colour are inherited from the parent; `font_size_px` and the `em` fraction only size the gap.
-///
-/// Splitting text into boxes is only shaping-safe for short static labels made of plain ASCII,
-/// plus a few standalone punctuation marks used by the fixed labels. Other non-ASCII text (marks,
-/// emoji and other grapheme clusters) and long dynamic names keep normal GPUI shaping and bidi by
-/// falling back to a single text run, trading the tracking for correctness.
 pub fn tracked(
     text: impl Into<SharedString>,
     font_size_px: f32,
@@ -93,9 +75,6 @@ pub fn tracked(
 ) -> impl IntoElement {
     let text = text.into();
     let spacing = px(font_size_px * tracking_em);
-    // Keep the per-character path for the small fixed labels this helper is meant for. Anything
-    // longer or complex non-ASCII stays one text run so shaping, spacing and intrinsic widths
-    // are intact. The extra marks are complete single graphemes in the app's fixed labels.
     let simple = text.chars().count() <= 32
         && text.chars().all(|ch| {
             ch.is_ascii_graphic()
@@ -120,7 +99,6 @@ pub struct Tokens {
     pub surface_muted: Rgba,
     pub surface_sunken: Rgba,
     pub surface_header: Rgba,
-    /// `--control-track`: the segmented-control bed.
     pub control_track: Rgba,
     pub canvas_bed: Rgba,
     pub text: Rgba,
@@ -149,19 +127,12 @@ pub struct Tokens {
     pub notice_success_border: Rgba,
     pub start_rail: Rgba,
     pub start_dot: Rgba,
-    /// `--canvas-dot`, the canvas bed's dot grid.
     pub canvas_dot: Rgba,
-    /// `color-mix(in srgb, var(--accent) 32%, transparent)`, as the start rail current row.
     pub accent_mix_32: Rgba,
-    /// `color-mix(in srgb, var(--accent) 45%, transparent)`, the dock resizer's hover fill.
     pub accent_mix_45: Rgba,
-    /// `color-mix(in srgb, var(--accent) 40%, transparent)`, as the info notice border.
     pub accent_mix_40: Rgba,
-    /// `color-mix(in srgb, var(--accent) 14%, transparent)`, the minimap viewport box's fill.
     pub accent_mix_14: Rgba,
-    /// `color-mix(in srgb, var(--text) 18%, transparent)`, a minimap page block.
     pub minimap_page: Rgba,
-    /// `color-mix(in srgb, var(--muted) 30%, transparent)`, a minimap reference mark.
     pub minimap_reference: Rgba,
 }
 
@@ -345,7 +316,6 @@ pub fn tokens(cx: &App) -> &'static Tokens {
     }
 }
 
-/// The tab identity colours from `src/AppBar.tsx`.
 pub const PROJECT_COLOURS: [u32; 6] = [0x2f6fde, 0xc2410c, 0x267a36, 0xae3ec9, 0x0e7490, 0xb35c00];
 
 pub fn project_colour(index: usize) -> Rgba {

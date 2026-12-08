@@ -1,16 +1,15 @@
-//! Renderer-facing history and save-conflict values, independent of database records.
 use desegnos_storage::project_db as db;
 use serde::Serialize;
 use uuid::Uuid;
 
-#[derive(ts_rs::TS, Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FileStamp {
     pub project_id: Uuid,
     pub version: i64,
 }
 
-#[derive(ts_rs::TS, Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SaveFailureKind {
     Changed,
@@ -20,18 +19,17 @@ pub enum SaveFailureKind {
     Io,
 }
 
-#[derive(ts_rs::TS, Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VersionSummary {
     pub id: i64,
     pub parent: Option<i64>,
     pub label: String,
     pub created_at: i64,
-    /// This version is where the branch currently is.
     pub head: bool,
 }
 
-#[derive(ts_rs::TS, Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BranchSummary {
     pub name: String,
@@ -40,7 +38,7 @@ pub struct BranchSummary {
     pub primary: bool,
 }
 
-#[derive(ts_rs::TS, Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectHistoryView {
     pub branch: String,
@@ -49,7 +47,7 @@ pub struct ProjectHistoryView {
     pub versions: Vec<VersionSummary>,
 }
 
-#[derive(ts_rs::TS, Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CompactReport {
     pub removed_versions: usize,

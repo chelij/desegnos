@@ -1,12 +1,5 @@
 use serde::de::DeserializeOwned;
 
-/// Parse a provider reply, repairing raw control characters that a model emitted inside JSON
-/// string literals.
-///
-/// Strict JSON forbids U+0000..U+001F inside a string, yet models routinely return literal
-/// newlines and tabs in generated HTML, CSS or JavaScript text. The repair runs only when strict
-/// parsing already failed on such a character; any other failure is reported unchanged, and a
-/// reply that still fails after the repair reports the original error.
 pub fn parse_provider_json<T: DeserializeOwned>(
     source: &str,
 ) -> std::result::Result<T, serde_json::Error> {
@@ -19,12 +12,9 @@ pub fn parse_provider_json<T: DeserializeOwned>(
 }
 
 fn is_control_character_error(error: &serde_json::Error) -> bool {
-    // serde_json has no distinct category for this, so the parse message is the only signal.
     error.to_string().contains("control character")
 }
 
-/// Escape raw control characters that appear inside JSON string literals, leaving everything
-/// else byte-for-byte intact. Nothing outside a string is touched: there whitespace is valid.
 fn escape_raw_control_characters(source: &str) -> String {
     let mut repaired = String::with_capacity(source.len());
     let mut in_string = false;
@@ -62,7 +52,6 @@ fn push_control_escape(target: &mut String, character: char) {
     }
 }
 
-/// Restore only absent host echoes; null, malformed and differing supplied values are errors.
 pub fn fill_reply_echoes(
     value: &mut serde_json::Value,
     job_id: uuid::Uuid,
@@ -87,7 +76,6 @@ pub fn fill_reply_echoes(
     Ok(())
 }
 
-/// Parse a structured model reply using the same schema sent with its frozen request.
 pub fn parse_structured_reply<T: DeserializeOwned>(
     source: &str,
     schema: &serde_json::Value,
@@ -100,18 +88,11 @@ pub fn parse_structured_reply<T: DeserializeOwned>(
     serde_json::from_value(value).map_err(|error| crate::Error(error.to_string()))
 }
 
-/// Repair a reply that was cut off mid-stream so the operations that did arrive can still be
-/// used. The text is cut back to the last complete object of the innermost open `operations`
-/// array, then every open container is closed. Returns `None` when the text is already complete
-/// JSON or when no `operations` array was open (nothing usable arrived). Validation of the
-/// repaired reply is unchanged; a half-written operation never survives the cut.
 pub fn complete_truncated_operations(text: &str) -> Option<String> {
     struct Open {
         array: bool,
         key: Option<String>,
-        /// Byte offset just after this container's last complete child container.
         last_child_end: Option<usize>,
-        /// Byte offset just after the opening bracket.
         start: usize,
     }
     let mut stack: Vec<Open> = Vec::new();

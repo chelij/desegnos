@@ -1,0 +1,26 @@
+# Is Desegnos worth continuing?
+
+2 December 2026
+
+**Yes, for one two-week buyer test.** Focus on a solo designer or small studio that repeatedly delivers brochure sites and already has somewhere to host static files. The job is to make a late client change to an approved page, verify the design at phone and desktop widths, and hand over a site that runs without the editor. The November research identified the same buyer. Current competitor evidence makes the bar higher. [November research](desegnos-gtm-2026-11-08/GTM-HYPOTHESIS.md)
+
+## What buyers can already get
+
+| Alternative | What it already delivers |
+| --- | --- |
+| Pinegrow | Edits standard HTML/CSS files visually, accepts selections as AI context, and compares AI changes in rendered and source views. Its local workflow covers the same handoff. [Editor](https://pinegrow.com/) · [AI assistant](https://docs.pinegrow.com/docs/ai-assistant/) · [Change review](https://pinegrow.com/docs/ai-assistant/review-ai-changes/) |
+| Bootstrap Studio | A $29 one-time Standard license, a visual desktop editor with selected-component AI using your own key, and static export. [Pricing](https://bootstrapstudio.io/#purchase) · [AI](https://bootstrapstudio.io/assistant) · [Export](https://bootstrapstudio.io/docs/exporting.html) |
+| Paper | An HTML/CSS design canvas that agents can edit, with a free tier and Pro at $20 per editor monthly or $16 on annual billing. It competes directly for the design workflow. [Product](https://paper.design/) · [Agent integration](https://paper.design/docs/mcp) · [Pricing](https://paper.design/pricing) |
+| Wix Studio Two, Webflow and Webstudio | Wix documents React export and re-import in beta. Webflow offers export on paid Workspace plans, with CMS and other exclusions. Webstudio documents a static download of HTML, CSS, JavaScript and assets. [Wix](https://dev.wix.com/docs/studio-two/code-your-site/export-your-site/about-exporting-your-site-to-code) · [Webflow](https://help.webflow.com/hc/en-us/articles/33961386739347-How-do-I-export-my-Webflow-site-code) · [Webstudio](https://docs.webstudio.is/university/self-hosting/download) |
+
+Framer sells hosted Basic and Pro at $10 and $30 per month on annual billing. Its two help pages conflict on whether a full site can be downloaded to self-host. Treat its export status as unresolved. A designer's report of rebuilding a migrated Framer site after its form and CMS stopped working illustrates why a working handoff matters more than getting a ZIP. [Pricing](https://www.framer.com/pricing) · [Data portability](https://www.framer.com/help/articles/porting-your-data-from-framer/) · [Self-hosting FAQ](https://www.framer.com/help/articles/can-i-export-my-website-to-html-and-self-host-it/) · [Designer report](https://www.reddit.com/r/statichosting/comments/1wtslb6/going_off_of_framer/)
+
+The strongest buyer evidence here is for the broader job. Webflow's case study of two-person studio Heco describes removing a developer handoff. A Lovable user reported repeated attempts to make a small copy edit. These are individual accounts, with the Heco case selected by a vendor. They show work people try to eliminate and leave Desegnos adoption and willingness to pay unmeasured. [Heco case study](https://origin.webflow.com/customers/heco) · [Lovable user report](https://www.reddit.com/r/lovable/comments/1vqte1a/making_minor_edits_complete_disaster_wasting/)
+
+## The two-week decision
+
+1. Use the planned two-page website sample as the demo. Make a change that benefits from AI, such as reworking a crowded hero for longer approved copy. Check what changed on phone and desktop, export, reopen, and check the exported site on a static host. Verify the actual AI path first. The repo records Linux workflow checks and a simple HTML export, with live paid generation and the finished website sample still pending. [Sample criteria](../../CANVAS.md#next-milestone-three-finished-examples) · [AI verification](../GPUI_PORT.md#remaining-work)
+2. Observe five qualifying designers doing a comparable revision in Desegnos and their current workflow. Include one Pinegrow or Bootstrap Studio comparison. Measure time through validation and handoff, including any cleanup. Record setup time, regressions at other widths, repair work, and whether the designer would use the export with a client. Use qualified Linux testers or a facilitated demo and track installation separately.
+3. Commit further product time if at least three of five are at least 25% faster with comparable output and no unintended changes requiring repair, at least one export gets deployed for real, and at least two designers commit a real client project to a paid pilot. These are proposed decision thresholds for a trial of this size. An assisted per-project pilot can test the value of the job without building billing or changing the editor's license.
+
+If people repeatedly use the editor but decline to pay, it may earn its keep as a focused open-source tool. If competing workflows win on speed or people keep their current tool for the next job, stop treating Desegnos as a commercial priority. Defer slide and image expansion and hosted generation during the test. The existing scope rules, preview and export are enough to put the central idea in front of people once the demo works.

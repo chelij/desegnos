@@ -112,7 +112,6 @@ impl AppView {
         self.asset_thumbnails.retain(|id, _| ids.contains(id));
         let mut grid = div().flex().flex_wrap().gap_3();
         for (id, name, uri) in visible {
-            self.load_asset_thumbnail(*id, uri.clone(), cx);
             let mut tile = div().w(px(140.)).flex().flex_col().gap_1();
             let mut picture = div().h(px(100.)).w_full().bg(chrome_color(0xf5f5f5, cx));
             if let Some(Some(image)) = self.asset_thumbnails.get(id) {
@@ -130,6 +129,45 @@ impl AppView {
                 cx,
             ));
             grid = grid.child(tile);
+        }
+        let slots = 4usize.saturating_sub(self.asset_loading);
+        if slots > 0 {
+            let pending = visible
+                .iter()
+                .map(|(id, _, uri)| {
+                    (!self.asset_thumbnails.contains_key(id)).then(|| (*id, uri.clone()))
+                })
+                .collect::<Vec<_>>();
+            if pending.iter().any(Option::is_some) {
+                let view = cx.weak_entity();
+                let project = self.session.project().id;
+                grid = grid.on_children_prepainted(move |bounds, window, cx| {
+                    let viewport = window.content_mask().bounds;
+                    let nearby = viewport.dilate(px(120.));
+                    let cards = bounds.iter().zip(&pending);
+                    let jobs = cards
+                        .clone()
+                        .filter(|(card, _)| card.intersects(&viewport))
+                        .chain(cards.filter(|(card, _)| {
+                            !card.intersects(&viewport) && card.intersects(&nearby)
+                        }))
+                        .filter_map(|(_, item)| item.clone())
+                        .take(slots)
+                        .collect::<Vec<_>>();
+                    if !jobs.is_empty() {
+                        let view = view.clone();
+                        window.defer(cx, move |_, cx| {
+                            let _ = view.update(cx, |app, cx| {
+                                if app.panel == Some("assets") && app.session.project().id == project {
+                                    for (id, uri) in jobs {
+                                        app.load_asset_thumbnail(id, uri, cx);
+                                    }
+                                }
+                            });
+                        });
+                    }
+                });
+            }
         }
         content = content.child(grid);
         let mut navigation = div().flex().gap_2();
@@ -169,9 +207,7 @@ impl AppView {
             let image = cx
                 .background_executor()
                 .spawn(async move {
-                    let (_, thumbnail) = Project::prepare_picture(&uri, 160).ok()?;
-                    let (mime, bytes) =
-                        desegnos_core::limits::decode_image_data_uri(&thumbnail).ok()?;
+                    let (mime, bytes) = desegnos_core::thumbnail_bytes(&uri, 320).ok()??;
                     Some(Arc::new(Image::from_bytes(
                         ImageFormat::from_mime_type(mime)?,
                         bytes,
@@ -190,11 +226,8 @@ impl AppView {
         .detach();
     }
 
-    fn place_asset(&mut self, id: Uuid, name: String, uri: Arc<str>, cx: &mut Context<Self>) {
-        self.flush_properties(cx);
-        let project = self.session.project().id;
-        let target = self
-            .selected
+    pub(super) fn placement_target(&self) -> Option<(Uuid, Uuid)> {
+        self.selected
             .map(|(p, _, s)| (p, s))
             .or(self.boundary)
             .or_else(|| {
@@ -203,7 +236,13 @@ impl AppView {
                     .pages
                     .first()
                     .and_then(|p| p.sizes.first().map(|s| (p.id, s.id)))
-            });
+            })
+    }
+
+    fn place_asset(&mut self, id: Uuid, name: String, uri: Arc<str>, cx: &mut Context<Self>) {
+        self.flush_properties(cx);
+        let project = self.session.project().id;
+        let target = self.placement_target();
         let Some((page_id, size_id)) = target else {
             self.error = Some("Add a boundary before placing a picture.".into());
             cx.notify();

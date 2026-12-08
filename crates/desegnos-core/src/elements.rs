@@ -1,5 +1,3 @@
-//! Visual elements: the things drawn on the canvas. Elements hold visual properties only;
-//! code appears at export. Every page boundary owns a back-to-front tree of root elements.
 use crate::limits::{
     LINE_HEIGHT_MAX, MAX_ELEMENT_CODE_CHARS, MAX_ELEMENT_CONTEXT, MAX_ELEMENT_DEPTH,
     MAX_ELEMENT_NAME_CHARS, MAX_ELEMENT_OPTIONS, MAX_ELEMENT_REQUESTS, MAX_ELEMENTS,
@@ -9,13 +7,14 @@ use crate::limits::{
 };
 use crate::{
     Error, Result, attachments::RequestAttachment, limits::MAX_PROMPT_CHARS, model::Page,
-    model::Project, model::Rect, validation::ensure, validation::validate_text,
+    model::Project, model::Rect, validation::ensure, validation::ensure_lazy,
+    validation::validate_text,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
-#[derive(ts_rs::TS, Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum InputType {
     Text,
@@ -32,14 +31,50 @@ pub enum InputType {
     File,
 }
 
-#[derive(ts_rs::TS, Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+impl InputType {
+    pub fn from_html_keyword(value: &str) -> Self {
+        match value {
+            "email" => Self::Email,
+            "password" => Self::Password,
+            "number" => Self::Number,
+            "search" => Self::Search,
+            "tel" => Self::Tel,
+            "url" => Self::Url,
+            "date" => Self::Date,
+            "time" => Self::Time,
+            "color" => Self::Color,
+            "range" => Self::Range,
+            "file" => Self::File,
+            _ => Self::Text,
+        }
+    }
+
+    pub const fn html_keyword(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Email => "email",
+            Self::Password => "password",
+            Self::Number => "number",
+            Self::Search => "search",
+            Self::Tel => "tel",
+            Self::Url => "url",
+            Self::Date => "date",
+            Self::Time => "time",
+            Self::Color => "color",
+            Self::Range => "range",
+            Self::File => "file",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum StackDirection {
     Row,
     Column,
 }
 
-#[derive(ts_rs::TS, Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum StackAlign {
     Start,
@@ -48,7 +83,7 @@ pub enum StackAlign {
     Stretch,
 }
 
-#[derive(ts_rs::TS, Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum StackJustify {
     Start,
@@ -57,7 +92,7 @@ pub enum StackJustify {
     SpaceBetween,
 }
 
-#[derive(ts_rs::TS, Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum TextAlign {
     #[default]
@@ -66,8 +101,22 @@ pub enum TextAlign {
     Right,
 }
 
-/// CSS text decoration, shared by canvas and exports. Missing means undecorated.
-#[derive(ts_rs::TS, Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum VerticalAlign {
+    #[default]
+    Top,
+    Middle,
+    Bottom,
+}
+
+impl VerticalAlign {
+    fn is_top(&self) -> bool {
+        matches!(self, Self::Top)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum TextDecoration {
     None,
@@ -75,9 +124,7 @@ pub enum TextDecoration {
     LineThrough,
 }
 
-/// What a visual element is. Kind-specific settings live on the variant, so an input always
-/// carries its type, a select its options and a code block its language and source.
-#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(
     tag = "kind",
     rename_all = "camelCase",
@@ -86,7 +133,6 @@ pub enum TextDecoration {
 )]
 pub enum ElementKind {
     Box,
-    /// A layer made of several elements; it has no visuals of its own and its rect is the union.
     Group,
     Text,
     Ellipse,
@@ -112,7 +158,6 @@ pub enum ElementKind {
     },
 }
 
-/// The name new layers of a kind are numbered from; a box reads as a rectangle.
 pub fn default_layer_name_base(kind: &ElementKind) -> &'static str {
     match kind {
         ElementKind::Box => "Rectangle",
@@ -120,7 +165,6 @@ pub fn default_layer_name_base(kind: &ElementKind) -> &'static str {
     }
 }
 
-/// The placeholder text a kind starts with; a layer still showing it reads by its name.
 pub fn default_element_text(kind: &ElementKind) -> &'static str {
     match kind {
         ElementKind::Text => "Text",
@@ -152,7 +196,6 @@ pub fn default_element_size(kind: &ElementKind) -> (u32, u32) {
     }
 }
 
-/// True when a name is the numbered default new layers receive, not one the user chose.
 pub fn is_default_layer_name(element: &Element) -> bool {
     let Some(name) = element.name.as_deref().map(str::trim) else {
         return false;
@@ -194,25 +237,23 @@ impl ElementKind {
     }
 }
 
-#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ElementStroke {
-    /// `None` draws no stroke.
     pub color: Option<String>,
     pub width: f64,
 }
 
-#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ElementShadow {
     pub x: f64,
     pub y: f64,
     pub blur: f64,
-    /// `None` draws no shadow.
     pub color: Option<String>,
 }
 
-#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ElementTextStyle {
     pub font_family: String,
@@ -223,12 +264,12 @@ pub struct ElementTextStyle {
     pub letter_spacing: f64,
     pub color: String,
     pub align: TextAlign,
+    #[serde(default, skip_serializing_if = "VerticalAlign::is_top")]
+    pub vertical_align: VerticalAlign,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decoration: Option<TextDecoration>,
 }
 
-/// The text style a new layer starts with; exported CSS resets every layer to these values so a
-/// layer only has to state the text properties that differ.
 impl Default for ElementTextStyle {
     fn default() -> Self {
         Self {
@@ -240,12 +281,13 @@ impl Default for ElementTextStyle {
             letter_spacing: 0.0,
             color: "#1a1a1a".into(),
             align: TextAlign::Left,
+            vertical_align: VerticalAlign::Top,
             decoration: None,
         }
     }
 }
 
-#[derive(ts_rs::TS, Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum SizingMode {
     #[default]
@@ -254,8 +296,7 @@ pub enum SizingMode {
     Fill,
 }
 
-#[derive(ts_rs::TS, Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
-#[ts(optional_fields = nullable)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ElementSizing {
     #[serde(default)]
@@ -298,8 +339,7 @@ impl ElementSizing {
         Ok(())
     }
 }
-#[derive(ts_rs::TS, Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
-#[ts(optional_fields = nullable)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct StyleReferences {
     pub fill: Option<Uuid>,
@@ -308,9 +348,7 @@ pub struct StyleReferences {
     pub text: Option<Uuid>,
 }
 
-/// Content inset for a stack or grid box, one value per side. The layout keeps its own
-/// all-sides `padding` as the fallback for files and renderers that predate per-side insets.
-#[derive(ts_rs::TS, Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ElementPadding {
     pub top: f64,
@@ -330,34 +368,127 @@ impl ElementPadding {
     }
 }
 
-#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum ColorFilterKind {
+    Grayscale,
+    Sepia,
+    Warm,
+    Cool,
+    Invert,
+}
+
+impl ColorFilterKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Grayscale => "grayscale",
+            Self::Sepia => "sepia",
+            Self::Warm => "warm",
+            Self::Cool => "cool",
+            Self::Invert => "invert",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "grayscale" | "bw" | "b&w" | "black-and-white" | "monochrome" => Some(Self::Grayscale),
+            "sepia" => Some(Self::Sepia),
+            "warm" => Some(Self::Warm),
+            "cool" => Some(Self::Cool),
+            "invert" => Some(Self::Invert),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ColorFilter {
+    pub kind: ColorFilterKind,
+    pub strength: f64,
+}
+
+impl ColorFilter {
+    pub fn validate(&self) -> Result<()> {
+        ensure(
+            self.strength.is_finite() && (0.0..=1.0).contains(&self.strength),
+            "Filter strength must be between 0 and 1.",
+        )
+    }
+
+    /// 4×5 RGBA color matrix interpolated linearly between identity (`0.0`) and full effect (`1.0`).
+    pub fn matrix(&self) -> [f64; 20] {
+        let s = self.strength.clamp(0.0, 1.0);
+        let full: [f64; 20] = match self.kind {
+            ColorFilterKind::Grayscale => [
+                0.2126, 0.7152, 0.0722, 0.0, 0.0,
+                0.2126, 0.7152, 0.0722, 0.0, 0.0,
+                0.2126, 0.7152, 0.0722, 0.0, 0.0,
+                0.0, 0.0, 0.0, 1.0, 0.0,
+            ],
+            ColorFilterKind::Sepia => [
+                0.393, 0.769, 0.189, 0.0, 0.0,
+                0.349, 0.686, 0.168, 0.0, 0.0,
+                0.272, 0.534, 0.131, 0.0, 0.0,
+                0.0, 0.0, 0.0, 1.0, 0.0,
+            ],
+            ColorFilterKind::Warm => [
+                1.14, 0.04, 0.0, 0.0, 0.02,
+                0.02, 1.03, 0.0, 0.0, 0.01,
+                0.0, 0.0, 0.84, 0.0, -0.02,
+                0.0, 0.0, 0.0, 1.0, 0.0,
+            ],
+            ColorFilterKind::Cool => [
+                0.86, 0.0, 0.0, 0.0, -0.02,
+                0.0, 1.01, 0.03, 0.0, 0.0,
+                0.0, 0.04, 1.16, 0.0, 0.03,
+                0.0, 0.0, 0.0, 1.0, 0.0,
+            ],
+            ColorFilterKind::Invert => [
+                -1.0, 0.0, 0.0, 0.0, 1.0,
+                0.0, -1.0, 0.0, 0.0, 1.0,
+                0.0, 0.0, -1.0, 0.0, 1.0,
+                0.0, 0.0, 0.0, 1.0, 0.0,
+            ],
+        };
+        let identity: [f64; 20] = [
+            1.0, 0.0, 0.0, 0.0, 0.0,
+            0.0, 1.0, 0.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 0.0, 1.0, 0.0,
+        ];
+        let mut out = [0.0; 20];
+        for i in 0..20 {
+            out[i] = identity[i] + (full[i] - identity[i]) * s;
+        }
+        out
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ElementStyle {
     #[serde(default)]
-    #[ts(optional = nullable)]
     pub flip_x: bool,
     #[serde(default)]
-    #[ts(optional = nullable)]
     pub flip_y: bool,
     #[serde(default)]
-    #[ts(optional = nullable)]
     pub sizing: ElementSizing,
-    /// Stack or grid padding per side; `None` uses the layout's all-sides padding.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub padding: Option<ElementPadding>,
     #[serde(default)]
-    #[ts(optional = nullable)]
     pub references: StyleReferences,
-    /// `None` fills nothing.
     pub fill: Option<String>,
     pub stroke: ElementStroke,
     pub radius: f64,
     pub opacity: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_filter: Option<ColorFilter>,
     pub shadow: ElementShadow,
     pub text_style: ElementTextStyle,
 }
 
-#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(
     tag = "kind",
     rename_all = "camelCase",
@@ -391,43 +522,29 @@ impl ElementLayout {
     }
 
     pub(crate) fn validate(&self) -> Result<()> {
-        match self {
-            Self::Free => Ok(()),
-            Self::Stack { gap, padding, .. } => {
-                ensure(
-                    gap.is_finite() && (0.0..=MAX_LAYOUT_SPACING).contains(gap),
-                    "A stack gap must be between 0 and 4,096 pixels.",
-                )?;
-                ensure(
-                    padding.is_finite() && (0.0..=MAX_LAYOUT_SPACING).contains(padding),
-                    "Stack padding must be between 0 and 4,096 pixels.",
-                )
-            }
-            Self::Grid {
-                columns,
-                gap,
-                padding,
-            } => {
-                ensure(
-                    (1..=MAX_GRID_COLUMNS).contains(columns),
-                    "A grid needs between 1 and 64 columns.",
-                )?;
-                ensure(
-                    gap.is_finite() && (0.0..=MAX_LAYOUT_SPACING).contains(gap),
-                    "A grid gap must be between 0 and 4,096 pixels.",
-                )?;
-                ensure(
-                    padding.is_finite() && (0.0..=MAX_LAYOUT_SPACING).contains(padding),
-                    "Grid padding must be between 0 and 4,096 pixels.",
-                )
-            }
+        let (gap_kind, padding_label, columns, gap, padding) = match self {
+            Self::Free => return Ok(()),
+            Self::Stack { gap, padding, .. } => ("stack", "Stack", None, gap, padding),
+            Self::Grid { columns, gap, padding } => ("grid", "Grid", Some(columns), gap, padding),
+        };
+        if let Some(columns) = columns {
+            ensure(
+                (1..=MAX_GRID_COLUMNS).contains(columns),
+                "A grid needs between 1 and 64 columns.",
+            )?;
         }
+        ensure_lazy(
+            gap.is_finite() && (0.0..=MAX_LAYOUT_SPACING).contains(gap),
+            || format!("A {gap_kind} gap must be between 0 and 4,096 pixels."),
+        )?;
+        ensure_lazy(
+            padding.is_finite() && (0.0..=MAX_LAYOUT_SPACING).contains(padding),
+            || format!("{padding_label} padding must be between 0 and 4,096 pixels."),
+        )
     }
 }
 
-/// One past request on a layer. Outcome and job arrive with the AI step; until then a manual
-/// Ask AI records the prompt and leaves them empty.
-#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RequestRecord {
     pub id: Uuid,
@@ -474,19 +591,18 @@ impl RequestRecord {
     }
 }
 
-#[derive(ts_rs::TS, Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ElementMeta {
-    /// Newest last on disk; Properties lists them newest first.
     pub requests: Vec<RequestRecord>,
     pub context: Vec<RequestAttachment>,
 }
 
 impl ElementMeta {
     pub(crate) fn validate(&self) -> Result<()> {
-        ensure(
+        ensure_lazy(
             self.requests.len() <= MAX_ELEMENT_REQUESTS,
-            format!("A layer keeps at most {MAX_ELEMENT_REQUESTS} past requests."),
+            || format!("A layer keeps at most {MAX_ELEMENT_REQUESTS} past requests."),
         )?;
         for record in &self.requests {
             record.validate()?;
@@ -502,17 +618,12 @@ impl ElementMeta {
     }
 }
 
-/// What one linked size changes about an element. Missing fields inherit the base values, so a
-/// size only stores what it overrides. `hidden` removes the element from that size and draws a
-/// placeholder where it would go; `dismissed` keeps it hidden without the placeholder.
-#[derive(ts_rs::TS, Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ElementOverride {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
-    /// True only for overrides owned by deterministic responsive adaptation.
     #[serde(default)]
-    #[ts(optional = nullable)]
     pub automatic: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rect: Option<Rect>,
@@ -589,34 +700,26 @@ impl ElementOverride {
     }
 }
 
-#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Element {
     pub id: Uuid,
-    /// Flat kind and its kind-specific fields, matching the editor's element type.
     #[serde(flatten)]
     pub kind: ElementKind,
-    /// Set to name a layer.
     #[serde(deserialize_with = "crate::validation::required_nullable")]
     pub name: Option<String>,
-    /// Set on one copy of a linked element; the definition holds everything but position.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link: Option<Uuid>,
-    /// Relative to its parent box; boundary origin for roots.
     pub rect: Rect,
     pub rotation: f64,
     pub visible: bool,
     pub locked: bool,
     pub style: ElementStyle,
     pub text: String,
-    /// A picture in the project store.
     pub image: Option<Uuid>,
-    /// A link, video, audio or embed target.
     pub url: Option<String>,
     pub layout: ElementLayout,
-    /// Per-size changes, keyed by the page size they apply to. Text and kind are never per size.
     #[serde(default)]
-    #[ts(optional = nullable)]
     pub overrides: BTreeMap<Uuid, ElementOverride>,
     pub children: Vec<Element>,
     pub meta: ElementMeta,
@@ -677,7 +780,6 @@ impl Element {
                     .url
                     .as_deref()
                     .ok_or_else(|| Error("This link needs an address.".into()))?;
-                // A link may point at another boundary in this project, stored as its page path.
                 validate_element_url(url)?;
             }
             ElementKind::Video | ElementKind::Audio => {
@@ -691,7 +793,6 @@ impl Element {
                 let url = self.url.as_deref().ok_or_else(|| {
                     Error("This element needs a web address or page path.".into())
                 })?;
-                // A frame shows an external address or another boundary of this project.
                 validate_element_url(url)?;
             }
             ElementKind::Input { .. }
@@ -723,9 +824,9 @@ impl Element {
             validate_element_url(url)?;
         }
         if let ElementKind::Select { options } = &self.kind {
-            ensure(
+            ensure_lazy(
                 (1..=MAX_ELEMENT_OPTIONS).contains(&options.len()),
-                format!("A select needs between 1 and {MAX_ELEMENT_OPTIONS} options."),
+                || format!("A select needs between 1 and {MAX_ELEMENT_OPTIONS} options."),
             )?;
             let mut seen = BTreeSet::new();
             for option in options {
@@ -755,24 +856,17 @@ impl Element {
         {
             return name.to_string();
         }
-        // A layer still showing its kind's placeholder text reads by its numbered name; once the
-        // text is its own, text layers and controls show that text, as they always have.
         let line = self.text.trim().split('\n').next().unwrap_or("");
+        let line_label = || line.chars().take(crate::limits::MAX_LAYER_LABEL_CHARS).collect();
         if !line.is_empty() && line != default_element_text(&self.kind) {
-            return line
-                .chars()
-                .take(crate::limits::MAX_LAYER_LABEL_CHARS)
-                .collect();
+            return line_label();
         }
         if let ElementKind::Code { language, .. } = &self.kind {
             return format!("{language} code");
         }
         match name {
             Some(name) => name.to_string(),
-            None if !line.is_empty() => line
-                .chars()
-                .take(crate::limits::MAX_LAYER_LABEL_CHARS)
-                .collect(),
+            None if !line.is_empty() => line_label(),
             None => self.kind.label().into(),
         }
     }
@@ -802,6 +896,9 @@ impl ElementStyle {
             self.opacity.is_finite() && (0.0..=1.0).contains(&self.opacity),
             "Layer opacity must be between 0 and 1.",
         )?;
+        if let Some(filter) = &self.color_filter {
+            filter.validate()?;
+        }
         let shadow = &self.shadow;
         ensure(
             [shadow.x, shadow.y, shadow.blur]
@@ -823,24 +920,24 @@ impl ElementStyle {
             MAX_FONT_FAMILY_CHARS,
             false,
         )?;
-        ensure(
+        ensure_lazy(
             text.size.is_finite() && (TEXT_SIZE_RANGE.0..=TEXT_SIZE_RANGE.1).contains(&text.size),
-            format!(
+            || format!(
                 "Text size must be between {} and {} pixels.",
                 TEXT_SIZE_RANGE.0, TEXT_SIZE_RANGE.1
             ),
         )?;
-        ensure(
+        ensure_lazy(
             (1..=MAX_FONT_WEIGHT).contains(&text.weight),
-            format!("Text weight must be between 1 and {MAX_FONT_WEIGHT}."),
+            || format!("Text weight must be between 1 and {MAX_FONT_WEIGHT}."),
         )?;
-        ensure(
+        ensure_lazy(
             text.line_height.is_finite() && (0.0..=LINE_HEIGHT_MAX).contains(&text.line_height),
-            format!("Line height must be between 0 and {LINE_HEIGHT_MAX}."),
+            || format!("Line height must be between 0 and {LINE_HEIGHT_MAX}."),
         )?;
-        ensure(
+        ensure_lazy(
             text.letter_spacing.is_finite() && text.letter_spacing.abs() <= MAX_LETTER_SPACING,
-            format!(
+            || format!(
                 "Letter spacing must be between -{MAX_LETTER_SPACING} and {MAX_LETTER_SPACING} pixels."
             ),
         )?;
@@ -866,7 +963,6 @@ pub(crate) fn validate_element_rect(rect: &Rect) -> Result<()> {
     )
 }
 
-/// A hyperlink target: an external web address, or a path to a boundary in this project.
 pub(crate) fn validate_element_url(url: &str) -> Result<()> {
     if url.starts_with('/') {
         crate::model::validate_path(url)
@@ -876,14 +972,12 @@ pub(crate) fn validate_element_url(url: &str) -> Result<()> {
 }
 
 pub(crate) fn validate_colour(value: &str, label: &str) -> Result<()> {
-    ensure(
+    ensure_lazy(
         crate::limits::is_hex_colour(value) || value.eq_ignore_ascii_case("transparent"),
-        format!("{label} must be a #rgb, #rrggbb or #rrggbbaa colour."),
+        || format!("{label} must be a #rgb, #rrggbb or #rrggbbaa colour."),
     )
 }
 
-/// Validates one page's element forest and records every id in the project set. `sizes` holds
-/// the page's size ids so a per-size override can never name a size the page does not have.
 pub(crate) fn validate_elements(
     elements: &[Element],
     project: &Project,
@@ -905,17 +999,17 @@ pub(crate) fn validate_element(
     count: &mut usize,
     depth: usize,
 ) -> Result<()> {
-    ensure(
+    ensure_lazy(
         depth <= MAX_ELEMENT_DEPTH,
-        format!(
+        || format!(
             "Elements cannot be nested more than {} deep.",
             crate::limits::MAX_ELEMENT_DEPTH
         ),
     )?;
     *count += 1;
-    ensure(
+    ensure_lazy(
         *count <= MAX_ELEMENTS,
-        format!(
+        || format!(
             "A project holds at most {} elements.",
             crate::limits::MAX_ELEMENTS
         ),
@@ -935,9 +1029,7 @@ pub(crate) fn validate_element(
     Ok(())
 }
 
-/// One named element every copy shares. The master holds no position: its root sits at the
-/// origin and children keep rects relative to their parent.
-#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LinkedDefinition {
     pub id: Uuid,
@@ -1018,8 +1110,6 @@ pub(crate) fn collect_ids(elements: &[Element], ids: &mut BTreeSet<Uuid>) {
     }
 }
 
-/// A copy's concrete tree: its own id and position, the definition's content. Children get
-/// stable ids derived from the copy, so one path is the same layer in every copy.
 pub fn resolve_element(project: &Project, element: &Element) -> Element {
     match element.link.and_then(|id| project.linked.get(&id)) {
         Some(definition) => resolved_instance(element, definition),
@@ -1041,7 +1131,6 @@ pub(crate) fn resolve_nested_instances(project: &Project, elements: &mut [Elemen
     }
 }
 
-/// Concrete trees for every root layer of a boundary, for drawing, sending to the AI and export.
 pub fn resolve_elements(project: &Project, elements: &[Element]) -> Vec<Element> {
     elements
         .iter()
@@ -1049,16 +1138,23 @@ pub fn resolve_elements(project: &Project, elements: &[Element]) -> Vec<Element>
         .collect()
 }
 
-/// The elements a linked size really shows: linked-element resolution first, then that size's
-/// overrides. Pure, so drawing, hit-testing and the AI all read the same design.
 pub fn resolve_for_size(project: &Project, page: &Page, size_id: Uuid) -> Vec<Element> {
-    let mut elements = resolve_elements(project, &page.elements);
-    apply_size_overrides(&mut elements, size_id);
-    resolve_shared_styles(project, &mut elements);
+    let mut elements = page.elements.to_vec();
+    project_size(project, &mut elements, size_id);
     elements
 }
 
-/// Resolve tokens after size overrides so all outputs use the same values.
+fn project_size(project: &Project, elements: &mut [Element], size_id: Uuid) {
+    for element in elements {
+        if let Some(definition) = element.link.and_then(|id| project.linked.get(&id)) {
+            *element = resolved_instance(element, definition);
+        }
+        apply_size_override(element, size_id);
+        project.styles.resolve(&mut element.style);
+        project_size(project, &mut element.children, size_id);
+    }
+}
+
 pub fn resolve_shared_styles(project: &Project, elements: &mut [Element]) {
     for element in elements {
         project.styles.resolve(&mut element.style);
@@ -1068,29 +1164,31 @@ pub fn resolve_shared_styles(project: &Project, elements: &mut [Element]) {
 
 pub(crate) fn apply_size_overrides(elements: &mut [Element], size_id: Uuid) {
     for element in elements {
-        if let Some(over) = element.overrides.get(&size_id) {
-            if let Some(text) = &over.text {
-                element.text = text.clone();
-            }
-            if let Some(rect) = &over.rect {
-                element.rect = *rect;
-            }
-            if let Some(style) = &over.style {
-                element.style = style.clone();
-            }
-            if let Some(layout) = &over.layout {
-                element.layout = layout.clone();
-            }
-            if over.hidden {
-                element.visible = false;
-            }
-        }
+        apply_size_override(element, size_id);
         apply_size_overrides(&mut element.children, size_id);
     }
 }
 
-/// The concrete tree a copy defines, with the copy's own id, position, visibility and
-/// request history, and the definition's content, size and children.
+fn apply_size_override(element: &mut Element, size_id: Uuid) {
+    if let Some(over) = element.overrides.get(&size_id) {
+        if let Some(text) = &over.text {
+            element.text = text.clone();
+        }
+        if let Some(rect) = &over.rect {
+            element.rect = *rect;
+        }
+        if let Some(style) = &over.style {
+            element.style = style.clone();
+        }
+        if let Some(layout) = &over.layout {
+            element.layout = layout.clone();
+        }
+        if over.hidden {
+            element.visible = false;
+        }
+    }
+}
+
 pub(crate) fn resolved_instance(instance: &Element, definition: &LinkedDefinition) -> Element {
     let mut concrete = definition.master.clone();
     concrete.id = instance.id;
@@ -1099,10 +1197,8 @@ pub(crate) fn resolved_instance(instance: &Element, definition: &LinkedDefinitio
     concrete.visible = instance.visible;
     concrete.locked = instance.locked;
     concrete.meta = instance.meta.clone();
-    // The copy's own size overrides apply after resolution, exactly like a plain layer's.
     concrete.overrides = instance.overrides.clone();
     concrete.link = None;
-    // The copy keeps its own name; the shared definition names the linked group elsewhere.
     concrete.name = instance.name.clone();
     let mut path = Vec::new();
     assign_nested_ids(instance.id, &mut concrete, &mut path);
@@ -1119,20 +1215,10 @@ pub(crate) fn assign_nested_ids(root: Uuid, element: &mut Element, path: &mut Ve
     }
 }
 
-/// The id of a layer inside one copy, from its path in the definition.
 pub fn nested_element_id(root: Uuid, path: &[usize]) -> Uuid {
-    let hex = root.simple().to_string();
-    let tail = format!("{:08x}", nested_path_hash(path));
-    let body = format!("{}{tail}", &hex[..24]);
-    Uuid::parse_str(&format!(
-        "{}-{}-{}-{}-{}",
-        &body[0..8],
-        &body[8..12],
-        &body[12..16],
-        &body[16..20],
-        &body[20..32]
-    ))
-    .expect("a nested element identifier is a uuid")
+    let mut bytes = root.into_bytes();
+    bytes[12..].copy_from_slice(&nested_path_hash(path).to_be_bytes());
+    Uuid::from_bytes(bytes)
 }
 
 pub(crate) fn nested_path_hash(path: &[usize]) -> u32 {
@@ -1146,7 +1232,6 @@ pub(crate) fn nested_path_hash(path: &[usize]) -> u32 {
     value ^ 0xa5a5_a5a5
 }
 
-/// Where a layer lives when it is part of a linked element: the definition and its path there.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LinkLocation {
     pub definition: Uuid,
@@ -1155,7 +1240,6 @@ pub struct LinkLocation {
     pub path: Vec<usize>,
 }
 
-/// Finds a stored layer's definition, or the definition behind one of a copy's nested layers.
 pub fn link_location(project: &Project, id: Uuid) -> Option<LinkLocation> {
     for page in &project.pages {
         if let Some(element) = find_element(&page.elements, id) {
@@ -1174,7 +1258,6 @@ pub fn link_location(project: &Project, id: Uuid) -> Option<LinkLocation> {
     None
 }
 
-/// Finds the copy whose definition holds one of its nested layers, anywhere in a boundary.
 pub(crate) fn nested_link_location(
     project: &Project,
     elements: &[Element],
@@ -1215,7 +1298,6 @@ pub(crate) fn path_to_nested_id(master: &Element, root: Uuid, target: Uuid) -> O
     walk(master, root, target, &mut path).then_some(path)
 }
 
-/// Layers that differ only in content can be linked; a different kind or child layout cannot.
 pub(crate) fn same_element_structure(first: &Element, second: &Element) -> bool {
     first.kind.label() == second.kind.label()
         && first.children.len() == second.children.len()
@@ -1226,7 +1308,6 @@ pub(crate) fn same_element_structure(first: &Element, second: &Element) -> bool 
             .all(|(left, right)| same_element_structure(left, right))
 }
 
-/// The shared tree for a new definition: no position, no request history, no link of its own.
 pub(crate) fn definition_master(content: &Element) -> Element {
     let mut master = content.clone();
     master.id = Uuid::new_v4();
@@ -1285,8 +1366,7 @@ pub(crate) fn collect_nested_ids(
     }
 }
 
-/// A new copy of a linked element, placed by the caller.
-#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LinkedPasteInstance {
     pub id: Uuid,
@@ -1295,4 +1375,134 @@ pub struct LinkedPasteInstance {
     pub parent_id: Option<Uuid>,
     pub index: usize,
     pub rect: Rect,
+}
+
+#[cfg(test)]
+mod projection_tests {
+    use super::{Element, ElementKind, ElementOverride, LinkedDefinition, Project, Rect, Uuid};
+    use crate::{Appearance, CanvasTemplate, ColourStyle, empty_element};
+
+    fn baseline(project: &Project, size: Uuid) -> Vec<Element> {
+        let mut elements = super::resolve_elements(project, &project.pages[0].elements);
+        super::apply_size_overrides(&mut elements, size);
+        legacy_styles(project, &mut elements);
+        elements
+    }
+
+    fn legacy_styles(project: &Project, elements: &mut [Element]) {
+        for element in elements {
+            let style = &mut element.style;
+            let colour = |id| project.styles.colours.iter().find(|c| Some(c.id) == id).map(|c| c.value.clone());
+            if let Some(value) = colour(style.references.fill) {
+                style.fill = Some(value);
+            }
+            if let Some(value) = colour(style.references.stroke) {
+                style.stroke.color = Some(value);
+            }
+            if let Some(value) = colour(style.references.text_colour) {
+                style.text_style.color = value;
+            }
+            if let Some(text) = project.styles.text.iter().find(|t| Some(t.id) == style.references.text) {
+                style.text_style.font_family = text.font_family.clone();
+                style.text_style.size = text.size;
+                style.text_style.weight = text.weight;
+                style.text_style.line_height = text.line_height;
+                style.text_style.letter_spacing = text.letter_spacing;
+                style.text_style.italic = text.italic;
+            }
+            legacy_styles(project, &mut element.children);
+        }
+    }
+
+    fn fixture(count: usize, diverse: bool) -> Project {
+        let mut p = Project::untitled("Fused projection".into(), Appearance::Light, CanvasTemplate::Website).unwrap();
+        let mut fourth = p.pages[0].sizes[0].clone();
+        fourth.id = Uuid::from_u128(99);
+        p.pages[0].sizes.push(fourth);
+        let sizes = p.pages[0].sizes.iter().map(|s| s.id).collect::<Vec<_>>();
+        let color = Uuid::from_u128(505);
+        for i in 0..55 {
+            p.styles.colours.push(ColourStyle {id: Uuid::from_u128(730+i),name: format!("Other {i}"),value: "#112233".into()});
+        }
+        p.styles.colours.push(ColourStyle {id: color, name: "Fused palette".into(), value: "#312bb4".into()});
+        let font = Uuid::from_u128(506);
+        for i in 0..11 {
+            p.styles.text.push(crate::TextStyle{id: Uuid::from_u128(880+i),name:format!("Font {i}"),font_family:"Sans Serif".into(),size:26.,weight:400,line_height:1.2,letter_spacing:0.,italic:false});
+        }
+        p.styles.text.push(crate::TextStyle{id:font,name:"Fixture Font".into(),font_family:"Serif".into(),size:33.,weight:600,line_height:1.42,letter_spacing:0.4,italic:true});
+        let id = Uuid::from_u128(2);
+        let el = |i: usize| {
+            let mut e = empty_element(ElementKind::Box, Rect {x:(i%80) as f64*10.,y:((i/80)%50) as f64*12.,width:60.,height:40.});
+            e.id = Uuid::from_u128(10_000 + i as u128);
+            if diverse {
+                if i % 5 == 0 { e.style.references.fill = Some(color); }
+                if i % 13 == 0 { e.style.references.text = Some(font); }
+                if i%3==0 {
+                    let mut style=e.style.clone();
+                    style.fill=Some("#fa1244".into());
+                    if i%2==0 { style.references.fill=None; }
+                    e.overrides.insert(sizes[i%4], ElementOverride {
+                        text: Some(format!("override {i}")),
+                        rect: Some(Rect {x:55.,..e.rect}),
+                        style: Some(style),
+                        hidden: i%4==0,
+                        automatic:i%2==0,
+                        ..Default::default()
+                    });
+                }
+            }
+            e
+        };
+        let mut linked=el(4000);
+        linked.rect.x=0.;
+        linked.rect.y=0.;
+        linked.children.push(el(4001));
+        linked.children[0].children.push(el(4002));
+        p.linked.insert(id, LinkedDefinition{id,name:"Fixture link".into(),master:linked});
+        p.pages[0].elements=(0..count).map(|i| {
+            let mut root=el(i);
+            if diverse && i%11==0 {root.link=Some(id);}
+            else if diverse && i%7==0 {
+                let mut child=el(i+10_000);
+                let mut nested=el(i+20_000);
+                nested.link=Some(id);
+                child.children.push(nested);
+                root.children.push(child);
+            }
+            root
+        }).collect();
+        p
+    }
+
+    #[test]
+    fn nested_ids_preserve_existing_uuid_bytes() {
+        for root in [Uuid::nil(), Uuid::from_u128(0x12345678_aabb_4987_8abc_def012345678), Uuid::from_u128(u128::MAX)] {
+            let hex = root.simple().to_string();
+            for path in [&[][..], &[0][..], &[0, 3, 254][..], &[2, 0, 1, i32::MAX as usize][..]] {
+                let expected = Uuid::parse_str(&format!(
+                    "{}{:08x}",
+                    &hex[..24],
+                    super::nested_path_hash(path),
+                ))
+                .unwrap();
+                assert_eq!(super::nested_element_id(root, path), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn merged_size_projection_keeps_override_style_order_and_linked_ids() {
+        for diverse in [false,true] {
+            let project=fixture(80,diverse);
+            let original=project.pages[0].elements.to_vec();
+            let page=&project.pages[0];
+            for size in &page.sizes {
+                let expected=baseline(&project,size.id);
+                let actual=super::resolve_for_size(&project,page,size.id);
+                assert_eq!(actual,expected);
+                assert_eq!(serde_json::to_vec(&actual).unwrap(),serde_json::to_vec(&expected).unwrap());
+            }
+            assert_eq!(project.pages[0].elements.as_slice(),original.as_slice());
+        }
+    }
 }

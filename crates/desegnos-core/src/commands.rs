@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
-#[derive(ts_rs::TS, Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CanvasInsertion {
     pub page_id: Uuid,
@@ -24,8 +24,7 @@ pub struct CanvasInsertion {
     pub size_id: Option<Uuid>,
 }
 
-#[derive(ts_rs::TS, Debug, Clone, Deserialize, Serialize)]
-#[ts(optional_fields = nullable)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Command {
     AddColourStyle {
@@ -65,17 +64,41 @@ pub enum Command {
         background: String,
         included: bool,
     },
-    /// Change what a boundary ships as.
     SetPageOutput {
         page_id: Uuid,
         output: OutputType,
     },
-    /// Rebuild this size's automatic responsive overrides as one undoable edit.
+    SetPageCode {
+        page_id: Uuid,
+        code: crate::PageCode,
+    },
+    PatchPageCss {
+        page_id: Uuid,
+        selector_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        breakpoint_max_width: Option<u32>,
+        declarations: BTreeMap<String, Option<String>>,
+    },
+    InsertCodeElement {
+        page_id: Uuid,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_id: Option<String>,
+        element_id: String,
+        tag: String,
+        #[serde(default)]
+        text: String,
+        rect: Rect,
+    },
+    SetCodeLayoutMode {
+        page_id: Uuid,
+        selector_id: String,
+        mode: crate::CodeLayoutMode,
+        rect: Rect,
+    },
     AdaptSize {
         page_id: Uuid,
         size_id: Uuid,
     },
-    /// Change one linked size of a boundary: its name, dimensions or kind.
     UpdatePageSize {
         page_id: Uuid,
         size_id: Uuid,
@@ -87,26 +110,18 @@ pub enum Command {
         height: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         kind: Option<BoundaryKind>,
-        /// Neighbours a grown size pushes aside, in the same undo step.
         #[serde(default)]
-        #[ts(optional = nullable)]
         moves: Vec<CanvasPlacement>,
         #[serde(default)]
-        #[ts(optional = nullable)]
         reference: Vec<ReferencePlacement>,
     },
-    /// Add a page and place it on the project canvas in one step. `moves` carries the
-    /// boundaries the new one pushes aside, so drawing is a single undoable gesture.
     CreateBoundary {
         page: Page,
         #[serde(default)]
-        #[ts(optional = nullable)]
         after_page_id: Option<Uuid>,
         #[serde(default)]
-        #[ts(optional = nullable)]
         moves: Vec<CanvasPlacement>,
         #[serde(default)]
-        #[ts(optional = nullable)]
         reference: Vec<ReferencePlacement>,
     },
     AddCanvasPage {
@@ -114,45 +129,33 @@ pub enum Command {
         path: String,
         size: PageSize,
         #[serde(default)]
-        #[ts(optional = nullable)]
         moves: Vec<CanvasPlacement>,
-        /// Reference items the new boundary pushes aside, in the same undo step.
         #[serde(default)]
-        #[ts(optional = nullable)]
         reference: Vec<ReferencePlacement>,
     },
-    /// Add a linked size to a page, placed to the right of it, with the neighbours it pushes.
     AddPageSize {
         page_id: Uuid,
         size: PageSize,
         #[serde(default)]
-        #[ts(optional = nullable)]
         moves: Vec<CanvasPlacement>,
         #[serde(default)]
-        #[ts(optional = nullable)]
         reference: Vec<ReferencePlacement>,
     },
-    /// Remove a linked size. The base size cannot be removed.
     RemovePageSize {
         page_id: Uuid,
         size_id: Uuid,
     },
-    /// Move one or more boundaries in one step, e.g. a drag and the neighbours it pushes.
     SetCanvasLayout {
         placements: Vec<CanvasPlacement>,
-        /// Reference items the moved or drawn boundaries push aside, in the same undo step.
         #[serde(default)]
-        #[ts(optional = nullable)]
         reference: Vec<ReferencePlacement>,
     },
-    /// Save the current camera as a named view.
     AddNamedView {
         name: String,
         x: f64,
         y: f64,
         zoom: f64,
     },
-    /// Rename a view and/or move its camera in one undo step.
     UpdateNamedView {
         view_id: Uuid,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -169,11 +172,9 @@ pub enum Command {
     },
     AddReferenceItem {
         item: ReferenceItem,
-        /// Picture bytes for a dropped Image item; the command derives and stores its id.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         picture_data_uri: Option<String>,
     },
-    /// Move an item and/or change its content in one undo step.
     UpdateReferenceItem {
         item_id: Uuid,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -193,7 +194,6 @@ pub enum Command {
     AddPointer {
         pointer: Pointer,
     },
-    /// Change a comment, kind and/or either endpoint in one undo step.
     UpdatePointer {
         pointer_id: Uuid,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -208,50 +208,36 @@ pub enum Command {
     RemovePointers {
         ids: Vec<Uuid>,
     },
-    /// Set or clear the generated code a pointer is wired to. A new comment in the same command
-    /// keeps Keep code to one undo step; a missing wiring clears it so it is generated again.
     SetPointerWiring {
         pointer_id: Uuid,
         wiring: Option<PointerWiring>,
         comment: Option<String>,
     },
-    /// Resolve contradicting pointers from one source: keep this one, remove the others, and
-    /// optionally replace its comment (Merge, which also clears the wiring).
     ResolvePointerClash {
         keep: Uuid,
         drop: Vec<Uuid>,
         merged_comment: Option<String>,
     },
-    /// Record a completed export: the version, folder, boundaries and the code fingerprint of
-    /// every pointer it built. Also wires those pointers to the code it produced.
     RecordExport {
         record: ExportRecord,
     },
-    /// Keep a pointer's comment after its exported code changed: forget the recorded code so the
-    /// next export rebuilds it.
     ForgetExportPointer {
         pointer_id: Uuid,
     },
-    /// A layer dragged out of every boundary retains its editable tree in reference.
     ElementToReference {
         page_id: Uuid,
         element_id: Uuid,
         rect: Rect,
         #[serde(default)]
-        #[ts(optional = nullable)]
         size_id: Option<Uuid>,
     },
-    /// A note, link, colour or picture dragged into a boundary becomes a layer there.
     ReferenceToElement {
         item_id: Uuid,
         page_id: Uuid,
         rect: Rect,
         #[serde(default)]
-        #[ts(optional = nullable)]
         size_id: Option<Uuid>,
     },
-    /// Selected reference items travel with these requests as context, through the same
-    /// request attachments generation already sends.
     AttachReferenceContext {
         request_ids: Vec<Uuid>,
         item_ids: Vec<Uuid>,
@@ -264,15 +250,11 @@ pub enum Command {
         parent_id: Option<Uuid>,
         index: usize,
         elements: Vec<Element>,
-        /// Picture bytes for a placed image; the command stores them and sets the reference.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         picture_data_uri: Option<String>,
-        /// The size the geometry was drawn in; new layers are visible in every linked size.
-        /// Narrower sizes receive fitting geometry overrides. Omitted uses the base size.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         size_id: Option<Uuid>,
     },
-    /// Paste a tree and its embedded pictures atomically, including between projects.
     PasteElements {
         page_id: Uuid,
         parent_id: Option<Uuid>,
@@ -281,7 +263,6 @@ pub enum Command {
         pictures: BTreeMap<Uuid,String>,
         size_id: Option<Uuid>,
     },
-    /// Paste mixed canvas content and pictures in one validated, undoable edit.
     PasteCanvas {
         insertions: Vec<CanvasInsertion>,
         reference: Vec<crate::ReferenceItem>,
@@ -292,8 +273,6 @@ pub enum Command {
         elements: Vec<(Uuid, Vec<ElementPatch>)>,
         reference: Vec<(Uuid, Rect)>,
     },
-    /// Add a rendered website as boundaries, reference notes, behaviour pointers and pictures
-    /// in one undo step. The native importer has already turned pictures into data URIs.
     ImportWebsite {
         pages: Vec<Page>,
         reference: Vec<ReferenceItem>,
@@ -304,22 +283,17 @@ pub enum Command {
         page_id: Uuid,
         patches: Vec<ElementPatch>,
     },
-    /// Join 2 or more selected layers under one new linked definition. `source_id` is the
-    /// copy whose content wins; every selected layer becomes an instance of it.
     LinkElements {
         ids: Vec<Uuid>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         source_id: Option<Uuid>,
     },
-    /// Detach selected instances into plain layers with their current resolved content.
     UnlinkElements {
         ids: Vec<Uuid>,
     },
-    /// Forget a linked definition that no copy uses.
     RemoveLinkedDefinition {
         id: Uuid,
     },
-    /// Paste new copies of a linked element, making the source linked when it is not.
     PasteLinkedInstances {
         items: Vec<LinkedPasteInstance>,
     },
@@ -339,29 +313,20 @@ pub enum Command {
         page_id: Uuid,
         ids: Vec<Uuid>,
     },
-    /// One Delete gesture across every selected kind: layers, reference items, pointers,
-    /// requests, boundaries, linked sizes and linked definitions, in one undo step.
     DeleteItems {
         #[serde(default)]
-        #[ts(optional = nullable)]
         elements: Vec<(Uuid, Uuid)>,
         #[serde(default)]
-        #[ts(optional = nullable)]
         reference_ids: Vec<Uuid>,
         #[serde(default)]
-        #[ts(optional = nullable)]
         pointer_ids: Vec<Uuid>,
         #[serde(default)]
-        #[ts(optional = nullable)]
         request_ids: Vec<Uuid>,
         #[serde(default)]
-        #[ts(optional = nullable)]
         page_ids: Vec<Uuid>,
         #[serde(default)]
-        #[ts(optional = nullable)]
         size_ids: Vec<(Uuid, Uuid)>,
         #[serde(default)]
-        #[ts(optional = nullable)]
         linked_ids: Vec<Uuid>,
     },
     GroupElements {
@@ -372,12 +337,9 @@ pub enum Command {
         page_id: Uuid,
         id: Uuid,
     },
-    /// Queue a request on its targets. Adding, editing and removing a request are each one
-    /// undo step.
     AddRequest {
         request: PendingRequest,
     },
-    /// Replace a request's text, attachments, targets or area.
     UpdateRequest {
         request: PendingRequest,
     },
@@ -414,6 +376,7 @@ pub enum Command {
 pub(crate) enum HistoryBurst {
     Edit(String),
     Nudge(String),
+    Property(String),
     FirstText(Uuid),
 }
 
@@ -421,6 +384,7 @@ impl HistoryBurst {
     pub(crate) fn pause(&self) -> Option<std::time::Duration> {
         match self {
             Self::Nudge(_) => Some(std::time::Duration::from_millis(500)),
+            Self::Property(_) => Some(std::time::Duration::from_millis(1500)),
             Self::Edit(_) => Some(std::time::Duration::from_secs(5)),
             Self::FirstText(_) => None,
         }
@@ -428,6 +392,121 @@ impl HistoryBurst {
     pub(crate) fn survives_focus_change(&self) -> bool {
         matches!(self, Self::FirstText(_))
     }
+}
+
+fn find_element<'a>(elements: &'a [Element], id: Uuid) -> Option<&'a Element> {
+    for element in elements {
+        if element.id == id {
+            return Some(element);
+        }
+        if let Some(found) = find_element(&element.children, id) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn diff_json_keys(
+    prefix: &str,
+    before: &serde_json::Value,
+    after: &serde_json::Value,
+    out: &mut Vec<String>,
+) {
+    match (before, after) {
+        (serde_json::Value::Object(a), serde_json::Value::Object(b)) => {
+            let mut keys: Vec<&String> = a.keys().chain(b.keys()).collect();
+            keys.sort();
+            keys.dedup();
+            for key in keys {
+                let next_prefix = if prefix.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{prefix}.{key}")
+                };
+                match (a.get(key), b.get(key)) {
+                    (Some(av), Some(bv)) if av != bv => {
+                        diff_json_keys(&next_prefix, av, bv, out);
+                    }
+                    (None, Some(_)) | (Some(_), None) => out.push(next_prefix),
+                    _ => {}
+                }
+            }
+        }
+        _ if before != after => out.push(prefix.to_owned()),
+        _ => {}
+    }
+}
+
+fn property_burst_key(page_id: Uuid, patches: &[ElementPatch], project: &Project) -> Option<String> {
+    if patches.is_empty() {
+        return None;
+    }
+    let page = project.page(page_id).ok();
+    let mut parts = Vec::with_capacity(patches.len());
+    for patch in patches {
+        if patch.text.is_some()
+            || patch.image.is_some()
+            || patch.url.is_some()
+            || patch.visible.is_some()
+            || patch.locked.is_some()
+            || patch.name.is_some()
+        {
+            return None;
+        }
+        let existing = page.and_then(|p| find_element(&p.elements, patch.id));
+        let mut fields = Vec::new();
+        if let Some(next_rect) = patch.rect {
+            if let Some(prev) = existing.map(|e| e.rect) {
+                if (next_rect.x - prev.x).abs() > 1e-6 {
+                    fields.push("rx".to_owned());
+                }
+                if (next_rect.y - prev.y).abs() > 1e-6 {
+                    fields.push("ry".to_owned());
+                }
+                if (next_rect.width - prev.width).abs() > 1e-6 {
+                    fields.push("rw".to_owned());
+                }
+                if (next_rect.height - prev.height).abs() > 1e-6 {
+                    fields.push("rh".to_owned());
+                }
+            }
+            if fields.is_empty() {
+                fields.push("rect".to_owned());
+            }
+        }
+        if patch.rotation.is_some() {
+            fields.push("rot".to_owned());
+        }
+        if let Some(style) = &patch.style
+            && let Ok(after_val) = serde_json::to_value(style)
+        {
+            let before_val = existing
+                .and_then(|e| serde_json::to_value(&e.style).ok())
+                .unwrap_or(serde_json::Value::Object(Default::default()));
+            let mut changed = Vec::new();
+            diff_json_keys("s", &before_val, &after_val, &mut changed);
+            if changed.is_empty() {
+                fields.push("s".to_owned());
+            } else {
+                fields.extend(changed);
+            }
+        }
+        if patch.layout.is_some() {
+            fields.push("layout".to_owned());
+        }
+        if fields.is_empty() {
+            return None;
+        }
+        parts.push(format!(
+            "{}:{:?}:{}:{}",
+            patch.id,
+            patch.size_id,
+            patch.all_sizes,
+            fields.join("+")
+        ));
+    }
+    parts.sort();
+    Some(format!("prop:{page_id}:{}", parts.join(",")))
 }
 
 pub(crate) struct CommandHistory {
@@ -458,7 +537,6 @@ impl Command {
                 targets.sort();
                 Some(HistoryBurst::Nudge(targets.join(",")))
             }
-            // Only the text of a request changed (its targets and attachments stayed put).
             Command::UpdateRequest { request } => project
                 .requests
                 .iter()
@@ -471,10 +549,25 @@ impl Command {
             Command::UpdatePage { page_id, .. } => {
                 Some(HistoryBurst::Edit(format!("page:{page_id}")))
             }
+            Command::SetPageCode { page_id, .. } => {
+                Some(HistoryBurst::Edit(format!("page-code:{page_id}")))
+            }
+            Command::PatchPageCss {
+                page_id,
+                selector_id,
+                breakpoint_max_width,
+                declarations,
+            } => {
+                let mut keys: Vec<_> = declarations.keys().cloned().collect();
+                keys.sort();
+                Some(HistoryBurst::Property(format!(
+                    "css:{page_id}:{selector_id}:{breakpoint_max_width:?}:{}",
+                    keys.join("+")
+                )))
+            }
             Command::UpdatePageSize {
                 page_id, size_id, ..
             } => Some(HistoryBurst::Edit(format!("size:{page_id}:{size_id}"))),
-            // Only the comment changed; endpoints stayed put.
             Command::UpdatePointer {
                 pointer_id,
                 from: None,
@@ -483,7 +576,6 @@ impl Command {
             } => Some(HistoryBurst::Edit(format!("pointer-comment:{pointer_id}"))),
             Command::RenameProject { .. } => Some(HistoryBurst::Edit("project-name".into())),
             Command::SetGridSettings { .. } => Some(HistoryBurst::Edit("grid".into())),
-            // Placing a layer and typing its first text is one step, however long the typing.
             Command::InsertElements { elements, .. } if elements.len() == 1 => {
                 Some(HistoryBurst::FirstText(elements[0].id))
             }
@@ -491,6 +583,9 @@ impl Command {
                 if patches.len() == 1 && patches[0].text.is_some() =>
             {
                 Some(HistoryBurst::FirstText(patches[0].id))
+            }
+            Command::UpdateElements { page_id, patches } => {
+                property_burst_key(*page_id, patches, project).map(HistoryBurst::Property)
             }
             _ => None,
         }
@@ -506,6 +601,10 @@ impl Command {
             Self::SetGridSettings { .. } => "Changed the grid",
             Self::SetGenerationMode { .. } => "Changed the AI style",
             Self::UpdatePage { .. } => "Changed a boundary",
+            Self::SetPageCode { .. } => "Edited page code",
+            Self::PatchPageCss { .. } => "Styled element",
+            Self::InsertCodeElement { .. } => "Added element",
+            Self::SetCodeLayoutMode { .. } => "Changed layout mode",
             Self::SetPageOutput { .. } => "Changed a boundary's output",
             Self::AdaptSize { .. } => "Adapted layout",
             Self::UpdatePageSize { .. } => "Changed a size",
@@ -576,40 +675,20 @@ impl Project {
         next.revision = crate::session::next_revision(next.revision)?;
         match command {
             Command::AddColourStyle { style } => {
-                ensure(
-                    !next.styles.colours.iter().any(|s| s.id == style.id),
-                    "This style already exists.",
-                )?;
-                next.styles.colours.push(style);
+                add_style(&mut next.styles.colours, style, |s| s.id)?
             }
             Command::UpdateColourStyle { style } => {
-                let id = style.id;
-                *next
-                    .styles
-                    .colours
-                    .iter_mut()
-                    .find(|s| s.id == id)
-                    .ok_or_else(|| missing("style"))? = style;
+                replace_style(&mut next.styles.colours, style, |s| s.id)?
             }
             Command::RemoveColourStyle { id } => {
                 next.detach_style(id, false)?;
                 next.styles.colours.retain(|s| s.id != id);
             }
             Command::AddTextStyle { style } => {
-                ensure(
-                    !next.styles.text.iter().any(|s| s.id == style.id),
-                    "This style already exists.",
-                )?;
-                next.styles.text.push(style);
+                add_style(&mut next.styles.text, style, |s| s.id)?
             }
             Command::UpdateTextStyle { style } => {
-                let id = style.id;
-                *next
-                    .styles
-                    .text
-                    .iter_mut()
-                    .find(|s| s.id == id)
-                    .ok_or_else(|| missing("style"))? = style;
+                replace_style(&mut next.styles.text, style, |s| s.id)?
             }
             Command::RemoveTextStyle { id } => {
                 next.detach_style(id, true)?;
@@ -635,6 +714,60 @@ impl Project {
                 )?;
                 p.background = normalized_swatch(&background);
                 p.included = included;
+            }
+            Command::SetPageCode { page_id, code } => {
+                next.page_mut(page_id)?.code = Some(code);
+            }
+            Command::PatchPageCss {
+                page_id,
+                selector_id,
+                breakpoint_max_width,
+                declarations,
+            } => {
+                let page = next.page_mut(page_id)?;
+                let code = page.code.get_or_insert_with(crate::PageCode::default);
+                code.css = crate::page_code::patch_managed_css(
+                    &code.css,
+                    &selector_id,
+                    breakpoint_max_width,
+                    &declarations,
+                );
+            }
+            Command::InsertCodeElement {
+                page_id,
+                parent_id,
+                element_id,
+                tag,
+                text,
+                rect,
+            } => {
+                let page = next.page_mut(page_id)?;
+                let output = page.output;
+                let code = page.code.get_or_insert_with(|| crate::PageCode {
+                    html: "<!doctype html><html><body><main></main></body></html>\n".into(),
+                    css: String::new(),
+                    js: String::new(),
+                });
+                crate::code_index::insert_code_element(
+                    code,
+                    output,
+                    parent_id.as_deref(),
+                    &element_id,
+                    &tag,
+                    &text,
+                    rect,
+                )?;
+            }
+            Command::SetCodeLayoutMode {
+                page_id,
+                selector_id,
+                mode,
+                rect,
+            } => {
+                let page = next.page_mut(page_id)?;
+                let code = page.code.get_or_insert_with(crate::PageCode::default);
+                let patch = crate::code_index::layout_mode_switch_patch(mode, rect);
+                code.css = crate::page_code::patch_managed_css(&code.css, &selector_id, None, &patch);
             }
             Command::SetPageOutput { page_id, output } => {
                 next.page_mut(page_id)?.output = output;
@@ -672,10 +805,7 @@ impl Project {
                     p.viewport().validate().is_ok(),
                     "The base size must stay a valid viewport.",
                 )?;
-                for placement in moves {
-                    placement.place(&mut next.pages)?;
-                }
-                next.place_reference(reference)?;
+                next.place_canvas(moves, reference)?;
             }
             Command::CreateBoundary {
                 page,
@@ -700,10 +830,7 @@ impl Project {
                     next.home_page_id = page.id;
                 }
                 next.pages.insert(index, page);
-                for placement in moves {
-                    placement.place(&mut next.pages)?;
-                }
-                next.place_reference(reference)?;
+                next.place_canvas(moves, reference)?;
             }
             Command::AddCanvasPage {
                 name,
@@ -712,13 +839,7 @@ impl Project {
                 moves,
                 reference,
             } => {
-                ensure(
-                    !next
-                        .pages
-                        .iter()
-                        .any(|page| page.sizes.iter().any(|item| item.id == size.id)),
-                    "This size already exists.",
-                )?;
+                next.ensure_new_size(size.id)?;
                 let page_id = Uuid::new_v4();
                 if next.pages.is_empty() {
                     next.home_page_id = page_id;
@@ -735,12 +856,10 @@ impl Project {
                     output: OutputType::default(),
                     sizes: vec![size],
                     background: crate::limits::DEFAULT_PAGE_BACKGROUND.into(),
-                    elements: vec![],
+                    elements: vec![].into(),
+                    code: None,
                 });
-                for placement in moves {
-                    placement.place(&mut next.pages)?;
-                }
-                next.place_reference(reference)?;
+                next.place_canvas(moves, reference)?;
             }
             Command::AddPageSize {
                 page_id,
@@ -748,20 +867,11 @@ impl Project {
                 moves,
                 reference,
             } => {
-                ensure(
-                    !next
-                        .pages
-                        .iter()
-                        .any(|page| page.sizes.iter().any(|item| item.id == size.id)),
-                    "This size already exists.",
-                )?;
+                next.ensure_new_size(size.id)?;
                 let page = next.page_mut(page_id)?;
                 size.validate()?;
                 page.sizes.push(size);
-                for placement in moves {
-                    placement.place(&mut next.pages)?;
-                }
-                next.place_reference(reference)?;
+                next.place_canvas(moves, reference)?;
             }
             Command::RemovePageSize { page_id, size_id } => {
                 next.remove_page_size(page_id, size_id)?;
@@ -770,12 +880,7 @@ impl Project {
             Command::SetCanvasLayout {
                 placements,
                 reference,
-            } => {
-                for placement in placements {
-                    placement.place(&mut next.pages)?;
-                }
-                next.place_reference(reference)?;
-            }
+            } => next.place_canvas(placements, reference)?,
             Command::AddNamedView { name, x, y, zoom } => {
                 ensure(
                     next.views.len() < MAX_NAMED_VIEWS,
@@ -984,7 +1089,6 @@ impl Project {
                     if first && index == 0 {
                         next.home_page_id = page.id;
                     }
-                    // Imported layers are new layers too: number the ones without a name.
                     let mut used = crate::element_edit::used_default_names(&next);
                     crate::element_edit::assign_default_names(&mut page.elements, &mut used);
                     next.pages.push(page);
@@ -1062,8 +1166,6 @@ impl Project {
                 size_ids,
                 linked_ids,
             } => {
-                // Explicitly selected requests go first, so removing their targets in the same
-                // gesture cannot prune them out from under the request check.
                 for id in request_ids {
                     exists(
                         next.requests.iter().any(|request| request.id == id),
@@ -1144,11 +1246,7 @@ impl Project {
                 }
             }
             Command::RemoveDecision { decision_id } => {
-                exists(
-                    next.decisions.iter().any(|d| d.id == decision_id),
-                    "decision",
-                )?;
-                next.decisions.retain(|d| d.id != decision_id);
+                remove_record(&mut next.decisions, decision_id, |d| d.id, "decision")?
             }
             Command::AddException {
                 rule,
@@ -1162,14 +1260,10 @@ impl Project {
                 accepted_at_revision: next.revision,
             }),
             Command::RemoveException { exception_id } => {
-                exists(
-                    next.exceptions.iter().any(|e| e.id == exception_id),
-                    "exception",
-                )?;
-                next.exceptions.retain(|e| e.id != exception_id);
+                remove_record(&mut next.exceptions, exception_id, |e| e.id, "exception")?
             }
         }
-        next.prune_picture_store()?;
+        next.prune_unreferenced_pictures();
         next.validate()?;
         if crate::text_layout::sync_fit_rects(&mut next) {
             next.validate()?;
@@ -1188,7 +1282,52 @@ fn exists(found: bool, what: &str) -> Result<()> {
     if found { Ok(()) } else { Err(missing(what)) }
 }
 
+fn remove_record<T>(items: &mut Vec<T>, id: Uuid, key: fn(&T) -> Uuid, what: &str) -> Result<()> {
+    exists(items.iter().any(|item| key(item) == id), what)?;
+    items.retain(|item| key(item) != id);
+    Ok(())
+}
+
+fn add_style<T>(styles: &mut Vec<T>, style: T, id: fn(&T) -> Uuid) -> Result<()> {
+    let style_id = id(&style);
+    ensure(
+        !styles.iter().any(|existing| id(existing) == style_id),
+        "This style already exists.",
+    )?;
+    styles.push(style);
+    Ok(())
+}
+
+fn replace_style<T>(styles: &mut Vec<T>, style: T, id: fn(&T) -> Uuid) -> Result<()> {
+    let style_id = id(&style);
+    *styles
+        .iter_mut()
+        .find(|existing| id(existing) == style_id)
+        .ok_or_else(|| missing("style"))? = style;
+    Ok(())
+}
+
 impl Project {
+    fn place_canvas(
+        &mut self,
+        placements: Vec<CanvasPlacement>,
+        reference: Vec<ReferencePlacement>,
+    ) -> Result<()> {
+        for placement in placements {
+            placement.place(&mut self.pages)?;
+        }
+        self.place_reference(reference)
+    }
+}
+
+impl Project {
+    fn ensure_new_size(&self, size_id: Uuid) -> Result<()> {
+        ensure(
+            self.pages.iter().all(|page| page.size(size_id).is_none()),
+            "This size already exists.",
+        )
+    }
+
     fn remove_page_size(&mut self, page_id: Uuid, size_id: Uuid) -> Result<()> {
         let page = self.page_mut(page_id)?;
         ensure(page.sizes.len() > 1, "A boundary keeps at least one size.")?;

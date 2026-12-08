@@ -8,15 +8,13 @@ use std::{
 
 const MAX_RECENT: usize = 10;
 
-#[derive(ts_rs::TS, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RecentProject {
     pub path: PathBuf,
     pub name: String,
-    /// Pinned projects are listed first and survive the ten-entry limit.
     #[serde(default)]
     pub pinned: bool,
-    /// When the project was last opened or first saved; older lists fall back to the file time.
     #[serde(default)]
     pub opened_at_ms: u64,
 }
@@ -65,7 +63,6 @@ pub fn read(directory: &Path) -> Result<Vec<RecentProject>, String> {
             entry
         })
         .collect();
-    // Pinned projects lead the list in every reader, not only after the next write.
     entries.sort_by_key(|entry| !entry.pinned);
     Ok(entries)
 }
@@ -74,7 +71,6 @@ pub fn remember(directory: &Path, path: &Path, name: &str) -> Result<(), String>
     remember_destination(directory, path, name, true)
 }
 
-/// A save keeps the last-opened time of an existing entry; it only refreshes the name.
 pub fn remember_saved(directory: &Path, path: &Path, name: &str) -> Result<(), String> {
     remember_destination(directory, path, name, false)
 }
@@ -119,7 +115,6 @@ fn remember_destination(
             opened_at_ms,
         },
     );
-    // Pinned entries stay at the top and are never evicted by newer unpinned ones.
     entries.sort_by_key(|entry| !entry.pinned);
     entries.truncate(MAX_RECENT);
     write(directory, &entries)
@@ -139,7 +134,6 @@ pub fn forget(directory: &Path, path: &Path) -> Result<Vec<RecentProject>, Strin
     let _lock = lock(directory)?;
     let mut entries = read(directory)?;
     let previous_len = entries.len();
-    // Match the stored path without accessing the project: it may have been moved or deleted.
     entries.retain(|entry| entry.path != path);
     if entries.len() != previous_len {
         write(directory, &entries)?;
@@ -163,7 +157,6 @@ pub fn set_pinned(
     Ok(entries)
 }
 
-#[tauri::command]
 pub fn forget_recent_project(
     state: tauri::State<'_, std::sync::Mutex<crate::workspace::Workspace>>,
     path: PathBuf,
@@ -174,7 +167,6 @@ pub fn forget_recent_project(
     })
 }
 
-#[tauri::command]
 pub fn set_recent_project_pin(
     state: tauri::State<'_, std::sync::Mutex<crate::workspace::Workspace>>,
     path: PathBuf,

@@ -1,12 +1,8 @@
-//! A small monospace code block: line numbers, syntax colouring and find come from the
-//! shared code-editor input.
 use super::*;
 
 type Commit = Rc<dyn Fn(&mut AppView, &str, &mut Context<AppView>)>;
 use gpui_component::input::{Input, InputEvent, InputState};
 
-/// The editor's highlighter tab for a project language; unknown languages read as JavaScript,
-/// exactly like the web editor's projection.
 pub(super) fn editor_language(language: &str) -> &'static str {
     let language = language.trim();
     if language.eq_ignore_ascii_case("css") {
@@ -75,6 +71,7 @@ impl AppView {
                     state: state.clone(),
                     initial: source.to_owned(),
                     commit,
+                    preview: None,
                     enter_commits: false,
                     rule: None,
                 },

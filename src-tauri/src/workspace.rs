@@ -3,7 +3,7 @@ use crate::native_files::{
 };
 use crate::project_history::ProjectHistoryView;
 use desegnos_core::{
-    Appearance, CanvasTemplate, Command, GenerationCandidate, Project, RequirementsSnapshot,
+    Appearance, CanvasTemplate, Command, GenerationCandidate, GeometryDelta, Project, RequirementsSnapshot,
     Session,
     limits::{AUTOSAVE_INTERVAL_MS, MAX_NAME_CHARS},
 };
@@ -27,7 +27,6 @@ pub(crate) type WorkspaceState<'a> = State<'a, Mutex<Workspace>>;
 
 const AUTOSAVE_INTERVAL: Duration = Duration::from_millis(AUTOSAVE_INTERVAL_MS);
 
-/// Open failures keep existing text errors and expose recovery choices without parsing prose.
 #[derive(Debug, Serialize)]
 #[serde(untagged)]
 pub enum ProjectOpenError {
@@ -76,8 +75,6 @@ fn lowest_unused_name(base: &str, names: impl IntoIterator<Item = String>) -> St
     name
 }
 
-/// Remembers which project file a session had open, so its autosave can be offered after a
-/// crash. The unsaved work itself lives inside the project database.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct SessionPointer {
@@ -86,7 +83,7 @@ struct SessionPointer {
     untitled: bool,
 }
 
-#[derive(ts_rs::TS, Clone, Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RecoveryInfo {
     project_id: Uuid,
@@ -101,14 +98,14 @@ struct RecoveryCandidate {
     modified: SystemTime,
 }
 
-#[derive(ts_rs::TS, Serialize)]
+#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkspaceView {
     can_generate_from_brief: bool,
+    #[serde(serialize_with = "crate::native_rpc::serialize_workspace_project")]
     project: Option<Project>,
     path: Option<String>,
     dirty: bool,
-    /// The project has no user-chosen file yet; it can still autosave for recovery.
     untitled: bool,
     can_undo: bool,
     can_redo: bool,
@@ -118,11 +115,36 @@ pub struct WorkspaceView {
     recovery_error: Option<String>,
     open_projects: Vec<OpenProjectSummary>,
     any_dirty: bool,
-    /// Pointer clashes and pending wiring, derived from the project on every published view.
     pointer_states: Vec<desegnos_core::PointerStateView>,
 }
 
-#[derive(ts_rs::TS, Debug, PartialEq, Eq, Serialize)]
+#[derive(Serialize)]
+#[serde(untagged)]
+pub enum GeometryEditView {
+    Compact {
+        #[serde(rename = "geometryDelta")]
+        delta: GeometryDelta,
+        metadata: WorkspaceView,
+    },
+    Full(WorkspaceView),
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RenameProjectView {
+    project_id: Uuid,
+    name: String,
+    previous_revision: u64,
+    revision: u64,
+    dirty: bool,
+    can_undo: bool,
+    can_redo: bool,
+    history: Option<HistoryView>,
+    open_projects: Vec<OpenProjectSummary>,
+    any_dirty: bool,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct HistoryView {
     session_id: Uuid,
@@ -133,8 +155,7 @@ struct HistoryView {
     entries: Vec<desegnos_core::HistoryEntry>,
 }
 
-#[derive(ts_rs::TS, Serialize)]
-#[ts(rename = "SaveOutcome")]
+#[derive(Serialize)]
 #[serde(tag = "status", rename_all = "camelCase")]
 pub enum SaveProjectOutcome {
     Saved { workspace: Box<WorkspaceView> },
@@ -142,7 +163,7 @@ pub enum SaveProjectOutcome {
     Conflict { conflict: SaveConflict },
 }
 
-#[derive(ts_rs::TS, Serialize)]
+#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SaveConflict {
     token: Uuid,
@@ -155,7 +176,7 @@ pub struct SaveConflict {
     details: SaveConflictDetails,
 }
 
-#[derive(ts_rs::TS, Serialize)]
+#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct SaveConflictDetails {
     expected: Option<crate::project_history::FileStamp>,
@@ -173,9 +194,7 @@ pub enum SaveConflictChoice {
 #[derive(Clone)]
 enum SaveDestination {
     Current,
-    /// A project file that does not exist yet.
     New(PathBuf),
-    /// A project file that already exists: saving it may conflict.
     Existing(PathBuf),
 }
 
@@ -198,18 +217,22 @@ pub struct Workspace {
     active: Option<OpenProject>,
     recoveries: Vec<RecoveryCandidate>,
     recovery_error: Option<String>,
-    /// The last autosave failed, so edits since are not being kept for recovery.
     autosave_error: Option<String>,
     recent_error: Option<String>,
-    /// Other open projects, each with its own undo history, file and autosave.
     parked: Vec<OpenProject>,
     order: Vec<Uuid>,
 }
 
-/// All state owned by one open tab, active or parked.
+struct AutosaveMark {
+    at: Instant,
+    revision: u64,
+    data_version: i64,
+    total_changes: u64,
+}
+
 struct OpenProject {
     session: Session,
-    last_autosave: Option<Instant>,
+    last_autosave: Option<AutosaveMark>,
     prepared: Option<RequirementsSnapshot>,
     pending_save: Option<PendingSaveConflict>,
     file: Option<ProjectDatabase>,
@@ -224,15 +247,45 @@ impl OpenProject {
         self.untitled || Some(self.session.project().revision) != self.saved_revision
     }
 
-    /// A pending save conflict describes one destination and one project revision. Every
-    /// transition that could change either of those — a save attempt, a resolution, or a
-    /// wholesale swap of the tab's state — ends the choice here.
     fn invalidate_pending_save(&mut self) {
         self.pending_save = None;
     }
 }
 
-#[derive(ts_rs::TS, Serialize)]
+fn autosave_open(open: &mut OpenProject, now: i64) -> NativeResult<()> {
+    let Some(file) = open.file.as_ref() else {
+        return Ok(());
+    };
+    let revision = open.session.project().revision;
+    let before = file.change_token().ok();
+    if let Some((data_version, total_changes)) = before
+        && let Some(mark) = open.last_autosave.as_mut()
+        && mark.revision == revision
+        && mark.data_version == data_version
+        && mark.total_changes == total_changes
+    {
+        mark.at = Instant::now();
+        return Ok(());
+    }
+    file.autosave(open.session.project(), now).map_err(message)?;
+    let Some((data_version, _)) = before else {
+        open.last_autosave = None;
+        return Ok(());
+    };
+    let Ok((_, total_changes)) = file.change_token() else {
+        open.last_autosave = None;
+        return Ok(());
+    };
+    open.last_autosave = Some(AutosaveMark {
+        at: Instant::now(),
+        revision,
+        data_version,
+        total_changes,
+    });
+    Ok(())
+}
+
+#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OpenProjectSummary {
     id: Uuid,
@@ -242,7 +295,7 @@ pub struct OpenProjectSummary {
     pages: Vec<OpenPageSummary>,
 }
 
-#[derive(ts_rs::TS, Serialize)]
+#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OpenPageSummary {
     id: Uuid,
@@ -289,7 +342,6 @@ impl Workspace {
             .ok_or_else(|| "Create or open a project first.".into())
     }
 
-    /// The newest saved version, recorded with an export.
     pub(super) fn head_version(&mut self) -> NativeResult<i64> {
         self.file()
             .ok_or("Save this project before exporting it.")?
@@ -297,8 +349,6 @@ impl Workspace {
             .map_err(message)
     }
 
-    /// Record a completed export so clashes compare against it. It is metadata about the
-    /// design, not an edit, so it never adds an undo step.
     pub(super) fn record_behaviours(
         &mut self,
         record: desegnos_core::ExportRecord,
@@ -358,7 +408,6 @@ impl Workspace {
         Ok(self.view())
     }
 
-    /// Keep code: replace one pointer's comment with what its marked code now does.
     pub(super) fn rewrite_pointer_comment(
         &mut self,
         pointer_id: Uuid,
@@ -408,6 +457,19 @@ impl Workspace {
         })
     }
 
+    pub(super) fn commit_inline_edit(
+        &mut self,
+        project_id: Uuid,
+        revision: u64,
+        next: Project,
+        label: &str,
+    ) -> NativeResult<()> {
+        if self.project()?.id != project_id {
+            return Err("The active project changed before the inline edit finished.".into());
+        }
+        self.with_session(|session| session.commit_external_edit(revision, next, label))
+    }
+
     pub fn initialize(
         app: &AppHandle,
         directory: PathBuf,
@@ -417,8 +479,6 @@ impl Workspace {
             workspace.system_project_location =
                 crate::project_location::default_from_documents(&documents);
         }
-        // Otherwise keep from_directory's app-data Projects fallback. A localized
-        // or absent Documents directory must not prevent the editor from starting.
         Ok(workspace)
     }
 
@@ -490,14 +550,12 @@ impl Workspace {
         let _ = fs::remove_file(self.pointer_path(project_id));
     }
 
-    /// The unsaved work a crashed or closed session left in this project file.
     fn read_recovery(
         &self,
         project_id: Uuid,
     ) -> NativeResult<Option<(AutosaveProject, PathBuf, bool)>> {
         let pointer = self.read_pointer(project_id)?;
         if !pointer.project_path.exists() {
-            // The project moved or was deleted; its unsaved work went with it.
             self.remove_pointer(project_id);
             return Ok(None);
         }
@@ -570,8 +628,6 @@ impl Workspace {
                     });
                 }
                 Ok(None) => {
-                    // An untitled session that never edited has nothing to offer; its
-                    // recovery database would otherwise accumulate on every launch.
                     if self
                         .read_pointer(project_id)
                         .is_ok_and(|pointer| pointer.untitled)
@@ -598,6 +654,10 @@ impl Workspace {
     }
 
     pub(super) fn view(&self) -> WorkspaceView {
+        self.view_with_project(self.session().map(|s| s.project().clone()))
+    }
+
+    fn view_with_project(&self, project: Option<Project>) -> WorkspaceView {
         WorkspaceView {
             can_generate_from_brief: self.session().is_some_and(|session| {
                 let project = session.project();
@@ -615,7 +675,7 @@ impl Workspace {
                 .session()
                 .map(|session| session.project().pointer_states())
                 .unwrap_or_default(),
-            project: self.session().map(|s| s.project().clone()),
+            project,
             path: (!self.is_untitled())
                 .then_some(self.file())
                 .flatten()
@@ -624,17 +684,7 @@ impl Workspace {
             untitled: self.is_untitled(),
             can_undo: self.session().is_some_and(Session::can_undo),
             can_redo: self.session().is_some_and(Session::can_redo),
-            history: self.session().map(|session| {
-                let history = session.history();
-                HistoryView {
-                    session_id: history.session_id,
-                    start: history.start,
-                    position: history.position,
-                    end: history.end,
-                    version: history.version,
-                    entries: session.history_entries().to_vec(),
-                }
-            }),
+            history: self.history_view(),
             recovery: self
                 .recoveries
                 .first()
@@ -653,6 +703,37 @@ impl Workspace {
         }
     }
 
+    fn history_view(&self) -> Option<HistoryView> {
+        self.session().map(|session| {
+            let history = session.history();
+            HistoryView {
+                session_id: history.session_id,
+                start: history.start,
+                position: history.position,
+                end: history.end,
+                version: history.version,
+                entries: session.history_entries().to_vec(),
+            }
+        })
+    }
+
+    fn rename_view(&self, previous_revision: u64) -> RenameProjectView {
+        let session = self.session().expect("an active project");
+        let project = session.project();
+        RenameProjectView {
+            project_id: project.id,
+            name: project.name.clone(),
+            previous_revision,
+            revision: project.revision,
+            dirty: self.active_dirty(),
+            can_undo: session.can_undo(),
+            can_redo: session.can_redo(),
+            history: self.history_view(),
+            open_projects: self.open_projects(),
+            any_dirty: self.parked.iter().any(OpenProject::dirty) || self.active_dirty(),
+        }
+    }
+
     fn check_replace(&self, discard: bool) -> NativeResult<()> {
         if self.view().dirty && !discard {
             return Err(
@@ -666,16 +747,12 @@ impl Workspace {
         self.active.as_ref().is_some_and(OpenProject::dirty)
     }
 
-    /// End the active project's pending save conflict; see
-    /// [`OpenProject::invalidate_pending_save`].
     fn invalidate_pending_save(&mut self) {
         if let Some(open) = self.active.as_mut() {
             open.invalidate_pending_save();
         }
     }
 
-    /// "Discard and continue": the unsaved work is gone, so it is no longer offered for
-    /// recovery and no longer blocks opening the saved file.
     fn set_aside_recovery(&mut self) -> NativeResult<()> {
         let Some(id) = self.session().map(|session| session.project().id) else {
             return Ok(());
@@ -688,8 +765,6 @@ impl Workspace {
         Ok(())
     }
 
-    /// Close the active project and activate the next open one in tab order. The caller opens
-    /// a fresh untitled canvas when no project remains.
     fn close(&mut self) {
         let position = self.session().and_then(|session| {
             let id = session.project().id;
@@ -709,7 +784,6 @@ impl Workspace {
             self.remove_untitled_database(id);
             self.remove_pointer(id);
         }
-        // The tab that followed the closed one, or the one before it when it was last.
         let next = position
             .and_then(|index| {
                 self.order
@@ -728,8 +802,6 @@ impl Workspace {
         self.refresh_recoveries();
     }
 
-    /// Close one open project tab. Unsaved changes need an explicit discard; discarding drops
-    /// the autosave so the edits are no longer offered for recovery.
     fn close_tab(&mut self, project_id: Option<Uuid>, discard: bool) -> NativeResult<()> {
         self.switch_guard.ensure_switch_allowed()?;
         let Some(target) = project_id.or_else(|| self.session().map(|s| s.project().id)) else {
@@ -839,8 +911,6 @@ impl Workspace {
         Ok(())
     }
 
-    /// Open or create another project in a new tab group. If that fails, the previous
-    /// project becomes active again.
     fn open_tab<T, E: From<String>>(
         &mut self,
         open: impl FnOnce(&mut Self) -> Result<T, E>,
@@ -880,12 +950,10 @@ impl Workspace {
             discard_recovery,
             false,
         )?;
-        self.remember_recent();
+        self.remember_recent(false);
         Ok(())
     }
 
-    /// Opens a project file in its own tab. Choosing the active project's own file again reloads
-    /// it from disk with fresh history, unless it has unsaved edits, which are kept as they are.
     fn open_file_tab(&mut self, path: &std::path::Path, discard_recovery: bool) -> OpenResult<()> {
         self.switch_guard.ensure_switch_allowed()?;
         if path.is_dir()
@@ -918,7 +986,6 @@ impl Workspace {
         let (file, loaded) = if let Some(current) = self.file().filter(|file| {
             file.path() == path || path.canonicalize().ok().as_deref() == Some(file.path())
         }) {
-            // Reload through the handle this tab already holds.
             (None, current.load().map_err(message)?)
         } else {
             let file = ProjectDatabase::open(path).map_err(message)?;
@@ -928,23 +995,18 @@ impl Workspace {
         self.open_document(file, loaded, discard_recovery)
     }
 
-    fn remember_recent(&mut self) {
+    fn remember_recent(&mut self, saved: bool) {
         if let (Some(file), Some(session)) = (self.file(), self.session()) {
-            self.recent_error =
+            let result = if saved {
+                crate::recent::remember_saved(
+                    &self.directory,
+                    file.path(),
+                    &session.project().name,
+                )
+            } else {
                 crate::recent::remember(&self.directory, file.path(), &session.project().name)
-                    .err();
-        }
-    }
-
-    /// Saving renames a recent entry but does not count as opening it.
-    fn remember_recent_saved(&mut self) {
-        if let (Some(file), Some(session)) = (self.file(), self.session()) {
-            self.recent_error = crate::recent::remember_saved(
-                &self.directory,
-                file.path(),
-                &session.project().name,
-            )
-            .err();
+            };
+            self.recent_error = result.err();
         }
     }
 
@@ -969,13 +1031,13 @@ impl Workspace {
         let same_project = self
             .session()
             .is_some_and(|session| session.project().id == project.id);
-        let ownership = if same_project {
+        let mut discarded = false;
+        let mut ownership = if same_project {
             None
         } else {
             let ownership = self
                 .acquire_ownership(project.id)?
                 .ok_or("This project is already active in another Desegnos window.")?;
-            // A reload keeps the tab's own file handle, so look at that one too.
             let checked = file
                 .as_ref()
                 .or_else(|| self.file().filter(|_| same_project));
@@ -989,10 +1051,9 @@ impl Workspace {
                                 path: file.path().to_path_buf(),
                             });
                         }
-                        // Ownership stays held across dismissal and activation.
                         file.discard_autosave().map_err(message)?;
                         self.remove_pointer(project.id);
-                        self.refresh_recoveries();
+                        discarded = true;
                     }
                     Ok(_) => {}
                     Err(error) => {
@@ -1005,8 +1066,11 @@ impl Workspace {
             }
             Some(ownership)
         };
-        self.activate(project, file, saved_revision, ownership, untitled)
-            .map_err(Into::into)
+        let result = self.activate(project, file, saved_revision, &mut ownership, untitled);
+        if discarded && result.is_err() {
+            self.refresh_recoveries();
+        }
+        result.map_err(Into::into)
     }
 
     fn activate(
@@ -1014,7 +1078,7 @@ impl Workspace {
         project: Project,
         file: Option<ProjectDatabase>,
         saved_revision: Option<u64>,
-        ownership: Option<File>,
+        ownership: &mut Option<File>,
         untitled: bool,
     ) -> NativeResult<()> {
         self.switch_guard.ensure_switch_allowed()?;
@@ -1022,7 +1086,6 @@ impl Workspace {
         let id = session.project().id;
         let stamp = match file.as_ref() {
             Some(file) => Some(file.stamp().map_err(message)?),
-            // A reload keeps the handle and stamp the tab already holds.
             None => None,
         };
         if let Some(file) = file.as_ref() {
@@ -1040,13 +1103,14 @@ impl Workspace {
             session,
             file: file.or(previous_file),
             stamp: if has_file { stamp } else { previous_stamp },
-            ownership: ownership.or(previous_ownership),
+            ownership: ownership.take().or(previous_ownership),
             saved_revision,
             untitled,
             last_autosave: None,
             prepared: None,
             pending_save: None,
         });
+        self.autosave_error = None;
         self.refresh_recoveries();
         Ok(())
     }
@@ -1059,43 +1123,31 @@ impl Workspace {
         Ok(())
     }
 
-    /// Keep unsaved in-memory edits on the hidden autosave branch every few seconds.
     fn autosave_if_due(&mut self) {
-        if !self.active_dirty()
-            || self
-                .active
+        let Some(open) = self.active.as_mut() else {
+            return;
+        };
+        if !open.dirty()
+            || open
+                .last_autosave
                 .as_ref()
-                .and_then(|open| open.last_autosave)
-                .is_some_and(|at| at.elapsed() < AUTOSAVE_INTERVAL)
+                .is_some_and(|mark| mark.at.elapsed() < AUTOSAVE_INTERVAL)
         {
             return;
         }
-        let (Some(session), Some(file)) = (self.session(), self.file()) else {
-            return;
-        };
-        match file.autosave(
-            session.project(),
-            desegnos_storage::project_db::now_millis(),
-        ) {
-            Ok(()) => {
-                self.active.as_mut().expect("active project").last_autosave = Some(Instant::now());
-                self.autosave_error = None;
-            }
+        match autosave_open(open, desegnos_storage::project_db::now_millis()) {
+            Ok(()) => self.autosave_error = None,
             Err(error) => {
                 self.autosave_error = Some(format!("Could not keep unsaved work: {error}"));
             }
         }
     }
 
-    /// Flush every tab without throttling or saving to the user's saved branch.
-    pub(super) fn flush_recovery(&self) {
-        for open in self.active.iter().chain(&self.parked) {
+    pub(super) fn flush_recovery(&mut self) {
+        let now = desegnos_storage::project_db::now_millis();
+        for open in self.active.iter_mut().chain(self.parked.iter_mut()) {
             if open.dirty()
-                && let Some(file) = &open.file
-                && let Err(error) = file.autosave(
-                    open.session.project(),
-                    desegnos_storage::project_db::now_millis(),
-                )
+                && let Err(error) = autosave_open(open, now)
             {
                 eprintln!("Could not keep unsaved work: {error}");
             }
@@ -1162,46 +1214,17 @@ impl Workspace {
         }
         self.active.as_mut().expect("active project").saved_revision = Some(project.revision);
         self.active.as_mut().expect("active project").last_autosave = None;
-        self.remember_recent_saved();
+        self.remember_recent(true);
         Ok(())
     }
 
-    /// Write the project to its destination. A new path becomes the file this tab saves to.
     fn write_destination(
         &mut self,
         destination: SaveDestination,
         project: &Project,
         labels: &[String],
         label: Option<&str>,
-    ) -> NativeResult<()> {
-        let now = desegnos_storage::project_db::now_millis();
-        match destination {
-            SaveDestination::Current => {
-                let file = self.file().ok_or("Choose a project file first.")?;
-                let stamp = self.active.as_ref().and_then(|open| open.stamp.clone());
-                file.save_checked(project, stamp.as_ref(), labels, label, now)
-                    .map_err(|failure| failure.message)?;
-            }
-            SaveDestination::New(path) => {
-                let file = ProjectDatabase::create(&path, project, now).map_err(message)?;
-                self.active.as_mut().expect("active project").file = Some(file);
-            }
-            SaveDestination::Existing(path) => {
-                let file = ProjectDatabase::open(&path).map_err(message)?;
-                file.save(project, labels, label, now).map_err(message)?;
-                self.active.as_mut().expect("active project").file = Some(file);
-            }
-        }
-        self.finish_save(project)
-    }
-
-    /// The checked write used by the editor's Save: conflicts keep their established choices.
-    fn write_destination_checked(
-        &mut self,
-        destination: SaveDestination,
-        project: &Project,
-        labels: &[String],
-        label: Option<&str>,
+        checked: bool,
     ) -> std::result::Result<(), Box<SaveFailure>> {
         let now = desegnos_storage::project_db::now_millis();
         match destination {
@@ -1221,11 +1244,13 @@ impl Workspace {
                 let file = ProjectDatabase::open(&path).map_err(|error| {
                     SaveFailure::new(SaveFailureKind::Unreadable, error.to_string())
                 })?;
-                let saved = file.save_checked(project, None, labels, label, now);
-                if saved.is_ok() {
-                    self.active.as_mut().expect("active project").file = Some(file);
+                if checked {
+                    file.save_checked(project, None, labels, label, now)?;
+                } else {
+                    file.save(project, labels, label, now)
+                        .map_err(|error| SaveFailure::new(SaveFailureKind::Io, error.to_string()))?;
                 }
-                saved?;
+                self.active.as_mut().expect("active project").file = Some(file);
             }
         }
         self.finish_save(project)
@@ -1252,8 +1277,6 @@ impl Workspace {
         lowest_unused_name(base, names)
     }
 
-    /// Open an untitled canvas whose recovery database lives in the app data folder until the
-    /// user chooses a project file for it.
     fn create_untitled(
         &mut self,
         appearance: Appearance,
@@ -1276,7 +1299,6 @@ impl Workspace {
         })
     }
 
-    /// The first save gives the untitled project its real file; the recovery copy is removed.
     fn finish_untitled_save(&mut self, project: &Project) {
         if self.is_untitled() {
             self.active.as_mut().expect("active project").untitled = false;
@@ -1293,24 +1315,7 @@ impl Workspace {
         path: PathBuf,
         label: Option<String>,
     ) -> NativeResult<SaveProjectOutcome> {
-        self.check_snapshot(project)?;
-        self.invalidate_pending_save();
-        let labels = self.take_version_labels();
-        let destination = self.save_destination(Some(path))?;
-        match self.write_destination_checked(
-            destination.clone(),
-            project,
-            &labels,
-            label.as_deref(),
-        ) {
-            Ok(()) => {
-                self.finish_untitled_save(project);
-                Ok(SaveProjectOutcome::Saved {
-                    workspace: Box::new(self.view()),
-                })
-            }
-            Err(failure) => self.save_conflict(project, destination, *failure, true, labels, label),
-        }
+        self.save_snapshot_checked(project, Some(path), true, label)
     }
 
     fn save_snapshot(&mut self, project: &Project, path: Option<PathBuf>) -> NativeResult<()> {
@@ -1318,12 +1323,12 @@ impl Workspace {
         self.invalidate_pending_save();
         let labels = self.take_version_labels();
         let destination = self.save_destination(path)?;
-        self.write_destination(destination, project, &labels, None)?;
+        self.write_destination(destination, project, &labels, None, false)
+            .map_err(|failure| failure.message)?;
         self.finish_untitled_save(project);
         Ok(())
     }
 
-    /// Write a new project file holding only the current version.
     fn save_copy(&mut self, project: &Project, path: PathBuf) -> NativeResult<()> {
         self.check_snapshot(project)?;
         let path = if path.extension().is_none() {
@@ -1414,11 +1419,12 @@ impl Workspace {
         self.invalidate_pending_save();
         let labels = self.take_version_labels();
         let destination = self.save_destination(path)?;
-        match self.write_destination_checked(
+        match self.write_destination(
             destination.clone(),
             project,
             &labels,
             label.as_deref(),
+            true,
         ) {
             Ok(()) => {
                 self.finish_untitled_save(project);
@@ -1443,7 +1449,6 @@ impl Workspace {
         if current.id != pending.project_id || current.revision != pending.revision {
             return Err("The project changed while this save choice was open. Save again.".into());
         }
-        // Choosing replace or copy consumes the conflict, the same way cancelling ends it.
         self.active
             .as_mut()
             .expect("active project")
@@ -1461,7 +1466,6 @@ impl Workspace {
         {
             return Err("This save choice expired. Save again.".into());
         }
-        // Cancelling is a resolution: the choice ends like any other.
         self.invalidate_pending_save();
         Ok(())
     }
@@ -1571,19 +1575,17 @@ impl Workspace {
     }
 
     fn recover_inner(&mut self, project_id: Option<Uuid>) -> NativeResult<()> {
-        self.refresh_recoveries();
-        let project_id = project_id
-            .or_else(|| {
+        let project_id = match project_id {
+            Some(project_id) => project_id,
+            None => {
+                self.refresh_recoveries();
                 self.recoveries
                     .first()
                     .map(|candidate| candidate.info.project_id)
-            })
-            .ok_or("There are no unsaved changes to recover.")?;
-        if !self
-            .recoveries
-            .iter()
-            .any(|candidate| candidate.info.project_id == project_id)
-        {
+                    .ok_or("There are no unsaved changes to recover.")?
+            }
+        };
+        if !self.pointer_path(project_id).exists() {
             return Err(
                 "This recovery is no longer available. It may be active in another Desegnos window."
                     .into(),
@@ -1592,51 +1594,74 @@ impl Workspace {
         let ownership = self
             .acquire_ownership(project_id)?
             .ok_or("This project is already active in another Desegnos window.")?;
-        let (work, path, untitled) = self
-            .read_recovery(project_id)?
-            .ok_or("There are no unsaved changes to recover for this project.")?;
+        let (work, path, untitled) = match self.read_recovery(project_id) {
+            Ok(Some(recovery)) => recovery,
+            Ok(None) => {
+                drop(ownership);
+                self.refresh_recoveries();
+                let missing = if self
+                    .recoveries
+                    .iter()
+                    .any(|candidate| candidate.info.project_id == project_id)
+                {
+                    "There are no unsaved changes to recover for this project."
+                } else {
+                    "This recovery is no longer available. It may be active in another Desegnos window."
+                };
+                return Err(missing.into());
+            }
+            Err(error) => {
+                drop(ownership);
+                self.refresh_recoveries();
+                return Err(error);
+            }
+        };
         let file = ProjectDatabase::open(&path).map_err(message)?;
         let saved_revision = Some(file.load().map_err(message)?.project.revision);
         self.activate(
             work.project,
             Some(file),
             saved_revision,
-            Some(ownership),
+            &mut Some(ownership),
             untitled,
         )?;
         Ok(())
     }
 }
 
-#[tauri::command(async)]
-pub fn get_workspace(
+fn command_view(
     state: WorkspaceState<'_>,
+    change: impl FnOnce(&mut Workspace) -> NativeResult<()>,
 ) -> Result<WorkspaceView, crate::native_error::NativeFailure> {
     crate::native_error::NativeErrorKind::Command.run(|| -> NativeResult<WorkspaceView> {
         let mut state = state.locked();
-        state.refresh_recoveries();
+        change(&mut state)?;
         Ok(state.view())
     })
 }
 
-#[tauri::command]
+pub fn get_workspace(
+    state: WorkspaceState<'_>,
+) -> Result<WorkspaceView, crate::native_error::NativeFailure> {
+    command_view(state, |state| {
+        state.refresh_recoveries();
+        Ok(())
+    })
+}
+
 pub fn new_untitled_project(
     state: WorkspaceState<'_>,
     appearance: Option<Appearance>,
     template: Option<CanvasTemplate>,
 ) -> Result<WorkspaceView, crate::native_error::NativeFailure> {
-    crate::native_error::NativeErrorKind::Command.run(|| -> NativeResult<WorkspaceView> {
-        let mut state = state.locked();
+    command_view(state, |state| {
         state.create_untitled(
             appearance.unwrap_or(Appearance::Light),
             template.unwrap_or_default(),
-        )?;
-        Ok(state.view())
+        )
     })
 }
 
-/// The first save of an untitled project: name it and write the chosen `.desegnos` file.
-#[tauri::command]
 pub fn save_untitled_project(
     state: WorkspaceState<'_>,
     name: String,
@@ -1659,12 +1684,7 @@ pub fn save_untitled_project(
             if current.name != name {
                 let revision = current.revision;
                 state.with_session(|session| {
-                    session.execute(
-                        revision,
-                        Command::RenameProject {
-                            name: name.to_owned(),
-                        },
-                    )
+                    session.rename_project(revision, name.to_owned())
                 })?;
             }
             if let Some(session) = state.session_mut() {
@@ -1680,8 +1700,6 @@ pub fn save_untitled_project(
     )
 }
 
-/// Without a picked file, the first save goes to the default project folder under the
-/// project's name, numbered so it never replaces another project's file.
 fn free_project_path(directory: &Path, name: &str) -> NativeResult<PathBuf> {
     std::fs::create_dir_all(directory)
         .map_err(|error| format!("The project folder could not be created: {error}"))?;
@@ -1698,8 +1716,6 @@ fn free_project_path(directory: &Path, name: &str) -> NativeResult<PathBuf> {
         .ok_or_else(|| "Choose a location for this project.".into())
 }
 
-/// Pick the project file for an untitled project's first save.
-#[tauri::command]
 pub async fn pick_project_save_path(
     app: AppHandle,
     state: WorkspaceState<'_>,
@@ -1738,34 +1754,21 @@ pub async fn pick_project_save_path(
         .await
 }
 
-#[tauri::command]
 pub fn switch_project(
     state: WorkspaceState<'_>,
     project_id: Uuid,
 ) -> Result<WorkspaceView, crate::native_error::NativeFailure> {
-    crate::native_error::NativeErrorKind::Command.run(|| -> NativeResult<WorkspaceView> {
-        let mut state = state.locked();
-        state.switch_to(project_id)?;
-        Ok(state.view())
-    })
+    command_view(state, |state| state.switch_to(project_id))
 }
 
-#[tauri::command]
 pub fn close_project(
     state: WorkspaceState<'_>,
     project_id: Option<Uuid>,
     discard: bool,
 ) -> Result<WorkspaceView, crate::native_error::NativeFailure> {
-    crate::native_error::NativeErrorKind::Command.run(|| -> NativeResult<WorkspaceView> {
-        let mut state = state.locked();
-        state.close_tab(project_id, discard)?;
-        Ok(state.view())
-    })
+    command_view(state, |state| state.close_tab(project_id, discard))
 }
 
-/// Import context: merge the reviewed findings and logos of a completed analysis into the
-/// open project as one undoable change. Only a native analysis record is accepted.
-#[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub fn import_context(
     state: WorkspaceState<'_>,
@@ -1779,7 +1782,7 @@ pub fn import_context(
     identity_page_paths: Option<Vec<String>>,
     attach_matching_pages: Option<bool>,
 ) -> Result<WorkspaceView, crate::native_error::NativeFailure> {
-    crate::native_error::NativeErrorKind::Command.run(|| -> NativeResult<WorkspaceView> {
+    command_view(state, |state| {
         let mut context = identity.locked().reviewed_context_selected(
             identity_analysis_id,
             &identity_finding_indices,
@@ -1789,15 +1792,13 @@ pub fn import_context(
             identity_page_paths.as_deref(),
         )?;
         context.attach_matching_pages = attach_matching_pages.unwrap_or(true);
-        let mut state = state.locked();
         state.with_session(|session| session.import_context(revision, context))?;
         state.active.as_mut().expect("active project").prepared = None;
-        Ok(state.view())
+        Ok(())
     })
 }
 
 impl Workspace {
-    /// Save first, so switching alternatives never loses work on the current one.
     fn save_before_switch(&mut self) -> NativeResult<()> {
         if !self.active_dirty() {
             return Ok(());
@@ -1848,7 +1849,6 @@ impl Workspace {
         let file = self.file().ok_or("Create or open a project first.")?;
         let history = file.history().map_err(message)?;
         if history.branch == name {
-            // Leave the alternative before deleting it; switching saves first.
             self.switch_alternative(&history.primary_branch)?;
         }
         let file = self.file().ok_or("Create or open a project first.")?;
@@ -1857,7 +1857,6 @@ impl Workspace {
         Ok(())
     }
 
-    /// The saved version becomes the current state as one undo step.
     fn restore_version(&mut self, version: i64) -> NativeResult<()> {
         let file = self.file().ok_or("Create or open a project first.")?;
         let restored = file
@@ -1877,42 +1876,115 @@ impl Workspace {
     }
 }
 
-#[tauri::command(async)]
+pub fn rename_project(
+    state: WorkspaceState<'_>,
+    revision: u64,
+    name: String,
+) -> Result<RenameProjectView, crate::native_error::NativeFailure> {
+    crate::native_error::NativeErrorKind::Command.run(|| -> NativeResult<RenameProjectView> {
+        let mut state = state.locked();
+        let previous_revision = state.project()?.revision;
+        state.with_session(|session| session.rename_project(revision, name))?;
+        Ok(state.rename_view(previous_revision))
+    })
+}
+
 pub fn edit_project(
     state: WorkspaceState<'_>,
     revision: u64,
     command: Command,
 ) -> Result<WorkspaceView, crate::native_error::NativeFailure> {
-    crate::native_error::NativeErrorKind::Command.run(|| -> NativeResult<WorkspaceView> {
-        let mut state = state.locked();
-        state.with_session(|session| session.execute(revision, command))?;
-        Ok(state.view())
+    command_view(state, |state| {
+        state
+            .with_session(|session| session.execute(revision, command))
+            .map(|_| ())
     })
 }
 
-#[tauri::command(async)]
+pub fn edit_project_delta(
+    state: WorkspaceState<'_>,
+    project_id: Uuid,
+    revision: u64,
+    command: Command,
+) -> Result<GeometryEditView, crate::native_error::NativeFailure> {
+    crate::native_error::NativeErrorKind::Command.run(|| -> NativeResult<GeometryEditView> {
+        let mut state = state.locked();
+        let before = state.project()?;
+        if before.id != project_id || before.revision != revision {
+            return Err("The project changed before the geometry update could run.".into());
+        }
+        let page = command.geometry_page();
+        let delta = state.with_session(|session| {
+            session.execute_with_geometry_delta(revision, command, page)
+        })?;
+        Ok(match delta {
+            Some(delta) => GeometryEditView::Compact {
+                delta,
+                metadata: state.view_with_project(None),
+            },
+            None => GeometryEditView::Full(state.view()),
+        })
+    })
+}
+
+fn history_project(
+    state: WorkspaceState<'_>,
+    change: fn(&mut Session) -> desegnos_core::Result<()>,
+) -> Result<WorkspaceView, crate::native_error::NativeFailure> {
+    command_view(state, |state| state.with_session(change).map(|_| ()))
+}
+
 pub fn undo_project(
     state: WorkspaceState<'_>,
 ) -> Result<WorkspaceView, crate::native_error::NativeFailure> {
-    crate::native_error::NativeErrorKind::Command.run(|| -> NativeResult<WorkspaceView> {
-        let mut state = state.locked();
-        state.with_session(|session| session.undo())?;
-        Ok(state.view())
-    })
+    history_project(state, Session::undo)
 }
 
-#[tauri::command(async)]
 pub fn redo_project(
     state: WorkspaceState<'_>,
 ) -> Result<WorkspaceView, crate::native_error::NativeFailure> {
-    crate::native_error::NativeErrorKind::Command.run(|| -> NativeResult<WorkspaceView> {
+    history_project(state, Session::redo)
+}
+
+pub fn undo_project_delta(
+    state: WorkspaceState<'_>,
+    project_id: Uuid,
+    revision: u64,
+) -> Result<GeometryEditView, crate::native_error::NativeFailure> {
+    history_move_view(state, project_id, revision, Session::undo_with_geometry_delta)
+}
+
+pub fn redo_project_delta(
+    state: WorkspaceState<'_>,
+    project_id: Uuid,
+    revision: u64,
+) -> Result<GeometryEditView, crate::native_error::NativeFailure> {
+    history_move_view(state, project_id, revision, Session::redo_with_geometry_delta)
+}
+
+fn history_move_view(
+    state: WorkspaceState<'_>,
+    project_id: Uuid,
+    revision: u64,
+    change: fn(&mut Session) -> desegnos_core::Result<Option<GeometryDelta>>,
+) -> Result<GeometryEditView, crate::native_error::NativeFailure> {
+    crate::native_error::NativeErrorKind::Command.run(|| -> NativeResult<GeometryEditView> {
         let mut state = state.locked();
-        state.with_session(|session| session.redo())?;
-        Ok(state.view())
+        let before = state.project()?;
+        if before.id != project_id || before.revision != revision {
+            return Err("The project changed before the history step could run.".into());
+        }
+        let delta = state.with_session(change)?;
+        Ok(match delta {
+            Some(delta) => GeometryEditView::Compact {
+                delta,
+                metadata: state.view_with_project(None),
+            },
+            None => GeometryEditView::Full(state.view()),
+        })
     })
 }
 
-#[tauri::command(async)]
 pub fn end_history_step(
     state: WorkspaceState<'_>,
 ) -> Result<(), crate::native_error::NativeFailure> {
@@ -1925,7 +1997,6 @@ pub fn end_history_step(
     })
 }
 
-#[tauri::command]
 pub async fn open_project(
     app: AppHandle,
     state: WorkspaceState<'_>,
@@ -1987,8 +2058,6 @@ async fn choose_save_path(app: AppHandle, suggested: String) -> NativeResult<Opt
         .transpose()
 }
 
-/// New Save As / conflict copies get their own folder. Choosing an existing archive still
-/// runs the established conflict/Replace flow, including standalone destinations.
 fn copy_destination(path: Option<PathBuf>) -> NativeResult<Option<PathBuf>> {
     path.map(|path| {
         let path = if path.extension().is_none() {
@@ -2016,7 +2085,6 @@ fn copy_destination(path: Option<PathBuf>) -> NativeResult<Option<PathBuf>> {
     .transpose()
 }
 
-#[tauri::command]
 pub async fn save_project_checked(
     app: AppHandle,
     state: WorkspaceState<'_>,
@@ -2054,7 +2122,6 @@ pub async fn save_project_checked(
         .await
 }
 
-#[tauri::command]
 pub async fn resolve_save_conflict(
     app: AppHandle,
     state: WorkspaceState<'_>,
@@ -2097,38 +2164,27 @@ pub async fn resolve_save_conflict(
         .await
 }
 
-#[tauri::command]
 pub fn dismiss_recovery(
     state: WorkspaceState<'_>,
     project_id: Uuid,
 ) -> Result<WorkspaceView, crate::native_error::NativeFailure> {
-    crate::native_error::NativeErrorKind::Command.run(|| -> NativeResult<WorkspaceView> {
-        let mut state = state.locked();
-        state.dismiss_recovery(project_id)?;
-        Ok(state.view())
-    })
+    command_view(state, |state| state.dismiss_recovery(project_id))
 }
 
-#[tauri::command]
 pub fn recover_project(
     state: WorkspaceState<'_>,
     project_id: Option<Uuid>,
 ) -> Result<WorkspaceView, crate::native_error::NativeFailure> {
-    crate::native_error::NativeErrorKind::Command.run(|| -> NativeResult<WorkspaceView> {
-        let mut state = state.locked();
-        state.recover(project_id)?;
-        Ok(state.view())
-    })
+    command_view(state, |state| state.recover(project_id))
 }
 
-#[derive(ts_rs::TS, Serialize)]
+#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RecentProjectsView {
     projects: Vec<crate::recent::RecentProject>,
     error: Option<String>,
 }
 
-#[tauri::command]
 pub fn get_recent_projects(
     state: WorkspaceState<'_>,
 ) -> Result<RecentProjectsView, crate::native_error::NativeFailure> {
@@ -2168,7 +2224,6 @@ impl From<String> for RecentProjectOpenError {
     }
 }
 
-#[tauri::command(async)]
 pub fn open_recent_project(
     state: WorkspaceState<'_>,
     path: PathBuf,
@@ -2215,18 +2270,19 @@ fn open_recent(
     Ok(state.view())
 }
 
-/// Write unsaved in-memory edits to the hidden autosave branch, at most every few seconds.
-#[tauri::command(async)]
 pub fn autosave_project(
     state: WorkspaceState<'_>,
-) -> Result<(), crate::native_error::NativeFailure> {
-    crate::native_error::NativeErrorKind::SaveLocation.run(|| -> NativeResult<()> {
-        state.locked().autosave_if_due();
-        Ok(())
+) -> Result<Option<String>, crate::native_error::NativeFailure> {
+    crate::native_error::NativeErrorKind::SaveLocation.run(|| -> NativeResult<Option<String>> {
+        let mut state = state.locked();
+        state.autosave_if_due();
+        Ok(state
+            .autosave_error
+            .clone()
+            .or_else(|| state.recovery_error.clone()))
     })
 }
 
-#[tauri::command(async)]
 pub fn get_project_history(
     state: WorkspaceState<'_>,
 ) -> Result<Option<ProjectHistoryView>, crate::native_error::NativeFailure> {
@@ -2244,71 +2300,46 @@ pub fn get_project_history(
     )
 }
 
-/// Restore a saved version. History is never rewritten: the restore is a new version, and it
-/// becomes the current state as one undo step.
-#[tauri::command(async)]
 pub fn restore_version(
     state: WorkspaceState<'_>,
     version: i64,
 ) -> Result<WorkspaceView, crate::native_error::NativeFailure> {
-    crate::native_error::NativeErrorKind::Command.run(|| -> NativeResult<WorkspaceView> {
-        let mut state = state.locked();
+    command_view(state, |state| {
         state.restore_version(version)?;
         state.autosave_if_due();
-        Ok(state.view())
+        Ok(())
     })
 }
 
-#[tauri::command(async)]
 pub fn switch_alternative(
     state: WorkspaceState<'_>,
     branch: String,
 ) -> Result<WorkspaceView, crate::native_error::NativeFailure> {
-    crate::native_error::NativeErrorKind::Command.run(|| -> NativeResult<WorkspaceView> {
-        let mut state = state.locked();
-        state.switch_alternative(&branch)?;
-        Ok(state.view())
-    })
+    command_view(state, |state| state.switch_alternative(&branch))
 }
 
-#[tauri::command(async)]
 pub fn create_alternative(
     state: WorkspaceState<'_>,
     name: String,
 ) -> Result<WorkspaceView, crate::native_error::NativeFailure> {
-    crate::native_error::NativeErrorKind::Command.run(|| -> NativeResult<WorkspaceView> {
-        let mut state = state.locked();
-        state.create_alternative(&name)?;
-        Ok(state.view())
-    })
+    command_view(state, |state| state.create_alternative(&name))
 }
 
-#[tauri::command(async)]
 pub fn rename_alternative(
     state: WorkspaceState<'_>,
     from: String,
     to: String,
 ) -> Result<WorkspaceView, crate::native_error::NativeFailure> {
-    crate::native_error::NativeErrorKind::Command.run(|| -> NativeResult<WorkspaceView> {
-        let mut state = state.locked();
-        state.rename_alternative(&from, &to)?;
-        Ok(state.view())
-    })
+    command_view(state, |state| state.rename_alternative(&from, &to))
 }
 
-#[tauri::command(async)]
 pub fn delete_alternative(
     state: WorkspaceState<'_>,
     name: String,
 ) -> Result<WorkspaceView, crate::native_error::NativeFailure> {
-    crate::native_error::NativeErrorKind::Command.run(|| -> NativeResult<WorkspaceView> {
-        let mut state = state.locked();
-        state.delete_alternative(&name)?;
-        Ok(state.view())
-    })
+    command_view(state, |state| state.delete_alternative(&name))
 }
 
-#[tauri::command(async)]
 pub async fn save_project_copy(
     app: AppHandle,
     state: WorkspaceState<'_>,
@@ -2338,8 +2369,6 @@ pub async fn save_project_copy(
         .await
 }
 
-/// Keep recent versions in full, thin out older ones, drop unreferenced blobs and shrink.
-#[tauri::command(async)]
 pub fn compact_history(
     state: WorkspaceState<'_>,
 ) -> Result<crate::project_history::CompactReport, crate::native_error::NativeFailure> {

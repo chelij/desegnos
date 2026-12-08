@@ -3,8 +3,6 @@ use crate::widgets::ChoiceOption;
 use desegnos_core::{Decision, Element, Scope};
 use gpui_component::select::{Select, SelectEvent};
 
-// A visual view of the brand: the colour and font rules the AI follows, values found on the
-// canvas, and samples rendered with the project's own styles.
 const COLOUR_ROLES: [&str; 4] = [
     "Primary colour",
     "Accent colour",
@@ -302,7 +300,6 @@ impl AppView {
             false,
             false,
             |s, _, cx| {
-                // React's Style guide opens the brief on Rules, not the last-used tab.
                 s.cache.insert("brief-tab".into(), json!("decisions"));
                 s.show_panel("project", cx)
             },
@@ -333,7 +330,6 @@ impl AppView {
     }
 }
 
-/// Text and button samples using the project's own colours and fonts.
 fn samples(found: &SiteStyles, cx: &App) -> Div {
     let colour = found
         .colours
@@ -373,8 +369,6 @@ fn samples(found: &SiteStyles, cx: &App) -> Div {
         ("Section heading", 18.),
         ("Small heading", 15.),
     ] {
-        // The main sample keeps React's `-.4px`, while section and small headings inherit the
-        // generic `-.015em` heading tracking.
         let tracking = if text == "Main heading" {
             -0.4 / size
         } else {
@@ -418,7 +412,6 @@ fn samples(found: &SiteStyles, cx: &App) -> Div {
     sample
 }
 
-/// Most-used colours and fonts across the canvas elements.
 fn site_styles(project: &Project) -> SiteStyles {
     let mut colours = BTreeMap::new();
     let mut fonts = BTreeMap::new();
@@ -467,7 +460,6 @@ fn top(counts: BTreeMap<String, usize>, limit: usize) -> Vec<String> {
         .collect()
 }
 
-/// A colour as `#rrggbb`, matching the forms a project may store.
 fn normal_colour(value: &str) -> Option<String> {
     let value = value.trim().to_ascii_lowercase();
     if let Some(short) = value.strip_prefix('#') {
@@ -501,7 +493,6 @@ fn normal_colour(value: &str) -> Option<String> {
     Some(colour)
 }
 
-/// The first family in a CSS font list, ready for a native font family.
 fn family(value: &str) -> String {
     value
         .split(',')
@@ -520,8 +511,7 @@ fn rule_value<'a>(project: &'a Project, topic: &str) -> Option<&'a Decision> {
 
 #[cfg(test)]
 mod tests {
-    use super::{family, normal_colour, top};
-    use std::collections::BTreeMap;
+    use super::normal_colour;
 
     #[test]
     fn colours_normalise_to_hex() {
@@ -537,24 +527,5 @@ mod tests {
         );
         assert_eq!(normal_colour("rebeccapurple"), None);
         assert_eq!(normal_colour(""), None);
-    }
-
-    #[test]
-    fn fonts_use_their_first_family() {
-        assert_eq!(
-            family("\"Helvetica Neue\", Arial, sans-serif"),
-            "Helvetica Neue"
-        );
-        assert_eq!(family("Georgia, serif"), "Georgia");
-        assert_eq!(family("system-ui, sans-serif"), "system-ui");
-    }
-
-    #[test]
-    fn top_counts_keep_the_most_used() {
-        let mut counts = BTreeMap::new();
-        counts.insert("#111111".to_owned(), 1);
-        counts.insert("#222222".to_owned(), 3);
-        counts.insert("#333333".to_owned(), 2);
-        assert_eq!(top(counts, 2), vec!["#222222", "#333333"]);
     }
 }

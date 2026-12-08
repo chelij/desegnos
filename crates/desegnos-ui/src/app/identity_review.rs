@@ -41,7 +41,7 @@ impl AppView {
         let candidate = &analysis["candidate"];
         let source = &analysis["source"];
         content = content.child(div().font_weight(FontWeight::BOLD).child("Logos"));
-        for file in source["files"].as_array().cloned().unwrap_or_default() {
+        for file in source["files"].as_array().into_iter().flatten() {
             let asset = &file["asset"];
             let Some(id) = asset["id"].as_str() else {
                 continue;
@@ -62,7 +62,7 @@ impl AppView {
             ));
         }
         content = content.child(div().font_weight(FontWeight::BOLD).child("Photos"));
-        for photo in source["photos"].as_array().cloned().unwrap_or_default() {
+        for photo in source["photos"].as_array().into_iter().flatten() {
             let Some(id) = photo["id"].as_str() else {
                 continue;
             };
@@ -88,9 +88,8 @@ impl AppView {
         content = content.child(div().font_weight(FontWeight::BOLD).child("Content"));
         for (index, item) in candidate["content"]
             .as_array()
-            .cloned()
-            .unwrap_or_default()
             .into_iter()
+            .flatten()
             .enumerate()
         {
             content = content
@@ -103,7 +102,7 @@ impl AppView {
                 .child(item["summary"].as_str().unwrap_or_default().to_owned());
         }
         content = content.child(div().font_weight(FontWeight::BOLD).child("Source pages"));
-        for page in source["pages"].as_array().cloned().unwrap_or_default() {
+        for page in source["pages"].as_array().into_iter().flatten() {
             let Some(path) = page["path"].as_str() else {
                 continue;
             };
@@ -120,24 +119,20 @@ impl AppView {
             true,
             cx,
         ));
-        for warning in candidate["warnings"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default()
-        {
+        for warning in candidate["warnings"].as_array().into_iter().flatten() {
             if let Some(message) = warning.as_str() {
                 content = content.child(message.to_owned());
             }
         }
         content.child(self.button("import-brand","Import reviewed context",|s,_,cx| {
-            let analysis=s.cache.get("identity-analysis").cloned().unwrap_or_default();
+            let analysis=s.cache.get("identity-analysis").unwrap_or(&Value::Null);
             let candidate=&analysis["candidate"];let source=&analysis["source"];
             let enabled=|key:&str,default|s.cache.get(key).and_then(Value::as_bool).unwrap_or(default);
-            let findings=candidate["findings"].as_array().cloned().unwrap_or_default().iter().enumerate().filter(|(i,_)|enabled(&format!("finding-{i}"),true)).map(|(i,_)|i).collect::<Vec<_>>();
-            let logos=source["files"].as_array().cloned().unwrap_or_default().iter().filter_map(|f|f["asset"]["id"].as_str()).filter(|id|enabled(&format!("review-logo-{id}"),candidate["logoAssetIds"].as_array().is_some_and(|ids|ids.contains(&json!(id))))).map(str::to_owned).collect::<Vec<_>>();
-            let photos=source["photos"].as_array().cloned().unwrap_or_default().iter().filter_map(|p|p["id"].as_str()).filter(|id|enabled(&format!("review-photo-{id}"),true)).map(str::to_owned).collect::<Vec<_>>();
-            let items=candidate["content"].as_array().cloned().unwrap_or_default().iter().enumerate().filter(|(i,_)|enabled(&format!("review-item-{i}"),true)).map(|(i,_)|i).collect::<Vec<_>>();
-            let pages=source["pages"].as_array().cloned().unwrap_or_default().iter().filter_map(|p|p["path"].as_str()).filter(|path|enabled(&format!("review-page-{path}"),true)).map(str::to_owned).collect::<Vec<_>>();
+            let findings=candidate["findings"].as_array().into_iter().flatten().enumerate().filter(|(i,_)|enabled(&format!("finding-{i}"),true)).map(|(i,_)|i).collect::<Vec<_>>();
+            let logos=source["files"].as_array().into_iter().flatten().filter_map(|f|f["asset"]["id"].as_str()).filter(|id|enabled(&format!("review-logo-{id}"),candidate["logoAssetIds"].as_array().is_some_and(|ids|ids.contains(&json!(id))))).map(str::to_owned).collect::<Vec<_>>();
+            let photos=source["photos"].as_array().into_iter().flatten().filter_map(|p|p["id"].as_str()).filter(|id|enabled(&format!("review-photo-{id}"),true)).map(str::to_owned).collect::<Vec<_>>();
+            let items=candidate["content"].as_array().into_iter().flatten().enumerate().filter(|(i,_)|enabled(&format!("review-item-{i}"),true)).map(|(i,_)|i).collect::<Vec<_>>();
+            let pages=source["pages"].as_array().into_iter().flatten().filter_map(|p|p["path"].as_str()).filter(|path|enabled(&format!("review-page-{path}"),true)).map(str::to_owned).collect::<Vec<_>>();
             let attach=enabled("review-attach-pages",true);
             s.invoke("import_context",json!({"revision":s.session.project().revision,"identityAnalysisId":analysis["jobId"],"identityFindingIndices":findings,"identityAssetIds":logos,"identityPhotoIds":photos,"identityItemIndices":items,"identityPagePaths":pages,"attachMatchingPages":attach}),cx);
         },cx))

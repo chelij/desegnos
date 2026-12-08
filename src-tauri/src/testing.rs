@@ -1,6 +1,3 @@
-//! The only place production commands meet native-test fixtures. Every seam has one function
-//! here: with the `native-tests` feature it points at an isolated loopback fixture, without it
-//! it is the real behaviour.
 use std::{io, path::Path};
 
 #[cfg(feature = "native-tests")]
@@ -8,8 +5,6 @@ fn openai_endpoint() -> Option<String> {
     std::env::var("DESEGNOS_NATIVE_TEST_OPENAI_ENDPOINT").ok()
 }
 
-/// Native tests send API-key requests to the isolated OpenAI-compatible server with throwaway
-/// credentials; the debug benchmark also gets throwaway credentials.
 pub fn isolated_openai(
     credentials: std::sync::Arc<desegnos_ai::CredentialManager>,
     client: Result<desegnos_ai::OpenAiClient, String>,
@@ -38,8 +33,6 @@ pub fn isolated_openai(
     (credentials, client)
 }
 
-/// Real builds start the ChatGPT manager on the data folder; native tests give it the
-/// isolated endpoint and an in-memory vault.
 pub fn chatgpt_manager(
     directory: std::path::PathBuf,
 ) -> Result<desegnos_ai::ChatgptManager, String> {
@@ -63,7 +56,6 @@ pub fn chatgpt_manager(
     })()
 }
 
-/// Website downloads go to the fixture origin named by the environment, when one is set.
 pub fn website_fetcher() -> Result<desegnos_ai::WebsiteFetcher, String> {
     #[cfg(feature = "native-tests")]
     match std::env::var("DESEGNOS_NATIVE_TEST_WEBSITE_ORIGIN") {
@@ -79,7 +71,6 @@ pub fn website_fetcher() -> Result<desegnos_ai::WebsiteFetcher, String> {
     Ok(desegnos_ai::WebsiteFetcher::new())
 }
 
-/// The ChatGPT usage page; native tests never launch a browser.
 pub fn open_usage(url: &str) -> io::Result<()> {
     #[cfg(not(feature = "native-tests"))]
     return crate::system_open::open(url);
@@ -90,7 +81,6 @@ pub fn open_usage(url: &str) -> io::Result<()> {
     }
 }
 
-/// The sign-in page; native tests drive their loopback OAuth fixture instead of a browser.
 #[cfg(not(feature = "native-tests"))]
 pub async fn open_authorization(url: &str) -> Result<(), String> {
     crate::system_open::open(url)
@@ -156,7 +146,6 @@ pub async fn open_authorization(url: &str) -> Result<(), String> {
     .map_err(|_| "The isolated OAuth browser fixture stopped.".to_owned())?
 }
 
-/// An owner-run benchmark keeps each model reply beside its job record.
 pub fn capture_benchmark_output(
     directory: &Path,
     ordinal: usize,

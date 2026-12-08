@@ -36,19 +36,11 @@ impl AppView {
                         },
                         _ => ElementLayout::Free,
                     };
-                    s.execute(
-                        Command::UpdateElements {
-                            page_id: h.page,
-                            patches: vec![ElementPatch {
-                                id: h.element.id,
-                                size_id: Some(h.size),
-                                all_sizes: s.edit_all_sizes,
-                                layout: Some(layout),
-                                ..Default::default()
-                            }],
-                        },
-                        cx,
-                    );
+                    s.patch_targets(std::slice::from_ref(&h), true, cx, |hit| ElementPatch {
+                        id: hit.element.id,
+                        layout: Some(layout.clone()),
+                        ..Default::default()
+                    });
                 },
                 cx,
             ));
@@ -96,28 +88,21 @@ impl AppView {
                 content = content.child(label);
                 let mut row = div().flex().flex_wrap().gap_1();
                 for choice in choices {
-                    let field = field.to_owned();
-                    let mut layout = layout.clone();
-                    layout[&field] = json!(choice);
+                    let mut next = layout.clone();
+                    next[field] = json!(choice);
                     let h = hit.clone();
                     row = row.child(self.button(
                         &format!("layout-{field}-{choice}"),
                         choice,
                         move |s, _, cx| {
-                            if let Ok(layout) = serde_json::from_value(layout.clone()) {
-                                s.execute(
-                                    Command::UpdateElements {
-                                        page_id: h.page,
-                                        patches: vec![ElementPatch {
-                                            id: h.element.id,
-                                            size_id: Some(h.size),
-                                            all_sizes: s.edit_all_sizes,
-                                            layout: Some(layout),
-                                            ..Default::default()
-                                        }],
-                                    },
-                                    cx,
-                                );
+                            if let Ok(layout) = serde_json::from_value::<desegnos_core::ElementLayout>(next.clone()) {
+                                s.patch_targets(std::slice::from_ref(&h), true, cx, |hit| {
+                                    ElementPatch {
+                                        id: hit.element.id,
+                                        layout: Some(layout.clone()),
+                                        ..Default::default()
+                                    }
+                                });
                             }
                         },
                         cx,
@@ -137,20 +122,14 @@ impl AppView {
                         "Wrap"
                     },
                     move |s, _, cx| {
-                        if let Ok(layout) = serde_json::from_value(wrapped.clone()) {
-                            s.execute(
-                                Command::UpdateElements {
-                                    page_id: h.page,
-                                    patches: vec![ElementPatch {
-                                        id: h.element.id,
-                                        size_id: Some(h.size),
-                                        all_sizes: s.edit_all_sizes,
-                                        layout: Some(layout),
-                                        ..Default::default()
-                                    }],
-                                },
-                                cx,
-                            );
+                        if let Ok(layout) = serde_json::from_value::<desegnos_core::ElementLayout>(wrapped.clone()) {
+                            s.patch_targets(std::slice::from_ref(&h), true, cx, |hit| {
+                                ElementPatch {
+                                    id: hit.element.id,
+                                    layout: Some(layout.clone()),
+                                    ..Default::default()
+                                }
+                            });
                         }
                     },
                     cx,
@@ -179,20 +158,12 @@ impl AppView {
                         };
                         layout["columns"] = json!(columns);
                     }
-                    if let Ok(layout) = serde_json::from_value(layout) {
-                        s.execute(
-                            Command::UpdateElements {
-                                page_id: h.page,
-                                patches: vec![ElementPatch {
-                                    id: h.element.id,
-                                    size_id: Some(h.size),
-                                    all_sizes: s.edit_all_sizes,
-                                    layout: Some(layout),
-                                    ..Default::default()
-                                }],
-                            },
-                            cx,
-                        );
+                    if let Ok(layout) = serde_json::from_value::<desegnos_core::ElementLayout>(layout) {
+                        s.patch_targets(std::slice::from_ref(&h), true, cx, |hit| ElementPatch {
+                            id: hit.element.id,
+                            layout: Some(layout.clone()),
+                            ..Default::default()
+                        });
                     }
                 },
                 cx,
@@ -228,7 +199,7 @@ impl AppView {
                     move |s, _, cx| {
                         let mut pages: BTreeMap<Uuid, Vec<ElementPatch>> = BTreeMap::new();
                         for h in s.selection() {
-                            let mut style = h.element.style;
+                            let mut style = h.element.style.clone();
                             style.references.fill = Some(id);
                             style.fill = Some(value.clone());
                             pages.entry(h.page).or_default().push(ElementPatch {
@@ -321,7 +292,7 @@ impl AppView {
                         "Apply",
                         move |s, _, cx| {
                             for h in s.selection() {
-                                let mut changed = h.element.style;
+                                let mut changed = h.element.style.clone();
                                 changed.references.text = Some(id);
                                 changed.text_style.font_family = style.font_family.clone();
                                 changed.text_style.size = style.size;

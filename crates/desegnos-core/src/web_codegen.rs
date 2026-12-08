@@ -1,4 +1,3 @@
-//! Pure, deterministic website rendering. Tree order is paint order; CSS order is ID order.
 use crate::element_style::generic_fallback;
 use crate::export::{
     BEHAVIOURS_FILE, ExportBehaviour, ExportPagePlan, ExportPlan, ExportReplyPage,
@@ -78,8 +77,6 @@ fn font_family(value: &str) -> String {
         .join(",")
 }
 
-/// The CSS family list for a face the browser already has: the requested names, ending in a
-/// generic family so a host without them still picks a sensible face.
 fn fallback_family_list(family: &str) -> String {
     let list = font_family(family);
     if ends_with_generic(&list) {
@@ -89,7 +86,6 @@ fn fallback_family_list(family: &str) -> String {
     }
 }
 
-/// Whether a formatted font list already ends in a concrete generic family.
 fn ends_with_generic(list: &str) -> bool {
     list.split(',').next_back().is_some_and(|last| {
         let last = last.trim().trim_matches(['\'', '"']).to_ascii_lowercase();
@@ -97,8 +93,6 @@ fn ends_with_generic(list: &str) -> bool {
     })
 }
 
-/// The CSS family name an embedded face publishes. It never matches an installed family, so the
-/// browser shows the same bytes the canvas and PNG renderer draw.
 fn embedded_family(id: &str) -> String {
     if id == crate::text_layout::BUNDLED_FONT_ID {
         "Desegnos Archivo".into()
@@ -108,7 +102,6 @@ fn embedded_family(id: &str) -> String {
     }
 }
 
-/// One face shipped beside the export, with every weight and style the stylesheet declares for it.
 struct EmbeddedFace {
     family: String,
     asset: String,
@@ -116,8 +109,6 @@ struct EmbeddedFace {
     styles: BTreeSet<(u16, bool)>,
 }
 
-/// The font lists exported CSS uses, resolved exactly as the canvas resolves them. A bundled or
-/// missing family travels as an asset; an installed family keeps its name.
 #[derive(Default)]
 struct Fonts {
     families: BTreeMap<(String, u16, bool), String>,
@@ -151,7 +142,6 @@ impl Fonts {
         value
     }
 
-    /// `@font-face` rules for every embedded face, in face then weight and style order.
     fn css(&self) -> String {
         let mut css = String::new();
         for face in self.faces.values() {
@@ -187,6 +177,24 @@ fn padding_css(element: &Element) -> (String, bool) {
             .all(|side| *side == 0.0),
     )
 }
+
+fn set_padding(css: &mut Declarations, element: &Element) {
+    let (padding, clear) = padding_css(element);
+    if clear {
+        css.reset("padding", padding);
+    } else {
+        css.set("padding", padding);
+    }
+}
+
+fn set_gap(css: &mut Declarations, gap: f64) {
+    if gap == 0.0 {
+        css.reset("gap", length(0.0));
+    } else {
+        css.set("gap", length(gap));
+    }
+}
+
 fn class(id: Uuid) -> String {
     format!("d-{}", id.simple())
 }
@@ -204,15 +212,12 @@ fn safe_url(value: Option<&str>) -> String {
     }
 }
 
-/// The planned page a url names, when that page is part of the export.
 fn page_target<'a>(url: &str, plan: &'a ExportPlan) -> Option<&'a ExportPagePlan> {
     plan.pages
         .iter()
         .find(|page| page.path == url && !page.file.is_empty())
 }
 
-/// The address a hyperlink renders: a project boundary becomes its exported file, and an
-/// external address stays as it was typed.
 fn link_href(element: &Element, plan: &ExportPlan) -> String {
     let target = element
         .url
@@ -223,8 +228,6 @@ fn link_href(element: &Element, plan: &ExportPlan) -> String {
         .unwrap_or_else(|| safe_url(element.url.as_deref()))
 }
 
-/// The HTML tag a layer renders as. A link target on a text, box or button turns that layer into
-/// a real anchor.
 fn tag_name(element: &Element) -> &'static str {
     use ElementKind::*;
     let hyperlink = element.url.is_some() && matches!(element.kind, Box | Text | Button | Link);
@@ -257,8 +260,6 @@ fn markup(
     out: &mut String,
 ) {
     use ElementKind::*;
-    // Only elements hidden at some size need an initial inline display. Clearing it opts
-    // out of design visibility at every breakpoint, without disturbing normal layout CSS.
     let visibility = if initially_hidden.contains(&element.id) {
         " style=\"display:var(--desegnos-initial-display)\""
     } else {
@@ -318,10 +319,8 @@ fn markup(
         Embed => {
             let url = element.url.as_deref().unwrap_or_default();
             if url == owner_path {
-                // A page never frames itself; the empty frame keeps the box without nesting.
                 out.push_str(&format!(" sandbox=\"\" title=\"{label}\""));
             } else {
-                // A project page frames its exported file as trusted output, so its behaviours run.
                 if let Some(page) = page_target(url, plan) {
                     out.push_str(&format!(" sandbox=\"allow-scripts\" title=\"{label}\" data-desegnos-embed-page=\"{}\" data-desegnos-embed-src=\"{}\"", page.page_id, link_href(element, plan)));
                 } else {
@@ -341,7 +340,6 @@ fn markup(
         return;
     }
     match &element.kind {
-        // The HTML parser discards one newline immediately after a textarea start tag.
         Textarea if element.text.starts_with(['\n', '\r']) => {
             out.push('\n');
             out.push_str(&escape(&element.text));
@@ -399,8 +397,6 @@ fn markup(
     out.push_str(&format!("</{tag}>\n"));
 }
 
-/// One CSS declaration. `reset` marks a value that leaves the layer's default rendering in
-/// place: the common rule already sets it, so a size restates it only to undo a base size.
 struct Declarations {
     entries: Vec<(String, String, bool)>,
     defaults: BTreeMap<String, String>,
@@ -485,7 +481,6 @@ impl Declarations {
         out
     }
 
-    /// The declaration block of the base size, without what the common rule already sets.
     fn block(&self) -> String {
         let mut css = String::new();
         for (property, value, reset) in self.effective() {
@@ -496,7 +491,6 @@ impl Declarations {
         css
     }
 
-    /// Only what this size changes, restating a base value when the layer returns to its default.
     fn diff(&self, base: &Declarations) -> String {
         let mut base_values: BTreeMap<&str, &str> = BTreeMap::new();
         for (property, value, reset) in base.effective() {
@@ -528,7 +522,6 @@ fn renders_text(element: &Element) -> bool {
     crate::element_style::text_of(element).is_some()
 }
 
-/// Everything one layer sets, including the values the common rule shares.
 fn declarations(element: &Element, parent: &ElementLayout, fonts: &mut Fonts) -> Declarations {
     let defaults = crate::elements::ElementTextStyle::default();
     let free = parent.is_free();
@@ -537,7 +530,6 @@ fn declarations(element: &Element, parent: &ElementLayout, fonts: &mut Fonts) ->
     let text = &style.text_style;
     let line = matches!(element.kind, ElementKind::Line);
     let control = matches!(element.kind, ElementKind::Checkbox | ElementKind::Radio);
-    // A button or link is a text control on the canvas: a centred row rather than a block.
     let text_control = matches!(element.kind, ElementKind::Button | ElementKind::Link);
     let display = match &element.layout {
         ElementLayout::Free if control || text_control => "flex",
@@ -592,8 +584,6 @@ fn declarations(element: &Element, parent: &ElementLayout, fonts: &mut Fonts) ->
     }
     css.set("width", width);
     css.set("height", height);
-    // Text measurements are layout hints; browser glyph metrics must not clip a line.
-    // Keep Fill widths, but let other text widths hug content within the parent.
     let mut sizing = style.sizing.clone();
     if matches!(element.kind, ElementKind::Text) {
         if sizing.width == crate::elements::SizingMode::Fixed {
@@ -730,6 +720,26 @@ fn declarations(element: &Element, parent: &ElementLayout, fonts: &mut Fonts) ->
     } else {
         css.set("opacity", format!("{}", style.opacity));
     }
+    if let Some(filter) = style.color_filter.filter(|f| f.strength > 0.001) {
+        let s = filter.strength.clamp(0.0, 1.0);
+        let pct = (s * 100.0).round();
+        let value = match filter.kind {
+            crate::elements::ColorFilterKind::Grayscale => format!("grayscale({pct:.0}%)"),
+            crate::elements::ColorFilterKind::Sepia => format!("sepia({pct:.0}%)"),
+            crate::elements::ColorFilterKind::Warm => {
+                format!("sepia({:.0}%) saturate({:.0}%)", s * 35.0, 100.0 + s * 25.0)
+            }
+            crate::elements::ColorFilterKind::Cool => format!(
+                "hue-rotate({:.0}deg) saturate({:.0}%)",
+                s * 18.0,
+                100.0 + s * 10.0
+            ),
+            crate::elements::ColorFilterKind::Invert => format!("invert({pct:.0}%)"),
+        };
+        css.set("filter", value);
+    } else {
+        css.reset("filter", "none");
+    }
     let flipped = style.flip_x || style.flip_y;
     if crate::element_style::transformed(element) {
         let mut transform = format!("rotate({}deg)", element.rotation);
@@ -759,8 +769,6 @@ fn declarations(element: &Element, parent: &ElementLayout, fonts: &mut Fonts) ->
         css.reset("box-shadow", "none");
     }
     if renders_text(element) {
-        // Every text property is stated so no layer inherits a neighbour's or parent's value;
-        // one that matches the common rule is a reset instead.
         css.set(
             "font-family",
             fonts.family(&text.font_family, text.weight, text.italic),
@@ -818,7 +826,6 @@ fn declarations(element: &Element, parent: &ElementLayout, fonts: &mut Fonts) ->
             },
         );
     }
-    // `object-fit` only affects replaced content; text, boxes and shapes ignore it.
     if matches!(element.kind, ElementKind::Image | ElementKind::Video) {
         css.set("object-fit", "cover");
     }
@@ -885,17 +892,8 @@ fn declarations(element: &Element, parent: &ElementLayout, fonts: &mut Fonts) ->
                 StackDirection::Row => css.reset("flex-direction", "row"),
                 StackDirection::Column => css.set("flex-direction", "column"),
             }
-            if *gap == 0.0 {
-                css.reset("gap", length(0.0));
-            } else {
-                css.set("gap", length(*gap));
-            }
-            let (padding, clear) = padding_css(element);
-            if clear {
-                css.reset("padding", padding);
-            } else {
-                css.set("padding", padding);
-            }
+            set_gap(&mut css, *gap);
+            set_padding(&mut css, element);
             css.set(
                 "align-items",
                 match align {
@@ -923,20 +921,10 @@ fn declarations(element: &Element, parent: &ElementLayout, fonts: &mut Fonts) ->
                 format!("repeat({columns},minmax(0,1fr))"),
             );
             css.reset("grid-auto-rows", "auto");
-            if *gap == 0.0 {
-                css.reset("gap", length(0.0));
-            } else {
-                css.set("gap", length(*gap));
-            }
-            let (padding, clear) = padding_css(element);
-            if clear {
-                css.reset("padding", padding);
-            } else {
-                css.set("padding", padding);
-            }
+            set_gap(&mut css, *gap);
+            set_padding(&mut css, element);
         }
     }
-    // Flex text controls align their anonymous text item using the stored text alignment.
     if text_control || control {
         css.set("align-items", "center");
         css.set(
@@ -987,7 +975,6 @@ fn rules(
     }
 }
 
-/// The page shell's declarations for one size.
 fn page_declarations(
     size: &crate::model::PageSize,
     elements: &[Element],
@@ -1146,7 +1133,6 @@ pub(super) fn render(
             text_size_rules(&elements, size.id, &mut css);
             match (&base_page, &base_rules) {
                 (Some(base_page), Some(base_rules)) => {
-                    // A size restates declarations that differ from the preceding size.
                     let declarations = page_css.diff(base_page);
                     if !declarations.is_empty() {
                         css.push_str(&format!(".desegnos-page{{{declarations}}}\n"));
@@ -1171,8 +1157,6 @@ pub(super) fn render(
                     }
                 }
             }
-            // Queries accumulate. Diff against the preceding breakpoint so returning to a
-            // smaller size's value still resets an intervening breakpoint's declaration.
             base_page = Some(page_css);
             base_rules = Some(sorted);
             if index > 0 {
@@ -1183,13 +1167,11 @@ pub(super) fn render(
             .companion_file
             .as_ref()
             .ok_or_else(|| Error("The export plan has no stylesheet file.".into()))?;
-        // An empty behaviour file would be a request to nothing, so neither it nor its tag ships.
         let behaviour_script = if behaviours.is_empty() {
             ""
         } else {
             &format!("<script src=\"{BEHAVIOURS_FILE}\" defer></script>")
         };
-        // Only a page that frames another project page needs the loop guard.
         let embed_guard = if !html.contains("data-desegnos-embed-src") {
             String::new()
         } else {
@@ -1249,7 +1231,28 @@ mod tests {
         )
     }
 
-    /// The stylesheet a direct export writes for a project.
+    fn add_size(
+        project: &mut Project,
+        label: &str,
+        width: u32,
+        height: u32,
+        kind: BoundaryKind,
+        x: f64,
+        y: f64,
+    ) -> Uuid {
+        let id = Uuid::new_v4();
+        project.pages[0].sizes.push(PageSize {
+            id,
+            label: label.into(),
+            width,
+            height,
+            kind,
+            x,
+            y,
+        });
+        id
+    }
+
     fn exported_css(project: &Project) -> String {
         let bundle = direct_export_bundle(project, &[]).unwrap();
         String::from_utf8(bundle.files["index.css"].clone()).unwrap()
@@ -1258,16 +1261,7 @@ mod tests {
     #[test]
     fn sized_text_keeps_both_labels_and_selects_the_matching_breakpoint() {
         let mut project = project();
-        let phone = Uuid::new_v4();
-        project.pages[0].sizes.push(PageSize {
-            id: phone,
-            label: "Phone".into(),
-            width: 390,
-            height: 844,
-            kind: BoundaryKind::Screen,
-            x: 1200.0,
-            y: 0.0,
-        });
+        let phone = add_size(&mut project, "Phone", 390, 844, BoundaryKind::Screen, 1200.0, 0.0);
         let mut text = element(ElementKind::Text);
         text.text = "Desktop label".into();
         text.overrides.insert(
@@ -1293,16 +1287,7 @@ mod tests {
     fn hidden_layers_keep_normal_display_and_inline_visibility_tracks_sizes() {
         let mut project = project();
         let base = project.pages[0].base_size_id();
-        let phone = Uuid::new_v4();
-        project.pages[0].sizes.push(PageSize {
-            id: phone,
-            label: "Phone".into(),
-            width: 390,
-            height: 844,
-            kind: BoundaryKind::Screen,
-            x: 1000.0,
-            y: 0.0,
-        });
+        let phone = add_size(&mut project, "Phone", 390, 844, BoundaryKind::Screen, 1000.0, 0.0);
         let mut elements = vec![
             element(ElementKind::Text),
             element(ElementKind::Button),
@@ -1318,7 +1303,6 @@ mod tests {
         for element in &mut elements {
             element.visible = false;
         }
-        // A visible base layer hidden only on the phone must get the same inline contract.
         let mut responsive = element(ElementKind::Box);
         responsive.overrides.insert(
             phone,
@@ -1328,7 +1312,6 @@ mod tests {
             },
         );
         elements.push(responsive);
-        // The opposite transition: hidden on desktop, visible on phone.
         elements[0].visible = true;
         elements[0].overrides.insert(
             base,
@@ -1337,7 +1320,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        project.pages[0].elements = elements.clone();
+        project.pages[0].elements = elements.clone().into();
         let bundle = direct_export_bundle(&project, &[]).unwrap();
         let html = std::str::from_utf8(&bundle.files["index.html"]).unwrap();
         let css = std::str::from_utf8(&bundle.files["index.css"]).unwrap();
@@ -1366,7 +1349,6 @@ mod tests {
         assert!(rule_of(phone_css, elements[2].id).contains("display:grid;"));
         assert!(rule_of(phone_css, elements[5].id).contains("--desegnos-initial-display:none;"));
         assert!(rule_of(base_css, elements[5].id).contains("--desegnos-initial-display:block;"));
-        // No generated layer or media rule may set the display property to none.
         assert!(
             !css.replace("--desegnos-initial-display:none;", "")
                 .replace("[data-desegnos-id][hidden]{display:none!important;}", "")
@@ -1431,35 +1413,12 @@ mod tests {
         }
     }
 
-    /// The stylesheet the export wrote before per-element rules were compacted, in bytes: 1.67 MB
-    /// for the dense page below. Rebuild it from the commit before the compaction with
-    /// `git show <commit>:crates/desegnos-core/src/web_codegen.rs` if the dense page changes.
     const DENSE_CSS_BEFORE: usize = 1_678_979;
 
-    /// A page of many plain layers with a size-specific position for every tenth layer, over
-    /// three widths, matching the pages that made the old stylesheet 1.67 MB.
     fn dense_project(count: usize) -> Project {
         let mut project = project();
-        let tablet = Uuid::new_v4();
-        let phone = Uuid::new_v4();
-        project.pages[0].sizes.push(PageSize {
-            id: tablet,
-            label: "Tablet".into(),
-            width: 600,
-            height: 900,
-            kind: BoundaryKind::Screen,
-            x: 0.0,
-            y: 0.0,
-        });
-        project.pages[0].sizes.push(PageSize {
-            id: phone,
-            label: "Phone".into(),
-            width: 390,
-            height: 844,
-            kind: BoundaryKind::Screen,
-            x: 0.0,
-            y: 0.0,
-        });
+        let tablet = add_size(&mut project, "Tablet", 600, 900, BoundaryKind::Screen, 0.0, 0.0);
+        let phone = add_size(&mut project, "Phone", 390, 844, BoundaryKind::Screen, 0.0, 0.0);
         let mut elements = Vec::new();
         for index in 0..count {
             let kind = if index % 3 == 0 {
@@ -1509,7 +1468,7 @@ mod tests {
             }
             elements.push(layer);
         }
-        project.pages[0].elements = elements;
+        project.pages[0].elements = elements.into();
         project
     }
 
@@ -1527,27 +1486,9 @@ mod tests {
     #[test]
     fn a_size_override_emits_only_the_declarations_it_changes() {
         let mut project = project();
-        let tablet = Uuid::new_v4();
-        project.pages[0].sizes.push(PageSize {
-            id: tablet,
-            label: "Tablet".into(),
-            width: 600,
-            height: 900,
-            kind: BoundaryKind::Screen,
-            x: 0.0,
-            y: 0.0,
-        });
-        project.pages[0].sizes.push(PageSize {
-            id: Uuid::new_v4(),
-            label: "Phone".into(),
-            width: 390,
-            height: 844,
-            kind: BoundaryKind::Screen,
-            x: 0.0,
-            y: 0.0,
-        });
+        let tablet = add_size(&mut project, "Tablet", 600, 900, BoundaryKind::Screen, 0.0, 0.0);
+        add_size(&mut project, "Phone", 390, 844, BoundaryKind::Screen, 0.0, 0.0);
         let mut changed = element(ElementKind::Box);
-        // Only the width differs at tablet; every other declaration matches the base size.
         changed.overrides.insert(
             tablet,
             ElementOverride {
@@ -1561,7 +1502,7 @@ mod tests {
             },
         );
         let unchanged = element(ElementKind::Box);
-        project.pages[0].elements = vec![changed.clone(), unchanged.clone()];
+        project.pages[0].elements = vec![changed.clone(), unchanged.clone()].into();
         let css = exported_css(&project);
         assert!(css.contains(&format!(
             ".{}{{position:absolute;left:{};top:{};width:{};height:{};",
@@ -1579,7 +1520,6 @@ mod tests {
             rule.contains(&format!("width:{};", length(100.0))),
             "{rule}"
         );
-        // Unchanged declarations are inherited from the base rule instead of repeated.
         for property in ["height:", "left:", "top:", "display:", "background:"] {
             assert!(!rule.contains(property), "{property} repeated in {rule}");
         }
@@ -1597,7 +1537,7 @@ mod tests {
         let mut text = element(ElementKind::Text);
         text.text = "Hi".into();
         let image = element(ElementKind::Image);
-        project.pages[0].elements = vec![plain.clone(), text.clone(), image.clone()];
+        project.pages[0].elements = vec![plain.clone(), text.clone(), image.clone()].into();
         let css = exported_css(&project);
         let rule = rule_of(&css, plain.id);
         for property in [
@@ -1619,7 +1559,6 @@ mod tests {
         }
         assert!(!rule_of(&css, text.id).contains("object-fit"));
         assert!(rule_of(&css, image.id).contains("object-fit:cover;"));
-        // The resets live in one shared rule instead of every layer's rule.
         for reset in [
             "box-sizing:border-box",
             "white-space:pre-wrap",
@@ -1631,7 +1570,6 @@ mod tests {
         lightningcss::stylesheet::StyleSheet::parse(&css, Default::default()).unwrap();
     }
 
-    /// One element's declaration block from the exported stylesheet.
     fn rule_of(css: &str, id: Uuid) -> String {
         let start = css
             .find(&format!(".{}{{", class(id)))
@@ -1640,7 +1578,6 @@ mod tests {
         rest[..rest.find('}').unwrap() + 1].to_owned()
     }
 
-    /// Every font list that styles the page ends in a concrete generic family.
     fn assert_generic_font_fallbacks(css: &str) {
         let mut checked = 0;
         for line in css
@@ -1684,7 +1621,7 @@ mod tests {
             bold.clone(),
             italic.clone(),
             bundled.clone(),
-        ];
+        ].into();
         let bundle = direct_export_bundle(&project, &[]).unwrap();
         let css = std::str::from_utf8(&bundle.files["index.css"]).unwrap();
         let font_assets: Vec<_> = bundle
@@ -1717,14 +1654,13 @@ mod tests {
         let family = "system-ui";
         let resolved = resolve_font(family, 400, false);
         if resolved.bundled || resolved.fell_back {
-            // No installed face on this host; the missing-face test covers that path.
             return;
         }
         let mut project = project();
         let mut text = element(ElementKind::Text);
         text.text = "Hello".into();
         text.style.text_style.font_family = family.into();
-        project.pages[0].elements = vec![text.clone()];
+        project.pages[0].elements = vec![text.clone()].into();
         let bundle = direct_export_bundle(&project, &[]).unwrap();
         let css = std::str::from_utf8(&bundle.files["index.css"]).unwrap();
         assert!(
@@ -1800,7 +1736,7 @@ mod tests {
                     control.text = "GET TICKETS".into();
                     control.style.text_style.align = align;
                     control.style.text_style.decoration = decoration;
-                    project.pages[0].elements = vec![control.clone()];
+                    project.pages[0].elements = vec![control.clone()].into();
                     let bundle = direct_export_bundle(&project, &[]).unwrap();
                     let css = std::str::from_utf8(&bundle.files["index.css"]).unwrap();
                     let rule = rule_of(css, control.id);
@@ -1826,7 +1762,7 @@ mod tests {
         let mut project = project();
         let mut text = element(ElementKind::Text);
         text.text = "Hello".into();
-        project.pages[0].elements = vec![text];
+        project.pages[0].elements = vec![text].into();
         let bundle = direct_export_bundle(&project, &[]).unwrap();
         assert!(!bundle.files.contains_key(BEHAVIOURS_FILE));
         let html = std::str::from_utf8(&bundle.files["index.html"]).unwrap();
@@ -1856,7 +1792,6 @@ mod tests {
         collection.extend_from_slice(b"data");
         let face = crate::text_layout::standalone_face(&collection, 0).unwrap();
         assert_eq!(&face[..4], &0x0001_0000u32.to_be_bytes());
-        // The one table now starts after the rewritten directory it was copied into.
         assert_eq!(&face[20..24], &56u32.to_be_bytes());
         assert_eq!(
             &face[face.len() - collection.len()..],
@@ -1983,7 +1918,6 @@ mod tests {
             length(12.0),
             length(16.0)
         )));
-        // Without named sides the layout's all-sides value still wins, so old files paint the same inset.
         child.style.padding = None;
         child.layout = ElementLayout::Grid {
             columns: 2,
@@ -2013,7 +1947,6 @@ mod tests {
         text.style.sizing.height = crate::elements::SizingMode::Fit;
         for size in project.pages[0].sizes.iter().skip(1) {
             let mut style = text.style.clone();
-            // Automatic adaptation persists fixed measurements in narrower sizes.
             style.sizing.width = crate::elements::SizingMode::Fixed;
             style.sizing.height = crate::elements::SizingMode::Fixed;
             text.overrides.insert(
@@ -2031,7 +1964,7 @@ mod tests {
                 },
             );
         }
-        project.pages[0].elements = vec![text.clone()];
+        project.pages[0].elements = vec![text.clone()].into();
         for size in &project.pages[0].sizes {
             let resolved = crate::elements::resolve_for_size(&project, &project.pages[0], size.id);
             let css =
@@ -2049,7 +1982,6 @@ mod tests {
         }
         assert!(rule_of(css, text.id).contains("width:max-content;height:auto;"));
 
-        // Controls still use their intentional fixed boxes.
         text.kind = ElementKind::Button;
         text.style.sizing.width = crate::elements::SizingMode::Fixed;
         text.style.sizing.height = crate::elements::SizingMode::Fixed;
@@ -2120,15 +2052,7 @@ mod tests {
     fn each_breakpoint_uses_its_own_pixel_space() {
         let mut project = project();
         let base = project.pages[0].base_size().width;
-        project.pages[0].sizes.push(PageSize {
-            id: Uuid::new_v4(),
-            label: "Phone".into(),
-            width: 390,
-            height: 844,
-            kind: BoundaryKind::Page,
-            x: 1000.0,
-            y: 0.0,
-        });
+        add_size(&mut project, "Phone", 390, 844, BoundaryKind::Page, 1000.0, 0.0);
         let css = exported_css(&project);
         assert!(css.contains("100cqw / 390"), "{css}");
         assert!(css.contains(&format!("100cqw / {base}")), "{css}");
@@ -2137,24 +2061,8 @@ mod tests {
     #[test]
     fn breakpoints_restore_values_that_match_the_smallest_size() {
         let mut project = project();
-        project.pages[0].sizes.push(PageSize {
-            id: Uuid::new_v4(),
-            label: "Phone".into(),
-            width: 390,
-            height: 600,
-            kind: BoundaryKind::Page,
-            x: 1000.0,
-            y: 0.0,
-        });
-        project.pages[0].sizes.push(PageSize {
-            id: Uuid::new_v4(),
-            label: "Tablet".into(),
-            width: 600,
-            height: 900,
-            kind: BoundaryKind::Page,
-            x: 1500.0,
-            y: 0.0,
-        });
+        add_size(&mut project, "Phone", 390, 600, BoundaryKind::Page, 1000.0, 0.0);
+        add_size(&mut project, "Tablet", 600, 900, BoundaryKind::Page, 1500.0, 0.0);
         let css = exported_css(&project);
         let desktop = css.split("@media (min-width:800px)").nth(1).unwrap();
         assert!(
@@ -2237,7 +2145,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        project.pages[0].elements = elements;
+        project.pages[0].elements = elements.into();
         project.pages[0].sizes.push(PageSize {
             id: phone,
             label: "Phone".into(),
@@ -2298,7 +2206,7 @@ mod tests {
         let source_id = source.id;
         let target = element(ElementKind::Box);
         let target_id = target.id;
-        project.pages[0].elements = vec![source, target];
+        project.pages[0].elements = vec![source, target].into();
         let page_id = project.pages[0].id;
         for comment in ["Toggle target", "Focus target"] {
             project.pointers.push(Pointer {
@@ -2453,7 +2361,7 @@ mod tests {
         external.url = Some("https://example.test/map".into());
         let mut itself = element(ElementKind::Embed);
         itself.url = Some(project.pages[0].path.clone());
-        project.pages[0].elements = vec![own.clone(), external.clone(), itself.clone()];
+        project.pages[0].elements = vec![own.clone(), external.clone(), itself.clone()].into();
         let bundle = direct_export_bundle(&project, &[]).unwrap();
         let html = std::str::from_utf8(&bundle.files["index.html"]).unwrap();
         assert!(
@@ -2463,7 +2371,6 @@ mod tests {
             )),
             "{html}"
         );
-        // The guard script frames the file with the chain of pages already open, bounding nesting.
         assert!(
             html.contains("data-desegnos-embed-src=\"about.html\""),
             "{html}"
@@ -2476,7 +2383,6 @@ mod tests {
             )),
             "{html}"
         );
-        // A self-embed keeps the frame but drops the address, so nothing nests inside itself.
         assert!(
             html.contains(&format!(
                 "data-desegnos-id=\"{}\" sandbox=\"\" title=\"\"",

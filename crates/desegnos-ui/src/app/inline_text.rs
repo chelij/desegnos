@@ -1,7 +1,6 @@
 use super::*;
 use gpui_component::input::{Input, InputEvent, InputState};
 
-/// Ctrl/Cmd+Enter commits, so the line break the key typed comes back out of the text first.
 pub(super) fn drop_entered_newline(input: &Entity<InputState>, window: &mut Window, cx: &mut App) {
     let (value, cursor) = {
         let state = input.read(cx);
@@ -18,7 +17,37 @@ pub(super) fn drop_entered_newline(input: &Entity<InputState>, window: &mut Wind
 }
 
 impl AppView {
-    /// A Text-tool press starts a draft where it landed: the layer only exists once committed.
+    fn canvas_text_event(
+        &mut self,
+        input: &Entity<InputState>,
+        event: &InputEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        commit: impl FnOnce(&mut Self, &mut Context<Self>),
+    ) {
+        match event {
+            InputEvent::PressEnter { secondary: true } => {
+                drop_entered_newline(input, window, cx);
+                commit(self, cx);
+                cx.stop_propagation();
+                window.focus(&self.focus);
+                cx.notify();
+            }
+            InputEvent::PressEnter { secondary: false } => {
+                cx.stop_propagation();
+            }
+            InputEvent::Blur => {
+                let field = input.read(cx).focus_handle(cx);
+                commit(self, cx);
+                if window.focused(cx).is_none_or(|focused| focused == field) {
+                    window.focus(&self.focus);
+                }
+                cx.notify();
+            }
+            _ => {}
+        }
+    }
+
     pub(super) fn begin_text_draft(
         &mut self,
         page: Uuid,
@@ -41,16 +70,11 @@ impl AppView {
             hugs: click,
             field: format!("canvas-text:{}", Uuid::new_v4()),
         });
-        self.selected = None;
-        self.additional.clear();
-        self.selected_items.clear();
+        self.clear_boundary_selection();
         self.boundary = Some((page, size.id));
-        self.reference = None;
         cx.notify();
     }
 
-    /// The colour a Text-tool draft takes while typing, and the one its layer gets once
-    /// committed: light on a dark page, with the text colour last picked in Properties winning.
     fn draft_text_colour(&self, page: Uuid) -> String {
         if let Some(Some(colour)) = self.picked("text") {
             return colour;
@@ -67,7 +91,6 @@ impl AppView {
         }
     }
 
-    /// Insert the typed draft as a layer sized to its text; nothing typed inserts nothing.
     pub(super) fn commit_text_draft(&mut self, cx: &mut Context<Self>) {
         let Some(draft) = self.text_draft.take() else {
             return;
@@ -95,9 +118,7 @@ impl AppView {
                 .map(|p| p.output)
                 .unwrap_or_default(),
         );
-        // Text typed on a dark page starts light, and a colour picked in Properties wins.
         element.style.text_style.color = self.draft_text_colour(draft.page);
-        // The core measures Hug text after the insert, so the box hugs what was typed.
         element.style.sizing.width = if draft.hugs {
             desegnos_core::SizingMode::Fit
         } else {
@@ -121,14 +142,10 @@ impl AppView {
             },
             cx,
         );
-        // The reference leaves the new text unselected on its page, so Properties shows the Page.
-        self.selected = None;
+        self.clear_elements();
         self.boundary = Some((draft.page, draft.size));
-        self.additional.clear();
-        self.selected_items.clear();
     }
 
-    /// The Text tool's editor: typing happens on the canvas, at the click point.
     pub(super) fn text_draft_editor(
         &mut self,
         window: &mut Window,
@@ -144,33 +161,10 @@ impl AppView {
                 if s.text_draft.as_ref().is_none_or(|d| d.field != watched) {
                     return;
                 }
-                match event {
-                    InputEvent::Change => cx.notify(),
-                    InputEvent::PressEnter { secondary: true } => {
-                        // Ctrl/Cmd+Enter commits the typing, as the reference does, instead of
-                        // typing a new line; the key must not reach the Preview shortcut.
-                        drop_entered_newline(input, window, cx);
-                        s.commit_text_draft(cx);
-                        cx.stop_propagation();
-                        window.focus(&s.focus);
-                        cx.notify();
-                    }
-                    InputEvent::PressEnter { secondary: false } => {
-                        // Enter types a new line, as in the reference; the canvas must not read it
-                        // as a shortcut.
-                        cx.stop_propagation();
-                    }
-                    InputEvent::Blur => {
-                        let field = input.read(cx).focus_handle(cx);
-                        s.commit_text_draft(cx);
-                        // The keyboard returns to the canvas once the text is committed, so tool
-                        // shortcuts work straight away; another field keeps the focus it took.
-                        if window.focused(cx).is_none_or(|focused| focused == field) {
-                            window.focus(&s.focus);
-                        }
-                        cx.notify();
-                    }
-                    _ => {}
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                } else {
+                    s.canvas_text_event(input, event, window, cx, Self::commit_text_draft);
                 }
             })
             .detach();
@@ -185,9 +179,7 @@ impl AppView {
             .map(|p| p.output)
             .unwrap_or_default();
         let font_size = new_text_size(output) * zoom;
-        // The draft reads in the colour its layer gets, as the reference's editor does.
         let colour = color(&self.draft_text_colour(draft.page));
-        // The core measures a text layer the same way, so the draft box is the box it becomes.
         let width = if !draft.hugs {
             (draft.rect.width * zoom).max(2.)
         } else if text.is_empty() {
@@ -214,10 +206,8 @@ impl AppView {
                 .fold(2., f64::max)
         };
         let line_height = desegnos_core::ElementTextStyle::default().line_height;
-        // Every line typed grows the box, as the reference's textarea does.
         let lines = text.split('\n').count() as f64;
         let measured = ((font_size * line_height).ceil() + 1.) * lines;
-        // The box is never shorter than the field it holds.
         let height = measured.max(f64::from(crate::theme::CONTROL_LG));
         Some(
             div()
@@ -229,16 +219,15 @@ impl AppView {
                 .border_1()
                 .border_color(crate::theme::tokens(cx).accent)
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
                 .child(
                     Input::new(&input)
                         .appearance(false)
                         .px(px(0.))
                         .py(px(0.))
                         .w_full()
-                        // The field takes the box's height so every typed line stays in view.
                         .h(px(height as f32))
                         .text_size(px(font_size as f32))
-                        // The field spaces its lines as the layer will, so the box holds them.
                         .line_height(relative(
                             desegnos_core::ElementTextStyle::default().line_height as f32,
                         ))
@@ -247,7 +236,6 @@ impl AppView {
         )
     }
 
-    /// Closes the open inline editor, keeping what was typed; React commits on Escape and blur.
     pub(super) fn commit_inline_text(&mut self, cx: &mut Context<Self>) {
         let Some(target) = self.inline_text.take() else {
             return;
@@ -266,54 +254,33 @@ impl AppView {
         let hit = self
             .hits
             .iter()
-            .find(|h| (h.page, h.element.id, h.size) == target)?
-            .clone();
+            .find(|h| (h.page, h.element.id, h.size) == target)?;
+        let rect = hit.rect;
+        let text_colour = color(&hit.element.style.text_style.color);
         let key = format!("inline-text:{}:{}", target.1, target.2);
-        let fresh = !self.fields.contains(&key);
-        let input = self.fields.state(
-            &key,
-            hit.element.text.clone(),
-            FieldMode::Multiline,
-            window,
-            cx,
-        );
+        let (input, fresh) = match self.fields.existing_state(&key) {
+            Some(input) => (input, false),
+            None => (
+                self.fields.state(
+                    &key,
+                    hit.element.text.clone(),
+                    FieldMode::Multiline,
+                    window,
+                    cx,
+                ),
+                true,
+            ),
+        };
         if fresh {
             cx.subscribe_in(&input, window, move |s, input, event, window, cx| {
                 if s.inline_text != Some(target) {
                     return;
                 }
-                match event {
-                    InputEvent::PressEnter { secondary: true } => {
-                        // Ctrl/Cmd+Enter commits the edit, as the reference does, instead of
-                        // typing a new line; the canvas must not read it as the Preview shortcut.
-                        drop_entered_newline(input, window, cx);
-                        s.commit_inline_text(cx);
-                        cx.stop_propagation();
-                        window.focus(&s.focus);
-                        cx.notify();
-                    }
-                    InputEvent::PressEnter { secondary: false } => {
-                        // Enter types a new line; the canvas must not read it as a shortcut and
-                        // reopen the edit over the text being typed.
-                        cx.stop_propagation();
-                    }
-                    InputEvent::Blur => {
-                        let field = input.read(cx).focus_handle(cx);
-                        s.commit_inline_text(cx);
-                        // Editing ends with the keyboard back on the canvas, as the reference does,
-                        // unless another field took the focus.
-                        if window.focused(cx).is_none_or(|focused| focused == field) {
-                            window.focus(&s.focus);
-                        }
-                        cx.notify();
-                    }
-                    _ => {}
-                }
+                s.canvas_text_event(input, event, window, cx, Self::commit_inline_text);
             })
             .detach();
             input.update(cx, |input, cx| input.focus(window, cx));
         }
-        let rect = hit.rect;
         let [x, y, zoom] = self.camera;
         Some(
             div()
@@ -326,12 +293,12 @@ impl AppView {
                 .border_1()
                 .border_color(rgb(0x0d99ff))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
                 .child(
                     Input::new(&input)
                         .appearance(false)
                         .w_full()
-                        // The typing reads in the layer's own text colour, as the reference does.
-                        .text_color(color(&hit.element.style.text_style.color)),
+                        .text_color(text_colour),
                 ),
         )
     }

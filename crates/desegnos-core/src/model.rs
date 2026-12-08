@@ -7,6 +7,7 @@ use crate::validation::validate_text;
 use crate::{
     Error, Result, attachments::RequestAttachment, dossier::GenerationDossier, elements::Element,
     elements::LinkedDefinition, limits::MAX_APPLIED_JOBS, validation::ensure,
+    validation::ensure_lazy,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -14,33 +15,58 @@ use uuid::Uuid;
 
 pub const SCHEMA_VERSION: u32 = 14;
 
-#[derive(ts_rs::TS, Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum Appearance {
     Light,
     Dark,
 }
 
-#[derive(ts_rs::TS, Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum GenerationMode {
     Fuzzy,
     Strict,
 }
 
-#[derive(ts_rs::TS, Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum GridUnit {
     Pixels,
     Percent,
 }
 
-#[derive(ts_rs::TS, Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum GridKind {
+    #[default]
+    Dots,
+    Lines,
+    Crosses,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct GridSettings {
     pub spacing: f64,
     pub unit: GridUnit,
     pub snap: bool,
+    #[serde(default)]
+    pub kind: GridKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    #[serde(default = "default_true")]
+    pub snap_grid: bool,
+    #[serde(default = "default_true")]
+    pub snap_elements: bool,
+    #[serde(default = "default_true")]
+    pub snap_guides: bool,
+    #[serde(default = "default_true")]
+    pub snap_page: bool,
 }
 
 impl Default for GridSettings {
@@ -49,6 +75,12 @@ impl Default for GridSettings {
             spacing: 8.0,
             unit: GridUnit::Pixels,
             snap: true,
+            kind: GridKind::Dots,
+            color: None,
+            snap_grid: true,
+            snap_elements: true,
+            snap_guides: true,
+            snap_page: true,
         }
     }
 }
@@ -62,9 +94,9 @@ impl GridSettings {
                 ..=crate::limits::GRID_PERCENT_MAX)
                 .contains(&self.spacing),
         };
-        ensure(
+        ensure_lazy(
             self.spacing.is_finite() && valid,
-            format!(
+            || format!(
                 "Grid spacing must be between {} and {} pixels, or {} and {} percent.",
                 crate::limits::GRID_PIXEL_MIN,
                 crate::limits::GRID_PIXEL_MAX,
@@ -75,7 +107,7 @@ impl GridSettings {
     }
 }
 
-#[derive(ts_rs::TS, Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Viewport {
     pub width: u32,
@@ -84,17 +116,17 @@ pub struct Viewport {
 
 impl Viewport {
     pub fn validate(&self) -> Result<()> {
-        ensure(
+        ensure_lazy(
             (1..=MAX_VIEWPORT_SIDE).contains(&self.width)
                 && (1..=MAX_VIEWPORT_SIDE).contains(&self.height),
-            format!(
+            || format!(
                 "Viewport dimensions must be between 1 and {MAX_VIEWPORT_SIDE} pixels wide and high."
             ),
         )
     }
 }
 
-#[derive(ts_rs::TS, Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Rect {
     pub x: f64,
@@ -129,8 +161,7 @@ impl Rect {
     }
 }
 
-/// A point in canvas coordinates, used by request-area outlines.
-#[derive(ts_rs::TS, Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RequestPoint {
     pub x: f64,
@@ -146,9 +177,7 @@ impl RequestPoint {
     }
 }
 
-/// What a pending request may change. A request keeps its targets until it is applied or
-/// removed, so the request box can be edited without losing its scope.
-#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
 pub enum RequestTarget {
     Element {
@@ -186,17 +215,34 @@ impl RequestTarget {
         }
     }
 
-    /// The boundary a target belongs to, when it has one.
     pub fn page(&self) -> Option<Uuid> {
         match self {
             Self::Element { page, .. } | Self::Boundary { page, .. } => Some(*page),
             Self::Reference { .. } | Self::Pointer { .. } => None,
         }
     }
+
+    pub(crate) fn exists_in(
+        &self,
+        pages: &BTreeMap<Uuid, &Page>,
+        references: &BTreeSet<Uuid>,
+        pointers: &BTreeSet<Uuid>,
+    ) -> bool {
+        match self {
+            Self::Element { page, size, id } => pages.get(page).is_some_and(|page| {
+                size.is_none_or(|size| page.size(size).is_some())
+                    && crate::elements::find_element(&page.elements, *id).is_some()
+            }),
+            Self::Boundary { page, size } => pages
+                .get(page)
+                .is_some_and(|page| size.is_none_or(|size| page.size(size).is_some())),
+            Self::Reference { id } => references.contains(id),
+            Self::Pointer { id } => pointers.contains(id),
+        }
+    }
 }
 
-/// The outline of a request area. Coverage uses the real outline, not the bounding box.
-#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
 pub enum RequestShape {
     Rect { rect: Rect },
@@ -210,9 +256,9 @@ impl RequestShape {
         match self {
             Self::Rect { rect } | Self::Ellipse { rect } => rect.validate(),
             Self::Polygon { points } | Self::Freehand { points } => {
-                ensure(
+                ensure_lazy(
                     (3..=crate::limits::MAX_REQUEST_SHAPE_POINTS).contains(&points.len()),
-                    format!(
+                    || format!(
                         "A request area needs between 3 and {} points.",
                         crate::limits::MAX_REQUEST_SHAPE_POINTS
                     ),
@@ -225,7 +271,6 @@ impl RequestShape {
         }
     }
 
-    /// Axis-aligned bounds of the outline, used to place new content and its marker.
     pub fn bounds(&self) -> Rect {
         match self {
             Self::Rect { rect } | Self::Ellipse { rect } => *rect,
@@ -257,12 +302,9 @@ impl RequestShape {
     }
 }
 
-/// Where a request area sits: inside one boundary size, or free on the canvas.
-#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RequestArea {
-    /// The boundary page the area was drawn in; absent means canvas coordinates outside every
-    /// boundary. Canvas coordinates use the same origin as boundary positions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub page: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -280,9 +322,7 @@ impl RequestArea {
     }
 }
 
-/// A request waiting for Generate. Requests belong to the project, so they can target any mix
-/// of layers, boundaries, reference items and pointers, with or without a drawn area.
-#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PendingRequest {
     pub id: Uuid,
@@ -294,18 +334,15 @@ pub struct PendingRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub area: Option<RequestArea>,
     pub requested_at: String,
-    /// Original boundary order on the single follow-up for untouched empty boundaries.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub boundary_retry_order: Vec<Uuid>,
 }
 
 impl PendingRequest {
-    /// A request with words is waiting for Generate; an empty one is still being drafted.
     pub fn is_described(&self) -> bool {
         !self.text.trim().is_empty()
     }
 
-    /// The layer this request is asked of when it targets that layer alone.
     pub(crate) fn sole_layer(&self) -> Option<Uuid> {
         match self.targets.as_slice() {
             [RequestTarget::Element { id, .. }] if self.area.is_none() => Some(*id),
@@ -329,9 +366,9 @@ impl PendingRequest {
         for attachment in &self.attachments {
             attachment.validate()?;
         }
-        ensure(
+        ensure_lazy(
             self.targets.len() <= MAX_REQUEST_TARGETS,
-            format!(
+            || format!(
                 "A request targets at most {} things.",
                 crate::limits::MAX_REQUEST_TARGETS
             ),
@@ -339,10 +376,10 @@ impl PendingRequest {
         for target in &self.targets {
             target.validate()?;
         }
-        ensure(
+        ensure_lazy(
             self.boundary_retry_order.len() <= MAX_REQUEST_TARGETS
                 && self.boundary_retry_order.iter().all(|id| !id.is_nil()),
-            format!(
+            || format!(
                 "A boundary follow-up needs at most {} valid original boundaries.",
                 crate::limits::MAX_REQUEST_TARGETS
             ),
@@ -354,19 +391,14 @@ impl PendingRequest {
     }
 }
 
-/// How a page behaves inside its canvas boundary.
-#[derive(ts_rs::TS, Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub enum BoundaryKind {
-    /// Fixed width, grows taller as content is added.
     Page,
-    /// Fixed size, content beyond it clips.
     Screen,
 }
 
-/// What a boundary ships as. Websites and apps are built by the AI from the element tree;
-/// slides and images are rendered directly from it.
-#[derive(ts_rs::TS, Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum OutputType {
     #[default]
@@ -384,16 +416,12 @@ impl OutputType {
         }
     }
 
-    /// Websites and apps are written by the AI export job; slides and images render directly.
     pub fn needs_ai(self) -> bool {
         matches!(self, Self::Webpage)
     }
 }
 
-/// One screen size of a page boundary. A page has one or more sizes drawn side by side on the
-/// canvas; the first is the base size, whose element values every other size inherits unless it
-/// overrides them.
-#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PageSize {
     pub id: Uuid,
@@ -406,6 +434,15 @@ pub struct PageSize {
 }
 
 impl PageSize {
+    pub fn rect(&self) -> Rect {
+        Rect {
+            x: self.x,
+            y: self.y,
+            width: self.width as f64,
+            height: self.height as f64,
+        }
+    }
+
     pub fn validate(&self) -> Result<()> {
         ensure(!self.id.is_nil(), "A size needs a nonempty identifier.")?;
         validate_text(&self.label, "Size name", 60, true)?;
@@ -421,8 +458,7 @@ impl PageSize {
     }
 }
 
-/// A common size offered when adding a linked size to a boundary.
-#[derive(ts_rs::TS, Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum SizePreset {
     Phone,
@@ -432,7 +468,6 @@ pub enum SizePreset {
 }
 
 impl SizePreset {
-    /// The width, height and name of a preset; Custom uses the caller's values.
     pub fn dimensions(self, width: u32, height: u32) -> (String, u32, u32) {
         match self {
             Self::Phone => ("Phone".into(), 390, 844),
@@ -443,8 +478,7 @@ impl SizePreset {
     }
 }
 
-/// The starter boundaries a new untitled project can begin with.
-#[derive(ts_rs::TS, Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum CanvasTemplate {
     #[default]
@@ -487,7 +521,8 @@ impl CanvasTemplate {
             output,
             sizes,
             background: crate::limits::DEFAULT_PAGE_BACKGROUND.into(),
-            elements: vec![],
+            elements: vec![].into(),
+            code: None,
         }
     }
 
@@ -495,7 +530,6 @@ impl CanvasTemplate {
         match self {
             Self::Blank => vec![],
             Self::Website => {
-                // Desktop is the base size; Tablet and Phone inherit from it.
                 let desktop = Self::size(
                     crate::limits::DEFAULT_PICTURE_WIDTH,
                     900,
@@ -544,7 +578,6 @@ impl CanvasTemplate {
     }
 }
 
-/// The name a new size gets from its width, so a boundary reads as Phone, Tablet or Desktop.
 pub const SIZE_LABELS: &[(u32, &str)] = &[(0, "Phone"), (700, "Tablet"), (1024, "Desktop")];
 pub fn size_label(width: u32) -> &'static str {
     SIZE_LABELS
@@ -555,9 +588,7 @@ pub fn size_label(width: u32) -> &'static str {
         .1
 }
 
-/// One size's spot on the project canvas, as sent by a layout command. Field names stay
-/// snake_case like every other command argument.
-#[derive(ts_rs::TS, Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct CanvasPlacement {
     pub page_id: Uuid,
@@ -583,9 +614,7 @@ impl CanvasPlacement {
     }
 }
 
-/// A saved camera position, so the user can return to a part of the canvas. Views belong to
-/// the project file and never affect what ships.
-#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct NamedView {
     pub id: Uuid,
@@ -610,8 +639,7 @@ impl NamedView {
     }
 }
 
-/// One reference item's spot on the project canvas, moved when a boundary pushes it aside.
-#[derive(ts_rs::TS, Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct ReferencePlacement {
     pub item_id: Uuid,
@@ -619,9 +647,7 @@ pub struct ReferencePlacement {
     pub y: f64,
 }
 
-/// A reference item's content. Reference items are material the AI may read, and
-/// nothing outside every boundary ever ships.
-#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(
     tag = "kind",
     rename_all = "camelCase",
@@ -629,7 +655,6 @@ pub struct ReferencePlacement {
     deny_unknown_fields
 )]
 pub enum ReferenceKind {
-    /// A design layer outside every boundary, retained for a lossless round trip.
     Element {
         element: Box<crate::elements::Element>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -642,10 +667,8 @@ pub enum ReferenceKind {
         url: String,
         title: String,
     },
-    /// A picture already stored in `project.pictures`; bytes never leave the project.
     Image {
         picture: Uuid,
-        /// The original file name, when the project still knows it; context sends names only.
         #[serde(default, skip_serializing_if = "String::is_empty")]
         name: String,
     },
@@ -654,7 +677,7 @@ pub enum ReferenceKind {
     },
 }
 
-#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ReferenceItem {
     pub id: Uuid,
@@ -666,12 +689,11 @@ impl ReferenceItem {
     pub fn validate(&self, project: &Project) -> Result<()> {
         self.rect.validate()?;
         match &self.kind {
-            // Stored trees are validated with the project-wide element ids and limits.
             ReferenceKind::Element { .. } => {}
             ReferenceKind::Note { text } => {
-                ensure(
+                ensure_lazy(
                     text.chars().count() <= MAX_PROMPT_CHARS && !text.contains('\0'),
-                    format!(
+                    || format!(
                         "Reference notes are limited to {} characters.",
                         crate::limits::MAX_PROMPT_CHARS
                     ),
@@ -700,50 +722,36 @@ impl ReferenceItem {
     }
 }
 
-/// Where a pointer starts: a layer inside a page, or the page boundary itself. `size_id` names
-/// the linked size the endpoint was drawn in, when the page has more than one.
-#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(
-    tag = "kind",
-    rename_all = "camelCase",
-    rename_all_fields = "camelCase",
-    deny_unknown_fields
-)]
-pub enum PointerSource {
-    Element {
-        page_id: Uuid,
-        element_id: Uuid,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        size_id: Option<Uuid>,
-    },
-    Boundary {
-        page_id: Uuid,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        size_id: Option<Uuid>,
-    },
+macro_rules! pointer_endpoint {
+    ($name:ident $(, $derive:ident)*; $($extra:tt)*) => {
+        #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq $(, $derive)*)]
+        #[serde(
+            tag = "kind",
+            rename_all = "camelCase",
+            rename_all_fields = "camelCase",
+            deny_unknown_fields
+        )]
+        pub enum $name {
+            Element {
+                page_id: Uuid,
+                element_id: Uuid,
+                #[serde(default, skip_serializing_if = "Option::is_none")]
+                size_id: Option<Uuid>,
+            },
+            Boundary {
+                page_id: Uuid,
+                #[serde(default, skip_serializing_if = "Option::is_none")]
+                size_id: Option<Uuid>,
+            },
+            $($extra)*
+        }
+    };
 }
 
-/// Where a pointer goes. A change pointer grants edit permission; a reference pointer only
-/// reads its target. Reference items and URLs are always read only.
-#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(
-    tag = "kind",
-    rename_all = "camelCase",
-    rename_all_fields = "camelCase",
-    deny_unknown_fields
-)]
-pub enum PointerTarget {
-    Element {
-        page_id: Uuid,
-        element_id: Uuid,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        size_id: Option<Uuid>,
-    },
-    Boundary {
-        page_id: Uuid,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        size_id: Option<Uuid>,
-    },
+pointer_endpoint!(PointerSource, Hash;);
+
+pointer_endpoint! {
+    PointerTarget;
     Reference {
         item_id: Uuid,
     },
@@ -752,8 +760,7 @@ pub enum PointerTarget {
     },
 }
 
-/// What Play can do with a simple pointer. Everything else exports only.
-#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(
     tag = "kind",
     rename_all = "camelCase",
@@ -768,17 +775,14 @@ pub enum PlayAction {
     Swap { element: Uuid, with_element: Uuid },
 }
 
-/// The generated code a pointer produced: a fingerprint of its marked fragments and the comment
-/// it was generated from.
-#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PointerWiring {
     pub fingerprint: String,
     pub generated_comment: String,
 }
 
-/// One boundary as an export wrote it.
-#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ExportedPage {
     pub page_id: Uuid,
@@ -786,31 +790,24 @@ pub struct ExportedPage {
     pub output: OutputType,
 }
 
-/// The code one pointer produced: a fingerprint of its marked fragments and the comment the
-/// export was written for. A pointer with no marked fragments is not recorded.
-#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ExportedPointer {
     pub fingerprint: String,
     pub comment: String,
 }
 
-/// What the last export produced. Kept in the project so the canvas can compare its comments
-/// and recompute pointer fingerprints from the destination folder.
-#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ExportRecord {
     pub id: Uuid,
     pub project_id: Uuid,
-    /// The project database version the export was written from.
     pub version: i64,
-    /// The absolute export folder, or empty when only behaviour code has been cached.
     pub destination: String,
     pub exported_at: String,
     pub pages: Vec<ExportedPage>,
     #[serde(default)]
     pub pointers: BTreeMap<Uuid, ExportedPointer>,
-    /// Accepted behaviour code, independent of visual/text edits.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub behaviours: BTreeMap<Uuid, crate::export::ExportBehaviour>,
 }
@@ -831,9 +828,9 @@ impl ExportRecord {
             "An export destination must be absolute, or empty for a behaviour-only cache.",
         )?;
         validate_text(&self.exported_at, "Export time", 64, true)?;
-        ensure(
+        ensure_lazy(
             self.pages.len() <= MAX_PAGES,
-            format!(
+            || format!(
                 "An export records at most {} boundaries.",
                 crate::limits::MAX_PAGES
             ),
@@ -845,9 +842,9 @@ impl ExportRecord {
             )?;
             validate_path(&page.path)?;
         }
-        ensure(
+        ensure_lazy(
             self.pointers.len() <= MAX_POINTERS,
-            format!(
+            || format!(
                 "An export records at most {} pointers.",
                 crate::limits::MAX_POINTERS
             ),
@@ -869,20 +866,15 @@ impl ExportRecord {
     }
 }
 
-/// What a pointer lets a request do with its target.
-#[derive(ts_rs::TS, Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum PointerKind {
-    /// The AI may read the target as context, never change it.
     #[default]
     Reference,
-    /// The AI may read and change the target; behaviour comments compile at export.
     Change,
 }
 
-/// A line from a frame or boundary to what it grants the AI permission to read or change.
-/// The comment is the spec; a missing endpoint leaves the pointer in place and broken.
-#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Pointer {
     pub id: Uuid,
@@ -893,7 +885,6 @@ pub struct Pointer {
     pub kind: PointerKind,
     #[serde(default)]
     pub wiring: Option<PointerWiring>,
-    /// A simple action the comment asks for, and the comment it was classified from.
     #[serde(
         default,
         deserialize_with = "crate::validation::required_nullable",
@@ -905,7 +896,6 @@ pub struct Pointer {
 }
 
 impl Pointer {
-    /// A layer or boundary's own export-only behaviour, shared by all linked sizes.
     pub fn is_behaviour(&self) -> bool {
         match (&self.from, &self.to) {
             (
@@ -979,7 +969,6 @@ impl Pointer {
 
 pub(crate) fn normalized_swatch(color: &str) -> String {
     let hex = color.trim().trim_start_matches('#').to_ascii_lowercase();
-    // #rgb and #rrggbb describe the same colour; store the canonical six digits.
     let hex = if hex.len() == 3 {
         hex.chars().flat_map(|c| [c, c]).collect()
     } else {
@@ -1000,21 +989,140 @@ pub(crate) fn reference_picture_name(picture: Uuid, name: &str) -> String {
     }
 }
 
-#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(transparent)]
+pub struct RootElements(std::sync::Arc<Vec<Element>>);
+
+impl RootElements {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    pub fn witness(&self) -> std::sync::Weak<Vec<Element>> {
+        std::sync::Arc::downgrade(&self.0)
+    }
+
+    pub fn matches_witness(&self, witness: &std::sync::Weak<Vec<Element>>) -> bool {
+        witness
+            .upgrade()
+            .is_some_and(|live| std::sync::Arc::ptr_eq(&live, &self.0))
+    }
+
+    pub fn into_vec(self) -> Vec<Element> {
+        match std::sync::Arc::try_unwrap(self.0) {
+            Ok(elements) => elements,
+            Err(shared) => (*shared).clone(),
+        }
+    }
+}
+
+impl Default for RootElements {
+    fn default() -> Self {
+        Self(std::sync::Arc::new(Vec::new()))
+    }
+}
+
+impl std::ops::Deref for RootElements {
+    type Target = Vec<Element>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for RootElements {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        std::sync::Arc::make_mut(&mut self.0)
+    }
+}
+
+impl AsRef<[Element]> for RootElements {
+    fn as_ref(&self) -> &[Element] {
+        self.0.as_slice()
+    }
+}
+
+impl AsMut<[Element]> for RootElements {
+    fn as_mut(&mut self) -> &mut [Element] {
+        std::ops::DerefMut::deref_mut(self).as_mut_slice()
+    }
+}
+
+impl From<Vec<Element>> for RootElements {
+    fn from(elements: Vec<Element>) -> Self {
+        Self(std::sync::Arc::new(elements))
+    }
+}
+
+impl From<&[Element]> for RootElements {
+    fn from(elements: &[Element]) -> Self {
+        elements.to_vec().into()
+    }
+}
+
+impl FromIterator<Element> for RootElements {
+    fn from_iter<I: IntoIterator<Item = Element>>(iter: I) -> Self {
+        iter.into_iter().collect::<Vec<_>>().into()
+    }
+}
+
+impl IntoIterator for RootElements {
+    type Item = Element;
+    type IntoIter = std::vec::IntoIter<Element>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.into_vec().into_iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a RootElements {
+    type Item = &'a Element;
+    type IntoIter = std::slice::Iter<'a, Element>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a mut RootElements {
+    type Item = &'a mut Element;
+    type IntoIter = std::slice::IterMut<'a, Element>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        std::ops::DerefMut::deref_mut(self).iter_mut()
+    }
+}
+
+impl PartialEq<Vec<Element>> for RootElements {
+    fn eq(&self, other: &Vec<Element>) -> bool {
+        self.0.as_slice() == other.as_slice()
+    }
+}
+
+impl PartialEq<RootElements> for Vec<Element> {
+    fn eq(&self, other: &RootElements) -> bool {
+        self.as_slice() == other.0.as_slice()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Page {
     pub id: Uuid,
     pub name: String,
     pub path: String,
     pub included: bool,
-    /// What this boundary ships as: a page, slide or image.
     #[serde(default)]
     pub output: OutputType,
-    /// Linked sizes, base first. Every size draws its own boundary on the canvas.
     pub sizes: Vec<PageSize>,
     pub background: String,
-    /// Root layers of this boundary, back to front.
-    pub elements: Vec<Element>,
+    pub elements: RootElements,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<crate::PageCode>,
 }
 
 impl Page {
@@ -1043,6 +1151,10 @@ impl Page {
         self.sizes.first().expect("a validated page has a size")
     }
 
+    fn has_size(&self, size: Option<Uuid>) -> bool {
+        self.sizes.iter().any(|item| size.is_none_or(|size| size == item.id))
+    }
+
     pub fn base_size_id(&self) -> Uuid {
         self.base_size().id
     }
@@ -1055,7 +1167,6 @@ impl Page {
         self.sizes.iter_mut().find(|size| size.id == id)
     }
 
-    /// The page's base viewport, the size the design starts from.
     pub fn viewport(&self) -> Viewport {
         let base = self.base_size();
         Viewport {
@@ -1065,7 +1176,7 @@ impl Page {
     }
 }
 
-#[derive(ts_rs::TS, Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Brief {
     pub purpose: String,
@@ -1074,7 +1185,7 @@ pub struct Brief {
     pub tone: String,
 }
 
-#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(
     tag = "kind",
     content = "id",
@@ -1087,7 +1198,7 @@ pub enum Scope {
     Element(Uuid),
 }
 
-#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Decision {
     pub id: Uuid,
@@ -1098,7 +1209,7 @@ pub struct Decision {
     pub accepted_at_revision: u64,
 }
 
-#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DesignException {
     pub id: Uuid,
@@ -1108,14 +1219,14 @@ pub struct DesignException {
     pub accepted_at_revision: u64,
 }
 
-#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ColourStyle {
     pub id: Uuid,
     pub name: String,
     pub value: String,
 }
-#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TextStyle {
     pub id: Uuid,
@@ -1127,7 +1238,7 @@ pub struct TextStyle {
     pub letter_spacing: f64,
     pub italic: bool,
 }
-#[derive(ts_rs::TS, Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ProjectStyles {
     pub colours: Vec<ColourStyle>,
@@ -1135,10 +1246,11 @@ pub struct ProjectStyles {
 }
 impl ProjectStyles {
     pub fn resolve(&self, style: &mut crate::elements::ElementStyle) {
-        let colour = |id| {
+        let colour = |id: Option<Uuid>| {
+            let id = id?;
             self.colours
                 .iter()
-                .find(|c| Some(c.id) == id)
+                .find(|c| c.id == id)
                 .map(|c| c.value.clone())
         };
         if let Some(value) = colour(style.references.fill) {
@@ -1150,10 +1262,8 @@ impl ProjectStyles {
         if let Some(value) = colour(style.references.text_colour) {
             style.text_style.color = value;
         }
-        if let Some(text) = self
-            .text
-            .iter()
-            .find(|t| Some(t.id) == style.references.text)
+        if let Some(id) = style.references.text
+            && let Some(text) = self.text.iter().find(|t| t.id == id)
         {
             style.text_style.font_family = text.font_family.clone();
             style.text_style.size = text.size;
@@ -1180,9 +1290,9 @@ impl ProjectStyles {
         )
     }
     fn validate(&self) -> Result<()> {
-        ensure(
+        ensure_lazy(
             self.colours.len() + self.text.len() <= crate::limits::MAX_PROJECT_STYLES,
-            format!(
+            || format!(
                 "A project supports at most {} styles.",
                 crate::limits::MAX_PROJECT_STYLES
             ),
@@ -1222,7 +1332,7 @@ impl ProjectStyles {
     }
 }
 
-#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Project {
     #[serde(default)]
@@ -1244,22 +1354,14 @@ pub struct Project {
     pub imported_identity: Option<crate::identity::ImportedIdentity>,
     #[serde(default)]
     pub pictures: BTreeMap<Uuid, std::sync::Arc<str>>,
-    /// Everything outside every boundary: reference the AI can read that never ships.
     #[serde(default)]
     pub reference: Vec<ReferenceItem>,
-    /// Lines from a frame or boundary to what its comment may read or change. A pointer
-    /// outlives what it references so a deleted target can be reattached.
     #[serde(default)]
     pub pointers: Vec<Pointer>,
-    /// Named elements every copy shares. Copies store their own position, parent and request
-    /// history; a definition outlives its last copy.
     #[serde(default)]
     pub linked: BTreeMap<Uuid, LinkedDefinition>,
-    /// Requests waiting for Generate. They belong to the project, not to one layer, because a
-    /// request can target several layers, boundaries, reference items and pointers at once.
     #[serde(default)]
     pub requests: Vec<PendingRequest>,
-    /// Saved camera positions for returning to a part of the canvas.
     #[serde(default)]
     pub views: Vec<NamedView>,
     pub decisions: Vec<Decision>,
@@ -1267,7 +1369,6 @@ pub struct Project {
     pub applied_job_ids: Vec<Uuid>,
     #[serde(deserialize_with = "crate::validation::required_nullable")]
     pub latest_generation: Option<GenerationDossier>,
-    /// The last export written from this project, so pointer clashes can compare against it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_export: Option<ExportRecord>,
 }
@@ -1304,17 +1405,9 @@ impl Project {
         let references: BTreeSet<Uuid> = self.reference.iter().map(|item| item.id).collect();
         let pointers: BTreeSet<Uuid> = self.pointers.iter().map(|pointer| pointer.id).collect();
         self.requests.retain_mut(|request| {
-            request.targets.retain(|target| match target {
-                RequestTarget::Element { page, size, id } => pages.get(page).is_some_and(|page| {
-                    size.is_none_or(|size| page.sizes.iter().any(|item| item.id == size))
-                        && crate::elements::find_element(&page.elements, *id).is_some()
-                }),
-                RequestTarget::Boundary { page, size } => pages.get(page).is_some_and(|page| {
-                    size.is_none_or(|size| page.sizes.iter().any(|item| item.id == size))
-                }),
-                RequestTarget::Reference { id } => references.contains(id),
-                RequestTarget::Pointer { id } => pointers.contains(id),
-            });
+            request
+                .targets
+                .retain(|target| target.exists_in(&pages, &references, &pointers));
             if let Some(area) = &request.area
                 && area.page.is_some_and(|page| !pages.contains_key(&page))
             {
@@ -1324,22 +1417,21 @@ impl Project {
         });
     }
 
+    pub(crate) fn validate_name(name: &str) -> Result<()> {
+        validate_text(name, "Project name", crate::limits::MAX_NAME_CHARS, true)
+    }
+
     pub fn validate(&self) -> Result<()> {
         ensure(
             self.schema_version == SCHEMA_VERSION,
             "This project uses an unsupported schema version. The original has not been changed.",
         )?;
-        validate_text(
-            &self.name,
-            "Project name",
-            crate::limits::MAX_NAME_CHARS,
-            true,
-        )?;
+        Self::validate_name(&self.name)?;
         self.grid_settings.validate()?;
         self.styles.validate()?;
-        ensure(
+        ensure_lazy(
             self.requests.len() <= MAX_REQUESTS,
-            format!(
+            || format!(
                 "A project holds at most {} pending requests.",
                 crate::limits::MAX_REQUESTS
             ),
@@ -1355,12 +1447,7 @@ impl Project {
                 match target {
                     RequestTarget::Element { page, size, id } => {
                         let page = self.page(*page)?;
-                        ensure(
-                            page.sizes
-                                .iter()
-                                .any(|item| size.is_none_or(|size| size == item.id)),
-                            "A request target names a size this boundary does not have.",
-                        )?;
+                        ensure(page.has_size(*size), "A request target names a size this boundary does not have.")?;
                         ensure(
                             crate::elements::find_element(&page.elements, *id).is_some(),
                             "A request targets a layer that no longer exists.",
@@ -1368,12 +1455,7 @@ impl Project {
                     }
                     RequestTarget::Boundary { page, size } => {
                         let page = self.page(*page)?;
-                        ensure(
-                            page.sizes
-                                .iter()
-                                .any(|item| size.is_none_or(|size| size == item.id)),
-                            "A request target names a size this boundary does not have.",
-                        )?;
+                        ensure(page.has_size(*size), "A request target names a size this boundary does not have.")?;
                     }
                     RequestTarget::Reference { id } => ensure(
                         self.reference.iter().any(|item| item.id == *id),
@@ -1389,16 +1471,12 @@ impl Project {
                 && let Some(page_id) = area.page
             {
                 let page = self.page(page_id)?;
-                ensure(
-                    area.size
-                        .is_none_or(|size| page.sizes.iter().any(|item| item.id == size)),
-                    "A request area names a size this boundary does not have.",
-                )?;
+                ensure(page.has_size(area.size), "A request area names a size this boundary does not have.")?;
             }
         }
-        ensure(
+        ensure_lazy(
             self.views.len() <= MAX_NAMED_VIEWS,
-            format!(
+            || format!(
                 "A project holds at most {} named views.",
                 crate::limits::MAX_NAMED_VIEWS
             ),
@@ -1408,9 +1486,9 @@ impl Project {
             ensure(view_ids.insert(view.id), "View identifiers must be unique.")?;
             view.validate()?;
         }
-        ensure(
+        ensure_lazy(
             self.pages.len() <= MAX_PAGES,
-            format!(
+            || format!(
                 "A project contains at most {} pages.",
                 crate::limits::MAX_PAGES
             ),
@@ -1424,8 +1502,6 @@ impl Project {
                     "Identity asset identifiers must be unique.",
                 )?;
             }
-        }
-        if let Some(identity) = &self.imported_identity {
             for photo in &identity.photos {
                 ensure(
                     ids.insert(photo.id),
@@ -1439,9 +1515,9 @@ impl Project {
                 "Project picture identifiers must be unique.",
             )?;
         }
-        ensure(
+        ensure_lazy(
             self.reference.len() <= MAX_REFERENCE_ITEMS,
-            format!(
+            || format!(
                 "A reference holds at most {} items.",
                 crate::limits::MAX_REFERENCE_ITEMS
             ),
@@ -1450,9 +1526,9 @@ impl Project {
             ensure(ids.insert(item.id), "Project identifiers must be unique.")?;
             item.validate(self)?;
         }
-        ensure(
+        ensure_lazy(
             self.pointers.len() <= MAX_POINTERS,
-            format!(
+            || format!(
                 "A project holds at most {} pointers.",
                 crate::limits::MAX_POINTERS
             ),
@@ -1472,9 +1548,9 @@ impl Project {
             )?;
             pointer.validate()?;
         }
-        ensure(
+        ensure_lazy(
             self.linked.len() <= crate::limits::MAX_LINKED_DEFINITIONS,
-            format!(
+            || format!(
                 "A project holds at most {} linked elements.",
                 crate::limits::MAX_LINKED_DEFINITIONS
             ),
@@ -1512,9 +1588,9 @@ impl Project {
                 paths.insert(page.path.to_lowercase()),
                 "Two pages cannot use the same public path.",
             )?;
-            ensure(
+            ensure_lazy(
                 !page.sizes.is_empty() && page.sizes.len() <= MAX_PAGE_SIZES,
-                format!(
+                || format!(
                     "A boundary needs between 1 and {} sizes.",
                     crate::limits::MAX_PAGE_SIZES
                 ),
@@ -1555,7 +1631,6 @@ impl Project {
             }
         }
         if !self.pages.is_empty() {
-            // The entry points at a real boundary, but any included boundary may be the entry.
             self.page(self.home_page_id)?;
             ensure(
                 self.pages.iter().any(|page| page.included),
@@ -1588,11 +1663,10 @@ impl Project {
                 decision.accepted_at_revision <= self.revision,
                 "A decision cannot come from a future revision.",
             )?;
-            let topic = format!(
-                "{}:{}",
-                serde_json::to_string(&decision.scope).map_err(|e| Error(e.to_string()))?,
-                decision.topic.to_lowercase()
-            );
+            let mut topic =
+                serde_json::to_string(&decision.scope).map_err(|e| Error(e.to_string()))?;
+            topic.push(':');
+            topic.push_str(&decision.topic.to_lowercase());
             ensure(
                 topics.insert(topic),
                 "A scope cannot have duplicate decision topics.",

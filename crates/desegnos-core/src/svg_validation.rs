@@ -1,7 +1,5 @@
 use crate::{Error, Result, validation::ensure};
 use quick_xml::{Reader, events::Event};
-// Imported SVGs are portable images, not documents with scripts, external resources,
-// animation, or HTML. Attribute values are XML-decoded before reference checks.
 pub(crate) fn validate_svg(bytes: &[u8]) -> Result<()> {
     let source = std::str::from_utf8(bytes)
         .map_err(|_| Error("An SVG image must be UTF-8.".into()))?;
@@ -88,8 +86,6 @@ pub(crate) fn validate_svg(bytes: &[u8]) -> Result<()> {
 
 fn validate_svg_paint(value: &str) -> Result<()> {
     let lower = value.to_ascii_lowercase();
-    // Reject CSS escapes, @import and every non-fragment URL (@media and the like stay); alternate spellings
-    // must not conceal a resource request. The original image bytes stay intact.
     ensure(
         !value.contains('\\')
             && !lower.contains("@import")

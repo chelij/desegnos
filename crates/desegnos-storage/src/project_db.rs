@@ -1,31 +1,24 @@
-//! The project file: one SQLite database holding the current design and its whole history.
-//!
-//! Blobs are content-addressed by SHA-256, so an unchanged boundary, reference list or
-//! picture is stored once across every version. A version is a manifest of part hashes with
-//! its parent, time and label. Every save is one transaction with a rollback journal, so
-//! a crash never leaves a half-written project and no journal files linger beside it. Save,
-//! autosave into the hidden `__autosave` branch, alternatives and history all live here;
-//! Tauri commands stay thin.
 use crate::ensure;
 use crate::project_parts::{self, PartData};
-use desegnos_core::{Command, Error, ExportRecord, Project, Result, digest};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params, types::Value as SqlValue};
+use desegnos_core::{
+    Command, Element, Error, ExportRecord, Page, Project, Result, RootElements, digest,
+};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params, types::{Value as SqlValue, ValueRef}};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet, HashMap},
+    hash::{DefaultHasher, Hash, Hasher},
     fs::{self, File, OpenOptions},
     path::{Path, PathBuf},
+    sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
 use uuid::Uuid;
 
-/// The stored format version, kept in `meta` so a future change can migrate it.
 pub const FORMAT_VERSION: u32 = 1;
 pub const FORMAT: &str = "desegnos";
-/// The branch a project starts on, and the one no alternative may delete.
 pub const DEFAULT_BRANCH: &str = "Main";
-/// Unsaved in-memory edits are kept here, out of the visible history.
 pub const AUTOSAVE_BRANCH: &str = "__autosave";
-/// Saves this close together amend the previous version instead of adding one.
 pub const AMEND_WINDOW_MS: i64 = 5_000;
 const MAX_LABEL_CHARS: usize = 120;
 pub const MAX_BRANCH_CHARS: usize = 60;
@@ -64,7 +57,6 @@ fn project_extension(path: &Path) -> bool {
         .is_some_and(|extension| crate::PROJECT_FILE_EXTENSIONS.contains(&extension))
 }
 
-/// What was read from the database at open or after the last save.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileStamp {
     pub project_id: Uuid,
@@ -107,7 +99,6 @@ impl SaveFailure {
     }
 }
 
-/// A project as it currently opens: its design, branch and version.
 #[derive(Clone, Debug)]
 pub struct LoadedProject {
     pub project: Project,
@@ -116,7 +107,6 @@ pub struct LoadedProject {
     pub created_at: i64,
 }
 
-/// Unsaved work found on the hidden autosave branch.
 #[derive(Clone, Debug)]
 pub struct AutosaveProject {
     pub project: Project,
@@ -164,33 +154,61 @@ struct VersionRow {
     manifest: Vec<u8>,
 }
 
-/// The one project database a window has open for writing.
+const MAX_AUTOSAVE_CACHE_BYTES: usize = 4 * 1024 * 1024;
+
+struct CachedBoundary {
+    typed_json: Arc<[u8]>,
+    metadata_json: Arc<[u8]>,
+    hash: String,
+    roots: std::sync::Weak<Vec<Element>>,
+}
+
+type AutosaveCache = BTreeMap<Uuid, CachedBoundary>;
+
 pub struct ProjectDatabase {
     path: PathBuf,
     _lock: File,
     connection: Connection,
+    autosave_cache: RefCell<AutosaveCache>,
 }
 
 impl ProjectDatabase {
-    /// Open an existing project. The sidecar lock stops two windows writing at once.
     pub fn open(path: &Path) -> Result<Self> {
         ensure(
             project_extension(path),
             "Project files must use .desegnos.".to_string(),
         )?;
         let path = resolve_project_path(path)?;
-        let lock = acquire_lock(&path)?;
-        let connection = open_connection(&path, false)?;
-        let database = Self {
-            path,
-            _lock: lock,
-            connection,
-        };
+        let database = Self::connect(path)?;
         database.verify()?;
         Ok(database)
     }
 
-    /// Create a project file holding one version on the default branch.
+    pub fn open_and_migrate(path: &Path, now: i64) -> Result<(Self, Project, Option<PathBuf>)> {
+        let database = Self::open(path)?;
+        let backup = database.migrate_legacy_to_code(now)?;
+        let project = database.load()?.project;
+        Ok((database, project, backup))
+    }
+
+    pub fn migrate_legacy_to_code(&self, now: i64) -> Result<Option<PathBuf>> {
+        let mut project = self.load()?.project;
+        if project.pages.iter().all(|page| page.code.is_some()) {
+            return Ok(None);
+        }
+        let backup = legacy_backup_path(&self.path, now)?;
+        fs::copy(&self.path, &backup).map_err(io)?;
+        if let Ok(file) = fs::File::open(&backup) {
+            let _ = file.sync_all();
+        }
+        if !desegnos_core::migrate_project_to_code(&mut project)? {
+            return Ok(None);
+        }
+        project.revision = project.revision.saturating_add(1);
+        self.save(&project, &[], Some("Migrated to HTML/CSS/JS"), now)?;
+        Ok(Some(backup))
+    }
+
     pub fn create(path: &Path, project: &Project, now: i64) -> Result<Self> {
         ensure(
             project_extension(path),
@@ -216,13 +234,7 @@ impl ProjectDatabase {
         let created = options.open(&path).map_err(io)?;
         created.sync_all().map_err(io)?;
         drop(created);
-        let lock = acquire_lock(&path)?;
-        let connection = open_connection(&path, false)?;
-        let database = Self {
-            path,
-            _lock: lock,
-            connection,
-        };
+        let database = Self::connect(path)?;
         if let Err(error) = database.initialize(project, now) {
             let path = database.path.clone();
             drop(database);
@@ -234,6 +246,17 @@ impl ProjectDatabase {
             return Err(error);
         }
         Ok(database)
+    }
+
+    fn connect(path: PathBuf) -> Result<Self> {
+        let lock = acquire_lock(&path)?;
+        let connection = open_connection(&path, false)?;
+        Ok(Self {
+            path,
+            _lock: lock,
+            connection,
+            autosave_cache: RefCell::default(),
+        })
     }
 
     pub fn path(&self) -> &Path {
@@ -282,7 +305,6 @@ impl ProjectDatabase {
         })
     }
 
-    /// The newest version id on the current branch, recorded with an export.
     pub fn head_version(&self) -> Result<i64> {
         Ok(current_head(&self.connection)?.1)
     }
@@ -291,8 +313,6 @@ impl ProjectDatabase {
         Ok(current_head(&self.connection)?.0)
     }
 
-    /// Record export metadata on the current branch without adding a version. The record is
-    /// overlaid when the branch is loaded, so it never dirties an explicitly saved design.
     pub fn record_export(&self, record: &ExportRecord) -> Result<()> {
         let (branch, _) = current_head(&self.connection)?;
         record_export_meta(&self.connection, &branch, record)
@@ -312,8 +332,6 @@ impl ProjectDatabase {
         })
     }
 
-    /// Save the design as a version on the current branch, amending a version saved moments
-    /// ago on the same branch so quick saves stay one version.
     pub fn save(
         &self,
         project: &Project,
@@ -327,7 +345,6 @@ impl ProjectDatabase {
         Ok(saved)
     }
 
-    /// Save without replacing a file that changed underneath us.
     pub fn save_checked(
         &self,
         project: &Project,
@@ -344,7 +361,6 @@ impl ProjectDatabase {
             .map_err(|error| SaveFailure::new(SaveFailureKind::Io, error.to_string()))
     }
 
-    /// Replace the project after an explicit user choice bound to this observed stamp.
     pub fn save_replacing(
         &self,
         project: &Project,
@@ -369,7 +385,6 @@ impl ProjectDatabase {
             .map_err(|error| SaveFailure::new(SaveFailureKind::Io, error.to_string()))
     }
 
-    /// Throw away every version and start this file again from this project.
     fn reset(&self, project: &Project, now: i64) -> Result<()> {
         project.validate()?;
         let transaction = self.connection.unchecked_transaction().map_err(io)?;
@@ -380,10 +395,18 @@ impl ProjectDatabase {
             .map_err(io)?;
         initialize_tables(&transaction, project, now)?;
         transaction.commit().map_err(io)?;
+        self.autosave_cache.borrow_mut().clear();
         Ok(())
     }
 
-    /// Keep unsaved edits as a version on the hidden autosave branch.
+    pub fn change_token(&self) -> Result<(i64, u64)> {
+        let data_version = self
+            .connection
+            .query_row("PRAGMA data_version", [], |row| row.get(0))
+            .map_err(io)?;
+        Ok((data_version, self.connection.total_changes()))
+    }
+
     pub fn autosave(&self, project: &Project, now: i64) -> Result<()> {
         project.validate()?;
         let transaction = self.connection.unchecked_transaction().map_err(io)?;
@@ -391,7 +414,13 @@ impl ProjectDatabase {
         let head_manifest = version_row(&transaction, head)?
             .map(|row| row.manifest)
             .ok_or_else(|| Error("This project's current version is missing.".into()))?;
-        let manifest = write_parts(&transaction, project)?;
+        let stored_pictures = stored_picture_parts(&head_manifest);
+        let (manifest, next_cache) = write_autosave_parts(
+            &transaction,
+            project,
+            &stored_pictures,
+            &self.autosave_cache.borrow(),
+        )?;
         clear_autosave(&transaction)?;
         if manifest != head_manifest {
             let id = insert_version(
@@ -410,6 +439,7 @@ impl ProjectDatabase {
                 .map_err(io)?;
         }
         transaction.commit().map_err(io)?;
+        self.autosave_cache.replace(next_cache);
         Ok(())
     }
 
@@ -424,24 +454,38 @@ impl ProjectDatabase {
         Ok(())
     }
 
-    /// Every version on the branch's chain, newest first.
     pub fn history(&self) -> Result<ProjectHistoryView> {
         let (branch, head) = current_head(&self.connection)?;
         let mut versions = Vec::new();
         let mut cursor = Some(head);
         let mut seen = BTreeSet::new();
-        while let Some(id) = cursor {
-            ensure(seen.insert(id), "This project history contains a cycle.")?;
-            let row = version_row(&self.connection, id)?
-                .ok_or_else(|| Error("This project history refers to a missing version.".into()))?;
-            versions.push(VersionSummary {
-                id: row.id,
-                parent: row.parent,
-                label: row.label,
-                created_at: row.created_at,
-                head: row.id == head,
-            });
-            cursor = row.parent;
+        {
+            let missing = || Error("This project history refers to a missing version.".into());
+            let mut metadata = self.connection.prepare(
+                "SELECT id, parent, branch, created_at, label,
+                 CASE WHEN typeof(manifest) = 'blob' THEN X'' ELSE manifest END AS manifest
+                 FROM versions WHERE id <= ?1 ORDER BY id DESC"
+            ).map_err(io)?;
+            while let Some(start) = cursor {
+                let mut rows = metadata.query(params![start]).map_err(io)?;
+                while let Some(id) = cursor {
+                    ensure(seen.insert(id), "This project history contains a cycle.")?;
+                    let row = rows.next().map_err(io)?.ok_or_else(missing)?;
+                    if row.get::<_, i64>(0).map_err(io)? != id {
+                        return Err(missing());
+                    }
+                    let parent = row.get(1).map_err(io)?;
+                    let _: String = row.get(2).map_err(io)?;
+                    let created_at = row.get(3).map_err(io)?;
+                    let label = row.get(4).map_err(io)?;
+                    let _: Vec<u8> = row.get(5).map_err(io)?;
+                    versions.push(VersionSummary { id, parent, label, created_at, head: id == head });
+                    cursor = parent;
+                    if cursor != id.checked_sub(1) {
+                        break;
+                    }
+                }
+            }
         }
         let primary = primary_branch(&self.connection)?;
         let mut branches: Vec<BranchSummary> = self
@@ -492,7 +536,6 @@ impl ProjectDatabase {
         project_from_manifest(&self.connection, &row.manifest)
     }
 
-    /// Restore a version as a new version on the current branch. History is never rewritten.
     pub fn restore(&self, version: i64, now: i64) -> Result<Project> {
         let project = self.version_project(version)?;
         let (branch, _) = current_head(&self.connection)?;
@@ -510,7 +553,6 @@ impl ProjectDatabase {
         Ok(project)
     }
 
-    /// Open another branch's current version and make it the file's branch.
     pub fn switch_branch(&self, name: &str) -> Result<LoadedProject> {
         ensure(
             name != AUTOSAVE_BRANCH,
@@ -533,7 +575,6 @@ impl ProjectDatabase {
         })
     }
 
-    /// Start an alternative at the current version and make it the file's branch.
     pub fn create_branch(&self, name: &str) -> Result<String> {
         let name = valid_branch_name(name)?;
         let (current, head) = current_head(&self.connection)?;
@@ -606,7 +647,6 @@ impl ProjectDatabase {
         Ok(to)
     }
 
-    /// Delete an alternative. The primary branch, the current branch and the last branch stay.
     pub fn delete_branch(&self, name: &str) -> Result<()> {
         ensure(
             name != AUTOSAVE_BRANCH,
@@ -654,7 +694,6 @@ impl ProjectDatabase {
             }
         }
         for id in ids {
-            // Any child outside this branch (an autosave, most often) moves to the parent.
             let parent = version_row(&transaction, id)?.and_then(|row| row.parent);
             transaction
                 .execute(
@@ -679,8 +718,6 @@ impl ProjectDatabase {
         Ok(())
     }
 
-    /// Keep every version from the last 7 days, then one per day for 30 days, then one per
-    /// week; drop blobs nothing references; and shrink the file.
     pub fn compact(&self, now: i64) -> Result<CompactReport> {
         let mut removed_versions = 0;
         let transaction = self.connection.unchecked_transaction().map_err(io)?;
@@ -707,17 +744,19 @@ impl ProjectDatabase {
             }
         }
         let referenced = referenced_blobs(&transaction)?;
-        let stored = blob_hashes(&transaction)?;
-        let mut removed_blobs = 0;
-        for hash in stored {
-            if referenced.contains(&hash) {
-                continue;
-            }
+        let mut stored = blob_hashes(&transaction)?;
+        stored.retain(|hash| !referenced.contains(hash));
+        for chunk in stored.chunks(BLOB_FETCH_BATCH) {
+            let placeholders = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
             transaction
-                .execute("DELETE FROM blobs WHERE hash = ?1", params![hash])
+                .prepare_cached(&format!("DELETE FROM blobs WHERE hash IN ({placeholders})"))
+                .map_err(io)?
+                .execute(rusqlite::params_from_iter(chunk))
                 .map_err(io)?;
-            removed_blobs += 1;
         }
+        let removed_blobs = stored.len();
         transaction.commit().map_err(io)?;
         self.connection.execute_batch("VACUUM").map_err(io)?;
         Ok(CompactReport {
@@ -727,7 +766,6 @@ impl ProjectDatabase {
     }
 }
 
-/// Read a project without taking the writing lock, e.g. while it is open in another window.
 pub fn load_project(path: &Path) -> Result<Project> {
     let connection = open_connection(path, true)?;
     let (branch, version) = current_head(&connection)?;
@@ -737,7 +775,6 @@ pub fn load_project(path: &Path) -> Result<Project> {
     overlay_export_record(&connection, &branch, project)
 }
 
-/// Read a project's unsaved work without taking the writing lock, for the recovery list.
 pub fn read_autosave(path: &Path) -> Result<Option<AutosaveProject>> {
     if !project_extension(path) {
         return Ok(None);
@@ -777,8 +814,24 @@ fn lock_path(path: &Path) -> Result<PathBuf> {
     Ok(path.with_file_name(format!(".{}.lock", name.to_string_lossy())))
 }
 
-/// Delete a closed project database and its rollback journal and writer lock.
-/// Files that are already gone are fine.
+fn legacy_backup_path(path: &Path, now: i64) -> Result<PathBuf> {
+    let stem = path
+        .file_stem()
+        .ok_or_else(|| Error("Choose a project filename.".into()))?
+        .to_string_lossy();
+    let base = path.with_file_name(format!("{stem}.legacy-backup-{now}.desegnos"));
+    if !base.exists() {
+        return Ok(base);
+    }
+    for n in 1..10_000 {
+        let candidate = path.with_file_name(format!("{stem}.legacy-backup-{now}-{n}.desegnos"));
+        if !candidate.exists() {
+            return Ok(candidate);
+        }
+    }
+    Err(Error("Could not allocate a unique legacy backup filename.".into()))
+}
+
 pub fn remove_project_files(path: &Path) -> Result<()> {
     let name = path
         .file_name()
@@ -845,7 +898,7 @@ fn open_connection(path: &Path, read_only: bool) -> Result<Connection> {
 }
 
 fn initialize_tables(connection: &Connection, project: &Project, now: i64) -> Result<()> {
-    let manifest = write_parts(connection, project)?;
+    let manifest = write_parts(connection, project, &BTreeMap::new())?;
     let version = insert_version(
         connection,
         None,
@@ -982,6 +1035,8 @@ fn primary_branch(connection: &Connection) -> Result<String> {
 }
 
 fn version_row(connection: &Connection, id: i64) -> Result<Option<VersionRow>> {
+    #[cfg(test)]
+    VERSION_ROW_QUERIES.with(|count| count.set(count.get() + 1));
     connection
         .query_row(
             "SELECT id, parent, branch, created_at, label, manifest FROM versions WHERE id = ?1",
@@ -1029,50 +1084,346 @@ fn has_children(connection: &Connection, id: i64) -> Result<bool> {
         .map_err(io)
 }
 
-fn write_parts(connection: &Connection, project: &Project) -> Result<Vec<u8>> {
-    let parts = project_parts::split_project(project)?;
-    let mut hashes = serde_json::Map::new();
-    for (name, part) in parts {
-        let bytes = part.bytes();
-        let hash = digest(bytes);
-        connection
-            .execute(
-                "INSERT OR IGNORE INTO blobs(hash, kind, bytes) VALUES (?1, ?2, ?3)",
-                params![hash, part.kind(), bytes],
-            )
-            .map_err(io)?;
-        hashes.insert(name, serde_json::Value::String(hash));
+fn stored_picture_parts(manifest: &[u8]) -> BTreeMap<String, String> {
+    serde_json::from_slice::<BTreeMap<String, String>>(manifest)
+        .map(|hashes| {
+            hashes
+                .into_iter()
+                .filter(|(name, _)| name.starts_with("picture/"))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn write_parts(
+    connection: &Connection,
+    project: &Project,
+    stored_pictures: &BTreeMap<String, String>,
+) -> Result<Vec<u8>> {
+    write_manifest(
+        connection,
+        project_parts::split_project(project)?,
+        stored_pictures,
+        serde_json::Map::new(),
+    )
+}
+
+fn write_autosave_parts(
+    connection: &Connection,
+    project: &Project,
+    stored_pictures: &BTreeMap<String, String>,
+    previous: &AutosaveCache,
+) -> Result<(Vec<u8>, AutosaveCache)> {
+    let mut header = project_parts::split_project_header(project)?;
+    for page in &project.pages {
+        if let Some(code) = &page.code {
+            header.insert(
+                project_parts::code_html_part(page.id),
+                PartData::Code(code.html.as_bytes().to_vec()),
+            );
+            header.insert(
+                project_parts::code_css_part(page.id),
+                PartData::Code(code.css.as_bytes().to_vec()),
+            );
+            header.insert(
+                project_parts::code_js_part(page.id),
+                PartData::Code(code.js.as_bytes().to_vec()),
+            );
+        }
     }
-    Ok(project_parts::canonical_json(&serde_json::Value::Object(
-        hashes,
-    )))
+    let mut hashes = serde_json::Map::new();
+    let mut next = AutosaveCache::new();
+    let mut remaining = MAX_AUTOSAVE_CACHE_BYTES;
+    let mut typed_json = Vec::new();
+    let mut metadata_json = Vec::new();
+    let cold = previous.is_empty()
+        && project.pages.len() >= 8
+        && project.pages.iter().map(|p| p.elements.len()).sum::<usize>() >= 512;
+    let mut prepared: std::collections::VecDeque<(Vec<u8>, Vec<u8>)> =
+        std::collections::VecDeque::new();
+    let mut contains = connection
+        .prepare_cached("SELECT 1 FROM blobs WHERE hash = ?1 AND kind = 'json'")
+        .map_err(io)?;
+    let mut insert = connection
+        .prepare_cached("INSERT OR IGNORE INTO blobs(hash, kind, bytes) VALUES (?1, 'json', ?2)")
+        .map_err(io)?;
+    for (index, page) in project.pages.iter().enumerate() {
+        if cold && remaining > 0 && prepared.is_empty() {
+            fn prepare_cold<'a>(
+                pages: impl Iterator<Item = &'a Page>,
+            ) -> Result<std::collections::VecDeque<(Vec<u8>, Vec<u8>)>> {
+                fn encode_page(page: &Page) -> Result<(Vec<u8>, Vec<u8>)> {
+                    let typed = serde_json::to_vec(page).map_err(io)?;
+                    let canonical = project_parts::canonical_json_owned(
+                        serde_json::to_value(page).map_err(io)?,
+                    );
+                    Ok((typed, canonical))
+                }
+                let pages: Vec<&Page> = pages.collect();
+                std::thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(pages.len());
+                    let mut results: Vec<Option<Result<(Vec<u8>, Vec<u8>)>>> =
+                        (0..pages.len()).map(|_| None).collect();
+                    for (offset, page) in pages.iter().enumerate() {
+                        match std::thread::Builder::new()
+                            .spawn_scoped(scope, move || encode_page(page))
+                        {
+                            Ok(handle) => handles.push((offset, handle)),
+                            Err(_) => results[offset] = Some(encode_page(page)),
+                        }
+                    }
+                    for (offset, handle) in handles {
+                        results[offset] = Some(
+                            handle
+                                .join()
+                                .map_err(|_| {
+                                    io(std::io::Error::other("cold prepare worker panicked"))
+                                })
+                                .and_then(|result| result),
+                        );
+                    }
+                    let mut prepared = std::collections::VecDeque::new();
+                    for result in results {
+                        prepared.push_back(
+                            result
+                                .ok_or_else(|| {
+                                    Error("missing prepared cold page".into())
+                                })??,
+                        );
+                    }
+                    Ok(prepared)
+                })
+            }
+            prepared = prepare_cold(project.pages[index..].iter().take(4))?;
+        }
+        let mut prepared_page = if cold { prepared.pop_front() } else { None };
+        if remaining == 0 {
+            prepared_page = None;
+        }
+        let page_without_code = if page.code.is_some() {
+            let mut stripped = page.clone();
+            stripped.code = None;
+            Some(stripped)
+        } else {
+            None
+        };
+        let boundary_page = page_without_code.as_ref().unwrap_or(page);
+        let (prepared_typed, prepared_canonical) = match prepared_page {
+            Some((typed, canonical)) if page.code.is_none() => (Some(typed), Some(canonical)),
+            _ => (None, None),
+        };
+        metadata_json.clear();
+        if remaining > 0 || previous.contains_key(&page.id) {
+            let metadata = Page {
+                elements: RootElements::new(),
+                code: None,
+                ..boundary_page.clone()
+            };
+            serde_json::to_writer(&mut metadata_json, &metadata).map_err(io)?;
+        }
+        let cached = cached_boundary(&mut contains, boundary_page, &metadata_json, previous)?;
+        let (hash, typed) = match cached {
+            Some(old) => (old.hash.clone(), Some(Arc::clone(&old.typed_json))),
+            None => {
+                typed_json.clear();
+                if remaining > 0 {
+                    match prepared_typed {
+                        Some(typed) => typed_json = typed,
+                        None => serde_json::to_writer(&mut typed_json, boundary_page).map_err(io)?,
+                    }
+                }
+                let fallback = previous.get(&page.id).filter(|old| {
+                    !typed_json.is_empty() && old.typed_json.as_ref() == typed_json.as_slice()
+                });
+                let fallback = match fallback {
+                    Some(old) if contains.exists([&old.hash]).map_err(io)? => Some(old),
+                    _ => None,
+                };
+                match fallback {
+                    Some(old) => (old.hash.clone(), Some(Arc::clone(&old.typed_json))),
+                    None => {
+                        let bytes = match prepared_canonical {
+                            Some(canonical) => canonical,
+                            None => project_parts::canonical_json_owned(
+                                serde_json::to_value(boundary_page).map_err(io)?,
+                            ),
+                        };
+                        let hash = digest(&bytes);
+                        insert.execute(params![hash, bytes]).map_err(io)?;
+                        (hash, None)
+                    }
+                }
+            }
+        };
+        if !metadata_json.is_empty() {
+            let typed_len = typed.as_ref().map_or(typed_json.len(), |typed| typed.len());
+            if typed_len + metadata_json.len() <= remaining {
+                let typed = typed.unwrap_or_else(|| Arc::from(typed_json.as_slice()));
+                let metadata = previous
+                    .get(&page.id)
+                    .filter(|old| old.metadata_json.as_ref() == metadata_json.as_slice())
+                    .map(|old| Arc::clone(&old.metadata_json))
+                    .unwrap_or_else(|| Arc::from(metadata_json.as_slice()));
+                remaining -= typed.len() + metadata.len();
+                next.insert(
+                    page.id,
+                    CachedBoundary {
+                        typed_json: typed,
+                        metadata_json: metadata,
+                        hash: hash.clone(),
+                        roots: page.elements.witness(),
+                    },
+                );
+            }
+        }
+        hashes.insert(
+            project_parts::boundary_part(index, page.id),
+            serde_json::Value::String(hash),
+        );
+    }
+    Ok((
+        write_manifest(connection, header, stored_pictures, hashes)?,
+        next,
+    ))
+}
+
+fn cached_boundary<'a>(
+    contains: &mut rusqlite::CachedStatement<'_>,
+    page: &Page,
+    metadata_json: &[u8],
+    previous: &'a AutosaveCache,
+) -> Result<Option<&'a CachedBoundary>> {
+    let Some(cached) = previous.get(&page.id) else {
+        return Ok(None);
+    };
+    if metadata_json.is_empty()
+        || cached.metadata_json.as_ref() != metadata_json
+        || !page.elements.matches_witness(&cached.roots)
+    {
+        return Ok(None);
+    }
+    Ok(contains
+        .exists([&cached.hash])
+        .map_err(io)?
+        .then_some(cached))
+}
+
+fn write_manifest(
+    connection: &Connection,
+    parts: BTreeMap<String, PartData>,
+    stored_pictures: &BTreeMap<String, String>,
+    mut hashes: serde_json::Map<String, serde_json::Value>,
+) -> Result<Vec<u8>> {
+    for (name, part) in parts {
+        match &part {
+            project_parts::PartData::Json(bytes) => {
+                let hash = digest(bytes);
+                connection
+                    .execute(
+                        "INSERT OR IGNORE INTO blobs(hash, kind, bytes) VALUES (?1, ?2, ?3)",
+                        params![hash, "json", bytes],
+                    )
+                    .map_err(io)?;
+                hashes.insert(name, serde_json::Value::String(hash));
+            }
+            project_parts::PartData::Code(bytes) => {
+                let hash = digest(bytes);
+                connection
+                    .execute(
+                        "INSERT OR IGNORE INTO blobs(hash, kind, bytes) VALUES (?1, ?2, ?3)",
+                        params![hash, "code", bytes],
+                    )
+                    .map_err(io)?;
+                hashes.insert(name, serde_json::Value::String(hash));
+            }
+            project_parts::PartData::Picture { uri } => {
+                if let Some(hash) = stored_pictures.get(&name) {
+                    hashes.insert(name, serde_json::Value::String(hash.clone()));
+                    continue;
+                }
+                let (mime, bytes) = project_parts::decode_picture(uri)?;
+                let hash = digest(&bytes);
+                connection
+                    .execute(
+                        "INSERT OR IGNORE INTO blobs(hash, kind, bytes) VALUES (?1, ?2, ?3)",
+                        params![hash, mime, bytes],
+                    )
+                    .map_err(io)?;
+                hashes.insert(name, serde_json::Value::String(hash));
+            }
+        }
+    }
+    Ok(project_parts::canonical_json_owned(
+        serde_json::Value::Object(hashes),
+    ))
+}
+
+const BLOB_FETCH_BATCH: usize = 256;
+
+#[cfg(test)]
+thread_local! {
+    static BLOB_FETCH_QUERIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static VERSION_ROW_QUERIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn project_from_manifest(connection: &Connection, manifest: &[u8]) -> Result<Project> {
     let hashes: BTreeMap<String, String> = serde_json::from_slice(manifest)
         .map_err(|error| Error(format!("A version's manifest is damaged: {error}")))?;
-    let mut parts = BTreeMap::new();
+    let mut by_hash = BTreeMap::<_, Vec<_>>::new();
     for (name, hash) in hashes {
-        let row = connection
-            .query_row(
-                "SELECT kind, bytes FROM blobs WHERE hash = ?1",
-                params![hash],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, SqlValue>(1)?)),
-            )
-            .optional()
-            .map_err(io)?
-            .ok_or_else(|| Error("A version refers to a stored part that is missing.".into()))?;
-        let bytes = match row.1 {
-            SqlValue::Blob(bytes) => bytes,
-            _ => return Err(Error("A stored part is not binary data.".into())),
-        };
-        let part = if row.0 == "json" {
-            PartData::Json(bytes)
-        } else {
-            PartData::Picture { mime: row.0, bytes }
-        };
-        parts.insert(name, part);
+        by_hash.entry(hash).or_default().push(name);
     }
+    let requested: Vec<_> = by_hash.keys().cloned().collect();
+    let mut parts = BTreeMap::new();
+    for chunk in requested.chunks(BLOB_FETCH_BATCH) {
+        let placeholders = std::iter::repeat_n("?", chunk.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let statement_text = format!(
+            "SELECT hash, kind, bytes FROM blobs WHERE hash IN ({placeholders})"
+        );
+        #[cfg(test)]
+        BLOB_FETCH_QUERIES.with(|count| count.set(count.get() + 1));
+        let mut statement = connection.prepare(&statement_text).map_err(io)?;
+        let rows = statement
+            .query_map(rusqlite::params_from_iter(chunk), |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, SqlValue>(2)?,
+                ))
+            })
+            .map_err(io)?;
+        for row in rows {
+            let (hash, kind, value) = row.map_err(io)?;
+            let bytes = match value {
+                SqlValue::Blob(bytes) => bytes,
+                _ => return Err(Error("A stored part is not binary data.".into())),
+            };
+            let Some(mut names) = by_hash.remove(&hash) else {
+                continue;
+            };
+            let part = if kind == "json" {
+                PartData::Json(bytes)
+            } else if kind == "code" {
+                PartData::Code(bytes)
+            } else {
+                PartData::Picture {
+                    uri: Arc::from(desegnos_core::limits::image_data_uri(&kind, &bytes)),
+                }
+            };
+            if let Some(last) = names.pop() {
+                for name in names {
+                    parts.insert(name, part.clone());
+                }
+                parts.insert(last, part);
+            }
+        }
+    }
+    ensure(
+        by_hash.is_empty(),
+        "A version refers to a stored part that is missing.",
+    )?;
     project_parts::join_project(&parts)
 }
 
@@ -1093,12 +1444,16 @@ fn save_in(
         "This file is a different project. Save a copy with a new name.".to_string(),
     )?;
     let (branch, head) = current_head(connection)?;
-    let manifest = write_parts(connection, project)?;
+    let previous = version_row(connection, head)?;
+    let stored_pictures = previous
+        .as_ref()
+        .map(|row| stored_picture_parts(&row.manifest))
+        .unwrap_or_default();
+    let manifest = write_parts(connection, project, &stored_pictures)?;
     let label = match label.map(str::trim) {
         Some(label) if !label.is_empty() => clean_label(label),
         _ => describe_labels(labels),
     };
-    let previous = version_row(connection, head)?;
     let has_children = has_children(connection, head)?;
     let amend = previous
         .as_ref()
@@ -1109,7 +1464,7 @@ fn save_in(
             }
         })
         .filter(|_| !has_children);
-    let id = if let Some(previous) = amend {
+    let (id, parent, saved_label) = if let Some(previous) = amend {
         let merged = merge_labels(&previous.label, &label);
         connection
             .execute(
@@ -1117,15 +1472,13 @@ fn save_in(
                 params![manifest, now, merged, head],
             )
             .map_err(io)?;
-        head
+        (head, previous.parent, merged)
     } else {
         let id = insert_version(connection, Some(head), &branch, now, &label, &manifest)?;
         set_head(connection, &branch, id)?;
-        id
+        (id, Some(head), label.clone())
     };
     clear_autosave(connection)?;
-    // An explicit save writes the live metadata into the version, so it supersedes the
-    // export overlay for this branch.
     connection
         .execute(
             "DELETE FROM meta WHERE key = ?1",
@@ -1134,13 +1487,11 @@ fn save_in(
         .map_err(io)?;
     set_meta(connection, "name", &project.name)?;
     set_meta(connection, "updated_at", &now.to_string())?;
-    let row = version_row(connection, id)?
-        .ok_or_else(|| Error("The saved version could not be read back.".into()))?;
     Ok(VersionSummary {
-        id: row.id,
-        parent: row.parent,
-        label: row.label,
-        created_at: row.created_at,
+        id,
+        parent,
+        label: saved_label,
+        created_at: now,
         head: true,
     })
 }
@@ -1173,8 +1524,6 @@ fn read_autosave_work(connection: &Connection) -> Result<Option<AutosaveProject>
     let Some((created_at, manifest)) = row else {
         return Ok(None);
     };
-    // A save clears the autosave in its own transaction, so an autosave that differs from the
-    // head is unsaved work from after it.
     let (branch, head) = current_head(connection)?;
     let Some(head_row) = version_row(connection, head)? else {
         return Ok(None);
@@ -1240,7 +1589,6 @@ fn valid_branch_name(name: &str) -> Result<String> {
     Ok(name.to_owned())
 }
 
-/// The stored label for a version: the undo labels that led to it, shortest useful form.
 fn describe_labels(labels: &[String]) -> String {
     let mut unique: Vec<&str> = Vec::new();
     for label in labels {
@@ -1329,18 +1677,50 @@ fn kept_versions(chain: &[VersionRow], now: i64) -> BTreeSet<i64> {
     keep
 }
 
+fn manifest_cache_key(bytes: &[u8]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    let end = bytes.len();
+    let mid = end / 2;
+    end.hash(&mut hasher);
+    hasher.write(&bytes[..end.min(32)]);
+    hasher.write(&bytes[mid..(mid + 32).min(end)]);
+    hasher.write(&bytes[end.saturating_sub(32)..]);
+    hasher.finish()
+}
+
 fn referenced_blobs(connection: &Connection) -> Result<BTreeSet<String>> {
+    const MAX_CACHED_MANIFESTS: usize = 32;
+    const MAX_CACHED_MANIFEST_BYTES: usize = 64 * 1024;
     let mut statement = connection
         .prepare("SELECT manifest FROM versions")
         .map_err(io)?;
-    let rows = statement
-        .query_map([], |row| row.get::<_, Vec<u8>>(0))
-        .map_err(io)?;
+    let mut rows = statement.query([]).map_err(io)?;
     let mut referenced = BTreeSet::new();
-    for row in rows {
-        let manifest: BTreeMap<String, String> = serde_json::from_slice(&row.map_err(io)?)
+    let mut verified = HashMap::<u64, Vec<u8>>::new();
+    while let Some(row) = rows.next().map_err(io)? {
+        let bytes = match row.get_ref(0).map_err(io)? {
+            ValueRef::Blob(bytes) => bytes,
+            value => {
+                return Err(io(rusqlite::Error::InvalidColumnType(
+                    0,
+                    "manifest".into(),
+                    value.data_type(),
+                )));
+            }
+        };
+        let key = (bytes.len() <= MAX_CACHED_MANIFEST_BYTES).then(|| manifest_cache_key(bytes));
+        if key.and_then(|key| verified.get(&key)).is_some_and(|cached| cached == bytes) {
+            continue;
+        }
+        let manifest: BTreeMap<String, String> = serde_json::from_slice(bytes)
             .map_err(|error| Error(format!("A version's manifest is damaged: {error}")))?;
         referenced.extend(manifest.into_values());
+        if let Some(key) = key {
+            if verified.len() == MAX_CACHED_MANIFESTS {
+                verified.clear();
+            }
+            verified.insert(key, bytes.to_vec());
+        }
     }
     Ok(referenced)
 }
@@ -1429,6 +1809,187 @@ mod tests {
         version.id
     }
 
+    fn image_heavy_project(pictures: usize) -> Project {
+        let mut project = project();
+        for index in 0..pictures {
+            let mut bytes = b"GIF89a".to_vec();
+            bytes.extend_from_slice(&1_u16.to_le_bytes());
+            bytes.extend_from_slice(&1_u16.to_le_bytes());
+            bytes.extend_from_slice(&(index as u32).to_le_bytes());
+            bytes.push(b';');
+            let uri = desegnos_core::limits::image_data_uri("image/gif", &bytes);
+            let (id, stored) = Project::prepare_picture(&uri, 1).unwrap();
+            project.pictures.insert(id, Arc::from(stored));
+        }
+        project.validate().unwrap();
+        project
+    }
+
+    #[test]
+    fn history_follows_branch_jumps_and_validates_only_its_ancestors() {
+        let directory = TempDir::new("history-ancestry");
+        let path = directory.project_path();
+        let database = ProjectDatabase::create(&path, &project(), 1).unwrap();
+        let db = &database.connection;
+        let head = current_head(db).unwrap().1;
+        let manifest = version_row(db, head).unwrap().unwrap().manifest;
+        for (id, parent) in [(2, 1), (3, 2), (4, 2), (5, 4), (6, 5), (7, 2), (8, 6)] {
+            let branch = if matches!(id, 4 | 5 | 6 | 8) { "Review" } else { DEFAULT_BRANCH };
+            assert_eq!(insert_version(db, Some(parent), branch, id, "Saved", &manifest).unwrap(), id);
+        }
+        set_head(db, "Review", 8).unwrap();
+        db.execute("UPDATE versions SET manifest = 'unused branch damage' WHERE id = 7", []).unwrap();
+
+        let history = database.history().unwrap();
+        assert_eq!(history.branch, "Review");
+        assert_eq!(history.primary_branch, DEFAULT_BRANCH);
+        assert_eq!(history.branches.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), [DEFAULT_BRANCH, "Review"]);
+        assert_eq!(history.versions.iter().map(|v| (v.id, v.parent, v.head)).collect::<Vec<_>>(),
+            [(8, Some(6), true), (6, Some(5), false), (5, Some(4), false), (4, Some(2), false), (2, Some(1), false), (1, None, false)]);
+
+        db.execute("UPDATE versions SET parent = 6 WHERE id = 4", []).unwrap();
+        assert_eq!(database.history().unwrap_err().0, "This project history contains a cycle.");
+        db.execute("UPDATE versions SET parent = 2, manifest = 'bad type' WHERE id = 4", []).unwrap();
+        assert_eq!(database.history().unwrap_err().0, "Invalid column type Text at index: 5, name: manifest");
+
+        db.execute("UPDATE versions SET manifest = ?1 WHERE id = 4", [&manifest]).unwrap();
+        db.execute_batch("PRAGMA foreign_keys = OFF; DELETE FROM versions WHERE id = 5;").unwrap();
+        assert_eq!(database.history().unwrap_err().0, "This project history refers to a missing version.");
+    }
+
+    #[test]
+    fn save_reads_the_current_version_only_once_and_returns_the_same_summary() {
+        let directory = TempDir::new("save-head-once");
+        let path = directory.project_path();
+        let project = project();
+        let database = ProjectDatabase::create(&path, &project, 1).unwrap();
+        let mut edited = project.clone();
+        edited.name = "Saved once".into();
+        edited.revision += 1;
+
+        let saved_at = 1 + AMEND_WINDOW_MS + 1;
+        VERSION_ROW_QUERIES.with(|count| count.set(0));
+        let saved = database.save(&edited, &[], Some("Saved"), saved_at).unwrap();
+        let queries = VERSION_ROW_QUERIES.with(|count| count.get());
+        assert_eq!(queries, 1, "the head row is not read again after writing");
+        assert_eq!(saved.label, "Saved");
+        assert_eq!(saved.created_at, saved_at);
+        assert_eq!(saved.parent, Some(1));
+        assert!(saved.head);
+        assert_eq!(database.load().unwrap().project, edited);
+    }
+
+    #[test]
+    fn image_heavy_open_batches_blob_reads_and_rejects_a_missing_part() {
+        let directory = TempDir::new("batch-load");
+        let path = directory.project_path();
+        let project = image_heavy_project(BLOB_FETCH_BATCH + 20);
+        drop(ProjectDatabase::create(&path, &project, 1).unwrap());
+        let part_count = project_parts::split_project(&project).unwrap().len();
+        assert!(part_count > BLOB_FETCH_BATCH);
+
+        BLOB_FETCH_QUERIES.with(|count| count.set(0));
+        let loaded = load_project(&path).unwrap();
+        let queries = BLOB_FETCH_QUERIES.with(|count| count.get());
+        assert_eq!(loaded, project, "batched reads preserve every picture");
+        assert_eq!(
+            queries, 2,
+            "parts are read in {BLOB_FETCH_BATCH}-hash batches, not one query per part"
+        );
+        assert!(queries < part_count);
+
+        let observer = Connection::open(&path).unwrap();
+        let missing: String = observer
+            .query_row(
+                "SELECT hash FROM blobs WHERE kind = 'image/gif' LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        observer
+            .execute("DELETE FROM blobs WHERE hash = ?1", rusqlite::params![missing])
+            .unwrap();
+        let error = load_project(&path).unwrap_err();
+        assert!(
+            error.to_string().contains("missing"),
+            "a corrupt import still fails loudly: {error}"
+        );
+    }
+
+    #[test]
+    fn streaming_parts_preserve_shared_hash_names_and_corruption_precedence() {
+        let directory = TempDir::new("stream-parts");
+        let mut expected = image_heavy_project(2);
+        let shared = Arc::clone(expected.pictures.values().next().unwrap());
+        expected.pictures.insert(Uuid::new_v4(), shared);
+        let database = ProjectDatabase::create(&directory.project_path(), &expected, 1).unwrap();
+        assert_eq!(database.load().unwrap().project, expected);
+
+        let mut edit = expected.clone();
+        edit.name = "Recovered with shared picture".into();
+        edit.revision += 1;
+        database.autosave(&edit, 2).unwrap();
+        assert_eq!(database.autosave_work().unwrap().unwrap().project, edit);
+
+        let hashes: Vec<String> = database.connection
+            .prepare("SELECT hash FROM blobs WHERE kind = 'image/gif' ORDER BY hash")
+            .unwrap().query_map([], |row| row.get(0)).unwrap()
+            .collect::<std::result::Result<_, _>>().unwrap();
+        assert_eq!(hashes.len(), 2);
+        database.connection.execute("DELETE FROM blobs WHERE hash = ?1", [&hashes[0]]).unwrap();
+        database.connection.execute("UPDATE blobs SET bytes = 'not bytes' WHERE hash = ?1", [&hashes[1]]).unwrap();
+        assert_eq!(database.load().unwrap_err().0, "A stored part is not binary data.");
+        database.connection.execute("UPDATE blobs SET bytes = X'00' WHERE hash = ?1", [&hashes[1]]).unwrap();
+        assert_eq!(database.load().unwrap_err().0, "A version refers to a stored part that is missing.");
+        assert_eq!(database.autosave_work().unwrap_err().0,
+            "Desegnos couldn't restore an unsaved project. Its original file is still on disk.");
+    }
+
+    #[test]
+    fn image_heavy_recovery_reads_blobs_in_batches_and_keeps_the_saved_identity() {
+        let directory = TempDir::new("batch-recovery");
+        let path = directory.project_path();
+        let project = image_heavy_project(BLOB_FETCH_BATCH + 20);
+        let database = ProjectDatabase::create(&path, &project, 1).unwrap();
+        let mut edited = project.clone();
+        edited.name = "Recovered".into();
+        edited.revision += 1;
+        database.autosave(&edited, 2).unwrap();
+        drop(database);
+
+        BLOB_FETCH_QUERIES.with(|count| count.set(0));
+        let recovered = read_autosave(&path).unwrap().unwrap();
+        let queries = BLOB_FETCH_QUERIES.with(|count| count.get());
+        assert_eq!(recovered.project, edited);
+        assert_eq!(recovered.created_at, 2);
+        assert_eq!(
+            queries, 2,
+            "recovery uses the same batched blob reader as a normal open"
+        );
+    }
+
+    #[test]
+    fn change_token_sees_another_connection_discarding_autosave() {
+        let directory = TempDir::new("change-token");
+        let now = 100 * DAY;
+        let project = project();
+        let database =
+            ProjectDatabase::create(&directory.project_path(), &project, now - DAY).unwrap();
+        let mut changed = project.clone();
+        changed.name = "Unsaved".into();
+        database.autosave(&changed, now).unwrap();
+        let before = database.change_token().unwrap();
+
+        let other = open_connection(database.path(), false).unwrap();
+        let transaction = other.unchecked_transaction().unwrap();
+        clear_autosave(&transaction).unwrap();
+        transaction.commit().unwrap();
+
+        let after = database.change_token().unwrap();
+        assert_ne!(after.0, before.0, "the other connection's discard is visible");
+        assert_eq!(after.1, before.1, "this connection wrote nothing");
+    }
+
     #[test]
     fn saves_amend_only_inside_the_window_and_without_children() {
         let directory = TempDir::new("amend");
@@ -1452,7 +2013,6 @@ mod tests {
         assert_ne!(next, id, "a save after the window is a new version");
         assert_eq!(database.history().unwrap().versions.len(), 3);
 
-        // A version with a child is never amended, even inside the window.
         let transaction = database.connection.unchecked_transaction().unwrap();
         let child =
             insert_version(&transaction, Some(next), "Child", now + 10, "Child", b"{}").unwrap();
@@ -1465,6 +2025,128 @@ mod tests {
             after_child, child,
             "a version with children keeps its history"
         );
+    }
+
+    #[test]
+    fn compaction_reference_scan_distinguishes_equal_length_manifests_and_keeps_error_order() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute("CREATE TABLE versions (manifest BLOB NOT NULL)", []).unwrap();
+        for index in 0..130 {
+            let json = format!(r#"{{"same":"unused","same":"part-{index:03}"}}"#);
+            db.execute("INSERT INTO versions VALUES (?1)", [json.as_bytes()]).unwrap();
+        }
+        let alternate: &[u8] = br#"{"same":"unused","same":"part-new"}"#;
+        db.execute("INSERT INTO versions VALUES (?1)", [alternate]).unwrap();
+        db.execute("INSERT INTO versions VALUES (?1)", [alternate]).unwrap();
+        for suffix in ["one", "two"] {
+            let json = format!(r#"{{"{}":"fingerprint-{suffix}","{}":"common"}}"#, "a".repeat(80), "b".repeat(256));
+            let collision_key = manifest_cache_key(json.as_bytes());
+            let peer = json.replace(suffix, "six");
+            assert_eq!(collision_key, manifest_cache_key(peer.as_bytes()));
+            db.execute("INSERT INTO versions VALUES (?1)", [json.as_bytes()]).unwrap();
+        }
+        let oversized = format!(r#"{{"{}":"over-budget"}}"#, "x".repeat(2 * 1024 * 1024));
+        let expected = (0..130).map(|i| format!("part-{i:03}")).chain([
+            "part-new".to_owned(), "over-budget".to_owned(), "fingerprint-one".to_owned(),
+            "fingerprint-two".to_owned(), "common".to_owned(),
+        ]).collect::<BTreeSet<_>>();
+        for _ in 0..2 {
+            db.execute("INSERT INTO versions VALUES (?1)", [oversized.as_bytes()]).unwrap();
+        }
+        assert_eq!(referenced_blobs(&db).unwrap(), expected);
+
+        let damaged: &[u8] = br#"{"same":"unused","same":42}"#;
+        db.execute("INSERT INTO versions VALUES (?1)", [damaged]).unwrap();
+        db.execute("INSERT INTO versions VALUES ('wrong type')", []).unwrap();
+        let parse_error = serde_json::from_slice::<BTreeMap<String, String>>(damaged).unwrap_err();
+        assert_eq!(referenced_blobs(&db).unwrap_err().0, format!("A version's manifest is damaged: {parse_error}"));
+        db.execute("DELETE FROM versions WHERE manifest = ?1", [damaged]).unwrap();
+        assert_eq!(referenced_blobs(&db).unwrap_err().0, "Invalid column type Text at index: 0, name: manifest");
+    }
+
+    #[test]
+    fn damaged_autosave_manifest_rolls_back_compaction_history_thinning() {
+        let directory = TempDir::new("compact-damaged-autosave");
+        let now = 200 * DAY;
+        let start = now - 20 * DAY;
+        let project = project();
+        let database = ProjectDatabase::create(&directory.project_path(), &project, start).unwrap();
+        let mut saved = project.clone();
+        saved.revision += 1;
+        saved.name = "Saved".into();
+        version_at(&database, &saved, start + 2 * AMEND_WINDOW_MS, "Saved");
+        saved.revision += 1;
+        saved.name = "Saved again".into();
+        version_at(&database, &saved, start + 4 * AMEND_WINDOW_MS, "Saved again");
+        let mut recovery = saved.clone();
+        recovery.revision += 1;
+        recovery.name = "Recovery".into();
+        database.autosave(&recovery, now).unwrap();
+        let connection = &database.connection;
+        let orphan = "orphan-before-scan";
+        connection.execute("INSERT INTO blobs VALUES (?1, 'json', X'00')", [orphan]).unwrap();
+        let before = database.history().unwrap();
+        let before_blobs = blob_hashes(connection).unwrap();
+        let autosave_id: i64 = connection.query_row(
+            "SELECT id FROM versions WHERE branch = ?1", [AUTOSAVE_BRANCH], |row| row.get(0),
+        ).unwrap();
+        let original = version_row(connection, autosave_id).unwrap().unwrap().manifest;
+        let invalid: &[u8] = b"{";
+        connection.execute("UPDATE versions SET manifest = ?1 WHERE id = ?2", params![invalid, autosave_id]).unwrap();
+        assert!(database.compact(now).unwrap_err().0.starts_with("A version's manifest is damaged:"));
+        assert_eq!(format!("{:?}", database.history().unwrap().versions), format!("{:?}", before.versions));
+        assert_eq!(blob_hashes(connection).unwrap(), before_blobs);
+        connection.execute("UPDATE versions SET manifest = ?1 WHERE id = ?2", params![original, autosave_id]).unwrap();
+        let result = database.compact(now).unwrap();
+        assert_eq!(result.removed_versions, 1);
+        assert!(result.removed_blobs >= 1);
+        assert_eq!(database.load().unwrap().project, saved);
+        assert_eq!(database.autosave_work().unwrap().unwrap().project, recovery);
+        assert!(!blob_hashes(connection).unwrap().contains(&orphan.to_string()));
+    }
+
+    #[test]
+    fn compact_batches_are_atomic_and_preserve_recovery_references() {
+        let directory = TempDir::new("compact-batches");
+        let now = 200 * DAY;
+        let project = project();
+        let database =
+            ProjectDatabase::create(&directory.project_path(), &project, now - 20 * DAY).unwrap();
+        let mut latest = project.clone();
+        latest.name = "Saved".into();
+        latest.revision += 1;
+        version_at(&database, &latest, now - 20 * DAY + 10_000, "Saved");
+        let mut unsaved = latest.clone();
+        unsaved.name = "Recovery still present".into();
+        unsaved.revision += 1;
+        database.autosave(&unsaved, now).unwrap();
+        let transaction = database.connection.unchecked_transaction().unwrap();
+        for index in 0..(BLOB_FETCH_BATCH + 17) {
+            transaction.execute(
+                "INSERT INTO blobs(hash, kind, bytes) VALUES (?1, 'json', X'00')",
+                [format!("orphan/{index:05}")],
+            ).unwrap();
+        }
+        transaction.commit().unwrap();
+        let all_blobs = blob_hashes(&database.connection).unwrap().into_iter().collect::<BTreeSet<_>>();
+        let history_before = database.history().unwrap();
+        database.connection.execute_batch(
+            "CREATE TEMP TRIGGER stop_cleanup BEFORE DELETE ON blobs
+             WHEN OLD.hash = 'orphan/00258'
+             BEGIN SELECT RAISE(ABORT, 'synthetic cleanup abort'); END;",
+        ).unwrap();
+        assert!(database.compact(now).unwrap_err().0.contains("synthetic cleanup abort"));
+        assert_eq!(blob_hashes(&database.connection).unwrap().into_iter().collect::<BTreeSet<_>>(), all_blobs);
+        let history_after = database.history().unwrap();
+        assert_eq!(format!("{:?}", history_after.versions), format!("{:?}", history_before.versions));
+        assert_eq!(database.autosave_work().unwrap().unwrap().project, unsaved);
+        database.connection.execute_batch("DROP TRIGGER stop_cleanup").unwrap();
+        let report = database.compact(now).unwrap();
+        assert!(report.removed_blobs >= BLOB_FETCH_BATCH + 17);
+        let remaining = blob_hashes(&database.connection).unwrap().into_iter().collect::<BTreeSet<_>>();
+        assert_eq!(remaining, referenced_blobs(&database.connection).unwrap());
+        assert_eq!(database.load().unwrap().project, latest);
+        assert_eq!(database.autosave_work().unwrap().unwrap().project, unsaved);
     }
 
     #[test]
@@ -1537,5 +2219,78 @@ mod tests {
             "older same-day versions go"
         );
         assert!(versions.contains(&versions[5]), "the head id is stable");
+    }
+
+    #[test]
+    fn cached_boundary_requires_live_identity_metadata_and_a_stored_blob() {
+        let project = project();
+        let mut page = project.pages[0].clone();
+        page.sizes[0].x = 0.0;
+        let metadata = Page {
+            elements: RootElements::new(),
+            ..page.clone()
+        };
+        let metadata_json = serde_json::to_vec(&metadata).unwrap();
+        let typed_json = serde_json::to_vec(&page).unwrap();
+        let hash = "cached-boundary";
+        let connection = Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch("CREATE TABLE blobs(hash TEXT, kind TEXT, bytes BLOB);")
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO blobs(hash, kind, bytes) VALUES (?1, 'json', ?2)",
+                params![hash, b"{}"],
+            )
+            .unwrap();
+        let mut previous = AutosaveCache::new();
+        previous.insert(
+            page.id,
+            CachedBoundary {
+                typed_json: Arc::from(typed_json.as_slice()),
+                metadata_json: Arc::from(metadata_json.as_slice()),
+                hash: hash.into(),
+                roots: page.elements.witness(),
+            },
+        );
+        let mut contains = connection
+            .prepare_cached("SELECT 1 FROM blobs WHERE hash = ?1 AND kind = 'json'")
+            .unwrap();
+
+        assert!(
+            cached_boundary(&mut contains, &page, &metadata_json, &previous)
+                .unwrap()
+                .is_some()
+        );
+
+        let mut signed_zero = page.clone();
+        signed_zero.sizes[0].x = -0.0;
+        let signed_zero_metadata = serde_json::to_vec(&Page {
+            elements: RootElements::new(),
+            ..signed_zero.clone()
+        })
+        .unwrap();
+        assert!(
+            cached_boundary(&mut contains, &signed_zero, &signed_zero_metadata, &previous)
+                .unwrap()
+                .is_none()
+        );
+
+        let mut mutated = page.clone();
+        mutated.elements.clear();
+        assert!(
+            cached_boundary(&mut contains, &mutated, &metadata_json, &previous)
+                .unwrap()
+                .is_none()
+        );
+
+        connection
+            .execute("DELETE FROM blobs WHERE hash = ?1", params![hash])
+            .unwrap();
+        assert!(
+            cached_boundary(&mut contains, &page, &metadata_json, &previous)
+                .unwrap()
+                .is_none()
+        );
     }
 }

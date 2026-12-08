@@ -1,9 +1,3 @@
-//! Opt-in crash reports. Nothing is sent automatically: a crash is written to the data
-//! folder, scrubbed, shown in the editor, and only opened as a prefilled GitHub issue when
-//! the user asks for it.
-//!
-//! A panic hook records the crash without touching the UI. Startup also notices an unclean
-//! exit through a small marker file, so a closed window is not silently forgotten.
 
 use crate::native_files::now;
 use serde::{Deserialize, Serialize};
@@ -32,8 +26,6 @@ const KIND_PANIC: &str = "panic";
 const KIND_UNEXPECTED: &str = "unexpected-exit";
 const KIND_FRONTEND: &str = "frontend";
 
-/// The chosen data folder, set as soon as startup proves it. Panics before that only use the
-/// default hook; nothing is written.
 static DATA: OnceLock<PathBuf> = OnceLock::new();
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -49,8 +41,7 @@ pub struct PendingReport {
     pub backtrace: String,
 }
 
-#[derive(ts_rs::TS, Debug, Serialize)]
-#[ts(rename = "PendingCrash")]
+#[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CrashReportView {
     pub kind: String,
@@ -58,8 +49,7 @@ pub struct CrashReportView {
     pub body: String,
 }
 
-/// A failed open keeps the issue address so the editor can offer to copy it.
-#[derive(ts_rs::TS, Debug, Serialize)]
+#[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OpenFailure {
     message: String,
@@ -109,12 +99,10 @@ impl PendingReport {
     }
 }
 
-/// Installs the recording hook, keeping the usual stderr output. Call once, early in `main`.
 pub fn install_hook() {
     let default = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         if let Some(folder) = DATA.get() {
-            // The hook itself must never panic, and must never recurse into itself.
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 record_panic(folder, info);
             }));
@@ -123,18 +111,13 @@ pub fn install_hook() {
     }));
 }
 
-/// Remembers the data folder and starts the unclean-exit marker. Called once startup has
-/// proven the folder writable.
 pub fn start(folder: &Path) {
-    // Already set means a second start in this process; the first folder stays.
     let _ = DATA.set(folder.to_owned());
     if let Err(error) = begin_session_with(folder, process_alive) {
         eprintln!("Could not record the start of this session for crash detection: {error}");
     }
 }
 
-/// Removes this run's marker after a normal exit. A marker owned by another running
-/// instance is left alone.
 pub fn finish() {
     let Some(folder) = DATA.get() else {
         return;
@@ -192,8 +175,6 @@ fn capture_backtrace() -> String {
     value
 }
 
-/// Start-of-run bookkeeping: report a previous unclean exit, then mark this run. If another
-/// instance owns a live marker, this run reports nothing and leaves that marker untouched.
 fn begin_session_with(folder: &Path, alive: impl Fn(u32) -> bool) -> io::Result<()> {
     install_start(folder)?;
     if settle_previous(folder, &alive)? {
@@ -237,8 +218,6 @@ fn process_alive(pid: u32) -> bool {
     Path::new("/proc").join(pid.to_string()).exists()
 }
 
-/// Without a portable process probe, assume another instance is alive. That can miss an
-/// unexpected exit, but it never reports one that did not happen.
 #[cfg(not(target_os = "linux"))]
 fn process_alive(_: u32) -> bool {
     true
@@ -368,8 +347,6 @@ fn kind_label(kind: &str) -> &str {
     }
 }
 
-/// The prefilled issue. The body is cut at the end (the backtrace sits last) until the whole
-/// address fits comfortably inside a browser's limits.
 fn issue_url(report: &PendingReport) -> String {
     let title = format!("Desegnos crash: {}", summary(report));
     let fixed = format!(
@@ -417,7 +394,6 @@ fn encode(value: &str) -> String {
     out
 }
 
-/// Removes personal paths and credentials before anything leaves the machine.
 pub fn scrub(text: &str) -> String {
     let home = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
@@ -537,7 +513,6 @@ fn path_at(text: &str, bytes: &[u8], index: usize) -> Option<usize> {
             return None;
         }
     }
-    // URLs and protocol-relative addresses are handled by their own pass.
     if absolute {
         if text[..index].to_ascii_lowercase().ends_with("http:")
             || text[..index].to_ascii_lowercase().ends_with("https:")
@@ -875,12 +850,10 @@ fn is_run_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'=' | b'_' | b'-')
 }
 
-/// A pending report for the editor, scrubbed for review before the user opens it.
 pub fn pending_at(folder: &Path) -> Option<CrashReportView> {
     read_report(folder).as_ref().map(view)
 }
 
-/// Deletes a pending report without opening anything.
 pub fn dismiss_at(folder: &Path) -> io::Result<()> {
     match fs::remove_file(pending_path(folder)) {
         Ok(()) => Ok(()),
@@ -889,8 +862,6 @@ pub fn dismiss_at(folder: &Path) -> io::Result<()> {
     }
 }
 
-/// Opens the prefilled GitHub issue, then deletes the local report. A failed open keeps the
-/// report so the user can try again.
 pub fn open_at(folder: &Path) -> Result<(), OpenFailure> {
     let Some(report) = read_report(folder) else {
         return Err(OpenFailure::plain("There is no crash report to send."));
@@ -911,12 +882,10 @@ fn record_frontend_at(folder: &Path, message: &str, stack: &str) -> io::Result<(
     write_pending(folder, &report)
 }
 
-#[tauri::command]
 pub fn pending_crash_report(data: State<'_, DataDirectory>) -> Option<CrashReportView> {
     pending_at(data.path())
 }
 
-#[tauri::command]
 pub fn dismiss_crash_report(
     data: State<'_, DataDirectory>,
 ) -> Result<(), crate::native_error::NativeFailure> {
@@ -928,14 +897,12 @@ pub fn dismiss_crash_report(
     })
 }
 
-#[tauri::command]
 pub fn open_crash_report(
     data: State<'_, DataDirectory>,
 ) -> Result<(), crate::native_error::NativeFailure> {
     open_at(data.path()).map_err(crate::native_error::NativeErrorKind::Command.failure())
 }
 
-#[tauri::command]
 pub fn record_frontend_crash(
     data: State<'_, DataDirectory>,
     message: String,

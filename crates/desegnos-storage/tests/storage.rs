@@ -1,4 +1,3 @@
-//! Project parts and the `.desegnos` database round trip.
 use desegnos_core::{
     Appearance, BoundaryKind, Command, ElementKind, PageSize, Project, Rect, Session, Viewport,
     digest, empty_element,
@@ -339,7 +338,6 @@ fn split_and_join_round_trip_and_unchanged_parts_keep_their_hash() {
     let again = split_project(&joined).unwrap();
     assert_eq!(parts, again, "equal content hashes equally");
 
-    // Changing the project name changes only the settings part.
     let mut renamed = project.clone();
     renamed.name = "Renamed".into();
     let renamed_parts = split_project(&renamed).unwrap();
@@ -348,25 +346,24 @@ fn split_and_join_round_trip_and_unchanged_parts_keep_their_hash() {
         .find(|name| name.starts_with("boundary/"))
         .unwrap();
     assert_eq!(
-        digest(parts[boundary].bytes()),
-        digest(renamed_parts[boundary].bytes())
+        digest(parts[boundary].json().unwrap()),
+        digest(renamed_parts[boundary].json().unwrap())
     );
     assert_ne!(
-        digest(parts["settings"].bytes()),
-        digest(renamed_parts["settings"].bytes())
+        digest(parts["settings"].json().unwrap()),
+        digest(renamed_parts["settings"].json().unwrap())
     );
 
-    // Changing one boundary changes its part and leaves settings alone.
     let mut edited = project.clone();
     edited.pages[0].elements[0].text = "Edited text".into();
     let edited_parts = split_project(&edited).unwrap();
     assert_ne!(
-        digest(parts[boundary].bytes()),
-        digest(edited_parts[boundary].bytes())
+        digest(parts[boundary].json().unwrap()),
+        digest(edited_parts[boundary].json().unwrap())
     );
     assert_eq!(
-        digest(parts["settings"].bytes()),
-        digest(edited_parts["settings"].bytes())
+        digest(parts["settings"].json().unwrap()),
+        digest(edited_parts["settings"].json().unwrap())
     );
 }
 
@@ -748,4 +745,85 @@ fn autosave_reads_without_the_writing_lock() {
         desegnos_storage::load_project(&path).unwrap().name,
         "Storage"
     );
+}
+
+#[test]
+fn legacy_project_auto_migrates_with_backup_and_round_trips_exact_code_bytes() {
+    let directory = TempDir::new("code-migration");
+    let path = directory.path("legacy.desegnos");
+    let legacy = project_with_element();
+    assert!(legacy.pages[0].code.is_none());
+    let db = ProjectDatabase::create(&path, &legacy, now_millis()).unwrap();
+    drop(db);
+
+    let t0 = now_millis() + 10_000;
+    let (db, migrated, backup) = ProjectDatabase::open_and_migrate(&path, t0).unwrap();
+    let backup = backup.expect("legacy project should write a backup file before migrating");
+    assert!(backup.exists(), "backup file must exist on disk");
+    assert!(
+        desegnos_storage::load_project(&backup).unwrap().pages[0]
+            .code
+            .is_none(),
+        "backup preserves original unmigrated project"
+    );
+    let page_id = migrated.home_page_id;
+    let initial_code = migrated.page(page_id).unwrap().code.clone().unwrap();
+    assert!(!initial_code.html.is_empty());
+    assert!(!initial_code.css.is_empty());
+
+    // Re-opening after migration is a no-op with no second backup.
+    drop(db);
+    let (db, reopened, second_backup) =
+        ProjectDatabase::open_and_migrate(&path, t0 + 1_000).unwrap();
+    assert!(second_backup.is_none());
+    assert_eq!(reopened.page(page_id).unwrap().code, Some(initial_code.clone()));
+
+    // Edit CSS with custom @keyframes + JS, verify autosave, crash recovery, save, and history.
+    let mut edited = reopened.clone();
+    let custom_css = format!(
+        "{}\n@keyframes bounce {{\n  0%, 100% {{ transform: translateY(0); }}\n  50% {{ transform: translateY(-6px); }}\n}}\n",
+        initial_code.css
+    );
+    let custom_js = "console.log('live site');\n".to_owned();
+    let mut decls = std::collections::BTreeMap::new();
+    decls.insert("animation".into(), Some("bounce 1.2s infinite".into()));
+    let patched_css = desegnos_core::patch_managed_css(&custom_css, "arrow", None, &decls);
+    let updated_code = desegnos_core::PageCode {
+        html: initial_code.html.clone(),
+        css: patched_css.clone(),
+        js: custom_js.clone(),
+    };
+    edited.pages[0].code = Some(updated_code.clone());
+    edited.revision += 1;
+
+    db.autosave(&edited, t0 + 2_000).unwrap();
+    let recovered = db.autosave_work().unwrap().expect("autosave recovery");
+    assert_eq!(
+        recovered.project.page(page_id).unwrap().code.as_ref(),
+        Some(&updated_code),
+        "autosave recovery preserves exact HTML/CSS/JS bytes"
+    );
+
+    db.save(
+        &edited,
+        &[],
+        Some("Added bounce animation"),
+        t0 + 600_000,
+    )
+    .unwrap();
+    let reloaded = db.load().unwrap().project;
+    assert_eq!(
+        reloaded.page(page_id).unwrap().code.as_ref(),
+        Some(&updated_code),
+        "saved version preserves exact HTML/CSS/JS bytes"
+    );
+    let history = db.history().unwrap();
+    assert!(history
+        .versions
+        .iter()
+        .any(|v| v.label == "Migrated to HTML/CSS/JS"));
+    assert!(history
+        .versions
+        .iter()
+        .any(|v| v.label == "Added bounce animation"));
 }

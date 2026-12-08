@@ -2,8 +2,6 @@ use super::paste::PasteTarget;
 use super::*;
 const PREFIX: &str = "desegnos-layers:";
 
-/// The HTML-capable system clipboard. It lives as long as the app: on X11 a copy is served
-/// by its owner, so dropping the handle right after writing would lose what was copied.
 fn with_system_clipboard<R>(use_it: impl FnOnce(&mut arboard::Clipboard) -> R) -> Option<R> {
     static CLIPBOARD: std::sync::Mutex<Option<arboard::Clipboard>> = std::sync::Mutex::new(None);
     let mut slot = CLIPBOARD.lock().ok()?;
@@ -11,6 +9,77 @@ fn with_system_clipboard<R>(use_it: impl FnOnce(&mut arboard::Clipboard) -> R) -
         *slot = arboard::Clipboard::new().ok();
     }
     slot.as_mut().map(use_it)
+}
+
+#[derive(Default)]
+struct ClipboardPictures {
+    ids: BTreeMap<(Uuid, u32), Uuid>,
+    files: BTreeMap<Uuid, String>,
+}
+
+impl ClipboardPictures {
+    fn prepare(
+        &mut self,
+        project: &Project,
+        source: Uuid,
+        width: f64,
+    ) -> desegnos_core::Result<Option<Uuid>> {
+        let key = (source, width.ceil().max(1.) as u32);
+        if let Some(&id) = self.ids.get(&key) {
+            return Ok(Some(id));
+        }
+        let Some((mime, bytes)) = project.picture_bytes(source) else {
+            return Ok(None);
+        };
+        let uri = desegnos_core::limits::image_data_uri(&mime, &bytes);
+        let (id, uri) = Project::prepare_picture(&uri, key.1)?;
+        self.ids.insert(key, id);
+        self.files.entry(id).or_insert(uri);
+        Ok(Some(id))
+    }
+
+    fn collect(&mut self, element: &mut Element, project: &Project) -> desegnos_core::Result<()> {
+        element.overrides.clear();
+        element.link = None;
+        if let Some(source) = element.image
+            && let Some(id) = self.prepare(project, source, element.rect.width)?
+        {
+            element.image = Some(id);
+        }
+        for child in &mut element.children {
+            self.collect(child, project)?;
+        }
+        Ok(())
+    }
+}
+
+fn clipboard_roots(hits: &[Hit]) -> impl Iterator<Item = &Hit> {
+    fn descendant(element: &Element, id: Uuid) -> bool {
+        element.children.iter().any(|child| child.id == id || descendant(child, id))
+    }
+    fn collect(element: &Element, page: Uuid, size: Uuid, nested: &mut std::collections::HashSet<(Uuid, Uuid, Uuid)>) {
+        for child in &element.children {
+            nested.insert((page, size, child.id));
+            collect(child, page, size, nested);
+        }
+    }
+    let nested = (hits.len() > 64).then(|| {
+        let mut nested = std::collections::HashSet::new();
+        for hit in hits {
+            collect(&hit.element, hit.page, hit.size, &mut nested);
+        }
+        nested
+    });
+    hits.iter().filter(move |hit| {
+        if let Some(nested) = &nested {
+            !nested.contains(&(hit.page, hit.size, hit.element.id))
+        } else {
+            !hits.iter().any(|other| {
+                other.page == hit.page && other.size == hit.size
+                    && descendant(&other.element, hit.element.id)
+            })
+        }
+    })
 }
 
 impl AppView {
@@ -77,8 +146,6 @@ impl AppView {
             return;
         };
         let (size_x, size_y) = (size.x, size.y);
-        // A copy lands in the selected box, as React's `pasteTarget` decides, after the
-        // layers already in it. Its rect is local to that box, measured inside the boundary.
         let parent = target.parent;
         let (parent_x, parent_y) = if parent.is_some() {
             target.origin
@@ -118,7 +185,6 @@ impl AppView {
             ) else {
                 continue;
             };
-            // The copy keeps its place beside the layer it came from, as React does.
             let origin = origins
                 .get(position)
                 .copied()
@@ -156,18 +222,7 @@ impl AppView {
         if hits.is_empty() && reference.is_empty() && requests.is_empty() {
             return;
         }
-        fn descendant(e: &Element, id: Uuid) -> bool {
-            e.children.iter().any(|c| c.id == id || descendant(c, id))
-        }
-        let roots = hits
-            .iter()
-            .filter(|h| {
-                !hits.iter().any(|other| {
-                    other.page == h.page
-                        && other.size == h.size
-                        && descendant(&other.element, h.element.id)
-                })
-            })
+        let roots = clipboard_roots(&hits)
             .map(|h| {
                 let mut element = h.element.clone();
                 let local = element.rect;
@@ -183,8 +238,6 @@ impl AppView {
                 (element, (h.page, h.parent, h.index, local), origin)
             })
             .collect::<Vec<_>>();
-        // Each layer keeps the origin of the boundary it was copied from, and a new copy
-        // starts the 16px paste run over.
         let origins = roots
             .iter()
             .map(|(_, _, origin)| json!([origin.0, origin.1]))
@@ -195,29 +248,10 @@ impl AppView {
             elements.push(element);
             places.push((page, parent, index, local, origin));
         }
-        let mut pictures = BTreeMap::new();
-        fn collect(
-            e: &mut Element,
-            project: &Project,
-            pictures: &mut BTreeMap<Uuid, String>,
-        ) -> desegnos_core::Result<()> {
-            e.overrides.clear();
-            e.link = None;
-            if let Some(id) = e.image
-                && let Some((mime, bytes)) = project.picture_bytes(id)
-            {
-                let uri = desegnos_core::limits::image_data_uri(&mime, &bytes);
-                let (id, uri) = Project::prepare_picture(&uri, e.rect.width.ceil().max(1.) as u32)?;
-                e.image = Some(id);
-                pictures.insert(id, uri);
-            }
-            for c in &mut e.children {
-                collect(c, project, pictures)?;
-            }
-            Ok(())
-        }
+        let mut prepared = ClipboardPictures::default();
+        let project = self.session.project();
         for e in &mut elements {
-            if let Err(error) = collect(e, self.session.project(), &mut pictures) {
+            if let Err(error) = prepared.collect(e, project) {
                 self.error = Some(error.to_string());
                 cx.notify();
                 return;
@@ -226,26 +260,16 @@ impl AppView {
         for item in &mut reference {
             let result = match &mut item.kind {
                 desegnos_core::ReferenceKind::Element { element, .. } => {
-                    collect(element, self.session.project(), &mut pictures)
+                    prepared.collect(element, project)
                 }
-                desegnos_core::ReferenceKind::Image { picture, .. } => {
-                    if let Some((mime, bytes)) = self.session.project().picture_bytes(*picture) {
-                        let uri = desegnos_core::limits::image_data_uri(&mime, &bytes);
-                        match Project::prepare_picture(&uri, item.rect.width.ceil().max(1.) as u32)
-                        {
-                            Ok((id, uri)) => {
-                                *picture = id;
-                                pictures.insert(id, uri);
-                                Ok(())
-                            }
-                            Err(error) => Err(error),
-                        }
-                    } else {
-                        Err(desegnos_core::Error(
-                            "That picture is no longer available.".into(),
-                        ))
-                    }
-                }
+                desegnos_core::ReferenceKind::Image { picture, .. } => prepared
+                    .prepare(project, *picture, item.rect.width)
+                    .and_then(|prepared| {
+                        *picture = prepared.ok_or_else(|| {
+                            desegnos_core::Error("That picture is no longer available.".into())
+                        })?;
+                        Ok(())
+                    }),
                 _ => Ok(()),
             };
             if let Err(error) = result {
@@ -254,6 +278,7 @@ impl AppView {
                 return;
             }
         }
+        let pictures = prepared.files;
         for request in &mut requests {
             if request.area.is_none()
                 && let [desegnos_core::RequestTarget::Element { page, size, id }] =
@@ -281,8 +306,6 @@ impl AppView {
             .chain(requests.iter().map(|r| r.text.clone()))
             .collect::<Vec<_>>()
             .join("\n");
-        // React's portable payload: each copy's canvas place as `world`, inside the boundary
-        // it was taken from as `boundaryOrigin`, so another window can localise it again.
         let layers = elements
             .iter()
             .zip(&places)
@@ -310,8 +333,6 @@ impl AppView {
                 )
                 .is_ok()
         }) == Some(true);
-        // Without an HTML-capable clipboard, the native metadata entry keeps in-window copies
-        // working as before.
         if !written {
             cx.write_to_clipboard(ClipboardItem::new_string_with_json_metadata(text, data));
         }
@@ -325,19 +346,17 @@ impl AppView {
         }
         let clipboard = cx.read_from_clipboard();
         let text = clipboard.as_ref().and_then(|clipboard| clipboard.text());
-        // React reads `text/html` first, so a copy from another window wins over images and
-        // plain text; the native metadata entry stays as the fallback.
         let html = with_system_clipboard(|clipboard| clipboard.get().html().ok()).flatten();
         let portable = html
             .as_deref()
             .and_then(super::paste::read_canvas_clipboard);
-        // A duplicate pastes exactly what it just copied, whatever the system clipboard says.
         let copied = duplicate
             .then(|| self.cache.get("clipboard").cloned())
             .flatten();
         let portable = portable.filter(|_| copied.is_none());
+        let had_portable = portable.is_some();
         let data = copied
-            .or_else(|| portable.as_ref().and_then(super::paste::canvas_data))
+            .or_else(|| portable.and_then(super::paste::canvas_data))
             .or_else(|| {
                 let metadata = clipboard
                     .as_ref()?
@@ -354,15 +373,13 @@ impl AppView {
                             .cloned()
                     })
             });
-        if portable.is_some() && data.is_none() {
+        if had_portable && data.is_none() {
             self.error = Some("The copied canvas items could not be read.".into());
             cx.notify();
             return;
         }
         if let Some(data) = data {
             let target = self.paste_target(window);
-            // A plain paste follows the saved choice only while the copied layers are still
-            // this project's; anything else pastes independent copies.
             if !duplicate && self.pastes_linked_by_default() && self.clipboard_is_live(&data) {
                 self.paste_linked(data, target, cx);
             } else {
@@ -407,10 +424,148 @@ impl AppView {
                 },
                 cx,
             );
-            self.selected = None;
-            self.additional.clear();
-            self.selected_items.clear();
+            self.clear_elements();
             self.reference = Some(id);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ClipboardPictures;
+    use desegnos_core::Project;
+    use std::collections::BTreeMap;
+    use uuid::Uuid;
+
+    #[test]
+    fn selected_clipboard_roots_keep_preorder_and_scoped_resolved_children() {
+        use super::{Hit, ElementHandle, clipboard_roots};
+        use desegnos_core::{Element, ElementKind, LinkedDefinition, Rect, empty_element};
+        use std::sync::Arc;
+
+        fn element(kind: ElementKind, x: f64) -> Element {
+            empty_element(kind, Rect { x, y: 7., width: 52., height: 38. })
+        }
+
+        fn hits(
+            page: Uuid, size: Uuid, forest: Vec<Element>, offset: f64,
+        ) -> Vec<Hit> {
+            fn walk(
+                page: Uuid, size: Uuid, forest: &Arc<Vec<Element>>, nodes: &[Element],
+                path: &mut Vec<usize>, origin: f64, parent: Option<Uuid>, out: &mut Vec<Hit>,
+            ) {
+                for (index, node) in nodes.iter().enumerate() {
+                    path.push(index);
+                    let rect = Rect { x: origin + node.rect.x, ..node.rect };
+                    out.push(Hit {
+                        page, size, element: ElementHandle::shared(forest.clone(), path, node.id),
+                        rect, parent, index, painted: node.visible, editable: !node.locked,
+                    });
+                    walk(page, size, forest, &node.children, path, rect.x, Some(node.id), out);
+                    path.pop();
+                }
+            }
+            let forest = Arc::new(forest);
+            let mut out = Vec::new();
+            walk(page, size, &forest, &forest, &mut Vec::new(), offset, None, &mut out);
+            out
+        }
+
+        fn descendant(node: &Element, id: Uuid) -> bool {
+            node.children.iter().any(|child| child.id == id || descendant(child, id))
+        }
+
+        let mut project = Project::untitled(
+            "Clipboard roots".into(),
+            desegnos_core::Appearance::Light,
+            desegnos_core::CanvasTemplate::SocialImage,
+        ).unwrap();
+        let definition = Uuid::new_v4();
+        let mut master = element(ElementKind::Group, 0.);
+        master.rect.y = 0.;
+        let mut group = element(ElementKind::Group, 5.);
+        let mut hidden = element(ElementKind::Box, 3.);
+        hidden.visible = false;
+        group.children = vec![hidden];
+        master.children = vec![group];
+        project.linked.insert(definition, LinkedDefinition {
+            id: definition, name: "Master".into(), master,
+        });
+        let mut instance = element(ElementKind::Group, 15.);
+        instance.link = Some(definition);
+        let root_id = instance.id;
+        let nodes = std::iter::once(instance)
+            .chain((0..70).map(|i| element(ElementKind::Box, f64::from(i))))
+            .collect::<Vec<_>>();
+        project.pages[0].elements = nodes.into();
+        let page = &project.pages[0];
+        let size = page.base_size_id();
+        let mut resolved = desegnos_core::resolve_for_size(&project, page, size);
+        let child = resolved[0].children[0].children[0].clone();
+        let mirror = child.clone();
+        let displaced = child.clone();
+        let mut collision = element(ElementKind::Group, 71.);
+        collision.id = resolved[0].children[0].id;
+        collision.children = vec![element(ElementKind::Box, 1.)];
+        let collision_child = collision.children[0].clone();
+        resolved.append(&mut vec![collision, collision_child]);
+        let mut all = hits(page.id, size, resolved, 100.);
+        let hidden_id = child.id;
+        all.extend(hits(page.id, Uuid::new_v4(), vec![mirror], 200.));
+        all.extend(hits(Uuid::new_v4(), size, vec![displaced], 300.));
+
+        let chosen = clipboard_roots(&all).collect::<Vec<_>>();
+        assert_eq!(chosen[0].element.id, root_id);
+        assert_eq!(chosen.iter().filter(|h| h.element.id == hidden_id).count(), 2);
+        for divisor in 1..=5 {
+            let mut mixed = all.iter().enumerate()
+                .filter(|(i, _)| i % divisor == 0).map(|(_, h)| h.clone()).collect::<Vec<_>>();
+            for _ in 0..2 {
+                let expected = mixed.iter().filter(|h| !mixed.iter().any(|other| {
+                    other.page == h.page && other.size == h.size && descendant(&other.element, h.element.id)
+                })).map(std::ptr::from_ref).collect::<Vec<_>>();
+                let actual = clipboard_roots(&mixed).map(std::ptr::from_ref).collect::<Vec<_>>();
+                assert_eq!(actual, expected);
+                mixed.reverse();
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_clipboard_images_keep_exact_width_and_content_identity() {
+        let mut project = Project::untitled(
+            "Clipboard".into(),
+            desegnos_core::Appearance::Light,
+            desegnos_core::CanvasTemplate::SocialImage,
+        )
+        .unwrap();
+        let mut prepared = ClipboardPictures::default();
+        let mut expected = BTreeMap::new();
+        for seed in [17_u8, 53] {
+            let pixels = image::RgbaImage::from_fn(192, 97, |x, y| {
+                image::Rgba([x as u8, y as u8, seed, ((x + y) % 220) as u8])
+            });
+            let mut bytes = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::ImageRgba8(pixels)
+                .write_to(&mut bytes, image::ImageFormat::Png)
+                .unwrap();
+            let uri = desegnos_core::limits::image_data_uri("image/png", &bytes.into_inner());
+            let (source, original) = Project::prepare_picture(&uri, 192).unwrap();
+            project.pictures.insert(source, original.into());
+            let mut ids = Vec::new();
+            for width in [40.2_f64, 41., 41.2, 200., 201.] {
+                let (id, uri) = Project::prepare_picture(&uri, width.ceil() as u32).unwrap();
+                assert_eq!(prepared.prepare(&project, source, width).unwrap(), Some(id));
+                assert_eq!(prepared.prepare(&project, source, width).unwrap(), Some(id));
+                expected.insert(id, uri);
+                ids.push(id);
+            }
+            assert_eq!(ids[0], ids[1]);
+            assert_ne!(ids[1], ids[2]);
+            assert_eq!(ids[3], ids[4]);
+        }
+        assert_eq!(prepared.ids.len(), 8);
+        assert_eq!(prepared.files, expected);
+        assert_eq!(prepared.prepare(&project, Uuid::nil(), 30.).unwrap(), None);
     }
 }

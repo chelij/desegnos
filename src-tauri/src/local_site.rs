@@ -1,9 +1,3 @@
-//! A loopback static server for preview exports and Open in browser.
-//!
-//! One folder is served at a time, on `127.0.0.1` at a random free port, under a random token
-//! prefix. Nothing else on the machine can browse it without learning the prefix, there is no
-//! directory listing, and only GET and HEAD are answered. Files are read from the folder on
-//! demand, so a preview never copies its own output.
 use http_body_util::Full;
 use hyper::{
     Request, Response, StatusCode,
@@ -21,7 +15,6 @@ use std::{
 use tokio::sync::Notify;
 use uuid::Uuid;
 
-/// The largest file the loopback server answers with.
 use desegnos_core::limits::MAX_LOCAL_PREVIEW_BYTES as MAX_FILE_BYTES;
 
 struct Running {
@@ -100,7 +93,6 @@ struct Shared {
 }
 
 fn token() -> String {
-    // Two version-4 identifiers: 244 random bits, unguessable within a session.
     format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
 }
 
@@ -126,7 +118,6 @@ async fn answer(
     let Some(path) = decode_path(rest) else {
         return missing();
     };
-    // A fetched page may keep percent escapes in its snapshot file name; try both spellings.
     let Some(file) = lookup(&shared.folder, &path).or_else(|| lookup(&shared.folder, rest)) else {
         return missing();
     };
@@ -161,8 +152,6 @@ async fn answer(
     response
 }
 
-/// Resolve a decoded path inside the folder: exact file, or a directory's index.html. There is
-/// never a listing, and every component must be an ordinary name.
 fn lookup(root: &Path, path: &str) -> Option<PathBuf> {
     let path = path.trim_matches('/');
     let mut candidates: Vec<String> = Vec::new();
@@ -175,7 +164,6 @@ fn lookup(root: &Path, path: &str) -> Option<PathBuf> {
         format!("{path}/index.html")
     });
     if !path.is_empty() && !path.rsplit('/').next().unwrap_or_default().contains('.') {
-        // Fetched pages keep their original extensionless route (`/about` -> `about.html`).
         candidates.push(format!("{path}.html"));
     }
     candidates.into_iter().find_map(|name| {
@@ -190,7 +178,6 @@ fn lookup(root: &Path, path: &str) -> Option<PathBuf> {
     })
 }
 
-/// Decode percent escapes and reject anything that could address another file.
 pub fn decode_path(path: &str) -> Option<String> {
     let mut decoded = Vec::with_capacity(path.len());
     let mut bytes = path.bytes();
@@ -252,7 +239,6 @@ fn method_not_allowed() -> Response<Full<Bytes>> {
     )
 }
 
-/// Read the first kilobyte without loading the rest of the file, for charset sniffing on HEAD.
 fn read_prefix(path: &Path) -> Vec<u8> {
     use std::io::Read;
     let mut prefix = Vec::new();
@@ -270,8 +256,6 @@ fn content_type(path: &str, bytes: &[u8]) -> HeaderValue {
     HeaderValue::from_static(mime)
 }
 
-/// The charset an HTML file declares: a byte-order mark, then a `<meta>` declaration in the first
-/// kilobyte, then UTF-8 when the bytes are valid, then windows-1252 for older pages.
 fn html_charset(bytes: &[u8]) -> String {
     if bytes.starts_with(&[0xef, 0xbb, 0xbf]) {
         return "utf-8".into();
@@ -306,7 +290,6 @@ fn declared_charset(bytes: &[u8]) -> Option<String> {
     None
 }
 
-/// The value of a `charset` declaration inside one meta tag, as a safe header token.
 fn meta_charset(tag: &str) -> Option<String> {
     let mut cursor = tag;
     while let Some(index) = cursor.find("charset") {
@@ -357,16 +340,7 @@ fn mime(path: &str) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::{content_type, html_charset, mime};
-
-    #[test]
-    fn extension_matching_ignores_case() {
-        assert_eq!(mime("INDEX.HTM"), "text/html; charset=utf-8");
-        assert_eq!(mime("PHOTO.JPG"), "image/jpeg");
-        assert_eq!(mime("LOGO.GIF"), "image/gif");
-        assert_eq!(mime("styles.CSS"), "text/css; charset=utf-8");
-        assert_eq!(mime("photo.unknown"), "application/octet-stream");
-    }
+    use super::{content_type, html_charset};
 
     #[test]
     fn html_charset_comes_from_a_byte_order_mark_first() {

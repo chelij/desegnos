@@ -6,8 +6,6 @@ import { runCommand } from './run.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 
-// Local rebuilds skip link-time optimization and use parallel, incremental codegen: about a
-// minute instead of four after a change. --dist keeps the full release profile for publishing.
 export const localProfile = { CARGO_PROFILE_RELEASE_LTO: 'false', CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16', CARGO_PROFILE_RELEASE_INCREMENTAL: 'true' };
 
 export async function buildRelease({ run = (program, args, options) => runCommand(program, args, { ...options, cwd: root }), inspect = stat, env = toolchainEnvironment(), platform = process.platform, dist = false } = {}) {

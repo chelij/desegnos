@@ -1,4 +1,3 @@
-//! Bounded Image API fulfilment, gated by frozen account capabilities.
 use crate::{
     ApiKey, CancellationToken, ErrorKind, OpenAiClient, ProviderError, Result, SubmissionOutcome,
 };
@@ -66,7 +65,6 @@ fn generated_png(response: &Value) -> Result<String> {
 }
 
 impl OpenAiClient {
-    /// Generate one bounded PNG per requested picture, keyed by the caller's image key.
     pub async fn generate_requested_images(
         &self,
         requests: &[(String, String)],

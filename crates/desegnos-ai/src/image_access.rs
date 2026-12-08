@@ -1,4 +1,3 @@
-//! Free account-specific discovery using a deliberately invalid Image API size.
 use crate::{ApiKey, OpenAiClient};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -14,7 +13,7 @@ pub fn image_access_now() -> u64 {
 const UNKNOWN_ACCESS_TTL_SECONDS: u64 = 5 * 60;
 const CONFIRMED_ACCESS_TTL_SECONDS: u64 = 7 * 24 * 60 * 60;
 
-#[derive(ts_rs::TS, Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ImageAvailability {
     Yes,
@@ -22,13 +21,12 @@ pub enum ImageAvailability {
     Unknown,
 }
 
-#[derive(ts_rs::TS, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ImageAccess {
     pub available: ImageAvailability,
     pub checked_at: u64,
     pub reason: String,
-    /// The account's organization must be verified before it may create pictures.
     #[serde(default)]
     pub organization_verification: bool,
 }
@@ -51,7 +49,6 @@ impl ImageAccess {
     }
 }
 
-/// Access denials only; transient failures must never disable a credential.
 pub(crate) fn image_api_rejected(status: u16, body: &Value) -> bool {
     if status == 429 || status >= 500 {
         return false;
@@ -89,8 +86,6 @@ pub(crate) fn image_api_rejected(status: u16, body: &Value) -> bool {
     .any(|part| description.contains(part))
 }
 
-/// Main connection always wins when both credentials have confirmed access.
-/// Unknown access is never permission for a paid call.
 pub fn use_image_key(main: Option<&ImageAccess>, image_key: Option<&ImageAccess>) -> bool {
     let usable = |access: Option<&ImageAccess>| {
         access.is_some_and(|a| {
@@ -127,12 +122,10 @@ pub(crate) fn image_access_error(status: u16, body: &Value, key: &ApiKey) -> Ima
     .flatten()
     .collect::<Vec<_>>()
     .join(":");
-    // Scrub the full value before bounding it, including the exact active credential.
     let scrubbed = crate::scrub_diagnostic_reply(&detail, Some(key));
     let scrubbed = scrubbed
         .split_inclusive(|c: char| !(c.is_ascii_alphanumeric() || "_-.+/~=".contains(c)))
         .map(|word| {
-            // Also hide opaque credentials with no recognizable prefix or JWT shape.
             if word.chars().filter(|c| c.is_ascii_alphanumeric()).count() >= 32 {
                 "[redacted]".to_owned()
             } else {
@@ -154,6 +147,13 @@ pub(crate) fn image_access_error(status: u16, body: &Value, key: &ApiKey) -> Ima
     }
 }
 
+fn unknown_probe(prefix: &str, kind: crate::ErrorKind) -> ImageAccess {
+    ImageAccess::new(
+        ImageAvailability::Unknown,
+        &format!("{prefix}_{kind:?}"),
+    )
+}
+
 impl OpenAiClient {
     pub async fn probe_image_access(&self, key: &ApiKey) -> ImageAccess {
         tokio::time::timeout(Duration::from_secs(25), self.probe_images(key))
@@ -161,8 +161,6 @@ impl OpenAiClient {
             .unwrap_or_else(|_| ImageAccess::new(ImageAvailability::Unknown, "network_or_timeout"))
     }
     async fn probe_images(&self, key: &ApiKey) -> ImageAccess {
-        // 16x16 is invalid for every supported model. Do not retry with a valid size:
-        // validation proves access without ever authorizing image generation.
         let body = json!({"model": crate::image_generation::IMAGE_MODEL, "prompt": "Access check",
             "size": "16x16", "n": 1, "quality": "low", "output_format": "png"});
         let request = serde_json::to_vec(&body)
@@ -172,12 +170,7 @@ impl OpenAiClient {
             });
         let request = match request {
             Ok(request) => request,
-            Err(error) => {
-                return ImageAccess::new(
-                    ImageAvailability::Unknown,
-                    &format!("invalid_probe_{:?}", error.kind),
-                );
-            }
+            Err(error) => return unknown_probe("invalid_probe", error.kind),
         };
         let Ok(mut response) = request.send().await else {
             return ImageAccess::new(ImageAvailability::Unknown, "network_or_timeout");
@@ -192,12 +185,7 @@ impl OpenAiClient {
         .await
         {
             Ok(bytes) => bytes,
-            Err(error) => {
-                return ImageAccess::new(
-                    ImageAvailability::Unknown,
-                    &format!("probe_body_{:?}", error.kind),
-                );
-            }
+            Err(error) => return unknown_probe("probe_body", error.kind),
         };
         let value = match serde_json::from_slice(&bytes) {
             Ok(value) => value,

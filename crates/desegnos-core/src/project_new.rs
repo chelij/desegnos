@@ -22,13 +22,10 @@ impl Project {
         Ok(project)
     }
 
-    /// A new untitled canvas: no boundaries yet, so the first one becomes the entry boundary.
     pub fn blank(name: String, appearance: Appearance) -> Result<Self> {
         Self::untitled(name, appearance, CanvasTemplate::Blank)
     }
 
-    /// A new untitled canvas with the starter boundaries of a template. The boundaries are
-    /// the project's initial state, not an undoable change.
     pub fn untitled(
         name: String,
         appearance: Appearance,

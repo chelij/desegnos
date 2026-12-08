@@ -18,10 +18,8 @@ pub(super) struct Layout {
     pub properties_height: f64,
     pub properties_collapsed: bool,
     pub layers_collapsed: bool,
-    /// Relative heights of the dock sections, by panel key.
     #[serde(default)]
     pub panel_weights: BTreeMap<String, f32>,
-    /// History and Export sections the editor collapsed; both open by default.
     #[serde(default)]
     pub collapsed_panels: BTreeSet<String>,
     #[serde(skip)]
@@ -129,7 +127,6 @@ impl AppView {
             self.save_dock(cx);
         }
     }
-    /// The dock sections in order: History, Export, then the always-present Properties and Layers.
     fn dock_panels(&self) -> Vec<(&'static str, &'static str, bool)> {
         let mut panels = vec![];
         if self.panel == Some("history") {
@@ -175,17 +172,10 @@ impl AppView {
         } else {
             icon("chevron-right", crate::theme::ICON_MD, t.muted)
         };
-        let collapse = div()
-            .id(SharedString::from(format!("dock-collapse-{key}")))
-            .w(px(crate::theme::CONTROL_SM))
-            .h(px(crate::theme::CONTROL_SM))
-            .min_h(px(crate::theme::CONTROL_SM))
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(crate::theme::RADIUS_SM))
-            .border_1()
+        let collapse = crate::ui::square_action_frame(
+            SharedString::from(format!("dock-collapse-{key}")),
+            crate::theme::CONTROL_SM,
+        )
             .border_color(t.border)
             .bg(t.surface_raised)
             .cursor_pointer()
@@ -215,8 +205,6 @@ impl AppView {
                 )
                 .tooltip(crate::ui::tip(format!("Close {name}")))
                 .on_click(cx.listener(move |s, _, _, cx| {
-                    // Closing hides the section; it must not also collapse it, or the next
-                    // open would show only its header.
                     if s.panel == Some(key) {
                         s.panel = None;
                     }
@@ -232,7 +220,6 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let available = (f64::from(window.viewport_size().height) - TOP - 24.).max(160.) as f32;
-        // A new selection opens Properties, the panel that describes it.
         let selection = format!(
             "{:?}|{:?}|{:?}|{:?}|{}",
             self.selected,
@@ -253,7 +240,6 @@ impl AppView {
                 self.dock_layout.properties_collapsed = false;
             }
         }
-        // History and Export cannot sit beside a collapsed dock: both panels stay in view.
         if matches!(self.panel, Some("history" | "export"))
             && self.dock_layout.properties_collapsed
             && self.dock_layout.layers_collapsed
@@ -266,8 +252,6 @@ impl AppView {
             .filter(|(key, _, _)| self.dock_layout.open(key))
             .map(|(key, _, _)| *key)
             .collect::<Vec<_>>();
-        // Export hugs its content in the web editor; a fixed height with its own scroll keeps
-        // the Properties and Layers sections predictable around it.
         let export_height = 300f32;
         let export_open = open.contains(&"export");
         let weighted = open
@@ -279,8 +263,6 @@ impl AppView {
             .map(|key| self.dock_layout.weight(key))
             .sum::<f32>()
             .max(0.1);
-        // Collapsed headers and the splitters keep their space, so the open sections share what
-        // remains and every header stays reachable without scrolling the dock.
         let space = (available
             - crate::theme::CONTROL_LG * (panels.len() - open.len()) as f32
             - 7. * open.len().saturating_sub(1) as f32)
@@ -322,8 +304,6 @@ impl AppView {
             .flex()
             .flex_col();
         if narrow {
-            // The rail mirrors the web dock: one icon per section the editor actually has, so
-            // History and Export only appear while they are open in the dock.
             for (key, name, _) in panels {
                 let icon_name = match key {
                     "history" => "history",

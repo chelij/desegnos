@@ -3,16 +3,29 @@ use super::*;
 const MINIMAP_WIDTH: f64 = 180.;
 const MINIMAP_HEIGHT: f64 = 120.;
 const MINIMAP_PADDING: f64 = 8.;
-/// Content this close to the viewport edge still counts as fitting.
 const MINIMAP_FIT_TOLERANCE: f64 = 1.;
 const MIN_ZOOM: f64 = 0.001;
 const MAX_ZOOM: f64 = 4.;
-/// React's FIT_PADDING: room kept on every edge of the canvas area when choosing a fit zoom.
 pub(super) const FIT_PADDING: f64 = 48.;
-/// Fitting never magnifies past 100%, however small the content is.
 pub(super) const FIT_MAX_ZOOM: f64 = 1.;
-/// The reference app's canvas starts after its tool strip's 8px, 44px and 6px.
 const FIT_LEFT: f64 = crate::theme::SPACE_4 as f64 + 44. + crate::theme::SPACE_3 as f64;
+
+pub(super) const ZOOM_LEVELS: [f64; 10] = [0.1, 0.25, 0.5, 0.75, 1., 1.25, 1.5, 2., 3., 4.];
+
+pub(super) fn zoom_level(before: f64, up: bool, fallback: f64) -> f64 {
+    let mut it = ZOOM_LEVELS.into_iter();
+    if up {
+        it.find(|z| *z > before + 0.0001).unwrap_or(fallback)
+    } else {
+        it.rev().find(|z| *z < before - 0.0001).unwrap_or(fallback)
+    }
+}
+
+pub(super) fn zoom_anchor(camera: [f64; 3], target: &mut [f64; 3], x: f64, y: f64, after: f64) {
+    target[0] = x - (x - camera[0]) * after / target[2];
+    target[1] = y - (y - camera[1]) * after / target[2];
+    target[2] = after;
+}
 
 fn zoom_from_slider(value: f64) -> f64 {
     let fraction = (value / 1000.).clamp(0., 1.);
@@ -24,20 +37,16 @@ fn slider_from_zoom(zoom: f64) -> f32 {
     (1000. * (bounded / MIN_ZOOM).ln() / (MAX_ZOOM / MIN_ZOOM).ln()).round() as f32
 }
 
-/// The status bar's zoom rail keeps React's 84px range and 16px thumb, sized in pixels so the
-/// component library's 12px rem cannot shrink the thumb.
 const ZOOM_RAIL_WIDTH: f32 = 84.;
 const ZOOM_RAIL_HEIGHT: f32 = 20.;
 const ZOOM_TRACK_HEIGHT: f32 = 4.5;
 const ZOOM_THUMB: f32 = 16.;
 
-/// React's range keeps its thumb inside the rail, so its centre runs from half a thumb in.
 fn zoom_rail_fraction(position: Point<Pixels>, bounds: Bounds<Pixels>) -> f32 {
     let travel = (f32::from(bounds.size.width) - ZOOM_THUMB).max(1.);
     ((f32::from(position.x - bounds.left()) - ZOOM_THUMB / 2.) / travel).clamp(0., 1.)
 }
 
-/// Dragging the zoom rail; it has no drag preview of its own.
 struct ZoomDrag;
 impl Render for ZoomDrag {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
@@ -49,16 +58,63 @@ fn union(rects: impl IntoIterator<Item = Rect>) -> Option<Rect> {
     transform::bounds_rects(rects)
 }
 
+fn minimap_layout(world: Rect) -> (f64, f64, f64) {
+    let scale = ((MINIMAP_WIDTH - MINIMAP_PADDING * 2.) / world.width.max(1.))
+        .min((MINIMAP_HEIGHT - MINIMAP_PADDING * 2.) / world.height.max(1.));
+    (
+        scale,
+        (MINIMAP_WIDTH - world.width * scale) / 2. - world.x * scale,
+        (MINIMAP_HEIGHT - world.height * scale) / 2. - world.y * scale,
+    )
+}
+
+pub(super) fn scale_camera_for_resize(
+    camera: [f64; 3],
+    old_box: (f64, f64, f64, f64),
+    new_box: (f64, f64, f64, f64),
+) -> [f64; 3] {
+    let (ox, oy, ow, oh) = old_box;
+    let (nx, ny, nw, nh) = new_box;
+    if ow < 1. || oh < 1. || nw < 1. || nh < 1. {
+        return camera;
+    }
+    let sx = nw / ow;
+    let sy = nh / oh;
+    let ratio = if (nw - ow).abs() > 0.5 && (nh - oh).abs() <= 0.5 {
+        sx
+    } else if (nh - oh).abs() > 0.5 && (nw - ow).abs() <= 0.5 {
+        sy
+    } else {
+        (sx * sy).sqrt()
+    };
+    let old_zoom = camera[2];
+    let new_zoom = (old_zoom * ratio).clamp(MIN_ZOOM, MAX_ZOOM);
+    let old_cx = ox + ow / 2.;
+    let old_cy = oy + oh / 2.;
+    let world_cx = (old_cx - camera[0]) / old_zoom;
+    let world_cy = (old_cy - camera[1]) / old_zoom;
+    let new_cx = nx + nw / 2.;
+    let new_cy = ny + nh / 2.;
+    [
+        new_cx - world_cx * new_zoom,
+        new_cy - world_cy * new_zoom,
+        new_zoom,
+    ]
+}
+
 impl AppView {
-    /// The canvas viewport in window pixels, beside the tool strip and the dock.
+    pub(super) fn surface_box_for(&self, window_width: f64, window_height: f64) -> (f64, f64, f64, f64) {
+        let view_width = (window_width - LEFT - self.right_inset()).max(100.);
+        let height = (window_height - TOP - 24.).max(100.);
+        let left = if self.panels_hidden { 0. } else { FIT_LEFT };
+        (LEFT + left, TOP, (view_width - left).max(1.), height)
+    }
     pub(super) fn canvas_view(&self, window: &Window) -> (f64, f64) {
         (
             (f64::from(window.viewport_size().width) - LEFT - self.right_inset()).max(100.),
             (f64::from(window.viewport_size().height) - TOP - 24.).max(100.),
         )
     }
-    /// Shared activation for the canvas's first-page action: click, Enter and Space all come
-    /// here, and the guard drops activations that are already queued.
     pub(super) fn activate_add_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.native_busy || !layers::first_run_blank(self.session.project()) {
             return;
@@ -70,16 +126,11 @@ impl AppView {
         let (width, height) = self.canvas_view(window);
         (LEFT + width / 2., TOP + height / 2.)
     }
-    /// The canvas surface's box in window pixels: the canvas bed less the floating tool strip,
-    /// which is the box React's fitCamera frames within.
     pub(super) fn surface_box(&self, window: &Window) -> (f64, f64, f64, f64) {
         let (view_width, height) = self.canvas_view(window);
-        // GPUI's tool strip floats over the canvas bed `render` lays down from x = 0.
         let left = if self.panels_hidden { 0. } else { FIT_LEFT };
         (LEFT + left, TOP, (view_width - left).max(1.), height)
     }
-    /// React's fitCamera: the padding only shrinks the zoom, so the framed bounds are centred
-    /// in the viewport rather than anchored to a corner. Same margins, same clamping.
     pub(super) fn fit_camera_in(
         &self,
         viewport: (f64, f64, f64, f64),
@@ -101,37 +152,22 @@ impl AppView {
         self.fit_camera_in(self.surface_box(window), bounds, FIT_PADDING, FIT_MAX_ZOOM)
     }
     pub(super) fn zoom_step(&mut self, action: &str, window: &Window) {
-        const LEVELS: [f64; 10] = [0.1, 0.25, 0.5, 0.75, 1., 1.25, 1.5, 2., 3., 4.];
         let before = self.camera[2];
         let after = match action {
-            "zoomIn" => LEVELS
-                .into_iter()
-                .find(|z| *z > before + 0.0001)
-                .unwrap_or(4.),
-            "zoomOut" => LEVELS
-                .into_iter()
-                .rev()
-                .find(|z| *z < before - 0.0001)
-                .unwrap_or(0.1),
+            "zoomIn" => zoom_level(before, true, MAX_ZOOM),
+            "zoomOut" => zoom_level(before, false, 0.1),
             _ => 1.,
         };
         self.zoom_to(after, window);
     }
-    /// Zoom around the canvas centre, as the zoom slider and the zoom keys do.
     pub(super) fn zoom_to(&mut self, zoom: f64, window: &Window) {
-        let before = self.camera[2];
         let after = zoom.clamp(MIN_ZOOM, MAX_ZOOM);
         let (x, y) = self.canvas_centre(window);
-        self.camera[0] = x - (x - self.camera[0]) * after / before;
-        self.camera[1] = y - (y - self.camera[1]) * after / before;
-        self.camera[2] = after;
+        zoom_anchor(self.camera, &mut self.camera, x, y, after);
     }
-    /// Frame a world rectangle as the zoom rectangle does: React fits it with no padding and
-    /// no 100% cap, still centred in the surface.
     pub(super) fn fit_rect(&mut self, rect: Rect, window: &Window) {
         self.camera = self.fit_camera_in(self.surface_box(window), rect, 0., MAX_ZOOM);
     }
-    /// The dashed rectangle of a zoom drag, in canvas pixels.
     pub(super) fn zoom_rect(&self) -> Option<(f64, f64, f64, f64)> {
         let drag = self.drag.as_ref().filter(|d| d.zoom)?;
         if drag.dx.abs() < 2. && drag.dy.abs() < 2. {
@@ -144,13 +180,13 @@ impl AppView {
             drag.dy.abs(),
         ))
     }
-    /// Zooming with Z: a drag frames the rectangle, a plain click steps in (Alt steps out).
     pub(super) fn finish_zoom(&mut self, drag: &Drag, window: &Window) {
         let wide = drag.dx.abs() >= 4. && drag.dy.abs() >= 4.;
         if wide {
+            let (x, y) = transform::drag_world(drag, drag.start);
             let rect = Rect {
-                x: (f64::from(drag.start.x) - drag.camera[0]) / drag.camera[2],
-                y: (f64::from(drag.start.y) - drag.camera[1]) / drag.camera[2],
+                x,
+                y,
                 width: drag.dx.abs() / drag.camera[2],
                 height: drag.dy.abs() / drag.camera[2],
             };
@@ -172,33 +208,20 @@ impl AppView {
         }
         let before = self.camera[2];
         let after = if drag.modifiers.alt {
-            [0.1, 0.25, 0.5, 0.75, 1., 1.25, 1.5, 2., 3., 4.]
-                .into_iter()
-                .rev()
-                .find(|z| *z < before - 0.0001)
-                .unwrap_or(MIN_ZOOM)
+            zoom_level(before, false, MIN_ZOOM)
         } else {
-            [0.1, 0.25, 0.5, 0.75, 1., 1.25, 1.5, 2., 3., 4.]
-                .into_iter()
-                .find(|z| *z > before + 0.0001)
-                .unwrap_or(MAX_ZOOM)
+            zoom_level(before, true, MAX_ZOOM)
         };
         let x = f64::from(drag.start.x);
         let y = f64::from(drag.start.y);
-        self.camera = [
-            x - (x - drag.camera[0]) * after / before,
-            y - (y - drag.camera[1]) * after / before,
-            after,
-        ];
+        zoom_anchor(drag.camera, &mut self.camera, x, y, after);
     }
-    /// The width of the open surface column, which sits between the canvas and the dock.
     pub(super) fn side_panel_width(&self) -> f64 {
         match self.panel {
             Some(panel) if !matches!(panel, "menu" | "ai" | "history" | "export") => 400.,
             _ => 0.,
         }
     }
-    /// The dock keeps its own width whether or not a surface is open beside it.
     pub(super) fn dock_width(&self) -> f64 {
         if self.panels_hidden {
             0.
@@ -208,12 +231,11 @@ impl AppView {
             self.dock_layout.dock_width
         }
     }
-    /// Where the surface column's right edge sits: the dock's left edge, or the window on Home.
     pub(super) fn panel_right(&self) -> f64 {
         if self.home { 0. } else { self.dock_width() }
     }
     pub(super) fn right_inset(&self) -> f64 {
-        self.dock_width() + self.side_panel_width()
+        self.dock_width()
     }
     pub(super) fn key_up(&mut self, event: &KeyUpEvent, _: &mut Window, cx: &mut Context<Self>) {
         match event.keystroke.key.as_str() {
@@ -271,6 +293,19 @@ impl AppView {
             cx.notify();
         }
     }
+    pub(super) fn rename_saved_view(&mut self, view_id: Uuid, name: String, cx: &mut Context<Self>) {
+        self.execute(
+            Command::UpdateNamedView {
+                view_id,
+                name: Some(name),
+                x: None,
+                y: None,
+                zoom: None,
+            },
+            cx,
+        );
+    }
+
     pub(super) fn views_panel(
         &mut self,
         mut content: Stateful<Div>,
@@ -303,16 +338,7 @@ impl AppView {
                     "Rename",
                     move |s, _, cx| {
                         let name = s.fields.value(&format!("view-name-{id}"), cx);
-                        s.execute(
-                            Command::UpdateNamedView {
-                                view_id: id,
-                                name: Some(name),
-                                x: None,
-                                y: None,
-                                zoom: None,
-                            },
-                            cx,
-                        );
+                        s.rename_saved_view(id, name, cx);
                     },
                     cx,
                 ))
@@ -331,7 +357,6 @@ impl AppView {
         ))
     }
 
-    /// Pointers whose instruction clashes with another, or whose generated code drifted.
     fn clash_pointers(&self) -> Vec<Uuid> {
         self.workspace["pointerStates"]
             .as_array()
@@ -528,7 +553,6 @@ impl AppView {
                         move |s, e: &MouseDownEvent, window, cx| {
                             let bounds = rail_bounds.get();
                             let x = f32::from(e.position.x - bounds.left());
-                            // Pressing the thumb keeps its value; pressing the rail jumps there.
                             if (x - (travel + ZOOM_THUMB / 2.)).abs() > ZOOM_THUMB / 2. {
                                 let fraction = zoom_rail_fraction(e.position, bounds);
                                 s.zoom_to(zoom_from_slider(f64::from(fraction) * 1000.), window);
@@ -634,7 +658,7 @@ impl AppView {
                 ))),
             );
         actions = actions.child(zoom_group);
-        let grid = self.session.project().grid_settings;
+        let grid = &self.session.project().grid_settings;
         let unit = match grid.unit {
             desegnos_core::GridUnit::Percent => "%",
             _ => " px",
@@ -647,6 +671,21 @@ impl AppView {
         );
         actions = actions.child(
             self.status_button(
+                "status-code",
+                if self.code_drawer_open { "Code ●".into() } else { "Code".into() },
+                None,
+                false,
+                |s, _, cx| {
+                    s.code_drawer_open = !s.code_drawer_open;
+                    s.code_drawer_page = None;
+                    cx.notify();
+                },
+                cx,
+            )
+            .tooltip(crate::ui::tip("Toggle Split View code drawer (HTML / CSS / JS)")),
+        );
+        actions = actions.child(
+            self.status_button(
                 "status-grid",
                 grid_label,
                 None,
@@ -654,16 +693,26 @@ impl AppView {
                 |s, _, cx| s.show_panel("grid", cx),
                 cx,
             )
-            .tooltip(crate::ui::tip("Grid settings")),
+            .tooltip(crate::ui::tip("Snap settings")),
         );
-        let (tone, label) =
-            if self.native_busy || !self.pending.is_empty() || !self.native_queue.is_empty() {
-                (3, "Saving locally…")
-            } else if self.workspace["dirty"] == true {
-                (1, "Unsaved")
-            } else {
-                (2, "Saved")
-            };
+        let saving_command = |command: &str| {
+            matches!(
+                command,
+                "save_project_checked"
+                    | "save_untitled_project"
+                    | "save_project_copy"
+                    | "resolve_save_conflict"
+            )
+        };
+        let saving = self.pending.iter().any(|p| saving_command(&p.command))
+            || self.native_queue.iter().any(|(cmd, _, _)| saving_command(cmd));
+        let (tone, label) = if saving {
+            (3, "Saving locally…")
+        } else if self.workspace["dirty"] == true {
+            (1, "Unsaved")
+        } else {
+            (2, "Saved")
+        };
         actions = actions.child(self.status_chip("status-save", tone, label.into(), cx));
         div()
             .absolute()
@@ -687,26 +736,39 @@ impl AppView {
             .child(actions)
     }
 
-    /// Boundaries and reference items: everything the overview draws besides the viewport box.
-    fn minimap_rects(&self) -> Vec<Rect> {
+    fn minimap_world(&self) -> Option<Rect> {
         let project = self.canvas_project();
-        project
-            .pages
-            .iter()
-            .flat_map(|page| {
-                page.sizes.iter().map(|size| Rect {
-                    x: size.x,
-                    y: size.y,
-                    width: size.width as f64,
-                    height: size.height as f64,
+        let preview = self.display_project.is_some();
+        if let Some(cached) = self.minimap_geometry.borrow().as_ref()
+            && cached.cached_for(project, preview)
+        {
+            return cached.world;
+        }
+        let world = union(
+            project
+                .pages
+                .iter()
+                .flat_map(|page| {
+                    page.sizes.iter().map(|size| Rect {
+                        x: size.x,
+                        y: size.y,
+                        width: size.width as f64,
+                        height: size.height as f64,
+                    })
                 })
-            })
-            .chain(project.reference.iter().map(|item| item.rect))
-            .collect()
+                .chain(project.reference.iter().map(|item| item.rect)),
+        );
+        if !preview {
+            *self.minimap_geometry.borrow_mut() = Some(MinimapGeometry {
+                project: project.id,
+                revision: project.revision,
+                world,
+            });
+        }
+        world
     }
-    /// True when the whole canvas already fits on screen, so the overview adds nothing.
     fn content_fits_viewport(&self, view_width: f64, view_height: f64) -> bool {
-        let Some(content) = union(self.minimap_rects()) else {
+        let Some(content) = self.minimap_world() else {
             return true;
         };
         let [x, y, zoom] = self.camera;
@@ -721,7 +783,6 @@ impl AppView {
             && content.x + content.width <= viewport.x + viewport.width + MINIMAP_FIT_TOLERANCE
             && content.y + content.height <= viewport.y + viewport.height + MINIMAP_FIT_TOLERANCE
     }
-    /// The overview hides itself while the whole canvas fits; the shortcut can force it on or off.
     pub(super) fn minimap_visible(&self, window: &Window) -> bool {
         let (view_width, view_height) = self.canvas_view(window);
         view_width >= 1.
@@ -731,11 +792,9 @@ impl AppView {
                 _ => !self.content_fits_viewport(view_width, view_height),
             }
     }
-    /// The overview map: boundaries and reference items under the viewport box.
     pub(super) fn render_minimap(&self, window: &Window, cx: &Context<Self>) -> Stateful<Div> {
         let t = crate::theme::tokens(cx);
         let project = self.canvas_project();
-        let rects = self.minimap_rects();
         let [x, y, zoom] = self.camera;
         let (view_width, view_height) = self.canvas_view(window);
         let viewport_world = Rect {
@@ -744,11 +803,8 @@ impl AppView {
             width: view_width / zoom,
             height: view_height / zoom,
         };
-        let world = union(rects.iter().copied()).unwrap_or(viewport_world);
-        let scale = ((MINIMAP_WIDTH - MINIMAP_PADDING * 2.) / world.width.max(1.))
-            .min((MINIMAP_HEIGHT - MINIMAP_PADDING * 2.) / world.height.max(1.));
-        let origin_x = (MINIMAP_WIDTH - world.width * scale) / 2. - world.x * scale;
-        let origin_y = (MINIMAP_HEIGHT - world.height * scale) / 2. - world.y * scale;
+        let world = self.minimap_world().unwrap_or(viewport_world);
+        let (scale, origin_x, origin_y) = minimap_layout(world);
         let place = move |rect: Rect| {
             (
                 (rect.x * scale + origin_x) as f32,
@@ -807,6 +863,19 @@ impl AppView {
                     .bg(t.minimap_reference),
             );
         }
+        let move_pointer = move |s: &mut Self,
+                                 position: Point<Pixels>,
+                                 window: &mut Window,
+                                 cx: &mut Context<Self>| {
+            s.minimap_move_to(
+                f64::from(position.x - px(left as f32)),
+                f64::from(position.y - px(top as f32)),
+                world,
+                window,
+            );
+            cx.stop_propagation();
+            cx.notify();
+        };
         let (x, y, width, height) = place(viewport_world);
         map = map
             .child(
@@ -825,26 +894,14 @@ impl AppView {
                 MouseButton::Left,
                 cx.listener(move |s, e: &MouseDownEvent, w, cx| {
                     s.minimap_drag = true;
-                    s.minimap_move_to(
-                        f64::from(e.position.x - px(left as f32)),
-                        f64::from(e.position.y - px(top as f32)),
-                        w,
-                    );
-                    cx.stop_propagation();
-                    cx.notify();
+                    move_pointer(s, e.position, w, cx);
                 }),
             )
             .on_mouse_move(cx.listener(move |s, e: &MouseMoveEvent, w, cx| {
                 if !s.minimap_drag {
                     return;
                 }
-                s.minimap_move_to(
-                    f64::from(e.position.x - px(left as f32)),
-                    f64::from(e.position.y - px(top as f32)),
-                    w,
-                );
-                cx.stop_propagation();
-                cx.notify();
+                move_pointer(s, e.position, w, cx);
             }))
             .on_mouse_up(
                 MouseButton::Left,
@@ -863,31 +920,306 @@ impl AppView {
             .on_scroll_wheel(cx.listener(|_, _, _, cx| cx.stop_propagation()));
         map
     }
-    /// Centre the view on a point given in minimap pixels.
-    fn minimap_move_to(&mut self, x: f64, y: f64, window: &Window) {
-        let rects = self.minimap_rects();
-        let [camera_x, camera_y, zoom] = self.camera;
+    fn minimap_move_to(&mut self, x: f64, y: f64, world: Rect, window: &Window) {
+        let [_camera_x, _camera_y, zoom] = self.camera;
         let (view_width, view_height) = self.canvas_view(window);
-        let viewport_world = Rect {
-            x: (LEFT - camera_x) / zoom,
-            y: (TOP - camera_y) / zoom,
-            width: view_width / zoom,
-            height: view_height / zoom,
-        };
-        let world = union(rects).unwrap_or(viewport_world);
-        let scale = ((MINIMAP_WIDTH - MINIMAP_PADDING * 2.) / world.width.max(1.))
-            .min((MINIMAP_HEIGHT - MINIMAP_PADDING * 2.) / world.height.max(1.));
-        let origin_x = (MINIMAP_WIDTH - world.width * scale) / 2. - world.x * scale;
-        let origin_y = (MINIMAP_HEIGHT - world.height * scale) / 2. - world.y * scale;
+        let (scale, origin_x, origin_y) = minimap_layout(world);
         let point = ((x - origin_x) / scale, (y - origin_y) / scale);
         self.camera[0] = LEFT + view_width / 2. - point.0 * zoom;
         self.camera[1] = TOP + view_height / 2. - point.1 * zoom;
+    }
+
+    pub(super) fn render_rulers_and_guides(
+        &self,
+        mut canvas: Stateful<Div>,
+        canvas_width: f64,
+        canvas_height: f64,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        const RULER: f32 = 20.;
+        let [cam_x, cam_y, zoom] = self.camera;
+        let t = crate::theme::tokens(cx);
+        let step = if zoom >= 2.0 {
+            50.0
+        } else if zoom >= 0.8 {
+            100.0
+        } else if zoom >= 0.35 {
+            200.0
+        } else {
+            500.0
+        };
+        let guide_color = rgba(0x0ea5e9cc);
+
+        // Existing user guides on the canvas
+        for guide in &self.user_guides {
+            let id = guide.id;
+            let horizontal = guide.horizontal;
+            if horizontal {
+                let screen_y = cam_y - TOP + guide.position * zoom;
+                if screen_y >= f64::from(RULER) && screen_y <= canvas_height {
+                    canvas = canvas.child(
+                        div()
+                            .id(SharedString::from(format!("guide-h-{id}")))
+                            .absolute()
+                            .left(px(RULER))
+                            .right_0()
+                            .top(px(screen_y as f32 - 3.))
+                            .h(px(7.))
+                            .flex()
+                            .items_center()
+                            .cursor_row_resize()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |s, e: &MouseDownEvent, _, cx| {
+                                    if e.click_count >= 2 {
+                                        s.user_guides.retain(|g| g.id != id);
+                                    } else {
+                                        s.guide_drag = Some((id, true));
+                                    }
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }),
+                            )
+                            .child(div().w_full().h(px(1.)).bg(guide_color)),
+                    );
+                }
+            } else {
+                let screen_x = cam_x - LEFT + guide.position * zoom;
+                if screen_x >= f64::from(RULER) && screen_x <= canvas_width {
+                    canvas = canvas.child(
+                        div()
+                            .id(SharedString::from(format!("guide-v-{id}")))
+                            .absolute()
+                            .top(px(RULER))
+                            .bottom_0()
+                            .left(px(screen_x as f32 - 3.))
+                            .w(px(7.))
+                            .flex()
+                            .justify_center()
+                            .cursor_col_resize()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |s, e: &MouseDownEvent, _, cx| {
+                                    if e.click_count >= 2 {
+                                        s.user_guides.retain(|g| g.id != id);
+                                    } else {
+                                        s.guide_drag = Some((id, false));
+                                    }
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }),
+                            )
+                            .child(div().h_full().w(px(1.)).bg(guide_color)),
+                    );
+                }
+            }
+        }
+
+        // Top horizontal ruler (drag down to create horizontal guide)
+        let mut top_ruler = div()
+            .id("ruler-top")
+            .absolute()
+            .left(px(RULER))
+            .right_0()
+            .top_0()
+            .h(px(RULER))
+            .overflow_hidden()
+            .bg(t.surface)
+            .border_b_1()
+            .border_color(t.border)
+            .cursor_row_resize()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|s, e: &MouseDownEvent, _, cx| {
+                    let world = transform::camera_world(s.camera, e.position);
+                    let id = Uuid::new_v4();
+                    s.user_guides.push(super::UserGuide {
+                        id,
+                        horizontal: true,
+                        position: world.1.round(),
+                    });
+                    s.guide_drag = Some((id, true));
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation());
+        let world_x0 = (f64::from(RULER) - (cam_x - LEFT)) / zoom;
+        let world_x1 = (canvas_width - (cam_x - LEFT)) / zoom;
+        let mut wx = (world_x0 / step).floor() * step;
+        let mut ticks = 0;
+        while wx <= world_x1 && ticks < 80 {
+            let sx = cam_x - LEFT + wx * zoom - f64::from(RULER);
+            if sx >= -20. && sx <= canvas_width {
+                top_ruler = top_ruler.child(
+                    div()
+                        .absolute()
+                        .left(px(sx as f32))
+                        .top_0()
+                        .bottom_0()
+                        .flex()
+                        .items_end()
+                        .child(div().w(px(1.)).h(px(7.)).bg(t.border))
+                        .child(
+                            div()
+                                .pl(px(3.))
+                                .pb(px(3.))
+                                .text_size(px(9.))
+                                .text_color(t.muted)
+                                .child(format!("{:.0}", wx)),
+                        ),
+                );
+            }
+            wx += step;
+            ticks += 1;
+        }
+
+        // Left vertical ruler (drag right to create vertical guide)
+        let mut left_ruler = div()
+            .id("ruler-left")
+            .absolute()
+            .left_0()
+            .top(px(RULER))
+            .bottom_0()
+            .w(px(RULER))
+            .overflow_hidden()
+            .bg(t.surface)
+            .border_r_1()
+            .border_color(t.border)
+            .cursor_col_resize()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|s, e: &MouseDownEvent, _, cx| {
+                    let world = transform::camera_world(s.camera, e.position);
+                    let id = Uuid::new_v4();
+                    s.user_guides.push(super::UserGuide {
+                        id,
+                        horizontal: false,
+                        position: world.0.round(),
+                    });
+                    s.guide_drag = Some((id, false));
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation());
+        let world_y0 = (f64::from(RULER) - (cam_y - TOP)) / zoom;
+        let world_y1 = (canvas_height - (cam_y - TOP)) / zoom;
+        let mut wy = (world_y0 / step).floor() * step;
+        let mut vticks = 0;
+        while wy <= world_y1 && vticks < 80 {
+            let sy = cam_y - TOP + wy * zoom - f64::from(RULER);
+            if sy >= -20. && sy <= canvas_height {
+                left_ruler = left_ruler.child(
+                    div()
+                        .absolute()
+                        .top(px(sy as f32))
+                        .left_0()
+                        .right_0()
+                        .flex()
+                        .flex_col()
+                        .items_end()
+                        .child(div().h(px(1.)).w(px(7.)).bg(t.border))
+                        .child(
+                            div()
+                                .pr(px(2.))
+                                .pt(px(1.))
+                                .text_size(px(8.))
+                                .text_color(t.muted)
+                                .child(format!("{:.0}", wy)),
+                        ),
+                );
+            }
+            wy += step;
+            vticks += 1;
+        }
+
+        // Ruler corner box (click to clear guides if any)
+        let has_guides = !self.user_guides.is_empty();
+        let corner = div()
+            .id("ruler-corner")
+            .absolute()
+            .left_0()
+            .top_0()
+            .w(px(RULER))
+            .h(px(RULER))
+            .bg(t.surface)
+            .border_r_1()
+            .border_b_1()
+            .border_color(t.border)
+            .flex()
+            .items_center()
+            .justify_center()
+            .when(has_guides, |c| {
+                c.cursor_pointer()
+                    .tooltip(crate::ui::tip("Clear all guides"))
+                    .child(div().w(px(5.)).h(px(5.)).rounded_full().bg(guide_color))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|s, _, _, cx| {
+                            s.user_guides.clear();
+                            s.guide_drag = None;
+                            cx.stop_propagation();
+                            cx.notify();
+                        }),
+                    )
+            });
+
+        canvas.child(top_ruler).child(left_ruler).child(corner)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{slider_from_zoom, zoom_from_slider};
+    use super::{
+        MINIMAP_HEIGHT, MINIMAP_WIDTH, MinimapGeometry, minimap_layout, slider_from_zoom,
+        zoom_from_slider,
+    };
+    use desegnos_core::{Appearance, CanvasTemplate, Project, Rect};
+
+    #[test]
+    fn preview_geometry_never_reuses_the_committed_cache() {
+        let project =
+            Project::untitled("Test".into(), Appearance::Light, CanvasTemplate::Website).unwrap();
+        let geometry = MinimapGeometry {
+            project: project.id,
+            revision: project.revision,
+            world: None,
+        };
+        assert!(geometry.cached_for(&project, false));
+        assert!(!geometry.cached_for(&project, true));
+    }
+
+    #[test]
+    fn scale_camera_for_resize_scales_and_reverses_cleanly() {
+        let cam = [100., 50., 0.8];
+        let full = (40., 40., 1600., 1000.);
+        let half = (40., 40., 800., 1000.);
+        let shrunk = super::scale_camera_for_resize(cam, full, half);
+        assert!((shrunk[2] - 0.4).abs() < 1e-9);
+        let restored = super::scale_camera_for_resize(shrunk, half, full);
+        assert!((restored[0] - cam[0]).abs() < 1e-6);
+        assert!((restored[1] - cam[1]).abs() < 1e-6);
+        assert!((restored[2] - cam[2]).abs() < 1e-9);
+    }
+
+    #[test]
+    fn minimap_layout_centres_fixed_content_independently_of_the_camera() {
+        let world = Rect {
+            x: -40.,
+            y: 25.,
+            width: 320.,
+            height: 180.,
+        };
+        let layout = minimap_layout(world);
+        assert_eq!(layout, minimap_layout(world));
+        let centre = (
+            (world.x + world.width / 2.) * layout.0 + layout.1,
+            (world.y + world.height / 2.) * layout.0 + layout.2,
+        );
+        assert!((centre.0 - MINIMAP_WIDTH / 2.).abs() < 1e-9);
+        assert!((centre.1 - MINIMAP_HEIGHT / 2.).abs() < 1e-9);
+    }
 
     #[test]
     fn the_zoom_slider_maps_the_camera_zoom_logarithmically() {

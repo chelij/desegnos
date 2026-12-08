@@ -3,7 +3,6 @@ import test from 'node:test';
 import { join } from 'node:path';
 import { buildRelease, localProfile } from '../scripts/build-release.mjs';
 
-// Exercise orchestration without invoking Cargo, building Rust, or launching an app.
 for (const [platform, target, executable, startup] of [
   ['win32', undefined, 'desegnos.exe', false],
   ['darwin', undefined, 'desegnos', false],

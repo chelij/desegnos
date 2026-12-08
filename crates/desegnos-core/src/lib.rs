@@ -1,5 +1,6 @@
 mod adapt;
 mod attachments;
+mod code_index;
 mod commands;
 mod dossier;
 mod element_edit;
@@ -11,11 +12,14 @@ mod generation_apply;
 mod generation_schema;
 mod generation_scope;
 mod geometry;
+mod geometry_delta;
 mod identity;
 mod identity_pages;
+mod journal;
 mod json_parse;
 pub mod limits;
 mod model;
+mod page_code;
 mod picture_scaling;
 mod pointer_edit;
 mod pointers;
@@ -37,25 +41,34 @@ mod website;
 mod website_import;
 
 pub use attachments::{AttachmentKind, RequestAttachment};
+pub use code_index::{
+    CodeLayoutMode, IndexedCodeElement, PageCodeIndex, default_element_css, default_layout_mode,
+    index_page_code, infer_layout_mode, insert_code_element, layout_mode_switch_patch,
+};
 pub use commands::{CanvasInsertion, Command};
+pub use page_code::{
+    PageCode, animation_declaration, ensure_animation_keyframes, generate_page_code,
+    migrate_project_to_code, patch_managed_css, read_animation_preset, read_managed_css,
+};
 pub use dossier::{
     DossierTarget, GenerationApplicationStatus, GenerationDossier, GenerationDossierContext,
 };
 pub use elements::{
-    Element, ElementKind, ElementLayout, ElementMeta, ElementOverride, ElementPadding,
+    ColorFilter, ColorFilterKind, Element, ElementKind, ElementLayout, ElementMeta,
+    ElementOverride, ElementPadding,
     ElementShadow, ElementSizing, ElementStroke, ElementStyle, ElementTextStyle, InputType,
     LinkedDefinition, LinkedPasteInstance, RequestRecord, SizingMode, StackAlign, StackDirection,
-    StackJustify, StyleReferences, TextAlign, TextDecoration, default_element_size,
+    StackJustify, StyleReferences, TextAlign, TextDecoration, VerticalAlign, default_element_size,
     default_element_text, default_layer_name_base, is_default_layer_name, link_location,
     nested_element_id, resolve_element, resolve_for_size,
 };
 pub use export::{
     EXPORT_MANIFEST_FILE, ExportBehaviour, ExportBundle, ExportPlan, ExportPlanKind, ExportReply,
     ExportReplyPage, ExportReplyPointer, ExportReplyShared, WebsiteExport, ai_export_bundle,
-    behaviour_fingerprint, direct_export_bundle, export_manifest, export_schema, file_stem,
-    marked_pointer_code, page_file, parse_comment_reply, parse_export_reply, plan_comment,
-    plan_export, plan_snapshot, pointer_fingerprints, preview_page_ids,
-    reused_export_behaviour_count, validate_export_reply,
+    behaviour_fingerprint, direct_export_bundle, direct_export_bundle_from_plan, export_manifest,
+    export_schema, file_stem, marked_pointer_code, page_file, parse_comment_reply,
+    parse_export_reply, plan_comment, plan_export, plan_snapshot, pointer_fingerprints,
+    preview_page_ids, reused_export_behaviour_count, validate_export_reply,
 };
 pub use generation::{
     ClassifiedAction, DecisionProposal, DesignCriticism, ElementDraft, ElementOperation,
@@ -74,25 +87,33 @@ pub use identity_pages::{
 pub use json_parse::{complete_truncated_operations, parse_provider_json, parse_structured_reply};
 pub use model::{
     Appearance, BoundaryKind, Brief, CanvasPlacement, CanvasTemplate, ColourStyle, Decision,
-    DesignException, ExportRecord, ExportedPage, ExportedPointer, GenerationMode, GridSettings,
+    DesignException, ExportRecord, ExportedPage, ExportedPointer, GenerationMode, GridKind,
+    GridSettings,
     GridUnit, NamedView, OutputType, Page, PageSize, PendingRequest, PlayAction, Pointer,
     PointerKind, PointerSource, PointerTarget, PointerWiring, Project, ProjectStyles, Rect,
     ReferenceItem, ReferenceKind, ReferencePlacement, RequestArea, RequestPoint, RequestShape,
-    RequestTarget, SIZE_LABELS, Scope, SizePreset, TEMPLATE_GAP, TextStyle, Viewport, size_label,
+    RequestTarget, RootElements, SIZE_LABELS, Scope, SizePreset, TEMPLATE_GAP, TextStyle,
+    Viewport, size_label,
 };
 
 pub use pointers::{PointerState, PointerStateView, pointer_needs_classifying};
 
 pub use geometry::Rgba;
+pub use geometry_delta::GeometryDelta;
+pub use render::boundary_png;
 pub use request_history::{
     EarlierRequest, FrozenLayerRequest, RejectionKind, RequestHistoryOutcome,
     compact_request_history, earlier_requests, record_validation_rejection,
 };
 pub use requirements::{
-    CURRENT_REQUIREMENTS_FORMAT, GenerationCapabilities, ImageGenerationCapability, RequestImage,
-    RequirementsSnapshot, current_requirements_heading, fenced_json,
+    CLARIFICATION_HISTORY_HEADING, CURRENT_REQUIREMENTS_FORMAT, GenerationCapabilities,
+    ImageGenerationCapability,
+    LICENSED_IMAGE_LICENSE, LicensedImageCandidate, MAX_GENERATION_SEARCH_QUERIES,
+    MAX_GENERATION_SEARCH_SOURCES, MAX_LICENSED_IMAGE_CANDIDATES, RequestImage,
+    RequirementsSnapshot, WebSearchSource, current_requirements_heading,
+    explicit_online_search_query, fenced_json,
 };
-pub use session::{HistoryEntry, Session};
+pub use session::{ExecutionWork, HistoryEntry, Session};
 pub use text_layout::{ResolvedFont, font_families, resolve_font, standalone_face};
 pub use website::{css_urls, website_assets, website_links};
 pub use website_import::{
@@ -118,6 +139,7 @@ pub use generation_schema::{candidate_schema, result_schema};
 
 pub use element_edit::{ElementMove, ElementPatch, empty_element};
 
-pub use validation::digest;
+pub use picture_scaling::{scaled_to_width, thumbnail_bytes, thumbnail_data_uri};
+pub use validation::{digest, stable_uuid};
 
-pub use render::{canvas_snapshot, canvas_snapshot_for_elements, reference_canvas_snapshot, CanvasSnapshot};
+pub use render::{canvas_snapshot, canvas_snapshot_for_elements, canvas_snapshot_for_elements_borrowed, reference_canvas_snapshot, CanvasSnapshot};

@@ -1,6 +1,3 @@
-// Builds the updater's latest.json from a release's .sig files, once, after every platform
-// has uploaded. Build jobs writing it in parallel raced and dropped platforms.
-// Usage: node scripts/updater-manifest.mjs <sig-dir> <owner/repo> <tag>  (prints JSON)
 import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 

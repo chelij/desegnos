@@ -1,6 +1,3 @@
-//! What generation, identity analysis and export share about a paid AI job: which attempt is
-//! still the live one, how a provider failure maps to a job outcome, and the notices shown
-//! when a job stops.
 use crate::native_files::LockExt;
 use desegnos_ai::{
     AuthenticationMethod, CancellationToken, ErrorKind, ProviderError, SubmissionOutcome,
@@ -107,7 +104,6 @@ impl ActiveJobs {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Failure {
     Cancelled,
-    /// The request may have been accepted, so the outcome is unknown.
     Unknown,
     Failed,
 }
@@ -148,7 +144,6 @@ pub fn signed_out_notice(authentication: AuthenticationMethod) -> String {
     )
 }
 
-/// Shown when a job was stopped but its cancellation record could not be written.
 pub fn unsaved_cancel_notice(error: &str) -> String {
     format!(
         "Cancelled and late output blocked, but its local cancellation record could not be saved: {error} Restore writable storage. A submitted request may still incur a charge; restart will mark it uncertain and never resubmit automatically."

@@ -3,26 +3,17 @@ use serde::{Deserialize, Serialize};
 
 pub const VERIFIED_AT: &str = "2026-10-31";
 pub const MODEL_ID: &str = "gpt-6.1-sol";
-/// Ceiling on a reply's billed output for every provider; discovered models are clamped to it.
 pub const MAX_OUTPUT_TOKENS: u32 = 128_000;
-/// Provider defaults stay at 32,768 so a first estimate stays inside the default budget.
 pub const DEFAULT_MAX_OUTPUT_TOKENS: u32 = 32_768;
-/// ChatGPT plans ignore `max_output_tokens`, so only their reply text keeps this allowance.
 pub const CHATGPT_MAX_OUTPUT_TOKENS: u32 = DEFAULT_MAX_OUTPUT_TOKENS;
 pub use desegnos_core::limits::MAX_GENERATION_BYTES as MAX_OUTPUT_BYTES;
 pub use desegnos_core::limits::MAX_REQUIREMENTS_BYTES;
 pub const MAX_REQUEST_BYTES: usize = 16 * 1024 * 1024;
 pub const CONTEXT_WINDOW_TOKENS: u64 = 1_050_000;
-/// A context window is metered in tokens, and a wire byte is not a token: JSON, schema text and
-/// markup carry two or more bytes per token. Counting every byte as a token keeps a cost estimate
-/// safe, but as a window bound it refuses requests a large model accepts: a generated page with
-/// several hundred layers is about half a megabyte of JSON, far inside a million tokens. Budget
-/// the window on two bytes per token instead, still an over-count, and let the provider reject a
-/// request that is really too long.
 pub const WINDOW_BYTES_PER_TOKEN: u64 = 2;
 pub const MAX_SCHEMA_BYTES: usize = 256 * 1024;
 
-#[derive(ts_rs::TS, Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum AuthenticationMethod {
     #[default]
@@ -30,7 +21,7 @@ pub enum AuthenticationMethod {
     Chatgpt,
 }
 
-#[derive(ts_rs::TS, Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ChatgptModel {
     pub id: String,
@@ -43,8 +34,7 @@ pub struct ChatgptModel {
     pub max_output_tokens: Option<u32>,
 }
 
-#[derive(ts_rs::TS, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[ts(type = "string")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub enum ReasoningEffort {
     Low,
@@ -121,8 +111,6 @@ impl ChatgptModel {
         Ok(())
     }
 
-    /// Account-advertised bounds supplement the transport's application limits.
-    /// Missing output metadata is not an advertised output allowance.
     pub fn validate_input(&self, input_tokens: u64) -> Result<()> {
         let context = self
             .context_window_tokens
@@ -139,7 +127,7 @@ impl ChatgptModel {
     }
 }
 
-#[derive(ts_rs::TS, Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ProviderSettings {
     pub model: String,
@@ -159,7 +147,7 @@ fn is_false(value: &bool) -> bool {
     !value
 }
 
-#[derive(ts_rs::TS, Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ModelPricing {
     pub model: String,
@@ -172,16 +160,25 @@ pub struct ModelPricing {
 }
 
 impl ModelPricing {
+    fn rates(&self) -> [f64; 4] {
+        [
+            self.input_usd_per_million,
+            self.output_usd_per_million,
+            self.request_usd,
+            self.image_usd,
+        ]
+    }
+
+    pub fn is_included(&self) -> bool {
+        self.rates().iter().all(|rate| *rate == 0.0)
+    }
+
     pub fn validate(&self, model: &str) -> Result<()> {
         if self.model != model
-            || [
-                self.input_usd_per_million,
-                self.output_usd_per_million,
-                self.request_usd,
-                self.image_usd,
-            ]
-            .iter()
-            .any(|rate| !rate.is_finite() || *rate < 0.0 || *rate > 1_000_000.0)
+            || self
+                .rates()
+                .iter()
+                .any(|rate| !rate.is_finite() || *rate < 0.0 || *rate > 1_000_000.0)
         {
             return Err(ProviderError::before(ErrorKind::InvalidSettings));
         }
@@ -205,7 +202,20 @@ impl Default for ProviderSettings {
 }
 
 impl ProviderSettings {
-    /// The cost of a finished request at the configured pricing; none when unpriced.
+    pub fn spending_limit_allows(&self, estimate_usd: f64) -> bool {
+        if !self.spending_limit_usd.is_finite() || self.spending_limit_usd < 0.0 {
+            return false;
+        }
+        if self.spending_limit_usd == 0.0 {
+            return self
+                .pricing
+                .as_ref()
+                .is_some_and(ModelPricing::is_included)
+                && estimate_usd == 0.0;
+        }
+        estimate_usd.is_finite() && estimate_usd <= self.spending_limit_usd
+    }
+
     pub fn usage_cost_usd(&self, usage: TokenUsage) -> Option<f64> {
         let pricing = self.pricing.as_ref()?;
         pricing.validate(&self.model).ok()?;
@@ -235,11 +245,16 @@ impl ProviderSettings {
         {
             pricing.validate(&self.model)?;
         }
+        let included = self
+            .pricing
+            .as_ref()
+            .is_some_and(ModelPricing::is_included);
         if authentication == AuthenticationMethod::ApiKey
             && (self.max_output_tokens == 0
                 || self.max_output_tokens > MAX_OUTPUT_TOKENS
                 || !self.spending_limit_usd.is_finite()
-                || self.spending_limit_usd <= 0.0
+                || self.spending_limit_usd < 0.0
+                || (self.spending_limit_usd == 0.0 && !included)
                 || self.spending_limit_usd > 10_000.0)
         {
             return Err(ProviderError::before(ErrorKind::InvalidSettings)
@@ -249,7 +264,7 @@ impl ProviderSettings {
     }
 }
 
-#[derive(ts_rs::TS, Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ModelInfo {
     pub id: String,
@@ -267,6 +282,26 @@ pub struct ModelInfo {
     pub pricing_required: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_pricing: Option<ModelPricing>,
+}
+
+impl Default for ModelInfo {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            input_usd_per_million: 0.0,
+            output_usd_per_million: 0.0,
+            verified_at: String::new(),
+            source_url: String::new(),
+            reasoning_efforts: vec![ReasoningEffort::Other("none".into())],
+            context_window_tokens: CONTEXT_WINDOW_TOKENS,
+            max_output_tokens: MAX_OUTPUT_TOKENS,
+            long_context_input_usd_per_million: 0.0,
+            long_context_output_usd_per_million: 0.0,
+            pricing_required: false,
+            default_pricing: None,
+        }
+    }
 }
 
 impl ModelInfo {
@@ -317,23 +352,13 @@ pub fn model_catalogue() -> Vec<ModelInfo> {
         output_usd_per_million: output,
         verified_at: VERIFIED_AT.into(),
         source_url: format!("https://developers.openai.com/api/docs/models/{id}"),
-        reasoning_efforts: vec![
-            ReasoningEffort::Low,
-            ReasoningEffort::Medium,
-            ReasoningEffort::High,
-        ],
-        context_window_tokens: CONTEXT_WINDOW_TOKENS,
-        max_output_tokens: MAX_OUTPUT_TOKENS,
         long_context_input_usd_per_million: input * 2.0,
         long_context_output_usd_per_million: output * 1.5,
-        pricing_required: false,
-        default_pricing: None,
+        ..Default::default()
     })
     .collect()
 }
 
-/// The authenticated account catalogue is authoritative for ChatGPT selection.
-/// API prices are unused for plan requests and must not be guessed for new models.
 pub fn chatgpt_model_catalogue(available: &[ChatgptModel]) -> Vec<ModelInfo> {
     available
         .iter()
@@ -343,19 +368,12 @@ pub fn chatgpt_model_catalogue(available: &[ChatgptModel]) -> Vec<ModelInfo> {
             reasoning_efforts: model.reasoning_efforts.clone(),
             context_window_tokens: model.context_window_tokens.unwrap_or(CONTEXT_WINDOW_TOKENS),
             max_output_tokens: model.max_output_tokens.unwrap_or(MAX_OUTPUT_TOKENS),
-            input_usd_per_million: 0.0,
-            output_usd_per_million: 0.0,
-            long_context_input_usd_per_million: 0.0,
-            long_context_output_usd_per_million: 0.0,
-            verified_at: String::new(),
-            source_url: String::new(),
-            pricing_required: false,
-            default_pricing: None,
+            ..Default::default()
         })
         .collect()
 }
 
-#[derive(ts_rs::TS, Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TokenUsage {
     pub input_tokens: u64,

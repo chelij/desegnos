@@ -10,8 +10,7 @@ use desegnos_storage::write_text;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::{self, File},
-    io::Read,
+    fs,
     path::{Path, PathBuf},
 };
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
@@ -29,17 +28,47 @@ pub(super) fn write_json(path: &Path, value: &impl Serialize) -> NativeResult<()
     native_files::write_json(path, value, MAX_JOB_BYTES, RECORD)
 }
 
-/// The project's request-history index. The format tag names the requirements format that
-/// produced the entries, so an index written by another format is ignored instead of being
-/// mixed into a current request.
+const MAX_SIDECAR_BYTES: u64 = desegnos_core::limits::MAX_REQUIREMENTS_BYTES as u64;
+const REQUIREMENTS_TOO_LARGE: &str =
+    "The frozen requirements file exceeds its limit. The original was preserved.";
+const REQUIREMENTS_CHANGED: &str =
+    "The frozen requirements file changed on disk. The existing record was preserved.";
+const CONTEXT_CHANGED: &str =
+    "The saved follow-up context changed. The original was preserved.";
+
+fn unchanged_sidecar(path: &Path, text: &str, too_large: &str, changed: &str) -> NativeResult<()> {
+    if !path.exists() {
+        return write_text(path, text).map_err(message);
+    }
+    regular_file(path, RECORD)?;
+    if fs::metadata(path).map_err(message)?.len() > MAX_SIDECAR_BYTES {
+        return Err(too_large.into());
+    }
+    if read_bytes(path, MAX_SIDECAR_BYTES, RECORD).map_err(message)? != text.as_bytes() {
+        return Err(changed.into());
+    }
+    Ok(())
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RequestHistoryIndex {
     format: u8,
-    entries: Vec<desegnos_core::EarlierRequest>,
+    entries: History,
 }
 
-/// Reads only the frozen requirements heading, before the complete record is decoded.
+type History = Vec<desegnos_core::EarlierRequest>;
+
+fn write_history_index(path: &Path, mut entries: History) -> NativeResult<History> {
+    desegnos_core::compact_request_history(&mut entries);
+    let index = RequestHistoryIndex {
+        format: desegnos_core::CURRENT_REQUIREMENTS_FORMAT,
+        entries,
+    };
+    write_json(path, &index)?;
+    Ok(index.entries)
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct JobFormatProbe {
@@ -58,9 +87,6 @@ struct RequirementsFormatProbe {
     markdown: String,
 }
 
-/// A stored job is absent, not an error, when it was frozen by another requirements format or
-/// cannot be decoded as one. The current format has no compatibility path, so such records are
-/// never shown, resubmitted or upgraded; their files stay untouched on disk.
 pub(super) fn read_job_record(directory: &Path) -> NativeResult<Option<JobRecord>> {
     let path = directory.join("job.json");
     if !path.exists() {
@@ -109,35 +135,17 @@ impl GenerationJobStore {
     pub(super) fn persist(&mut self, record: JobRecord) -> NativeResult<GenerationJobView> {
         let directory = self.job_directory(record.view.project_id, record.view.job_id);
         private_directory(&directory, RECORD)?;
-        // The on-disk REQUIREMENTS.md is the job's first packet; later parts are frozen in the
-        // job record with the summaries they carried forward.
         let primary = record
             .view
             .batches
             .first()
             .map_or(&record.view.requirements, |batch| &batch.requirements);
-        let markdown = directory.join("REQUIREMENTS.md");
-        if markdown.exists() {
-            regular_file(&markdown, RECORD)?;
-            let file = File::open(&markdown).map_err(message)?;
-            if file.metadata().map_err(message)?.len()
-                > desegnos_core::limits::MAX_REQUIREMENTS_BYTES as u64
-            {
-                return Err(
-                    "The frozen requirements file exceeds its limit. The original was preserved."
-                        .into(),
-                );
-            }
-            let mut existing = vec![];
-            file.take(desegnos_core::limits::MAX_REQUIREMENTS_BYTES as u64 + 1)
-                .read_to_end(&mut existing)
-                .map_err(message)?;
-            if existing != primary.markdown.as_bytes() {
-                return Err("The frozen requirements file changed on disk. The existing record was preserved.".into());
-            }
-        } else {
-            write_text(&markdown, &primary.markdown).map_err(message)?;
-        }
+        unchanged_sidecar(
+            &directory.join("REQUIREMENTS.md"),
+            &primary.markdown,
+            REQUIREMENTS_TOO_LARGE,
+            REQUIREMENTS_CHANGED,
+        )?;
         if let Some(context) = &record.view.context {
             if context.markdown.len() > desegnos_core::limits::MAX_REQUIREMENTS_BYTES
                 || context.sha256 != digest(context.markdown.as_bytes())
@@ -148,20 +156,12 @@ impl GenerationJobStore {
             {
                 return Err("The follow-up context is invalid.".into());
             }
-            let path = directory.join("CONTEXT.md");
-            if path.exists() {
-                regular_file(&path, RECORD)?;
-                if fs::metadata(&path).map_err(message)?.len()
-                    > desegnos_core::limits::MAX_REQUIREMENTS_BYTES as u64
-                    || fs::read(&path).map_err(message)? != context.markdown.as_bytes()
-                {
-                    return Err(
-                        "The saved follow-up context changed. The original was preserved.".into(),
-                    );
-                }
-            } else {
-                write_text(&path, &context.markdown).map_err(message)?;
-            }
+            unchanged_sidecar(
+                &directory.join("CONTEXT.md"),
+                &context.markdown,
+                CONTEXT_CHANGED,
+                CONTEXT_CHANGED,
+            )?;
         }
         if let Some(reply) = &record.view.raw_reply {
             if reply.len() > 64 * 1024 {
@@ -170,21 +170,13 @@ impl GenerationJobStore {
             write_text(&directory.join("REPLY.txt"), reply).map_err(message)?;
         }
         write_json(&directory.join("job.json"), &record)?;
-        let history_path = self.history_path(record.view.project_id);
-        if history_path.exists() {
+        if self.history_path(record.view.project_id).exists() {
             let mut entries = self.saved_history(record.view.project_id)?;
             entries.retain(|r| {
                 r.project_id == record.view.project_id && r.job_id != record.view.job_id
             });
             entries.extend(self.history_entries(&record.view));
-            desegnos_core::compact_request_history(&mut entries);
-            write_json(
-                &history_path,
-                &RequestHistoryIndex {
-                    format: desegnos_core::CURRENT_REQUIREMENTS_FORMAT,
-                    entries,
-                },
-            )?;
+            write_history_index(&self.history_path(record.view.project_id), entries)?;
         }
         let view = record.view.clone();
         self.unsaved_jobs.remove(&view.job_id);
@@ -193,7 +185,6 @@ impl GenerationJobStore {
         Ok(view)
     }
 
-    /// A stored job of another requirements format is absent rather than an error.
     pub(super) fn saved_job(
         &self,
         project_id: Uuid,
@@ -228,8 +219,6 @@ impl GenerationJobStore {
             .join("request-history.json")
     }
 
-    /// The derived history index is absent when it was written by another requirements format or
-    /// cannot be decoded; the next save replaces it with a current-format index.
     pub(super) fn saved_history(
         &self,
         project_id: Uuid,
@@ -297,8 +286,6 @@ impl GenerationJobStore {
                 .map_or(&[], |c| c.requests.as_slice()),
         );
         for entry in &mut entries {
-            // Discarding a blocked result must not turn a validator rejection into user intent.
-            // Only unresolved conflicts count: repaired events and provider errors do not.
             if view.candidate.as_ref().map_or(
                 matches!(view.status, JobStatus::Blocked | JobStatus::Discarded)
                     && view.failure_kind.is_none(),
@@ -346,9 +333,6 @@ impl GenerationJobStore {
         project: &Project,
     ) -> NativeResult<Vec<desegnos_core::EarlierRequest>> {
         let path = self.history_path(project.id);
-        // A crash can leave current job records durable before their history index.
-        // Reconstruct a missing index only from validated current-format records. An index from
-        // another requirements format is absent, never read as current earlier-request context.
         let mut entries: Vec<desegnos_core::EarlierRequest> = if path.exists() {
             self.saved_history(project.id)?
         } else {
@@ -378,7 +362,6 @@ impl GenerationJobStore {
                     }
                 }
             }
-            // Later frozen dossiers can preserve an undo after the project's latest dossier moved on.
             observations.sort_by_key(|(revision, _, _)| *revision);
             for (_, job_id, status) in observations {
                 for entry in entries.iter_mut().filter(|r| r.job_id == job_id) {
@@ -402,7 +385,6 @@ impl GenerationJobStore {
             entries
         };
         entries.retain(|entry| entry.project_id == project.id);
-        // Undo/redo lives in the durable project dossier. Capture it before a newer job replaces it.
         if let Some(dossier) = &project.latest_generation {
             for entry in entries.iter_mut().filter(|r| r.job_id == dossier.job_id) {
                 if entry.summary == "No AI summary recorded." {
@@ -434,13 +416,7 @@ impl GenerationJobStore {
             }
         }
         private_directory(path.parent().ok_or("Missing history directory.")?, RECORD)?;
-        desegnos_core::compact_request_history(&mut entries);
-        let index = RequestHistoryIndex {
-            format: desegnos_core::CURRENT_REQUIREMENTS_FORMAT,
-            entries,
-        };
-        write_json(&path, &index)?;
-        Ok(index.entries)
+        write_history_index(&path, entries)
     }
 
     pub(super) fn past_jobs(&self, project_id: Uuid) -> NativeResult<GenerationHistory> {
@@ -497,7 +473,6 @@ impl GenerationJobStore {
                             .map_or(view.message, |candidate| candidate.summary),
                     });
                 }
-                // Another requirements format is absent, not a record that could not be read.
                 Ok(None) => {}
                 Err(_) => skipped += 1,
             }

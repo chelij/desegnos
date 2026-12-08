@@ -1,6 +1,5 @@
-//! Native Desegnos frontend. The existing native service owns project changes.
 use crate::{
-    backend::Backend,
+    backend::{Backend, Reply, ReplyValue},
     widgets::{FieldMode, Fields},
 };
 use desegnos_core::{
@@ -24,15 +23,68 @@ use std::{
     time::{Duration, Instant},
 };
 use uuid::Uuid;
+pub(super) struct CollapsedSections;
+
+impl CollapsedSections {
+    pub(super) fn open(cache: &BTreeMap<String, Value>, cache_key: &str, id: &str) -> bool {
+        !cache
+            .get(cache_key)
+            .and_then(Value::as_array)
+            .is_some_and(|keys| keys.iter().any(|value| value.as_str() == Some(id)))
+    }
+
+    pub(super) fn toggle(cache: &mut BTreeMap<String, Value>, cache_key: &str, id: &str) {
+        let mut keys = cache
+            .get(cache_key)
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        match keys.iter().position(|value| value.as_str() == Some(id)) {
+            Some(index) => {
+                keys.remove(index);
+            }
+            None => keys.push(json!(id)),
+        }
+        cache.insert(cache_key.into(), json!(keys));
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum SettingsSection {
+    #[default]
+    General,
+    Appearance,
+    Ai,
+    WebSearch,
+}
+
+impl SettingsSection {
+    const ALL: [Self; 4] = [Self::General, Self::Appearance, Self::Ai, Self::WebSearch];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::General => "General",
+            Self::Appearance => "Appearance",
+            Self::Ai => "AI",
+            Self::WebSearch => "Web Search",
+        }
+    }
+
+    fn slug(self) -> &'static str {
+        match self {
+            Self::General => "general",
+            Self::Appearance => "appearance",
+            Self::Ai => "ai",
+            Self::WebSearch => "web-search",
+        }
+    }
+}
+
 const LEFT: f64 = 0.;
 const RIGHT: f64 = 264.;
-/// The reference app's canvas starts after the tool strip's 8px margin, 44px card and 6px
-/// gap, so a blank canvas opens with the world origin clear of the floating card.
 const EMPTY_CAMERA_X: f64 = crate::theme::SPACE_4 as f64 + 44. + crate::theme::SPACE_3 as f64;
 const TOP: f64 = crate::theme::APP_BAR_HEIGHT as f64;
-/// A boundary's label sits in screen pixels above its top-left corner, one box this tall.
 const BOUNDARY_LABEL_HEIGHT: f64 = 22.;
-/// The first-page canvas action keeps a stable size, so centring it needs no second layout.
 const FIRST_PAGE_ACTION_WIDTH: f32 = 104.;
 #[derive(Clone)]
 struct Surface {
@@ -40,17 +92,266 @@ struct Surface {
     size: Uuid,
     rect: Rect,
     svg: Arc<str>,
+    generation: u64,
 }
-#[derive(Clone)]
+impl Surface {
+    fn new(
+        key @ (page, size): (Uuid, Uuid),
+        rect: Rect,
+        svg: String,
+        generation: u64,
+        previous: &BTreeMap<(Uuid, Uuid), Surface>,
+    ) -> Self {
+        let (svg, generation) = match previous.get(&key) {
+            Some(old) if old.svg.as_ref() == svg => (old.svg.clone(), old.generation),
+            _ => (Arc::from(svg), generation),
+        };
+        Self {
+            page,
+            size,
+            rect,
+            svg,
+            generation,
+        }
+    }
+}
+
+struct ElementHandle {
+    id: Uuid,
+    source: ElementSource,
+}
+
+enum ElementSource {
+    Root {
+        forest: Arc<Vec<Element>>,
+        index: usize,
+    },
+    Shared {
+        forest: Arc<Vec<Element>>,
+        path: Arc<[usize]>,
+    },
+    Owned(Arc<Element>),
+}
+
+impl ElementHandle {
+    fn shared(forest: Arc<Vec<Element>>, path: &[usize], id: Uuid) -> Self {
+        let source = match path {
+            [index] => ElementSource::Root {
+                forest,
+                index: *index,
+            },
+            _ => ElementSource::Shared {
+                forest,
+                path: Arc::from(path),
+            },
+        };
+        Self { id, source }
+    }
+
+    fn owned(element: Element) -> Self {
+        let id = element.id;
+        Self {
+            id,
+            source: ElementSource::Owned(Arc::new(element)),
+        }
+    }
+
+    fn clone_handle(&self) -> Self {
+        Self {
+            id: self.id,
+            source: match &self.source {
+                ElementSource::Root { forest, index } => ElementSource::Root {
+                    forest: forest.clone(),
+                    index: *index,
+                },
+                ElementSource::Shared { forest, path } => ElementSource::Shared {
+                    forest: forest.clone(),
+                    path: path.clone(),
+                },
+                ElementSource::Owned(element) => ElementSource::Owned(element.clone()),
+            },
+        }
+    }
+}
+
+fn node_at<'a>(forest: &'a [Element], path: &[usize]) -> &'a Element {
+    let (root, descendants) = path.split_first().expect("shared path is non-empty");
+    let mut node = forest.get(*root).expect("shared root is valid");
+    for index in descendants {
+        node = node.children.get(*index).expect("shared path is valid");
+    }
+    node
+}
+
+impl std::ops::Deref for ElementHandle {
+    type Target = Element;
+
+    fn deref(&self) -> &Element {
+        match &self.source {
+            ElementSource::Root { forest, index } => {
+                forest.get(*index).expect("shared root is valid")
+            }
+            ElementSource::Shared { forest, path } => node_at(forest, path),
+            ElementSource::Owned(element) => element,
+        }
+    }
+}
+
+impl std::fmt::Debug for ElementHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::ops::Deref::deref(self).fmt(f)
+    }
+}
+
+impl PartialEq for ElementHandle {
+    fn eq(&self, other: &Self) -> bool {
+        std::ops::Deref::deref(self) == std::ops::Deref::deref(other)
+    }
+}
+
 struct Hit {
     page: Uuid,
     size: Uuid,
-    element: Element,
+    element: ElementHandle,
     rect: Rect,
     parent: Option<Uuid>,
     index: usize,
     painted: bool,
     editable: bool,
+}
+
+impl Clone for Hit {
+    fn clone(&self) -> Self {
+        Self {
+            page: self.page,
+            size: self.size,
+            element: self.element.clone_handle(),
+            rect: self.rect,
+            parent: self.parent,
+            index: self.index,
+            painted: self.painted,
+            editable: self.editable,
+        }
+    }
+}
+
+struct MinimapGeometry {
+    project: Uuid,
+    revision: u64,
+    world: Option<Rect>,
+}
+
+impl MinimapGeometry {
+    fn cached_for(&self, project: &Project, preview: bool) -> bool {
+        !preview && self.project == project.id && self.revision == project.revision
+    }
+}
+fn page_run<T>(items: &[T], in_page: impl Fn(&T) -> bool) -> Option<std::ops::Range<usize>> {
+    let start = items.iter().position(&in_page)?;
+    Some(start..start + items[start..].iter().take_while(|item| in_page(item)).count())
+}
+fn page_canvas_has_dependants(project: &Project, page: &desegnos_core::Page) -> bool {
+    fn embeds(elements: &[Element], path: &str) -> bool {
+        elements.iter().any(|e| {
+            (e.kind == desegnos_core::ElementKind::Embed && e.url.as_deref() == Some(path))
+                || embeds(&e.children, path)
+        })
+    }
+    project.pages.iter().any(|other| other.id != page.id && embeds(&other.elements, &page.path))
+        || project.linked.values().any(|definition| embeds(std::slice::from_ref(&definition.master), &page.path))
+        || project.reference.iter().any(|item| {
+            matches!(&item.kind, desegnos_core::ReferenceKind::Element { element, .. }
+                if embeds(std::slice::from_ref(element.as_ref()), &page.path))
+        })
+}
+
+fn page_uses_scaled_pictures(project: &Project, page: &desegnos_core::Page) -> bool {
+    fn walk(elements: &[Element], project: &Project, visited: &mut BTreeSet<Uuid>) -> bool {
+        elements.iter().any(|element| {
+            element
+                .image
+                .is_some_and(|picture| project.picture_uri(picture).is_some())
+                || element.kind == ElementKind::Embed
+                    && element.url.as_deref().is_some_and(|path| {
+                        project
+                            .pages
+                            .iter()
+                            .find(|target| target.path == path)
+                            .is_some_and(|target| {
+                                visited.insert(target.id)
+                                    && page_tree_uses_scaled_pictures(project, target, visited)
+                            })
+                    })
+                || walk(&element.children, project, visited)
+        })
+    }
+    fn page_tree_uses_scaled_pictures(
+        project: &Project,
+        page: &desegnos_core::Page,
+        visited: &mut BTreeSet<Uuid>,
+    ) -> bool {
+        if page.sizes.is_empty() {
+            walk(&page.elements, project, visited)
+        } else {
+            page.sizes.iter().any(|size| {
+                walk(
+                    &desegnos_core::resolve_for_size(project, page, size.id),
+                    project,
+                    visited,
+                )
+            })
+        }
+    }
+    let mut visited = BTreeSet::from([page.id]);
+    page_tree_uses_scaled_pictures(project, page, &mut visited)
+}
+
+fn geometry_command_page(commands: &[Command]) -> Option<Uuid> {
+    let mut page = None;
+    for command in commands {
+        let next = command.geometry_page()?;
+        if page.is_some_and(|page| page != next) {
+            return None;
+        }
+        page = Some(next);
+    }
+    page
+}
+
+fn page_local_preview(
+    source: &Project,
+    preview: &Project,
+    page_id: Uuid,
+    busy: bool,
+) -> bool {
+    if busy {
+        return false;
+    }
+    if source.id != preview.id
+        || source.pages.len() != preview.pages.len()
+        || source.pages.iter().zip(&preview.pages).any(|(before, after)| before.id != after.id || before.id != page_id && before != after)
+    {
+        return false;
+    }
+    let Ok(page) = preview.page(page_id) else {
+        return false;
+    };
+    if page_canvas_has_dependants(preview, page) {
+        return false;
+    }
+    if source.imported_identity.is_some()
+        || preview.imported_identity.is_some()
+        || !source.linked.is_empty()
+        || !preview.linked.is_empty()
+        || !source.reference.is_empty()
+        || !preview.reference.is_empty()
+    {
+        return false;
+    }
+    if page_uses_scaled_pictures(preview, page) {
+        return false;
+    }
+    source.styles == preview.styles
 }
 #[derive(Clone)]
 enum DragItem {
@@ -64,11 +365,9 @@ enum CanvasItem {
     Pointer(Uuid),
     Request(Uuid),
 }
-/// The Layers tree row a selection made on the canvas should bring into view.
 #[derive(Clone, Copy, PartialEq)]
 enum LayerReveal {
     Element(Uuid),
-    /// A page boundary, by its page size.
     Boundary(Uuid),
     Item(CanvasItem),
 }
@@ -90,24 +389,18 @@ struct Drag {
     dx: f64,
     dy: f64,
 }
-/// The request tool's inline draft: what it targets and the area drawn for it.
 #[derive(Clone)]
 struct RequestDraft {
     targets: Vec<desegnos_core::RequestTarget>,
     area: Option<desegnos_core::RequestArea>,
 }
-/// Text typed on the canvas; it becomes a layer, sized to its text, when committed.
 #[derive(Clone)]
 struct TextDraft {
     page: Uuid,
     size: Uuid,
-    /// The boundary's origin, so the draft's world box becomes element-local on commit.
     origin: (f64, f64),
-    /// The click point, or the dragged box, in world coordinates.
     rect: Rect,
-    /// A click hugs its text horizontally; a dragged box keeps the width it was drawn at.
     hugs: bool,
-    /// The Input holding the typed text.
     field: String,
 }
 struct Pending {
@@ -116,7 +409,7 @@ struct Pending {
     project: Option<Uuid>,
     started: Instant,
     preview: Option<u64>,
-    reply: Receiver<Result<Value, Value>>,
+    reply: Receiver<Reply>,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum NoticeVariant {
@@ -127,6 +420,7 @@ enum NoticeVariant {
 #[derive(Clone)]
 enum NoticeActionKind {
     AiSettings,
+    GenerationReview,
     ChooseLocation,
     CopyLink(String),
     CopyCrashLink(String),
@@ -153,7 +447,6 @@ struct Notice {
     priority: bool,
     details: Option<(String, String)>,
     created: Instant,
-    /// When a toast's 4 s ran out: it fades out from here, then the row is dropped.
     leaving: Option<Instant>,
 }
 impl Notice {
@@ -189,39 +482,111 @@ enum Modal {
     },
 }
 
-/// One rasterised piece of a boundary: generation, page, size, resolution level and tile
-/// position, so a zoom or a changed surface retires its tiles.
-type TileKey = (u64, Uuid, Uuid, i32, i32, i32);
+struct WakeSignal {
+    state: RefCell<WakeState>,
+}
+
+#[derive(Default)]
+struct WakeState {
+    awake: bool,
+    waker: Option<std::task::Waker>,
+}
+
+impl WakeSignal {
+    fn new() -> Self {
+        Self {
+            state: RefCell::new(WakeState::default()),
+        }
+    }
+    fn signal(&self) {
+        let mut state = self.state.borrow_mut();
+        state.awake = true;
+        if let Some(waker) = state.waker.take() {
+            drop(state);
+            waker.wake();
+        }
+    }
+    fn poll(&self, cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
+        let mut state = self.state.borrow_mut();
+        if state.awake {
+            state.awake = false;
+            return std::task::Poll::Ready(());
+        }
+        state.waker = Some(cx.waker().clone());
+        std::task::Poll::Pending
+    }
+    async fn wait(&self, timer: Timer) {
+        let mut timer = Box::pin(timer);
+        std::future::poll_fn(|cx| {
+            if std::future::Future::poll(timer.as_mut(), cx).is_ready() {
+                return std::task::Poll::Ready(());
+            }
+            self.poll(cx)
+        })
+        .await;
+        self.state.borrow_mut().waker = None;
+    }
+}
+
+type TileKey = (Uuid, Uuid, i32, i32, i32);
+
+pub(super) struct UserGuide {
+    pub(super) id: Uuid,
+    pub(super) horizontal: bool,
+    pub(super) position: f64,
+}
+
+pub(super) struct EyedropperState {
+    pub(super) key: String,
+    pub(super) kind: &'static str,
+    pub(super) commit: Rc<dyn Fn(&mut AppView, Option<String>, &mut Context<AppView>)>,
+    pub(super) cursor: Option<Point<Pixels>>,
+    pub(super) hex: Option<String>,
+}
+
+struct CanvasTile {
+    generation: u64,
+    draft: bool,
+    overview_revision: Option<u64>,
+    image: Arc<RenderImage>,
+}
 
 pub struct AppView {
     session: Session,
     display_project: Option<Project>,
     hits: Vec<Hit>,
-    /// The root layer under the pointer, which the canvas outlines at half strength as React's
-    /// `:hover` rule does.
     hovered_layer: Option<(Uuid, Uuid, Uuid)>,
-    /// The canvas bounds from the last frame, so a pointer over the panels clears the hover.
     canvas_bounds: Cell<(f64, f64, f64, f64)>,
     surfaces: Vec<Surface>,
-    tiles: BTreeMap<TileKey, Arc<RenderImage>>,
-    /// Bumped whenever the surfaces change, so stale tiles fall out of the map and their
-    /// textures are freed instead of accumulating.
+    tiles: BTreeMap<TileKey, CanvasTile>,
+    tile_project: Option<Uuid>,
+    painted_tile_level: Option<i32>,
+    zoom_detail_deadline: Option<Instant>,
+    zoom_detail_timer: Option<Instant>,
+    tile_raster: canvas_tiles::TileRaster,
+    drag_preview_queued: bool,
+    drag_preview_page: Option<Uuid>,
+    drag_dirty_rect: Option<(Uuid, Rect)>,
+    drag_sprite: Option<canvas_tiles::DragSprite>,
+    drag_sprite_epoch: u64,
+    last_window_size: Option<(f64, f64)>,
+    code_drawer_open: bool,
+    code_drawer_tab: &'static str,
+    code_drawer_page: Option<(Uuid, u64)>,
+    released_geometry_preview: Option<Uuid>,
+    reference_preview_position: Option<Point<Pixels>>,
     tile_generation: u64,
     camera: [f64; 3],
     selected: Option<(Uuid, Uuid, Uuid)>,
     additional: BTreeSet<(Uuid, Uuid, Uuid)>,
     selected_items: BTreeSet<CanvasItem>,
     collapsed_layers: BTreeSet<Uuid>,
-    /// The Layers tree's scroll, so a selection made elsewhere can bring its row into view.
     layers_scroll: ScrollHandle,
-    /// The row the tree still owes a scroll reveal, and where that row painted this frame.
+    layer_search: layers::LayerSearch,
     layers_reveal: Option<LayerReveal>,
     layers_reveal_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
-    /// The layers selection as of the tree's last frame, so a change can ask for a reveal.
     layers_selection: Option<LayerReveal>,
-    /// The layer row keyboard navigation moves from, as React's focused row does.
     layers_cursor: Option<Uuid>,
-    /// Focus for the layer rows, so their arrow keys are handled before the editor's.
     layers_focus: FocusHandle,
     tool: &'static str,
     boundary_kind: &'static str,
@@ -233,6 +598,10 @@ pub struct AppView {
     polygon_points: Vec<desegnos_core::RequestPoint>,
     request_cursor: Option<desegnos_core::RequestPoint>,
     paint_format: bool,
+    eyedropper: Option<EyedropperState>,
+    user_guides: Vec<UserGuide>,
+    guide_drag: Option<(Uuid, bool)>,
+    show_rulers: bool,
     play: Option<play::Play>,
     hold_pan: bool,
     hold_zoom: bool,
@@ -240,15 +609,14 @@ pub struct AppView {
     dock_layout: dock::Layout,
     dock_drag: Option<dock::Resize>,
     minimap_preference: &'static str,
+    minimap_geometry: RefCell<Option<MinimapGeometry>>,
     boundary: Option<(Uuid, Uuid)>,
     reference: Option<Uuid>,
     pointer: Option<Uuid>,
     pointer_start: Option<desegnos_core::PointerSource>,
     drag: Option<Drag>,
     focus: FocusHandle,
-    /// The empty Blank canvas's first-page action, reachable with Tab before it is clicked.
     first_page_focus: FocusHandle,
-    /// The Home page's keyboard focus handles, by control, so Tab keeps its place.
     start_focus: BTreeMap<String, FocusHandle>,
     web: Option<browser::BrowserView>,
     import_web: Option<browser::BrowserView>,
@@ -266,21 +634,13 @@ pub struct AppView {
     notice_hovered: bool,
     notices: Vec<Notice>,
     next_notice: u64,
-    /// The raise each notice's entrance fade is keyed by: a notice keeps its fade while it stays
-    /// up and gets a new one when it is raised again after being cleared.
     notice_fades: BTreeMap<u64, u64>,
     next_fade: u64,
     dismissed_recovery: BTreeSet<String>,
-    /// Opening a project that holds unsaved work from an earlier session, as React's recovery
-    /// banner shows: the project id and file path it offers to recover or replace.
     pending_recovery: Option<(String, String)>,
-    /// The recovery banner's "Discard recovered changes?" step.
     recovery_confirm: bool,
-    /// The start page's "Discard recovered changes?" step: the recovery rows it would
-    /// discard, one for a row's own confirmation or all of them for the bulk action.
     start_discard: Option<Vec<String>>,
     palette_active: Option<String>,
-    /// The open each palette entrance fade is keyed by: it advances on every open.
     palette_opens: u64,
     palette_open: bool,
     recent_commands: Vec<String>,
@@ -290,30 +650,19 @@ pub struct AppView {
     pending: Vec<Pending>,
     workspace: Value,
     cache: BTreeMap<String, Value>,
-    /// The export folder chosen for each project, by project id, from the app settings;
-    /// a project without one exports to Documents/Desegnos.
     export_folders: BTreeMap<String, String>,
     home: bool,
     panel: Option<&'static str>,
-    /// The Menu button's painted bounds, so its dropdown lands under it.
+    settings_section: SettingsSection,
     menu_bounds: Rc<Cell<Bounds<Pixels>>>,
-    /// The painted width of the menu panel, so a submenu opens past its right edge.
-    menu_width: Rc<Cell<Pixels>>,
-    /// The menu's open submenu, by entry id.
     menu_sub: Option<String>,
-    /// The keyboard-highlighted row in the menu level on screen.
     menu_active: Option<String>,
-    /// The type-ahead text and when its last key arrived, so a pause starts a new search.
+    applied_interface_size: Option<u64>,
     menu_search: String,
     menu_search_at: Instant,
-    /// The Menu button, which takes the keyboard when the menu opens or closes.
     menu_focus: FocusHandle,
     modal: Option<Modal>,
-    /// The save the backend is waiting on: React's save-conflict notice, shown in the banner
-    /// place rather than a dialog (`src/SaveConflict.tsx`).
     save_conflict: Option<Value>,
-    /// The grid settings form's draft: every control edits it, and only `Save grid settings`
-    /// writes it to the project. Reset whenever the surface opens.
     grid_draft: Option<grid::GridDraft>,
     fields: Fields,
     property_fields: property_fields::PropertyFields,
@@ -322,16 +671,15 @@ pub struct AppView {
     last_poll: Instant,
     last_autosave: Instant,
     job_started: BTreeMap<Uuid, Instant>,
+    wake: Rc<WakeSignal>,
     preview_url: Option<String>,
     preview_wait: Option<Instant>,
-    /// The open preview timed out, so its page stays hidden under a Retry button.
     preview_failed: bool,
-    /// The page the open preview rendered and the project revision it was generated from,
-    /// so the bar can say when the project has moved past it and regenerate it.
     preview_page: Option<Uuid>,
     preview_revision: Option<u64>,
     import_images: BTreeMap<String, Arc<Image>>,
     asset_thumbnails: BTreeMap<Uuid, Option<Arc<Image>>>,
+    reference_images: BTreeMap<Uuid, (Arc<str>, Option<Arc<Image>>)>,
     asset_loading: usize,
     inline_text: Option<(Uuid, Uuid, Uuid)>,
     text_draft: Option<TextDraft>,
@@ -345,33 +693,26 @@ pub struct AppView {
     history_group: usize,
     redo_group: usize,
     context_menu: Option<Point<Pixels>>,
-    /// The context menu's entries, one focus handle each, in the reference menu's order.
     context_handles: [FocusHandle; 11],
-    /// The letters typed so far in the context menu, with the time of the last one.
     context_search: (String, Option<Instant>),
-    /// The inline linked-or-independent choice Ctrl+Shift+V opens at the pointer.
     paste_choice: Option<paste::PasteChoice>,
-    /// The saved plain-paste choice, loaded from the app settings; unset means Unlinked.
     paste_default: Option<paste::PasteMode>,
-    /// How many pastes have followed the last copy; each one steps the copies 16px further.
     paste_count: usize,
     fill_picker: Option<Entity<gpui_component::color_picker::ColorPickerState>>,
     layer_field: Option<(Uuid, Uuid, Uuid)>,
-    /// The layer context menu's own focus, so its keys come before the tree's.
     layer_menu_focus: FocusHandle,
-    /// What held the keyboard when the layer menu opened, restored when it closes.
     layer_menu_return: Option<FocusHandle>,
     layer_handles: [FocusHandle; 8],
     reference_handles: [FocusHandle; 4],
     brief_handles: [FocusHandle; 4],
     reference_resize: Option<(desegnos_core::ReferenceItem, i8, i8)>,
     minimap_drag: bool,
-    /// The canvas dot grid's bitmap, rebuilt only when its size, step or colour changes.
     grid_image: Rc<RefCell<Option<grid::GridImage>>>,
+    slider_preview_queued: bool,
+    canvas_pictures: BTreeMap<(Uuid, u32), Option<Arc<str>>>,
+    canvas_picture_jobs: canvas_tiles::PictureJobs,
+    canvas_picture_scale: Option<f64>,
 }
-/// The export panel fills in Documents/Desegnos for a project with no remembered folder, as the
-/// Tauri app did, so the first export needs no folder choice. Without a configured Documents
-/// directory it falls back to ~/Documents.
 fn default_export_path() -> Option<String> {
     dirs::document_dir()
         .or_else(|| dirs::home_dir().map(|home| home.join("Documents")))
@@ -379,7 +720,7 @@ fn default_export_path() -> Option<String> {
 }
 
 impl AppView {
-    pub fn new(backend: Backend, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(backend: Backend, applied_interface_size: Option<u64>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut app = Self {
             session: Session::new(Project::blank("Untitled".into(), Appearance::Light).unwrap())
                 .unwrap(),
@@ -389,15 +730,30 @@ impl AppView {
             canvas_bounds: Cell::default(),
             surfaces: vec![],
             tiles: BTreeMap::new(),
+            tile_project: None,
+            painted_tile_level: None,
+            zoom_detail_deadline: None,
+            zoom_detail_timer: None,
             tile_generation: 0,
-            // A blank project has nothing to frame: 100%, with the world origin where the
-            // React canvas begins, clear of the tool strip.
+            tile_raster: canvas_tiles::TileRaster::default(),
+            drag_preview_queued: false,
+            drag_preview_page: None,
+            drag_dirty_rect: None,
+            drag_sprite: None,
+            drag_sprite_epoch: 0,
+            last_window_size: None,
+            code_drawer_open: false,
+            code_drawer_tab: "css",
+            code_drawer_page: None,
+            released_geometry_preview: None,
+            reference_preview_position: None,
             camera: [EMPTY_CAMERA_X, TOP, 1.],
             selected: None,
             additional: BTreeSet::new(),
             selected_items: BTreeSet::new(),
             collapsed_layers: BTreeSet::new(),
             layers_scroll: ScrollHandle::default(),
+            layer_search: layers::LayerSearch::default(),
             layers_reveal: None,
             layers_reveal_bounds: Rc::default(),
             layers_selection: None,
@@ -413,6 +769,10 @@ impl AppView {
             polygon_points: vec![],
             request_cursor: None,
             paint_format: false,
+            eyedropper: None,
+            user_guides: vec![],
+            guide_drag: None,
+            show_rulers: true,
             play: None,
             hold_pan: false,
             hold_zoom: false,
@@ -420,6 +780,7 @@ impl AppView {
             dock_layout: dock::Layout::default(),
             dock_drag: None,
             minimap_preference: "auto",
+            minimap_geometry: RefCell::new(None),
             boundary: None,
             reference: None,
             pointer: None,
@@ -463,10 +824,11 @@ impl AppView {
             export_folders: BTreeMap::new(),
             home: true,
             panel: None,
+            settings_section: SettingsSection::default(),
             menu_bounds: Rc::new(Cell::new(Bounds::default())),
-            menu_width: Rc::new(Cell::new(px(220.))),
             menu_sub: None,
             menu_active: None,
+            applied_interface_size,
             menu_search: String::new(),
             menu_search_at: Instant::now(),
             menu_focus: cx.focus_handle(),
@@ -480,6 +842,7 @@ impl AppView {
             last_poll: Instant::now(),
             last_autosave: Instant::now(),
             job_started: BTreeMap::new(),
+            wake: Rc::new(WakeSignal::new()),
             preview_url: None,
             preview_wait: None,
             preview_failed: false,
@@ -487,6 +850,7 @@ impl AppView {
             preview_revision: None,
             import_images: BTreeMap::new(),
             asset_thumbnails: BTreeMap::new(),
+            reference_images: BTreeMap::new(),
             asset_loading: 0,
             inline_text: None,
             text_draft: None,
@@ -515,6 +879,10 @@ impl AppView {
             reference_resize: None,
             minimap_drag: false,
             grid_image: Rc::default(),
+            slider_preview_queued: false,
+            canvas_pictures: BTreeMap::new(),
+            canvas_picture_jobs: canvas_tiles::PictureJobs::default(),
+            canvas_picture_scale: None,
         };
         app.usage.start(usage::now_ms());
         AppView::bind_palette_edges(cx);
@@ -543,9 +911,29 @@ impl AppView {
                 })
                 .unwrap_or(true)
         });
+        let wake = app.wake.clone();
         cx.spawn(async move |entity, cx| {
             loop {
-                Timer::after(Duration::from_millis(8)).await;
+                let delay = entity
+                    .update(cx, |app, _| {
+                        if !app.pending.is_empty()
+                            || app.native_busy
+                            || app.web.is_some()
+                            || app.import_web.is_some()
+                            || app.preview_wait.is_some()
+                            || app.workspace["anyDirty"].as_bool().unwrap_or(false)
+                            || app.working()
+                            || app.cache.get("ai").is_some_and(|v| {
+                                v["chatgpt"]["signIn"]["status"] == "awaitingBrowser"
+                            })
+                        {
+                            Duration::from_millis(8)
+                        } else {
+                            Duration::from_millis(24)
+                        }
+                    })
+                    .unwrap_or(Duration::from_millis(8));
+                wake.wait(Timer::after(delay)).await;
                 crate::platform::pump_browser();
                 if entity
                     .update(cx, |app, cx| {
@@ -576,11 +964,20 @@ impl AppView {
         app
     }
     fn execute(&mut self, command: Command, cx: &mut Context<Self>) {
-        self.invoke(
-            "edit_project",
-            json!({"revision":self.session.project().revision,"command":command}),
-            cx,
-        );
+        if let Command::RenameProject { name } = command {
+            self.invoke(
+                "rename_project",
+                json!({"revision":self.session.project().revision,"name":name}),
+                cx,
+            );
+            return;
+        }
+        let project = self.session.project();
+        let mut args = json!({"revision":project.revision,"command":command});
+        if command.geometry_page().is_some() {
+            args["projectId"] = json!(project.id);
+        }
+        self.invoke("edit_project", args, cx);
     }
     fn open(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         self.flush_properties(cx);
@@ -626,14 +1023,12 @@ impl AppView {
             cx,
         );
     }
-    /// The open preview was generated before the project's latest revision.
     fn preview_stale(&self) -> bool {
         self.preview_url.is_some()
             && self
                 .preview_revision
                 .is_some_and(|revision| revision != self.session.project().revision)
     }
-    /// Regenerates the open preview in place, keeping a playing preview playing.
     fn refresh_preview(&mut self, cx: &mut Context<Self>) {
         let Some(page) = self.preview_page else {
             return;
@@ -664,7 +1059,6 @@ impl AppView {
         self.web.is_some() || self.preview_url.is_some() || self.preview_pending()
     }
     fn dismiss_preview(&mut self, cx: &mut Context<Self>) {
-        // A later prepare_export reply belongs to the dismissed request and must not reopen it.
         self.preview_epoch += 1;
         self.preview_wait = None;
         self.preview_failed = false;
@@ -676,8 +1070,6 @@ impl AppView {
         self.invoke("close_preview", json!({}), cx);
         cx.notify();
     }
-    /// The overlay's window edges, as `.preview-overlay { inset: 12px }` sits inside the
-    /// reference app's canvas, which starts after the tool strip's 8px, 44px and 6px.
     fn preview_overlay(&self, window: &Window) -> (f64, f64, f64, f64) {
         let left = if self.panels_hidden {
             12.
@@ -693,8 +1085,6 @@ impl AppView {
                 - 12.,
         )
     }
-    /// The native preview page fills the overlay's content area, inside its border and
-    /// below its bar: 3px padding, a 28px control and a 1px rule.
     fn preview_bounds(&self, window: &Window) -> wry::Rect {
         const BAR: f64 = crate::theme::CONTROL_MD as f64 + 7.;
         let (left, top, right, bottom) = self.preview_overlay(window);
@@ -714,6 +1104,10 @@ impl AppView {
     }
     fn refresh(&mut self) {
         self.display_project = None;
+        self.drag_preview_page = None;
+        self.drag_dirty_rect = None;
+        self.released_geometry_preview = None;
+        self.minimap_geometry.borrow_mut().take();
         let project = self
             .width_preview
             .and_then(|(page, size, width)| {
@@ -725,13 +1119,180 @@ impl AppView {
             self.display_project = Some(project);
         }
     }
+    fn refresh_geometry_page(&mut self, page_id: Uuid) {
+        let project = self.session.project();
+        if self.play.is_some()
+            || self.width_preview.is_some()
+            || self.display_project.is_some()
+            || project.imported_identity.is_some()
+        {
+            self.refresh();
+            return;
+        }
+        let Some(page) = project.pages.iter().find(|page| page.id == page_id) else {
+            self.refresh();
+            return;
+        };
+        if page_canvas_has_dependants(project, page) || page_uses_scaled_pictures(project, page) {
+            self.refresh();
+            return;
+        }
+        let generation = self.tile_generation + 1;
+        if let Some(replacement) =
+            Self::rebuild_page(project, page_id, &self.surfaces, &self.hits, generation)
+        {
+            self.apply_page_rebuild(generation, replacement);
+        } else {
+            self.refresh();
+        }
+    }
+
+    fn rebuild_page(
+        project: &Project,
+        page_id: Uuid,
+        current_surfaces: &[Surface],
+        current_hits: &[Hit],
+        generation: u64,
+    ) -> Option<(
+        std::ops::Range<usize>,
+        Vec<Surface>,
+        std::ops::Range<usize>,
+        Vec<Hit>,
+    )> {
+        let page = project.pages.iter().find(|page| page.id == page_id)?;
+        let surface_range = page_run(current_surfaces, |surface| {
+            surface.page == page_id && !surface.size.is_nil()
+        })?;
+        let hit_range = page_run(current_hits, |hit| hit.page == page_id)?;
+        let previous: BTreeMap<(Uuid, Uuid), Surface> = current_surfaces[surface_range.clone()]
+            .iter()
+            .map(|surface| ((surface.page, surface.size), surface.clone()))
+            .collect();
+        let (mut surfaces, mut hits) = (Vec::new(), Vec::new());
+        Self::build_page_surfaces(
+            project,
+            page,
+            &previous,
+            generation,
+            (&mut surfaces, &mut hits),
+            |_| {},
+        );
+        if surfaces.len() != page.sizes.len() {
+            return None;
+        }
+        Some((surface_range, surfaces, hit_range, hits))
+    }
+
+    fn apply_page_rebuild(
+        &mut self,
+        generation: u64,
+        (surface_range, surfaces, hit_range, hits): (
+            std::ops::Range<usize>,
+            Vec<Surface>,
+            std::ops::Range<usize>,
+            Vec<Hit>,
+        ),
+    ) {
+        self.tile_generation = generation;
+        self.surfaces.splice(surface_range, surfaces);
+        self.hits.splice(hit_range, hits);
+    }
+
+    fn refresh_page_in_place(&mut self, project: &Project, page_id: Uuid) -> bool {
+        let generation = self.tile_generation + 1;
+        let Some(replacement) =
+            Self::rebuild_page(project, page_id, &self.surfaces, &self.hits, generation)
+        else {
+            return false;
+        };
+        self.apply_page_rebuild(generation, replacement);
+        true
+    }
+
+    fn show_preview(&mut self, preview: Project, page: Option<Uuid>) {
+        let in_place = page.is_some_and(|page| {
+            (self.display_project.is_none() || self.drag_preview_page == Some(page))
+                && self.refresh_page_in_place(&preview, page)
+        });
+        if !in_place {
+            self.refresh_canvas(&preview);
+        }
+        self.drag_preview_page = page;
+        self.display_project = Some(preview);
+    }
+
+    fn preview_project(source: &Project, commands: Vec<Command>) -> Option<Project> {
+        let mut commands = commands.into_iter();
+        let mut project = source.apply(source.revision, commands.next()?).ok()?;
+        for command in commands {
+            project = project.apply(project.revision, command).ok()?;
+        }
+        Some(project)
+    }
+
     fn refresh_canvas(&mut self, project: &Project) {
-        self.hits.clear();
-        // The repaint drops the old generation's tiles, and their GPU textures, itself.
+        let scaled = self.canvas_pictures_for(project);
+        let canvas_project;
+        let project = if scaled.is_empty() {
+            project
+        } else {
+            canvas_project = {
+                let mut copy = project.clone();
+                for (id, uri) in scaled {
+                    copy.pictures.insert(id, uri);
+                }
+                copy
+            };
+            &canvas_project
+        };
+        let mut hits = std::mem::take(&mut self.hits);
+        hits.clear();
+        self.reference_images.retain(|id, (source, _)| {
+            project.pictures.get(id).is_some_and(|uri| Arc::ptr_eq(uri, source))
+                && project.reference.iter().any(|item| {
+                    matches!(&item.kind, desegnos_core::ReferenceKind::Image { picture, .. } if picture == id)
+                })
+        });
         self.tile_generation += 1;
-        self.surfaces.clear();
+        let previous = std::mem::take(&mut self.surfaces)
+            .into_iter()
+            .map(|surface| ((surface.page, surface.size), surface))
+            .collect::<BTreeMap<_, _>>();
+        let mut surfaces = Vec::with_capacity(previous.len());
+        for page in &project.pages {
+            Self::build_page_surfaces(
+                project, page, &previous, self.tile_generation, (&mut surfaces, &mut hits),
+                |elements| self.play_elements(project, page.id, elements),
+            );
+        }
+        for item in &project.reference {
+            if matches!(item.kind, desegnos_core::ReferenceKind::Element { .. })
+                && let Ok(snapshot) = desegnos_core::reference_canvas_snapshot(project, item.id)
+            {
+                surfaces.push(Surface::new(
+                    (item.id, Uuid::nil()),
+                    item.rect,
+                    snapshot.svg,
+                    self.tile_generation,
+                    &previous,
+                ));
+            }
+        }
+        self.surfaces = surfaces;
+        self.hits = hits;
+    }
+    fn build_page_surfaces(
+        project: &Project,
+        page: &desegnos_core::Page,
+        previous: &BTreeMap<(Uuid, Uuid), Surface>,
+        generation: u64,
+        (surfaces, hits): (&mut Vec<Surface>, &mut Vec<Hit>),
+        mut play_elements: impl FnMut(&mut [Element]),
+    ) {
         fn walk(
             elements: &[Element],
+            forest: &Arc<Vec<Element>>,
+            path: &mut Vec<usize>,
             page: Uuid,
             size: Uuid,
             origin: (f64, f64),
@@ -746,10 +1307,11 @@ impl AppView {
                     y: origin.1 + e.rect.y,
                     ..e.rect
                 };
+                path.push(index);
                 out.push(Hit {
                     page,
                     size,
-                    element: e.clone(),
+                    element: ElementHandle::shared(forest.clone(), path, e.id),
                     rect,
                     parent: ancestry.1,
                     index,
@@ -758,69 +1320,163 @@ impl AppView {
                 });
                 walk(
                     &e.children,
+                    forest,
+                    path,
                     page,
                     size,
                     (rect.x, rect.y),
                     (ancestry.0 + 1, Some(e.id), painted, editable),
                     out,
                 );
+                path.pop();
             }
         }
+        for size in &page.sizes {
+            let mut elements = desegnos_core::resolve_for_size(project, page, size.id);
+            play_elements(&mut elements);
+            let forest = Arc::new(elements);
+            let start = hits.len();
+            walk(
+                forest.as_slice(),
+                &forest,
+                &mut Vec::new(),
+                page.id,
+                size.id,
+                (size.x, size.y),
+                (0, None, true, true),
+                hits,
+            );
+            let Ok(snapshot) = desegnos_core::canvas_snapshot_for_elements_borrowed(
+                project,
+                page.id,
+                size.id,
+                forest.as_slice(),
+            ) else {
+                hits.truncate(start);
+                continue;
+            };
+            surfaces.push(Surface::new(
+                (page.id, size.id),
+                size.rect(),
+                snapshot.svg,
+                generation,
+                previous,
+            ));
+            for hit in &mut hits[start..] {
+                if let Some(rect) = snapshot.bounds.get(&hit.element.id) {
+                    hit.rect = Rect {
+                        x: rect.x + size.x,
+                        y: rect.y + size.y,
+                        ..*rect
+                    };
+                }
+            }
+        }
+    }
+
+    fn canvas_picture_scale(&self) -> f64 {
+        2f64.powi(self.camera[2].log2().ceil() as i32)
+    }
+
+    fn canvas_picture_widths(project: &Project) -> BTreeMap<Uuid, f64> {
+        fn walk(elements: &[Element], widths: &mut BTreeMap<Uuid, f64>) {
+            for element in elements {
+                if let Some(id) = element.image {
+                    let width = element
+                        .overrides
+                        .values()
+                        .filter_map(|over| over.rect.as_ref().map(|rect| rect.width))
+                        .fold(element.rect.width, f64::max);
+                    let entry = widths.entry(id).or_insert(0.);
+                    *entry = entry.max(width);
+                }
+                walk(&element.children, widths);
+            }
+        }
+        let mut widths = BTreeMap::new();
         for page in &project.pages {
             for size in &page.sizes {
-                let mut elements = desegnos_core::resolve_for_size(project, page, size.id);
-                self.play_elements(project, page.id, &mut elements);
-                if let Ok(snapshot) = desegnos_core::canvas_snapshot_for_elements(
-                    project,
-                    page.id,
-                    size.id,
-                    elements.clone(),
-                ) {
-                    self.surfaces.push(Surface {
-                        page: page.id,
-                        size: size.id,
-                        rect: Rect {
-                            x: size.x,
-                            y: size.y,
-                            width: size.width as f64,
-                            height: size.height as f64,
-                        },
-                        svg: Arc::from(snapshot.svg),
-                    });
-                    let start = self.hits.len();
-                    walk(
-                        &elements,
-                        page.id,
-                        size.id,
-                        (size.x, size.y),
-                        (0, None, true, true),
-                        &mut self.hits,
-                    );
-                    for hit in &mut self.hits[start..] {
-                        if let Some(rect) = snapshot.bounds.get(&hit.element.id) {
-                            hit.rect = Rect {
-                                x: rect.x + size.x,
-                                y: rect.y + size.y,
-                                ..*rect
-                            };
-                        }
+                walk(
+                    &desegnos_core::resolve_for_size(project, page, size.id),
+                    &mut widths,
+                );
+            }
+            if page.sizes.is_empty() {
+                walk(&page.elements, &mut widths);
+            }
+        }
+        for item in &project.reference {
+            if let desegnos_core::ReferenceKind::Element { element, .. } = &item.kind {
+                walk(std::slice::from_ref(element.as_ref()), &mut widths);
+            }
+        }
+        for definition in project.linked.values() {
+            walk(std::slice::from_ref(&definition.master), &mut widths);
+        }
+        widths
+    }
+
+    fn canvas_pictures_for(&mut self, project: &Project) -> BTreeMap<Uuid, Arc<str>> {
+        let widths = Self::canvas_picture_widths(project);
+        let scale = self.canvas_picture_scale();
+        self.canvas_picture_scale = (!widths.is_empty()).then_some(scale);
+        let mut scaled = BTreeMap::new();
+        for (id, width) in widths {
+            let bucket = ((width * scale).ceil() as u32)
+                .max(64)
+                .next_power_of_two()
+                .min(4096);
+            let key = (id, bucket);
+            match self.canvas_pictures.get(&key) {
+                Some(Some(uri)) => {
+                    scaled.insert(id, uri.clone());
+                }
+                Some(None) => {}
+                None => {
+                    if project.picture_uri(id).is_some() {
+                        self.canvas_picture_jobs.request(key);
+                    } else {
+                        self.canvas_pictures.insert(key, None);
                     }
                 }
             }
         }
-        for item in &project.reference {
-            if matches!(item.kind, desegnos_core::ReferenceKind::Element { .. })
-                && let Ok(snapshot) = desegnos_core::reference_canvas_snapshot(project, item.id)
-            {
-                self.surfaces.push(Surface {
-                    page: item.id,
-                    size: Uuid::nil(),
-                    rect: item.rect,
-                    svg: Arc::from(snapshot.svg),
+        scaled
+    }
+
+    fn scale_canvas_pictures(&mut self, cx: &mut Context<Self>) {
+        let (epoch, jobs) = self.canvas_picture_jobs.start_pending();
+        for key in jobs {
+            let (id, bucket) = key;
+            let Some(uri) = self.session.project().picture_uri(id) else {
+                self.canvas_picture_jobs.finish(epoch, key, false);
+                self.canvas_pictures.insert(key, None);
+                continue;
+            };
+            cx.spawn(async move |app, cx| {
+                let copy = cx
+                    .background_executor()
+                    .spawn(async move {
+                        desegnos_core::scaled_to_width(&uri, bucket)
+                            .ok()
+                            .flatten()
+                            .map(Arc::from)
+                    })
+                    .await;
+                let _ = app.update(cx, |s, cx| {
+                    let resized = copy.is_some();
+                    if s.canvas_picture_jobs.finish(epoch, key, resized) {
+                        s.canvas_pictures.insert(key, copy);
+                        if resized {
+                            cx.notify();
+                        }
+                    }
                 });
-            }
+            })
+            .detach();
         }
     }
+
     fn hit(&self) -> Option<&Hit> {
         self.selected.and_then(|(p, e, s)| {
             self.hits
@@ -833,7 +1489,6 @@ impl AppView {
         let mut y0 = f64::INFINITY;
         let mut x1 = f64::NEG_INFINITY;
         let mut y1 = f64::NEG_INFINITY;
-        // React frames its boundary rows and every reference item, not the pages alone.
         for page in &self.session.project().pages {
             for s in &page.sizes {
                 x0 = x0.min(s.x);
@@ -859,7 +1514,6 @@ impl AppView {
                 },
             );
         } else {
-            // Nothing to frame: the React canvas starts every empty project at 100%.
             self.camera = [EMPTY_CAMERA_X, TOP, 1.];
         }
     }
@@ -872,13 +1526,7 @@ impl AppView {
     ) -> Stateful<Div> {
         let disabled = match id {
             "generation" => {
-                !(self.workspace["canGenerateFromBrief"] == true
-                    || self
-                        .session
-                        .project()
-                        .requests
-                        .iter()
-                        .any(|r| !r.text.trim().is_empty()))
+                self.nothing_to_generate()
                     || self.pending.iter().any(|p| {
                         matches!(
                             p.command.as_str(),
@@ -1011,19 +1659,19 @@ impl AppView {
             .child(icon(icon_name, 12., t.muted))
     }
 
-    /// The floating tool card from `src/EditorTools.tsx`.
     pub(super) fn render_tool_strip(&self, window: &Window, cx: &Context<Self>) -> Stateful<Div> {
         let t = crate::theme::tokens(cx);
         let shape = self.active_shape();
         let max_height = f64::from(window.viewport_size().height)
             - TOP
+            - 20.
             - crate::theme::STATUS_BAR_HEIGHT as f64
             - 16.;
         let mut card = div()
             .id("tool-strip")
             .absolute()
-            .left(px(crate::theme::SPACE_4))
-            .top(px(TOP as f32 + crate::theme::SPACE_4))
+            .left(px(20. + crate::theme::SPACE_4))
+            .top(px(TOP as f32 + 20. + crate::theme::SPACE_4))
             .w(px(44.))
             .max_h(px(max_height as f32))
             .flex()
@@ -1214,7 +1862,15 @@ impl AppView {
         card
     }
 
-    /// The shape, boundary and request flyouts, anchored to their tool slot.
+    fn menu_scrim(id: &'static str) -> Stateful<Div> {
+        div()
+            .id(id)
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+    }
+
     pub(super) fn render_tool_menu(&self, cx: &Context<Self>) -> Option<Stateful<Div>> {
         let (kind, top) = self.tool_menu?;
         let t = crate::theme::tokens(cx);
@@ -1331,12 +1987,7 @@ impl AppView {
             popup = popup.child(row);
         }
         Some(
-            div()
-                .id("tool-menu-scrim")
-                .absolute()
-                .top_0()
-                .left_0()
-                .size_full()
+            Self::menu_scrim("tool-menu-scrim")
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|s, _, _, cx| {
@@ -1348,11 +1999,12 @@ impl AppView {
         )
     }
 
-    /// The canvas cursor for the active tool, held keys and drag, following the reference
-    /// app's `.project-canvas` rules: panning and Space win over every armed tool.
     fn canvas_cursor(&self) -> CursorStyle {
         if self.hold_pan || self.drag.as_ref().is_some_and(|d| d.pan) {
             return CursorStyle::ClosedHand;
+        }
+        if self.eyedropper.is_some() {
+            return CursorStyle::Crosshair;
         }
         if self.paint_format {
             return CursorStyle::DragCopy;
@@ -1365,10 +2017,29 @@ impl AppView {
         }
     }
 }
+impl AppView {
+    fn arm_zoom_detail_refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.zoom_detail_timer.is_some() {
+            return;
+        }
+        let Some(deadline) = self.zoom_detail_deadline else {
+            return;
+        };
+        self.zoom_detail_timer = Some(deadline);
+        cx.spawn_in(window, async move |app, cx| {
+            Timer::after(deadline.saturating_duration_since(Instant::now())).await;
+            let _ = app.update_in(cx, |s, window, cx| {
+                s.zoom_detail_timer = None;
+                window.refresh();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+}
+
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // A Home control that opened a project leaves with the start page; the keyboard goes
-        // to the editor, as the page does in React once the pressed button is gone.
         if !self.home
             && window
                 .focused(cx)
@@ -1384,8 +2055,6 @@ impl Render for AppView {
             Some("light") => gpui_component::ThemeMode::Light,
             Some("dark") => gpui_component::ThemeMode::Dark,
             Some("system") => window.appearance().into(),
-            // The saved preference arrives with the first workspace reply; until then the
-            // editor opens light, as the reference app's initial state does.
             _ => gpui_component::ThemeMode::Light,
         };
         if gpui_component::Theme::global(cx).mode != mode {
@@ -1420,19 +2089,43 @@ impl Render for AppView {
             self.fit(window);
             self.needs_fit = false;
         }
+        let picture_refresh = self.canvas_picture_jobs.take_refresh();
+        if !self.home
+            && (picture_refresh
+                || self
+                    .canvas_picture_scale
+                    .is_some_and(|used| used != self.canvas_picture_scale()))
+        {
+            let project = match &self.display_project {
+                Some(project) => project.clone(),
+                None => self.session.project().clone(),
+            };
+            self.refresh_canvas(&project);
+        }
+        self.scale_canvas_pictures(cx);
         if self.presenting() {
             return self.render_presentation(window, cx).into_any_element();
         }
         self.open_preview(window, cx);
         self.open_import_browser(window, cx);
+        let width = f64::from(window.viewport_size().width);
+        let height = f64::from(window.viewport_size().height);
         if self.home {
+            self.last_window_size = Some((width, height));
             return self.render_home(window, cx).into_any_element();
         }
+        if let Some((old_w, old_h)) = self.last_window_size
+            && ((old_w - width).abs() > 0.5 || (old_h - height).abs() > 0.5)
+            && self.play.is_none()
+        {
+            let old_box = self.surface_box_for(old_w, old_h);
+            let new_box = self.surface_box_for(width, height);
+            self.camera = view::scale_camera_for_resize(self.camera, old_box, new_box);
+        }
+        self.last_window_size = Some((width, height));
         if let Some(web) = &self.web {
             let _ = web.set_bounds(self.preview_bounds(window));
         }
-        let width = f64::from(window.viewport_size().width);
-        let height = f64::from(window.viewport_size().height);
         let mut root = div()
             .id("desegnos-editor")
             .size_full()
@@ -1502,23 +2195,21 @@ impl Render for AppView {
                 if e.modifiers.control {
                     let before = s.camera[2];
                     let after = (before * (f64::from(d.y) * 0.002).exp()).clamp(0.001, 4.);
-                    s.camera[0] = f64::from(e.position.x)
-                        - (f64::from(e.position.x) - s.camera[0]) * after / before;
-                    s.camera[1] = f64::from(e.position.y)
-                        - (f64::from(e.position.y) - s.camera[1]) * after / before;
-                    s.camera[2] = after;
+                    let x = f64::from(e.position.x);
+                    let y = f64::from(e.position.y);
+                    view::zoom_anchor(s.camera, &mut s.camera, x, y, after);
+                    if after != before {
+                        s.zoom_detail_deadline =
+                            Some(Instant::now() + Duration::from_millis(45));
+                    }
                 } else {
                     s.camera[0] += f64::from(d.x);
                     s.camera[1] += f64::from(d.y);
+                    s.zoom_detail_deadline = None;
                 }
                 cx.notify();
             }));
-        // The dot bed sits under every boundary and layer, as the reference app's canvas
-        // background does; painted last it dotted the layers themselves.
         canvas = canvas.child(self.render_grid());
-        // A fresh Blank canvas has no boundary to draw into, so offer the Layers panel's Add
-        // page action here too. It disappears as soon as the project has a page or any other
-        // canvas content, and never covers a drawing click or a held pan/zoom.
         if self.tool == "select"
             && !self.hold_pan
             && !self.hold_zoom
@@ -1538,8 +2229,6 @@ impl Render for AppView {
             .when(focused, move |d| d.border_2().border_color(t.focus))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_key_down(cx.listener(|s, event: &KeyDownEvent, window, cx| {
-                // Enter and Space activate the focused action, but held repeats and modifier
-                // combinations belong to the app's shortcuts.
                 let modifiers = event.keystroke.modifiers;
                 if !event.is_held
                     && matches!(event.keystroke.key.as_str(), "enter" | "space" | " ")
@@ -1561,10 +2250,45 @@ impl Render for AppView {
                     .child(action),
             );
         }
-        // React tints a boundary's label with the accent while the boundary is focused or one
-        // of its layers is selected, and leaves it grey otherwise.
+        let layer_selection = self.selection();
+        let mut active_element_boundaries: BTreeSet<(Uuid, Uuid)> = BTreeSet::new();
+        if let Some(drag) = self.drag.as_ref().filter(|d| {
+            !d.pan && !d.zoom && !d.marquee && d.dx.abs() + d.dy.abs() > 2.
+        }) {
+            if let Some(DragItem::Reference(item)) = &drag.item
+                && drag.origins.is_empty()
+            {
+                let moved = Rect {
+                    x: item.rect.x + drag.dx / drag.camera[2],
+                    y: item.rect.y + drag.dy / drag.camera[2],
+                    width: item.rect.width,
+                    height: item.rect.height,
+                };
+                if let Some((page, size)) = self.boundary_for_rect(moved) {
+                    active_element_boundaries.insert((page, size.id));
+                }
+            } else if drag.item.is_none() && !layer_selection.is_empty() {
+                if let Some(bounds) = transform::bounds(&layer_selection)
+                    && let Some((page, size)) = self.boundary_for_rect(bounds)
+                {
+                    active_element_boundaries.insert((page, size.id));
+                }
+            }
+        } else {
+            active_element_boundaries
+                .extend(layer_selection.iter().map(|hit| (hit.page, hit.size)));
+        }
         let mut accent_labels: BTreeSet<(Uuid, Uuid)> = self.boundary.into_iter().collect();
-        accent_labels.extend(self.selection().iter().map(|hit| (hit.page, hit.size)));
+        accent_labels.extend(active_element_boundaries.iter().copied());
+        let boundary_outline = if layer_selection.is_empty()
+            && self.selected_items.is_empty()
+            && self.reference.is_none()
+            && self.pointer.is_none()
+        {
+            self.boundary
+        } else {
+            None
+        };
         let t = crate::theme::tokens(cx);
         for p in &self.canvas_project().pages {
             for size in &p.sizes {
@@ -1615,21 +2339,44 @@ impl Render for AppView {
                     );
             }
         }
-        for (image, rect) in self.visible_tiles(width, height, window) {
-            canvas = canvas.child(
-                img(image)
-                    .absolute()
-                    .left(px((x - LEFT + rect.x * z) as f32))
-                    .top(px((y - TOP + rect.y * z) as f32))
-                    .w(px((rect.width * z) as f32))
-                    .h(px((rect.height * z) as f32)),
-            );
+        let mut tiles = self.visible_tiles(width, height, window, cx);
+        if let Some(sprite) = &self.drag_sprite
+            && let Some(img) = &sprite.image
+        {
+            let live_rect = if let Some(settled) = sprite.settled_rect {
+                Some(settled)
+            } else if let Some(drag) = &self.drag {
+                let ((dx, dy), _) = self.drag_translation(drag);
+                Some(if let Some(corner) = drag.resize {
+                    let (after, _) =
+                        self.drag_resize_rect(drag, sprite.origin_bounds, corner, dx, dy);
+                    let sx = after.width / sprite.origin_bounds.width.max(1.);
+                    let sy = after.height / sprite.origin_bounds.height.max(1.);
+                    Rect {
+                        x: after.x + (sprite.padded_bounds.x - sprite.origin_bounds.x) * sx,
+                        y: after.y + (sprite.padded_bounds.y - sprite.origin_bounds.y) * sy,
+                        width: (sprite.padded_bounds.width * sx).max(1.),
+                        height: (sprite.padded_bounds.height * sy).max(1.),
+                    }
+                } else {
+                    Rect {
+                        x: sprite.padded_bounds.x + dx,
+                        y: sprite.padded_bounds.y + dy,
+                        width: sprite.padded_bounds.width,
+                        height: sprite.padded_bounds.height,
+                    }
+                })
+            } else {
+                None
+            };
+            if let Some(live_rect) = live_rect {
+                tiles.push((img.clone(), live_rect));
+            }
         }
-        // Each page boundary's outline paints over its content tiles; below them a cached tile
-        // hid the edge, so a page smaller than one tile looked borderless.
+        canvas = canvas.child(canvas_tiles::paint_canvas_tiles(tiles, [x - LEFT, y - TOP], z));
         for p in &self.canvas_project().pages {
             for size in &p.sizes {
-                let selected = self.boundary == Some((p.id, size.id));
+                let selected = boundary_outline == Some((p.id, size.id));
                 let (left, top) = (
                     (x - LEFT + size.x * z) as f32,
                     (y - TOP + size.y * z) as f32,
@@ -1638,9 +2385,7 @@ impl Render for AppView {
                     (size.width as f64 * z) as f32,
                     (size.height as f64 * z) as f32,
                 );
-                // React strokes the page edge with a 1px outside shadow, so it sits just
-                // outside the page rectangle. A border paints inside its box, so the box is
-                // grown by 1px on every side to put the stroke where React's shadow is.
+                let element_active = !selected && active_element_boundaries.contains(&(p.id, size.id));
                 canvas = canvas.child(
                     div()
                         .absolute()
@@ -1649,11 +2394,12 @@ impl Render for AppView {
                         .w(px(w + 2.))
                         .h(px(h + 2.))
                         .border_1()
-                        .border_color(chrome_color(0xe6e6e6, cx)),
+                        .border_color(if element_active {
+                            rgba(0x0d99ff8c)
+                        } else {
+                            chrome_color(0xe6e6e6, cx)
+                        }),
                 );
-                // React's selected ring is a 1px outline offset 2px outside the page, in
-                // screen pixels, so the accent never covers page content. A border paints
-                // inside its box, so the box spans offset plus width: 3px to 2px outside.
                 if selected {
                     canvas = canvas.child(
                         div()
@@ -1672,10 +2418,9 @@ impl Render for AppView {
             !d.pan
                 && !d.marquee
                 && d.item.is_none()
-                && d.resize.is_none()
                 && d.dx.abs() + d.dy.abs() > 2.
         }) {
-            let (_, guides) = self.drag_translation(drag);
+            let guides = self.drag_guides(drag);
             for (axis, coordinate) in guides.into_iter().enumerate() {
                 if let Some(coordinate) = coordinate {
                     canvas = canvas.child(
@@ -1698,9 +2443,15 @@ impl Render for AppView {
                 }
             }
         }
-        // React outlines the layer under the pointer at half strength, so the press target
-        // reads without looking selected. Only a boundary's root layers answer, as React's
-        // direct-child selector has it, and never while playing.
+        let layer_outline = |rect: Rect| {
+            div()
+                .absolute()
+                .left(px((x - LEFT + rect.x * z) as f32))
+                .top(px((y - TOP + rect.y * z) as f32))
+                .w(px((rect.width * z) as f32))
+                .h(px((rect.height * z) as f32))
+                .border_1()
+        };
         let hovered = self.hovered_layer.and_then(|(page, element, size)| {
             self.hits
                 .iter()
@@ -1709,19 +2460,8 @@ impl Render for AppView {
         if self.play.is_none()
             && let Some(h) = hovered
         {
-            canvas = canvas.child(
-                div()
-                    .absolute()
-                    .left(px((x - LEFT + h.rect.x * z) as f32))
-                    .top(px((y - TOP + h.rect.y * z) as f32))
-                    .w(px((h.rect.width * z) as f32))
-                    .h(px((h.rect.height * z) as f32))
-                    .border_1()
-                    .border_color(rgba(0x0d99ff8c)),
-            );
+            canvas = canvas.child(layer_outline(h.rect).border_color(rgba(0x0d99ff8c)));
         }
-        // React outlines a sole canvas item; a multi-selection shows only the union box and
-        // its handles, counting reference items and pointers as well as layers.
         let outlines = self.selection();
         let items = self.selection_layer_count()
             + self
@@ -1731,16 +2471,7 @@ impl Render for AppView {
                 .count();
         if items <= 1 {
             for h in outlines {
-                canvas = canvas.child(
-                    div()
-                        .absolute()
-                        .left(px((x - LEFT + h.rect.x * z) as f32))
-                        .top(px((y - TOP + h.rect.y * z) as f32))
-                        .w(px((h.rect.width * z) as f32))
-                        .h(px((h.rect.height * z) as f32))
-                        .border_1()
-                        .border_color(rgb(0x0d99ff)),
-                );
+                canvas = canvas.child(layer_outline(h.rect).border_color(rgb(0x0d99ff)));
             }
         }
         if let Some(editor) = self.inline_text_editor(window, cx) {
@@ -1799,8 +2530,6 @@ impl Render for AppView {
                     .border_color(rgb(0x0d99ff)),
             );
         }
-        // A boundary being drawn is labelled with its kind and live size, as React's draft
-        // label is.
         if let Some(d) = self
             .drag
             .as_ref()
@@ -1863,22 +2592,69 @@ impl Render for AppView {
         }
         canvas = canvas
             .child(self.render_canvas_items(window, cx))
-            .child(self.render_requests(cx))
             .child(self.render_selection_chrome(window, cx));
         if let Some(editor) = self.request_draft_editor(window, cx) {
             canvas = canvas.child(editor);
         }
+        if let Some(bar) = self.render_inline_edit_bar(window, cx) {
+            canvas = canvas.child(bar);
+        }
+        if self.show_rulers && !self.presenting() {
+            canvas = self.render_rulers_and_guides(canvas, canvas_width, canvas_height, cx);
+        }
+        if let Some(dropper) = &self.eyedropper
+            && let Some(pos) = dropper.cursor
+        {
+            let t = crate::theme::tokens(cx);
+            let hex = dropper.hex.as_deref().unwrap_or("—");
+            let swatch_color = dropper
+                .hex
+                .as_deref()
+                .and_then(|h| <Hsla as gpui_component::Colorize>::parse_hex(h).ok())
+                .unwrap_or_else(|| t.surface_raised.into());
+            let lx = (f64::from(pos.x) - LEFT + 16.).max(8.);
+            let ly = (f64::from(pos.y) - TOP + 16.).max(8.);
+            canvas = canvas.child(
+                div()
+                    .absolute()
+                    .left(px(lx as f32))
+                    .top(px(ly as f32))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_2()
+                    .py_1()
+                    .rounded(px(crate::theme::RADIUS_SM))
+                    .bg(t.surface)
+                    .border_1()
+                    .border_color(t.border)
+                    .shadow_md()
+                    .child(
+                        div()
+                            .w(px(14.))
+                            .h(px(14.))
+                            .rounded(px(3.))
+                            .border_1()
+                            .border_color(t.border)
+                            .bg(swatch_color),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(t.text)
+                            .child(hex.to_owned()),
+                    ),
+            );
+        }
         root = root.child(canvas);
+        if let Some(drawer) = self.render_code_drawer(window, cx) {
+            root = root.child(drawer);
+        }
         if self.preview_open() {
             let t = crate::theme::tokens(cx);
             let (left, top, right, bottom) = self.preview_overlay(window);
-            // The frame only shows once the page reports ready, as React hides its iframe
-            // until then and offers Retry if that never happens.
             let failed = self.preview_failed;
             let loading = !failed && (self.web.is_none() || self.preview_wait.is_some());
-            // A Wayland preview is a separate native top-level window. Only its controls bar
-            // belongs to the editor; painting the full overlay would leave a blank panel
-            // underneath the detached window.
             let detached = self.web.as_ref().is_some_and(|web| web.detached());
             let mut content = div().relative().flex_1().min_h(px(0.));
             if loading {
@@ -2016,8 +2792,6 @@ impl Render for AppView {
             root = root.child(menu);
         }
         root = root.child(self.render_layer_menu(window, cx));
-        // History and Export live in the dock, so the floating panel surface stays closed for
-        // them while every other panel still opens over the canvas.
         let dock_panel = self
             .panel
             .filter(|panel| matches!(*panel, "history" | "export"));
@@ -2046,8 +2820,6 @@ fn color(value: &str) -> Hsla {
         .into()
 }
 
-/// The text size a new text layer starts with, by what its boundary ships as: the React canvas
-/// gives a webpage 20, a slide 48, and an image 40, from the Text tool or the Insert panel.
 fn new_text_size(output: OutputType) -> f64 {
     match output {
         OutputType::Webpage => 20.,
@@ -2068,6 +2840,7 @@ mod canvas_items;
 mod canvas_tiles;
 mod chrome;
 mod clipboard;
+mod code_drawer;
 mod dock;
 mod files;
 mod gestures;
@@ -2090,7 +2863,6 @@ mod property_code;
 mod property_colour;
 mod property_fields;
 mod property_font;
-mod property_request;
 mod request_geometry;
 mod request_markers;
 mod requests;
@@ -2106,7 +2878,6 @@ mod transform;
 mod usage;
 mod view;
 
-/// The neutral editor palette follows appearance; project artwork retains its own colours.
 fn chrome_color(light: u32, cx: &App) -> Rgba {
     let t = crate::theme::tokens(cx);
     match light {
@@ -2127,3 +2898,544 @@ fn chrome_color(light: u32, cx: &App) -> Rgba {
     }
 }
 
+
+#[cfg(test)]
+mod preview_tests {
+    use super::{
+        AppView, Command, ElementKind, ElementPatch, Project, Rect, empty_element,
+        geometry_command_page, page_local_preview,
+    };
+    use desegnos_core::{
+        Appearance, CanvasTemplate, LinkedDefinition, ReferenceItem, ReferenceKind,
+    };
+    use std::{collections::BTreeMap, sync::Arc};
+    use uuid::Uuid;
+
+    fn two_page_project() -> (Project, Vec<Uuid>) {
+        let mut project =
+            Project::untitled("Test".into(), Appearance::Light, CanvasTemplate::Website).unwrap();
+        let mut second = project.pages[0].clone();
+        second.id = Uuid::new_v4();
+        second.name = "Second".into();
+        second.path = "/second".into();
+        for size in &mut second.sizes {
+            size.id = Uuid::new_v4();
+        }
+        project.pages.push(second);
+        let page_ids = project.pages.iter().map(|page| page.id).collect::<Vec<_>>();
+        for page_id in &page_ids {
+            project = project
+                .apply(
+                    project.revision,
+                    Command::InsertElements {
+                        page_id: *page_id,
+                        parent_id: None,
+                        index: 0,
+                        elements: vec![empty_element(
+                            ElementKind::Box,
+                            Rect {
+                                x: 10.,
+                                y: 20.,
+                                width: 33.,
+                                height: 42.,
+                            },
+                        )],
+                        picture_data_uri: None,
+                        size_id: None,
+                    },
+                )
+                .unwrap();
+        }
+        (project, page_ids)
+    }
+
+    fn move_first_box(project: &Project, page_id: Uuid) -> Command {
+        let element = &project.page(page_id).unwrap().elements[0];
+        Command::UpdateElements {
+            page_id,
+            patches: vec![ElementPatch {
+                id: element.id,
+                rect: Some(Rect { x: 90., ..element.rect }),
+                ..ElementPatch::default()
+            }],
+        }
+    }
+
+    #[test]
+    fn one_page_geometry_scope_is_eligible() {
+        let (project, pages) = two_page_project();
+        let first = move_first_box(&project, pages[0]);
+        assert_eq!(
+            geometry_command_page(std::slice::from_ref(&first)),
+            Some(pages[0])
+        );
+        let preview = project.apply(project.revision, first.clone()).unwrap();
+        assert!(page_local_preview(&project, &preview, pages[0], false));
+        let mut also_changed = preview.clone();
+        also_changed.pages[1].elements[0].rect.y += 1.;
+        assert!(!page_local_preview(&project, &also_changed, pages[0], false));
+
+        assert_eq!(geometry_command_page(&[first.clone(), first]), Some(pages[0]));
+
+        let other = move_first_box(&project, pages[1]);
+        assert_eq!(
+            geometry_command_page(&[
+                move_first_box(&project, pages[0]),
+                other,
+            ]),
+            None
+        );
+        assert_eq!(
+            geometry_command_page(&[Command::RenameProject {
+                name: "Renamed".into()
+            }]),
+            None
+        );
+    }
+
+    #[test]
+    fn dependent_and_project_wide_inputs_keep_the_full_preview() {
+        let (mut project, pages) = two_page_project();
+        let mut embed = empty_element(
+            ElementKind::Embed,
+            Rect {
+                x: 0.,
+                y: 0.,
+                width: 200.,
+                height: 100.,
+            },
+        );
+        embed.url = Some(project.page(pages[0]).unwrap().path.clone());
+        project.pages[1].elements.push(embed);
+        let command = move_first_box(&project, pages[0]);
+        let preview = project.apply(project.revision, command).unwrap();
+        assert!(!page_local_preview(&project, &preview, pages[0], false));
+        assert!(super::page_canvas_has_dependants(
+            &preview,
+            preview.page(pages[0]).unwrap()
+        ));
+
+        let (mut linked, pages) = two_page_project();
+        let id = Uuid::new_v4();
+        linked.linked.insert(
+            id,
+            LinkedDefinition {
+                id,
+                name: "Shared".into(),
+                master: empty_element(
+                    ElementKind::Box,
+                    Rect {
+                        x: 0.,
+                        y: 0.,
+                        width: 20.,
+                        height: 20.,
+                    },
+                ),
+            },
+        );
+        let command = move_first_box(&linked, pages[0]);
+        let preview = linked.apply(linked.revision, command).unwrap();
+        assert!(!page_local_preview(&linked, &preview, pages[0], false));
+
+        let (mut pictured_elsewhere, pages) = two_page_project();
+        pictured_elsewhere
+            .pictures
+            .insert(Uuid::new_v4(), Arc::from("data:image/png;base64,AA=="));
+        let command = move_first_box(&pictured_elsewhere, pages[0]);
+        let preview = pictured_elsewhere
+            .apply(pictured_elsewhere.revision, command)
+            .unwrap();
+        assert!(page_local_preview(
+            &pictured_elsewhere,
+            &preview,
+            pages[0],
+            false
+        ));
+
+        let (mut pictured_here, pages) = two_page_project();
+        let picture = Uuid::new_v4();
+        pictured_here
+            .pictures
+            .insert(picture, Arc::from("data:image/png;base64,AA=="));
+        let mut image = empty_element(
+            ElementKind::Image,
+            Rect {
+                x: 0.,
+                y: 0.,
+                width: 40.,
+                height: 40.,
+            },
+        );
+        image.image = Some(picture);
+        pictured_here.pages[0].elements.push(image);
+        let command = move_first_box(&pictured_here, pages[0]);
+        let preview = pictured_here
+            .apply(pictured_here.revision, command)
+            .unwrap();
+        assert!(!page_local_preview(
+            &pictured_here,
+            &preview,
+            pages[0],
+            false
+        ));
+        assert!(super::page_uses_scaled_pictures(
+            &preview,
+            preview.page(pages[0]).unwrap()
+        ));
+        assert!(!super::page_uses_scaled_pictures(
+            &preview,
+            preview.page(pages[1]).unwrap()
+        ));
+
+        let (mut embedded_picture, pages) = two_page_project();
+        let picture = Uuid::new_v4();
+        embedded_picture
+            .pictures
+            .insert(picture, Arc::from("data:image/png;base64,AA=="));
+        let mut image = empty_element(
+            ElementKind::Image,
+            Rect {
+                x: 0.,
+                y: 0.,
+                width: 40.,
+                height: 40.,
+            },
+        );
+        image.image = Some(picture);
+        embedded_picture.pages[1].elements.push(image);
+        let mut embed = empty_element(
+            ElementKind::Embed,
+            Rect {
+                x: 0.,
+                y: 0.,
+                width: 200.,
+                height: 100.,
+            },
+        );
+        embed.url = Some(embedded_picture.page(pages[1]).unwrap().path.clone());
+        embedded_picture.pages[0].elements.push(embed);
+        let command = move_first_box(&embedded_picture, pages[0]);
+        let preview = embedded_picture
+            .apply(embedded_picture.revision, command)
+            .unwrap();
+        assert!(!page_local_preview(
+            &embedded_picture,
+            &preview,
+            pages[0],
+            false
+        ));
+        assert!(super::page_uses_scaled_pictures(
+            &preview,
+            preview.page(pages[0]).unwrap()
+        ));
+
+        let (mut referenced, pages) = two_page_project();
+        referenced.reference.push(ReferenceItem {
+            id: Uuid::new_v4(),
+            rect: Rect {
+                x: 0.,
+                y: 0.,
+                width: 10.,
+                height: 10.,
+            },
+            kind: ReferenceKind::Note {
+                text: "note".into(),
+            },
+        });
+        let command = move_first_box(&referenced, pages[0]);
+        let preview = referenced.apply(referenced.revision, command).unwrap();
+        assert!(!page_local_preview(&referenced, &preview, pages[0], false));
+
+        let (plain, pages) = two_page_project();
+        let command = move_first_box(&plain, pages[0]);
+        let preview = plain.apply(plain.revision, command).unwrap();
+        assert!(!page_local_preview(&plain, &preview, pages[0], true));
+    }
+
+    #[test]
+    fn failed_preview_application_leaves_the_source_untouched() {
+        let (project, pages) = two_page_project();
+        let revision = project.revision;
+        let missing = Command::UpdateElements {
+            page_id: pages[0],
+            patches: vec![ElementPatch {
+                id: Uuid::new_v4(),
+                rect: Some(Rect {
+                    x: 1.,
+                    y: 1.,
+                    width: 1.,
+                    height: 1.,
+                }),
+                ..ElementPatch::default()
+            }],
+        };
+        assert!(AppView::preview_project(&project, vec![missing]).is_none());
+        assert_eq!(project.revision, revision);
+        assert_eq!(project.pages[0].elements[0].rect.x, 10.);
+    }
+
+    #[test]
+    fn failed_snapshot_discards_only_new_hits() {
+        let (project, _) = two_page_project();
+        let page = &project.pages[0];
+        let mut extra = page.clone();
+        let mut invalid_size = extra.sizes[0].clone();
+        invalid_size.id = Uuid::new_v4();
+        extra.sizes.push(invalid_size);
+        let (mut surfaces, mut hits) = (Vec::new(), Vec::new());
+        let previous = BTreeMap::new();
+        AppView::build_page_surfaces(&project, page, &previous, 1, (&mut surfaces, &mut hits), |_| {});
+        let expected = hits.len();
+        let expected_surfaces = surfaces.len();
+        assert!(expected > 0);
+        AppView::build_page_surfaces(&project, &extra, &previous, 1, (&mut surfaces, &mut hits), |_| {});
+        assert_eq!(surfaces.len(), 2 * expected_surfaces);
+        assert_eq!(hits.len(), 2 * expected);
+        assert!(hits[..expected].iter().zip(&hits[expected..]).all(|(a, b)|
+            a.element.id == b.element.id && a.size == b.size && a.rect == b.rect
+                && a.painted == b.painted && a.editable == b.editable
+        ));
+    }
+
+    #[test]
+    fn nested_hits_share_full_resolved_subtrees_and_reset_copies() {
+        let (mut project, _) = two_page_project();
+        let page_id = project.pages[0].id;
+        let group = empty_element(
+            ElementKind::Group,
+            Rect {
+                x: 2.,
+                y: 3.,
+                width: 80.,
+                height: 60.,
+            },
+        );
+        let group_id = group.id;
+        project = project
+            .apply(
+                project.revision,
+                Command::InsertElements {
+                    page_id,
+                    parent_id: None,
+                    index: 1,
+                    elements: vec![group],
+                    picture_data_uri: None,
+                    size_id: None,
+                },
+            )
+            .unwrap();
+        let child = empty_element(
+            ElementKind::Box,
+            Rect {
+                x: 4.,
+                y: 5.,
+                width: 30.,
+                height: 20.,
+            },
+        );
+        let child_id = child.id;
+        project = project
+            .apply(
+                project.revision,
+                Command::InsertElements {
+                    page_id,
+                    parent_id: Some(group_id),
+                    index: 0,
+                    elements: vec![child],
+                    picture_data_uri: None,
+                    size_id: None,
+                },
+            )
+            .unwrap();
+        let grandchild = empty_element(
+            ElementKind::Text,
+            Rect {
+                x: 6.,
+                y: 7.,
+                width: 10.,
+                height: 8.,
+            },
+        );
+        let grandchild_id = grandchild.id;
+        project = project
+            .apply(
+                project.revision,
+                Command::InsertElements {
+                    page_id,
+                    parent_id: Some(child_id),
+                    index: 0,
+                    elements: vec![grandchild],
+                    picture_data_uri: None,
+                    size_id: None,
+                },
+            )
+            .unwrap();
+        let page = project.page(page_id).unwrap();
+        let (mut surfaces, mut hits) = (Vec::new(), Vec::new());
+        AppView::build_page_surfaces(
+            &project,
+            page,
+            &BTreeMap::new(),
+            1,
+            (&mut surfaces, &mut hits),
+            |_| {},
+        );
+        let child_hit = hits
+            .iter()
+            .find(|hit| hit.element.id == child_id)
+            .unwrap();
+        assert_eq!(child_hit.parent, Some(group_id));
+        assert_eq!(child_hit.index, 0);
+        assert_eq!(child_hit.element.children.len(), 1);
+        assert_eq!(child_hit.element.children[0].id, grandchild_id);
+        let cloned = child_hit.element.clone();
+        assert_eq!(cloned.id, child_id);
+        assert_eq!(cloned.children.len(), 1);
+        assert_eq!(cloned.children[0].id, grandchild_id);
+        let mut copy = child_hit.clone();
+        let mut cloned = (*copy.element).clone();
+        super::transform::renew_copy(&mut cloned);
+        copy.element = super::ElementHandle::owned(cloned);
+        assert_ne!(copy.element.id, child_id);
+        assert_eq!(copy.element.children.len(), 1);
+        assert_ne!(copy.element.children[0].id, grandchild_id);
+        assert_eq!(child_hit.element.id, child_id);
+        assert_eq!(child_hit.element.children[0].id, grandchild_id);
+        let group_hit = hits
+            .iter()
+            .find(|hit| hit.element.id == group_id)
+            .unwrap();
+        assert_eq!(group_hit.element.children.len(), 1);
+        assert_eq!(group_hit.element.children[0].id, child_id);
+        assert_eq!(group_hit.element.children[0].children[0].id, grandchild_id);
+        let expected_hits = hits.len();
+        let expected_surfaces = surfaces.len();
+        let mut extra = page.clone();
+        let mut invalid_size = extra.sizes[0].clone();
+        invalid_size.id = Uuid::new_v4();
+        extra.sizes.push(invalid_size);
+        AppView::build_page_surfaces(
+            &project,
+            &extra,
+            &BTreeMap::new(),
+            2,
+            (&mut surfaces, &mut hits),
+            |_| {},
+        );
+        assert_eq!(surfaces.len(), 2 * expected_surfaces);
+        assert_eq!(hits.len(), 2 * expected_hits);
+        let reset_child = hits[expected_hits..]
+            .iter()
+            .find(|hit| hit.element.id == child_id)
+            .unwrap();
+        assert_eq!(reset_child.element.children[0].id, grandchild_id);
+        assert_eq!(reset_child.parent, Some(group_id));
+    }
+
+    #[test]
+    fn one_page_rebuild_matches_full_surfaces_and_hits() {
+        let (project, pages) = two_page_project();
+        let (mut surfaces, mut hits) = (Vec::new(), Vec::new());
+        let empty = BTreeMap::new();
+        for page in &project.pages {
+            AppView::build_page_surfaces(
+                &project,
+                page,
+                &empty,
+                1,
+                (&mut surfaces, &mut hits),
+                |_| {},
+            );
+        }
+        let other = surfaces
+            .iter()
+            .find(|surface| surface.page == pages[1])
+            .unwrap()
+            .clone();
+        let old_hit = hits
+            .iter()
+            .find(|hit| hit.page == pages[0])
+            .unwrap()
+            .clone();
+
+        let command = move_first_box(&project, pages[0]);
+        let preview = project.apply(project.revision, command).unwrap();
+        let (surface_range, new_surfaces, hit_range, new_hits) =
+            AppView::rebuild_page(&preview, pages[0], &surfaces, &hits, 2).unwrap();
+
+        let previous = surfaces
+            .iter()
+            .map(|surface| ((surface.page, surface.size), surface.clone()))
+            .collect::<BTreeMap<_, _>>();
+        let (mut full_surfaces, mut full_hits) = (Vec::new(), Vec::new());
+        for page in &preview.pages {
+            AppView::build_page_surfaces(
+                &preview,
+                page,
+                &previous,
+                2,
+                (&mut full_surfaces, &mut full_hits),
+                |_| {},
+            );
+        }
+
+        surfaces.splice(surface_range, new_surfaces);
+        hits.splice(hit_range, new_hits);
+        assert_eq!(surfaces.len(), full_surfaces.len());
+        for (a, b) in surfaces.iter().zip(&full_surfaces) {
+            assert_eq!(
+                (
+                    a.page,
+                    a.size,
+                    a.rect,
+                    a.svg.as_ref(),
+                    a.generation
+                ),
+                (
+                    b.page,
+                    b.size,
+                    b.rect,
+                    b.svg.as_ref(),
+                    b.generation
+                )
+            );
+        }
+        assert_eq!(hits.len(), full_hits.len());
+        for (a, b) in hits.iter().zip(&full_hits) {
+            assert_eq!(
+                (
+                    a.page,
+                    a.size,
+                    a.rect,
+                    &a.element,
+                    a.parent,
+                    a.index,
+                    a.painted,
+                    a.editable
+                ),
+                (
+                    b.page,
+                    b.size,
+                    b.rect,
+                    &b.element,
+                    b.parent,
+                    b.index,
+                    b.painted,
+                    b.editable
+                )
+            );
+        }
+
+        let kept = surfaces
+            .iter()
+            .find(|surface| surface.page == pages[1])
+            .unwrap();
+        assert!(Arc::ptr_eq(&other.svg, &kept.svg));
+        assert_eq!(other.generation, kept.generation);
+        let moved = hits
+            .iter()
+            .find(|hit| hit.page == pages[0] && hit.element.id == old_hit.element.id)
+            .unwrap();
+        assert_eq!(moved.rect.x, old_hit.rect.x + 80.);
+    }
+}

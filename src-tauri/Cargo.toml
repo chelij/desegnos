@@ -22,7 +22,7 @@ custom-protocol = ["tauri/custom-protocol"]
 # turn defaults off and use in-process GTK dialogs: the guarded Xvfb display has no portal.
 portal-dialogs = ["tauri-plugin-dialog/xdg-portal", "dep:zbus"]
 gtk-dialogs = ["tauri-plugin-dialog/gtk3"]
-native-tests = ["dep:tauri-plugin-wdio-webdriver", "desegnos-ai/test-support"]
+native-tests = ["desegnos-ai/test-support"]
 
 [dependencies]
 desegnos-core = { path = "../crates/desegnos-core" }
@@ -31,7 +31,6 @@ desegnos-ai = { path = "../crates/desegnos-ai" }
 serde.workspace = true
 serde_json.workspace = true
 uuid.workspace = true
-ts-rs.workspace = true
 base64 = { version = "=0.23.1", default-features = false, features = ["std"] }
 tauri = { version = "2", features = [] }
 tauri-plugin-updater = "2"
@@ -43,7 +42,6 @@ http-body-util = "=0.1.5"
 hyper = { version = "=1.12.0", features = ["http1", "server"] }
 hyper-util = { version = "=0.1.21", features = ["tokio"] }
 tokio = { version = "=1.53.3", features = ["net", "rt", "sync", "time", "signal", "macros"] }
-tauri-plugin-wdio-webdriver = { version = "=1.5.0", optional = true }
 time = { version = "=0.3.55", features = ["formatting"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]

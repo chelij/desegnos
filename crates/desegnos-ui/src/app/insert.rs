@@ -124,17 +124,7 @@ impl AppView {
             },
             _ => ElementKind::Box,
         };
-        let target = self
-            .selected
-            .map(|(p, _, s)| (p, s))
-            .or(self.boundary)
-            .or_else(|| {
-                self.session
-                    .project()
-                    .pages
-                    .first()
-                    .and_then(|p| p.sizes.first().map(|s| (p.id, s.id)))
-            });
+        let target = self.placement_target();
         let Some((page, size)) = target else {
             self.error = Some("Draw a boundary first.".into());
             cx.notify();
@@ -165,8 +155,6 @@ impl AppView {
         ) {
             element.url = Some(self.fields.value("insert-url", cx));
         }
-        // A new layer must not repeat the fill of the box, or boundary, it is drawn into,
-        // and on a dark page it starts with light text and lines.
         let container = self.hit().filter(|h| h.element.kind.holds_children());
         let surface = container
             .and_then(|h| h.element.style.fill.clone())
@@ -203,9 +191,7 @@ impl AppView {
             },
             cx,
         );
-        self.selected = Some((page, id, size));
-        self.additional.clear();
-        self.selected_items.clear();
+        self.set_selected_element((page, id, size));
         self.panel = None;
     }
 }

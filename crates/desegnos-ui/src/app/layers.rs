@@ -1,14 +1,54 @@
 use super::*;
 use super::actions::normalized;
 use desegnos_core::{
-    BoundaryKind, CanvasTemplate, ColourStyle, ElementKind, OutputType, PageSize, PointerKind,
-    PointerSource, PointerTarget, ReferenceKind,
+    BoundaryKind, CanvasTemplate, ColourStyle, ElementKind, OutputType, Page, PageSize,
+    PointerKind, PointerSource, PointerTarget, ReferenceKind,
 };
 use gpui_component::input::{Input, InputEvent};
+use std::collections::HashMap;
+
+pub(super) fn layer_deletion(
+    elements: Vec<(Uuid, Uuid)>,
+    reference_ids: Vec<Uuid>,
+    request_ids: Vec<Uuid>,
+) -> Command {
+    Command::DeleteItems {
+        elements,
+        reference_ids,
+        pointer_ids: vec![],
+        request_ids,
+        page_ids: vec![],
+        size_ids: vec![],
+        linked_ids: vec![],
+    }
+}
+
+fn layer_row_content(id: SharedString) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex_1()
+        .min_w(px(0.))
+        .h(px(crate::theme::CONTROL_MD))
+        .flex()
+        .items_center()
+        .gap(px(crate::theme::SPACE_3))
+        .px(px(crate::theme::SPACE_3))
+}
+
+fn layer_fold_control(id: SharedString) -> Stateful<Div> {
+    div()
+        .id(id)
+        .w(px(20.))
+        .h(px(crate::theme::CONTROL_SM))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+}
 
 const ROW_HEIGHT: f32 = 28.;
 const MENU_WIDTH: f32 = 200.;
-/// The layer context menu's entries, in React's order.
 const LAYER_MENU_ACTIONS: [&str; 11] = [
     "cut",
     "copy",
@@ -34,16 +74,13 @@ struct LayerDrag {
     targets: Vec<(Uuid, Uuid, Uuid)>,
 }
 impl Render for LayerDrag {
-    /// React drags layers without a floating image, so the preview draws nothing.
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         div()
     }
 }
 
-/// One visible layer row: the element, its place in the model and how deep it sits.
-#[derive(Clone)]
-struct LayerRow {
-    element: Element,
+struct LayerRow<'a> {
+    element: &'a Element,
     parent: Option<Uuid>,
     index: usize,
     depth: usize,
@@ -73,11 +110,95 @@ impl DropAt {
     }
 }
 
-/// The rows a layer search keeps: matches, their parents and everything under a match.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LayerNavRow {
+    id: Uuid,
+    has_children: bool,
+    open: bool,
+}
+
+struct LayerNavigation {
+    boundary: (Uuid, Uuid),
+    collapsed: BTreeSet<Uuid>,
+    rows: Vec<LayerNavRow>,
+}
+
+#[derive(Default)]
+pub(super) struct LayerSearch {
+    scope: Option<(Uuid, u64)>,
+    query: String,
+    misses: BTreeSet<(Uuid, Uuid)>,
+    navigation: Option<LayerNavigation>,
+}
+
+impl LayerSearch {
+    fn prepare(&mut self, session: &Session, query: &str) {
+        let scope = Some((session.history().session_id, session.project().revision));
+        if self.scope != scope || self.query != query {
+            self.navigation = None;
+        }
+        if self.scope != scope || !query.contains(&self.query) {
+            self.misses.clear();
+        }
+        self.scope = scope;
+        if self.query != query {
+            self.query.clear();
+            self.query.push_str(query);
+        }
+    }
+
+    fn has_navigation(&self, boundary: (Uuid, Uuid), collapsed: &BTreeSet<Uuid>) -> bool {
+        self.navigation.as_ref().is_some_and(|navigation| {
+            navigation.boundary == boundary && navigation.collapsed == *collapsed
+        })
+    }
+
+    fn remember_navigation(
+        &mut self,
+        boundary: (Uuid, Uuid),
+        collapsed: &BTreeSet<Uuid>,
+        rows: &[LayerRow<'_>],
+    ) {
+        if !self.has_navigation(boundary, collapsed) {
+            self.navigation = Some(LayerNavigation {
+                boundary,
+                collapsed: collapsed.clone(),
+                rows: rows
+                    .iter()
+                    .map(|row| LayerNavRow {
+                        id: row.element.id,
+                        has_children: !row.element.children.is_empty(),
+                        open: row.open,
+                    })
+                    .collect(),
+            });
+        }
+    }
+
+    fn elements(
+        &mut self,
+        project: &Project,
+        page: &Page,
+        size: Uuid,
+        filter: bool,
+    ) -> (Vec<Element>, Option<BTreeSet<Uuid>>) {
+        let key = (page.id, size);
+        if filter && self.misses.contains(&key) {
+            return (Vec::new(), Some(BTreeSet::new()));
+        }
+        let elements = desegnos_core::resolve_for_size(project, page, size);
+        let keep = filter.then(|| matching_ids(&elements, &self.query));
+        if keep.as_ref().is_some_and(BTreeSet::is_empty) {
+            self.misses.insert(key);
+        }
+        (elements, keep)
+    }
+}
+
 fn matching_ids(elements: &[Element], needle: &str) -> BTreeSet<Uuid> {
     fn walk(element: &Element, inherited: bool, needle: &str, keep: &mut BTreeSet<Uuid>) -> bool {
         let matched = inherited
-            || format!("{} {}", element.label(), element.name.clone().unwrap_or_default())
+            || format!("{} {}", element.label(), element.name.as_deref().unwrap_or_default())
                 .to_lowercase()
                 .contains(needle);
         let mut below = false;
@@ -101,19 +222,18 @@ fn matching_ids(elements: &[Element], needle: &str) -> BTreeSet<Uuid> {
     keep
 }
 
-/// Display order is reversed within each sibling list, while drop indices keep model order.
-fn flatten_layers(
-    elements: &[Element],
+fn flatten_layers<'a>(
+    elements: &'a [Element],
     collapsed: &BTreeSet<Uuid>,
     keep: Option<&BTreeSet<Uuid>>,
-) -> Vec<LayerRow> {
-    fn visit(
-        children: &[Element],
+) -> Vec<LayerRow<'a>> {
+    fn visit<'a>(
+        children: &'a [Element],
         parent: Option<Uuid>,
         depth: usize,
         collapsed: &BTreeSet<Uuid>,
         keep: Option<&BTreeSet<Uuid>>,
-        rows: &mut Vec<LayerRow>,
+        rows: &mut Vec<LayerRow<'a>>,
     ) {
         for index in (0..children.len()).rev() {
             let element = &children[index];
@@ -122,7 +242,7 @@ fn flatten_layers(
             }
             let open = keep.is_some() || !collapsed.contains(&element.id);
             rows.push(LayerRow {
-                element: element.clone(),
+                element,
                 parent,
                 index,
                 depth,
@@ -145,7 +265,19 @@ fn flatten_layers(
     rows
 }
 
-/// The layer a pointer sits over: before/after keep the parent, into makes it a child.
+fn boundary_rows<'a>(
+    elements: &'a [Element],
+    collapsed: &BTreeSet<Uuid>,
+    keep: Option<&BTreeSet<Uuid>>,
+    open: bool,
+) -> Vec<LayerRow<'a>> {
+    if open {
+        flatten_layers(elements, collapsed, keep)
+    } else {
+        Vec::new()
+    }
+}
+
 fn drop_position(can_contain: bool, offset: f32) -> DropAt {
     if can_contain && offset > 0.3 && offset < 0.7 {
         return DropAt::Into;
@@ -157,16 +289,20 @@ fn drop_position(can_contain: bool, offset: f32) -> DropAt {
     }
 }
 
-/// The model spot a row offers when the pointer sits at `offset` of its height.
-fn drop_target_at(row: &LayerRow, position: DropAt) -> (Option<Uuid>, usize) {
+fn drop_target_at(
+    id: Uuid,
+    parent: Option<Uuid>,
+    index: usize,
+    child_count: usize,
+    position: DropAt,
+) -> (Option<Uuid>, usize) {
     match position {
-        DropAt::Into => (Some(row.element.id), row.element.children.len()),
-        DropAt::Before => (row.parent, row.index + 1),
-        DropAt::After => (row.parent, row.index),
+        DropAt::Into => (Some(id), child_count),
+        DropAt::Before => (parent, index + 1),
+        DropAt::After => (parent, index),
     }
 }
 
-/// Where a grabbed layer lands, or nothing when that row is not a valid new home for it.
 fn resolve_drop(
     source: (Uuid, Uuid, Uuid, Option<Uuid>, usize),
     target: (Uuid, Uuid, Option<Uuid>, usize),
@@ -176,7 +312,6 @@ fn resolve_drop(
     if source_page != page || source_size != size || Some(source_id) == parent {
         return None;
     }
-    // Siblings count from the model index, and the grabbed layer still sits in the list.
     let index = if source_parent == parent && source_index < index {
         index - 1
     } else {
@@ -185,34 +320,90 @@ fn resolve_drop(
     Some((parent, index))
 }
 
-/// The ids every linked copy's definition supplies; they follow the definition, not the copy.
-fn nested_layer_ids(project: &Project) -> BTreeSet<Uuid> {
-    fn walk(root: Uuid, element: &Element, path: &mut Vec<usize>, ids: &mut BTreeSet<Uuid>) {
-        for (index, child) in element.children.iter().enumerate() {
-            path.push(index);
-            ids.insert(desegnos_core::nested_element_id(root, path));
-            walk(root, child, path, ids);
-            path.pop();
-        }
-    }
-    fn visit(elements: &[Element], project: &Project, ids: &mut BTreeSet<Uuid>) {
-        for element in elements {
-            if let Some(link) = element.link
-                && let Some(definition) = project.linked.get(&link)
-            {
-                walk(element.id, &definition.master, &mut Vec::new(), ids);
-            }
-            visit(&element.children, project, ids);
-        }
-    }
-    let mut ids = BTreeSet::new();
-    for page in &project.pages {
-        visit(&page.elements, project, &mut ids);
-    }
-    ids
+#[derive(Default)]
+struct LayerIdentity {
+    definition: Option<Uuid>,
+    fixed: bool,
 }
 
-/// The layer rows that carry a behaviour: a change pointer whose ends are the same layer.
+struct LayerSupport {
+    identities: HashMap<Uuid, LayerIdentity>,
+    behaviour: BTreeSet<(Uuid, Uuid)>,
+}
+
+struct LayerRowSupport<'a> {
+    movable: bool,
+    linked_name: Option<&'a str>,
+    has_behaviour: bool,
+}
+
+impl LayerSupport {
+    fn new(project: &Project) -> Self {
+        fn actual<'a>(
+            elements: &'a [Element],
+            identities: &mut HashMap<Uuid, LayerIdentity>,
+            links: &mut Vec<(Uuid, Uuid)>,
+        ) {
+            for element in elements {
+                identities.entry(element.id).or_insert(LayerIdentity {
+                    definition: element.link,
+                    fixed: false,
+                });
+                if let Some(definition) = element.link {
+                    links.push((element.id, definition));
+                }
+                actual(&element.children, identities, links);
+            }
+        }
+
+        fn nested(
+            root: Uuid,
+            element: &Element,
+            path: &mut Vec<usize>,
+            identities: &mut HashMap<Uuid, LayerIdentity>,
+        ) {
+            for (index, child) in element.children.iter().enumerate() {
+                path.push(index);
+                identities
+                    .entry(desegnos_core::nested_element_id(root, path))
+                    .or_default()
+                    .fixed = true;
+                nested(root, child, path, identities);
+                path.pop();
+            }
+        }
+
+        let mut identities = HashMap::new();
+        if !project.linked.is_empty() {
+            let mut links = Vec::new();
+            let mut path = Vec::new();
+            for page in &project.pages {
+                actual(&page.elements, &mut identities, &mut links);
+                for (root, definition) in links.drain(..) {
+                    if let Some(definition) = project.linked.get(&definition) {
+                        nested(root, &definition.master, &mut path, &mut identities);
+                    }
+                }
+            }
+        }
+        Self {
+            identities,
+            behaviour: behaviour_keys(project),
+        }
+    }
+
+    fn row<'a>(&self, project: &'a Project, page: Uuid, id: Uuid) -> LayerRowSupport<'a> {
+        let identity = self.identities.get(&id);
+        LayerRowSupport {
+            movable: !identity.is_some_and(|identity| identity.fixed),
+            linked_name: identity
+                .and_then(|identity| project.linked.get(&identity.definition?))
+                .map(|definition| definition.name.as_str()),
+            has_behaviour: self.behaviour.contains(&(page, id)),
+        }
+    }
+}
+
 fn behaviour_keys(project: &Project) -> BTreeSet<(Uuid, Uuid)> {
     let mut keys = BTreeSet::new();
     for pointer in &project.pointers {
@@ -231,8 +422,6 @@ fn behaviour_keys(project: &Project) -> BTreeSet<(Uuid, Uuid)> {
     keys
 }
 
-/// A boundary is named after its page; the size is only extra information when the page has
-/// more than one. The canvas label and the layer row must agree, as in the React canvas.
 pub(super) fn boundary_label(page: &desegnos_core::Page, size: &PageSize) -> String {
     if page.sizes.len() > 1 {
         format!("{} · {}", page.name, size.label)
@@ -241,7 +430,6 @@ pub(super) fn boundary_label(page: &desegnos_core::Page, size: &PageSize) -> Str
     }
 }
 
-/// The boundary kind a project adds by default, from its template.
 fn project_kind(project: &Project) -> (&'static str, OutputType, BoundaryKind, (u32, u32)) {
     match project.template {
         CanvasTemplate::SlideDeck => ("Slide", OutputType::Slide, BoundaryKind::Screen, (1920, 1080)),
@@ -250,8 +438,6 @@ fn project_kind(project: &Project) -> (&'static str, OutputType, BoundaryKind, (
     }
 }
 
-/// A fresh Blank project has no boundaries or other canvas content, so the canvas can offer
-/// its first page without covering anything already there.
 pub(super) fn first_run_blank(project: &Project) -> bool {
     project.template == CanvasTemplate::Blank
         && project.pages.is_empty()
@@ -271,7 +457,6 @@ pub(super) fn next_boundary_name(project: &Project, prefix: &str) -> String {
     format!("{prefix} {}", numbers + 1)
 }
 
-/// The path a new boundary takes: the first boundary of an empty project is the home route.
 pub(super) fn new_page_path(project: &Project, name: &str) -> String {
     if project.pages.is_empty() {
         "/".into()
@@ -284,6 +469,34 @@ pub(super) fn new_page_path(project: &Project, name: &str) -> String {
                 .map(|page| page.path.clone())
                 .collect::<Vec<_>>(),
         )
+    }
+}
+
+pub(super) fn boundary_command(
+    project: &Project,
+    prefix: &str,
+    output: OutputType,
+    page_id: Uuid,
+    size: PageSize,
+) -> Command {
+    let (moves, reference) = super::boundary_layout::place(project, Uuid::nil(), &size);
+    let name = next_boundary_name(project, prefix);
+    let path = new_page_path(project, &name);
+    Command::CreateBoundary {
+        page: desegnos_core::Page {
+            id: page_id,
+            name,
+            path,
+            included: true,
+            output,
+            sizes: vec![size],
+            background: "#ffffff".into(),
+            elements: vec![].into(),
+            code: None,
+        },
+        after_page_id: None,
+        moves,
+        reference,
     }
 }
 
@@ -324,37 +537,64 @@ pub(super) fn suggested_page_path(name: &str, paths: &[String]) -> String {
 }
 
 fn reference_label(item: &desegnos_core::ReferenceItem) -> String {
+    reference_label_text(item).to_owned()
+}
+
+fn reference_label_text(item: &desegnos_core::ReferenceItem) -> &str {
     match &item.kind {
         ReferenceKind::Element { element, .. } => element
             .name
-            .clone()
+            .as_deref()
             .filter(|name| !name.trim().is_empty())
-            .unwrap_or_else(|| element.kind.label().into()),
+            .unwrap_or_else(|| element.kind.label()),
         ReferenceKind::Note { text } => text
             .trim()
             .split('\n')
             .next()
             .filter(|line| !line.is_empty())
-            .unwrap_or("Note")
-            .to_owned(),
+            .unwrap_or("Note"),
         ReferenceKind::Link { title, url } => {
             let title = title.trim();
-            if title.is_empty() {
-                url.trim().to_owned()
-            } else {
-                title.to_owned()
-            }
+            if title.is_empty() { url.trim() } else { title }
         }
         ReferenceKind::Image { name, .. } => {
             let name = name.trim();
-            if name.is_empty() {
-                "Picture".into()
-            } else {
-                name.to_owned()
-            }
+            if name.is_empty() { "Picture" } else { name }
         }
-        ReferenceKind::Swatch { color } => color.clone(),
+        ReferenceKind::Swatch { color } => color,
     }
+}
+
+fn reference_rows(
+    items: &[desegnos_core::ReferenceItem],
+    query: &str,
+    open: bool,
+) -> Option<Vec<(Uuid, String, &'static str)>> {
+    let matches = |item: &desegnos_core::ReferenceItem| query.is_empty() || reference_label_text(item).to_lowercase().contains(query);
+    if !open {
+        return items.iter().any(matches).then(Vec::new);
+    }
+    let mut items = items.iter().filter(|item| matches(item)).collect::<Vec<_>>();
+    if items.is_empty() {
+        return None;
+    }
+    items.sort_by(|first, second| {
+        first
+            .rect
+            .y
+            .partial_cmp(&second.rect.y)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(
+                first
+                    .rect
+                    .x
+                    .partial_cmp(&second.rect.x)
+                    .unwrap_or(std::cmp::Ordering::Equal),
+            )
+    });
+    Some(items.into_iter().map(|item| {
+        (item.id, reference_label(item), reference_icon(item))
+    }).collect())
 }
 
 fn reference_icon(item: &desegnos_core::ReferenceItem) -> &'static str {
@@ -366,24 +606,12 @@ fn reference_icon(item: &desegnos_core::ReferenceItem) -> &'static str {
     }
 }
 
-/// The boundary glyph per output, matching `boundaryIcon` in the web editor.
 fn boundary_icon(output: OutputType) -> &'static str {
     match output {
         OutputType::Slide => "rectangle",
         OutputType::Image => "image",
         OutputType::Webpage => "canvas",
     }
-}
-
-fn request_label(request: &desegnos_core::PendingRequest) -> String {
-    request
-        .text
-        .trim()
-        .split('\n')
-        .next()
-        .filter(|line| !line.is_empty())
-        .unwrap_or("Empty request")
-        .to_owned()
 }
 
 fn kind_icon(kind: &ElementKind) -> &'static str {
@@ -410,25 +638,10 @@ fn kind_icon(kind: &ElementKind) -> &'static str {
 
 impl AppView {
     fn section_open(&self, key: &str) -> bool {
-        !self
-            .cache
-            .get("layers-collapsed")
-            .and_then(Value::as_array)
-            .is_some_and(|keys| keys.iter().any(|value| value == key))
+        super::CollapsedSections::open(&self.cache, "layers-collapsed", key)
     }
     fn toggle_layer_section(&mut self, key: &str, cx: &mut Context<Self>) {
-        let mut keys = self
-            .cache
-            .get("layers-collapsed")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        if let Some(index) = keys.iter().position(|value| value == key) {
-            keys.remove(index);
-        } else {
-            keys.push(json!(key));
-        }
-        self.cache.insert("layers-collapsed".into(), json!(keys));
+        super::CollapsedSections::toggle(&mut self.cache, "layers-collapsed", key);
         cx.notify();
     }
     fn layer_section_header(
@@ -458,19 +671,7 @@ impl AppView {
             );
         if let Some((id, label, action)) = add {
             head = head.child(
-                div()
-                    .id(id)
-                    .w(px(18.))
-                    .h(px(18.))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(2.))
-                    .cursor_pointer()
-                    .hover(move |d| d.bg(t.surface_muted))
-                    .tooltip(crate::ui::tip(label))
-                    .child(icon("plus", 12., t.muted))
+                crate::ui::section_add_button(id, label, false, cx)
                     .on_click(cx.listener(move |s, _, _, cx| {
                         action(s, cx);
                         cx.notify();
@@ -584,6 +785,104 @@ impl AppView {
             cx.notify();
         }))
     }
+    fn item_section_body() -> Div {
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .w_full()
+            .pl(px(crate::theme::SPACE_5))
+    }
+
+    fn item_section(
+        &mut self,
+        key: &'static str,
+        title: &'static str,
+        body: Div,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let open = self.section_open(key);
+        let mut section = div()
+            .flex()
+            .flex_col()
+            .gap(px(1.))
+            .w_full()
+            .pt(px(crate::theme::SPACE_2))
+            .border_t_1()
+            .border_color(crate::theme::tokens(cx).border_soft);
+        section = section.child(self.layer_section_header(key, title, None, cx));
+        if open {
+            section = section.child(body);
+        }
+        section
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn selectable_item_row(
+        &mut self,
+        item: CanvasItem,
+        id: Uuid,
+        kind: &'static str,
+        label: String,
+        icon_name: &'static str,
+        colour: Rgba,
+        picked: bool,
+        outer_text_size: Option<f32>,
+        outer_colour: Option<Rgba>,
+        tooltip: Option<SharedString>,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let t = crate::theme::tokens(cx);
+        let mut row = div()
+            .id(SharedString::from(format!("{kind}-{id}")))
+            .flex()
+            .items_center()
+            .gap(px(1.))
+            .h(px(crate::theme::CONTROL_MD))
+            .min_h(px(crate::theme::CONTROL_MD))
+            .rounded(px(crate::theme::RADIUS_SM));
+        if let Some(size) = outer_text_size {
+            row = row.text_size(px(size));
+        }
+        if let Some(colour) = outer_colour {
+            row = row.text_color(colour);
+        }
+        row = row.on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |s, e: &MouseDownEvent, window, cx| {
+                s.flush_properties(cx);
+                s.select_item(item, false);
+                s.open_layer_menu(e, window, cx);
+            }),
+        );
+        if picked {
+            row = row.bg(t.selected);
+        }
+        if let Some(overlay) = self.reveal_overlay(LayerReveal::Item(item)) {
+            row = row.relative().child(overlay);
+        }
+        let mut content = layer_row_content(SharedString::from(format!("{kind}-row-{id}")))
+            .when(picked, |d| d.bg(t.selected).border_color(t.accent))
+            .when(!picked, move |d| d.hover(move |d| d.bg(t.surface_muted)))
+            .child(icon(icon_name, 12., colour));
+        if let Some(tooltip) = tooltip {
+            content = content.tooltip(crate::ui::tip(tooltip));
+        }
+        content = content
+            .child(div().truncate().child(label))
+            .on_click(cx.listener(move |s, _, window, cx| {
+                s.flush_properties(cx);
+                s.select_item(item, false);
+                window.focus(&s.focus);
+                cx.notify();
+            }));
+        row.child(content)
+    }
+    fn layer_hit(&self, page: Uuid, size: Uuid, id: Uuid) -> Option<&Hit> {
+        self.hits
+            .iter()
+            .find(|h| h.page == page && h.size == size && h.element.id == id)
+    }
     fn commit_layer_name(
         &mut self,
         page: Uuid,
@@ -593,9 +892,7 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         let original = self
-            .hits
-            .iter()
-            .find(|h| h.page == page && h.size == size && h.element.id == id)
+            .layer_hit(page, size, id)
             .map(|h| h.element.name.clone().unwrap_or_default())
             .unwrap_or_default();
         let name = name.trim().to_owned();
@@ -615,29 +912,6 @@ impl AppView {
             cx,
         );
     }
-    /// The layer rows the keyboard can walk in the boundary the selection sits in, in the
-    /// order they are shown, as React's per-boundary tree does.
-    fn layer_rows(&self, cx: &App) -> Option<(Uuid, Uuid, Vec<LayerRow>)> {
-        let (page_id, size_id) = self.boundary?;
-        let project = self.session.project();
-        let page = project.page(page_id).ok()?;
-        let size = page.sizes.iter().find(|size| size.id == size_id)?;
-        let query = self.fields.value("layers-search", cx).trim().to_lowercase();
-        if query.is_empty() && !self.section_open(&format!("boundary:{size_id}")) {
-            return None;
-        }
-        let elements = desegnos_core::resolve_for_size(project, page, size.id);
-        let named = boundary_label(page, size).to_lowercase().contains(&query);
-        let keep = if !query.is_empty() && !named {
-            Some(matching_ids(&elements, &query))
-        } else {
-            None
-        };
-        let rows = flatten_layers(&elements, &self.collapsed_layers, keep.as_ref());
-        Some((page_id, size_id, rows))
-    }
-    /// Walks the focused boundary's rows with the arrows and collapses or expands with the
-    /// sideways arrows, as React's layer tree does.
     fn layers_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let modifiers = event.keystroke.modifiers;
         if modifiers.alt
@@ -647,36 +921,58 @@ impl AppView {
         {
             return;
         }
-        let Some((page, size, rows)) = self.layer_rows(cx) else {
-            return;
-        };
-        let current = self
-            .layers_cursor
-            .and_then(|id| rows.iter().position(|row| row.element.id == id));
-        let Some(index) = current else {
-            return;
-        };
-        let row = &rows[index];
-        let last = rows.len().saturating_sub(1);
         let key = normalized(event.keystroke.key.as_str());
+        if !matches!(key.as_str(), "down" | "up" | "home" | "end" | "left" | "right") {
+            return;
+        }
+        let Some((page_id, size_id)) = self.boundary else {
+            return;
+        };
+        let query = self.fields.value("layers-search", cx).trim().to_lowercase();
+        if query.is_empty() && !self.section_open(&format!("boundary:{size_id}")) {
+            return;
+        }
+        self.layer_search.prepare(&self.session, &query);
+        let boundary = (page_id, size_id);
+        if !self.layer_search.has_navigation(boundary, &self.collapsed_layers) {
+            let project = self.session.project();
+            let Some(page) = project.page(page_id).ok() else {
+                return;
+            };
+            let Some(size) = page.sizes.iter().find(|size| size.id == size_id) else {
+                return;
+            };
+            let filter = !query.is_empty() && !boundary_label(page, size).to_lowercase().contains(&query);
+            let (elements, keep) = self.layer_search.elements(project, page, size_id, filter);
+            let rows = flatten_layers(&elements, &self.collapsed_layers, keep.as_ref());
+            self.layer_search.remember_navigation(boundary, &self.collapsed_layers, &rows);
+        }
+        let Some(rows) = self.layer_search.navigation.as_ref().map(|navigation| &navigation.rows) else {
+            return;
+        };
+        let Some(index) = self.layers_cursor.and_then(|id| rows.iter().position(|row| row.id == id)) else {
+            return;
+        };
+        let row = rows[index];
+        let last = rows.len().saturating_sub(1);
         let next = match key.as_str() {
             "down" => (index + 1).min(last),
             "up" => index.saturating_sub(1),
             "home" => 0,
             "end" => last,
-            "right" if !row.element.children.is_empty() && !row.open => {
-                self.collapsed_layers.remove(&row.element.id);
+            "right" if row.has_children && !row.open => {
+                self.collapsed_layers.remove(&row.id);
                 index
             }
-            "left" if !row.element.children.is_empty() && row.open => {
-                self.collapsed_layers.insert(row.element.id);
+            "left" if row.has_children && row.open => {
+                self.collapsed_layers.insert(row.id);
                 index
             }
             _ => return,
         };
-        let id = rows[next].element.id;
+        let id = rows[next].id;
         self.layers_cursor = Some(id);
-        self.select_element(page, size, id, modifiers.shift, window, cx);
+        self.select_element(page_id, size_id, id, modifiers.shift, window, cx);
         cx.stop_propagation();
     }
     fn select_element(
@@ -701,8 +997,6 @@ impl AppView {
             self.additional.clear();
             self.selected_items.clear();
         }
-        // React focuses the layer row inside the tree, so its arrow keys come before the
-        // editor's shortcuts.
         self.boundary = Some((page, size));
         self.reference = None;
         self.pointer = None;
@@ -742,11 +1036,6 @@ impl AppView {
             x,
             y,
         };
-        let (moves, reference) = super::boundary_layout::place(project, Uuid::nil(), &size);
-        let name = next_boundary_name(project, prefix);
-        let path = new_page_path(project, &name);
-        // The canvas first-page action frames the page it creates; Layers keeps its unframed
-        // add semantics.
         if let Some(window) = window {
             self.camera = self.fit_camera(
                 window,
@@ -758,24 +1047,8 @@ impl AppView {
                 },
             );
         }
-        self.execute(
-            Command::CreateBoundary {
-                page: desegnos_core::Page {
-                    id: Uuid::new_v4(),
-                    name,
-                    path,
-                    included: true,
-                    output,
-                    sizes: vec![size],
-                    background: "#ffffff".into(),
-                    elements: vec![],
-                },
-                after_page_id: None,
-                moves,
-                reference,
-            },
-            cx,
-        );
+        let command = boundary_command(project, prefix, output, Uuid::new_v4(), size);
+        self.execute(command, cx);
     }
     pub(super) fn delete_boundary(&mut self, page: Uuid, size: Uuid, cx: &mut Context<Self>) {
         let Some(found) = self.session.project().page(page).ok().cloned() else {
@@ -789,7 +1062,7 @@ impl AppView {
         };
         self.execute(
             Command::DeleteItems {
-                elements: vec![],
+                elements: vec![].into(),
                 reference_ids: vec![],
                 pointer_ids: vec![],
                 request_ids: vec![],
@@ -937,7 +1210,6 @@ impl AppView {
                 .track_focus(&self.layers_focus)
                 .on_key_down(cx.listener(Self::layers_key)),
         );
-        tree = tree.child(self.request_section(&query, cx));
         tree = tree.child(self.reference_section(&query, cx));
         tree = tree.child(self.linked_section(&query, cx));
         tree = tree.child(self.pointer_section(&query, cx));
@@ -954,8 +1226,6 @@ impl AppView {
             .child(controls)
             .child(tree)
     }
-    /// The Layers tree row the current selection sits on: an element, the page boundary it
-    /// belongs to, or a request, reference or pointer.
     fn reveal_target(&self) -> Option<LayerReveal> {
         if let Some((_, id, _)) = self.selected {
             Some(LayerReveal::Element(id))
@@ -969,8 +1239,6 @@ impl AppView {
                 .map(LayerReveal::Item)
         }
     }
-    /// A measuring overlay for the row a selection made outside the panel must reveal: the
-    /// tree only knows where a row painted once the frame is laid out.
     fn reveal_overlay(&self, reveal: LayerReveal) -> Option<AnyElement> {
         if self.layers_reveal != Some(reveal) {
             return None;
@@ -988,8 +1256,6 @@ impl AppView {
             .into_any_element(),
         )
     }
-    /// Scrolls the Layers tree the least amount that brings the revealed row into view, as
-    /// the React editor does for a layer selected on the canvas.
     fn reveal_layers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.layers_reveal.is_none() {
             return;
@@ -1017,6 +1283,48 @@ impl AppView {
             });
         });
     }
+    fn update_text_style(
+        &mut self,
+        id: Uuid,
+        change: impl FnOnce(&mut desegnos_core::TextStyle),
+        cx: &mut Context<Self>,
+    ) {
+        let Some(mut style) = self
+            .session
+            .project()
+            .styles
+            .text
+            .iter()
+            .find(|style| style.id == id)
+            .cloned()
+        else {
+            return;
+        };
+        change(&mut style);
+        self.execute(Command::UpdateTextStyle { style }, cx);
+    }
+
+    fn update_colour_style(
+        &mut self,
+        id: Uuid,
+        change: impl FnOnce(&mut ColourStyle),
+        cx: &mut Context<Self>,
+    ) {
+        let Some(mut style) = self
+            .session
+            .project()
+            .styles
+            .colours
+            .iter()
+            .find(|style| style.id == id)
+            .cloned()
+        else {
+            return;
+        };
+        change(&mut style);
+        self.execute(Command::UpdateColourStyle { style }, cx);
+    }
+
     fn styles_section(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let open = self.section_open("styles");
         let styles = self.session.project().styles.clone();
@@ -1037,24 +1345,7 @@ impl AppView {
                     window,
                     cx,
                     move |s, name, cx| {
-                        s.execute(
-                            Command::UpdateColourStyle {
-                                style: ColourStyle {
-                                    id,
-                                    name: name.trim().to_owned(),
-                                    value: s
-                                        .session
-                                        .project()
-                                        .styles
-                                        .colours
-                                        .iter()
-                                        .find(|style| style.id == id)
-                                        .map(|style| style.value.clone())
-                                        .unwrap_or_default(),
-                                },
-                            },
-                            cx,
-                        );
+                        s.update_colour_style(id, |style| style.name = name.trim().to_owned(), cx);
                     },
                 ))
                 .child(
@@ -1071,22 +1362,9 @@ impl AppView {
                             false,
                             "colour-style",
                             move |s: &mut AppView, value: Option<String>, cx| {
-                                s.execute(
-                                    Command::UpdateColourStyle {
-                                        style: ColourStyle {
-                                            id,
-                                            name: s
-                                                .session
-                                                .project()
-                                                .styles
-                                                .colours
-                                                .iter()
-                                                .find(|style| style.id == id)
-                                                .map(|style| style.name.clone())
-                                                .unwrap_or_default(),
-                                            value: value.unwrap_or_default(),
-                                        },
-                                    },
+                                s.update_colour_style(
+                                    id,
+                                    |style| style.value = value.unwrap_or_default(),
                                     cx,
                                 );
                             },
@@ -1160,19 +1438,11 @@ impl AppView {
                             window,
                             cx,
                             move |s, name, cx| {
-                                let Some(mut style) = s
-                                    .session
-                                    .project()
-                                    .styles
-                                    .text
-                                    .iter()
-                                    .find(|style| style.id == id)
-                                    .cloned()
-                                else {
-                                    return;
-                                };
-                                style.name = name.trim().to_owned();
-                                s.execute(Command::UpdateTextStyle { style }, cx);
+                                s.update_text_style(
+                                    id,
+                                    |style| style.name = name.trim().to_owned(),
+                                    cx,
+                                );
                             },
                         )))
                         .child(self.row_toggle(
@@ -1193,19 +1463,7 @@ impl AppView {
                     window,
                     cx,
                     move |s, font, cx| {
-                        let Some(mut style) = s
-                            .session
-                            .project()
-                            .styles
-                            .text
-                            .iter()
-                            .find(|style| style.id == id)
-                            .cloned()
-                        else {
-                            return;
-                        };
-                        style.font_family = font;
-                        s.execute(Command::UpdateTextStyle { style }, cx);
+                        s.update_text_style(id, |style| style.font_family = font, cx);
                     },
                 ));
                 let mut grid = div()
@@ -1229,24 +1487,16 @@ impl AppView {
                             let Ok(value) = text.trim().parse::<f64>() else {
                                 return;
                             };
-                            let Some(mut style) = s
-                                .session
-                                .project()
-                                .styles
-                                .text
-                                .iter()
-                                .find(|style| style.id == id)
-                                .cloned()
-                            else {
-                                return;
-                            };
-                            match field {
-                                "size" => style.size = value,
-                                "weight" => style.weight = value as u16,
-                                "line-height" => style.line_height = value,
-                                _ => style.letter_spacing = value,
-                            }
-                            s.execute(Command::UpdateTextStyle { style }, cx);
+                            s.update_text_style(
+                                id,
+                                move |style| match field {
+                                    "size" => style.size = value,
+                                    "weight" => style.weight = value as u16,
+                                    "line-height" => style.line_height = value,
+                                    _ => style.letter_spacing = value,
+                                },
+                                cx,
+                            );
                         },
                         property_fields::FieldRule::number(None, None),
                         window,
@@ -1258,19 +1508,7 @@ impl AppView {
                 details = details.child(
                     crate::ui::check_row(format!("text-style-italic-{id}"), "Italic", italic, cx)
                         .on_click(cx.listener(move |s, _, _, cx| {
-                            let Some(mut style) = s
-                                .session
-                                .project()
-                                .styles
-                                .text
-                                .iter()
-                                .find(|style| style.id == id)
-                                .cloned()
-                            else {
-                                return;
-                            };
-                            style.italic = !italic;
-                            s.execute(Command::UpdateTextStyle { style }, cx);
+                            s.update_text_style(id, |style| style.italic = !italic, cx);
                         })),
                 );
                 body = body.child(details);
@@ -1288,6 +1526,18 @@ impl AppView {
             section = section.child(body);
         }
         section
+    }
+    fn jump_to_view(&mut self, id: Uuid) {
+        if let Some(view) = self
+            .session
+            .project()
+            .views
+            .iter()
+            .find(|view| view.id == id)
+            .cloned()
+        {
+            self.camera = [view.x + LEFT, view.y + TOP, view.zoom];
+        }
     }
     fn views_section(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let open = self.section_open("views");
@@ -1332,16 +1582,7 @@ impl AppView {
                         {
                             let name = input.read(cx).value().trim().to_owned();
                             if !name.is_empty() {
-                                s.execute(
-                                    Command::UpdateNamedView {
-                                        view_id: id,
-                                        name: Some(name),
-                                        x: None,
-                                        y: None,
-                                        zoom: None,
-                                    },
-                                    cx,
-                                );
+                                s.rename_saved_view(id, name, cx);
                             }
                             s.cache.remove("view-rename");
                             s.fields.reset(key);
@@ -1360,15 +1601,7 @@ impl AppView {
             } else {
                 row = row
                     .child(
-                        div()
-                            .id(SharedString::from(format!("view-jump-{id}")))
-                            .flex_1()
-                            .min_w(px(0.))
-                            .h(px(crate::theme::CONTROL_MD))
-                            .flex()
-                            .items_center()
-                            .gap(px(crate::theme::SPACE_3))
-                            .px(px(crate::theme::SPACE_3))
+                        layer_row_content(SharedString::from(format!("view-jump-{id}")))
                             .truncate()
                             .text_size(px(crate::theme::TEXT_XS))
                             .text_color(t.muted)
@@ -1384,16 +1617,7 @@ impl AppView {
                                     s.fields.reset("view-rename-input");
                                     s.cache.insert("view-rename".into(), json!(id));
                                 } else {
-                                    let view = s
-                                        .session
-                                        .project()
-                                        .views
-                                        .iter()
-                                        .find(|view| view.id == id)
-                                        .cloned();
-                                    if let Some(view) = view {
-                                        s.camera = [view.x + LEFT, view.y + TOP, view.zoom];
-                                    }
+                                    s.jump_to_view(id);
                                 }
                                 cx.notify();
                             })),
@@ -1406,20 +1630,10 @@ impl AppView {
                         cx,
                     )
                     .tooltip(crate::ui::tip("Delete view")))
-                    // React presses the row's jump button, which also opens the menu.
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |s, e: &MouseDownEvent, window, cx| {
-                            let view = s
-                                .session
-                                .project()
-                                .views
-                                .iter()
-                                .find(|view| view.id == id)
-                                .cloned();
-                            if let Some(view) = view {
-                                s.camera = [view.x + LEFT, view.y + TOP, view.zoom];
-                            }
+                            s.jump_to_view(id);
                             s.open_layer_menu(e, window, cx);
                         }),
                     );
@@ -1445,11 +1659,15 @@ impl AppView {
         }
         section
     }
+    fn select_layer_boundary(&mut self, page_id: Uuid, size_id: Uuid, cx: &mut Context<Self>) {
+        self.flush_properties(cx);
+        self.select_boundary(page_id, size_id);
+    }
     fn boundary_sections(&mut self, query: &str, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        self.layer_search.prepare(&self.session, query);
         let project = self.session.project().clone();
         let collapsed = self.collapsed_layers.clone();
-        let fixed = nested_layer_ids(&project);
-        let behaviour = behaviour_keys(&project);
+        let mut support = None;
         let mut boundaries = vec![];
         for page in &project.pages {
             for size in &page.sizes {
@@ -1477,27 +1695,28 @@ impl AppView {
                 continue;
             };
             let name = boundary_label(page, &size);
-            let elements = desegnos_core::resolve_for_size(&project, page, size.id);
-            let named = name.to_lowercase().contains(query);
-            let keep = if !query.is_empty() && !named {
-                Some(matching_ids(&elements, query))
+            let section_key = format!("boundary:{}", size.id);
+            let open = !query.is_empty() || self.section_open(&section_key);
+            let filter = !query.is_empty() && !name.to_lowercase().contains(query);
+            let (elements, keep) = if open {
+                self.layer_search.elements(&project, page, size.id, filter)
             } else {
-                None
+                (Vec::new(), None)
             };
             if let Some(keep) = &keep
                 && keep.is_empty()
             {
                 continue;
             }
-            let section_key = format!("boundary:{}", size.id);
-            let open = if query.is_empty() {
-                self.section_open(&section_key)
+            let rows = boundary_rows(&elements, &collapsed, keep.as_ref(), open);
+            if open && self.boundary == Some((page_id, size.id)) {
+                self.layer_search.remember_navigation((page_id, size.id), &collapsed, &rows);
+            }
+            let count = if open {
+                elements.len()
             } else {
-                true
+                page.elements.len()
             };
-            let rows = flatten_layers(&elements, &collapsed, keep.as_ref());
-            // React lights a boundary head whenever its page is focused and no layer on
-            // that page is selected, so every size of the focused page shows selected.
             let selected = self.boundary.is_some_and(|(focused, _)| focused == page_id)
                 && !self.selected.is_some_and(|(page, _, _)| page == page_id)
                 && !self.additional.iter().any(|&(page, _, _)| page == page_id);
@@ -1517,20 +1736,12 @@ impl AppView {
             } else {
                 head = head.hover(move |d| d.bg(theme.surface_muted));
             }
-            if elements.is_empty() {
+            if count == 0 {
                 head = head.child(div().w(px(20.)).flex_shrink_0());
             } else {
                 let key = format!("boundary:{}", size.id);
                 head = head.child(
-                    div()
-                        .id(SharedString::from(format!("boundary-fold-{}", size.id)))
-                        .w(px(20.))
-                        .h(px(crate::theme::CONTROL_SM))
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
+                    layer_fold_control(SharedString::from(format!("boundary-fold-{}", size.id)))
                         .hover(move |d| d.text_color(theme.text))
                         .child(if open {
                             icon("chevron-down", 12., theme.muted)
@@ -1543,15 +1754,7 @@ impl AppView {
                         })),
                 );
             }
-            let label = div()
-                .id(SharedString::from(format!("boundary-select-{}", size.id)))
-                .flex_1()
-                .min_w(px(0.))
-                .h(px(crate::theme::CONTROL_MD))
-                .flex()
-                .items_center()
-                .gap(px(crate::theme::SPACE_3))
-                .px(px(crate::theme::SPACE_3))
+            let label = layer_row_content(SharedString::from(format!("boundary-select-{}", size.id)))
                 .rounded(px(crate::theme::RADIUS_SM))
                 .border_1()
                 .border_color(rgba(0x00000000))
@@ -1569,13 +1772,7 @@ impl AppView {
                 .child(icon(boundary_icon(page.output), 13., theme.muted))
                 .child(div().truncate().child(name.clone()))
                 .on_click(cx.listener(move |s, _, w, cx| {
-                    s.flush_properties(cx);
-                    s.selected = None;
-                    s.additional.clear();
-                    s.selected_items.clear();
-                    s.reference = None;
-                    s.pointer = None;
-                    s.boundary = Some((page_id, size.id));
+                    s.select_layer_boundary(page_id, size.id, cx);
                     w.focus(&s.focus);
                     cx.notify();
                 }));
@@ -1587,7 +1784,6 @@ impl AppView {
                 cx,
             )
             .tooltip(crate::ui::tip("Delete boundary")));
-            let count = elements.len();
             head = head.on_drop(cx.listener(move |s, drag: &LayerDrag, _, cx| {
                 s.drop_layer(
                     drag,
@@ -1595,26 +1791,16 @@ impl AppView {
                     cx,
                 );
             }));
-            // React opens the menu from anywhere on the row, selecting it first.
             head = head.on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |s, e: &MouseDownEvent, window, cx| {
-                    s.flush_properties(cx);
-                    s.selected = None;
-                    s.additional.clear();
-                    s.selected_items.clear();
-                    s.reference = None;
-                    s.pointer = None;
-                    s.boundary = Some((page_id, size.id));
+                    s.select_layer_boundary(page_id, size.id, cx);
                     s.open_layer_menu(e, window, cx);
                 }),
             );
             if let Some(overlay) = self.reveal_overlay(LayerReveal::Boundary(size.id)) {
                 head = head.relative().child(overlay);
             }
-            // Each size renders its own copy of the same model elements. GPUI composes
-            // nested element identities from their parents, so this stable per-size id
-            // scopes the repeated row/control ids and keeps their hover state separate.
             let mut group = div()
                 .id(SharedString::from(format!("boundary-group-{}", size.id)))
                 .flex()
@@ -1627,12 +1813,14 @@ impl AppView {
             group = group.child(head);
             if open {
                 for row in &rows {
+                    let support = support
+                        .get_or_insert_with(|| LayerSupport::new(&project))
+                        .row(&project, page_id, row.element.id);
                     group = group.child(self.element_row(
                         page_id,
                         size.id,
                         row,
-                        &fixed,
-                        behaviour.contains(&(page_id, row.element.id)),
+                        support,
                         window,
                         cx,
                     ));
@@ -1642,9 +1830,6 @@ impl AppView {
         }
         groups
     }
-    /// React marks a layer row selected by element id alone: a layer picked in one size
-    /// lights the same row in every boundary that draws it, and a target made at all
-    /// sizes lights every row, so the size (and page) of the stored target do not matter.
     fn layer_picked(&self, id: Uuid) -> bool {
         self.selected.is_some_and(|(_, element, _)| element == id)
             || self.additional.iter().any(|&(_, element, _)| element == id)
@@ -1654,28 +1839,21 @@ impl AppView {
         &mut self,
         page: Uuid,
         size: Uuid,
-        row: &LayerRow,
-        fixed: &BTreeSet<Uuid>,
-        has_behaviour: bool,
+        row: &LayerRow<'_>,
+        support: LayerRowSupport<'_>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
         let id = row.element.id;
         let label = row.element.label();
         let linked = row.element.link.is_some();
-        let linked_name = desegnos_core::link_location(self.session.project(), id)
-            .filter(|at| at.path.is_empty())
-            .and_then(|at| {
-                self.session
-                    .project()
-                    .linked
-                    .get(&at.definition)
-                    .map(|definition| definition.name.clone())
-            });
-        // React titles the row with the linked group it comes from, then its rename gesture.
-        let movable = !fixed.contains(&id);
+        let LayerRowSupport {
+            movable,
+            linked_name,
+            has_behaviour,
+        } = support;
         let mut title = label.clone();
-        if let Some(name) = &linked_name {
+        if let Some(name) = linked_name {
             title = format!("{title} · linked as {name}");
         }
         if movable {
@@ -1746,7 +1924,6 @@ impl AppView {
                 cx.notify();
             }),
         );
-        // React opens the menu from anywhere on the row; renaming has no row button to press.
         line = line.on_mouse_down(
             MouseButton::Right,
             cx.listener(move |s, e: &MouseDownEvent, window, cx| {
@@ -1764,15 +1941,7 @@ impl AppView {
         if row.element.kind.holds_children() && !row.element.children.is_empty() {
             let collapsed = !row.open;
             line = line.child(
-                div()
-                    .id(SharedString::from(format!("layer-fold-{id}")))
-                    .w(px(20.))
-                    .h(px(crate::theme::CONTROL_SM))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
+                layer_fold_control(SharedString::from(format!("layer-fold-{id}")))
                     .hover(move |d| d.text_color(t.text))
                     .child(if collapsed {
                         icon("chevron-right", 12., t.muted)
@@ -1885,12 +2054,8 @@ impl AppView {
         }
         let locked = row.element.locked;
         let visible = row.element.visible;
-        // Hover groups are plain names, not scoped element ids, so include the size:
-        // the same model layer can be drawn by several linked boundary sizes at once.
         let group = SharedString::from(format!("layer-row-{size}-{id}"));
         line = line.group(group.clone());
-        // React reveals the row's controls on hover or while anything inside the row has
-        // focus; the focused row here is the tree's keyboard cursor.
         let focused = self.layers_cursor == Some(id) && self.layers_focus.is_focused(window);
         let locks = if locked || focused { 1. } else { 0. };
         let eyes = if !visible || focused { 1. } else { 0. };
@@ -1899,11 +2064,7 @@ impl AppView {
             if locked { "lock" } else { "unlock" }, 13.,
             locked,
             move |s, cx| {
-                let Some(hit) = s
-                    .hits
-                    .iter()
-                    .find(|h| h.page == page && h.size == size && h.element.id == id)
-                else {
+                let Some(hit) = s.layer_hit(page, size, id) else {
                     return;
                 };
                 let locked = !hit.element.locked;
@@ -1927,11 +2088,7 @@ impl AppView {
             if visible { "eye" } else { "eye-off" }, 13.,
             !visible,
             move |s, cx| {
-                let Some(hit) = s
-                    .hits
-                    .iter()
-                    .find(|h| h.page == page && h.size == size && h.element.id == id)
-                else {
+                let Some(hit) = s.layer_hit(page, size, id) else {
                     return;
                 };
                 let visible = !hit.element.visible;
@@ -1955,18 +2112,7 @@ impl AppView {
             "trash", 13.,
             false,
             move |s, cx| {
-                s.execute(
-                    Command::DeleteItems {
-                        elements: vec![(page, id)],
-                        reference_ids: vec![],
-                        pointer_ids: vec![],
-                        request_ids: vec![],
-                        page_ids: vec![],
-                        size_ids: vec![],
-                        linked_ids: vec![],
-                    },
-                    cx,
-                );
+                s.execute(layer_deletion(vec![(page, id)], vec![], vec![]), cx);
             },
             cx,
         ).tooltip(crate::ui::tip("Delete layer")).opacity(if focused { 1. } else { 0. }).group_hover(group, |d| d.opacity(1.)));
@@ -1982,7 +2128,7 @@ impl AppView {
             },
         };
         let can_contain = row.element.kind.holds_children();
-        let model = row.clone();
+        let (parent, index, child_count) = (row.parent, row.index, row.element.children.len());
         let mut row_box = div().pl(px((row.depth * 12) as f32)).w_full();
         if let Some(overlay) = self.reveal_overlay(LayerReveal::Element(id)) {
             row_box = row_box.relative().child(overlay);
@@ -1997,7 +2143,7 @@ impl AppView {
                     let offset = f32::from(e.event.position.y - e.bounds.top())
                         / f32::from(e.bounds.size.height).max(1.);
                     let at = drop_position(can_contain, offset);
-                    let (to_parent, to_index) = drop_target_at(&model, at);
+                    let (to_parent, to_index) = drop_target_at(id, parent, index, child_count, at);
                     let value = json!({
                         "page": page,
                         "size": size,
@@ -2025,239 +2171,47 @@ impl AppView {
         }
         row_box.child(line)
     }
-    fn request_section(&mut self, query: &str, cx: &mut Context<Self>) -> Div {
-        let open = self.section_open("requests");
-        let requests = self
-            .session
-            .project()
-            .requests
-            .iter()
-            .filter(|request| request_label(request).to_lowercase().contains(query))
-            .cloned()
-            .collect::<Vec<_>>();
-        if requests.is_empty() {
-            return div();
-        }
-        let mut body = div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .w_full()
-            .pl(px(crate::theme::SPACE_5));
-        for request in requests {
-            let id = request.id;
-            let picked = self.selected_items.contains(&CanvasItem::Request(id));
-            let label = request_label(&request);
-            let t = crate::theme::tokens(cx);
-            let mut row = div()
-                .id(SharedString::from(format!("request-{id}")))
-                .flex()
-                .items_center()
-                .gap(px(1.))
-                .h(px(crate::theme::CONTROL_MD))
-                .min_h(px(crate::theme::CONTROL_MD))
-                .rounded(px(crate::theme::RADIUS_SM))
-                .on_mouse_down(
-                    MouseButton::Right,
-                    cx.listener(move |s, e: &MouseDownEvent, window, cx| {
-                        s.flush_properties(cx);
-                        s.select_item(CanvasItem::Request(id), false);
-                        s.open_layer_menu(e, window, cx);
-                    }),
-                );
-            if picked {
-                row = row.bg(t.selected);
-            }
-            if let Some(overlay) = self.reveal_overlay(LayerReveal::Item(CanvasItem::Request(id))) {
-                row = row.relative().child(overlay);
-            }
-            body = body.child(
-                row.child(
-                    div()
-                        .id(SharedString::from(format!("request-row-{id}")))
-                        .flex_1()
-                        .min_w(px(0.))
-                        .h(px(crate::theme::CONTROL_MD))
-                        .flex()
-                        .items_center()
-                        .gap(px(crate::theme::SPACE_3))
-                        .px(px(crate::theme::SPACE_3))
-                        .text_size(px(crate::theme::TEXT_SM))
-                        .when(picked, |d| {
-                            d.bg(t.selected).border_color(t.accent)
-                        })
-                        .when(!picked, move |d| d.hover(move |d| d.bg(t.surface_muted)))
-                        .child(icon("text", 12., t.muted))
-                        .child(div().truncate().child(label))
-                        .on_click(cx.listener(move |s, _, w, cx| {
-                            s.flush_properties(cx);
-                            s.select_item(CanvasItem::Request(id), false);
-                            w.focus(&s.focus);
-                            cx.notify();
-                        })),
-                )
-                .child(self.row_toggle(
-                    format!("delete-request-{id}"),
-                    "trash", 13.,
-                    false,
-                    move |s, cx| {
-                        s.execute(
-                            Command::DeleteItems {
-                                elements: vec![],
-                                reference_ids: vec![],
-                                pointer_ids: vec![],
-                                request_ids: vec![id],
-                                page_ids: vec![],
-                                size_ids: vec![],
-                                linked_ids: vec![],
-                            },
-                            cx,
-                        );
-                    },
-                    cx,
-                )
-                .tooltip(crate::ui::tip("Delete request"))),
-            );
-        }
-        let mut section = div()
-            .flex()
-            .flex_col()
-            .gap(px(1.))
-            .w_full()
-            .pt(px(crate::theme::SPACE_2))
-            .border_t_1()
-            .border_color(crate::theme::tokens(cx).border_soft);
-        section = section.child(self.layer_section_header("requests", "Requests", None, cx));
-        if open {
-            section = section.child(body);
-        }
-        section
-    }
     fn reference_section(&mut self, query: &str, cx: &mut Context<Self>) -> Div {
-        let open = self.section_open("reference");
-        let mut items = self.session.project().reference.clone();
-        items.sort_by(|first, second| {
-            first
-                .rect
-                .y
-                .partial_cmp(&second.rect.y)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then(
-                    first
-                        .rect
-                        .x
-                        .partial_cmp(&second.rect.x)
-                        .unwrap_or(std::cmp::Ordering::Equal),
-                )
-        });
-        let items = items
-            .into_iter()
-            .filter(|item| reference_label(item).to_lowercase().contains(query))
-            .collect::<Vec<_>>();
-        if items.is_empty() {
+        let Some(items) = reference_rows(
+            &self.session.project().reference,
+            query,
+            self.section_open("reference"),
+        ) else {
             return div();
-        }
-        let mut body = div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .w_full()
-            .pl(px(crate::theme::SPACE_5));
-        for item in items {
-            let id = item.id;
-            let label = reference_label(&item);
-            let icon_name = reference_icon(&item);
+        };
+        let mut body = Self::item_section_body();
+        for (id, label, icon_name) in items {
             let picked = self.reference == Some(id)
                 || self.selected_items.contains(&CanvasItem::Reference(id));
-            let t = crate::theme::tokens(cx);
-            let mut row = div()
-                .id(SharedString::from(format!("reference-{id}")))
-                .flex()
-                .items_center()
-                .gap(px(1.))
-                .h(px(crate::theme::CONTROL_MD))
-                .min_h(px(crate::theme::CONTROL_MD))
-                .rounded(px(crate::theme::RADIUS_SM))
-                .text_size(px(crate::theme::TEXT_SM))
-                .on_mouse_down(
-                    MouseButton::Right,
-                    cx.listener(move |s, e: &MouseDownEvent, window, cx| {
-                        s.flush_properties(cx);
-                        s.select_item(CanvasItem::Reference(id), false);
-                        s.open_layer_menu(e, window, cx);
-                    }),
-                );
-            if picked {
-                row = row.bg(t.selected);
-            }
-            if let Some(overlay) =
-                self.reveal_overlay(LayerReveal::Item(CanvasItem::Reference(id)))
-            {
-                row = row.relative().child(overlay);
-            }
+            let row = self.selectable_item_row(
+                CanvasItem::Reference(id),
+                id,
+                "reference",
+                label,
+                icon_name,
+                crate::theme::tokens(cx).muted,
+                picked,
+                Some(crate::theme::TEXT_SM),
+                None,
+                None,
+                cx,
+            );
             body = body.child(
-                row.child(
-                    div()
-                        .id(SharedString::from(format!("reference-row-{id}")))
-                        .flex_1()
-                        .min_w(px(0.))
-                        .h(px(crate::theme::CONTROL_MD))
-                        .flex()
-                        .items_center()
-                        .gap(px(crate::theme::SPACE_3))
-                        .px(px(crate::theme::SPACE_3))
-                        .when(picked, |d| {
-                            d.bg(t.selected).border_color(t.accent)
-                        })
-                        .when(!picked, move |d| d.hover(move |d| d.bg(t.surface_muted)))
-                        .child(icon(icon_name, 12., t.muted))
-                        .child(div().truncate().child(label))
-                        .on_click(cx.listener(move |s, _, w, cx| {
-                            s.flush_properties(cx);
-                            s.select_item(CanvasItem::Reference(id), false);
-                            w.focus(&s.focus);
-                            cx.notify();
-                        })),
-                )
-                .child(self.row_toggle(
+                row.child(self.row_toggle(
                     format!("delete-reference-{id}"),
                     "trash", 13.,
                     false,
                     move |s, cx| {
-                        s.execute(
-                            Command::DeleteItems {
-                                elements: vec![],
-                                reference_ids: vec![id],
-                                pointer_ids: vec![],
-                                request_ids: vec![],
-                                page_ids: vec![],
-                                size_ids: vec![],
-                                linked_ids: vec![],
-                            },
-                            cx,
-                        );
+                        s.execute(layer_deletion(vec![], vec![id], vec![]), cx);
                     },
                     cx,
-                )
-                .tooltip(crate::ui::tip("Delete reference item"))),
+                ))
+                .tooltip(crate::ui::tip("Delete reference item")),
             );
         }
-        let mut section = div()
-            .flex()
-            .flex_col()
-            .gap(px(1.))
-            .w_full()
-            .pt(px(crate::theme::SPACE_2))
-            .border_t_1()
-            .border_color(crate::theme::tokens(cx).border_soft);
-        section = section.child(self.layer_section_header("reference", "Reference", None, cx));
-        if open {
-            section = section.child(body);
-        }
-        section
+        self.item_section("reference", "Reference", body, cx)
     }
     fn linked_section(&mut self, query: &str, cx: &mut Context<Self>) -> Div {
-        let open = self.section_open("linked");
         let mut linked = self
             .session
             .project()
@@ -2273,12 +2227,7 @@ impl AppView {
         if linked.is_empty() {
             return div();
         }
-        let mut body = div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .w_full()
-            .pl(px(crate::theme::SPACE_5));
+        let mut body = Self::item_section_body();
         for definition in linked {
             let id = definition.id;
             let name = definition.name.clone();
@@ -2301,15 +2250,7 @@ impl AppView {
                         }),
                     )
                     .child(
-                        div()
-                            .id(SharedString::from(format!("linked-row-{id}")))
-                            .flex_1()
-                            .min_w(px(0.))
-                            .h(px(crate::theme::CONTROL_MD))
-                            .flex()
-                            .items_center()
-                            .gap(px(crate::theme::SPACE_3))
-                            .px(px(crate::theme::SPACE_3))
+                        layer_row_content(SharedString::from(format!("linked-row-{id}")))
                             .cursor_pointer()
                             .tooltip(crate::ui::tip(format!("Linked element {name}")))
                             .child(icon("linked-copies", 12., t.muted))
@@ -2331,22 +2272,9 @@ impl AppView {
                     .tooltip(crate::ui::tip("Delete linked element"))),
             );
         }
-        let mut section = div()
-            .flex()
-            .flex_col()
-            .gap(px(1.))
-            .w_full()
-            .pt(px(crate::theme::SPACE_2))
-            .border_t_1()
-            .border_color(crate::theme::tokens(cx).border_soft);
-        section = section.child(self.layer_section_header("linked", "Linked", None, cx));
-        if open {
-            section = section.child(body);
-        }
-        section
+        self.item_section("linked", "Linked", body, cx)
     }
     fn pointer_section(&mut self, query: &str, cx: &mut Context<Self>) -> Div {
-        let open = self.section_open("pointers");
         let pointers = self
             .session
             .project()
@@ -2364,76 +2292,34 @@ impl AppView {
         if pointers.is_empty() {
             return div();
         }
-        let mut body = div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .w_full()
-            .pl(px(crate::theme::SPACE_5));
+        let mut body = Self::item_section_body();
         for (id, label, broken) in pointers {
             let picked = self.pointer == Some(id)
                 || self.selected_items.contains(&CanvasItem::Pointer(id));
             let t = crate::theme::tokens(cx);
             let colour = if broken { t.warning } else { t.muted };
-            let mut row = div()
-                .id(SharedString::from(format!("pointer-{id}")))
-                .flex()
-                .items_center()
-                .gap(px(1.))
-                .h(px(crate::theme::CONTROL_MD))
-                .min_h(px(crate::theme::CONTROL_MD))
-                .rounded(px(crate::theme::RADIUS_SM))
-                .text_size(px(crate::theme::TEXT_XS))
-                .text_color(colour)
-                .on_mouse_down(
-                    MouseButton::Right,
-                    cx.listener(move |s, e: &MouseDownEvent, window, cx| {
-                        s.flush_properties(cx);
-                        s.select_item(CanvasItem::Pointer(id), false);
-                        s.open_layer_menu(e, window, cx);
-                    }),
-                );
-            if picked {
-                row = row.bg(t.selected);
-            }
-            if let Some(overlay) =
-                self.reveal_overlay(LayerReveal::Item(CanvasItem::Pointer(id)))
-            {
-                row = row.relative().child(overlay);
-            }
+            let row = self.selectable_item_row(
+                CanvasItem::Pointer(id),
+                id,
+                "pointer",
+                label.clone(),
+                "arrow-right",
+                colour,
+                picked,
+                Some(crate::theme::TEXT_XS),
+                Some(colour),
+                Some(label.into()),
+                cx,
+            );
             body = body.child(
-                row.child(
-                    div()
-                        .id(SharedString::from(format!("pointer-row-{id}")))
-                        .flex_1()
-                        .min_w(px(0.))
-                        .h(px(crate::theme::CONTROL_MD))
-                        .flex()
-                        .items_center()
-                        .gap(px(crate::theme::SPACE_3))
-                        .px(px(crate::theme::SPACE_3))
-                        .when(picked, |d| {
-                            d.bg(t.selected).border_color(t.accent)
-                        })
-                        .when(!picked, move |d| d.hover(move |d| d.bg(t.surface_muted)))
-                        .child(icon("arrow-right", 12., colour))
-                        .tooltip(crate::ui::tip(label.clone()))
-                        .child(div().truncate().child(label))
-                        .on_click(cx.listener(move |s, _, w, cx| {
-                            s.flush_properties(cx);
-                            s.select_item(CanvasItem::Pointer(id), false);
-                            w.focus(&s.focus);
-                            cx.notify();
-                        })),
-                )
-                .child(self.row_toggle(
+                row.child(self.row_toggle(
                     format!("delete-pointer-{id}"),
                     "trash", 13.,
                     false,
                     move |s, cx| {
                         s.execute(
                             Command::DeleteItems {
-                                elements: vec![],
+                                elements: vec![].into(),
                                 reference_ids: vec![],
                                 pointer_ids: vec![id],
                                 request_ids: vec![],
@@ -2445,23 +2331,11 @@ impl AppView {
                         );
                     },
                     cx,
-                )
-                .tooltip(crate::ui::tip("Delete pointer"))),
+                ))
+                .tooltip(crate::ui::tip("Delete pointer")),
             );
         }
-        let mut section = div()
-            .flex()
-            .flex_col()
-            .gap(px(1.))
-            .w_full()
-            .pt(px(crate::theme::SPACE_2))
-            .border_t_1()
-            .border_color(crate::theme::tokens(cx).border_soft);
-        section = section.child(self.layer_section_header("pointers", "Pointers", None, cx));
-        if open {
-            section = section.child(body);
-        }
-        section
+        self.item_section("pointers", "Pointers", body, cx)
     }
     fn pointer_label(&self, pointer: &desegnos_core::Pointer) -> String {
         let comment = pointer
@@ -2482,8 +2356,6 @@ impl AppView {
     pub(super) fn endpoint_name(&self, endpoint: &impl Endpoint) -> String {
         endpoint.name(self)
     }
-    /// Opens the layers context menu where the pointer pressed, focusing its first entry as
-    /// React's menu does.
     fn open_layer_menu(
         &mut self,
         e: &MouseDownEvent,
@@ -2515,52 +2387,41 @@ impl AppView {
             window.focus(&handle);
         }
     }
-    /// Walks the layer menu's enabled entries and runs the focused one, as React's menu does.
     fn layer_menu_key(
         &mut self,
         event: &KeyDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let enabled = LAYER_MENU_ACTIONS
-            .iter()
-            .enumerate()
-            .filter(|(_, action)| self.menu_action_enabled(action))
-            .map(|(index, _)| index)
-            .collect::<Vec<_>>();
-        if enabled.is_empty() {
-            return;
-        }
         let cursor = self
             .cache
             .get("layer-menu")
             .and_then(|menu| menu["cursor"].as_u64())
             .unwrap_or_default() as usize;
-        let current = enabled
-            .iter()
-            .position(|&index| index == cursor)
-            .unwrap_or_default();
+        let Some((enabled, current)) = Self::menu_enabled(
+            LAYER_MENU_ACTIONS.len(),
+            |index| self.menu_action_enabled(&LAYER_MENU_ACTIONS[index]),
+            |index| index == cursor,
+        ) else {
+            return;
+        };
         let key = normalized(event.keystroke.key.as_str());
-        let next = match key.as_str() {
-            "escape" => {
-                self.close_layer_menu(window);
-                cx.stop_propagation();
-                cx.notify();
-                return;
-            }
-            "enter" => {
-                let action = LAYER_MENU_ACTIONS[enabled[current]].to_owned();
-                self.close_layer_menu(window);
-                self.perform(&action, "", window, cx);
-                cx.stop_propagation();
-                cx.notify();
-                return;
-            }
-            "down" => (current + 1) % enabled.len(),
-            "up" => (current + enabled.len() - 1) % enabled.len(),
-            "home" => 0,
-            "end" => enabled.len() - 1,
-            _ => return,
+        if key == "escape" {
+            self.close_layer_menu(window);
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        if key == "enter" {
+            let action = LAYER_MENU_ACTIONS[enabled[current]].to_owned();
+            self.close_layer_menu(window);
+            self.perform(&action, "", window, cx);
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        let Some(next) = Self::menu_move(enabled.len(), Some(current), &key) else {
+            return;
         };
         let cursor = enabled[next];
         if let Some(menu) = self.cache.get_mut("layer-menu") {
@@ -2569,7 +2430,6 @@ impl AppView {
         cx.stop_propagation();
         cx.notify();
     }
-    /// The layers context menu, at the pointer, over the whole window so it never clips.
     pub(super) fn render_layer_menu(&self, window: &Window, cx: &Context<Self>) -> Div {
         let Some(menu) = self.cache.get("layer-menu") else {
             return div();
@@ -2884,12 +2744,12 @@ impl Endpoint for PointerTarget {
 #[cfg(test)]
 mod tests {
     use super::{
-        DropAt, LayerRow, drop_position, drop_target_at, first_run_blank, flatten_layers,
-        matching_ids, resolve_drop, suggested_page_path,
+        DropAt, LayerRow, LayerSearch, boundary_rows, drop_position, drop_target_at, first_run_blank,
+        flatten_layers, matching_ids, resolve_drop, suggested_page_path,
     };
     use desegnos_core::{
-        Appearance, CanvasTemplate, Element, ElementKind, PendingRequest, Project, Rect,
-        ReferenceItem, ReferenceKind, empty_element,
+        Appearance, CanvasTemplate, Command, Element, ElementKind, ElementPatch, PendingRequest,
+        Project, Rect, ReferenceItem, ReferenceKind, Session, Viewport, empty_element,
     };
     use std::collections::BTreeSet;
     use uuid::Uuid;
@@ -2921,24 +2781,29 @@ mod tests {
 
     #[test]
     fn drop_targets_use_model_indices_while_rows_show_reversed() {
-        let group = element(Uuid::new_v4(), vec![]);
-        let row = LayerRow {
-            element: group.clone(),
-            parent: None,
-            index: 2,
-            depth: 0,
-            open: true,
+        let parent = element(
+            Uuid::new_v4(),
+            vec![element(Uuid::new_v4(), vec![]), element(Uuid::new_v4(), vec![])],
+        );
+        let roots = [element(Uuid::new_v4(), vec![]), parent];
+        let rows = flatten_layers(&roots, &BTreeSet::new(), None);
+        let [top, child_top, child_bottom, bottom] = rows.as_slice() else {
+            panic!("Expected reverse z-order including both children");
         };
-        assert_eq!(drop_target_at(&row, DropAt::Before), (None, 3));
-        assert_eq!(drop_target_at(&row, DropAt::After), (None, 2));
-        let nested = LayerRow {
-            element: element(group.id, vec![element(Uuid::new_v4(), vec![])]),
-            parent: None,
-            index: 1,
-            depth: 0,
-            open: true,
+        assert!(std::ptr::eq(top.element, &roots[1]));
+        assert!(std::ptr::eq(child_top.element, &roots[1].children[1]));
+        assert!(std::ptr::eq(child_bottom.element, &roots[1].children[0]));
+        assert!(std::ptr::eq(bottom.element, &roots[0]));
+        assert_eq!(top.depth, 0);
+        assert_eq!(child_top.depth, 1);
+        let target = |row: &LayerRow<'_>, position| {
+            drop_target_at(row.element.id, row.parent, row.index, row.element.children.len(), position)
         };
-        assert_eq!(drop_target_at(&nested, DropAt::Into), (Some(nested.element.id), 1));
+        assert_eq!(target(top, DropAt::Before), (None, 2));
+        assert_eq!(target(top, DropAt::After), (None, 1));
+        assert_eq!(target(top, DropAt::Into), (Some(top.element.id), 2));
+        assert_eq!(target(child_top, DropAt::Before), (Some(top.element.id), 2));
+        assert_eq!(target(child_bottom, DropAt::After), (Some(top.element.id), 0));
     }
 
     #[test]
@@ -2980,6 +2845,164 @@ mod tests {
     }
 
     #[test]
+    fn support_matches_link_lookup_even_when_nested_id_shadows_a_later_root() {
+        use super::LayerSupport;
+        use desegnos_core::{LinkedDefinition, link_location, nested_element_id, resolve_for_size};
+
+        let mut project = Project::new(
+            "Support".into(), Viewport { width: 800, height: 600 }, Appearance::Light,
+        ).unwrap();
+        let id = Uuid::new_v4();
+        let definition = Uuid::new_v4();
+        let shadow = nested_element_id(id, &[0]);
+        let deep = nested_element_id(id, &[0, 0]);
+        let name = "Définition";
+        project.linked.insert(definition, LinkedDefinition {
+            id: definition,
+            name: name.into(),
+            master: element(Uuid::new_v4(), vec![
+                element(Uuid::new_v4(), vec![element(Uuid::new_v4(), vec![])]),
+            ]),
+        });
+        let mut instance = element(id, vec![]);
+        instance.link = Some(definition);
+        project.pages[0].elements = vec![instance.clone()].into();
+        let mut later = project.pages[0].clone();
+        later.id = Uuid::new_v4();
+        let mut shadowing = element(shadow, vec![]);
+        shadowing.link = Some(definition);
+        later.elements = vec![shadowing].into();
+        project.pages.push(later);
+
+        for expected in [None, Some(name)] {
+            let support = LayerSupport::new(&project);
+            for page in &project.pages {
+                let rows = resolve_for_size(&project, page, page.base_size_id());
+                for row in flatten_layers(&rows, &BTreeSet::new(), None) {
+                    let id = row.element.id;
+                    let oracle = link_location(&project, id)
+                        .filter(|location| location.path.is_empty())
+                        .and_then(|location| project.linked.get(&location.definition))
+                        .map(|definition| definition.name.as_str());
+                    let row = support.row(&project, page.id, id);
+                    assert_eq!(row.linked_name, oracle);
+                    assert!(!row.has_behaviour);
+                }
+            }
+            let page = project.pages.iter().find(|page| page.elements[0].id == id).unwrap().id;
+            assert!(support.row(&project, page, id).movable);
+            assert!(!support.row(&project, page, shadow).movable);
+            assert!(!support.row(&project, page, deep).movable);
+            assert_eq!(support.row(&project, page, shadow).linked_name, expected);
+            project.pages.reverse();
+        }
+    }
+
+    #[test]
+    fn support_uses_current_snapshot_after_pointer_removal_undo_and_preview() {
+        use super::LayerSupport;
+        use desegnos_core::{Pointer, PointerKind, PointerSource, PointerTarget};
+
+        let mut project = Project::new(
+            "Support".into(), Viewport { width: 800, height: 600 }, Appearance::Light,
+        ).unwrap();
+        let page = project.pages[0].id;
+        let id = Uuid::new_v4();
+        let pointer_id = Uuid::new_v4();
+        project.pages[0].elements = vec![element(id, vec![])].into();
+        let mut session = Session::adopt(project).unwrap();
+        let has = |project: &Project| {
+            let support = LayerSupport::new(project);
+            assert!(!support.row(project, Uuid::nil(), id).has_behaviour);
+            assert!(support.row(project, page, id).movable);
+            support.row(project, page, id).has_behaviour
+        };
+        assert!(!has(session.project()));
+        session.execute(session.project().revision, Command::AddPointer {
+            pointer: Pointer {
+                id: pointer_id,
+                from: PointerSource::Element { page_id: page, element_id: id, size_id: None },
+                to: PointerTarget::Element { page_id: page, element_id: id, size_id: None },
+                kind: PointerKind::Change,
+                comment: "Changes on hover".into(),
+                wiring: None,
+                play: None,
+                play_comment: String::new(),
+            },
+        }).unwrap();
+        assert!(has(session.project()));
+        let mut preview = session.project().clone();
+        preview.pointers.clear();
+        assert_eq!(preview.revision, session.project().revision);
+        assert!(!has(&preview));
+        assert!(has(session.project()));
+        session.execute(session.project().revision, Command::RemovePointers {
+            ids: vec![pointer_id],
+        }).unwrap();
+        assert!(!has(session.project()));
+        session.undo().unwrap();
+        assert!(has(session.project()));
+        session.redo().unwrap();
+        assert!(!has(session.project()));
+    }
+
+    #[test]
+    fn collapsed_boundary_root_count_matches_responsive_linked_resolution() {
+        use desegnos_core::{ElementOverride, LinkedDefinition, Viewport, resolve_for_size};
+
+        let mut project = Project::new(
+            "Layers".into(),
+            Viewport { width: 800, height: 600 },
+            Appearance::Light,
+        ).unwrap();
+        let base = project.pages[0].base_size_id();
+        let mut alternate = project.pages[0].sizes[0].clone();
+        alternate.id = Uuid::new_v4();
+        alternate.width = 360;
+        let narrow = alternate.id;
+        project.pages[0].sizes.push(alternate);
+        let definition = Uuid::new_v4();
+        let master = element(Uuid::new_v4(), vec![element(Uuid::new_v4(), vec![])]);
+        project.linked.insert(definition, LinkedDefinition {
+            id: definition,
+            name: "Linked group".into(),
+            master,
+        });
+        let mut instance = element(Uuid::new_v4(), vec![]);
+        instance.link = Some(definition);
+        instance.overrides.insert(narrow, ElementOverride {
+            hidden: true,
+            ..ElementOverride::default()
+        });
+        project.pages[0].elements = vec![instance, element(Uuid::new_v4(), vec![])].into();
+        let page = &project.pages[0];
+        for size in [base, narrow] {
+            let resolved = resolve_for_size(&project, page, size);
+            assert_eq!(page.elements.len(), resolved.len());
+            assert_eq!(resolved[0].visible, size == base);
+            assert_eq!(resolved[0].children.len(), 1);
+        }
+    }
+
+    #[test]
+    fn collapsed_boundaries_skip_flattening_but_keep_search_rows() {
+        let child = element(Uuid::new_v4(), vec![]);
+        let parent = element(Uuid::new_v4(), vec![child.clone()]);
+        let elements = std::slice::from_ref(&parent);
+        assert!(boundary_rows(elements, &BTreeSet::new(), None, false).is_empty());
+        assert_eq!(boundary_rows(elements, &BTreeSet::new(), None, true).len(), 2);
+
+        let keep = matching_ids(elements, "row");
+        let collapsed = BTreeSet::from([parent.id]);
+        let rows = boundary_rows(elements, &collapsed, Some(&keep), true);
+        assert_eq!(
+            rows.iter().map(|row| row.element.id).collect::<Vec<_>>(),
+            vec![parent.id, child.id]
+        );
+        assert_eq!(elements.len(), 1);
+    }
+
+    #[test]
     fn searching_keeps_matches_their_parents_and_children() {
         let child = element(Uuid::new_v4(), vec![]);
         let parent = element(Uuid::new_v4(), vec![child.clone()]);
@@ -2987,6 +3010,75 @@ mod tests {
         assert!(keep.contains(&parent.id) && keep.contains(&child.id));
         let keep = matching_ids(std::slice::from_ref(&parent), "nothing");
         assert!(keep.is_empty());
+    }
+
+    fn search_in_session(search: &mut LayerSearch, session: &Session, query: &str) -> BTreeSet<Uuid> {
+        search.prepare(session, query);
+        let project = session.project();
+        let page = &project.pages[0];
+        search.elements(project, page, page.base_size_id(), !query.is_empty()).1.unwrap()
+    }
+
+    #[test]
+    fn layer_search_invalidates_on_edit_and_same_revision_workspace_replacement() {
+        let mut project = Project::new(
+            "Search".into(), Viewport { width: 800, height: 600 }, Appearance::Light,
+        ).unwrap();
+        let page_id = project.pages[0].id;
+        let mut original = element(Uuid::new_v4(), vec![]);
+        original.name = Some("München".into());
+        project.pages[0].elements = vec![original.clone()].into();
+        let mut session = Session::adopt(project).unwrap();
+        let mut search = LayerSearch::default();
+        assert_eq!(search_in_session(&mut search, &session, "münchen"), BTreeSet::from([original.id]));
+        assert!(search.misses.is_empty());
+        assert!(search_in_session(&mut search, &session, "new layer").is_empty());
+        assert_eq!(search.misses.len(), 1);
+        assert!(search_in_session(&mut search, &session, "brand new layer").is_empty());
+        assert_eq!(search.misses.len(), 1);
+        assert_eq!(search_in_session(&mut search, &session, "münchen"), BTreeSet::from([original.id]));
+        assert!(search.misses.is_empty());
+
+        session.execute(
+            session.project().revision,
+            Command::UpdateElements {
+                page_id,
+                patches: vec![ElementPatch { id: original.id, name: Some(Some("Tōkyō".into())), ..Default::default() }],
+            },
+        ).unwrap();
+        assert!(search_in_session(&mut search, &session, "münchen").is_empty());
+        assert_eq!(search_in_session(&mut search, &session, "tōkyō"), BTreeSet::from([original.id]));
+        assert!(search_in_session(&mut search, &session, "new layer").is_empty());
+
+        let mut added = element(Uuid::new_v4(), vec![]);
+        added.name = Some("New layer".into());
+        session.execute(session.project().revision, Command::InsertElements {
+            page_id,
+            parent_id: None,
+            index: 1,
+            elements: vec![added.clone()],
+            picture_data_uri: None,
+            size_id: None,
+        }).unwrap();
+        assert_eq!(search_in_session(&mut search, &session, "new layer"), BTreeSet::from([added.id]));
+        session.undo().unwrap();
+        assert!(search_in_session(&mut search, &session, "new layer").is_empty());
+        session.redo().unwrap();
+        assert_eq!(search_in_session(&mut search, &session, "new layer"), BTreeSet::from([added.id]));
+        assert!(search_in_session(&mut search, &session, "ellipse").is_empty());
+
+        let mut replaced = session.project().clone();
+        original.kind = ElementKind::Ellipse;
+        original.name = None;
+        replaced.pages[0].elements = vec![original.clone()].into();
+        let replacement = Session::adopt(replaced).unwrap();
+        assert_eq!(replacement.project().id, session.project().id);
+        assert_eq!(replacement.project().revision, session.project().revision);
+        assert_eq!(search_in_session(&mut search, &replacement, "ellipse"), BTreeSet::from([original.id]));
+        assert!(search_in_session(&mut search, &replacement, "tōkyō").is_empty());
+        assert!(search_in_session(&mut search, &replacement, "new layer").is_empty());
+        search.prepare(&replacement, "");
+        assert!(search.misses.is_empty());
     }
 
     #[test]
@@ -3037,4 +3129,119 @@ mod tests {
         assert_eq!(suggested_page_path("Assets", &[]), "/assets-page");
         assert_eq!(suggested_page_path("  ", &[]), "/page");
     }
+    #[test]
+    fn navigation_reuses_exact_rows_only_in_their_boundary_and_search_scope() {
+        let mut project = Project::new(
+            "Navigation".into(), Viewport { width: 800, height: 600 }, Appearance::Light,
+        ).unwrap();
+        let page_id = project.pages[0].id;
+        let size_id = project.pages[0].base_size_id();
+        let boundary = (page_id, size_id);
+        let mut child = element(Uuid::new_v4(), vec![]);
+        child.name = Some("Nested target".into());
+        let parent = element(Uuid::new_v4(), vec![child.clone()]);
+        let bottom = element(Uuid::new_v4(), vec![]);
+        project.pages[0].elements = vec![bottom.clone(), parent.clone()].into();
+        let mut session = Session::adopt(project).unwrap();
+        let mut state = LayerSearch::default();
+        let mut collapsed = BTreeSet::new();
+
+        let project = session.project();
+        let page = &project.pages[0];
+        state.prepare(&session, "");
+        let (elements, _) = state.elements(project, page, size_id, false);
+        let rows = flatten_layers(&elements, &collapsed, None);
+        state.remember_navigation(boundary, &collapsed, &rows);
+        let navigation = state.navigation.as_ref().unwrap();
+        let ids = |state: &LayerSearch| {
+            state.navigation.as_ref().unwrap().rows.iter().map(|row| row.id).collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&state), vec![parent.id, child.id, bottom.id]);
+        assert!(navigation.rows[0].has_children && navigation.rows[0].open);
+        let first = navigation.rows.as_ptr();
+        state.prepare(&session, "");
+        state.remember_navigation(boundary, &collapsed, &rows);
+        assert_eq!(state.navigation.as_ref().unwrap().rows.as_ptr(), first);
+        assert!(!state.has_navigation((page_id, Uuid::new_v4()), &collapsed));
+        assert!(!state.has_navigation((Uuid::new_v4(), size_id), &collapsed));
+
+        collapsed.insert(parent.id);
+        assert!(!state.has_navigation(boundary, &collapsed));
+        let rows = flatten_layers(&elements, &collapsed, None);
+        state.remember_navigation(boundary, &collapsed, &rows);
+        assert_eq!(ids(&state), vec![parent.id, bottom.id]);
+        assert!(!state.navigation.as_ref().unwrap().rows[0].open);
+
+        state.prepare(&session, "target");
+        assert!(!state.has_navigation(boundary, &collapsed));
+        let (elements, keep) = state.elements(project, page, size_id, true);
+        let rows = flatten_layers(&elements, &collapsed, keep.as_ref());
+        state.remember_navigation(boundary, &collapsed, &rows);
+        assert_eq!(ids(&state), vec![parent.id, child.id]);
+        assert!(state.navigation.as_ref().unwrap().rows[0].open);
+
+        session.execute(session.project().revision, Command::UpdateElements {
+            page_id,
+            patches: vec![ElementPatch {
+                id: child.id, name: Some(Some("Renamed".into())), ..Default::default()
+            }],
+        }).unwrap();
+        state.prepare(&session, "target");
+        assert!(!state.has_navigation(boundary, &collapsed));
+
+        let project = session.project();
+        let page = &project.pages[0];
+        let (elements, keep) = state.elements(project, page, size_id, true);
+        let rows = flatten_layers(&elements, &collapsed, keep.as_ref());
+        state.remember_navigation(boundary, &collapsed, &rows);
+        assert!(ids(&state).is_empty());
+        let replacement = Session::adopt(project.clone()).unwrap();
+        state.prepare(&replacement, "target");
+        assert!(!state.has_navigation(boundary, &collapsed));
+        session.undo().unwrap();
+        state.prepare(&session, "target");
+        assert!(!state.has_navigation(boundary, &collapsed));
+        let project = session.project();
+        let (elements, keep) = state.elements(project, &project.pages[0], size_id, true);
+        let rows = flatten_layers(&elements, &collapsed, keep.as_ref());
+        assert_eq!(rows.iter().map(|row| row.element.id).collect::<Vec<_>>(), [parent.id, child.id]);
+    }
+
+    #[test]
+    fn reference_rows_preserve_coordinates_ties_labels_and_updates() {
+        let item = |x, y, kind| ReferenceItem {
+            id: Uuid::new_v4(),
+            rect: Rect { x, y, width: 20., height: 20. },
+            kind,
+        };
+        let mut named = element(Uuid::new_v4(), vec![]);
+        named.name = Some("  Other box  ".into());
+        let mut items = vec![
+            item(1., 5., ReferenceKind::Note { text: " Note one\nsecond line ".into() }),
+            item(9., 0., ReferenceKind::Link { url: " https://example.test ".into(), title: " ".into() }),
+            item(1., 5., ReferenceKind::Swatch { color: "#fefefe".into() }),
+            item(1., 0., ReferenceKind::Image { picture: Uuid::new_v4(), name: "  ".into() }),
+            item(0., 5., ReferenceKind::Element { element: Box::new(named), size: None }),
+        ];
+        let ids = items.iter().map(|item| item.id).collect::<Vec<_>>();
+        let rows = super::reference_rows(&items, "", true).unwrap();
+        assert_eq!(rows.iter().map(|(id, _, _)| *id).collect::<Vec<_>>(),
+            [ids[3], ids[1], ids[4], ids[0], ids[2]]);
+        assert_eq!(rows.iter().map(|(_, label, icon)| (label.as_str(), *icon)).collect::<Vec<_>>(), [
+            ("Picture", "image"), ("https://example.test", "link"), ("  Other box  ", "note"),
+            ("Note one", "note"), ("#fefefe", "fill-color"),
+        ]);
+        assert_eq!(super::reference_rows(&items, "ote", true).unwrap()[0].0, ids[0]);
+        assert!(super::reference_rows(&items, "second line", true).is_none());
+        assert_eq!(super::reference_rows(&items, "ote", false), Some(Vec::new()));
+        assert!(super::reference_rows(&items, "does not match", false).is_none());
+
+        items[0].rect.y = -1.;
+        items[0].kind = ReferenceKind::Link { url: "unused".into(), title: "  Renamed  ".into() };
+        let rows = super::reference_rows(&items, "", true).unwrap();
+        assert_eq!(rows[0], (ids[0], "Renamed".into(), "link"));
+        items.remove(2);
+        assert!(!super::reference_rows(&items, "", true).unwrap().iter().any(|(id, _, _)| *id == ids[2]));
+    }
+
 }

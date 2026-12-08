@@ -1,9 +1,3 @@
-//! Native export authority: frozen jobs, safe writing, previews and Open in browser.
-//!
-//! Visuals render directly from the element tree. Missing pointer behaviours use a frozen AI
-//! request, sent only after an explicit paid-send decision. Every write goes
-//! through the storage crate's staged, no-replace writer, and the project records the version,
-//! folder and pointer fingerprints the export produced.
 use crate::ai_access::{Connection, bound_account, resolve};
 use crate::ai_job::{signed_out_notice, stopped_notice};
 use crate::ai_settings::SettingsState;
@@ -33,11 +27,9 @@ use uuid::Uuid;
 type ExportState<'a> = State<'a, Mutex<ExportService>>;
 type SiteState<'a> = State<'a, Mutex<LocalSite>>;
 
-/// The largest export file the clash check reads back.
 use desegnos_core::limits::MAX_EXPORT_CHECK_BYTES as MAX_CHECK_BYTES;
 
-#[derive(ts_rs::TS, Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[ts(rename = "ExportStatus")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 enum JobStatus {
     Prepared,
@@ -48,15 +40,14 @@ enum JobStatus {
     Stale,
 }
 
-#[derive(ts_rs::TS, Clone, Copy, Serialize)]
+#[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "camelCase")]
 enum ExportKind {
     Code,
     Comment,
 }
 
-#[derive(ts_rs::TS, Clone, Serialize)]
-#[ts(rename = "ExportAttemptView")]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExportAttempt {
     ordinal: usize,
@@ -64,7 +55,7 @@ pub struct ExportAttempt {
     usage: Option<TokenUsage>,
 }
 
-#[derive(ts_rs::TS, Clone, Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExportPageView {
     page_id: Uuid,
@@ -74,7 +65,7 @@ pub struct ExportPageView {
     file: String,
 }
 
-#[derive(ts_rs::TS, Clone, Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExportResultView {
     label: String,
@@ -84,7 +75,7 @@ pub struct ExportResultView {
     preview_url: Option<String>,
 }
 
-#[derive(ts_rs::TS, Clone, Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExportJobView {
     job_id: Uuid,
@@ -115,14 +106,12 @@ struct ExportJob {
     preview: bool,
     background: bool,
     preview_folder: Option<PathBuf>,
-    /// The AI connection a send uses; a job rendered without AI has none.
     connection: Option<Connection>,
     mode: GenerationMode,
     cancellation: CancellationToken,
 }
 
 impl ExportJobView {
-    /// A reply arrived: keep its usage as the job's and count the attempt.
     fn record_received(&mut self, usage: Option<TokenUsage>) {
         self.usage = usage;
         self.attempts.push(ExportAttempt {
@@ -143,8 +132,6 @@ impl ExportJob {
     }
 }
 
-/// The accepted behaviours of earlier exports. A cache that cannot be read is set aside, not
-/// overwritten by the next export, so its code can still be recovered.
 fn read_accepted(directory: &Path) -> BTreeMap<Uuid, ExportRecord> {
     let path = directory.join("behaviours.json");
     let bytes = match fs::read(&path) {
@@ -170,7 +157,6 @@ fn read_accepted(directory: &Path) -> BTreeMap<Uuid, ExportRecord> {
     })
 }
 
-/// Export jobs and the one preview folder a session keeps.
 pub struct ExportService {
     active: crate::ai_job::ActiveJobs,
     directory: PathBuf,
@@ -189,7 +175,6 @@ impl ExportService {
         }
     }
 
-    /// Signing out of an account stops its export sends.
     pub fn cancel_account(&mut self, account_id: Uuid) {
         for job in self.jobs.values_mut().filter(|job| {
             job.view.status == JobStatus::Sending
@@ -242,16 +227,7 @@ impl ExportService {
             .get(&project.id)
             .cloned()
             .or_else(|| project.last_export.clone())
-            .unwrap_or_else(|| ExportRecord {
-                id: Uuid::new_v4(),
-                project_id: project.id,
-                version: 0,
-                destination: String::new(),
-                exported_at: now(),
-                pages: Vec::new(),
-                pointers: BTreeMap::new(),
-                behaviours: BTreeMap::new(),
-            });
+            .unwrap_or_else(|| export_record(project, 0, Vec::new(), &ExportBundle::default()));
         let current: BTreeMap<_, _> = project
             .pointers
             .iter()
@@ -282,7 +258,6 @@ impl ExportService {
         self.directory.join("previews")
     }
 
-    /// One preview at a time: every earlier temporary folder is removed.
     fn prune_previews(&self, keep: Option<&Path>) {
         let Ok(entries) = fs::read_dir(self.previews()) else {
             return;
@@ -311,13 +286,12 @@ impl ExportService {
     }
 }
 
-#[derive(ts_rs::TS, Serialize)]
+#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PickDestination {
     path: String,
 }
 
-/// Create only the default parent; the writer creates the project folder inside it.
 fn create_default_destination(app: &AppHandle, path: &str) -> NativeResult<()> {
     let path = Path::new(path);
     let Ok(documents) = app.path().document_dir() else {
@@ -344,9 +318,22 @@ fn trusted_destination(path: String) -> NativeResult<PathBuf> {
         .map_err(|error| format!("The destination folder could not be read: {error}"))
 }
 
-/// Choose where a full export writes. Renderer-supplied paths never reach the filesystem
-/// without this native picker.
-#[tauri::command]
+fn active_project(workspace: &WorkspaceState<'_>, project_id: Uuid) -> NativeResult<Project> {
+    let workspace = workspace.locked();
+    let project = workspace.project()?;
+    if project.id != project_id {
+        return Err("The active project changed.".into());
+    }
+    Ok(project.clone())
+}
+
+fn job_mut<'a>(service: &'a mut ExportService, job_id: Uuid) -> NativeResult<&'a mut ExportJob> {
+    service
+        .jobs
+        .get_mut(&job_id)
+        .ok_or_else(|| "This export is no longer available.".into())
+}
+
 pub async fn pick_export_destination(
     app: AppHandle,
 ) -> Result<Option<PickDestination>, crate::native_error::NativeFailure> {
@@ -386,9 +373,6 @@ fn page_views(plan: &ExportPlan) -> Vec<ExportPageView> {
         .collect()
 }
 
-/// Start an export: render direct outputs, or freeze one AI job that waits for its paid-send
-/// decision. A preview export serves its temporary folder locally.
-#[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn prepare_export(
     app: AppHandle,
@@ -409,11 +393,11 @@ pub async fn prepare_export(
         .run_async(async {
             let project = {
                 let workspace = workspace.locked();
-                let project = workspace.project()?.clone();
+                let project = workspace.project()?;
                 if project.id != project_id || project.revision != revision {
                     return Err("The design changed. Export the current version again.".into());
                 }
-                project
+                project.clone()
             };
             let background = background.unwrap_or(false);
             if background && !preview {
@@ -439,15 +423,12 @@ pub async fn prepare_export(
                 }
                 None
             };
-            // A preview writes every included boundary, so links from the chosen page keep working.
-            // Background jobs build only their own page and leave the visible preview alone.
             let export_page_ids = match preview_page_id {
                 Some(chosen) if background => vec![chosen],
                 Some(chosen) => desegnos_core::preview_page_ids(&project, chosen),
                 None => page_ids.clone(),
             };
             if !preview {
-                // A full export records the version it came from, so the project needs a file first.
                 workspace.locked().head_version()?;
             }
             let job_id = Uuid::new_v4();
@@ -505,14 +486,20 @@ pub async fn prepare_export(
                 provider_error: None,
                 provider: None,
             };
-            if !has_ai {
-                let bundle = desegnos_core::direct_export_bundle(&project, &export_page_ids)
+            let connection = if has_ai {
+                let connection = bound_connection(&ai, &chatgpt).await?;
+                let snapshot = desegnos_core::plan_snapshot(&project, &plan);
+                view.estimate_usd =
+                    estimate_export(&ai, &plan, &snapshot, project.generation_mode)?;
+                Some(connection)
+            } else {
+                let mut bundle = desegnos_core::direct_export_bundle_from_plan(&project, &plan)
                     .map_err(message)?;
                 let written = commit(
                     &workspace,
                     &site,
                     &project,
-                    &bundle,
+                    &mut bundle,
                     &destination_path,
                     preview_folder.as_deref(),
                     preview,
@@ -529,32 +516,13 @@ pub async fn prepare_export(
                 } else {
                     String::new()
                 };
-                // Each unbuilt behaviour is named; Connect AI says how to build them.
                 view.warnings.extend(bundle.warnings.iter().cloned());
                 if plan.request_count > 0 {
                     view.warnings.push("Connect AI to build behaviours.".into());
                 }
                 view.result = Some(written);
-                let mut service = service.locked();
-                service.jobs.insert(
-                    job_id,
-                    ExportJob {
-                        view: view.clone(),
-                        plan,
-                        destination: Some(destination_path),
-                        preview,
-                        background,
-                        preview_folder,
-                        connection: None,
-                        mode: project.generation_mode,
-                        cancellation: CancellationToken::new(),
-                    },
-                );
-                return Ok(view);
-            }
-            let connection = bound_connection(&ai, &chatgpt).await?;
-            let snapshot = desegnos_core::plan_snapshot(&project, &plan);
-            view.estimate_usd = estimate_export(&ai, &plan, &snapshot, project.generation_mode)?;
+                None
+            };
             let mut service = service.locked();
             service.jobs.insert(
                 job_id,
@@ -565,7 +533,7 @@ pub async fn prepare_export(
                     preview,
                     background,
                     preview_folder,
-                    connection: Some(connection),
+                    connection,
                     mode: project.generation_mode,
                     cancellation: CancellationToken::new(),
                 },
@@ -575,7 +543,6 @@ pub async fn prepare_export(
         .await
 }
 
-/// The selected AI connection, bound to the signed-in ChatGPT account when it uses one.
 async fn bound_connection(
     ai: &SettingsState<'_>,
     chatgpt: &ChatgptState,
@@ -596,11 +563,29 @@ fn estimate_export(
         .map_err(message)
 }
 
-fn export_website(bundle: &ExportBundle) -> WebsiteExport {
+fn take_export_website(bundle: &mut ExportBundle) -> WebsiteExport {
     WebsiteExport {
-        files: bundle.files.clone(),
+        files: std::mem::take(&mut bundle.files),
         page_count: bundle.page_count(),
         warnings: bundle.warnings.clone(),
+    }
+}
+
+fn export_record(
+    project: &Project,
+    version: i64,
+    pages: Vec<desegnos_core::ExportedPage>,
+    bundle: &ExportBundle,
+) -> ExportRecord {
+    ExportRecord {
+        id: Uuid::new_v4(),
+        project_id: project.id,
+        version,
+        destination: String::new(),
+        exported_at: now(),
+        pages,
+        pointers: bundle.pointers.clone(),
+        behaviours: bundle.behaviours.clone(),
     }
 }
 
@@ -609,7 +594,7 @@ fn commit(
     workspace: &WorkspaceState<'_>,
     site: &SiteState<'_>,
     project: &Project,
-    bundle: &ExportBundle,
+    bundle: &mut ExportBundle,
     destination: &Path,
     preview_folder: Option<&Path>,
     preview: bool,
@@ -617,16 +602,7 @@ fn commit(
     background: bool,
 ) -> NativeResult<ExportResultView> {
     if preview && !bundle.behaviours.is_empty() {
-        let record = ExportRecord {
-            id: Uuid::new_v4(),
-            project_id: project.id,
-            version: 0,
-            destination: String::new(),
-            exported_at: now(),
-            pages: Vec::new(),
-            pointers: bundle.pointers.clone(),
-            behaviours: bundle.behaviours.clone(),
-        };
+        let record = export_record(project, 0, Vec::new(), bundle);
         workspace.locked().record_behaviours(record)?;
     }
     if background {
@@ -638,11 +614,10 @@ fn commit(
             preview_url: None,
         });
     }
-    // A preview opens the chosen page's own file: a page away from the root is not index.html.
     let mut preview_file = String::new();
     let (path, file_count) = if preview {
         let folder = preview_folder.ok_or("A preview needs its temporary folder.")?;
-        let mut export = export_website(bundle);
+        let mut export = take_export_website(bundle);
         export.files.remove(desegnos_core::EXPORT_MANIFEST_FILE);
         for (name, bytes) in &mut export.files {
             if name.ends_with(".html") {
@@ -667,24 +642,15 @@ fn commit(
             let mut workspace = workspace.locked();
             workspace.head_version()?
         };
-        let mut record = ExportRecord {
-            id: Uuid::new_v4(),
-            project_id: project.id,
-            version,
-            destination: String::new(),
-            exported_at: now(),
-            pages: bundle.pages.clone(),
-            pointers: bundle.pointers.clone(),
-            behaviours: bundle.behaviours.clone(),
-        };
-        let written = write_export_named(destination, &project.name, |path| {
+        let mut record = export_record(project, version, bundle.pages.clone(), bundle);
+        let export = take_export_website(bundle);
+        let written = write_export_named(destination, &project.name, export, |path, export| {
             record.destination = path.to_string_lossy().into_owned();
-            let mut export = export_website(bundle);
             export.files.insert(
                 desegnos_core::EXPORT_MANIFEST_FILE.into(),
                 export_manifest(&record),
             );
-            Ok(export)
+            Ok(())
         })
         .map_err(message)?;
         {
@@ -728,8 +694,6 @@ fn commit(
     })
 }
 
-/// Send a prepared export. This is the explicit paid-send decision.
-#[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn start_export(
     workspace: WorkspaceState<'_>,
@@ -846,16 +810,12 @@ fn finish(
         )
     };
     if cancelled {
-        // A cancel arrived before the reply did: never write files after the user stopped.
         let mut guard = service.locked();
-        let Some(job) = guard.jobs.get_mut(&job_id) else {
-            return Err("This export is no longer available.".into());
-        };
+        let job = job_mut(&mut guard, job_id)?;
         job.view.status = JobStatus::Cancelled;
         job.view.message = stopped_notice(job.authentication());
         return Ok(job.view.clone());
     }
-    // Take the project without holding the export lock, so cancel and status reads stay live.
     let project = {
         let workspace = workspace.locked();
         workspace.project()?.clone()
@@ -882,7 +842,7 @@ fn finish(
                                     .map(|bundle| (reply, bundle))
                             });
                         match parsed {
-                            Ok((reply, bundle)) => {
+                            Ok((reply, mut bundle)) => {
                                 let Some(destination) = destination.as_deref() else {
                                     return record_failure(
                                         service,
@@ -895,7 +855,7 @@ fn finish(
                                     workspace,
                                     site,
                                     &project,
-                                    &bundle,
+                                    &mut bundle,
                                     destination,
                                     preview_folder.as_deref(),
                                     preview,
@@ -905,11 +865,7 @@ fn finish(
                                     Ok(written) => {
                                         service.locked().remember(&project, &bundle)?;
                                         let mut guard = service.locked();
-                                        let Some(job) = guard.jobs.get_mut(&job_id) else {
-                                            return Err(
-                                                "This export is no longer available.".into()
-                                            );
-                                        };
+                                        let job = job_mut(&mut guard, job_id)?;
                                         job.view.record_received(response.usage);
                                         job.view.pointer_count = bundle.behaviours.len();
                                         job.view.summary = reply.summary.clone();
@@ -928,9 +884,7 @@ fn finish(
                 }
             };
             let mut guard = service.locked();
-            let Some(job) = guard.jobs.get_mut(&job_id) else {
-                return Err("This export is no longer available.".into());
-            };
+            let job = job_mut(&mut guard, job_id)?;
             job.view.record_received(response.usage);
             match failure {
                 Some(error) => {
@@ -949,9 +903,7 @@ fn finish(
         }
         Err(error) => {
             let mut guard = service.locked();
-            let Some(job) = guard.jobs.get_mut(&job_id) else {
-                return Err("This export is no longer available.".into());
-            };
+            let job = job_mut(&mut guard, job_id)?;
             let cancelled = job.cancellation.is_cancelled();
             job.view.attempts.push(ExportAttempt {
                 ordinal: job.view.attempts.len() + 1,
@@ -987,9 +939,7 @@ fn record_failure(
     error: String,
 ) -> NativeResult<ExportJobView> {
     let mut guard = service.locked();
-    let Some(job) = guard.jobs.get_mut(&job_id) else {
-        return Err("This export is no longer available.".into());
-    };
+    let job = job_mut(&mut guard, job_id)?;
     job.view.record_received(response.usage);
     job.view.status = JobStatus::Failed;
     job.view.message = error.clone();
@@ -1029,17 +979,13 @@ fn apply_comment(
     Ok(comment)
 }
 
-#[tauri::command]
 pub fn cancel_export(
     service: ExportState<'_>,
     job_id: Uuid,
 ) -> Result<ExportJobView, crate::native_error::NativeFailure> {
     crate::native_error::NativeErrorKind::Command.run(|| -> NativeResult<ExportJobView> {
         let mut service = service.locked();
-        let job = service
-            .jobs
-            .get_mut(&job_id)
-            .ok_or("This export is no longer available.")?;
+        let job = job_mut(&mut service, job_id)?;
         job.cancellation.cancel();
         if job.view.status == JobStatus::Sending {
             job.view.status = JobStatus::Cancelled;
@@ -1049,7 +995,6 @@ pub fn cancel_export(
     })
 }
 
-#[tauri::command]
 pub fn get_export_job(
     service: ExportState<'_>,
     project_id: Uuid,
@@ -1060,7 +1005,6 @@ pub fn get_export_job(
     })
 }
 
-/// Only temporary preview pages carry editor keyboard and load signals.
 fn inject_preview_controls(bytes: &mut Vec<u8>) {
     bytes.extend_from_slice(br#"<script>
 addEventListener('keydown', event => {
@@ -1071,9 +1015,7 @@ else addEventListener('load', () => parent.postMessage('desegnos:preview-ready',
 </script>"#);
 }
 
-/// Recompute pointer fingerprints from the last export's folder, so code changed outside a
-/// pointer shows as a clash. A missing or replaced folder simply reports no new fingerprints.
-#[derive(ts_rs::TS, Serialize)]
+#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExportCheck {
     states: Vec<desegnos_core::PointerStateView>,
@@ -1081,20 +1023,12 @@ pub struct ExportCheck {
     readable: bool,
 }
 
-#[tauri::command]
 pub fn recheck_export(
     workspace: WorkspaceState<'_>,
     project_id: Uuid,
 ) -> Result<ExportCheck, crate::native_error::NativeFailure> {
     crate::native_error::NativeErrorKind::Command.run(|| -> NativeResult<ExportCheck> {
-        let project = {
-            let workspace = workspace.locked();
-            let project = workspace.project()?.clone();
-            if project.id != project_id {
-                return Err("The active project changed.".into());
-            }
-            project
-        };
+        let project = active_project(&workspace, project_id)?;
         let Some(record) = project.last_export.clone() else {
             return Ok(ExportCheck {
                 states: project.pointer_states(),
@@ -1125,9 +1059,6 @@ pub fn recheck_export(
     })
 }
 
-/// Rewrite one pointer's comment from the marked code an outside edit left behind. One undo step
-/// when the reply arrives; sending is the usual paid-send decision.
-#[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn keep_pointer_code(
     workspace: WorkspaceState<'_>,
@@ -1139,14 +1070,7 @@ pub async fn keep_pointer_code(
 ) -> Result<ExportJobView, crate::native_error::NativeFailure> {
     crate::native_error::NativeErrorKind::Command
         .run_async(async {
-            let project = {
-                let workspace = workspace.locked();
-                let project = workspace.project()?.clone();
-                if project.id != project_id {
-                    return Err("The active project changed.".into());
-                }
-                project
-            };
+            let project = active_project(&workspace, project_id)?;
             let record = project
                 .last_export
                 .clone()
@@ -1210,7 +1134,6 @@ pub async fn keep_pointer_code(
         .await
 }
 
-#[tauri::command]
 pub fn close_preview(
     service: ExportState<'_>,
     site: SiteState<'_>,
@@ -1222,8 +1145,6 @@ pub fn close_preview(
     })
 }
 
-/// Open the last export's folder after checking the renderer's path against the record.
-#[tauri::command]
 pub fn open_export_folder(
     workspace: WorkspaceState<'_>,
     project_id: Uuid,
@@ -1256,8 +1177,6 @@ pub fn open_export_folder(
     })
 }
 
-/// Serve the last export in the system browser.
-#[tauri::command]
 pub fn open_in_browser(
     workspace: WorkspaceState<'_>,
     site: SiteState<'_>,
@@ -1265,14 +1184,7 @@ pub fn open_in_browser(
 ) -> Result<String, crate::native_error::NativeFailure> {
     use crate::native_error::{NativeErrorKind, NativeFailure};
     let (url, target) = NativeErrorKind::Browser.run(|| -> NativeResult<(String, String)> {
-        let project = {
-            let workspace = workspace.locked();
-            let project = workspace.project()?;
-            if project.id != project_id {
-                return Err("The active project changed.".into());
-            }
-            project.clone()
-        };
+        let project = active_project(&workspace, project_id)?;
         let record = project
             .last_export
             .clone()
@@ -1292,7 +1204,6 @@ pub fn open_in_browser(
         let target = entry_url(&path, &url);
         Ok((url, target))
     })?;
-    // The running address travels as a field so the editor can offer to copy it.
     crate::system_open::open(&target).map_err(|_| {
         NativeFailure::from_serializable(
             serde_json::json!({
@@ -1305,7 +1216,6 @@ pub fn open_in_browser(
     Ok(target)
 }
 
-/// The page a browser should open: the home page, else a single-page export's own file.
 fn entry_url(folder: &Path, base: &str) -> String {
     if folder.join("index.html").is_file() {
         return base.to_owned();
@@ -1501,7 +1411,6 @@ mod tests {
                 .request_count,
             1
         );
-        // Accepting the replacement at the new revision supersedes the forgotten code.
         service
             .accepted
             .get_mut(&project.id)

@@ -20,12 +20,12 @@ Nothing open.
 
 Everything below was fixed, checked by the editor, canvas and Rust test suites and the native smoke test (33 steps, including a sweep that opens and closes every panel and overlay and relaunches the app). A1, B1, B2, C1, D1, D4, E1, E2, E4 and E5 were also checked by hand in the running app.
 
-Live sweep: Website template, no AI connected, native test build on a private Xvfb display. Code audit: every surface in `src/`.
+Live sweep: Website template, no AI connected, native test build on a private Xvfb display. Code audit: every GPUI editor surface.
 
 #### A. Responsive sizes and export output
 
 - A1 **blocker** *live* — Exported Tablet and Phone text is clipped. Base-size text exports as `width:max-content`, but other sizes keep the canvas box (`width:185; height:29; overflow:hidden`), so a font that renders slightly wider wraps and the second line disappears ("Welcome to Nightfall" → "Welcome to").
-- A2 **blocker** *code* — Properties shows base-size values while a narrower size is selected (`src/dock/selection.ts` resolves the element without the selected size), then writes edits scoped to that size.
+- A2 **blocker** *code* — Properties shows base-size values while a narrower size is selected (the element is resolved without the selected size), then writes edits scoped to that size.
 - A3 **blocker** *code* — Editing text inline on a narrower size writes the base text even with "This size" chosen (`useProjectCanvas.tsx` text commit drops the size).
 - A4 **blocker** *code* — The selection toolbar's fill swatch ignores "This size" (`keyboardActions.ts` `setSelectionFill`).
 

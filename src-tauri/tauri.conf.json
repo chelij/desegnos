@@ -3,32 +3,8 @@
   "productName": "Desegnos",
   "identifier": "io.github.chelij.desegnos",
   "build": {
-    "beforeDevCommand": "npm run dev:web",
     "beforeBuildCommand": "node scripts/prepare-gpui-bundle.mjs",
-    "devUrl": "http://127.0.0.1:1420",
     "frontendDist": "native-host"
-  },
-  "app": {
-    "windows": [
-      {
-        "label": "editor",
-        "title": "Desegnos",
-        "width": 1380,
-        "height": 900,
-        "minWidth": 760,
-        "minHeight": 600,
-        "dragDropEnabled": true,
-        "create": false,
-        "visible": false
-      }
-    ],
-    "security": {
-      "capabilities": [
-        "editor"
-      ],
-      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' data: https: http://127.0.0.1:*; img-src 'self' data: https: http://127.0.0.1:*; font-src 'self' data: https: http://127.0.0.1:*; connect-src ipc: http://ipc.localhost; object-src 'none'; base-uri 'self'; frame-src 'self' https: http://127.0.0.1:*; form-action 'none'",
-      "devCsp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' data: https: http://127.0.0.1:*; img-src 'self' data: https: http://127.0.0.1:*; font-src 'self' data: https: http://127.0.0.1:*; connect-src ipc: http://ipc.localhost http://127.0.0.1:* ws://127.0.0.1:*; object-src 'none'; base-uri 'self'; frame-src 'self' https: http://127.0.0.1:*; form-action 'none'"
-    }
   },
   "bundle": {
     "active": true,

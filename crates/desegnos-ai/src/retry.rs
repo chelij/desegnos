@@ -1,4 +1,3 @@
-//! Retry only before a successful response has delivered its first body byte.
 use crate::{
     CancellationToken, ErrorKind, ProviderError, ProviderProgress, Result, SubmissionOutcome,
 };
@@ -43,7 +42,6 @@ fn retry_after(value: Option<&str>, now: SystemTime, maximum: Duration) -> Optio
                 .ok()
                 .map(|date| date.duration_since(now).unwrap_or_default())
         })?;
-    // Do not resend earlier than a provider asked. Long waits require an explicit later attempt.
     (delay <= maximum).then_some(delay)
 }
 
@@ -72,9 +70,6 @@ impl RetryPolicy {
     }
 }
 
-/// Keep one cloneable, frozen wire request for at most three submissions. Error response bodies
-/// are diagnostics, not model output. Once the first successful body byte arrives, ownership
-/// passes to the existing parser and this policy can never resend it.
 pub(crate) async fn send(
     request: RequestBuilder,
     cancel: &CancellationToken,
@@ -98,8 +93,6 @@ pub(crate) async fn send(
     let mut attempt = 0_u32;
     loop {
         attempt += 1;
-        // A refused connection or failed DNS lookup won't heal in seconds: report it at once
-        // rather than making every probe (models, access checks) wait through the backoff.
         let copy = request
             .try_clone()
             .ok_or_else(|| ProviderError::before(ErrorKind::InvalidRequirements))?;
@@ -167,11 +160,7 @@ pub(crate) async fn send(
                 attempt: attempt as u8 + 1,
                 kind,
             }),
-            received_bytes: 0,
-            response_id: None,
-            web_search_calls: 0,
-            citations: 0,
-            text_delta: String::new(),
+            ..ProviderProgress::new(0)
         });
         tokio::select! {
             biased;

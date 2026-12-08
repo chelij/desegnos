@@ -1,8 +1,6 @@
-//! Searchable font-family field: free text, the installed families and the fallback notice.
 use super::*;
 use gpui_component::input::{Input, InputEvent};
 
-/// Family names the editor offers: the bundled face first, then installed families.
 pub(super) fn canvas_fonts(fonts: &Value) -> Vec<String> {
     let mut families = fonts
         .as_array()
@@ -27,7 +25,6 @@ pub(super) fn canvas_fonts(fonts: &Value) -> Vec<String> {
     families
 }
 
-/// CSS generic families resolve to an installed face, so they never read as missing.
 fn generic_family(name: &str) -> bool {
     matches!(
         name.to_ascii_lowercase().as_str(),
@@ -49,7 +46,6 @@ fn generic_family(name: &str) -> bool {
     )
 }
 
-/// A family list resolves when any part is the bundled face, a generic family or installed.
 pub(super) fn font_installed(fonts: &Value, family: &str) -> bool {
     family.split(',').any(|part| {
         let name = part.trim().trim_matches(['"', '\'']).trim();
@@ -65,16 +61,47 @@ pub(super) fn font_installed(fonts: &Value, family: &str) -> bool {
     })
 }
 
+pub(super) fn field_column() -> Div {
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(crate::theme::SPACE_3))
+}
+
+pub(super) fn field_label(label: &'static str, cx: &App) -> Div {
+    let t = crate::theme::tokens(cx);
+    div()
+        .text_size(px(crate::theme::TEXT_XS))
+        .font_weight(crate::theme::WEIGHT_REGULAR)
+        .text_color(t.muted)
+        .child(label)
+}
+
+pub(super) fn field_input(input: Input, height: f32, cx: &App) -> Input {
+    let t = crate::theme::tokens(cx);
+    input
+        .small()
+        .h(px(height))
+        .w_full()
+        .rounded(px(crate::theme::RADIUS_SM))
+        .border_color(t.border)
+        .bg(t.surface_raised)
+        .text_size(px(crate::theme::TEXT_SM))
+}
+
 impl AppView {
     pub(super) fn font_field(
         &mut self,
         key: &str,
         value: Option<&str>,
         commit: impl Fn(&mut AppView, Option<String>, &mut Context<AppView>) + 'static,
+        preview: impl Fn(&AppView, &str) -> Option<(Project, Option<Uuid>)> + 'static,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
         let commit = Rc::new(commit);
+        let preview = Rc::new(preview);
         let busy = self.properties_busy();
         let open_key = format!("property:{key}:fonts");
         let search_key = format!("{key}:font-search");
@@ -104,21 +131,10 @@ impl AppView {
             .get(&open_key)
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let toggle_state = state.clone();
         let t = crate::theme::tokens(cx);
-        let column = div()
-            .w_full()
+        let column = field_column()
             .min_w(px(0.))
-            .flex()
-            .flex_col()
-            .gap(px(crate::theme::SPACE_3))
-            .child(
-                div()
-                    .text_size(px(crate::theme::TEXT_XS))
-                    .font_weight(crate::theme::WEIGHT_REGULAR)
-                    .text_color(t.muted)
-                    .child("Font"),
-            );
+            .child(field_label("Font", cx));
         let row = div()
             .w_full()
             .min_w(px(0.))
@@ -130,14 +146,7 @@ impl AppView {
                     .flex_1()
                     .min_w(px(0.))
                     .child(
-                        Input::new(&state)
-                            .small()
-                            .h(px(crate::theme::PROPS_FIELD))
-                            .w_full()
-                            .rounded(px(crate::theme::RADIUS_SM))
-                            .border_color(t.border)
-                            .bg(t.surface_raised)
-                            .text_size(px(crate::theme::TEXT_SM))
+                        field_input(Input::new(&state), crate::theme::PROPS_FIELD, cx)
                             .disabled(busy),
                     ),
             )
@@ -162,7 +171,8 @@ impl AppView {
                         toggle.on_click(cx.listener({
                             let open_key = open_key.clone();
                             let search_key = search_key.clone();
-                            move |s, _, window, cx| {
+                            let index_key = format!("{key}:font-index");
+                            move |s, _, _window, cx| {
                                 let open = s
                                     .cache
                                     .get(&open_key)
@@ -171,18 +181,25 @@ impl AppView {
                                 s.cache.insert(open_key.clone(), json!(!open));
                                 if !open {
                                     s.property_fields.inputs.remove(&search_key);
+                                    s.cache.insert(format!("{search_key}:autofocus"), json!(true));
+                                    s.cache.remove(&index_key);
+                                } else if s.cache.remove("property-hover-preview").is_some() {
+                                    s.refresh();
                                 }
-                                toggle_state.update(cx, |input, cx| input.focus(window, cx));
                                 cx.notify();
                             }
                         }))
                     }),
             );
-        let field = div()
-            .relative()
-            .w_full()
-            .min_w(px(0.))
-            .child(row);
+        let mut column = column
+            .when(busy, |column| column.opacity(0.4).cursor_default())
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .min_w(px(0.))
+                    .child(row),
+            );
         if open {
             let fresh_search = !self.property_fields.inputs.contains_key(&search_key);
             let search = self.property_state(
@@ -204,6 +221,10 @@ impl AppView {
                 })
                 .detach();
             }
+            let autofocus_key = format!("{search_key}:autofocus");
+            if self.cache.remove(&autofocus_key).is_some() {
+                search.update(cx, |input, cx| input.focus(window, cx));
+            }
             let query = self
                 .property_fields
                 .inputs
@@ -211,24 +232,68 @@ impl AppView {
                 .map(|field| field.state.read(cx).value().to_string())
                 .unwrap_or_default();
             let query = query.trim().to_ascii_lowercase();
+            let mut project_fonts: Vec<String> = Vec::new();
+            fn collect_fonts(elements: &[desegnos_core::Element], out: &mut Vec<String>) {
+                for el in elements {
+                    let family = el
+                        .style
+                        .text_style
+                        .font_family
+                        .split(',')
+                        .next()
+                        .unwrap_or_default()
+                        .trim()
+                        .trim_matches(['"', '\''])
+                        .to_owned();
+                    if !family.is_empty() && !out.iter().any(|f| f.eq_ignore_ascii_case(&family)) {
+                        out.push(family);
+                    }
+                    collect_fonts(&el.children, out);
+                }
+            }
+            for page in &self.session.project().pages {
+                collect_fonts(&page.elements, &mut project_fonts);
+            }
             let mut fonts =
                 canvas_fonts(self.cache.get("list_canvas_fonts").unwrap_or(&Value::Null));
+            fonts.sort_by(|a, b| {
+                let a_used = project_fonts.iter().any(|f| f.eq_ignore_ascii_case(a));
+                let b_used = project_fonts.iter().any(|f| f.eq_ignore_ascii_case(b));
+                b_used.cmp(&a_used).then_with(|| match (a.as_str(), b.as_str()) {
+                    ("Archivo", "Archivo") => std::cmp::Ordering::Equal,
+                    ("Archivo", _) => std::cmp::Ordering::Less,
+                    (_, "Archivo") => std::cmp::Ordering::Greater,
+                    _ => a.cmp(b),
+                })
+            });
             if !query.is_empty() {
                 fonts.retain(|family| family.to_ascii_lowercase().contains(&query));
             }
+            let active_family = value.unwrap_or_default().trim();
+            let index_key = format!("{key}:font-index");
+            let selected_idx = self
+                .cache
+                .get(&index_key)
+                .and_then(Value::as_u64)
+                .map(|i| (i as usize).min(fonts.len().saturating_sub(1)));
             let mut list = div()
                 .id(SharedString::from(format!("{key}-fonts")))
                 .w_full()
-                .max_h(px(220.))
+                .max_h(px(240.))
                 .overflow_y_scroll()
                 .flex()
                 .flex_col();
             let empty = fonts.is_empty();
-            for font in fonts {
+            for (idx, font) in fonts.iter().enumerate() {
                 let name = font.clone();
+                let is_active = selected_idx
+                    .map(|i| i == idx)
+                    .unwrap_or_else(|| name.eq_ignore_ascii_case(active_family));
                 let commit = commit.clone();
+                let preview = preview.clone();
                 let state = state.clone();
                 let open_key = open_key.clone();
+                let hover_token = format!("{key}:font:{name}");
                 let row = div()
                     .id(SharedString::from(format!("{key}-font-{name}")))
                     .w_full()
@@ -236,14 +301,36 @@ impl AppView {
                     .py(px(5.))
                     .rounded(px(crate::theme::RADIUS_XS))
                     .text_size(px(crate::theme::TEXT_SM))
-                    .text_color(t.text)
+                    .font_family(name.clone())
+                    .text_color(if is_active { t.accent } else { t.text })
+                    .when(is_active, |row| {
+                        row.bg(t.surface_muted)
+                            .font_weight(crate::theme::WEIGHT_SEMIBOLD)
+                    })
                     .cursor_pointer()
                     .hover(move |style| style.bg(t.surface_muted))
                     .child(name.clone());
                 list = list.child(if busy {
                     row
                 } else {
-                    row.on_click(cx.listener(move |s, _, window, cx| {
+                    let preview_name = name.clone();
+                    row.on_hover(cx.listener(move |s, hovered: &bool, _, cx| {
+                        if *hovered {
+                            s.cache
+                                .insert("property-hover-preview".into(), json!(hover_token));
+                            if let Some((project, page)) = preview(s, &preview_name) {
+                                s.show_preview(project, page);
+                                cx.notify();
+                            }
+                        } else if s.cache.get("property-hover-preview") == Some(&json!(hover_token))
+                        {
+                            s.cache.remove("property-hover-preview");
+                            s.refresh();
+                            cx.notify();
+                        }
+                    }))
+                    .on_click(cx.listener(move |s, _, window, cx| {
+                        s.cache.remove("property-hover-preview");
                         state.update(cx, |input, cx| input.set_value(name.clone(), window, cx));
                         s.cache.insert(open_key.clone(), json!(false));
                         commit(s, Some(name.clone()), cx);
@@ -261,6 +348,12 @@ impl AppView {
                         .child("No matching fonts"),
                 );
             }
+            let nav_fonts = fonts;
+            let nav_commit = commit.clone();
+            let nav_preview = preview.clone();
+            let nav_state = state.clone();
+            let nav_open_key = open_key.clone();
+            let nav_index_key = index_key.clone();
             let popover = div()
                 .w_full()
                 .min_w(px(0.))
@@ -273,35 +366,83 @@ impl AppView {
                 .border_color(t.border)
                 .bg(t.surface_raised)
                 .shadow(t.shadow_2())
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                .on_key_down(cx.listener(move |s, e: &KeyDownEvent, window, cx| {
+                    let key_name = e.keystroke.key.as_str();
+                    match key_name {
+                        "down" | "up" if !nav_fonts.is_empty() => {
+                            let len = nav_fonts.len();
+                            let current = s
+                                .cache
+                                .get(&nav_index_key)
+                                .and_then(Value::as_u64)
+                                .map(|i| i as usize);
+                            let next = match (current, key_name) {
+                                (None, "down") => 0,
+                                (None, _) => len - 1,
+                                (Some(i), "down") => (i + 1) % len,
+                                (Some(i), _) => (i + len - 1) % len,
+                            };
+                            s.cache.insert(nav_index_key.clone(), json!(next));
+                            let family = &nav_fonts[next];
+                            s.cache.insert(
+                                "property-hover-preview".into(),
+                                json!(format!("kbd-font:{family}")),
+                            );
+                            if let Some((project, page)) = nav_preview(s, family) {
+                                s.show_preview(project, page);
+                            }
+                            cx.stop_propagation();
+                            cx.notify();
+                        }
+                        "enter" if !nav_fonts.is_empty() => {
+                            let idx = s
+                                .cache
+                                .get(&nav_index_key)
+                                .and_then(Value::as_u64)
+                                .map(|i| (i as usize).min(nav_fonts.len() - 1))
+                                .unwrap_or(0);
+                            let family = nav_fonts[idx].clone();
+                            s.cache.remove("property-hover-preview");
+                            s.cache.remove(&nav_index_key);
+                            s.cache.insert(nav_open_key.clone(), json!(false));
+                            nav_state.update(cx, |input, cx| {
+                                input.set_value(family.clone(), window, cx)
+                            });
+                            nav_commit(s, Some(family), cx);
+                            cx.stop_propagation();
+                            cx.notify();
+                        }
+                        "escape" => {
+                            s.cache.insert(nav_open_key.clone(), json!(false));
+                            s.cache.remove(&nav_index_key);
+                            if s.cache.remove("property-hover-preview").is_some() {
+                                s.refresh();
+                            }
+                            window.focus(&s.focus);
+                            cx.stop_propagation();
+                            cx.notify();
+                        }
+                        _ => {}
+                    }
+                }))
                 .child(
-                    Input::new(&search)
-                        .small()
-                        .h(px(crate::theme::PROPS_FIELD))
-                        .w_full()
-                        .rounded(px(crate::theme::RADIUS_SM))
-                        .border_color(t.border)
-                        .bg(t.surface_raised)
-                        .text_size(px(crate::theme::TEXT_SM))
+                    field_input(Input::new(&search), crate::theme::PROPS_FIELD, cx)
                         .disabled(busy),
                 )
                 .child(list);
-            return column
-                .when(busy, |column| column.opacity(0.4).cursor_default())
-                .child(field)
-                .child(deferred(
-                    anchored()
-                        .anchor(Corner::TopLeft)
-                        .position_mode(AnchoredPositionMode::Local)
-                        .position(point(px(0.), px(crate::theme::PROPS_FIELD + 4.)))
-                        .child(popover),
-                ));
+            column = column.child(deferred(
+                anchored()
+                    .anchor(Corner::TopLeft)
+                    .position_mode(AnchoredPositionMode::Local)
+                    .position(point(px(0.), px(crate::theme::PROPS_FIELD + 4.)))
+                    .child(popover),
+            ));
         }
         column
-            .when(busy, |column| column.opacity(0.4).cursor_default())
-            .child(field)
     }
 
-    /// A family the project names but this machine cannot draw reads in Archivo instead.
     pub(super) fn font_notice(&self, family: &str, cx: &Context<Self>) -> Option<Div> {
         if family.trim().is_empty() {
             return None;

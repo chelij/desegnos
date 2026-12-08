@@ -30,7 +30,6 @@ pub(super) fn normalized(key: &str) -> String {
 }
 
 impl AppView {
-    /// The label and shortcut a keymap action shows in menus.
     pub(super) fn action_binding(action: &str) -> Option<(String, String)> {
         keymap().iter().find(|binding| binding["action"] == action).map(|binding| {
             (
@@ -39,14 +38,36 @@ impl AppView {
             )
         })
     }
+    pub(super) fn menu_move(len: usize, current: Option<usize>, key: &str) -> Option<usize> {
+        if len == 0 {
+            return None;
+        }
+        match key {
+            "down" => Some(current.map_or(0, |index| (index + 1) % len)),
+            "up" => Some(current.map_or(len - 1, |index| (index + len - 1) % len)),
+            "home" => Some(0),
+            "end" => Some(len - 1),
+            _ => None,
+        }
+    }
+    pub(super) fn menu_enabled(
+        len: usize,
+        enabled: impl Fn(usize) -> bool,
+        current: impl Fn(usize) -> bool,
+    ) -> Option<(Vec<usize>, usize)> {
+        let rows: Vec<_> = (0..len).filter(|&index| enabled(index)).collect();
+        if rows.is_empty() {
+            return None;
+        }
+        let current = rows.iter().position(|&index| current(index)).unwrap_or(0);
+        Some((rows, current))
+    }
     pub(super) fn key(
         &mut self,
         event: &KeyDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // GPUI reports arrow keys as `up`/`down`/`left`/`right`; the keymap and
-        // older handlers use `arrowup`/etc. Normalise once so both spellings work.
         let key = normalized(event.keystroke.key.as_str());
         let key = key.as_str();
         if self.palette_open {
@@ -144,22 +165,44 @@ impl AppView {
                 return;
             }
             if self.inline_text.is_some() {
-                // Escape commits the edit, as in the reference, and returns the keyboard to
-                // the canvas.
                 self.commit_inline_text(cx);
                 window.focus(&self.focus);
                 cx.notify();
                 return;
             }
             if self.text_draft.is_some() {
-                // Escape commits the typing, as in the reference; nothing typed creates nothing.
                 self.commit_text_draft(cx);
+                window.focus(&self.focus);
+                cx.notify();
+                return;
+            }
+            if self.eyedropper.take().is_some() {
                 window.focus(&self.focus);
                 cx.notify();
                 return;
             }
             if self.request_draft.take().is_some() {
                 self.fields.reset("request-draft");
+                window.focus(&self.focus);
+                cx.notify();
+                return;
+            }
+            if let Some(inline) = self.cache.get("inline-edit").cloned()
+                && inline["projectId"] == json!(self.session.project().id)
+            {
+                if inline["status"] == "working" {
+                    self.invoke(
+                        "cancel_inline_edit",
+                        json!({"projectId": self.session.project().id}),
+                        cx,
+                    );
+                }
+                self.cache.remove("inline-edit");
+                self.cache.remove("inline-bar-focused");
+                self.cache.remove("inline-history-open");
+                self.cache.remove("inline-bar-pos");
+                self.cache.remove("ai-card-drag");
+                self.fields.reset("inline-followup");
                 window.focus(&self.focus);
                 cx.notify();
                 return;
@@ -180,8 +223,10 @@ impl AppView {
                 self.cache.remove("quit-save-after-flush");
                 self.cache.remove("quit-after-flush");
                 self.cache.remove("update-version");
+                self.cache.remove("restart-interface");
                 self.cache.remove("playing-preview");
             } else if self.panel.is_some() {
+                self.clear_settings_credentials();
                 self.panel = None;
             } else if self.play.is_some() {
                 self.toggle_play(window, cx);
@@ -189,8 +234,10 @@ impl AppView {
                 self.preview(window, cx);
             } else if let Some(id) = self.cancellable_generation() {
                 self.invoke("cancel_generation", json!({"jobId":id}), cx);
-            } else if self.drag.is_some() {
+            } else if self.drag.is_some() || self.reference_resize.is_some() {
                 self.drag = None;
+                self.reference_resize = None;
+                self.reference_preview_position = None;
                 self.refresh();
             } else if self.selected.is_some()
                 || !self.additional.is_empty()
@@ -198,14 +245,8 @@ impl AppView {
                 || self.reference.is_some()
                 || self.pointer.is_some()
             {
-                // React clears the layer selection first and leaves its page focused, so
-                // Properties shows the page; a second Escape then clears that too.
                 self.boundary = self.selected.map(|(page, _, size)| (page, size));
-                self.selected = None;
-                self.additional.clear();
-                self.selected_items.clear();
-                self.reference = None;
-                self.pointer = None;
+                self.clear_selection();
                 self.refresh();
             } else {
                 self.boundary = None;
@@ -218,9 +259,11 @@ impl AppView {
         if self.modal.is_some() || self.choosing_file() {
             return;
         }
+        if self.panel == Some("settings") {
+            return;
+        }
         let input = window.has_focused_input(cx);
         let modifiers = event.keystroke.modifiers;
-        // React's Home page is a normal tab sequence; the body itself is not in it.
         if self.home
             && !input
             && key == "tab"
@@ -343,7 +386,7 @@ impl AppView {
             return Some(id);
         }
         let job = self.cache.get("generation")?;
-        matches!(job["status"].as_str(), Some("generating" | "applying" | "ready"))
+        matches!(job["status"].as_str(), Some("prepared" | "generating"))
             .then(|| job["jobId"].clone())
             .filter(|id| id.is_string())
     }
@@ -456,9 +499,23 @@ impl AppView {
             "export" => self.show_panel("export", cx),
             "styleGuide" => self.show_panel("style", cx),
             "askAI" => {
-                self.cache.remove("request-area");
-                self.cache.remove("request-targets");
-                self.show_panel("request", cx);
+                let active_inline = self.cache.get("inline-edit").is_some_and(|v| {
+                    v["projectId"] == json!(self.session.project().id)
+                        && !matches!(
+                            v["status"].as_str().unwrap_or_default(),
+                            "" | "idle" | "cancelled" | "working"
+                        )
+                });
+                if active_inline && self.fields.contains("inline-followup") {
+                    self.cache.insert("inline-bar-focused".into(), json!(true));
+                    let input =
+                        self.fields
+                            .state("inline-followup", "", FieldMode::Single, window, cx);
+                    input.update(cx, |input, cx| input.focus(window, cx));
+                    cx.notify();
+                } else {
+                    self.begin_request_on_selection(cx);
+                }
             }
             "boundaryTool" => self.set_tool("boundary"),
             "requestTool" => self.set_tool("request"),
@@ -507,7 +564,6 @@ impl AppView {
             "selectChild" => {
                 if let Some(hit) = self.hit() {
                     if hit.element.kind == ElementKind::Text {
-                        // Enter starts editing the layer in place on the canvas.
                         let target = (hit.page, hit.element.id, hit.size);
                         self.inline_text = Some(target);
                         self.fields
@@ -570,7 +626,6 @@ impl AppView {
             op if op.starts_with("opacity") => self.edit_selection(op, cx),
             "fitAll" => self.fit(window),
             "zoomIn" | "zoomOut" | "zoomReset" => self.zoom_step(action, window),
-            // React fits the selection with the same fitCamera as "Fit all".
             "fitSelection" => {
                 if let Some(rect) = self.hit().map(|hit| hit.rect) {
                     self.camera = self.fit_camera(window, rect);

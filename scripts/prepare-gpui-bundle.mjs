@@ -1,4 +1,3 @@
-// Build the native frontend before Tauri bundles the existing service host and GPUI sidecar.
 import {cp,mkdir,writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
@@ -15,5 +14,4 @@ const suffix=host.includes('windows')?'.exe':'';
 const directory=join(root,'target','gpui-sidecar');
 await mkdir(directory,{recursive:true});
 await cp(join(metadata.target_directory,...(target?[target]:[]),'release',`desegnos-gpui${suffix}`),join(directory,`desegnos-gpui-${host}${suffix}`));
-// The overlay is generated into ignored build output and used only by packaging.
 await writeFile(join(directory,'tauri.gpui.conf.json'),JSON.stringify({bundle:{externalBin:[join(directory,'desegnos-gpui')]}}));

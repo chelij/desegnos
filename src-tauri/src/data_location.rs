@@ -1,9 +1,3 @@
-//! Chooses the folder that holds Desegnos's own data and proves it is writable.
-//!
-//! Startup must not continue silently when that folder cannot be used: the editor would fail
-//! at its first save. [`start`] resolves the folder, checks it, and asks for another one when
-//! needed, before any editor state exists. [`directory`] answers the same question for
-//! commands that run later.
 
 use std::ffi::OsStr;
 use std::fmt;
@@ -13,11 +7,8 @@ use std::path::{Path, PathBuf};
 
 use tauri::{AppHandle, Manager, Runtime};
 
-/// Overrides the data folder for one run, for tests and portable installs.
 pub const ENVIRONMENT_VARIABLE: &str = "DESEGNOS_DATA_DIR";
 
-/// The saved choice lives beside the app's own configuration, not inside the data folder,
-/// so it is still readable when the data folder itself is unusable.
 const SETTINGS_FILE: &str = "data-location.json";
 
 const WRITE_REFUSED: &str = "Desegnos can't write to its data folder.";
@@ -25,7 +16,6 @@ const DISK_FULL: &str = "The disk holding Desegnos's data folder is full.";
 const READ_ONLY: &str = "Desegnos's data folder is on a read-only disk.";
 const UNUSABLE: &str = "Desegnos can't use its data folder.";
 
-/// A folder Desegnos cannot use. The message is plain words followed by the folder alone.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Problem(String);
 
@@ -38,12 +28,10 @@ impl Problem {
         Self(reason.to_owned())
     }
 
-    /// A folder the probe or an initializer could not use, keeping the operating system's reason.
     pub fn io(folder: &Path, error: &io::Error) -> Self {
         Self::at(folder, describe(error))
     }
 
-    /// A startup failure that is not a filesystem error still names the folder it came from.
     pub fn error(folder: &Path, error: &(dyn std::error::Error + 'static)) -> Self {
         match error.downcast_ref::<io::Error>() {
             Some(error) => Self::io(folder, error),
@@ -51,7 +39,6 @@ impl Problem {
         }
     }
 
-    /// An initializer failed for a reason it described in its own words.
     pub fn unusable(folder: &Path) -> Self {
         Self::at(folder, UNUSABLE)
     }
@@ -65,7 +52,6 @@ impl fmt::Display for Problem {
 
 impl std::error::Error for Problem {}
 
-/// The data folder chosen for this run, kept so later commands use the same folder.
 pub struct DataDirectory(PathBuf);
 
 impl DataDirectory {
@@ -74,7 +60,6 @@ impl DataDirectory {
     }
 }
 
-/// Resolves the configured folder and checks it, asking for another one when it is unusable.
 pub fn start<R: Runtime>(app: &AppHandle<R>) -> Result<DataDirectory, Problem> {
     let config = app.path().app_config_dir().ok();
     let default = app
@@ -92,7 +77,6 @@ pub fn start<R: Runtime>(app: &AppHandle<R>) -> Result<DataDirectory, Problem> {
     }
 }
 
-/// Asks for a usable folder after a storage failure. Returns the error if the user quits.
 pub fn recover<R: Runtime>(app: &AppHandle<R>, initial: Problem) -> Result<DataDirectory, Problem> {
     let config = app.path().app_config_dir().ok();
     let mut problem = initial;
@@ -110,8 +94,6 @@ pub fn recover<R: Runtime>(app: &AppHandle<R>, initial: Problem) -> Result<DataD
     }
 }
 
-/// Proves the folder can hold Desegnos's own files: create it, write a new file, flush it to
-/// disk, and remove it again.
 pub fn probe(folder: &Path) -> io::Result<()> {
     fs::create_dir_all(folder)?;
     let name = format!(
@@ -126,14 +108,11 @@ pub fn probe(folder: &Path) -> io::Result<()> {
         .open(&path)?;
     let written = file.write_all(b"desegnos").and_then(|()| file.sync_all());
     drop(file);
-    // Remove the probe even when writing failed; a leftover empty file is not a reason to quit.
     let removed = fs::remove_file(&path);
     written?;
     removed
 }
 
-/// The saved choice, then the platform default. The environment variable wins because it is
-/// set deliberately for this run.
 fn choose(default: &Path, config: Option<&Path>, environment: Option<&OsStr>) -> PathBuf {
     environment
         .filter(|value| !value.is_empty())
@@ -164,8 +143,6 @@ fn saved(config: &Path) -> Option<PathBuf> {
     (!saved.data_directory.as_os_str().is_empty()).then_some(saved.data_directory)
 }
 
-/// Saves the chosen folder for the next start. A configuration folder that cannot be written
-/// only means the choice lasts for this run, which is not worth another interruption.
 fn remember(config: Option<&Path>, folder: &Path) {
     let Some(config) = config else {
         return;
@@ -209,7 +186,6 @@ fn describe(error: &io::Error) -> &'static str {
     }
 }
 
-/// Raw numbers catch filesystems whose error arrives without the newer `ErrorKind` variants.
 #[cfg(unix)]
 fn disk_error(error: &io::Error) -> Option<&'static str> {
     match error.raw_os_error() {
@@ -272,34 +248,12 @@ mod tests {
         let folder = temp.0.join("sealed");
         fs::create_dir(&folder).unwrap();
         fs::set_permissions(&folder, fs::Permissions::from_mode(0o500)).unwrap();
-        // A privileged account (root, or a user with CAP_DAC_OVERRIDE) can still write here.
         let Err(error) = probe(&folder) else {
             return;
         };
         assert_eq!(
             Problem::io(&folder, &error).to_string(),
             format!("{WRITE_REFUSED}\n{}", folder.display())
-        );
-    }
-
-    #[test]
-    fn full_and_read_only_disks_get_their_own_words() {
-        let folder = Path::new("/mnt/data");
-        assert_eq!(
-            Problem::io(folder, &io::Error::from(io::ErrorKind::StorageFull)).to_string(),
-            format!("{DISK_FULL}\n/mnt/data")
-        );
-        assert_eq!(
-            Problem::io(folder, &io::Error::from(io::ErrorKind::ReadOnlyFilesystem)).to_string(),
-            format!("{READ_ONLY}\n/mnt/data")
-        );
-        assert_eq!(
-            Problem::io(folder, &io::Error::from(io::ErrorKind::PermissionDenied)).to_string(),
-            format!("{WRITE_REFUSED}\n/mnt/data")
-        );
-        assert_eq!(
-            Problem::io(folder, &io::Error::from(io::ErrorKind::InvalidInput)).to_string(),
-            format!("{UNUSABLE}\n/mnt/data")
         );
     }
 

@@ -1,7 +1,7 @@
 use crate::{ApiKey, AuthenticationMethod, TokenUsage};
 use serde::{Deserialize, Serialize};
 
-#[derive(ts_rs::TS, Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ErrorKind {
     InvalidSettings,
@@ -40,7 +40,6 @@ pub enum ErrorKind {
 }
 
 impl ErrorKind {
-    /// Failures the user fixes in AI settings rather than by retrying.
     pub const NEEDS_AI_SETTINGS: [ErrorKind; 11] = [
         Self::Authentication,
         Self::InvalidCredential,
@@ -60,7 +59,7 @@ impl ErrorKind {
     }
 }
 
-#[derive(ts_rs::TS, Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SubmissionOutcome {
     NotSubmitted,
@@ -69,7 +68,7 @@ pub enum SubmissionOutcome {
     Received,
 }
 
-#[derive(ts_rs::TS, Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ResponseBodyKind {
     Unavailable,
@@ -84,7 +83,7 @@ pub enum ResponseBodyKind {
     Binary,
 }
 
-#[derive(ts_rs::TS, Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ResponseRejection {
     EventJson,
@@ -137,7 +136,7 @@ impl ResponseRejection {
     }
 }
 
-#[derive(ts_rs::TS, Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum TerminalOutput {
     NotReceived,
@@ -147,7 +146,7 @@ pub enum TerminalOutput {
     Invalid,
 }
 
-#[derive(ts_rs::TS, Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum CorrelationCause {
     InvalidIndex,
@@ -160,7 +159,7 @@ pub enum CorrelationCause {
     ItemChanged,
 }
 
-#[derive(ts_rs::TS, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ResponseCorrelation {
     pub terminal_output: TerminalOutput,
@@ -176,7 +175,7 @@ pub struct ResponseCorrelation {
     pub content_index: Option<u64>,
 }
 
-#[derive(ts_rs::TS, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ResponseFormat {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -195,7 +194,7 @@ pub struct ResponseFormat {
     pub correlation: Option<Box<ResponseCorrelation>>,
 }
 
-#[derive(ts_rs::TS, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ProviderError {
     pub kind: ErrorKind,
@@ -272,6 +271,13 @@ impl ProviderError {
         self
     }
 
+    pub(crate) fn mark_truncated(mut self, limit: usize) -> Self {
+        let format = self.response_format.as_mut().expect("response format added");
+        format.body_truncated = true;
+        format.limit_bytes = Some(limit);
+        self
+    }
+
     pub(crate) fn with_response_format(
         mut self,
         key: &ApiKey,
@@ -307,8 +313,6 @@ impl ProviderError {
         self
     }
 
-    /// The message shown for this failure. Request rejections quote the provider's own bounded
-    /// explanation so a rejected reply format is not blamed on the user's request.
     pub fn message(&self) -> String {
         if self.http_status.is_some_and(|status| status >= 400) {
             if self.http_status.is_some_and(|status| status >= 500) {
@@ -317,7 +321,6 @@ impl ProviderError {
             if self.kind == ErrorKind::Deadline {
                 return "The provider rejected the request after a timeout. Nothing was changed. Try again.".into();
             }
-            // Keep the diagnostic reason, but do not claim an uncertain generation outcome.
             return format!(
                 "{} Nothing was changed.",
                 if self.kind == ErrorKind::RequestRejected {
@@ -334,8 +337,6 @@ impl ProviderError {
     }
 
     fn rejected_message(&self) -> String {
-        // OpenAI reports a reply schema it cannot accept through this code and parameter.
-        // Nothing the user asked for can avoid it; Desegnos built the schema.
         let schema_problem = self.code.as_deref() == Some("invalid_json_schema")
             || self
                 .param
@@ -511,7 +512,6 @@ impl std::fmt::Display for ProviderError {
     }
 }
 
-/// Keep a provider explanation to a short, readable line in the UI.
 fn bounded_message(message: &str) -> String {
     const LIMIT: usize = 400;
     if message.chars().count() <= LIMIT {
@@ -566,7 +566,6 @@ fn safe_provider_message(key: &ApiKey, value: Option<&str>) -> Option<Box<str>> 
     )
 }
 
-/// Bounded local diagnostics. Scrub before truncation so a secret crossing the limit cannot leak.
 pub fn scrub_diagnostic_reply(text: &str, key: Option<&ApiKey>) -> String {
     const LIMIT: usize = 64 * 1024;
     let text = key.filter(|key| !key.is_anonymous()).map_or_else(

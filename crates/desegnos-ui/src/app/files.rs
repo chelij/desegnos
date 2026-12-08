@@ -17,7 +17,10 @@ pub(super) fn read_picture(path: &Path) -> anyhow::Result<(String, u32, u32)> {
     let uri = desegnos_core::limits::image_data_uri(mime, &bytes);
     let (width, height) =
         Project::picture_dimensions(&uri).map_err(|e| anyhow::anyhow!(e.to_string()))?;
-    Ok((uri, width, height))
+    let (_, stored) =
+        Project::prepare_picture(&uri, desegnos_core::limits::DEFAULT_PICTURE_WIDTH)
+            .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+    Ok((stored, width, height))
 }
 fn read_file(path: &Path) -> anyhow::Result<Vec<u8>> {
     let mut bytes = vec![];
@@ -46,10 +49,7 @@ impl AppView {
             return;
         }
         let project = self.session.project().id;
-        let location = (
-            (f64::from(point.x) - self.camera[0]) / self.camera[2],
-            (f64::from(point.y) - self.camera[1]) / self.camera[2],
-        );
+        let location = transform::camera_world(self.camera, point);
         cx.spawn(async move|app,cx|{
             let result=cx.background_executor().spawn(async move{
                 let mut files=vec![];
@@ -84,17 +84,10 @@ impl AppView {
             rect.y -= size.y;
             let mut element = empty_element(ElementKind::Image, rect);
             element.name = Some(name.chars().take(120).collect());
-            // A dropped picture follows the page it lands on and the colours picked in
-            // Properties, as React's native drop applies them.
             let element = Self::for_background(element, self.session.project().page(page).ok());
             let element = self.with_picked_colours(element, None);
             let id = element.id;
-            let index = self
-                .session
-                .project()
-                .page(page)
-                .map(|p| p.elements.len())
-                .unwrap_or(0);
+            let index = self.insertion_index(page);
             self.execute(
                 Command::InsertElements {
                     page_id: page,
@@ -106,9 +99,7 @@ impl AppView {
                 },
                 cx,
             );
-            self.selected = Some((page, id, size.id));
-            self.additional.clear();
-            self.selected_items.clear();
+            self.set_selected_element((page, id, size.id));
         } else {
             let id = Uuid::new_v4();
             self.execute(
@@ -126,9 +117,7 @@ impl AppView {
                 cx,
             );
             self.reference = Some(id);
-            self.selected = None;
-            self.additional.clear();
-            self.selected_items.clear();
+            self.clear_elements();
         }
     }
 }

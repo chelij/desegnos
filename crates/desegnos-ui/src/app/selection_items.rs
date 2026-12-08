@@ -28,6 +28,45 @@ impl AppView {
         };
     }
 
+    pub(super) fn clear_selection(&mut self) {
+        self.selected = None;
+        self.additional.clear();
+        self.selected_items.clear();
+        self.reference = None;
+        self.pointer = None;
+    }
+
+    pub(super) fn clear_elements(&mut self) {
+        self.selected = None;
+        self.additional.clear();
+        self.selected_items.clear();
+    }
+
+    pub(super) fn clear_links(&mut self) {
+        self.reference = None;
+        self.pointer = None;
+    }
+
+    pub(super) fn replace_selected(&mut self, target: Option<(Uuid, Uuid, Uuid)>) {
+        self.selected = target;
+        self.additional.clear();
+        self.selected_items.clear();
+    }
+
+    pub(super) fn set_selected_element(&mut self, target: (Uuid, Uuid, Uuid)) {
+        self.replace_selected(Some(target));
+    }
+
+    pub(super) fn select_boundary(&mut self, page: Uuid, size: Uuid) {
+        self.clear_selection();
+        self.boundary = Some((page, size));
+    }
+
+    pub(super) fn clear_boundary_selection(&mut self) {
+        self.clear_elements();
+        self.reference = None;
+    }
+
     pub(super) fn selected_references(&self) -> Vec<desegnos_core::ReferenceItem> {
         self.canvas_project()
             .reference

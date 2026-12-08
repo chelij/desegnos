@@ -19,12 +19,12 @@ use uuid::Uuid;
 
 const KEY: &str = "sk-test-loopback-only-never-an-OpenAI-credential";
 
-#[derive(Debug, Clone)]
-struct Captured {
-    method: String,
-    path: String,
-    headers: String,
-    body: Vec<u8>,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Captured {
+    pub(crate) method: String,
+    pub(crate) path: String,
+    pub(crate) headers: String,
+    pub(crate) body: Vec<u8>,
 }
 
 #[derive(Clone)]
@@ -64,6 +64,21 @@ impl Reply {
             declared_length: None,
             drop_before_headers: false,
         }
+    }
+    pub(crate) fn sse_bytes(bytes: Vec<u8>) -> Self {
+        Self {
+            status: 200,
+            content_type: Some("text/event-stream"),
+            headers: String::new(),
+            chunks: bytes.into_iter().map(|byte| vec![byte]).collect(),
+            delay: Duration::ZERO,
+            declared_length: None,
+            drop_before_headers: false,
+        }
+    }
+    pub(crate) fn delayed(mut self, delay: Duration) -> Self {
+        self.delay = delay;
+        self
     }
 }
 
@@ -147,16 +162,25 @@ impl Server {
         }
     }
 
-    fn client(&self) -> OpenAiClient {
+    pub(crate) fn client(&self) -> OpenAiClient {
         OpenAiClient::for_loopback(&self.endpoint).unwrap()
     }
-    fn request(&self) -> Captured {
+    pub(crate) fn request(&self) -> Captured {
         self.captured
             .lock()
             .unwrap()
             .first()
             .expect("server received a request")
             .clone()
+    }
+    pub(crate) fn requests(&self) -> Vec<Captured> {
+        self.captured.lock().unwrap().clone()
+    }
+}
+
+impl Captured {
+    pub(crate) fn raw(&self) -> String {
+        format!("{}{}", self.headers, String::from_utf8_lossy(&self.body))
     }
 }
 
@@ -223,12 +247,16 @@ pub(super) fn snapshot(mode: GenerationMode) -> RequirementsSnapshot {
         dependencies: BTreeMap::new(),
         dossier_context: None,
         request_history: String::new(),
+        clarification_history: String::new(),
+        search_sources: vec![],
+        licensed_images: vec![],
         capabilities: Some(desegnos_core::GenerationCapabilities {
             web_search: false,
             image_downloads: 0,
             image_generation: None,
         }),
         images: vec![],
+        clarification_images: vec![],
         layer_requests: vec![],
     }
 }
@@ -2091,7 +2119,6 @@ async fn a_silent_provider_times_out_long_before_the_overall_deadline() {
         .await
         .unwrap_err();
     assert_eq!(error.kind, ErrorKind::Deadline);
-    // Idle timeouts of 30 ms, then the test-scaled 20 ms and 80 ms backoffs.
     assert!(started.elapsed() >= Duration::from_millis(100));
     assert!(started.elapsed() < Duration::from_secs(5));
     assert_eq!(*attempts.lock().unwrap(), [2, 3]);
@@ -3606,6 +3633,88 @@ fn attachment_previews_are_sent_as_low_detail_images_and_estimated_per_image() {
     );
 }
 
+#[test]
+fn licensed_candidate_previews_are_paired_with_exact_ids_and_never_send_full_bytes() {
+    use desegnos_core::{
+        LICENSED_IMAGE_LICENSE, LicensedImageCandidate, Project,
+    };
+    use image::{ImageFormat, Rgb, RgbImage};
+
+    fn candidate(colour: [u8; 3]) -> LicensedImageCandidate {
+        let mut picture = RgbImage::from_pixel(80, 60, Rgb(colour));
+        for (x, y, pixel) in picture.enumerate_pixels_mut() {
+            *pixel = Rgb([
+                colour[0].wrapping_add((x % 32) as u8),
+                colour[1].wrapping_add((y % 24) as u8),
+                colour[2] ^ ((x + y) as u8),
+            ]);
+        }
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(picture)
+            .write_to(&mut png, ImageFormat::Png)
+            .unwrap();
+        let source = desegnos_core::limits::image_data_uri("image/png", png.get_ref());
+        let (id, data_uri) = Project::prepare_picture(&source, 1440).unwrap();
+        LicensedImageCandidate {
+            id,
+            title: "Fixture candidate".into(),
+            creator: "Test maker".into(),
+            license: LICENSED_IMAGE_LICENSE.into(),
+            source: "https://www.metmuseum.org/art/collection/search/1".into(),
+            data_uri,
+        }
+    }
+
+    let candidates = vec![candidate([230, 20, 10]), candidate([10, 30, 220])];
+    let previews: Vec<_> = candidates
+        .iter()
+        .map(|candidate| candidate.preview_data_uri().unwrap())
+        .collect();
+    for (candidate, preview) in candidates.iter().zip(&previews) {
+        assert_ne!(preview, &candidate.data_uri);
+        assert!(preview.starts_with("data:image/") || preview.starts_with("data:image/jpeg"));
+    }
+
+    let mut frozen = snapshot(GenerationMode::Strict);
+    frozen.markdown.push_str("\n## Reference items\n\nNo reference items.\n");
+    frozen
+        .set_licensed_images(candidates.clone())
+        .unwrap();
+    let (counted, reserve) = crate::request::without_previews(&frozen);
+    assert_eq!(
+        reserve,
+        candidates.len() as u64 * desegnos_core::limits::AI_PREVIEW_TOKEN_RESERVE
+    );
+    assert!(counted.licensed_images.is_empty());
+
+    let body_bytes = crate::request::prepare_body(
+        AuthenticationMethod::ApiKey,
+        &frozen,
+        GenerationMode::Strict,
+        &schema(),
+        &ProviderSettings::default(),
+    )
+    .unwrap();
+    let body: Value = serde_json::from_slice(&body_bytes).unwrap();
+    let content = body["input"][0]["content"].as_array().unwrap();
+    assert_eq!(content.len(), 2 + candidates.len() * 2);
+    let wire = String::from_utf8(body_bytes).unwrap();
+    for (index, (candidate, preview)) in candidates.iter().zip(&previews).enumerate() {
+        let label = content[2 + index * 2].as_object().unwrap();
+        assert_eq!(label["type"], "input_text");
+        assert!(label["text"].as_str().unwrap().contains(&candidate.id.to_string()));
+        let image = content[3 + index * 2].as_object().unwrap();
+        assert_eq!(image["type"], "input_image");
+        assert_eq!(image["image_url"], preview.as_str());
+        assert_eq!(image["detail"], "low");
+        let full_base64 = candidate.data_uri.split_once(',').unwrap().1;
+        assert!(
+            !wire.contains(full_base64),
+            "the request must carry only the bounded preview, never the full candidate bytes"
+        );
+    }
+}
+
 #[tokio::test]
 async fn image_probe_uses_invalid_size_and_classifies_access_without_generating() {
     use ImageAvailability::{No, Unknown, Yes};
@@ -3887,7 +3996,6 @@ async fn runaway_replies_stop_before_the_provider_closes_the_stream() {
             "separate whitespace runs are not runaway"
         );
     }
-    // Varied text, so only the size limit applies and not the loop check.
     let varied = (0..100_000).map(|i| format!("{i},")).collect::<String>();
     let long = || {
         vec![delta(
@@ -4032,8 +4140,6 @@ fn deepseek_requests_use_system_role_and_effort_names() {
         ..ProviderId::Deepseek.defaults()
     };
     let body = crate::providers::foreign_body(ProviderId::Deepseek, &packet, &settings).unwrap();
-    // DeepSeek's chat API has no json_schema response format, so the schema is prompt text and
-    // local validation enforces it.
     assert_eq!(body["response_format"], json!({"type":"json_object"}));
     let system = body["messages"][0]["content"].as_str().unwrap();
     assert!(system.starts_with(packet.instructions));
@@ -4062,7 +4168,6 @@ fn deepseek_requests_use_system_role_and_effort_names() {
     assert_eq!(ProviderId::Deepseek.service(), "io.desegnos.deepseek");
     assert_eq!(ProviderId::Deepseek.defaults().model, "deepseek-flash");
     assert_eq!(ProviderId::Deepseek.defaults().endpoint, None);
-    // Thinking counts toward max_tokens, and the ceiling still fits the default budget.
     assert_eq!(
         ProviderId::Deepseek.defaults().max_output_tokens,
         MAX_OUTPUT_TOKENS
@@ -4081,6 +4186,7 @@ fn deepseek_requests_use_system_role_and_effort_names() {
             (ProviderId::Google, "Google"),
             (ProviderId::Openrouter, "OpenRouter"),
             (ProviderId::Deepseek, "DeepSeek"),
+            (ProviderId::OpencodeGo, "OpenCode Go"),
             (ProviderId::Custom, "Custom API"),
             (ProviderId::Local, "Local"),
         ]
@@ -4155,8 +4261,6 @@ async fn local_discovery_authentication_failure_asks_for_a_key() {
     );
 }
 
-// A generated website page with `layers` layers over three connected sizes, plus one behaviour
-// pointer per section: the shape of a real, large export page.
 fn large_export_page(layers: usize) -> (desegnos_core::Project, Vec<Uuid>) {
     use desegnos_core::{
         Appearance, BoundaryKind, Command, Element, ElementKind, PageSize, Pointer, PointerKind,
@@ -4304,7 +4408,6 @@ fn large_export_behaviour_request_fits_a_million_token_context_window() {
     let plan = desegnos_core::plan_export(&project, &page_ids, Uuid::new_v4()).unwrap();
     assert_eq!(plan.pointers.len(), 9, "every section keeps its behaviour");
     let snapshot = desegnos_core::plan_snapshot(&project, &plan);
-    // DeepSeek Flash: a 1,000,000-token window and the 128,000-token output ceiling.
     let settings = ProviderId::Deepseek.defaults();
     let client = ProviderClient::with_settings(
         ProviderId::Deepseek,
@@ -4321,8 +4424,6 @@ fn large_export_behaviour_request_fits_a_million_token_context_window() {
             &settings,
         )
         .expect("a page of hundreds of layers fits a 1M-token model");
-    // The byte-per-token cost bound is larger than the window, so a pre-flight that counted every
-    // wire byte as a token refused this request. It fits once bytes are bounded as tokens.
     assert!(
         estimate.input_token_upper_bound + u64::from(settings.max_output_tokens) > 1_000_000,
         "the request still exercises the window bound: {}",
@@ -4486,7 +4587,7 @@ async fn output_then_transport_error_never_resends_even_when_the_next_request_wo
 async fn cancelling_during_backoff_never_submits_the_next_attempt() {
     let frozen = snapshot(GenerationMode::Strict);
     let mut failed = Reply::json(500, json!({"code":"internal_error"}));
-    failed.headers.clear(); // Exercise the real backoff, not Retry-After: 0.
+    failed.headers.clear();
     let server = Server::start_sequence(vec![failed, Reply::sse(stream(&frozen))]).await;
     let cancel = CancellationToken::new();
     let started = tokio::time::Instant::now();
@@ -4539,7 +4640,6 @@ async fn retry_after_wait_is_honoured_and_long_waits_are_not_shortened() {
 #[tokio::test]
 async fn reset_before_headers_or_first_body_byte_retries_but_4xx_never_do() {
     let frozen = snapshot(GenerationMode::Strict);
-    // The initial successful response's socket closes without its promised first byte.
     let mut reset = Reply::sse(vec![]);
     reset.declared_length = Some(100);
     let server = Server::start_sequence(vec![reset, Reply::sse(stream(&frozen))]).await;
@@ -4587,7 +4687,6 @@ async fn read_only_preflight_network_failures_do_not_claim_an_unknown_generation
 
 #[tokio::test]
 async fn an_unreachable_provider_fails_at_once_instead_of_retrying() {
-    // Bind and drop a listener so the port is closed: the connection is refused immediately.
     let port = std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()

@@ -2,55 +2,40 @@ use super::*;
 
 impl AppView {
     pub(super) fn render_activity(&self, cx: &Context<Self>) -> Div {
-        let latest = [
-            ("generation", self.cache.get("generation")),
-            ("export", self.cache.get("export")),
-        ]
-        .into_iter()
-        .filter_map(|(kind, job)| {
-            let job = job?;
-            let id = job["jobId"]
-                .as_str()
-                .and_then(|id| Uuid::parse_str(id).ok())?;
-            let started = self.job_started.get(&id)?;
-            Some((kind, job.clone(), id, *started))
-        })
-        .max_by_key(|(_, _, _, started)| *started);
-        let Some((kind, job, id, started)) = latest else {
+        let Some(job) = self.cache.get("export") else {
             return div();
         };
-        let starting = self.pending.iter().any(|p| {
-            p.args["jobId"] == json!(id)
-                && matches!(
-                    p.command.as_str(),
-                    "start_generation" | "retry_generation" | "start_export"
-                )
-        });
+        let Some(id) = job["jobId"]
+            .as_str()
+            .and_then(|id| Uuid::parse_str(id).ok())
+        else {
+            return div();
+        };
+        let Some(started) = self.job_started.get(&id).copied() else {
+            return div();
+        };
+        let starting = self
+            .pending
+            .iter()
+            .any(|p| p.args["jobId"] == json!(id) && p.command == "start_export");
         let status = job["status"].as_str().unwrap_or_default();
         let active = starting || matches!(status, "generating" | "applying" | "sending");
         let label = if active {
             format!(
-                "{} · {}:{:02}",
-                if kind == "generation" {
-                    "Designing…"
-                } else {
-                    "Exporting…"
-                },
+                "Exporting… · {}:{:02}",
                 started.elapsed().as_secs() / 60,
                 started.elapsed().as_secs() % 60
             )
         } else {
-            match (kind, status) {
-                ("generation", "applied") => "Design updated".into(),
-                ("generation", "ready") => "Design ready to review".into(),
-                ("export", "ready") => {
+            match status {
+                "ready" => {
                     if job["kind"] == "comment" {
                         "Comment updated".into()
                     } else {
                         "Export ready".into()
                     }
                 }
-                (_, "failed" | "unknown" | "blocked" | "cancelled") => job["message"]
+                "failed" | "unknown" | "blocked" | "cancelled" => job["message"]
                     .as_str()
                     .unwrap_or("The operation stopped. Your work is safe.")
                     .into(),
@@ -73,17 +58,7 @@ impl AppView {
             pill = pill.child(self.button(
                 "activity-stop",
                 "Cancel",
-                move |s, _, cx| {
-                    s.invoke(
-                        if kind == "generation" {
-                            "cancel_generation"
-                        } else {
-                            "cancel_export"
-                        },
-                        json!({"jobId":id}),
-                        cx,
-                    )
-                },
+                move |s, _, cx| s.invoke("cancel_export", json!({"jobId": id}), cx),
                 cx,
             ));
         } else {
@@ -91,13 +66,7 @@ impl AppView {
                 pill = pill.child(self.button(
                     "activity-retry",
                     "Try again",
-                    move |s, _, cx| {
-                        if kind == "generation" {
-                            s.invoke("retry_generation", json!({"jobId":id}), cx);
-                        } else {
-                            s.invoke("start_export", json!({"jobId":id}), cx);
-                        }
-                    },
+                    move |s, _, cx| s.invoke("start_export", json!({"jobId": id}), cx),
                     cx,
                 ));
             }
@@ -114,7 +83,7 @@ impl AppView {
         pill = pill.child(self.button(
             "activity-details",
             "Details",
-            move |s, _, cx| s.show_panel(kind, cx),
+            move |s, _, cx| s.show_panel("export", cx),
             cx,
         ));
         div()

@@ -1,4 +1,3 @@
-//! Path, archive and bounded-read policy shared by source import and export.
 use crate::io;
 use desegnos_core::{Error, Result};
 use std::{

@@ -5,7 +5,6 @@ use gpui_component::input::{Input, InputEvent};
 
 const RECENT_LIMIT: usize = 6;
 const MAX_ROWS: usize = 80;
-/// `--duration-fast`, the length of the palette's `palette-in`.
 const PALETTE_IN: Duration = Duration::from_millis(100);
 
 gpui::actions!(desegnos, [PaletteFirst, PaletteLast]);
@@ -27,19 +26,19 @@ struct PaletteCommand {
 }
 
 fn fuzzy_score(needle: &str, haystack: &str) -> Option<f64> {
-    let haystack = haystack.chars().collect::<Vec<_>>();
+    let mut characters = haystack.chars().enumerate();
+    let mut previous = None;
     let mut index = 0;
     let mut score = 0.;
-    let mut streak = 0i32;
+    let mut streak = 0;
     for character in needle.chars() {
-        let mut found = index;
-        while found < haystack.len() && haystack[found] != character {
-            found += 1;
-        }
-        if found >= haystack.len() {
-            return None;
-        }
-        let start = found == 0 || haystack[found - 1] == ' ' || haystack[found - 1] == '-';
+        let (found, start) = loop {
+            let (position, next) = characters.next()?;
+            let before = previous.replace(next);
+            if next == character {
+                break (position, matches!(before, None | Some(' ' | '-')));
+            }
+        };
         streak = if found == index { streak + 1 } else { 0 };
         score += 6.
             + if start { 8. } else { 0. }
@@ -47,7 +46,7 @@ fn fuzzy_score(needle: &str, haystack: &str) -> Option<f64> {
             - ((found - index) as f64).min(4.);
         index = found + 1;
     }
-    Some(score - haystack.len() as f64 * 0.15)
+    Some(score - (index + characters.count()) as f64 * 0.15)
 }
 
 fn rank(commands: &[PaletteCommand], query: &str, recents: &[String]) -> Vec<usize> {
@@ -83,7 +82,7 @@ fn rank(commands: &[PaletteCommand], query: &str, recents: &[String]) -> Vec<usi
     let mut seen = BTreeSet::new();
     let mut unique = Vec::new();
     for (order, _, _) in scored {
-        if !seen.insert(commands[order].id.clone()) {
+        if !seen.insert(commands[order].id.as_str()) {
             continue;
         }
         unique.push(order);
@@ -95,8 +94,6 @@ fn rank(commands: &[PaletteCommand], query: &str, recents: &[String]) -> Vec<usi
 }
 
 impl AppView {
-    /// The host settings keep the palette's recents, as the React app keeps them in its
-    /// `desegnos.recent-commands` preference: newest first, deduplicated, at most six.
     pub(super) fn load_recent_commands(&mut self, value: &Value) {
         let Some(ids) = value.get("recentCommands").and_then(Value::as_array) else {
             return;
@@ -134,6 +131,20 @@ impl AppView {
             })
             .collect::<Vec<_>>();
         self.palette_menu_commands(&self.menu_entries(), &mut commands);
+        for (section, label) in [
+            (SettingsSection::Appearance, "Appearance settings"),
+            (SettingsSection::Ai, "AI settings"),
+            (SettingsSection::WebSearch, "Web Search settings"),
+        ] {
+            commands.push(PaletteCommand {
+                id: format!("settings:{}", section.slug()),
+                label: label.to_owned(),
+                keys: String::new(),
+                disabled: false,
+                disabled_reason: String::new(),
+                run: PaletteRun::Menu(MenuAction::Settings(section)),
+            });
+        }
         commands
     }
     fn palette_menu_commands(&self, entries: &[MenuEntry], commands: &mut Vec<PaletteCommand>) {
@@ -178,14 +189,16 @@ impl AppView {
         });
         selected.or_else(|| results.iter().position(|command| !command.disabled))
     }
-    pub(super) fn palette_move(&mut self, step: i32, cx: &mut Context<Self>) {
-        let results = self.palette_results(cx);
-        let runnable = results
+    fn palette_runnable(results: &[PaletteCommand]) -> Vec<usize> {
+        results
             .iter()
             .enumerate()
-            .filter(|(_, command)| !command.disabled)
-            .map(|(index, _)| index)
-            .collect::<Vec<_>>();
+            .filter_map(|(index, command)| (!command.disabled).then_some(index))
+            .collect()
+    }
+    pub(super) fn palette_move(&mut self, step: i32, cx: &mut Context<Self>) {
+        let results = self.palette_results(cx);
+        let runnable = Self::palette_runnable(&results);
         if runnable.is_empty() {
             return;
         }
@@ -201,10 +214,6 @@ impl AppView {
         self.palette_active = Some(results[runnable[next]].id.clone());
         cx.notify();
     }
-    /// The search field handles Home and End itself and stops the keystroke before the
-    /// palette's key listener sees it, so bind them to palette actions here: these bindings are
-    /// added after the field's own, and only under the palette's key context, so they win there
-    /// and leave Home and End alone in every other text field.
     pub(super) fn bind_palette_edges(cx: &mut App) {
         cx.bind_keys([
             KeyBinding::new("home", PaletteFirst, Some("Palette > Input")),
@@ -213,12 +222,7 @@ impl AppView {
     }
     pub(super) fn palette_edge(&mut self, first: bool, cx: &mut Context<Self>) {
         let results = self.palette_results(cx);
-        let runnable = results
-            .iter()
-            .enumerate()
-            .filter(|(_, command)| !command.disabled)
-            .map(|(index, _)| index)
-            .collect::<Vec<_>>();
+        let runnable = Self::palette_runnable(&results);
         if let Some(index) = if first {
             runnable.first()
         } else {
@@ -406,10 +410,6 @@ impl AppView {
                     ),
             )
             .child(list);
-        // `palette-in` fades the card in while it slides down 4px, and reduced motion drops
-        // both. GPUI keeps an animation's progress by element id, so the id carries the open it
-        // arrived on: a palette opened again after being closed fades in again instead of
-        // inheriting the finished fade.
         let card = if crate::platform::prefers_reduced_motion() {
             card.into_any_element()
         } else {
@@ -427,10 +427,6 @@ impl AppView {
         div()
             .absolute()
             .inset_0()
-            // The palette renders outside the editor root that carries the key listener, so
-            // keys typed into the search input only bubble to this overlay: send them to the
-            // same handler so Enter runs the highlighted command and the arrows move it. Home
-            // and End arrive as palette actions instead, bound in `bind_palette_edges`.
             .key_context("Palette")
             .on_key_down(cx.listener(Self::key))
             .on_action(cx.listener(|view, _: &PaletteFirst, _, cx| view.palette_edge(true, cx)))
@@ -440,6 +436,7 @@ impl AppView {
             .items_start()
             .pt(px((TOP + crate::theme::SPACE_3 as f64) as f32))
             .px(px(crate::theme::SPACE_4))
+            .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Left, cx.listener(|s, _, _, cx| {
                 if s.palette_open {
                     s.palette_open = false;
@@ -521,6 +518,14 @@ mod tests {
     }
 
     #[test]
+    fn fuzzy_score_counts_unicode_characters_and_word_boundaries() {
+        assert_eq!(fuzzy_score("é", "a-é"), Some(12. - 3. * 0.15));
+        assert_eq!(fuzzy_score("ab", "a🌊b"), Some(19. - 3. * 0.15));
+        assert_eq!(fuzzy_score("é🌊", "é🌊"), Some(23. - 2. * 0.15));
+        assert_eq!(fuzzy_score("ä", "a"), None);
+    }
+
+    #[test]
     fn ranking_puts_recents_first_without_a_query() {
         let commands = vec![command("a", "Alpha"), command("b", "Beta")];
         assert_eq!(rank(&commands, "", &["b".into()]), vec![1, 0]);
@@ -535,7 +540,6 @@ mod tests {
             command("c", "Open file"),
         ];
         let ranked = rank(&commands, "open", &["c".into(), "a".into()]);
-        // The shorter label wins on the length penalty even with a recent first.
         assert_eq!(ranked, vec![2, 0]);
         let ranked = rank(&commands, "e", &[]);
         assert_eq!(ranked[0], 1);

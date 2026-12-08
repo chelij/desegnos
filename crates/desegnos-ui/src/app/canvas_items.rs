@@ -1,69 +1,100 @@
 use super::*;
 use desegnos_core::{
-    BoundaryKind, PageSize, Pointer, PointerKind, PointerSource, PointerTarget, ReferenceKind,
+    BoundaryKind, PageSize, Pointer, PointerKind, PointerSource, PointerTarget, Project,
+    ReferenceKind, RequestPoint,
 };
-use gpui_component::input::Input;
 
 impl AppView {
-    pub(super) fn pointer_points(
+    pub(super) fn canvas_target_rect(
         &self,
-        pointer: &Pointer,
-    ) -> Option<(desegnos_core::RequestPoint, desegnos_core::RequestPoint)> {
-        use desegnos_core::RequestPoint;
-        let endpoint =
-            |page: Uuid, size: Option<Uuid>, element: Option<Uuid>| -> Option<RequestPoint> {
-                let r = if let Some(id) = element {
-                    self.hits
-                        .iter()
-                        .find(|h| {
-                            h.page == page && h.element.id == id && size.is_none_or(|s| s == h.size)
-                        })
-                        .map(|h| h.rect)
-                } else {
-                    self.canvas_project()
-                        .page(page)
-                        .ok()
-                        .and_then(|p| p.sizes.iter().find(|s| size.is_none_or(|id| s.id == id)))
-                        .map(|s| Rect {
-                            x: s.x,
-                            y: s.y,
-                            width: s.width as f64,
-                            height: s.height as f64,
-                        })
-                }?;
-                Some(RequestPoint {
-                    x: r.x + r.width / 2.,
-                    y: r.y + r.height / 2.,
+        project: &Project,
+        page: Uuid,
+        size: Option<Uuid>,
+        element: Option<Uuid>,
+    ) -> Option<Rect> {
+        if let Some(id) = element {
+            self.hits
+                .iter()
+                .find(|h| h.page == page && h.element.id == id && size.is_none_or(|s| s == h.size))
+                .map(|h| h.rect)
+        } else {
+            project
+                .page(page)
+                .ok()
+                .and_then(|p| p.sizes.iter().find(|s| size.is_none_or(|id| s.id == id)))
+                .map(|s| Rect {
+                    x: s.x,
+                    y: s.y,
+                    width: s.width as f64,
+                    height: s.height as f64,
                 })
-            };
-        let from = match pointer.from {
+        }
+    }
+
+    fn pointer_point(
+        &self,
+        project: &Project,
+        page: Uuid,
+        size: Option<Uuid>,
+        element: Option<Uuid>,
+    ) -> Option<RequestPoint> {
+        let r = self.canvas_target_rect(project, page, size, element)?;
+        Some(RequestPoint {
+            x: r.x + r.width / 2.,
+            y: r.y + r.height / 2.,
+        })
+    }
+
+    fn reference_point(project: &Project, item_id: Uuid) -> Option<RequestPoint> {
+        project
+            .reference
+            .iter()
+            .find(|r| r.id == item_id)
+            .map(|r| RequestPoint {
+                x: r.rect.x + r.rect.width / 2.,
+                y: r.rect.y + r.rect.height / 2.,
+            })
+    }
+
+    fn pointer_from(&self, project: &Project, from: &PointerSource) -> Option<RequestPoint> {
+        match from {
             PointerSource::Element {
                 page_id,
                 element_id,
                 size_id,
-            } => endpoint(page_id, size_id, Some(element_id)),
-            PointerSource::Boundary { page_id, size_id } => endpoint(page_id, size_id, None),
-        }?;
-        let to = match &pointer.to {
+            } => self.pointer_point(project, *page_id, *size_id, Some(*element_id)),
+            PointerSource::Boundary { page_id, size_id } => {
+                self.pointer_point(project, *page_id, *size_id, None)
+            }
+        }
+    }
+
+    fn pointer_to(&self, project: &Project, to: &PointerTarget) -> Option<RequestPoint> {
+        match to {
             PointerTarget::Element {
                 page_id,
                 element_id,
                 size_id,
-            } => endpoint(*page_id, *size_id, Some(*element_id)),
-            PointerTarget::Boundary { page_id, size_id } => endpoint(*page_id, *size_id, None),
-            PointerTarget::Reference { item_id } => self
-                .canvas_project()
-                .reference
-                .iter()
-                .find(|r| r.id == *item_id)
-                .map(|r| RequestPoint {
-                    x: r.rect.x + r.rect.width / 2.,
-                    y: r.rect.y + r.rect.height / 2.,
-                }),
+            } => self.pointer_point(project, *page_id, *size_id, Some(*element_id)),
+            PointerTarget::Boundary { page_id, size_id } => {
+                self.pointer_point(project, *page_id, *size_id, None)
+            }
+            PointerTarget::Reference { item_id } => Self::reference_point(project, *item_id),
+            PointerTarget::Url { .. } => None,
+        }
+    }
+
+    pub(super) fn pointer_points(
+        &self,
+        pointer: &Pointer,
+    ) -> Option<(RequestPoint, RequestPoint)> {
+        let from = self.pointer_from(self.canvas_project(), &pointer.from)?;
+        let to = match &pointer.to {
             PointerTarget::Url { .. } => Some(RequestPoint {
                 x: from.x + 160. / self.camera[2],
                 y: from.y + 80. / self.camera[2],
             }),
+            to => self.pointer_to(self.canvas_project(), to),
         }?;
         Some((from, to))
     }
@@ -79,6 +110,24 @@ impl AppView {
             })
             .map(|(p, s)| (p, s.clone()))
     }
+    pub(super) fn boundary_target(
+        &self,
+        fallback: impl FnOnce(&Project) -> Option<&desegnos_core::Page>,
+    ) -> Option<(Uuid, Uuid)> {
+        self.boundary
+            .or_else(|| self.selected.map(|(page, _, size)| (page, size)))
+            .or_else(|| {
+                let page = fallback(self.session.project())?;
+                page.sizes.first().map(|size| (page.id, size.id))
+            })
+    }
+    pub(super) fn insertion_index(&self, page: Uuid) -> usize {
+        self.session
+            .project()
+            .page(page)
+            .map(|p| p.elements.len())
+            .unwrap_or(0)
+    }
     pub(super) fn item_tool(
         &mut self,
         e: &MouseDownEvent,
@@ -88,8 +137,7 @@ impl AppView {
         if e.button != MouseButton::Left || self.tool == "pan" || self.hold_pan || self.hold_zoom {
             return false;
         }
-        let x = (f64::from(e.position.x) - self.camera[0]) / self.camera[2];
-        let y = (f64::from(e.position.y) - self.camera[1]) / self.camera[2];
+        let (x, y) = transform::camera_world(self.camera, e.position);
         if matches!(self.tool, "boundary" | "note" | "request") {
             return false;
         }
@@ -97,13 +145,7 @@ impl AppView {
             .hits
             .iter()
             .rev()
-            .find(|h| {
-                h.painted
-                    && x >= h.rect.x
-                    && y >= h.rect.y
-                    && x <= h.rect.x + h.rect.width
-                    && y <= h.rect.y + h.rect.height
-            })
+            .find(|h| h.painted && super::canvas_edit::world_contains(h.rect, x, y))
             .cloned();
         let boundary = self.boundary_at(x, y);
         let reference = self
@@ -112,12 +154,7 @@ impl AppView {
             .reference
             .iter()
             .rev()
-            .find(|r| {
-                x >= r.rect.x
-                    && y >= r.rect.y
-                    && x <= r.rect.x + r.rect.width
-                    && y <= r.rect.y + r.rect.height
-            })
+            .find(|r| super::canvas_edit::world_contains(r.rect, x, y))
             .map(|r| r.id);
         if self.tool == "pointer" {
             if let Some(from) = self.pointer_start.take() {
@@ -205,16 +242,30 @@ impl AppView {
         }
         false
     }
-    pub(super) fn render_canvas_items(&self, _: &mut Window, cx: &Context<Self>) -> Div {
+    pub(super) fn render_canvas_items(&mut self, window: &mut Window, cx: &Context<Self>) -> Div {
         let [x, y, z] = self.camera;
         let mut layer = div().absolute().inset_0();
-        for item in &self.canvas_project().reference {
+        let project = self
+            .display_project
+            .as_ref()
+            .unwrap_or_else(|| self.session.project());
+        let viewport = window.viewport_size();
+        for item in &project.reference {
             let r = item.rect;
+            let left = x + r.x * z;
+            let top = y + r.y * z;
+            if left >= f64::from(viewport.width)
+                || top >= f64::from(viewport.height)
+                || left + r.width * z <= LEFT
+                || top + r.height * z <= TOP
+            {
+                continue;
+            }
             let mut node = div()
                 .text_color(rgb(0x222222))
                 .absolute()
-                .left(px((x - LEFT + r.x * z) as f32))
-                .top(px((y - TOP + r.y * z) as f32))
+                .left(px((left - LEFT) as f32))
+                .top(px((top - TOP) as f32))
                 .w(px((r.width * z) as f32))
                 .h(px((r.height * z) as f32))
                 .p_2()
@@ -233,16 +284,18 @@ impl AppView {
                     .child(url.clone()),
                 ReferenceKind::Swatch { color: fill } => node.bg(color(fill)),
                 ReferenceKind::Image { picture, .. } => {
-                    if let Some((mime, bytes)) = self.canvas_project().picture_bytes(*picture) {
-                        if let Some(format) = ImageFormat::from_mime_type(&mime) {
-                            node.child(
-                                img(Arc::new(Image::from_bytes(format, bytes)))
-                                    .size_full()
-                                    .object_fit(ObjectFit::Contain),
-                            )
-                        } else {
-                            node
-                        }
+                    let image = project.pictures.get(picture).and_then(|source| {
+                        let (_, image) = self.reference_images.entry(*picture).or_insert_with(|| {
+                            let image = project.picture_bytes(*picture).and_then(|(mime, bytes)| {
+                                ImageFormat::from_mime_type(&mime)
+                                    .map(|format| Arc::new(Image::from_bytes(format, bytes)))
+                            });
+                            (source.clone(), image)
+                        });
+                        image.clone()
+                    });
+                    if let Some(image) = image {
+                        node.child(img(image).size_full().object_fit(ObjectFit::Contain))
                     } else {
                         node
                     }
@@ -251,62 +304,21 @@ impl AppView {
             };
             layer = layer.child(node);
         }
-        let endpoint =
-            |page: Uuid, size: Option<Uuid>, element: Option<Uuid>| -> Option<Point<Pixels>> {
-                let r = if let Some(id) = element {
-                    self.hits
-                        .iter()
-                        .find(|h| {
-                            h.page == page && h.element.id == id && size.is_none_or(|s| s == h.size)
-                        })
-                        .map(|h| h.rect)
-                } else {
-                    self.session
-                        .project()
-                        .page(page)
-                        .ok()
-                        .and_then(|p| p.sizes.iter().find(|s| size.is_none_or(|id| s.id == id)))
-                        .map(|s| Rect {
-                            x: s.x,
-                            y: s.y,
-                            width: s.width as f64,
-                            height: s.height as f64,
-                        })
-                }?;
-                Some(point(
-                    px((x + (r.x + r.width / 2.) * z) as f32),
-                    px((y + (r.y + r.height / 2.) * z) as f32),
-                ))
-            };
+        let screen = |p: RequestPoint| {
+            point(
+                px((x + p.x * z) as f32),
+                px((y + p.y * z) as f32),
+            )
+        };
         for pointer in &self.canvas_project().pointers {
-            let from = match pointer.from {
-                PointerSource::Element {
-                    page_id,
-                    element_id,
-                    size_id,
-                } => endpoint(page_id, size_id, Some(element_id)),
-                PointerSource::Boundary { page_id, size_id } => endpoint(page_id, size_id, None),
-            };
+            let from = self
+                .pointer_from(self.session.project(), &pointer.from)
+                .map(screen);
             let to = match &pointer.to {
-                PointerTarget::Element {
-                    page_id,
-                    element_id,
-                    size_id,
-                } => endpoint(*page_id, *size_id, Some(*element_id)),
-                PointerTarget::Boundary { page_id, size_id } => endpoint(*page_id, *size_id, None),
-                PointerTarget::Reference { item_id } => self
-                    .session
-                    .project()
-                    .reference
-                    .iter()
-                    .find(|r| r.id == *item_id)
-                    .map(|r| {
-                        point(
-                            px((x + (r.rect.x + r.rect.width / 2.) * z) as f32),
-                            px((y + (r.rect.y + r.rect.height / 2.) * z) as f32),
-                        )
-                    }),
-                PointerTarget::Url { .. } => from.map(|p| point(p.x + px(160.), p.y + px(80.))),
+                PointerTarget::Url { .. } => {
+                    from.map(|p| point(p.x + px(160.), p.y + px(80.)))
+                }
+                to => self.pointer_to(self.session.project(), to).map(screen),
             };
             let (Some(from), Some(to)) = (from, to) else {
                 continue;
@@ -380,13 +392,12 @@ impl AppView {
         let id = item.id;
         match &item.kind {
             ReferenceKind::Note { text } => {
-                let state = self.property_state(
+                body = body.child(self.field_note(
                     &format!("reference-{id}-note"),
+                    "Note",
                     text,
                     "Reference note",
-                    FieldMode::Multiline,
-                    false,
-                    Rc::new(move |s, text, cx| {
+                    move |s, text, cx| {
                         s.execute(
                             Command::UpdateReferenceItem {
                                 item_id: id,
@@ -398,37 +409,10 @@ impl AppView {
                             },
                             cx,
                         );
-                    }),
-                    None,
+                    },
                     window,
                     cx,
-                );
-                let t = crate::theme::tokens(cx);
-                body = body.child(
-                    div()
-                        .w_full()
-                        .min_w(px(0.))
-                        .flex()
-                        .flex_col()
-                        .gap(px(crate::theme::SPACE_3))
-                        .child(
-                            div()
-                                .text_size(px(crate::theme::TEXT_XS))
-                                .font_weight(crate::theme::WEIGHT_REGULAR)
-                                .text_color(t.muted)
-                                .child("Note"),
-                        )
-                        .child(
-                            Input::new(&state)
-                                .small()
-                                .h(px(84.))
-                                .w_full()
-                                .rounded(px(crate::theme::RADIUS_SM))
-                                .border_color(t.border)
-                                .bg(t.surface_raised)
-                                .text_size(px(crate::theme::TEXT_SM)),
-                        ),
-                );
+                ));
             }
             ReferenceKind::Link { url, title } => {
                 body = body.child(self.field_labeled_text(
@@ -581,13 +565,12 @@ impl AppView {
         let id = pointer.id;
         let broken = pointer.is_broken(self.session.project());
         body = self.pointer_endpoints(body, &pointer, window, cx);
-        let state = self.property_state(
+        body = body.child(self.field_note(
             &format!("pointer-comment-{id}"),
+            "Comment",
             &pointer.comment,
             "What should this pointer do?",
-            FieldMode::Multiline,
-            false,
-            Rc::new(move |s, text, cx| {
+            move |s, text, cx| {
                 s.execute(
                     Command::UpdatePointer {
                         pointer_id: id,
@@ -598,37 +581,10 @@ impl AppView {
                     },
                     cx,
                 );
-            }),
-            None,
+            },
             window,
             cx,
-        );
-        let t = crate::theme::tokens(cx);
-        body = body.child(
-            div()
-                .w_full()
-                .min_w(px(0.))
-                .flex()
-                .flex_col()
-                .gap(px(crate::theme::SPACE_3))
-                .child(
-                    div()
-                        .text_size(px(crate::theme::TEXT_XS))
-                        .font_weight(crate::theme::WEIGHT_REGULAR)
-                        .text_color(t.muted)
-                        .child("Comment"),
-                )
-                .child(
-                    Input::new(&state)
-                        .small()
-                        .h(px(84.))
-                        .w_full()
-                        .rounded(px(crate::theme::RADIUS_SM))
-                        .border_color(t.border)
-                        .bg(t.surface_raised)
-                        .text_size(px(crate::theme::TEXT_SM)),
-                ),
-        );
+        ));
         let note = if broken {
             None
         } else {
@@ -654,7 +610,6 @@ impl AppView {
         body
     }
 
-    /// React keeps the Sizes add row closed until its header '+' is pressed.
     fn size_add_open(&self) -> bool {
         self.cache
             .get("boundary-size-add")
@@ -687,8 +642,6 @@ impl AppView {
         let Some(last) = page.sizes.last().cloned() else {
             return;
         };
-        // A linked size of the same width already covers this preset: focus it instead of adding
-        // a duplicate, as React does. The base size is never a match.
         let existing = if preset {
             page.sizes
                 .iter()
@@ -711,8 +664,6 @@ impl AppView {
             x: last.x + last.width as f64 + desegnos_core::TEMPLATE_GAP as f64,
             y: last.y,
         };
-        // React anchors the new size beside its page's last size and pushes only the neighbours
-        // it overlaps, using the same rows and gaps the canvas view draws.
         let (size, moves) =
             super::boundary_layout::place_added(self.session.project(), page_id, &size);
         self.execute(
@@ -727,23 +678,16 @@ impl AppView {
         self.select_boundary_size(page_id, size.id, cx);
     }
 
-    /// Selecting the size an add produced, as React focuses the new boundary once it exists.
     pub(super) fn select_boundary_size(
         &mut self,
         page_id: Uuid,
         size_id: Uuid,
         cx: &mut Context<Self>,
     ) {
-        self.boundary = Some((page_id, size_id));
-        self.selected = None;
-        self.additional.clear();
-        self.selected_items.clear();
-        self.reference = None;
-        self.pointer = None;
+        self.select_boundary(page_id, size_id);
         cx.notify();
     }
 
-    /// A linked size's height behaviour, keeping "Grow" or "Fixed" legible in the field.
     fn boundary_kind_select(
         &mut self,
         key: &str,
@@ -785,6 +729,60 @@ impl AppView {
             .child(crate::ui::props_select(&state, Some(px(72.)), cx))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn update_page_size(
+        &mut self,
+        page_id: Uuid,
+        size_id: Uuid,
+        label: Option<String>,
+        width: Option<u32>,
+        height: Option<u32>,
+        kind: Option<BoundaryKind>,
+        cx: &mut Context<Self>,
+    ) {
+        let Ok(page) = self.session.project().page(page_id) else {
+            return;
+        };
+        let Some(mut resized) = page.size(size_id).cloned() else {
+            return;
+        };
+        let unchanged = label.as_ref().is_none_or(|label| &resized.label == label)
+            && width.is_none_or(|width| resized.width == width)
+            && height.is_none_or(|height| resized.height == height)
+            && kind.is_none_or(|kind| resized.kind == kind);
+        if unchanged {
+            return;
+        }
+        let changes_label = label.is_some();
+        if let Some(label) = label {
+            resized.label = label;
+        }
+        if let Some(width) = width {
+            resized.width = width;
+        }
+        if let Some(height) = height {
+            resized.height = height;
+        }
+        if let Some(kind) = kind {
+            resized.kind = kind;
+        }
+        let (moves, reference) =
+            super::boundary_layout::place(self.session.project(), page_id, &resized);
+        self.execute(
+            Command::UpdatePageSize {
+                page_id,
+                size_id,
+                label: changes_label.then(|| resized.label.clone()),
+                width: Some(resized.width).filter(|_| width.is_some()),
+                height: Some(resized.height).filter(|_| height.is_some()),
+                kind,
+                moves,
+                reference,
+            },
+            cx,
+        );
+    }
+
     pub(super) fn boundary_properties(
         &mut self,
         mut body: Stateful<Div>,
@@ -802,7 +800,6 @@ impl AppView {
             return body;
         };
         let t = crate::theme::tokens(cx);
-        // People make pages, slides and images; "boundary" is the app's word, not theirs.
         let kind_word = match page.output {
             desegnos_core::OutputType::Slide => "Slide",
             desegnos_core::OutputType::Image => "Image",
@@ -834,7 +831,6 @@ impl AppView {
             window,
             cx,
         ));
-        // Slugs belong to web pages; slides and images ship with their own names.
         if page.output == desegnos_core::OutputType::Webpage {
             let state = self.property_state(
                 &format!("boundary-path-{page_id}"),
@@ -877,17 +873,6 @@ impl AppView {
                     .children(hint),
             );
         }
-        let request_text = self
-            .boundary_request(page_id)
-            .map(|request| request.text)
-            .unwrap_or_default();
-        body = body.child(self.request_box(
-            &format!("boundary-request-{size_id}"),
-            &request_text,
-            move |s, text, cx| s.set_boundary_request(page_id, size_id, text, cx),
-            window,
-            cx,
-        ));
         let source = desegnos_core::PointerSource::Boundary {
             page_id,
             size_id: None,
@@ -996,8 +981,6 @@ impl AppView {
 
         let base_id = page.base_size_id();
         let base_width = page.sizes.first().map_or(size.width, |first| first.width);
-        // React offers a different preset list per output kind: web pages tune linked breakpoints,
-        // while a slide or an image has one canvas size, so its presets retune that base size.
         let web_presets = [
             desegnos_core::SizePreset::Phone,
             desegnos_core::SizePreset::Tablet,
@@ -1005,12 +988,10 @@ impl AppView {
         ]
         .map(|preset| preset.dimensions(0, 0));
         let output_presets: Vec<(String, u32, u32)> = match page.output {
-            // 16:9 is the slide deck template's size; 4:3 is React's second slide preset.
             desegnos_core::OutputType::Slide => vec![
                 ("16:9".to_owned(), 1920, 1080),
                 ("4:3".to_owned(), 1024, 768),
             ],
-            // Square is the social image template's size; the rest are React's image presets.
             desegnos_core::OutputType::Image => vec![
                 ("Square".to_owned(), 1080, 1080),
                 ("Portrait".to_owned(), 1080, 1350),
@@ -1028,7 +1009,6 @@ impl AppView {
         for linked in page.sizes.clone() {
             let linked_id = linked.id;
             let is_base = linked_id == base_id;
-            // Slides and images name a size by the preset it matches, else by its pixels.
             let size_name = if fixed_presets {
                 output_presets
                     .iter()
@@ -1052,8 +1032,6 @@ impl AppView {
                 .text_size(px(crate::theme::TEXT_XS))
                 .text_color(if is_base { t.muted } else { t.text });
             if let Some(label) = &label {
-                // The multi-size page's Base tag is the small tracked uppercase label; linked
-                // size names are arbitrary user text, so they keep normal shaping and spacing.
                 label_row = if is_base {
                     label_row.child(crate::theme::tracked(
                         label.to_uppercase(),
@@ -1070,8 +1048,6 @@ impl AppView {
                 .items_center()
                 .gap(px(crate::theme::SPACE_2))
                 .child(label_row);
-            // React shows the height-behaviour select only for web pages; a slide or an image has
-            // one fixed canvas size, so its sizes have no linked height behaviour to choose.
             if !fixed_presets {
                 head = head.child(self.boundary_kind_select(
                     &format!("boundary-kind-{linked_id}"),
@@ -1086,31 +1062,7 @@ impl AppView {
                         } else {
                             BoundaryKind::Screen
                         };
-                        let Ok(page) = s.session.project().page(page_id) else {
-                            return;
-                        };
-                        let Some(mut resized) = page.size(linked_id).cloned() else {
-                            return;
-                        };
-                        if resized.kind == kind {
-                            return;
-                        }
-                        resized.kind = kind;
-                        let (moves, reference) =
-                            super::boundary_layout::place(s.session.project(), page_id, &resized);
-                        s.execute(
-                            Command::UpdatePageSize {
-                                page_id,
-                                size_id: linked_id,
-                                label: None,
-                                width: None,
-                                height: None,
-                                kind: Some(kind),
-                                moves,
-                                reference,
-                            },
-                            cx,
-                        );
+                        s.update_page_size(page_id, linked_id, None, None, None, Some(kind), cx);
                     },
                     window,
                     cx,
@@ -1158,30 +1110,13 @@ impl AppView {
                     if !(low..=high).contains(&width) {
                         return;
                     }
-                    let Ok(page) = s.session.project().page(page_id) else {
-                        return;
-                    };
-                    let Some(mut resized) = page.size(linked_id).cloned() else {
-                        return;
-                    };
-                    let width = width as u32;
-                    if resized.width == width {
-                        return;
-                    }
-                    resized.width = width;
-                    let (moves, reference) =
-                        super::boundary_layout::place(s.session.project(), page_id, &resized);
-                    s.execute(
-                        Command::UpdatePageSize {
-                            page_id,
-                            size_id: linked_id,
-                            label: None,
-                            width: Some(width),
-                            height: None,
-                            kind: None,
-                            moves,
-                            reference,
-                        },
+                    s.update_page_size(
+                        page_id,
+                        linked_id,
+                        None,
+                        Some(width as u32),
+                        None,
+                        None,
                         cx,
                     );
                 },
@@ -1207,30 +1142,13 @@ impl AppView {
                     if !(low..=high).contains(&height) {
                         return;
                     }
-                    let Ok(page) = s.session.project().page(page_id) else {
-                        return;
-                    };
-                    let Some(mut resized) = page.size(linked_id).cloned() else {
-                        return;
-                    };
-                    let height = height as u32;
-                    if resized.height == height {
-                        return;
-                    }
-                    resized.height = height;
-                    let (moves, reference) =
-                        super::boundary_layout::place(s.session.project(), page_id, &resized);
-                    s.execute(
-                        Command::UpdatePageSize {
-                            page_id,
-                            size_id: linked_id,
-                            label: None,
-                            width: None,
-                            height: Some(height),
-                            kind: None,
-                            moves,
-                            reference,
-                        },
+                    s.update_page_size(
+                        page_id,
+                        linked_id,
+                        None,
+                        None,
+                        Some(height as u32),
+                        None,
                         cx,
                     );
                 },
@@ -1270,79 +1188,51 @@ impl AppView {
             .items_center()
             .gap(px(crate::theme::SPACE_2));
         for (label, width, height) in output_presets {
-            let mut button = crate::ui::dock_action(
+            let button = crate::ui::dock_action(
                 SharedString::from(format!("boundary-preset-{label}")),
                 label.clone(),
                 cx,
             )
-            .tooltip(crate::ui::tip(format!("{width} × {height}")));
-            if fixed_presets {
-                if selected_width == width && selected_height == height {
-                    button = crate::ui::active(button, cx);
-                }
-                presets = presets.child(button.on_click(cx.listener(move |s, _, _, cx| {
-                    let Some(base) = base else {
-                        return;
-                    };
-                    let Ok(page) = s.session.project().page(page_id) else {
-                        return;
-                    };
-                    let Some(mut resized) = page.size(base).cloned() else {
-                        return;
-                    };
-                    if resized.width == width && resized.height == height && resized.label == label
-                    {
-                        return;
-                    }
-                    resized.label = label.clone();
-                    resized.width = width;
-                    resized.height = height;
-                    let (moves, reference) =
-                        super::boundary_layout::place(s.session.project(), page_id, &resized);
-                    s.execute(
-                        Command::UpdatePageSize {
-                            page_id,
-                            size_id: base,
-                            label: Some(label.clone()),
-                            width: Some(width),
-                            height: Some(height),
-                            kind: None,
-                            moves,
-                            reference,
-                        },
-                        cx,
-                    );
-                })));
-                continue;
-            }
-            if selected_label == label.to_ascii_lowercase() || selected_width == width {
-                button = crate::ui::active(button, cx);
-            }
-            // A linked size of the same width already covers this preset: focus it instead.
-            let existing = page
-                .sizes
-                .iter()
-                .find(|candidate| {
-                    candidate.label.eq_ignore_ascii_case(&label) || candidate.width == width
-                })
-                .map(|candidate| candidate.id);
+            .tooltip(crate::ui::tip(format!("{width} × {height}")))
+            .when(
+                if fixed_presets {
+                    selected_width == width && selected_height == height
+                } else {
+                    selected_label == label.to_ascii_lowercase() || selected_width == width
+                },
+                |button| crate::ui::active(button, cx),
+            );
+            let existing = if fixed_presets {
+                base
+            } else {
+                page.sizes
+                    .iter()
+                    .find(|candidate| {
+                        candidate.label.eq_ignore_ascii_case(&label) || candidate.width == width
+                    })
+                    .map(|candidate| candidate.id)
+            };
             presets = presets.child(button.on_click(cx.listener(move |s, _, _, cx| {
-                match existing {
-                    Some(existing) => s.select_boundary_size(page_id, existing, cx),
-                    None => s.add_page_size(page_id, label.clone(), width, height, true, cx),
+                match (fixed_presets, existing) {
+                    (true, Some(base)) => s.update_page_size(
+                        page_id,
+                        base,
+                        Some(label.clone()),
+                        Some(width),
+                        Some(height),
+                        None,
+                        cx,
+                    ),
+                    (true, None) => {}
+                    (false, Some(id)) => s.select_boundary_size(page_id, id, cx),
+                    (false, None) => s.add_page_size(page_id, label.clone(), width, height, true, cx),
                 }
             })));
         }
         sizes = sizes.child(presets);
-        // React keeps the add row behind the header '+': pressing it reveals the preset buttons
-        // and the custom size fields together.
         let adding = self.size_add_open();
         if adding {
-            // Only web pages add linked breakpoints; slides and images already show their own
-            // presets above, and React leaves this add row off their dock.
             if !fixed_presets {
-                // The dock is narrower than three labels: grow the buttons to share their line and
-                // let the row wrap instead of pushing the last one past the panel's edge.
                 let mut add_presets = div()
                     .w_full()
                     .flex()
@@ -1381,7 +1271,6 @@ impl AppView {
             };
             let custom_valid = whole(&self.fields.value(&width_key, cx))
                 && whole(&self.fields.value(&height_key, cx));
-            // Four digits and the 'px' unit need real width: thirds of the row truncated them.
             let mut custom = div()
                 .w_full()
                 .flex()
@@ -1546,17 +1435,7 @@ impl AppView {
         height: u32,
         cx: &mut Context<Self>,
     ) {
-        let target = self
-            .boundary
-            .or_else(|| self.selected.map(|(p, _, s)| (p, s)))
-            .or_else(|| {
-                self.session
-                    .project()
-                    .pages
-                    .first()
-                    .and_then(|p| p.sizes.first().map(|s| (p.id, s.id)))
-            });
-        let Some((page, size)) = target else {
+        let Some((page, size)) = self.boundary_target(|project| project.pages.first()) else {
             self.error = Some("Add a boundary before placing a picture.".into());
             cx.notify();
             return;
@@ -1571,8 +1450,6 @@ impl AppView {
                 height: height.max(1) as f64 * scale,
             },
         );
-        // A pasted picture follows the page it lands on and the colours picked in
-        // Properties, as React's `placeElement` applies them.
         let page_ref = self.session.project().page(page).ok();
         let element = Self::for_background(element, page_ref);
         let element = self.with_picked_colours(
@@ -1580,12 +1457,7 @@ impl AppView {
             page_ref.map(|page| page.background.as_str()),
         );
         let id = element.id;
-        let index = self
-            .session
-            .project()
-            .page(page)
-            .map(|p| p.elements.len())
-            .unwrap_or(0);
+        let index = self.insertion_index(page);
         self.execute(
             Command::InsertElements {
                 page_id: page,

@@ -1,21 +1,28 @@
-//! Deterministic linked-size layout. Base geometry remains the source of truth.
 use crate::{
     Result, elements::Element, elements::ElementKind, elements::ElementLayout,
     elements::ElementOverride, elements::StackDirection, model::Page, model::Rect,
 };
 use uuid::Uuid;
 
-/// Rebuild automatic overrides, retaining every manually authored override.
 pub(crate) fn adapt_with_styles(
     page: &mut Page,
     size_id: Uuid,
     styles: &crate::model::ProjectStyles,
 ) -> Result<()> {
-    let base = page.base_size().clone();
+    adapt_with_styles_prepared(page, size_id, styles, None)
+}
+
+fn adapt_with_styles_prepared(
+    page: &mut Page,
+    size_id: Uuid,
+    styles: &crate::model::ProjectStyles,
+    prep: Option<&RootPrep>,
+) -> Result<()> {
+    let base_width = page.base_size().width;
     let size = page
         .size(size_id)
         .ok_or_else(|| crate::Error("This size no longer exists.".into()))?;
-    if size.width >= base.width {
+    if size.width >= base_width {
         return Ok(());
     }
     let width = f64::from(size.width);
@@ -25,10 +32,11 @@ pub(crate) fn adapt_with_styles(
     let height = children(
         &mut page.elements,
         size_id,
-        f64::from(base.width),
+        f64::from(base_width),
         width,
         &ElementLayout::Free,
         &mut measure,
+        prep,
     );
     page.size_mut(size_id).unwrap().height = height
         .ceil()
@@ -38,13 +46,27 @@ pub(crate) fn adapt_with_styles(
     Ok(())
 }
 
+pub(crate) fn adapt_narrower_sizes(page: &mut Page, styles: &crate::model::ProjectStyles) -> Result<()> {
+    let base_width = page.base_size().width;
+    let ids: Vec<_> = page.sizes.iter().filter(|size| size.width < base_width).map(|size| size.id).collect();
+    if let [id] = ids.as_slice() {
+        return adapt_with_styles(page, *id, styles);
+    }
+    if !ids.is_empty() {
+        let prep = RootPrep::new(&page.elements, f64::from(base_width));
+        for id in ids {
+            adapt_with_styles_prepared(page, id, styles, Some(&prep))?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn adapt_changed_pages(
     before: &crate::model::Project,
     after: &mut crate::model::Project,
 ) -> Result<()> {
     for page in &mut after.pages {
         let old = before.pages.iter().find(|p| p.id == page.id);
-        // Request history, names and size-only edits do not invalidate base geometry.
         fn same_base(a: &[Element], b: &[Element]) -> bool {
             a.len() == b.len()
                 && a.iter().zip(b).all(|(a, b)| {
@@ -64,7 +86,8 @@ pub(crate) fn adapt_changed_pages(
             && old.is_some_and(|p| {
                 p.base_size().width == page.base_size().width
                     && p.base_size().height == page.base_size().height
-                    && same_base(&p.elements, &page.elements)
+                    && ((after.linked.is_empty() && p.elements.ptr_eq(&page.elements))
+                        || same_base(&p.elements, &page.elements))
                     && p.sizes
                         .iter()
                         .map(|s| (s.id, s.width))
@@ -73,28 +96,85 @@ pub(crate) fn adapt_changed_pages(
         {
             continue;
         }
-        let ids: Vec<_> = page
-            .sizes
-            .iter()
-            .filter(|s| s.width < page.base_size().width)
-            .map(|s| s.id)
-            .collect();
-        for id in ids {
-            adapt_with_styles(page, id, &after.styles)?;
-        }
+        adapt_narrower_sizes(page, &after.styles)?;
     }
     Ok(())
 }
 
-fn decoration(e: &Element, siblings: &[Element], base_width: f64) -> bool {
-    fn visual_only(e: &Element) -> bool {
-        e.text.is_empty()
-            && matches!(
-                e.kind,
-                ElementKind::Box | ElementKind::Ellipse | ElementKind::Line | ElementKind::Group
-            )
-            && e.children.iter().all(visual_only)
+fn visual_only(e: &Element) -> bool {
+    e.text.is_empty()
+        && matches!(
+            e.kind,
+            ElementKind::Box | ElementKind::Ellipse | ElementKind::Line | ElementKind::Group
+        )
+        && e.children.iter().all(visual_only)
+}
+
+const DECORATION_INDEX_THRESHOLD: usize = 64;
+
+fn usable_rect(rect: &Rect) -> bool {
+    rect.x.is_finite()
+        && rect.y.is_finite()
+        && rect.width.is_finite()
+        && rect.height.is_finite()
+        && rect.width >= 0.0
+        && rect.height >= 0.0
+}
+
+fn contains_sibling(e: &Element, siblings: &[Element]) -> bool {
+    siblings.iter().any(|s| {
+        s.id != e.id
+            && s.visible
+            && s.rect.x >= e.rect.x
+            && s.rect.y >= e.rect.y
+            && s.rect.x + s.rect.width <= e.rect.x + e.rect.width
+            && s.rect.y + s.rect.height <= e.rect.y + e.rect.height
+    })
+}
+
+struct DecorationIndex<'a> {
+    siblings: &'a [Element],
+    by_x: Option<Vec<usize>>,
+}
+
+impl<'a> DecorationIndex<'a> {
+    fn new(siblings: &'a [Element]) -> Self {
+        let by_x = (siblings.len() >= DECORATION_INDEX_THRESHOLD
+            && siblings.iter().all(|s| usable_rect(&s.rect)))
+        .then(|| {
+            let mut order: Vec<usize> = (0..siblings.len()).collect();
+            order.sort_unstable_by(|&a, &b| {
+                siblings[a]
+                    .rect
+                    .x
+                    .total_cmp(&siblings[b].rect.x)
+                    .then(a.cmp(&b))
+            });
+            order
+        });
+        Self { siblings, by_x }
     }
+
+    fn contains(&self, e: &Element) -> bool {
+        let Some(order) = self.by_x.as_ref().filter(|_| usable_rect(&e.rect)) else {
+            return contains_sibling(e, self.siblings);
+        };
+        let right = e.rect.x + e.rect.width;
+        let start = order.partition_point(|&i| self.siblings[i].rect.x < e.rect.x);
+        let end = order.partition_point(|&i| self.siblings[i].rect.x <= right);
+        order[start..end].iter().any(|&i| {
+            let s = &self.siblings[i];
+            s.id != e.id
+                && s.visible
+                && s.rect.x >= e.rect.x
+                && s.rect.y >= e.rect.y
+                && s.rect.x + s.rect.width <= right
+                && s.rect.y + s.rect.height <= e.rect.y + e.rect.height
+        })
+    }
+}
+
+fn decoration(e: &Element, siblings: &DecorationIndex, base_width: f64) -> bool {
     if !visual_only(e) {
         return false;
     }
@@ -103,14 +183,20 @@ fn decoration(e: &Element, siblings: &[Element], base_width: f64) -> bool {
             e.kind,
             ElementKind::Ellipse | ElementKind::Line | ElementKind::Group
         )
-        || siblings.iter().any(|s| {
-            s.id != e.id
-                && s.visible
-                && s.rect.x >= e.rect.x
-                && s.rect.y >= e.rect.y
-                && s.rect.x + s.rect.width <= e.rect.x + e.rect.width
-                && s.rect.y + s.rect.height <= e.rect.y + e.rect.height
-        })
+        || siblings.contains(e)
+}
+
+#[cfg(test)]
+fn decoration_exhaustive(e: &Element, siblings: &[Element], base_width: f64) -> bool {
+    if !visual_only(e) {
+        return false;
+    }
+    e.rect.width >= base_width * 0.8
+        || matches!(
+            e.kind,
+            ElementKind::Ellipse | ElementKind::Line | ElementKind::Group
+        )
+        || contains_sibling(e, siblings)
 }
 
 fn has_text(e: &Element) -> bool {
@@ -150,6 +236,7 @@ fn place(
             rect.width,
             &layout,
             measure,
+            None,
         );
         return rect;
     }
@@ -166,11 +253,8 @@ fn place(
         } else {
             14.0
         };
-        // Display text is capped by the viewport too, not only by its own box: a headline
-        // built from one box per letter keeps each box's width but not its desktop size.
         let display_cap = (measure.viewport() * 0.16).max(minimum);
         style.text_style.size = (original * ratio).max(minimum).min(display_cap.max(14.0));
-        // Shrink only as far as the longest word needs to fit the box; never below 14 px.
         let longest = e
             .text
             .split_whitespace()
@@ -245,6 +329,7 @@ fn place(
             rect.width,
             &layout,
             measure,
+            None,
         );
         rect.height = rect.height.max(bottom).max(e.rect.height * ratio);
     }
@@ -261,6 +346,92 @@ fn place(
     rect
 }
 
+struct RootPrep {
+    duplicates: Vec<bool>,
+    decor: Vec<bool>,
+    decor_art: Vec<usize>,
+    indices: Vec<usize>,
+    any_decor: bool,
+    left: f64,
+    right: f64,
+}
+
+impl RootPrep {
+    fn new(elements: &[Element], base_width: f64) -> Self {
+        let duplicates: Vec<bool> = if elements.iter().all(|e| e.text.is_empty()) {
+            vec![false; elements.len()]
+        } else {
+            use std::collections::HashMap;
+            let mut by_text: HashMap<&str, Vec<usize>> = HashMap::new();
+            for (i, e) in elements.iter().enumerate() {
+                if !e.text.is_empty() {
+                    by_text.entry(e.text.as_str()).or_default().push(i);
+                }
+            }
+            elements
+                .iter()
+                .enumerate()
+                .map(|(i, e)| {
+                    if e.text.is_empty() {
+                        return false;
+                    }
+                    let positions = &by_text[e.text.as_str()];
+                    let first = positions.partition_point(|&j| j <= i);
+                    positions[first..].iter().any(|&j| {
+                        let s = &elements[j];
+                        (e.rect.x - s.rect.x).abs() < e.rect.width * 0.1
+                            && (e.rect.y - s.rect.y).abs() < e.rect.height * 0.1
+                    })
+                })
+                .collect()
+        };
+        let decor: Vec<bool> = {
+            let index = DecorationIndex::new(elements);
+            elements
+                .iter()
+                .map(|e| decoration(e, &index, base_width))
+                .collect()
+        };
+        let any_decor = decor.iter().any(|&decorated| decorated);
+        let decor_art: Vec<usize> = if any_decor {
+            (0..elements.len())
+                .filter(|&i| decor[i] && !elements[i].children.is_empty())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut indices: Vec<_> = (0..elements.len())
+            .filter(|&i| !decor[i] && !duplicates[i] && elements[i].visible)
+            .collect();
+        let row_cmp = |a: usize, b: usize| {
+            elements[a]
+                .rect
+                .y
+                .total_cmp(&elements[b].rect.y)
+                .then(elements[a].rect.x.total_cmp(&elements[b].rect.x))
+        };
+        if !indices.windows(2).all(|pair| row_cmp(pair[0], pair[1]).is_le()) {
+            indices.sort_unstable_by(|&a, &b| row_cmp(a, b).then(a.cmp(&b)));
+        }
+        let mut left = base_width;
+        let mut right = base_width;
+        for &i in &indices {
+            let rect = elements[i].rect;
+            left = left.min(rect.x);
+            right = right.min(base_width - rect.x - rect.width);
+        }
+        Self {
+            duplicates,
+            decor,
+            decor_art,
+            indices,
+            any_decor,
+            left: left.max(0.0),
+            right: right.max(0.0),
+        }
+    }
+}
+
 fn children(
     elements: &mut [Element],
     id: Uuid,
@@ -268,6 +439,7 @@ fn children(
     width: f64,
     layout: &ElementLayout,
     measure: &mut crate::text_layout::ResponsiveTextMeasure,
+    prep: Option<&RootPrep>,
 ) -> f64 {
     let ratio = (width / base_width.max(1.0)).min(1.0);
     let mut bottom: f64 = 0.0;
@@ -318,20 +490,21 @@ fn children(
         }
         return (y - gap + padding).max(1.0);
     }
-    // Coincident copies of the same text are decorative shadow/glitch layers. Keep the
-    // frontmost copy at narrow sizes rather than turning a single heading into repeated text.
-    let duplicates: Vec<_> = elements
-        .iter()
-        .enumerate()
-        .map(|(i, e)| {
-            !e.text.is_empty()
-                && elements[i + 1..].iter().any(|s| {
-                    e.text == s.text
-                        && (e.rect.x - s.rect.x).abs() < e.rect.width * 0.1
-                        && (e.rect.y - s.rect.y).abs() < e.rect.height * 0.1
-                })
-        })
-        .collect();
+    let owned;
+    let prep = match prep {
+        Some(prep) => prep,
+        None => {
+            owned = RootPrep::new(elements, base_width);
+            &owned
+        }
+    };
+    let duplicates = &prep.duplicates;
+    let decor = &prep.decor;
+    let decor_art = &prep.decor_art;
+    let indices = &prep.indices;
+    let any_decor = prep.any_decor;
+    let left = prep.left;
+    let right = prep.right;
     for (i, e) in elements.iter_mut().enumerate() {
         if duplicates[i] && !manual(e, id) {
             e.overrides.insert(
@@ -345,32 +518,6 @@ fn children(
             );
         }
     }
-    let decor: Vec<_> = elements
-        .iter()
-        .map(|e| decoration(e, elements, base_width))
-        .collect();
-    let mut indices: Vec<_> = (0..elements.len())
-        .filter(|&i| !decor[i] && !duplicates[i] && elements[i].visible)
-        .collect();
-    indices.sort_by(|&a, &b| {
-        elements[a]
-            .rect
-            .y
-            .total_cmp(&elements[b].rect.y)
-            .then(elements[a].rect.x.total_cmp(&elements[b].rect.x))
-    });
-    // Use the containing design's content insets, including inside small cards. A
-    // wrap starts at this inset, never at an unrelated global gutter or at x=0.
-    let left = indices
-        .iter()
-        .map(|&i| elements[i].rect.x)
-        .fold(base_width, f64::min)
-        .max(0.0);
-    let right = indices
-        .iter()
-        .map(|&i| base_width - elements[i].rect.x - elements[i].rect.width)
-        .fold(base_width, f64::min)
-        .max(0.0);
     let inset = |value: f64| (value * ratio).min(value);
     let gutter = inset(left);
     let right_gutter = if base_width >= 600.0 {
@@ -392,36 +539,41 @@ fn children(
             cursor += 1;
         }
         let mut row = indices[start..cursor].to_vec();
-        row.sort_by(|&a, &b| {
+        row.sort_unstable_by(|&a, &b| {
             elements[a]
                 .rect
                 .x
                 .total_cmp(&elements[b].rect.x)
                 .then(elements[a].rect.y.total_cmp(&elements[b].rect.y))
+                .then(a.cmp(&b))
         });
         let y = top * ratio + offset;
-        // A label row immediately followed by a matching input row is a run
-        // of fields. Wrap each label/input pair together without changing the tree.
-        let controls: Vec<_> = row
+        let controls: Vec<_> = if row
             .iter()
-            .filter_map(|&label| {
-                let e = &elements[label];
-                if !matches!(e.kind, ElementKind::Text) {
-                    return None;
-                }
-                indices[cursor..].iter().copied().find(|&i| {
-                    let input = &elements[i];
-                    matches!(
-                        input.kind,
-                        ElementKind::Input { .. }
-                            | ElementKind::Select { .. }
-                            | ElementKind::Textarea
-                    ) && (input.rect.x - e.rect.x).abs() < 2.0
-                        && input.rect.y >= e.rect.y + e.rect.height
-                        && input.rect.y - e.rect.y - e.rect.height <= 24.0
+            .any(|&i| matches!(elements[i].kind, ElementKind::Text))
+        {
+            row.iter()
+                .filter_map(|&label| {
+                    let e = &elements[label];
+                    if !matches!(e.kind, ElementKind::Text) {
+                        return None;
+                    }
+                    indices[cursor..].iter().copied().find(|&i| {
+                        let input = &elements[i];
+                        matches!(
+                            input.kind,
+                            ElementKind::Input { .. }
+                                | ElementKind::Select { .. }
+                                | ElementKind::Textarea
+                        ) && (input.rect.x - e.rect.x).abs() < 2.0
+                            && input.rect.y >= e.rect.y + e.rect.height
+                            && input.rect.y - e.rect.y - e.rect.height <= 24.0
+                    })
                 })
-            })
-            .collect();
+                .collect()
+        } else {
+            Vec::new()
+        };
         if row.len() > 1
             && controls.len() == row.len()
             && indices
@@ -473,8 +625,6 @@ fn children(
             bottom = bottom.max(line_bottom);
             continue;
         }
-        // Repeated containers get equal cells, rather than a ragged sequence of
-        // natural widths. Stat tiles keep a smaller minimum than content cards.
         let smallest = row
             .iter()
             .map(|&i| elements[i].rect.width)
@@ -508,49 +658,40 @@ fn children(
         let mut line_top = top;
         let mut line_bottom = y;
         let mut next_x = gutter;
-        // Overlapping desktop text boxes (a price and its suffix, for example)
-        // can share a line when their distinct left edges leave enough space.
+        let short = |e: &Element| {
+            matches!(e.kind, ElementKind::Text)
+                && e.children.is_empty()
+                && e.text.chars().count() <= 24
+        };
+        let coincident = |a: &Element, b: &Element| {
+            a.text == b.text && (b.rect.x - a.rect.x).abs() < a.rect.width.max(1.0) * 0.5
+        };
+        let paired = row.len() >= 2
+            && row.iter().all(|&i| short(&elements[i]))
+            && row.windows(2).all(|pair| {
+                let (a, b) = (&elements[pair[0]], &elements[pair[1]]);
+                !coincident(a, b) && b.rect.x - (a.rect.x + a.rect.width) <= 24.0
+            });
         let mut widths: Vec<_> = row
             .iter()
             .enumerate()
             .map(|(column, &i)| {
                 let e = &elements[i];
                 let mut w = e.rect.width.min(available);
-                for (art, is_decor) in elements.iter().zip(&decor) {
-                    if *is_decor
-                        && !art.children.is_empty()
-                        && matches!(e.kind, ElementKind::Text)
-                        && e.rect.x + e.rect.width <= art.rect.x
-                        && e.rect.y < art.rect.y + art.rect.height
-                        && art.rect.y < e.rect.y + e.rect.height
-                    {
-                        w = w.min(
-                            (art.rect.x * ratio - (e.rect.x * ratio).max(gutter) - 8.0).max(40.0),
-                        );
+                if matches!(e.kind, ElementKind::Text) {
+                    for &art_i in decor_art {
+                        let art = &elements[art_i];
+                        if e.rect.x + e.rect.width <= art.rect.x
+                            && e.rect.y < art.rect.y + art.rect.height
+                            && art.rect.y < e.rect.y + e.rect.height
+                        {
+                            w = w.min(
+                                (art.rect.x * ratio - (e.rect.x * ratio).max(gutter) - 8.0)
+                                    .max(40.0),
+                            );
+                        }
                     }
                 }
-                // Short text in a shared row (a price and its "/ MO", an icon label) packs at
-                // the width its words need, so a wide desktop text box does not push its
-                // neighbour across the line.
-                let short = |e: &Element| {
-                    matches!(e.kind, ElementKind::Text)
-                        && e.children.is_empty()
-                        && e.text.chars().count() <= 24
-                };
-                // Pasted copies sit almost on top of each other; they keep their own box
-                // instead of packing as two distinct labels on one line.
-                let coincident = |a: &Element, b: &Element| {
-                    a.text == b.text
-                        && (b.rect.x - a.rect.x).abs() < a.rect.width.max(1.0) * 0.5
-                };
-                // Only text that sits together at the base size packs together: touching or
-                // overlapping boxes. A label and an icon pushed to the far edge stay apart.
-                let paired = row.len() >= 2
-                    && row.iter().all(|&i| short(&elements[i]))
-                    && row.windows(2).all(|pair| {
-                        let (a, b) = (&elements[pair[0]], &elements[pair[1]]);
-                        !coincident(a, b) && b.rect.x - (a.rect.x + a.rect.width) <= 24.0
-                    });
                 if paired {
                     let mut style = measure.resolve_style(&e.style);
                     let original = style.text_style.size;
@@ -569,8 +710,6 @@ fn children(
                 if let Some(&next) = row.get(column + 1) {
                     let distance = elements[next].rect.x - e.rect.x;
                     let capped = ((distance - 8.0) * ratio).max(1.0);
-                    // A cap only helps when the next left edge leaves a usable box. Near-
-                    // coincident layers (pasted copies) would otherwise collapse to a strip.
                     let usable = (e.rect.width * ratio * 0.5).max(24.0);
                     if e.children.is_empty()
                         && distance > 0.0
@@ -585,8 +724,6 @@ fn children(
             .collect();
         let packed = widths.iter().sum::<f64>() + gap * row.len().saturating_sub(1) as f64;
         let fits = packed <= available;
-        // A header that cannot fit on one line keeps its nav links together on a line of
-        // their own, after the logo and call to action, instead of splitting them.
         let plain_link = |e: &Element| {
             matches!(e.kind, ElementKind::Link)
                 && e.text.chars().count() <= 16
@@ -606,10 +743,8 @@ fn children(
                 .iter()
                 .position(|&i| plain_link(&elements[i]))
                 .unwrap_or(usize::MAX);
-            // Header text (logo, links) packs at the width its words need at its final size.
             for (column, &i) in row.iter().enumerate() {
                 let e = &elements[i];
-                // Filled links are buttons: they keep their designed padding.
                 if (matches!(e.kind, ElementKind::Text) || plain_link(e))
                     && e.children.is_empty()
                     && !e.text.is_empty()
@@ -665,8 +800,6 @@ fn children(
             }
             let left_margin = e.rect.x;
             let right_margin = base_width - e.rect.x - e.rect.width;
-            // Content centred in its parent stays centred (stat digits, centred headings).
-            // Left-aligned text in an evenly inset box is not centred content.
             let centred = row.len() == 1
                 && left_margin > 1.0
                 && (left_margin - right_margin).abs() <= (base_width * 0.02).max(4.0)
@@ -711,124 +844,316 @@ fn children(
         offset += (line_bottom - (end * ratio + offset)).max(0.0);
         bottom = bottom.max(line_bottom);
     }
-    let foreground: Vec<_> = elements
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| !decor[*i] && !duplicates[*i])
-        .map(|(_, e)| (e.rect, effective(e, id)))
-        .collect();
-    // Readable content: text-bearing foreground boxes. Art that stayed clear of one at the
-    // base size must stay clear of it here too.
-    let readable: Vec<_> = elements
-        .iter()
-        .enumerate()
-        .filter(|(i, e)| !decor[*i] && !duplicates[*i] && e.visible && has_text(e))
-        .map(|(_, e)| (e.rect, effective(e, id)))
-        .collect();
-    let map_y = |y: f64| {
-        let mut previous = (0.0, 0.0);
-        for &(old, new) in &anchors {
-            if old > y {
-                return previous.1 + (y - previous.0) * (new - previous.1) / (old - previous.0);
-            }
-            previous = (old, new);
-        }
-        previous.1 + (y - previous.0) * ratio
-    };
-    for (i, e) in elements.iter_mut().enumerate() {
-        if decor[i] && !manual(e, id) {
-            fn scale(e: &mut Element, id: Uuid, ratio: f64) {
-                if manual(e, id) {
-                    return;
+    if any_decor {
+        let foreground: Vec<_> = elements
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !decor[*i] && !duplicates[*i])
+            .map(|(_, e)| (e.rect, effective(e, id)))
+            .collect();
+        let readable: Vec<_> = elements
+            .iter()
+            .enumerate()
+            .filter(|(i, e)| !decor[*i] && !duplicates[*i] && e.visible && has_text(e))
+            .map(|(_, e)| (e.rect, effective(e, id)))
+            .collect();
+        let map_y = |y: f64| {
+            let mut previous = (0.0, 0.0);
+            for &(old, new) in &anchors {
+                if old > y {
+                    return previous.1 + (y - previous.0) * (new - previous.1) / (old - previous.0);
                 }
-                let mut rect = e.rect;
-                rect.x *= ratio;
-                rect.y *= ratio;
-                rect.width *= ratio;
-                rect.height *= ratio;
-                e.overrides.insert(
-                    id,
-                    ElementOverride {
-                        automatic: true,
-                        rect: Some(rect),
-                        ..Default::default()
-                    },
-                );
-                for c in &mut e.children {
-                    scale(c, id, ratio);
-                }
+                previous = (old, new);
             }
-            let mut x = e.rect.x * ratio;
-            let y = map_y(e.rect.y);
-            let height = if matches!(e.kind, ElementKind::Ellipse | ElementKind::Group) {
-                e.rect.height * ratio
-            } else {
-                (map_y(e.rect.y + e.rect.height) - y).max(1.0)
-            };
-            // Keep art beside content that it did not cover at desktop. Text can
-            // gain readable width, so simply scaling the art's x would cross it.
-            for (base, adapted) in &foreground {
-                if base.x + base.width <= e.rect.x
-                    && adapted.y < y + height
-                    && y < adapted.y + adapted.height
-                {
-                    // Leave a motion gutter for small decorative translations.
-                    x = x.max(adapted.x + adapted.width + 28.0);
+            previous.1 + (y - previous.0) * ratio
+        };
+        for (i, e) in elements.iter_mut().enumerate() {
+            if decor[i] && !manual(e, id) {
+                fn scale(e: &mut Element, id: Uuid, ratio: f64) {
+                    if manual(e, id) {
+                        return;
+                    }
+                    let mut rect = e.rect;
+                    rect.x *= ratio;
+                    rect.y *= ratio;
+                    rect.width *= ratio;
+                    rect.height *= ratio;
+                    e.overrides.insert(
+                        id,
+                        ElementOverride {
+                            automatic: true,
+                            rect: Some(rect),
+                            ..Default::default()
+                        },
+                    );
+                    for c in &mut e.children {
+                        scale(c, id, ratio);
+                    }
                 }
-            }
-            let art_width = (e.rect.width * ratio).min((width - x).max(1.0));
-            let scaled_height = e.rect.height * art_width / e.rect.width.max(1.0);
-            let art = Rect {
-                x,
-                y,
-                width: art_width,
-                height: if e.children.is_empty() && !matches!(e.kind, ElementKind::Ellipse) {
-                    height
+                let mut x = e.rect.x * ratio;
+                let y = map_y(e.rect.y);
+                let height = if matches!(e.kind, ElementKind::Ellipse | ElementKind::Group) {
+                    e.rect.height * ratio
                 } else {
-                    scaled_height
-                },
-            };
-            let covers_new_text = !(e.rect.x.abs() < 1.0 && e.rect.width >= base_width - 1.0)
-                && readable
-                    .iter()
-                    .any(|(base, adapted)| !intersects(&e.rect, base) && intersects(&art, adapted));
-            if covers_new_text || art_width < e.rect.width * ratio * 0.35 {
-                // No clear room left beside the text at this size: drop the ornament here.
-                e.overrides.insert(
-                    id,
-                    ElementOverride {
-                        automatic: true,
-                        hidden: true,
-                        ..Default::default()
+                    (map_y(e.rect.y + e.rect.height) - y).max(1.0)
+                };
+                for (base, adapted) in &foreground {
+                    if base.x + base.width <= e.rect.x
+                        && adapted.y < y + height
+                        && y < adapted.y + adapted.height
+                    {
+                        x = x.max(adapted.x + adapted.width + 28.0);
+                    }
+                }
+                let art_width = (e.rect.width * ratio).min((width - x).max(1.0));
+                let scaled_height = e.rect.height * art_width / e.rect.width.max(1.0);
+                let art = Rect {
+                    x,
+                    y,
+                    width: art_width,
+                    height: if e.children.is_empty() && !matches!(e.kind, ElementKind::Ellipse) {
+                        height
+                    } else {
+                        scaled_height
                     },
-                );
-                continue;
-            }
-            scale(e, id, art_width / e.rect.width.max(1.0));
-            let over = e.overrides.get_mut(&id).unwrap().rect.as_mut().unwrap();
-            over.x = x;
-            over.y = y;
-            if e.rect.x.abs() < 1.0 && e.rect.width >= base_width - 1.0 {
-                over.width = width;
-            }
-            if e.children.is_empty() && !matches!(e.kind, ElementKind::Ellipse) {
-                over.height = height;
-            }
+                };
+                let covers_new_text = !(e.rect.x.abs() < 1.0 && e.rect.width >= base_width - 1.0)
+                    && readable
+                        .iter()
+                        .any(|(base, adapted)| !intersects(&e.rect, base) && intersects(&art, adapted));
+                if covers_new_text || art_width < e.rect.width * ratio * 0.35 {
+                    e.overrides.insert(
+                        id,
+                        ElementOverride {
+                            automatic: true,
+                            hidden: true,
+                            ..Default::default()
+                        },
+                    );
+                    continue;
+                }
+                scale(e, id, art_width / e.rect.width.max(1.0));
+                let over = e.overrides.get_mut(&id).unwrap().rect.as_mut().unwrap();
+                over.x = x;
+                over.y = y;
+                if e.rect.x.abs() < 1.0 && e.rect.width >= base_width - 1.0 {
+                    over.width = width;
+                }
+                if e.children.is_empty() && !matches!(e.kind, ElementKind::Ellipse) {
+                    over.height = height;
+                }
 
-            if e.rect.x.abs() < 1.0
-                && e.rect.y.abs() < 1.0
-                && e.rect.width >= base_width * 0.8
-                && e.rect.height > 2.0
-            {
-                e.overrides
-                    .get_mut(&id)
-                    .unwrap()
-                    .rect
-                    .as_mut()
-                    .unwrap()
-                    .height = (e.rect.height * ratio).max(bottom);
+                if e.rect.x.abs() < 1.0
+                    && e.rect.y.abs() < 1.0
+                    && e.rect.width >= base_width * 0.8
+                    && e.rect.height > 2.0
+                {
+                    e.overrides
+                        .get_mut(&id)
+                        .unwrap()
+                        .rect
+                        .as_mut()
+                        .unwrap()
+                        .height = (e.rect.height * ratio).max(bottom);
+                }
             }
         }
     }
     (bottom + gutter).max(1.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            self.0
+        }
+
+        fn unit(&mut self) -> f64 {
+            ((self.next() >> 11) as f64) / ((1_u64 << 53) as f64)
+        }
+    }
+
+    fn sibling_fixture(seed: u64, count: usize, invalid: bool) -> Vec<Element> {
+        let mut rng = Rng(seed);
+        (0..count)
+            .map(|i| {
+                let kind = match rng.next() % 5 {
+                    0 => ElementKind::Box,
+                    1 => ElementKind::Ellipse,
+                    2 => ElementKind::Line,
+                    3 => ElementKind::Group,
+                    _ => ElementKind::Text,
+                };
+                let mut x = (i % 20) as f64 * 70.0 + rng.unit() * 20.0;
+                let mut y = (i / 20) as f64 * 60.0 + rng.unit() * 10.0;
+                let mut width = 10.0 + rng.unit() * 120.0;
+                let mut height = 8.0 + rng.unit() * 80.0;
+                if i > 0 && i % 11 == 0 {
+                    x = 20.0 + (i % 5) as f64;
+                    y = 20.0 + (i % 7) as f64;
+                    width = 30.0;
+                    height = 20.0;
+                }
+                if invalid && i % 19 == 0 {
+                    width = -1.0;
+                }
+                if invalid && i % 23 == 0 {
+                    x = f64::NAN;
+                }
+                let mut e = crate::element_edit::empty_element(
+                    kind,
+                    Rect {
+                        x,
+                        y,
+                        width,
+                        height,
+                    },
+                );
+                e.id = Uuid::from_u128(i as u128 + 1);
+                e.visible = rng.next() % 9 != 0;
+                if matches!(e.kind, ElementKind::Text) {
+                    e.text = if i % 4 == 0 {
+                        "same".into()
+                    } else {
+                        format!("t{i}")
+                    };
+                }
+                if matches!(e.kind, ElementKind::Group) {
+                    e.children.push(crate::element_edit::empty_element(
+                        ElementKind::Box,
+                        Rect {
+                            x: 1.0,
+                            y: 1.0,
+                            width: 10.0,
+                            height: 10.0,
+                        },
+                    ));
+                }
+                e
+            })
+            .collect()
+    }
+
+    fn assert_same_predicate(seed: u64, count: usize, invalid: bool) {
+        let siblings = sibling_fixture(seed, count, invalid);
+        let index = DecorationIndex::new(&siblings);
+        for e in &siblings {
+            assert_eq!(
+                decoration(e, &index, 1440.0),
+                decoration_exhaustive(e, &siblings, 1440.0),
+                "seed {seed}, count {count}, invalid {invalid}, element {}",
+                e.id
+            );
+        }
+    }
+
+    #[test]
+    fn shared_root_prep_matches_recomputing_for_each_size() {
+        let mut shared = crate::model::Project::untitled(
+            "Shared prep".into(),
+            crate::model::Appearance::Light,
+            crate::model::CanvasTemplate::Website,
+        )
+        .unwrap();
+        shared.pages[0].elements = sibling_fixture(0x5eed, 200, false).into();
+        let ids: Vec<_> = shared.pages[0]
+            .sizes
+            .iter()
+            .filter(|size| size.width < shared.pages[0].base_size().width)
+            .map(|size| size.id)
+            .collect();
+        assert!(ids.len() >= 2);
+        let mut recomputed = shared.clone();
+        let prep = RootPrep::new(
+            &shared.pages[0].elements,
+            f64::from(shared.pages[0].base_size().width),
+        );
+        let (pages, styles) = (&mut shared.pages, &shared.styles);
+        for &id in &ids {
+            adapt_with_styles_prepared(&mut pages[0], id, styles, Some(&prep)).unwrap();
+        }
+        let (pages, styles) = (&mut recomputed.pages, &recomputed.styles);
+        for &id in &ids {
+            adapt_with_styles(&mut pages[0], id, styles).unwrap();
+        }
+        assert_eq!(
+            serde_json::to_vec(&shared.pages).unwrap(),
+            serde_json::to_vec(&recomputed.pages).unwrap(),
+        );
+    }
+
+    #[test]
+    fn indexed_decoration_matches_the_exhaustive_predicate() {
+        for count in [1, 63, 64, 200, 1000] {
+            assert_same_predicate(0x5eed, count, false);
+        }
+        assert_same_predicate(0xbad, 200, true);
+    }
+
+    #[test]
+    fn containment_index_handles_exact_edges_and_invisible_siblings() {
+        let mut siblings: Vec<Element> = (0..DECORATION_INDEX_THRESHOLD)
+            .map(|i| {
+                let mut e = crate::element_edit::empty_element(
+                    ElementKind::Box,
+                    Rect {
+                        x: 3000.0 + i as f64,
+                        y: 3000.0,
+                        width: 10.0,
+                        height: 10.0,
+                    },
+                );
+                e.id = Uuid::from_u128(1000 + i as u128);
+                e
+            })
+            .collect();
+        let mut outer = crate::element_edit::empty_element(
+            ElementKind::Box,
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 1000.0,
+                height: 1000.0,
+            },
+        );
+        outer.id = Uuid::from_u128(1);
+        let mut inner = crate::element_edit::empty_element(
+            ElementKind::Box,
+            Rect {
+                x: 10.0,
+                y: 10.0,
+                width: 990.0,
+                height: 990.0,
+            },
+        );
+        inner.id = Uuid::from_u128(2);
+        let outer_at = siblings.len();
+        siblings.push(outer);
+        siblings.push(inner);
+        let index = DecorationIndex::new(&siblings);
+        let e = &siblings[outer_at];
+        assert!(decoration(e, &index, 2000.0));
+        assert_eq!(
+            decoration(e, &index, 2000.0),
+            decoration_exhaustive(e, &siblings, 2000.0)
+        );
+
+        siblings[outer_at + 1].visible = false;
+        let index = DecorationIndex::new(&siblings);
+        let e = &siblings[outer_at];
+        assert!(!decoration(e, &index, 2000.0));
+        assert_eq!(
+            decoration(e, &index, 2000.0),
+            decoration_exhaustive(e, &siblings, 2000.0)
+        );
+    }
 }

@@ -1,6 +1,3 @@
-//! Golden fixture for the canvas's TypeScript copy of linked-element, size-override and shared-style
-//! resolution. `tests/resolution.test.mjs` resolves the same project with the TypeScript code and
-//! compares. Regenerate with `npm run generate:contract` (sets `UPDATE_GENERATED`).
 use desegnos_core::{
     Appearance, CanvasTemplate, ColourStyle, Element, ElementKind, ElementLayout, ElementOverride,
     LinkedDefinition, Project, Rect, TextStyle, empty_element, resolve_for_size,
@@ -143,7 +140,7 @@ fn fixture_project() -> Project {
         },
     );
 
-    project.pages[0].elements = vec![heading, card, first, second];
+    project.pages[0].elements = vec![heading, card, first, second].into();
     let _ = desktop;
     project
 }
@@ -178,7 +175,7 @@ fn canvas_resolution_fixture_is_current() {
     }
     assert!(
         std::env::var_os("UPDATE_GENERATED").is_some(),
-        "tests/fixtures/resolution.json is stale; run `npm run generate:contract`"
+        "tests/fixtures/resolution.json is stale; run `UPDATE_GENERATED=1 cargo test -p desegnos-core --test resolution_fixture`"
     );
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(&path, text).unwrap();

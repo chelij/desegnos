@@ -1,4 +1,3 @@
-//! Export plans, reply checks, direct rendering, records and website import.
 use desegnos_core::{
     Appearance, BoundaryKind, Command, Element, ElementKind, ExportRecord, ExportReply,
     ExportedPage, ExportedPointer, InputType, OutputType, PageSize, Pointer, PointerSource,
@@ -40,9 +39,6 @@ fn element(id: Uuid, kind: ElementKind, rect: Rect) -> Element {
     element
 }
 
-// ---------------------------------------------------------------------------
-// Export reply validation
-// ---------------------------------------------------------------------------
 
 fn webpage_project() -> (Project, Uuid) {
     let project = project();
@@ -178,8 +174,6 @@ fn export_packet_lists_hidden_hooks_including_nested_and_size_overrides() {
 
 #[test]
 fn the_frozen_packet_keeps_its_design_compact_so_a_large_page_stays_sendable() {
-    // Indenting the design nearly triples a packet whose text is mostly element trees, and a
-    // several-hundred-layer page pressed against the provider's context window because of it.
     let (project, _) = webpage_project();
     let plan = plan_export(&project, &[], Uuid::new_v4()).unwrap();
     let design = plan
@@ -243,7 +237,6 @@ fn preview_exports_every_included_boundary_and_keeps_the_chosen_page() {
         .find(|page| page.id == hidden)
         .unwrap()
         .included = false;
-    // An included page is written once; an excluded chosen page still comes along for its preview.
     assert_eq!(preview_page_ids(&project, about), vec![home, about]);
     assert_eq!(
         preview_page_ids(&project, hidden),
@@ -286,7 +279,6 @@ fn export_reply_is_checked_against_the_frozen_plan() {
     let valid = reply(&plan, pointer_id);
     validate_export_reply(&plan, &valid).unwrap();
 
-    // Fenced JSON is accepted; the same reply parsed through the public entry point.
     let text = format!("```json\n{}\n```", serde_json::to_string(&valid).unwrap());
     let parsed = parse_export_reply(&plan, &text).unwrap();
     assert_eq!(parsed.job_id, plan.job_id);
@@ -334,7 +326,6 @@ fn a_raw_newline_inside_an_export_reply_string_is_repaired() {
     let (project, pointer_id) = webpage_project();
     let plan = plan_export(&project, &[], Uuid::new_v4()).unwrap();
     let valid = reply(&plan, pointer_id);
-    // A model wrote the summary across two lines, which strict JSON forbids in a string.
     let text = serde_json::to_string(&valid)
         .unwrap()
         .replace("Built the page", "Built\nthe page");
@@ -354,14 +345,10 @@ fn a_raw_newline_inside_a_comment_reply_string_is_repaired() {
     assert_eq!(comment, "Opens\nthe boundary");
 }
 
-// ---------------------------------------------------------------------------
-// Export records stay out of undo history
-// ---------------------------------------------------------------------------
 
 #[test]
 fn preview_behaviour_cache_wires_pointers_and_is_reused_without_ai() {
     let (mut project, pointer_id) = webpage_project();
-    // A self-targeting change is the behaviour Generate applied.
     let source = project.pointers[0].from.clone();
     project.pointers[0].to = match source {
         PointerSource::Element {
@@ -403,7 +390,6 @@ fn preview_behaviour_cache_wires_pointers_and_is_reused_without_ai() {
             .destination
             .is_empty()
     );
-    // A cache has no output files to compare, even if a caller supplies unrelated fingerprints.
     let unrelated = BTreeMap::from([(pointer_id, "f".repeat(64))]);
     assert_eq!(
         session
@@ -502,7 +488,6 @@ fn recording_an_export_does_not_add_an_undo_step_and_survives_undo() {
         .unwrap();
     assert_eq!(wired.wiring.as_ref().unwrap().fingerprint, "c".repeat(64));
 
-    // A real edit can be undone; the export metadata is carried forward.
     let revision = session.project().revision;
     session
         .execute(
@@ -519,9 +504,6 @@ fn recording_an_export_does_not_add_an_undo_step_and_survives_undo() {
     assert!(session.project().pointers[0].wiring.is_some());
 }
 
-// ---------------------------------------------------------------------------
-// Direct slide and image export
-// ---------------------------------------------------------------------------
 
 fn direct_project() -> Project {
     let project = project();
@@ -665,9 +647,6 @@ fn image_export_names_use_page_names_and_remain_unique() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// Website capture conversion
-// ---------------------------------------------------------------------------
 
 fn styles(background: &str) -> WebStyles {
     WebStyles {
@@ -783,8 +762,6 @@ fn website_captures_become_boundaries_elements_script_notes_and_pointers() {
         PointerTarget::Boundary { .. }
     ));
 
-    // The conversion is pure and stable: importing the same capture gives the same page and
-    // element ids.
     let again = import_website(&[import_website_capture()], &BTreeMap::new(), &project).unwrap();
     assert_eq!(again.pages[0].path, "/example");
     assert_eq!(again.pages[0].id, page.id);
@@ -813,9 +790,6 @@ fn import_website_capture() -> WebCapture {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Import applied as one undo step
-// ---------------------------------------------------------------------------
 
 #[test]
 fn importing_a_website_command_is_one_undo_step() {

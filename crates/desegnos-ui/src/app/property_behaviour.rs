@@ -1,9 +1,6 @@
-//! The Behaviour section: a layer or boundary's own pointer comment, its state and the clash
-//! actions that resolve it.
 use super::*;
 use desegnos_core::{Pointer, PointerSource, PointerState};
 
-/// True when a pointer's source names this layer or boundary, ignoring linked sizes.
 fn same_source(pointer: &PointerSource, source: &PointerSource) -> bool {
     match (pointer, source) {
         (
@@ -32,7 +29,6 @@ fn same_source(pointer: &PointerSource, source: &PointerSource) -> bool {
     }
 }
 
-/// The behaviour pointer that belongs to one layer or boundary.
 pub(super) fn behaviour_for(project: &Project, source: &PointerSource) -> Option<Pointer> {
     project
         .pointers
@@ -56,7 +52,6 @@ fn source_exists(project: &Project, source: &PointerSource) -> bool {
     }
 }
 
-/// The dock's words for a behaviour's state.
 pub(super) fn behaviour_state_label(state: Option<PointerState>) -> &'static str {
     match state {
         Some(PointerState::Wired) => "Built",
@@ -97,7 +92,6 @@ fn quiet_action(id: &str, label: &str, cx: &App) -> AnyElement {
 }
 
 impl AppView {
-    /// The Behaviour section for a layer or boundary, or `None` when it has no behaviour.
     pub(super) fn behaviour_note(
         &mut self,
         source: &PointerSource,

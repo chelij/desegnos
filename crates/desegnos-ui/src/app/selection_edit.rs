@@ -108,7 +108,6 @@ impl AppView {
         let commands = self.edit_commands(pages, reference, requests);
         self.execute_edit_commands(commands, cx);
     }
-    /// Delete removes the focused boundary when no layer, reference, pointer or request is selected.
     pub(super) fn delete_focused_boundary(&mut self, cx: &mut Context<Self>) -> bool {
         let Some((page_id, size_id)) = self.boundary else {
             return false;
@@ -200,11 +199,7 @@ impl AppView {
                 },
                 cx,
             );
-            self.selected = None;
-            self.reference = None;
-            self.pointer = None;
-            self.additional.clear();
-            self.selected_items.clear();
+            self.clear_selection();
         }
     }
     pub(super) fn edit_selection(&mut self, operation: &str, cx: &mut Context<Self>) {
@@ -296,8 +291,29 @@ impl AppView {
             }
         }
     }
-    /// Ctrl+G leaves its new group selected, as React's group action does, so the next
-    /// Ctrl+Shift+G can take it apart again. The group only exists once the edit lands.
+    fn grouped_hit(
+        &self,
+        page: Uuid,
+        size: Uuid,
+        parent: Option<Uuid>,
+        grouped: &BTreeSet<Uuid>,
+    ) -> Option<(Uuid, Uuid, Uuid)> {
+        self.hits
+            .iter()
+            .find(|hit| {
+                hit.page == page
+                    && hit.size == size
+                    && parent.is_none_or(|parent| hit.element.id == parent)
+                    && hit.element.kind == ElementKind::Group
+                    && hit.element.children.len() == grouped.len()
+                    && hit
+                        .element
+                        .children
+                        .iter()
+                        .all(|child| grouped.contains(&child.id))
+            })
+            .map(|hit| (hit.page, hit.element.id, hit.size))
+    }
     pub(super) fn select_group_after_edit(&mut self, page: Uuid, ids: &Value) {
         let Some(size) = self
             .selected
@@ -323,31 +339,15 @@ impl AppView {
         if grouped.is_empty() {
             return;
         }
-        let group = self
-            .hits
-            .iter()
-            .find(|hit| {
-                hit.page == page
-                    && hit.size == size
-                    && hit.element.kind == ElementKind::Group
-                    && hit.element.children.len() == grouped.len()
-                    && hit
-                        .element
-                        .children
-                        .iter()
-                        .all(|child| grouped.contains(&child.id))
-            })
-            .map(|hit| (hit.page, hit.element.id, hit.size));
-        if let Some((page, id, size)) = group {
-            self.selected = Some((page, id, size));
-            self.additional.clear();
-            self.boundary = Some((page, size));
-            self.reference = None;
-            self.pointer = None;
-        }
+        let Some((page, id, size)) = self.grouped_hit(page, size, None, &grouped) else {
+            return;
+        };
+        self.selected = Some((page, id, size));
+        self.additional.clear();
+        self.boundary = Some((page, size));
+        self.reference = None;
+        self.pointer = None;
     }
-    /// The group Ungroup acts on: a selected group, or the group whose children are all
-    /// selected. Both end with its children selected, like React's ungroup action.
     pub(super) fn ungroup_target(&self) -> Option<(Uuid, Uuid, Uuid)> {
         let selection = self.selection();
         let first = selection.first()?;
@@ -368,21 +368,7 @@ impl AppView {
             .iter()
             .map(|hit| hit.element.id)
             .collect::<BTreeSet<_>>();
-        self.hits
-            .iter()
-            .find(|hit| {
-                hit.page == first.page
-                    && hit.size == first.size
-                    && hit.element.id == parent
-                    && hit.element.kind == ElementKind::Group
-                    && hit.element.children.len() == grouped.len()
-                    && hit
-                        .element
-                        .children
-                        .iter()
-                        .all(|child| grouped.contains(&child.id))
-            })
-            .map(|hit| (hit.page, hit.element.id, hit.size))
+        self.grouped_hit(first.page, first.size, Some(parent), &grouped)
     }
     fn ungroup_selection(&mut self, cx: &mut Context<Self>) {
         let Some((page, id, size)) = self.ungroup_target() else {
@@ -455,7 +441,6 @@ impl AppView {
         self.execute_edit_commands(commands, cx);
     }
 
-    /// Every selected canvas item, as one editable set.
     fn selection_edit_items(&self) -> Vec<EditItem> {
         let mut items = self
             .selection()
@@ -542,12 +527,7 @@ impl AppView {
             Some(size) => page.size(size),
             None => page.sizes.first(),
         }?;
-        Some(Rect {
-            x: size.x,
-            y: size.y,
-            width: size.width as f64,
-            height: size.height as f64,
-        })
+        Some(size.rect())
     }
 
     fn apply_edit_item(
@@ -625,7 +605,6 @@ impl AppView {
         commands
     }
 
-    /// Queue a gesture's commands as one history step.
     pub(super) fn execute_edit_commands(
         &mut self,
         commands: Vec<Command>,
@@ -646,11 +625,8 @@ impl AppView {
             }
         }
         let steps = commands.len();
-        // Clear any typing burst first so this gesture cannot merge into an earlier edit.
         self.invoke("end_history_step", json!({}), cx);
         if steps > 1 {
-            // Every command is its own history step, so one gesture can undo exactly what it
-            // queued. A single command keeps the normal history.
             self.grouping = true;
             for command in commands {
                 self.execute(command, cx);
@@ -664,7 +640,6 @@ impl AppView {
         true
     }
 
-    /// Undo one gesture, however many host commands it queued.
     pub(super) fn undo(&mut self, cx: &mut Context<Self>) {
         let steps = self.history_group.max(1);
         let grouped = steps > 1;
@@ -677,7 +652,6 @@ impl AppView {
         self.grouping = false;
     }
 
-    /// Redo the same gesture as one action.
     pub(super) fn redo(&mut self, cx: &mut Context<Self>) {
         let steps = self.redo_group.max(1);
         let grouped = steps > 1;

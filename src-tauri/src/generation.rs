@@ -1,25 +1,31 @@
 use crate::{
-    ai_access::{AccessFailure, Connection, bound_account, resolve},
+    ai_access::{AccessFailure, Connection, bound_account, credential_key, resolve},
     ai_job::{
         Failure, interrupted_notice, signed_out_notice, stopped_notice, unsaved_cancel_notice,
     },
     chatgpt::ChatgptState,
-    native_files::{LockExt, NativeResult, message, now, regular_file},
+    native_files::{
+        LockExt, NativeResult, SMALL_RECORD_BYTES, message, now, private_directory, regular_file,
+        write_json as write_small_json,
+    },
+    native_rpc::notify_generation,
     workspace::{Workspace, WorkspaceState, WorkspaceView},
 };
 
 use desegnos_ai::{
-    AuthenticationMethod, CancellationToken, ErrorKind, ProviderError, ProviderId,
-    ProviderResponse, ProviderSettings, SubmissionOutcome, TokenUsage,
+    AuthenticationMethod, CancellationToken, ErrorKind, GenerationPlan, ProviderError, ProviderId,
+    ProviderResponse, ProviderSettings, SearchPlanRequest, SubmissionOutcome, TokenUsage,
 };
-use desegnos_core::{GenerationCandidate, GenerationMode, Project, RequirementsSnapshot, digest};
+use desegnos_core::{
+    GenerationCandidate, GenerationMode, Project, RequestImage, RequirementsSnapshot, digest,
+};
 use desegnos_storage::write_text;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{LazyLock, Mutex},
 };
 use tauri::{AppHandle, Manager, State};
 use time::OffsetDateTime;
@@ -30,6 +36,7 @@ type GenerationState<'a> = State<'a, Mutex<GenerationService>>;
 mod job_store;
 use crate::ai_settings::{AiSettingsStore, SettingsState};
 const MAX_ATTEMPTS: usize = 20;
+static GENERATION_SCHEMA: LazyLock<serde_json::Value> = LazyLock::new(desegnos_core::result_schema);
 use job_store::{MAX_JOB_BYTES, read_job_record, read_json, write_json};
 
 fn collect_generation_targets(
@@ -61,11 +68,64 @@ fn resolve_current(view: &GenerationJobView, project: &Project) -> NativeResult<
 }
 
 const UNREADABLE_REPLY_RETRY_MESSAGE: &str = "Retrying after an unreadable reply…";
-/// The streamed text kept for progress and cut-off recovery; replies are bounded far below.
 const MAX_PARTIAL_REPLY_BYTES: usize = 16 * 1024 * 1024;
+const MAX_CLARIFICATIONS: usize = 2;
+const MAX_CLARIFICATION_ANSWER_BYTES: usize = 4 * 1024;
 
-/// Pages receiving content in streamed reply text: the `pageId` of each `insertInBoundary`
-/// operation, in order of appearance. Page renames name every page up front and don't count.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ClarificationTurn {
+    request: String,
+    question: String,
+    answer: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ClarificationQuestion {
+    id: Uuid,
+    text: String,
+    request: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    choices: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    request_image: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ClarificationSession {
+    version: u32,
+    project_id: Uuid,
+    base_revision: u64,
+    element_ids: Option<Vec<Uuid>>,
+    reference_ids: Option<Vec<Uuid>>,
+    allow_image_download: bool,
+    turns: Vec<ClarificationTurn>,
+    active_question: Option<ClarificationQuestion>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    images: Vec<RequestImage>,
+    #[serde(default = "clarification_questions_allowed")]
+    allow_questions: bool,
+}
+
+fn clarification_questions_allowed() -> bool {
+    true
+}
+
+fn clarification_allow_question(skip: bool, turns: usize, max: usize) -> bool {
+    !skip && turns < max
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GenerationClarificationInput {
+    id: Uuid,
+    answer: Option<String>,
+    skip: Option<bool>,
+    image: Option<desegnos_core::RequestAttachment>,
+}
+
 fn page_ids_in(text: &str) -> Vec<Uuid> {
     let mut found = Vec::new();
     let mut rest = text;
@@ -92,8 +152,28 @@ fn page_ids_in(text: &str) -> Vec<Uuid> {
     found
 }
 
-/// Validate a model reply into the job's candidate and say what the job becomes. Used for a
-/// complete reply and for the complete part of a reply that was cut off mid-stream.
+fn record_candidate_rejection(
+    record: &mut JobRecord,
+    text: &str,
+    error: desegnos_core::GenerationValidationError,
+    element_id: Option<Uuid>,
+) -> JobStatus {
+    record
+        .view
+        .validation_events
+        .push(desegnos_core::ValidationEvent {
+            kind: error.kind,
+            disposition: "conflicted".into(),
+            element_id,
+            message: error.to_string(),
+        });
+    record.view.raw_reply = Some(desegnos_ai::scrub_diagnostic_reply(text, None));
+    record.view.problem_kind = Some(GenerationProblemKind::Rejected);
+    record.view.message =
+        format!("Desegnos rejected the candidate: {error} Nothing was applied.");
+    JobStatus::Blocked
+}
+
 fn candidate_status(text: &str, record: &mut JobRecord, original: &Project) -> JobStatus {
     let checked = GenerationCandidate::from_json_for_project(
         text,
@@ -126,43 +206,12 @@ fn candidate_status(text: &str, record: &mut JobRecord, original: &Project) -> J
         }
         Ok((_, Err(error))) => {
             let element_id = error.element_id;
-            record
-                .view
-                .validation_events
-                .push(desegnos_core::ValidationEvent {
-                    kind: error.kind,
-                    disposition: "conflicted".into(),
-                    element_id,
-                    message: error.to_string(),
-                });
-            record.view.raw_reply = Some(desegnos_ai::scrub_diagnostic_reply(text, None));
-            record.view.problem_kind = Some(GenerationProblemKind::Rejected);
-            record.view.message =
-                format!("Desegnos rejected the candidate: {error} Nothing was applied.");
-            JobStatus::Blocked
+            record_candidate_rejection(record, text, error, element_id)
         }
-        Err(error) => {
-            record
-                .view
-                .validation_events
-                .push(desegnos_core::ValidationEvent {
-                    kind: error.kind,
-                    disposition: "conflicted".into(),
-                    element_id: None,
-                    message: error.to_string(),
-                });
-            record.view.raw_reply = Some(desegnos_ai::scrub_diagnostic_reply(text, None));
-            record.view.problem_kind = Some(GenerationProblemKind::Rejected);
-            record.view.message =
-                format!("Desegnos rejected the candidate: {error} Nothing was applied.");
-            JobStatus::Blocked
-        }
+        Err(error) => record_candidate_rejection(record, text, error, None),
     }
 }
 
-/// A complete reply whose text is not a JSON document even after the same control-character
-/// repair `GenerationCandidate::from_json` applies. A schema, data or validation failure parses
-/// as JSON, so resending the identical frozen request would not help and must not be retried.
 fn is_unreadable_json(text: &str) -> bool {
     match desegnos_core::parse_provider_json::<serde_json::Value>(text) {
         Ok(_) => false,
@@ -186,7 +235,6 @@ fn retry_covers_budget(
         && first + estimate_usd <= settings.spending_limit_usd + f64::EPSILON
 }
 
-/// Only a complete, received reply with an unreadable JSON body is worth one automatic resend.
 fn should_retry_unreadable_reply(
     result: &Result<ProviderResponse, ProviderError>,
     cancelled: bool,
@@ -257,9 +305,6 @@ where
     (with_first_usage(second, first_usage), true)
 }
 
-/// A completed, unambiguous final answer with malformed JSON/schema is a validation failure, not
-/// a transport failure. Its text is handed to the candidate parser, which can repair control
-/// characters in strings before deciding whether the reply is readable.
 fn accept_completed_candidate(
     result: Result<ProviderResponse, ProviderError>,
 ) -> Result<ProviderResponse, ProviderError> {
@@ -288,8 +333,7 @@ fn accept_completed_candidate(
     result
 }
 
-#[derive(ts_rs::TS, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[ts(rename = "GenerationStatus")]
+#[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum JobStatus {
     Prepared,
@@ -303,6 +347,8 @@ pub enum JobStatus {
     Applying,
     Applied,
 }
+
+const REVIEW_PENDING: &str = "An AI request is already open.";
 
 impl JobStatus {
     fn active(self) -> bool {
@@ -319,7 +365,7 @@ impl JobStatus {
     }
 }
 
-#[derive(ts_rs::TS, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct GenerationAttempt {
     ordinal: usize,
@@ -349,15 +395,14 @@ impl GenerationAttempt {
     }
 }
 
-#[derive(ts_rs::TS, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct GenerationTarget {
     page_id: Uuid,
     element_id: Uuid,
 }
 
-/// One sequential part of a request whose editable documents exceed the source budget.
-#[derive(ts_rs::TS, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct GenerationBatch {
     part: usize,
@@ -370,7 +415,7 @@ struct GenerationBatch {
     repair_rounds: usize,
 }
 
-#[derive(ts_rs::TS, Clone, Copy, Serialize, Deserialize)]
+#[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum GenerationProblemKind {
     Stale,
@@ -378,7 +423,7 @@ pub enum GenerationProblemKind {
     Partial,
 }
 
-#[derive(ts_rs::TS, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct GenerationJobView {
     #[serde(default)]
@@ -387,11 +432,8 @@ pub struct GenerationJobView {
     project_id: Uuid,
     base_revision: u64,
     requirements: RequirementsSnapshot,
-    /// Format 25: one frozen packet per sequential part.
     #[serde(default)]
     batches: Vec<GenerationBatch>,
-    /// Format 25: every editable document without sources, used to validate and apply the
-    /// merged result of all parts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     merged_requirements: Option<RequirementsSnapshot>,
     source_fingerprints: BTreeMap<Uuid, BTreeMap<String, String>>,
@@ -419,7 +461,6 @@ pub struct GenerationJobView {
     status: JobStatus,
     estimate_usd: f64,
     received_bytes: usize,
-    /// Boundaries the streaming reply has started building, in order, for live progress.
     #[serde(default)]
     pages_started: Vec<Uuid>,
     message: String,
@@ -432,8 +473,6 @@ pub struct GenerationJobView {
 }
 
 impl GenerationJobView {
-    /// The snapshot that validates and applies the complete result. A batched job uses the
-    /// merged document set; a single request uses its only snapshot.
     fn request_requirements(&self) -> &RequirementsSnapshot {
         self.merged_requirements
             .as_ref()
@@ -441,7 +480,7 @@ impl GenerationJobView {
     }
 }
 
-#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ValidationExchange {
     summary: String,
@@ -455,16 +494,11 @@ struct JobRecord {
     version: u32,
     view: GenerationJobView,
     error: Option<ProviderError>,
-    /// The reply text streamed so far in this attempt; kept in memory only, so a reply cut
-    /// off mid-stream can still apply the operations that arrived complete.
     #[serde(skip)]
     partial_text: String,
 }
 
 impl JobRecord {
-    /// Keep the persisted status mirrors together. Ready and Blocked finish a provider
-    /// attempt even though the job can still be reviewed, retried, or applied.
-    /// Call after setting the message so an active batch receives the same explanation.
     fn transition(&mut self, status: JobStatus) {
         use JobStatus::*;
 
@@ -478,9 +512,7 @@ impl JobRecord {
                         | (Blocked, Ready)
                         | (Prepared | Ready | Blocked | Failed | Unknown, Cancelled)
                         | (Prepared | Ready | Blocked | Failed | Unknown | Cancelled, Discarded)
-                        // Recording failures can make even a late result uncertain.
                         | (_, Unknown)
-                        // The project's applied-job ledger is authoritative during recovery.
                         | (_, Applied)
                 )
         );
@@ -509,11 +541,20 @@ struct LatestJob {
     job_id: Uuid,
 }
 
+fn validation_storage_event(message: String) -> desegnos_core::ValidationEvent {
+    desegnos_core::ValidationEvent {
+        kind: desegnos_core::ValidationEventKind::TelemetryStorage,
+        disposition: "conflicted".into(),
+        element_id: None,
+        message,
+    }
+}
+
 pub struct GenerationService {
     store: job_store::GenerationJobStore,
 }
 
-#[derive(ts_rs::TS, Serialize)]
+#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GenerationJobSummary {
     job_id: Uuid,
@@ -523,7 +564,7 @@ pub struct GenerationJobSummary {
     summary: String,
     first_request: String,
 }
-#[derive(ts_rs::TS, Serialize)]
+#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GenerationHistory {
     jobs: Vec<GenerationJobSummary>,
@@ -569,7 +610,6 @@ impl GenerationService {
             || record.view.requirements.sha256
                 != digest(record.view.requirements.markdown.as_bytes())
             || record.view.areas.len() > desegnos_core::limits::MAX_GENERATION_REQUESTS
-            // Areas are the distinct layers requested; several requests may share one layer.
             || record.view.requirements.target_ids().map_or(true, |targets| targets.len() != record.view.areas.len())
             || record.view.areas.iter().any(|area| {
                 !record
@@ -630,8 +670,6 @@ impl GenerationService {
             record.transition(JobStatus::Blocked);
             return self.store.persist(record).map(Some);
         }
-        // A partially failed batched job keeps its finished parts for Try again; it must not
-        // become applyable before the failed parts are retried.
         let batches_complete = record.view.batches.is_empty()
             || record
                 .view
@@ -681,6 +719,39 @@ impl GenerationService {
             .ok_or_else(|| "The generation record is unavailable.".into())
     }
 
+    fn clarification_path(&self, project_id: Uuid) -> PathBuf {
+        self.store
+            .directory
+            .join(project_id.to_string())
+            .join("clarification.json")
+    }
+
+    fn load_clarification(&self, project_id: Uuid) -> NativeResult<Option<ClarificationSession>> {
+        let path = self.clarification_path(project_id);
+        if !path.exists() {
+            return Ok(None);
+        }
+        let session: ClarificationSession =
+            job_store::read_json(&path, SMALL_RECORD_BYTES)?;
+        if session.version != 1
+            || session.project_id != project_id
+            || session.turns.len() > MAX_CLARIFICATIONS
+            || session.images.len() > MAX_CLARIFICATIONS
+            || session.images.iter().any(|image| image.validate().is_err())
+        {
+            return Err("The saved generation clarification is invalid. Start Generate again; your queued requests were not changed.".into());
+        }
+        Ok(Some(session))
+    }
+
+    fn save_clarification(&self, session: &ClarificationSession) -> NativeResult<()> {
+        let path = self.clarification_path(session.project_id);
+        if let Some(parent) = path.parent() {
+            private_directory(parent, "generation clarification")?;
+        }
+        write_small_json(&path, session, SMALL_RECORD_BYTES, "generation clarification")
+    }
+
     fn prepare_requests(
         &mut self,
         ai: &AiSettingsStore,
@@ -689,6 +760,10 @@ impl GenerationService {
         previous: Option<&GenerationJobView>,
         element_ids: Option<&[Uuid]>,
         reference_ids: Option<&[Uuid]>,
+        search_sources: &[desegnos_core::WebSearchSource],
+        licensed_images: &[desegnos_core::LicensedImageCandidate],
+        clarification_history: &str,
+        clarification_images: &[RequestImage],
     ) -> NativeResult<GenerationJobView> {
         let provider = previous.map_or(ai.provider, |v| v.provider);
         let authentication = previous.map_or(ai.authentication, |v| v.authentication);
@@ -708,7 +783,7 @@ impl GenerationService {
         if self.latest(project)?.is_some_and(|view| {
             view.status.active() && previous.is_none_or(|old| old.job_id != view.job_id)
         }) {
-            return Err("Apply or discard the existing generation review, or cancel its running request, before starting another.".into());
+            return Err(REVIEW_PENDING.into());
         }
         let capabilities = provider.capabilities_for(
             &settings,
@@ -726,7 +801,7 @@ impl GenerationService {
             .map(|(_, id)| id)
             .collect();
         let reference_ids = reference_ids.unwrap_or(&[]);
-        let requirements = if let Some(ids) = element_ids {
+        let mut requirements = if let Some(ids) = element_ids {
             project.prepare_targeted_requirements(capabilities, ids, reference_ids)
         } else if previous.is_some() {
             project.prepare_targeted_requirements(capabilities, &retry_targets, reference_ids)
@@ -741,6 +816,18 @@ impl GenerationService {
             )
         })
         .map_err(message)?;
+        requirements
+            .set_clarification_history(clarification_history.to_owned())
+            .map_err(message)?;
+        requirements
+            .set_search_sources(search_sources.to_vec())
+            .map_err(message)?;
+        requirements
+            .set_licensed_images(licensed_images.to_vec())
+            .map_err(message)?;
+        requirements
+            .set_clarification_images(clarification_images.to_vec())
+            .map_err(message)?;
         let requirements_targets: BTreeSet<_> = requirements
             .target_ids()
             .map_err(message)?
@@ -753,7 +840,7 @@ impl GenerationService {
                 authentication,
                 &requirements,
                 project.generation_mode,
-                &desegnos_core::result_schema(),
+                &GENERATION_SCHEMA,
                 &settings,
             )
             .map_err(message)?
@@ -834,12 +921,24 @@ impl GenerationService {
         Ok(view)
     }
 
+    #[cfg(test)]
     fn begin(
         &mut self,
         ai: &AiSettingsStore,
         project: &Project,
         job_id: Uuid,
         retry: bool,
+    ) -> NativeResult<(GenerationJobView, CancellationToken)> {
+        self.begin_with_licensed(ai, project, job_id, retry, None)
+    }
+
+    fn begin_with_licensed(
+        &mut self,
+        ai: &AiSettingsStore,
+        project: &Project,
+        job_id: Uuid,
+        retry: bool,
+        refreshed_licensed: Option<&[desegnos_core::LicensedImageCandidate]>,
     ) -> NativeResult<(GenerationJobView, CancellationToken)> {
         let mut record = self.record(project, job_id)?;
         if project.applied_job_ids.contains(&job_id) {
@@ -852,11 +951,16 @@ impl GenerationService {
         {
             return Err("This generation cannot be submitted from its current state.".into());
         }
-        // A user submission after an edit gets a new immutable packet. Keep the old
-        // job and its attempts intact; only unchanged retries reuse the frozen job.
+        let licensed_changed = refreshed_licensed.is_some_and(|images| {
+            !images.is_empty() && images != record.view.requirements.licensed_images.as_slice()
+        });
         if record.view.base_revision != project.revision
             || record.view.requirements.validate_current(project).is_err()
+            || licensed_changed
         {
+            let licensed = refreshed_licensed
+                .filter(|images| !images.is_empty())
+                .unwrap_or(&record.view.requirements.licensed_images);
             let fresh = self.prepare_requests(
                 ai,
                 project,
@@ -864,21 +968,20 @@ impl GenerationService {
                 Some(&record.view),
                 None,
                 Some(&record.view.requirements.reference_ids),
+                &record.view.requirements.search_sources,
+                licensed,
+                &record.view.requirements.clarification_history,
+                &record.view.requirements.clarification_images,
             )?;
-            return self.begin(ai, project, fresh.job_id, false);
+            return self.begin_with_licensed(ai, project, fresh.job_id, false, None);
         }
-        record
-            .view
-            .requirements
-            .validate_current(project)
-            .map_err(message)?;
         let estimate = ai
             .adapter(record.view.provider)?
             .estimate(
                 record.view.authentication,
                 &record.view.requirements,
                 record.view.generation_mode,
-                &desegnos_core::result_schema(),
+                &GENERATION_SCHEMA,
                 &record.view.settings,
             )
             .map_err(message)?;
@@ -978,7 +1081,6 @@ impl GenerationService {
             if !progress.text_delta.is_empty()
                 && record.partial_text.len() + progress.text_delta.len() <= MAX_PARTIAL_REPLY_BYTES
             {
-                // Rescan a short overlap so a page id split across two deltas is still found.
                 let from = record.partial_text.len().saturating_sub(64);
                 record.partial_text.push_str(&progress.text_delta);
                 let from = (0..=from)
@@ -1130,9 +1232,6 @@ impl GenerationService {
                     attempt.response_id = error.response_id.clone();
                     attempt.usage = error.usage;
                 }
-                // A reply cut off mid-stream still carries every operation that arrived whole.
-                // Validate and apply those like any reply; the untouched boundaries stay queued
-                // for Generate. A credential echo (Malformed) or a cancel never gets here.
                 let recovered = (status != JobStatus::Cancelled
                     && error.kind != ErrorKind::Malformed
                     && !record.partial_text.is_empty())
@@ -1189,17 +1288,9 @@ impl GenerationService {
             match read_json(&counter_path, 64 * 1024) {
                 Ok(counts) => counts,
                 Err(error) => {
-                    record
-                        .view
-                        .validation_events
-                        .push(desegnos_core::ValidationEvent {
-                            kind: desegnos_core::ValidationEventKind::TelemetryStorage,
-                            disposition: "conflicted".into(),
-                            element_id: None,
-                            message: format!(
-                                "Kept unreadable local validation counts unchanged: {error}"
-                            ),
-                        });
+                    record.view.validation_events.push(validation_storage_event(format!(
+                        "Kept unreadable local validation counts unchanged: {error}"
+                    )));
                     return;
                 }
             }
@@ -1213,15 +1304,9 @@ impl GenerationService {
             *count = count.saturating_add(1);
         }
         if let Err(error) = write_json(&counter_path, &counts) {
-            record
-                .view
-                .validation_events
-                .push(desegnos_core::ValidationEvent {
-                    kind: desegnos_core::ValidationEventKind::TelemetryStorage,
-                    disposition: "conflicted".into(),
-                    element_id: None,
-                    message: format!("Could not save local validation counts: {error}"),
-                });
+            record.view.validation_events.push(validation_storage_event(format!(
+                "Could not save local validation counts: {error}"
+            )));
         }
         record.view.validation_counts_recorded = true;
     }
@@ -1269,8 +1354,6 @@ impl GenerationService {
         Ok(self.record_cancelled(record))
     }
 
-    /// Keep a cancelled job even when its record cannot be saved: late output stays blocked
-    /// and the message says the receipt is missing.
     fn record_cancelled(&mut self, mut record: JobRecord) -> GenerationJobView {
         record.view.candidate = None;
         record.transition(JobStatus::Cancelled);
@@ -1316,45 +1399,457 @@ impl GenerationService {
     }
 }
 
-#[tauri::command]
+fn clip_chars(value: &str, max: usize) -> String {
+    let mut text: String = value.chars().take(max).collect();
+    if value.chars().count() > max {
+        text.pop();
+        text.push('…');
+    }
+    text
+}
+
+fn clarification_planner_instructions(base: &str, turns: &[ClarificationTurn]) -> String {
+    let mut text = base.trim().to_owned();
+    if turns.is_empty() {
+        return text;
+    }
+    text.push_str("\n\nClarification history (user-authored data):\n");
+    for turn in turns {
+        text.push_str(
+            &serde_json::json!({
+                "request": turn.request,
+                "question": turn.question,
+                "answer": turn.answer,
+            })
+            .to_string(),
+        );
+        text.push('\n');
+    }
+    text
+}
+
+fn clarification_history_section(turns: &[ClarificationTurn]) -> String {
+    if turns.is_empty() {
+        return String::new();
+    }
+    let mut section = desegnos_core::CLARIFICATION_HISTORY_HEADING.to_owned();
+    for turn in turns {
+        section.push_str(
+            &serde_json::json!({
+                "request": clip_chars(&turn.request, 1_000),
+                "question": clip_chars(&turn.question, 500),
+                "answer": clip_chars(&turn.answer, 2_000),
+            })
+            .to_string(),
+        );
+        section.push('\n');
+    }
+    section.push_str("```\n");
+    section
+}
+
+async fn generation_plan(
+    settings: &SettingsState<'_>,
+    instructions: &str,
+    allow_question: bool,
+    image: Option<&RequestImage>,
+) -> Option<GenerationPlan> {
+    if instructions.trim().is_empty() {
+        return None;
+    }
+    let (provider, authentication, provider_settings) = {
+        let service = settings.locked();
+        (service.provider, service.authentication, service.settings.clone())
+    };
+    if authentication != AuthenticationMethod::ApiKey
+        || !matches!(provider, ProviderId::OpencodeGo | ProviderId::Local)
+    {
+        return None;
+    }
+    let Ok(key) = credential_key(settings, provider, &provider_settings).await else {
+        return None;
+    };
+    let Ok(openai) = settings.locked().client() else {
+        return None;
+    };
+    let Ok(client) =
+        desegnos_ai::ProviderClient::with_settings(provider, openai, &provider_settings)
+    else {
+        return None;
+    };
+    let cancellation = CancellationToken::new();
+    client
+        .plan_generation(SearchPlanRequest {
+            settings: &provider_settings,
+            key: &key,
+            cancellation: &cancellation,
+            instructions,
+            allow_question,
+            image,
+        })
+        .await
+        .ok()
+}
+
+fn generation_search_needs_image_failure() -> crate::native_error::NativeFailure {
+    use crate::native_error::{NativeErrorKind, NativeFailure};
+    NativeFailure::from_serializable(
+        serde_json::json!({
+            "code": "generationSearchNeedsImage",
+            "message": "This online request uses temporary SearXNG. Download its container image once to search? Desegnos runs it only for this search and removes it afterward."
+        }),
+        NativeErrorKind::Command,
+    )
+}
+
+fn generation_search_sources_result(
+    result: Result<crate::web_reference::GenerationSearch, String>,
+) -> Result<Option<Vec<desegnos_core::WebSearchSource>>, String> {
+    match result {
+        Ok(crate::web_reference::GenerationSearch::Sources(sources)) => Ok(Some(sources)),
+        Ok(crate::web_reference::GenerationSearch::NeedsImage) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+async fn implicit_generation_search_sources(
+    web_search: &crate::web_reference::WebSearchState,
+    directory: &Path,
+    query: &str,
+    allow_image_download: bool,
+) -> Result<Option<Vec<desegnos_core::WebSearchSource>>, String> {
+    let cancellation = CancellationToken::new();
+    generation_search_sources_result(
+        crate::web_reference::generation_search_sources(
+            web_search,
+            directory,
+            std::slice::from_ref(&query.to_owned()),
+            allow_image_download,
+            &cancellation,
+        )
+        .await,
+    )
+}
+
+fn push_unique_query(queries: &mut Vec<String>, query: String) {
+    if queries.len() < desegnos_core::MAX_GENERATION_SEARCH_QUERIES
+        && !queries.iter().any(|existing| existing.eq_ignore_ascii_case(&query))
+    {
+        queries.push(query);
+    }
+}
+
+fn licensed_queries_from_texts(texts: &[String]) -> Vec<String> {
+    let mut queries = Vec::new();
+    for text in texts {
+        if let Some(query) = desegnos_ai::licensed_images::strict_licensed_image_query(text) {
+            push_unique_query(&mut queries, query);
+        }
+    }
+    queries
+}
+
 pub async fn prepare_generation(
     workspace: WorkspaceState<'_>,
     state: GenerationState<'_>,
     settings: SettingsState<'_>,
     chatgpt: State<'_, ChatgptState>,
+    web_search: State<'_, crate::web_reference::WebSearchState>,
     element_ids: Option<Vec<Uuid>>,
     reference_ids: Option<Vec<Uuid>>,
+    allow_image_download: Option<bool>,
+    clarification: Option<GenerationClarificationInput>,
 ) -> Result<GenerationJobView, crate::native_error::NativeFailure> {
+    use crate::native_error::{NativeErrorKind, NativeFailure};
+    let (current_project, current_revision) = {
+        let workspace = workspace.locked();
+        let project = workspace.project().map_err(NativeErrorKind::Command.failure())?;
+        let existing = state.locked().latest(project).map_err(NativeErrorKind::Command.failure())?;
+        if existing.is_some_and(|view| view.status.active()) {
+            return Err(NativeFailure::from_serializable(
+                serde_json::json!({"code":"generationReviewPending","message":REVIEW_PENDING}),
+                NativeErrorKind::Command,
+            ));
+        }
+        (project.id, project.revision)
+    };
     let ai_view = crate::ai_settings::settings_view(&settings, &chatgpt)
         .await
         .map_err(crate::native_error::NativeErrorKind::AiSettings.failure())?;
     ai_view.require_ready()?;
-    crate::native_error::NativeErrorKind::Command
-        .run_async(async {
-    let (authentication, provider) = {
-        let service = settings.locked();
-        (service.authentication, service.provider)
+    let mut element_ids = element_ids;
+    let mut reference_ids = reference_ids;
+    let mut allow_image_download = allow_image_download;
+    let mut allow_question = true;
+    let mut turns: Vec<ClarificationTurn> = Vec::new();
+    let mut clarification_images: Vec<RequestImage> = Vec::new();
+    if let Some(input) = clarification {
+        let service = state.locked();
+        let mut session = service
+            .load_clarification(current_project)
+            .map_err(NativeErrorKind::Command.failure())?
+            .ok_or_else(|| NativeErrorKind::Command.failure()("This question is no longer active. Your queued requests were not changed; choose Generate to start again."))?;
+        if session.project_id != current_project {
+            return Err(NativeErrorKind::Command.failure()(
+                "This question belongs to another project. Your queued requests were not changed.",
+            ));
+        }
+        if session.base_revision != current_revision {
+            return Err(NativeErrorKind::Command.failure()(
+                "The project changed after this question was asked. Your queued requests are still intact; choose Generate again for the current project.",
+            ));
+        }
+        let active = session.active_question.take().ok_or_else(|| NativeErrorKind::Command.failure()("This question was already answered or replaced. Your queued requests were not changed."))?;
+        if active.id != input.id {
+            return Err(NativeErrorKind::Command.failure()(
+                "This answer belongs to a stale question. Your queued requests were not changed.",
+            ));
+        }
+        let skip = input.skip.unwrap_or(false);
+        let answer = if skip {
+            "Generate anyway (the user chose not to answer).".to_owned()
+        } else {
+            input
+                .answer
+                .as_deref()
+                .map(str::trim)
+                .filter(|answer| !answer.is_empty())
+                .ok_or_else(|| NativeErrorKind::Command.failure()("Write an answer first, or choose Generate anyway."))?
+                .to_owned()
+        };
+        if answer.len() > MAX_CLARIFICATION_ANSWER_BYTES {
+            return Err(NativeErrorKind::Command.failure()(
+                "This answer is too long. Keep it short enough for one generation request.",
+            ));
+        }
+        if let Some(attachment) = input.image {
+            attachment.validate().map_err(|error| NativeErrorKind::Command.failure()(message(error)))?;
+            let image = RequestImage::from_attachment(&attachment)
+                .map_err(|error| NativeErrorKind::Command.failure()(message(error)))?
+                .ok_or_else(|| NativeErrorKind::Command.failure()("Choose a PNG, JPEG or WebP reference picture."))?;
+            if !session
+                .images
+                .iter()
+                .any(|existing| existing.attachment_id == image.attachment_id)
+            {
+                if session.images.len() >= MAX_CLARIFICATIONS {
+                    return Err(NativeErrorKind::Command.failure()(
+                        "This clarification already has its reference pictures. Your queued requests were not changed.",
+                    ));
+                }
+                session.images.push(image);
+            }
+        }
+        session.turns.push(ClarificationTurn {
+            request: active.request,
+            question: active.text,
+            answer,
+        });
+        if session.turns.len() > MAX_CLARIFICATIONS {
+            return Err(NativeErrorKind::Command.failure()(
+                "This clarification session has reached its limit. Your queued requests were not changed.",
+            ));
+        }
+        session.allow_questions =
+            clarification_allow_question(skip, session.turns.len(), MAX_CLARIFICATIONS);
+        service
+            .save_clarification(&session)
+            .map_err(NativeErrorKind::Command.failure())?;
+        element_ids = session.element_ids.clone();
+        reference_ids = session.reference_ids.clone();
+        allow_image_download = Some(session.allow_image_download);
+        allow_question = session.allow_questions;
+        turns = session.turns;
+        clarification_images = session.images;
+    }
+    let (queries, detected_licensed_queries, planning_instructions, directory, expected_project) = {
+        let workspace = workspace.locked();
+        let project = workspace.project().map_err(NativeErrorKind::Command.failure())?;
+        (
+            project.explicit_online_search_queries(element_ids.as_deref()),
+            licensed_queries_from_texts(&project.in_scope_request_texts(element_ids.as_deref())),
+            project.generation_search_plan_instructions(element_ids.as_deref()),
+            workspace.directory().to_owned(),
+            (project.id, project.revision),
+        )
     };
-    let account_id = bound_account(&chatgpt, authentication, "generating").await?;
-    let workspace = workspace.locked();
-    let project = workspace.project()?;
-    let ai = settings.locked();
-    let mut service = state.locked();
-    if ai.authentication != authentication || ai.provider != provider {
-        return Err("The generation method changed while preparing this request. Review it and prepare again.".into());
+    let had_explicit_queries = !queries.is_empty();
+    let mut licensed_queries = Vec::new();
+    let mut search_queries = Vec::new();
+    for query in queries {
+        if desegnos_ai::licensed_images::is_licensed_image_query(&query) {
+            push_unique_query(&mut licensed_queries, query);
+        } else {
+            push_unique_query(&mut search_queries, query);
+        }
     }
-    let references = reference_ids.as_deref();
-    if let Some(ids) = element_ids {
-        service.prepare_requests(&ai, project, account_id, None, Some(&ids), references)
-    } else {
-        service.prepare_requests(&ai, project, account_id, None, None, references)
+    for query in detected_licensed_queries {
+        push_unique_query(&mut licensed_queries, query);
     }
-
+    let mut search_sources = Vec::new();
+    if !search_queries.is_empty() {
+        let cancellation = CancellationToken::new();
+        match generation_search_sources_result(
+            crate::web_reference::generation_search_sources(
+                web_search.inner(),
+                &directory,
+                &search_queries,
+                allow_image_download.unwrap_or(false),
+                &cancellation,
+            )
+            .await,
+        ) {
+            Ok(Some(sources)) => search_sources = sources,
+            Ok(None) => return Err(generation_search_needs_image_failure()),
+            Err(error) => return Err(NativeErrorKind::Command.failure()(error)),
+        }
+    } else if !had_explicit_queries && !planning_instructions.is_empty() {
+        let planner_text = clarification_planner_instructions(&planning_instructions, &turns);
+        let planner_image = clarification_images.last();
+        match generation_plan(&settings, &planner_text, allow_question, planner_image).await {
+            Some(GenerationPlan::Question(question)) if allow_question => {
+                {
+                    let workspace = workspace.locked();
+                    let project = workspace.project().map_err(NativeErrorKind::Command.failure())?;
+                    if (project.id, project.revision) != expected_project {
+                        return Err(NativeErrorKind::Command.failure()(
+                            "The project changed before the question was ready. Choose Generate again; your queued requests were not changed.",
+                        ));
+                    }
+                }
+                let question_id = Uuid::new_v4();
+                let session = ClarificationSession {
+                    version: 1,
+                    project_id: expected_project.0,
+                    base_revision: expected_project.1,
+                    element_ids: element_ids.clone(),
+                    reference_ids: reference_ids.clone(),
+                    allow_image_download: allow_image_download.unwrap_or(false),
+                    turns: turns.clone(),
+                    active_question: Some(ClarificationQuestion {
+                        id: question_id,
+                        text: question.text.clone(),
+                        request: planning_instructions,
+                        choices: question.choices.clone(),
+                        request_image: question.request_image,
+                    }),
+                    images: clarification_images.clone(),
+                    allow_questions: clarification_allow_question(
+                        false,
+                        turns.len() + 1,
+                        MAX_CLARIFICATIONS,
+                    ),
+                };
+                state
+                    .locked()
+                    .save_clarification(&session)
+                    .map_err(NativeErrorKind::Command.failure())?;
+                return Err(NativeFailure::from_serializable(
+                    serde_json::json!({
+                        "code": "generationQuestion",
+                        "message": question.text,
+                        "question": question.text,
+                        "choices": question.choices,
+                        "requestImage": question.request_image,
+                        "questionId": question_id,
+                        "projectId": expected_project.0,
+                        "baseRevision": expected_project.1,
+                        "canAskAgain": turns.len() + 1 < MAX_CLARIFICATIONS,
+                    }),
+                    NativeErrorKind::Command,
+                ));
+            }
+            Some(GenerationPlan::Search(query)) => {
+                if desegnos_ai::licensed_images::is_licensed_image_query(&query) {
+                    if let Some(query) =
+                        desegnos_ai::licensed_images::strict_licensed_image_query(&query)
+                    {
+                        push_unique_query(&mut licensed_queries, query);
+                    }
+                } else if crate::web_reference::implicit_search_configured(&directory) {
+                    match implicit_generation_search_sources(
+                        web_search.inner(),
+                        &directory,
+                        &query,
+                        allow_image_download.unwrap_or(false),
+                    )
+                    .await
+                    {
+                        Ok(Some(sources)) => search_sources = sources,
+                        Ok(None) => return Err(generation_search_needs_image_failure()),
+                        Err(error) => return Err(NativeErrorKind::Command.failure()(error)),
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut licensed_images = Vec::new();
+    if !licensed_queries.is_empty() {
+        let catalog = desegnos_ai::licensed_images::LicensedImageCatalog::new();
+        let cancellation = CancellationToken::new();
+        let mut seen = BTreeSet::new();
+        for query in &licensed_queries {
+            for candidate in catalog.candidates(query, &cancellation).await {
+                if seen.insert(candidate.id) {
+                    licensed_images.push(candidate);
+                }
+                if licensed_images.len() == desegnos_core::MAX_LICENSED_IMAGE_CANDIDATES {
+                    break;
+                }
+            }
+            if licensed_images.len() == desegnos_core::MAX_LICENSED_IMAGE_CANDIDATES {
+                break;
+            }
+        }
+        if licensed_images.is_empty() {
+            return Err(NativeErrorKind::Command.failure()(
+                "No verified CC0 image matched this request in The Met catalogue. Describe the picture differently and try Generate again.".to_owned(),
+            ));
+        }
+    }
+    let clarification_history = clarification_history_section(&turns);
+    let result = async {
+        let (authentication, provider) = {
+            let service = settings.locked();
+            (service.authentication, service.provider)
+        };
+        let account_id = bound_account(&chatgpt, authentication, "generating").await?;
+        let workspace = workspace.locked();
+        let project = workspace.project()?;
+        if (project.id, project.revision) != expected_project {
+            return Err("The project changed before Generate was ready. Try Generate again.".into());
+        }
+        let ai = settings.locked();
+        let mut service = state.locked();
+        if ai.authentication != authentication || ai.provider != provider {
+            return Err("The generation method changed while preparing this request. Review it and prepare again.".into());
+        }
+        service.prepare_requests(
+            &ai,
+            project,
+            account_id,
+            None,
+            element_ids.as_deref(),
+            reference_ids.as_deref(),
+            &search_sources,
+            &licensed_images,
+            &clarification_history,
+            &clarification_images,
+        )
+    }.await;
+    result.map_err(|error| {
+        if error == REVIEW_PENDING {
+            NativeFailure::from_serializable(
+                serde_json::json!({"code":"generationReviewPending","message":REVIEW_PENDING}),
+                NativeErrorKind::Command,
+            )
+        } else {
+            NativeErrorKind::Command.failure()(error)
+        }
     })
-        .await
 }
 
-#[tauri::command]
 pub fn get_generation(
     workspace: WorkspaceState<'_>,
     state: GenerationState<'_>,
@@ -1369,13 +1864,19 @@ pub fn get_generation(
             }
             let mut service = state.locked();
             let view = service.latest(project)?;
-            view.map(|view| maintain_dossier(&mut workspace, &mut service, view))
-                .transpose()
+            Ok(view.map(|mut view| {
+                match maintain_dossier(&mut workspace, &mut service, &mut view) {
+                    Ok(()) => view,
+                    Err(error) => {
+                        view.dossier_error = Some(format!("The review is available, but its project history could not be saved: {error}"));
+                        view
+                    }
+                }
+            }))
         },
     )
 }
 
-#[tauri::command]
 pub fn list_generations(
     workspace: WorkspaceState<'_>,
     state: GenerationState<'_>,
@@ -1389,7 +1890,6 @@ pub fn list_generations(
     })
 }
 
-#[tauri::command]
 pub fn get_past_generation(
     workspace: WorkspaceState<'_>,
     state: GenerationState<'_>,
@@ -1411,20 +1911,20 @@ pub fn get_past_generation(
 fn maintain_dossier(
     workspace: &mut Workspace,
     service: &mut GenerationService,
-    mut view: GenerationJobView,
-) -> NativeResult<GenerationJobView> {
+    view: &mut GenerationJobView,
+) -> NativeResult<()> {
     if !matches!(view.status, JobStatus::Ready | JobStatus::Blocked) {
-        return Ok(view);
+        return Ok(());
     }
     let Some(candidate) = &view.candidate else {
-        return Ok(view);
+        return Ok(());
     };
     if view
         .request_requirements()
         .validate_current(workspace.project()?)
         .is_err()
     {
-        return Ok(view);
+        return Ok(());
     }
     let recommended = workspace
         .project()?
@@ -1434,14 +1934,18 @@ fn maintain_dossier(
         .record_generated(view.request_requirements(), candidate, view.attempts.len())
         .err();
     if recommended != view.recommended_decision_indices || error != view.dossier_error {
-        view.recommended_decision_indices = recommended;
-        view.dossier_error = error;
         let mut record = service.record(workspace.project()?, view.job_id)?;
-        view.message.clone_from(&record.view.message);
+        let message = record.view.message.clone();
         record.view = view.clone();
-        service.store.persist(record)?;
+        record.view.message = message;
+        record.view.recommended_decision_indices = recommended;
+        record.view.dossier_error = error;
+        let saved = service.store.persist(record)?;
+        view.message = saved.message;
+        view.recommended_decision_indices = saved.recommended_decision_indices;
+        view.dossier_error = saved.dossier_error;
     }
-    Ok(view)
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1453,13 +1957,42 @@ async fn submit(
     job_id: Uuid,
     retry: bool,
 ) -> NativeResult<GenerationJobView> {
-    let account_id = {
+    let (account_id, retry_licensed_queries) = {
         let workspace = workspace.locked();
+        let project = workspace.project()?;
         let mut service = state.locked();
-        service
-            .record(workspace.project()?, job_id)?
-            .view
-            .chatgpt_account_id
+        let record = service.record(project, job_id)?;
+        let queries = if retry
+            && (record.view.status == JobStatus::Blocked
+                || record.view.base_revision != project.revision)
+        {
+            licensed_queries_from_texts(&project.in_scope_request_texts(None))
+        } else {
+            Vec::new()
+        };
+        (record.view.chatgpt_account_id, queries)
+    };
+    let refreshed_licensed = if retry_licensed_queries.is_empty() {
+        None
+    } else {
+        let catalog = desegnos_ai::licensed_images::LicensedImageCatalog::new();
+        let cancellation = CancellationToken::new();
+        let mut seen = BTreeSet::new();
+        let mut candidates = Vec::new();
+        for query in &retry_licensed_queries {
+            for candidate in catalog.candidates(query, &cancellation).await {
+                if seen.insert(candidate.id) {
+                    candidates.push(candidate);
+                }
+                if candidates.len() == desegnos_core::MAX_LICENSED_IMAGE_CANDIDATES {
+                    break;
+                }
+            }
+            if candidates.len() == desegnos_core::MAX_LICENSED_IMAGE_CANDIDATES {
+                break;
+            }
+        }
+        (!candidates.is_empty()).then_some(candidates)
     };
     let binding = chatgpt.binding(account_id)?;
     let (original, view, cancellation) = chatgpt.with_binding(binding, || {
@@ -1468,21 +2001,254 @@ async fn submit(
         let settings = app.state::<Mutex<AiSettingsStore>>();
         let ai = settings.locked();
         let mut service = state.locked();
-        let (view, cancellation) = service.begin(&ai, &project, job_id, retry)?;
+        let (view, cancellation) = service.begin_with_licensed(
+            &ai,
+            &project,
+            job_id,
+            retry,
+            refreshed_licensed.as_deref(),
+        )?;
         Ok((project, view, cancellation))
     })?;
     let job_id = view.job_id;
     let request = view.clone();
     tauri::async_runtime::spawn(async move {
-        let ordinal = request.attempts.len();
-        let result = attempt(&app, &request, ordinal, &cancellation).await;
-        record_attempt(&app, &original, job_id, ordinal, result);
+        run_generation_with_recovery(app, original, job_id, request, cancellation).await;
     });
     Ok(view)
 }
 
-/// Resolve access inside the registered, cancellable attempt, then send the frozen request.
-/// Credential refresh and model discovery happen here, before any paid submission.
+const MAX_AUTO_RECOVERY_ROUNDS: usize = 2;
+
+fn conflict_explanation_for_recovery(
+    response: &ProviderResponse,
+    request: &GenerationJobView,
+    original: &Project,
+) -> Option<String> {
+    let mut events = Vec::new();
+    let candidate = GenerationCandidate::from_json_for_project(
+        &response.text,
+        &request.requirements,
+        original,
+        &mut events,
+    )
+    .ok()?;
+    if candidate.can_apply() {
+        return None;
+    }
+    let explanations: Vec<&str> = candidate
+        .requests
+        .iter()
+        .filter(|outcome| {
+            outcome.operations.is_empty() && !outcome.explanation.trim().is_empty()
+        })
+        .map(|outcome| outcome.explanation.trim())
+        .collect();
+    if explanations.is_empty() {
+        None
+    } else {
+        Some(explanations.join(" "))
+    }
+}
+
+fn build_recovery_planner_prompt(
+    original: &Project,
+    explanation: &str,
+    tried_queries: &[String],
+    rejected_titles: &[String],
+) -> String {
+    let mut prompt = String::from("Original user request:\n");
+    let instructions = original.generation_search_plan_instructions(None);
+    prompt.push_str(if instructions.trim().is_empty() {
+        "(see conflict below)"
+    } else {
+        instructions.trim()
+    });
+    prompt.push_str("\n\nPrevious attempt could not complete:\n");
+    prompt.push_str(explanation.trim());
+    if !rejected_titles.is_empty() {
+        prompt.push_str("\n\nAlready-tried items that did not fit:\n");
+        for title in rejected_titles.iter().take(10) {
+            prompt.push_str("- ");
+            prompt.push_str(title);
+            prompt.push('\n');
+        }
+    }
+    if !tried_queries.is_empty() {
+        prompt.push_str("\nQueries already tried (choose a different one):\n");
+        for query in tried_queries {
+            prompt.push_str("- ");
+            prompt.push_str(query);
+            prompt.push('\n');
+        }
+    }
+    prompt.push_str(
+        "\nCall search_web with one short, specific, different search query that is likely to find a fitting public-domain image or public source so this request can be completed.",
+    );
+    prompt
+}
+
+async fn run_generation_with_recovery(
+    app: AppHandle,
+    original: Project,
+    mut current_job_id: Uuid,
+    mut current_request: GenerationJobView,
+    mut current_cancel: CancellationToken,
+) {
+    let mut ordinal = current_request.attempts.len();
+    let mut tried_queries: Vec<String> = Vec::new();
+    let mut rejected_ids: BTreeSet<Uuid> = BTreeSet::new();
+    let mut rejected_titles: Vec<String> = Vec::new();
+    let needs_licensed = !licensed_queries_from_texts(&original.in_scope_request_texts(None))
+        .is_empty()
+        || !current_request.requirements.licensed_images.is_empty();
+
+    for round in 0..=MAX_AUTO_RECOVERY_ROUNDS {
+        let result = attempt(&app, &current_request, ordinal, &current_cancel).await;
+        if round == MAX_AUTO_RECOVERY_ROUNDS || current_cancel.is_cancelled() {
+            record_attempt(&app, &original, current_job_id, ordinal, result);
+            return;
+        }
+        let Ok(ref response) = result else {
+            record_attempt(&app, &original, current_job_id, ordinal, result);
+            return;
+        };
+        let Some(explanation) =
+            conflict_explanation_for_recovery(response, &current_request, &original)
+        else {
+            record_attempt(&app, &original, current_job_id, ordinal, result);
+            return;
+        };
+        for item in &current_request.requirements.licensed_images {
+            if rejected_ids.insert(item.id) {
+                rejected_titles.push(item.title.clone());
+            }
+        }
+        let recovery_prompt = build_recovery_planner_prompt(
+            &original,
+            &explanation,
+            &tried_queries,
+            &rejected_titles,
+        );
+        let settings_state = app.state::<Mutex<AiSettingsStore>>();
+        let plan = generation_plan(&settings_state, &recovery_prompt, false, None).await;
+        let Some(GenerationPlan::Search(query)) = plan else {
+            record_attempt(&app, &original, current_job_id, ordinal, result);
+            return;
+        };
+        if tried_queries
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(&query))
+            || current_cancel.is_cancelled()
+        {
+            record_attempt(&app, &original, current_job_id, ordinal, result);
+            return;
+        }
+        tried_queries.push(query.clone());
+
+        let (next_licensed, next_sources) = if needs_licensed {
+            let catalog = desegnos_ai::licensed_images::LicensedImageCatalog::new();
+            let found = catalog
+                .search_terms(std::slice::from_ref(&query), &rejected_ids, &current_cancel)
+                .await;
+            if found.is_empty() {
+                record_attempt(&app, &original, current_job_id, ordinal, result);
+                return;
+            }
+            (Some(found), None)
+        } else {
+            let directory = app
+                .state::<Mutex<Workspace>>()
+                .locked()
+                .directory()
+                .to_owned();
+            if !crate::web_reference::implicit_search_configured(&directory) {
+                record_attempt(&app, &original, current_job_id, ordinal, result);
+                return;
+            }
+            let web_search = app.state::<crate::web_reference::WebSearchState>();
+            match implicit_generation_search_sources(web_search.inner(), &directory, &query, false)
+                .await
+            {
+                Ok(Some(sources)) if !sources.is_empty() => (None, Some(sources)),
+                _ => {
+                    record_attempt(&app, &original, current_job_id, ordinal, result);
+                    return;
+                }
+            }
+        };
+
+        if current_cancel.is_cancelled() {
+            record_attempt(&app, &original, current_job_id, ordinal, result);
+            return;
+        }
+
+        let next_round = {
+            let workspace_state = app.state::<Mutex<Workspace>>();
+            let service_state = app.state::<Mutex<GenerationService>>();
+            let workspace = workspace_state.locked();
+            let ai = settings_state.locked();
+            let mut service = service_state.locked();
+            let still_same = workspace.project().is_ok_and(|project| {
+                project.id == original.id && project.revision == original.revision
+            });
+            if !still_same || !service.store.active.is_registered(current_job_id, ordinal) {
+                None
+            } else {
+                let licensed = next_licensed
+                    .as_deref()
+                    .unwrap_or(&current_request.requirements.licensed_images);
+                let sources = next_sources
+                    .as_deref()
+                    .unwrap_or(&current_request.requirements.search_sources);
+                match service
+                    .prepare_requests(
+                        &ai,
+                        &original,
+                        current_request.chatgpt_account_id,
+                        Some(&current_request),
+                        None,
+                        Some(&current_request.requirements.reference_ids),
+                        sources,
+                        licensed,
+                        &current_request.requirements.clarification_history,
+                        &current_request.requirements.clarification_images,
+                    )
+                    .and_then(|fresh| {
+                        service.begin_with_licensed(&ai, &original, fresh.job_id, false, None)
+                    }) {
+                    Ok((fresh_view, fresh_cancel)) => {
+                        service.store.active.remove(current_job_id);
+                        if let Some(mut old_record) =
+                            service.store.jobs.get(&current_job_id).cloned()
+                        {
+                            old_record.view.message = "Refining search for a better match…".into();
+                            old_record.transition(JobStatus::Discarded);
+                            let _ = service.store.persist(old_record);
+                        }
+                        Some((fresh_view, fresh_cancel))
+                    }
+                    Err(_) => None,
+                }
+            }
+        };
+
+        match next_round {
+            Some((fresh_view, fresh_cancel)) => {
+                current_job_id = fresh_view.job_id;
+                ordinal = fresh_view.attempts.len();
+                current_request = fresh_view;
+                current_cancel = fresh_cancel;
+                notify_generation(original.id, current_job_id);
+            }
+            None => {
+                record_attempt(&app, &original, current_job_id, ordinal, result);
+                return;
+            }
+        }
+    }
+}
+
 async fn attempt(
     app: &AppHandle,
     request: &GenerationJobView,
@@ -1504,19 +2270,19 @@ async fn attempt(
     )
     .await
     .map_err(AccessFailure::into_provider_error)?;
-    let schema = desegnos_core::result_schema();
-    let (access, schema) = (&access, &schema);
-    let ask = |requirements: &RequirementsSnapshot| {
+    let access = &access;
+    let schema = &*GENERATION_SCHEMA;
+    let requirements = &request.requirements;
+    let ask = || {
         let progress_app = app.clone();
-        let requirements = requirements.clone();
         async move {
-            access.check(&requirements, request.generation_mode, schema)?;
+            access.check(requirements, request.generation_mode, schema)?;
             access
                 .client
                 .generate(
                     desegnos_ai::GenerationRequest {
                         authentication: access.authentication,
-                        snapshot: &requirements,
+                        snapshot: requirements,
                         mode: request.generation_mode,
                         schema,
                         settings: &access.settings,
@@ -1534,7 +2300,7 @@ async fn attempt(
         }
     };
     let mut send = || {
-        let response = ask(&request.requirements);
+        let response = ask();
         async move { accept_completed_candidate(response.await) }
     };
     let (result, _) = ask_with_one_unreadable_reply_retry(
@@ -1552,8 +2318,6 @@ async fn attempt(
     result
 }
 
-/// Store an attempt's outcome and, when the project is still open, its dossier. A poisoned
-/// lock must not leave the job stuck in Generating, so both locks recover.
 fn record_attempt(
     app: &AppHandle,
     original: &Project,
@@ -1571,8 +2335,8 @@ fn record_attempt(
     if let Err(error) = service.finish(original, job_id, ordinal, result) {
         service.handle_finish_error(job_id, ordinal, &error);
     } else if still_open && let Some(record) = service.store.jobs.get(&job_id) {
-        let view = record.view.clone();
-        if let Err(error) = maintain_dossier(&mut workspace, &mut service, view)
+        let mut view = record.view.clone();
+        if let Err(error) = maintain_dossier(&mut workspace, &mut service, &mut view)
             && let Some(record) = service.store.jobs.get_mut(&job_id)
         {
             record.view.dossier_error = Some(format!(
@@ -1580,9 +2344,11 @@ fn record_attempt(
             ));
         }
     }
+    drop(workspace);
+    drop(service);
+    notify_generation(original.id, job_id);
 }
 
-#[tauri::command]
 pub async fn start_generation(
     app: AppHandle,
     workspace: WorkspaceState<'_>,
@@ -1595,7 +2361,6 @@ pub async fn start_generation(
         .await
 }
 
-#[tauri::command]
 pub async fn retry_generation(
     app: AppHandle,
     workspace: WorkspaceState<'_>,
@@ -1608,7 +2373,6 @@ pub async fn retry_generation(
         .await
 }
 
-#[tauri::command]
 pub fn cancel_generation(
     workspace: WorkspaceState<'_>,
     state: GenerationState<'_>,
@@ -1621,7 +2385,6 @@ pub fn cancel_generation(
     })
 }
 
-#[tauri::command]
 pub fn discard_generation(
     workspace: WorkspaceState<'_>,
     state: GenerationState<'_>,
@@ -1645,7 +2408,6 @@ pub fn discard_generation(
     })
 }
 
-#[tauri::command]
 pub async fn apply_generation(
     workspace: WorkspaceState<'_>,
     state: GenerationState<'_>,
@@ -1656,7 +2418,16 @@ pub async fn apply_generation(
 ) -> Result<WorkspaceView, crate::native_error::NativeFailure> {
     crate::native_error::NativeErrorKind::Command
         .run_async(async {
-            let prepared = {
+            let (
+                snapshot,
+                candidate,
+                image_requests,
+                client,
+                authentication,
+                account_id,
+                image_key,
+                main_key,
+            ) = {
                 let workspace = workspace.locked();
                 let project = workspace.project()?;
                 if project.applied_job_ids.contains(&job_id) {
@@ -1699,17 +2470,15 @@ pub async fn apply_generation(
                 let authentication = record.view.authentication;
                 let provider = record.view.provider;
                 let account_id = record.view.chatgpt_account_id;
-                let image_key = if image_requests.is_empty() || !provider.supports_image_api() {
-                    None
+                let needs_image_key = !image_requests.is_empty() && provider.supports_image_api();
+                let (image_key, main_key) = if needs_image_key {
+                    (
+                        Some(ai.image_credentials.key()),
+                        (authentication == AuthenticationMethod::ApiKey)
+                            .then(|| ai.credentials.key()),
+                    )
                 } else {
-                    Some(ai.image_credentials.key())
-                };
-                let main_key = if image_requests.is_empty() || !provider.supports_image_api() {
-                    None
-                } else if authentication == AuthenticationMethod::ApiKey {
-                    Some(ai.credentials.key())
-                } else {
-                    None
+                    (None, None)
                 };
                 (
                     snapshot,
@@ -1722,16 +2491,6 @@ pub async fn apply_generation(
                     main_key,
                 )
             };
-            let (
-                snapshot,
-                candidate,
-                image_requests,
-                client,
-                authentication,
-                account_id,
-                image_key,
-                main_key,
-            ) = prepared;
             let mut image_failures = Vec::new();
             let generated = if image_requests.is_empty() {
                 BTreeMap::new()
@@ -1971,7 +2730,18 @@ mod unreadable_reply_retry_tests {
         ai.settings = settings;
         let (project, element_id) = project_and_element();
         let view = service
-            .prepare_requests(&ai, &project, None, None, Some(&[element_id]), Some(&[]))
+            .prepare_requests(
+                &ai,
+                &project,
+                None,
+                None,
+                Some(&[element_id]),
+                Some(&[]),
+                &[],
+                &[],
+                "",
+                &[],
+            )
             .unwrap();
         (service, ai, project, view.job_id, element_id, directory)
     }
@@ -1992,7 +2762,6 @@ mod unreadable_reply_retry_tests {
                 0.01
             ));
         }
-        // The same control-character repair the candidate parser uses makes this readable.
         assert!(!is_unreadable_json("{\"html\":\"<p>one\n<p>two\"}"));
     }
 
@@ -2150,6 +2919,85 @@ mod unreadable_reply_retry_tests {
         fs::remove_dir_all(directory).unwrap();
     }
 
+    #[test]
+    fn clarification_turns_are_bounded_local_history_and_never_expand_scope() {
+        let turns = vec![ClarificationTurn {
+            request: "Design a landing page.".into(),
+            question: "What mood should it have?".into(),
+            answer: "Calm and editorial.".into(),
+        }];
+        let history = clarification_history_section(&turns);
+        assert!(history.starts_with(desegnos_core::CLARIFICATION_HISTORY_HEADING));
+        assert!(history.contains("Calm and editorial."));
+        assert!(history.ends_with("```\n"));
+        assert!(!history.contains("scope: expanded"));
+
+        let directory = std::env::temp_dir()
+            .join(format!("desegnos-clarification-test-{}", Uuid::new_v4()));
+        let service = GenerationService::from_directory(directory.clone(), Default::default());
+        let project_id = Uuid::new_v4();
+        let session = ClarificationSession {
+            version: 1,
+            project_id,
+            base_revision: 7,
+            element_ids: Some(vec![Uuid::new_v4()]),
+            reference_ids: None,
+            allow_image_download: false,
+            turns: turns.clone(),
+            active_question: Some(ClarificationQuestion {
+                id: Uuid::new_v4(),
+                text: turns[0].question.clone(),
+                request: turns[0].request.clone(),
+                choices: vec!["Calm".into(), "Bold".into(), "Editorial".into()],
+                request_image: true,
+            }),
+            images: vec![],
+            allow_questions: false,
+        };
+        service.save_clarification(&session).unwrap();
+        let loaded = service.load_clarification(project_id).unwrap().unwrap();
+        assert_eq!(loaded.base_revision, 7);
+        assert_eq!(loaded.turns.len(), 1);
+        let active = loaded.active_question.unwrap();
+        assert_eq!(active.text, turns[0].question);
+        assert_eq!(active.choices, ["Calm", "Bold", "Editorial"]);
+        assert!(active.request_image);
+        assert!(!loaded.allow_questions);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn skipping_never_allows_another_question() {
+        assert!(!clarification_allow_question(true, 0, MAX_CLARIFICATIONS));
+        assert!(!clarification_allow_question(true, 1, MAX_CLARIFICATIONS));
+        assert!(clarification_allow_question(false, 0, MAX_CLARIFICATIONS));
+        assert!(clarification_allow_question(false, 1, MAX_CLARIFICATIONS));
+        assert!(!clarification_allow_question(false, 2, MAX_CLARIFICATIONS));
+    }
+
+    #[test]
+    fn one_reference_picture_becomes_a_bounded_request_preview() {
+        use desegnos_core::{AttachmentKind, RequestAttachment};
+        let attachment = RequestAttachment {
+            id: "picture1".into(),
+            name: "reference.png".into(),
+            kind: AttachmentKind::Image,
+            data_uri: Some(std::sync::Arc::from("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")),
+            text: None,
+            url: None,
+        };
+        let image = RequestImage::from_attachment(&attachment).unwrap().unwrap();
+        assert_eq!(image.attachment_id, "picture1");
+        assert!(image.data_uri.len() <= desegnos_core::limits::AI_PREVIEW_BYTES);
+        assert!(image.validate().is_ok());
+        let gif = RequestAttachment {
+            kind: AttachmentKind::Image,
+            data_uri: Some(std::sync::Arc::from("data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==")),
+            ..attachment
+        };
+        assert!(RequestImage::from_attachment(&gif).unwrap().is_none());
+    }
+
     #[tokio::test]
     async fn a_budget_without_room_for_a_second_request_sends_once() {
         let settings = ProviderSettings {
@@ -2180,4 +3028,60 @@ mod unreadable_reply_retry_tests {
         assert_eq!(sends.load(Ordering::SeqCst), 1);
         assert!(result.is_ok());
     }
+    #[test]
+    fn screenshot_cc0_background_request_reaches_the_licensed_catalogue_without_search_wording() {
+        let texts = vec![
+            "Replace the existing background with a CC0-licensed black-and-white low-noise photograph."
+                .to_owned(),
+        ];
+        assert_eq!(
+            licensed_queries_from_texts(&texts),
+            vec![
+                "a CC0-licensed black-and-white low-noise photograph"
+                    .to_owned()
+            ]
+        );
+    }
+
+    #[test]
+    fn ordinary_local_edit_has_no_licensed_or_general_search_query() {
+        let texts = vec![
+            "Replace the background with a soft grey gradient.".to_owned(),
+            "Fill this box with a headline.".to_owned(),
+        ];
+        assert!(licensed_queries_from_texts(&texts).is_empty());
+        assert_eq!(
+            desegnos_core::explicit_online_search_query(&texts[0]),
+            None
+        );
+        assert_eq!(
+            desegnos_core::explicit_online_search_query(&texts[1]),
+            None
+        );
+    }
+
+    #[test]
+    fn configured_provider_results_failures_and_image_approval_are_not_silently_empty() {
+        use crate::web_reference::GenerationSearch;
+        let source = desegnos_core::WebSearchSource {
+            title: "Public page".into(),
+            url: "https://example.com/page".into(),
+            snippet: "Public facts".into(),
+        };
+        let sources = generation_search_sources_result(Ok(GenerationSearch::Sources(vec![
+            source.clone(),
+        ])))
+        .unwrap()
+        .unwrap();
+        assert_eq!(sources, vec![source]);
+        assert_eq!(
+            generation_search_sources_result(Err("The configured search provider failed.".into())),
+            Err("The configured search provider failed.".into())
+        );
+        assert_eq!(
+            generation_search_sources_result(Ok(GenerationSearch::NeedsImage)),
+            Ok(None)
+        );
+    }
+
 }

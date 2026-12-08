@@ -3,9 +3,7 @@ use desegnos_core::{RequestArea, RequestPoint, RequestShape, RequestTarget};
 
 pub(super) fn contains(shape: &RequestShape, p: RequestPoint) -> bool {
     match shape {
-        RequestShape::Rect { rect: r } => {
-            p.x >= r.x && p.y >= r.y && p.x <= r.x + r.width && p.y <= r.y + r.height
-        }
+        RequestShape::Rect { rect: r } => super::canvas_edit::world_contains(*r, p.x, p.y),
         RequestShape::Ellipse { rect: r } => {
             let (rx, ry) = (r.width / 2., r.height / 2.);
             rx > 0.
@@ -42,7 +40,6 @@ pub(super) fn contains(shape: &RequestShape, p: RequestPoint) -> bool {
     }
 }
 
-/// Move every part of an outline by the same world delta.
 pub(super) fn translated(shape: &RequestShape, dx: f64, dy: f64) -> RequestShape {
     let point = |point: &RequestPoint| RequestPoint {
         x: point.x + dx,
@@ -143,12 +140,7 @@ impl AppView {
             for size in &page.sizes {
                 if mostly_inside(
                     &area.shape,
-                    Rect {
-                        x: size.x,
-                        y: size.y,
-                        width: size.width as f64,
-                        height: size.height as f64,
-                    },
+                    size.rect(),
                 ) {
                     targets.push(RequestTarget::Boundary {
                         page: page.id,
@@ -202,7 +194,6 @@ impl AppView {
         let targets = self.covered_targets(&area);
         self.cache.insert("request-targets".into(), json!(targets));
         self.cache.insert("request-area".into(), json!(area));
-        // The tool drafts inline on the canvas; only the panel's own actions open a panel.
         self.request_draft = Some(RequestDraft {
             targets,
             area: Some(area),

@@ -1,6 +1,3 @@
-//! Direct SVG, PNG and PDF scene painting. The canvas uses CSS border boxes, inside strokes,
-//! centred line boxes and cover-cropped images; exported scenes follow those conventions.
-//! Text becomes glyph outlines so exported documents need no installed font.
 mod pdf;
 use crate::element_style::{padding as effective_padding, text_of, wraps};
 
@@ -30,19 +27,15 @@ pub(crate) struct Picture {
     pub y: f64,
     pub width: f64,
     pub height: f64,
-    pub mime: String,
-    pub bytes: Vec<u8>,
+    pub uri: std::sync::Arc<str>,
 }
 
-/// A rounded rectangle that content is cut to.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Clip {
     pub rect: Rect,
     pub radius: f64,
 }
 
-/// Rotation and reflection about the centre of a layer's rect, then a translation: content
-/// scaled into another layer's box needs both.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct LayerTransform {
     pub sx: f64,
@@ -54,7 +47,6 @@ pub(crate) struct LayerTransform {
     pub ty: f64,
 }
 
-/// The silhouette a shadow is cast by.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum ShadowShape {
     Rect { rect: Rect, radius: f64 },
@@ -73,7 +65,6 @@ impl ShadowShape {
 pub(crate) struct Shadow {
     pub shape: ShadowShape,
     pub fill: Rgba,
-    /// A CSS blur radius: the silhouette is blurred with a standard deviation of `blur / 2`.
     pub blur: f64,
 }
 
@@ -82,6 +73,7 @@ pub(crate) struct Group {
     pub clip: Option<Clip>,
     pub transform: Option<LayerTransform>,
     pub alpha: f64,
+    pub color_filter: Option<crate::elements::ColorFilter>,
     pub items: Vec<Item>,
 }
 
@@ -93,7 +85,6 @@ pub(crate) enum Item {
     Group(Group),
 }
 
-/// One rendered boundary: paths are shared by every shape that uses them.
 #[derive(Debug, Clone)]
 pub struct Scene {
     pub width: f64,
@@ -112,7 +103,6 @@ impl Scene {
     }
 }
 
-/// Everything a boundary needs to render, already resolved for one size.
 pub struct RenderPage<'a> {
     pub page: &'a Page,
     pub width: f64,
@@ -134,14 +124,13 @@ impl<'a> RenderPage<'a> {
     }
 }
 
+#[cfg(test)]
 pub fn boundary_svg(project: &Project, page: &Page, size_id: uuid::Uuid) -> Result<String> {
     let render = RenderPage::new(project, page, size_id)?;
     let scene = build_scene(project, &render, false);
     Ok(scene_svg(&scene))
 }
 
-/// A native canvas drawing and its hit regions share the export renderer's layout.
-/// Text is outlined, images are embedded and per-size overrides are already resolved.
 pub struct CanvasSnapshot {
     pub svg: String,
     pub bounds: std::collections::BTreeMap<uuid::Uuid, Rect>,
@@ -152,16 +141,30 @@ pub fn canvas_snapshot(project:&Project,page_id:uuid::Uuid,size_id:uuid::Uuid)->
     canvas_snapshot_for_elements(project,page_id,size_id,crate::elements::resolve_for_size(project,page,size_id))
 }
 
-/// Transient canvas states such as Play supply their already resolved element tree.
-pub fn canvas_snapshot_for_elements(project:&Project,page_id:uuid::Uuid,size_id:uuid::Uuid,elements:Vec<Element>)->Result<CanvasSnapshot>{
-    let page=project.page(page_id)?;
-    let size=page.size(size_id).ok_or_else(||Error("This size no longer exists.".into()))?;
-    let render=RenderPage{page,width:size.width as f64,height:size.height as f64,elements};
-    let scene=build_scene(project,&render,true);
-    Ok(CanvasSnapshot {svg:scene_svg(&scene),bounds:scene.bounds})
+fn canvas(
+    project: &Project,
+    page: &Page,
+    width: f64,
+    height: f64,
+    elements: &[Element],
+) -> CanvasSnapshot {
+    let scene = build_scene_elements(project, page, width, height, elements, true);
+    CanvasSnapshot {
+        svg: scene_svg(&scene),
+        bounds: scene.bounds,
+    }
 }
 
-/// A design tree parked outside every output still paints through the same layout engine.
+pub fn canvas_snapshot_for_elements(project:&Project,page_id:uuid::Uuid,size_id:uuid::Uuid,elements:Vec<Element>)->Result<CanvasSnapshot>{
+    canvas_snapshot_for_elements_borrowed(project,page_id,size_id,&elements)
+}
+
+pub fn canvas_snapshot_for_elements_borrowed(project:&Project,page_id:uuid::Uuid,size_id:uuid::Uuid,elements:&[Element])->Result<CanvasSnapshot>{
+    let page=project.page(page_id)?;
+    let size=page.size(size_id).ok_or_else(||Error("This size no longer exists.".into()))?;
+    Ok(canvas(project,page,size.width as f64,size.height as f64,elements))
+}
+
 pub fn reference_canvas_snapshot(project:&Project,item_id:uuid::Uuid)->Result<CanvasSnapshot>{
     let item=project.reference.iter().find(|r|r.id==item_id).ok_or_else(||Error("This reference no longer exists.".into()))?;
     let crate::ReferenceKind::Element{element,size}=&item.kind else{return Err(Error("This reference is not a design tree.".into()))};
@@ -169,16 +172,20 @@ pub fn reference_canvas_snapshot(project:&Project,item_id:uuid::Uuid)->Result<Ca
     if let Some(size)=size{crate::elements::apply_size_overrides(&mut elements,*size);}
     crate::elements::resolve_shared_styles(project,&mut elements);
     elements[0].rect=Rect{x:0.,y:0.,width:item.rect.width,height:item.rect.height};
-    let page=Page{id:item.id,name:String::new(),path:"/".into(),included:false,output:crate::OutputType::Image,sizes:vec![],background:"transparent".into(),elements:vec![]};
-    let scene=build_scene(project,&RenderPage{page:&page,width:item.rect.width,height:item.rect.height,elements},true);
-    Ok(CanvasSnapshot{svg:scene_svg(&scene),bounds:scene.bounds})
+    let page=Page{id:item.id,name:String::new(),path:"/".into(),included:false,output:crate::OutputType::Image,sizes:vec![],background:"transparent".into(),elements:vec![].into(),code:None};
+    Ok(canvas(project,&page,item.rect.width,item.rect.height,&elements))
 }
 
-/// A boundary as a PNG, rasterised from its SVG so both agree exactly.
 pub fn boundary_png(project: &Project, page: &Page, size_id: uuid::Uuid) -> Result<Vec<u8>> {
     let render = RenderPage::new(project, page, size_id)?;
-    let scene = build_scene(project, &render, false);
-    rasterize(&scene_svg(&scene), scene.width, scene.height)
+    boundary_image(project, &render).map(|(_, png)| png)
+}
+
+pub(crate) fn boundary_image(project: &Project, render: &RenderPage<'_>) -> Result<(String, Vec<u8>)> {
+    let scene = build_scene(project, render, false);
+    let svg = scene_svg(&scene);
+    let png = rasterize(&svg, scene.width, scene.height)?;
+    Ok((svg, png))
 }
 
 pub fn slide_pdf(project: &Project, slides: &[RenderPage<'_>]) -> Result<Vec<u8>> {
@@ -217,33 +224,41 @@ fn rasterize(svg: &str, width: f64, height: f64) -> Result<Vec<u8>> {
         .map_err(|_| Error("This design could not be written as a PNG.".into()))
 }
 
-// ---------------------------------------------------------------------------
-// Scene building
-// ---------------------------------------------------------------------------
 
 fn build_scene(project: &Project, page: &RenderPage<'_>, editor: bool) -> Scene {
-    let background = Rgba::parse(&page.page.background).expect("validated boundary background");
+    build_scene_elements(project, page.page, page.width, page.height, &page.elements, editor)
+}
+
+fn build_scene_elements(
+    project: &Project,
+    page: &Page,
+    width: f64,
+    height: f64,
+    elements: &[Element],
+    editor: bool,
+) -> Scene {
+    let background = Rgba::parse(&page.background).expect("validated boundary background");
     let mut scene = Scene {
-        width: page.width,
-        height: page.height,
+        width,
+        height,
         background,
         paths: Vec::new(),
         items: Vec::new(),
         editor_badges: editor,
         bounds: Default::default(),
     };
-    let mut fonts = FontSet::new();
+    let mut fonts = FontSet::for_render();
     let mut items = Vec::new();
-    let stack = [page.page.id];
-    for element in &page.elements {
+    let stack = [page.id];
+    for element in elements {
         let rect = sized_in(
             &mut fonts,
             element,
             Rect {
                 x: 0.0,
                 y: 0.0,
-                width: page.width,
-                height: page.height,
+                width,
+                height,
             },
         );
         paint_element(
@@ -251,7 +266,7 @@ fn build_scene(project: &Project, page: &RenderPage<'_>, editor: bool) -> Scene 
             &mut scene,
             &mut fonts,
             element,
-            (rect, (page.width - element.rect.x).max(0.0)),
+            (rect, (width - element.rect.x).max(0.0)),
             &mut items,
             &stack,
         );
@@ -261,13 +276,14 @@ fn build_scene(project: &Project, page: &RenderPage<'_>, editor: bool) -> Scene 
             rect: Rect {
                 x: 0.0,
                 y: 0.0,
-                width: page.width,
-                height: page.height,
+                width,
+                height,
             },
             radius: 0.0,
         }),
         transform: None,
         alpha: 1.0,
+        color_filter: None,
         items,
     }));
     scene
@@ -278,7 +294,6 @@ fn paint_element(
     scene: &mut Scene,
     fonts: &mut FontSet,
     element: &Element,
-    // The element's box and the width its text may spread into.
     (at, available): (Rect, f64),
     out: &mut Vec<Item>,
     stack: &[uuid::Uuid],
@@ -292,13 +307,11 @@ fn paint_element(
         return;
     }
     let at = resolve_auto_size(fonts, element, at, at.width);
-    // A line carries no height; every other element needs a real box to draw in.
     if at.width <= 0.0 || (at.height <= 0.0 && element.kind != ElementKind::Line) {
         return;
     }
     let radius = layer_radius(element);
     let stroke = stroke_of(style);
-    // The canvas lays children out in the content box, inside the element's border.
     let content = inset(at, crate::element_style::border_width(element));
     let mut items: Vec<Item> = Vec::new();
     if let Some(shadow) = shadow_of(style, &element.kind, at, radius) {
@@ -306,7 +319,6 @@ fn paint_element(
     }
     let mut own: Vec<Item> = Vec::new();
     match element.kind {
-        // A group paints its fill like the exporter does, but never its border or shadow.
         ElementKind::Group => {
             if let Some(fill) = style
                 .fill
@@ -326,8 +338,6 @@ fn paint_element(
         _ => paint_surface(scene, style, at, radius, &mut own),
     }
     if !own.is_empty() {
-        // A border is drawn inside the border box, so the outer half of a stroke is cut away;
-        // a picture is cut to the rounded box as `object-fit: cover` plus a radius does.
         let clip = ((stroke.is_some() && element.kind != ElementKind::Line)
             || element.kind == ElementKind::Image)
             .then_some(Clip { rect: at, radius });
@@ -335,17 +345,14 @@ fn paint_element(
             clip,
             transform: None,
             alpha: 1.0,
+            color_filter: None,
             items: own,
         }));
     }
     let mut content_items: Vec<Item> = Vec::new();
-    // The canvas cards name their kind in a small uppercase badge. Exports carry real media
-    // and code output instead, so this editor chrome never reaches them. An Embed's badge
-    // depends on whether it frames a page live, so it is painted after the embed itself.
     if scene.editor_badges && let Some(label) = badge_label(element) {
         paint_badge(scene, fonts, content, &label, &mut content_items);
     }
-    // A code card's source starts below its language label rather than under it.
     let text_content = if scene.editor_badges && matches!(element.kind, ElementKind::Code { .. }) {
         let height = badge_height();
         Rect {
@@ -365,18 +372,20 @@ fn paint_element(
         &mut content_items,
     );
     if stack.len() == 1 {
-        // Selection and hit testing measure the painted box, as React measures its DOM node: a
-        // plain text layer hugs its glyphs even when its stored rect was narrowed.
         let bounds = match painted {
             Some(box_) if element.kind == ElementKind::Text => Rect {
                 x: at.x,
                 y: at.y,
-                width: if element.style.sizing.width == crate::elements::SizingMode::Fill {
-                    at.width
-                } else {
+                width: if element.style.sizing.width == crate::elements::SizingMode::Fit {
                     box_.width
+                } else {
+                    at.width
                 },
-                height: box_.height,
+                height: if element.style.sizing.height == crate::elements::SizingMode::Fit {
+                    box_.height
+                } else {
+                    at.height
+                },
             },
             _ => at,
         };
@@ -406,13 +415,13 @@ fn paint_element(
         }
     }
     if !content_items.is_empty() {
-        // Boxes, groups and lines let content overflow, matching the canvas.
         let clip =
             crate::element_style::clips_content(&element.kind).then_some(Clip { rect: at, radius });
         items.push(Item::Group(Group {
             clip,
             transform: None,
             alpha: 1.0,
+            color_filter: None,
             items: content_items,
         }));
     }
@@ -429,17 +438,19 @@ fn paint_element(
         tx: 0.0,
         ty: 0.0,
     });
+    let color_filter = element
+        .style
+        .color_filter
+        .filter(|filter| filter.strength > 0.001);
     out.push(Item::Group(Group {
         clip: None,
         transform,
         alpha: opacity,
+        color_filter,
         items,
     }));
 }
 
-/// The page an Embed frames, drawn live inside its box: the linked size that best fits the
-/// width, scaled to it and clipped to it. A page never frames itself, and nesting stops after
-/// two frames, matching the canvas.
 fn paint_embedded_page(
     project: &Project,
     scene: &mut Scene,
@@ -511,6 +522,7 @@ fn paint_embedded_page(
             ty: at.y,
         }),
         alpha: 1.0,
+        color_filter: None,
         items,
     }));
     true
@@ -573,7 +585,7 @@ fn paint_line(scene: &mut Scene, style: &ElementStyle, at: Rect, out: &mut Vec<I
 }
 
 fn paint_picture(project: &Project, element: &Element, at: Rect, out: &mut Vec<Item>) {
-    let Some((mime, bytes)) = element.image.and_then(|id| project.picture_bytes(id)) else {
+    let Some(uri) = element.image.and_then(|id| project.picture_uri(id)) else {
         return;
     };
     out.push(Item::Picture(Picture {
@@ -581,8 +593,7 @@ fn paint_picture(project: &Project, element: &Element, at: Rect, out: &mut Vec<I
         y: at.y,
         width: at.width,
         height: at.height,
-        mime,
-        bytes,
+        uri,
     }));
 }
 
@@ -596,20 +607,14 @@ pub(crate) fn stroke_of(style: &ElementStyle) -> Option<(Rgba, f64)> {
         .map(|colour| (colour, style.stroke.width))
 }
 
-fn paint_surface(
-    scene: &mut Scene,
-    style: &ElementStyle,
-    at: Rect,
-    radius: f64,
-    out: &mut Vec<Item>,
-) {
+fn paint_shape(scene: &mut Scene, style: &ElementStyle, path: Path, out: &mut Vec<Item>) {
     let fill = style
         .fill
         .as_deref()
         .and_then(crate::element_style::visible_colour);
     let stroke = stroke_of(style);
     if fill.is_some() || stroke.is_some() {
-        let path_ref = scene.push_path(Path::rect(at, radius));
+        let path_ref = scene.push_path(path);
         out.push(Item::Shape(Shape {
             path_ref,
             fill,
@@ -618,20 +623,18 @@ fn paint_surface(
     }
 }
 
+fn paint_surface(
+    scene: &mut Scene,
+    style: &ElementStyle,
+    at: Rect,
+    radius: f64,
+    out: &mut Vec<Item>,
+) {
+    paint_shape(scene, style, Path::rect(at, radius), out);
+}
+
 fn paint_ellipse(scene: &mut Scene, style: &ElementStyle, at: Rect, out: &mut Vec<Item>) {
-    let fill = style
-        .fill
-        .as_deref()
-        .and_then(crate::element_style::visible_colour);
-    let stroke = stroke_of(style);
-    if fill.is_some() || stroke.is_some() {
-        let path_ref = scene.push_path(Path::ellipse(at));
-        out.push(Item::Shape(Shape {
-            path_ref,
-            fill,
-            stroke,
-        }));
-    }
+    paint_shape(scene, style, Path::ellipse(at), out);
 }
 
 fn paint_children(
@@ -708,7 +711,6 @@ fn paint_children(
                     .sum();
                 let mut remaining = (extent - gaps - fixed).max(0.0);
                 let mut active: Vec<_> = line.iter().copied().filter(|i| fill(*i)).collect();
-                // Freeze constrained children and redistribute the remaining free space.
                 while !active.is_empty() {
                     let share = remaining / active.len() as f64;
                     let mut frozen = Vec::new();
@@ -840,9 +842,6 @@ fn paint_children(
     }
 }
 
-// ---------------------------------------------------------------------------
-// Text
-// ---------------------------------------------------------------------------
 
 const BADGE_FONT_SIZE: f64 = 11.0;
 const BADGE_PADDING_X: f64 = 8.0;
@@ -852,7 +851,6 @@ fn badge_height() -> f64 {
     BADGE_PADDING_Y * 2.0 + BADGE_FONT_SIZE * 1.2
 }
 
-/// The editor-only card badge, matching `.canvas-media-kind` and `.canvas-code-language`.
 fn badge_label(element: &Element) -> Option<String> {
     match &element.kind {
         ElementKind::Audio => Some("AUDIO".into()),
@@ -914,11 +912,8 @@ fn paint_text(
     });
     let run = Run::of(style);
     let (boxed, align) = text_box(element, content);
-    // React draws a plain text layer at its `max-content` width, whatever the stored rect says:
-    // the width the pointer dragged is saved, and the layer hugs its text instead of wrapping at
-    // it. Only the space its container leaves still wraps the lines.
     let plain = element.kind == ElementKind::Text
-        && element.style.sizing.width != crate::elements::SizingMode::Fill;
+        && element.style.sizing.width == crate::elements::SizingMode::Fit;
     let space = element
         .style
         .sizing
@@ -949,9 +944,19 @@ fn paint_text(
     };
     let height = line_height(style);
     let (ascent, font_height) = fonts.line_metrics(run);
-    // CSS centres the font's ascent and descent in the line box and splits the rest of the
-    // line height evenly above and below it.
     let baseline_offset = (height - font_height) / 2.0 + ascent;
+    let total_height = lines.len() as f64 * height;
+    let vertical_offset = if element.kind == ElementKind::Text
+        && element.style.sizing.height != crate::elements::SizingMode::Fit
+    {
+        match style.vertical_align {
+            crate::elements::VerticalAlign::Top => 0.0,
+            crate::elements::VerticalAlign::Middle => ((boxed.height - total_height) / 2.0).max(0.0),
+            crate::elements::VerticalAlign::Bottom => (boxed.height - total_height).max(0.0),
+        }
+    } else {
+        0.0
+    };
     for (index, line) in lines.iter().enumerate() {
         let width = line_width(fonts, line, style);
         let offset = match align {
@@ -959,7 +964,7 @@ fn paint_text(
             TextAlign::Center => (box_width - width) / 2.0,
             TextAlign::Right => box_width - width,
         };
-        let baseline = boxed.y + baseline_offset + index as f64 * height;
+        let baseline = boxed.y + vertical_offset + baseline_offset + index as f64 * height;
         let decoration_y = match style.decoration {
             Some(crate::elements::TextDecoration::Underline) => Some(baseline + style.size * 0.1),
             Some(crate::elements::TextDecoration::LineThrough) => Some(baseline - style.size * 0.3),
@@ -1011,19 +1016,20 @@ struct Blur {
 struct SvgIds {
     clip: usize,
     blur: usize,
+    color_filter: usize,
 }
 
 fn scene_svg(scene: &Scene) -> String {
     let mut clips = Vec::new();
-    collect_clips(&scene.items, &mut clips);
     let mut blurs = Vec::new();
-    collect_blurs(&scene.items, &mut blurs);
+    let mut color_filters = Vec::new();
+    collect_defs(&scene.items, &mut clips, &mut blurs, &mut color_filters);
     let mut svg = String::new();
     svg.push_str(&format!(
         "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{:.0}\" height=\"{:.0}\" viewBox=\"0 0 {:.0} {:.0}\">",
         scene.width, scene.height, scene.width, scene.height
     ));
-    if !clips.is_empty() || !blurs.is_empty() {
+    if !clips.is_empty() || !blurs.is_empty() || !color_filters.is_empty() {
         svg.push_str("<defs>");
         for (index, clip) in clips.iter().enumerate() {
             svg.push_str(&clip_svg(index, clip));
@@ -1038,32 +1044,50 @@ fn scene_svg(scene: &Scene) -> String {
                 blur.sigma
             ));
         }
+        for (index, filter) in color_filters.iter().enumerate() {
+            let values = filter
+                .matrix()
+                .iter()
+                .map(|v| format!("{v:.4}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            svg.push_str(&format!(
+                "<filter id=\"cf{index}\" x=\"0%\" y=\"0%\" width=\"100%\" height=\"100%\" color-interpolation-filters=\"sRGB\"><feColorMatrix type=\"matrix\" values=\"{values}\"/></filter>"
+            ));
+        }
         svg.push_str("</defs>");
     }
     svg.push_str(&format!(
         "<rect width=\"100%\" height=\"100%\" fill=\"{}\"/>",
         scene.background.svg_colour()
     ));
-    let mut ids = SvgIds { clip: 0, blur: 0 };
+    let mut ids = SvgIds {
+        clip: 0,
+        blur: 0,
+        color_filter: 0,
+    };
     write_items(&mut svg, scene, &scene.items, &mut ids);
     svg.push_str("</svg>");
     svg
 }
 
-fn collect_clips(items: &[Item], clips: &mut Vec<Clip>) {
-    for item in items {
-        if let Item::Group(group) = item {
-            if let Some(clip) = group.clip {
-                clips.push(clip);
-            }
-            collect_clips(&group.items, clips);
-        }
-    }
-}
-
-fn collect_blurs(items: &[Item], blurs: &mut Vec<Blur>) {
+fn collect_defs(
+    items: &[Item],
+    clips: &mut Vec<Clip>,
+    blurs: &mut Vec<Blur>,
+    color_filters: &mut Vec<crate::elements::ColorFilter>,
+) {
     for item in items {
         match item {
+            Item::Group(group) => {
+                if let Some(clip) = group.clip {
+                    clips.push(clip);
+                }
+                if let Some(filter) = group.color_filter {
+                    color_filters.push(filter);
+                }
+                collect_defs(&group.items, clips, blurs, color_filters);
+            }
             Item::Shadow(shadow) if shadow.blur > 0.01 => {
                 let sigma = shadow.blur / 2.0;
                 blurs.push(Blur {
@@ -1071,7 +1095,6 @@ fn collect_blurs(items: &[Item], blurs: &mut Vec<Blur>) {
                     sigma,
                 });
             }
-            Item::Group(group) => collect_blurs(&group.items, blurs),
             _ => {}
         }
     }
@@ -1157,7 +1180,7 @@ fn write_items(svg: &mut String, scene: &Scene, items: &[Item], ids: &mut SvgIds
                     picture.y,
                     picture.width,
                     picture.height,
-                    crate::limits::image_data_uri(&picture.mime, &picture.bytes)
+                    picture.uri
                 ));
             }
             Item::Shadow(shadow) => {
@@ -1200,6 +1223,10 @@ fn write_items(svg: &mut String, scene: &Scene, items: &[Item], ids: &mut SvgIds
                 if group.clip.is_some() {
                     attributes.push_str(&format!(" clip-path=\"url(#clip{})\"", ids.clip));
                     ids.clip += 1;
+                }
+                if group.color_filter.is_some() {
+                    attributes.push_str(&format!(" filter=\"url(#cf{})\"", ids.color_filter));
+                    ids.color_filter += 1;
                 }
                 svg.push_str(&format!("<g{attributes}>"));
                 write_items(svg, scene, &group.items, ids);
@@ -1275,18 +1302,17 @@ mod tests {
         let mut framed =
             crate::element_edit::empty_element(ElementKind::Text, rect(20.0, 20.0, 200.0, 40.0));
         framed.text = "Framed".into();
-        project.pages[1].elements = vec![framed];
+        project.pages[1].elements = vec![framed].into();
         let mut embed =
             crate::element_edit::empty_element(ElementKind::Embed, rect(10.0, 10.0, 200.0, 100.0));
         embed.url = Some("/about".into());
-        project.pages[0].elements = vec![embed.clone()];
+        project.pages[0].elements = vec![embed.clone()].into();
         let page = &project.pages[0];
         let svg = boundary_svg(&project, page, page.base_size_id()).unwrap();
-        // The framed page's text arrives as glyph paths, scaled from its size into the box.
         assert!(svg.matches("<path").count() > 1, "{svg}");
         assert!(svg.contains("scale(0.25 0.25)"), "{svg}");
         embed.url = Some(project.pages[0].path.clone());
-        project.pages[0].elements = vec![embed];
+        project.pages[0].elements = vec![embed].into();
         let page = &project.pages[0];
         let svg = boundary_svg(&project, page, page.base_size_id()).unwrap();
         assert!(!svg.contains("scale("), "{svg}");
@@ -1343,9 +1369,8 @@ mod tests {
             element.style.fill = None;
             element.style.stroke.color = None;
         }
-        // No page matches this address, so the embed shows its MediaCard rather than a frame.
         elements[3].url = Some("https://example.com/embed".into());
-        project.pages[0].elements = elements.clone();
+        project.pages[0].elements = elements.clone().into();
         let page = &project.pages[0];
         let canvas = canvas_snapshot_for_elements(
             &project,
@@ -1439,6 +1464,7 @@ mod tests {
             clip: None,
             transform,
             alpha,
+            color_filter: None,
             items,
         })
     }
@@ -1556,6 +1582,7 @@ mod tests {
                 ty: 0.0,
             }),
             alpha: 0.5,
+            color_filter: None,
             items: vec![child],
         }));
         let pdf = pdf::deck(&[page]).unwrap();
@@ -1608,7 +1635,6 @@ mod tests {
 
     #[test]
     fn generic_families_resolve_to_faces_that_draw_latin_text() {
-        // A symbol font maps the letter 'a' to its Greek alpha glyph.
         for family in [
             "serif",
             "sans-serif",
@@ -1630,7 +1656,6 @@ mod tests {
 
     #[test]
     fn resolver_matches_fontdb_style_selection() {
-        // Compare against fontdb directly when this host has a generic sans-serif.
         let database = system_fonts();
         let query = Query {
             families: &[Family::SansSerif],
@@ -1671,8 +1696,6 @@ mod tests {
         assert!(fonts.primary("system-ui, sans-serif", 400, false) != 0);
     }
 
-    /// Whether this machine has a monospace and a serif face that differ, which the font test
-    /// below needs; a bare container without fonts falls back to the bundled Archivo.
     fn distinct_monospace_and_serif() -> bool {
         let mut fonts = FontSet::new();
         let monospace = fonts.primary("monospace", 400, false);
@@ -1813,7 +1836,7 @@ mod tests {
         heading.style.text_style.size = 48.0;
         heading.style.sizing.width = crate::elements::SizingMode::Fit;
         heading.style.sizing.height = crate::elements::SizingMode::Fit;
-        project.pages[0].elements = vec![heading];
+        project.pages[0].elements = vec![heading].into();
         assert!(sync_fit_rects(&mut project));
         let heading = &project.pages[0].elements[0];
         assert_eq!(heading.rect.width, 286.0);
@@ -1828,7 +1851,6 @@ mod tests {
         assert!(lines.len() > 1);
         assert_eq!(
             heading.rect.height,
-            // Hug height rounds the lines up to a whole pixel and keeps one pixel of slack.
             (lines.len() as f64 * line_height(&heading.style.text_style)).ceil() + 1.0
         );
         let painted = sized_in(&mut fonts, heading, rect(0.0, 0.0, 390.0, 844.0));
@@ -1851,11 +1873,10 @@ mod tests {
         sync_fit_rects(&mut project);
         assert_eq!(project.pages[0].elements[0].rect, before);
 
-        // Free boxes subtract the child offset; stacks use their padded content width.
         let mut parent =
             crate::element_edit::empty_element(ElementKind::Box, rect(0.0, 0.0, 240.0, 600.0));
-        parent.children = project.pages[0].elements.clone();
-        project.pages[0].elements = vec![parent];
+        parent.children = project.pages[0].elements.to_vec();
+        project.pages[0].elements = vec![parent].into();
         sync_fit_rects(&mut project);
         assert_eq!(project.pages[0].elements[0].children[0].rect.width, 136.0);
         project.pages[0].elements[0].layout = ElementLayout::Stack {
@@ -1932,7 +1953,6 @@ mod tests {
         assert_eq!((hugged.width, hugged.height), (48.0, 38.0));
     }
 
-    /// Every axis-aligned box painted by a scene, in paint order, read from its outline.
     fn painted_boxes(scene: &Scene, items: &[Item]) -> Vec<Rect> {
         let mut boxes = Vec::new();
         for item in items {
@@ -2035,5 +2055,35 @@ mod tests {
         let at = resolve_auto_size(&mut fonts, &element, element.rect, f64::INFINITY);
         assert!(at.width > 1.0, "{at:?}");
         assert!(at.height > element.style.text_style.size, "{at:?}");
+    }
+
+    #[test]
+    fn color_filter_grayscale_desaturates_rendered_png() {
+        let mut project = Project::new(
+            "Filter".into(),
+            crate::model::Viewport {
+                width: 100,
+                height: 100,
+            },
+            crate::model::Appearance::Light,
+        )
+        .unwrap();
+        let mut swatch =
+            crate::element_edit::empty_element(ElementKind::Box, rect(0.0, 0.0, 40.0, 40.0));
+        swatch.style.fill = Some("#e03020".into());
+        swatch.style.color_filter = Some(crate::elements::ColorFilter {
+            kind: crate::elements::ColorFilterKind::Grayscale,
+            strength: 1.0,
+        });
+        project.pages[0].elements = vec![swatch].into();
+        let page = &project.pages[0];
+        let png = boundary_png(&project, page, page.base_size_id()).unwrap();
+        let img = image::load_from_memory(&png).unwrap().to_rgba8();
+        let pixel = img.get_pixel(20, 20);
+        assert!(
+            (pixel[0] as i16 - pixel[1] as i16).abs() <= 2
+                && (pixel[1] as i16 - pixel[2] as i16).abs() <= 2,
+            "expected grayscale pixel, got {pixel:?}"
+        );
     }
 }

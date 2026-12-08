@@ -1,8 +1,5 @@
-//! OS opening with observable missing-launcher failures and a path/URL fallback.
 use std::{ffi::OsStr, io};
 
-/// A web link the user clicked in a preview, opened in their browser after they confirm it.
-#[tauri::command]
 pub fn open_preview_link(url: String) -> Result<(), crate::native_error::NativeFailure> {
     crate::native_error::NativeErrorKind::Browser.run(
         || -> crate::native_files::NativeResult<()> {
@@ -51,8 +48,6 @@ fn open_with(
         let Some(tool) = template.get_program().to_str() else {
             continue;
         };
-        // Never skip an installed launcher just because the storage search missed it.
-        // Falling back to the program name lets the inherited PATH resolve it.
         let program = search
             .resolve(tool)
             .unwrap_or_else(|_| std::path::PathBuf::from(tool));
@@ -70,12 +65,11 @@ fn open_with(
         loop {
             match child.try_wait() {
                 Ok(Some(status)) if status.success() => return Ok(()),
-                Ok(Some(_)) => break, // Try the next installed OS launcher.
+                Ok(Some(_)) => break,
                 Ok(None) if start.elapsed() < Duration::from_secs(2) => {
                     std::thread::sleep(Duration::from_millis(20))
                 }
                 Ok(None) => {
-                    // Some launchers wait for the browser. Reap without blocking the UI.
                     std::thread::spawn(move || {
                         let _ = child.wait();
                     });
@@ -100,7 +94,6 @@ fn open_with(
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
-    //! Launcher-order checks use only fake executables in an isolated directory.
     use desegnos_storage::system_tools::ToolSearch;
     use std::{
         ffi::OsStr,

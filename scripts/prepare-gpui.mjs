@@ -1,4 +1,3 @@
-// Keep upstream source out of Git; apply the pinned release's X11 compatibility fixes.
 import {cp, mkdir, readFile, readdir, writeFile, access} from 'node:fs/promises';
 import {join, resolve, dirname} from 'node:path';
 import {fileURLToPath} from 'node:url';
@@ -36,9 +35,6 @@ if(!existing.includes(patched)) {
   await writeFile(path,text.replace(original,patched));
 }
 
-// Synchronous X11 queries during setup can move MapNotify/Expose into XCB's
-// userspace queue, leaving its socket unreadable when the event loop begins.
-// Drain that queue once so presentation starts without a mouse event.
 const clientPath=join(destination,'src/platform/linux/x11/client.rs');
 const originalRun='        event_loop.run(None, &mut self.clone(), |_| {}).log_err();';
 const patchedRun=`        // Drain setup events already buffered inside XCB before polling its socket.
@@ -51,22 +47,168 @@ if(!client.includes(patchedRun)) {
   await writeFile(clientPath,client.replace(originalRun,patchedRun));
 }
 
-// GPUI's async-std portal and Tauri/rfd's Tokio portal cannot share ashpd 0.11
-// features in a workspace build. The next API-compatible portal release keeps
-// the two hosts' runtime selections independent.
+const platformPath=join(destination,'src/platform.rs');
+const scaleExport=`#[cfg(all(target_os = "linux", feature = "x11"))]
+static X11_APPLICATION_UI_SCALE: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+
+/// Sets an app-specific UI multiplier before the Linux X11 backend is initialized.
+#[cfg(all(target_os = "linux", feature = "x11"))]
+pub fn set_x11_application_ui_scale(factor: f32) {
+    if (0.9..=1.5).contains(&factor) {
+        let _ = X11_APPLICATION_UI_SCALE.set(factor);
+    }
+}
+
+`;
+const platformSource=await readFile(platformPath,'utf8');
+const platformAnchor="/// Return which compositor we're guessing we'll use.";
+if(!platformSource.includes(scaleExport)){
+  if(!platformSource.includes(platformAnchor))throw Error('GPUI source changed: missing X11 scale hook');
+  await writeFile(platformPath,platformSource.replace(platformAnchor,scaleExport+platformAnchor));
+}
+const scaleOriginal='        let scale_factor = get_scale_factor(&xcb_connection, &resource_database, x_root_index);';
+const scalePatched=scaleOriginal+`
+        // An explicit environment override retains its existing, absolute meaning.
+        let scale_factor = if std::env::var_os(GPUI_X11_SCALE_FACTOR_ENV).is_some_and(|value| !value.is_empty()) {
+            scale_factor
+        } else {
+            scale_factor * crate::platform::X11_APPLICATION_UI_SCALE.get().copied().unwrap_or(1.0)
+        };`;
+const scaleClient=await readFile(clientPath,'utf8');
+if(!scaleClient.includes(scalePatched)){
+  if(!scaleClient.includes(scaleOriginal))throw Error('GPUI source changed: missing X11 scale calculation');
+  await writeFile(clientPath,scaleClient.replace(scaleOriginal,scalePatched));
+}
+
 const manifestPath=join(destination,'Cargo.toml');
 const manifest=await readFile(manifestPath,'utf8');
 const portal="[target.'cfg(any(target_os = \"linux\", target_os = \"freebsd\"))'.dependencies.ashpd]\nversion = \"0.11\"";
 if(manifest.includes(portal))await writeFile(manifestPath,manifest.replace(portal,portal.replace('"0.11"','"0.12"')));
 
-// The old exact macOS patch-version pin also prevents workspace resolution on
-// Linux after newer TLS packages require the maintained 0.10 patch release.
 const resolvedManifest=await readFile(manifestPath,'utf8');
 const maintainedManifest=resolvedManifest.replace('version = "=0.10.0"','version = "0.10"');
 if(maintainedManifest!==resolvedManifest)await writeFile(manifestPath,maintainedManifest);
 
-// Keep the published layout code compatible with the pinned compiler's explicit float rules.
 const taffyPath=join(destination,'src/taffy.rs');
 const taffy=await readFile(taffyPath,'utf8');
 const explicitFloats=taffy.replace('minmax(length(0.0), fr(1.0))','minmax(length(0.0_f32), fr(1.0_f32))');
 if(explicitFloats!==taffy)await writeFile(taffyPath,explicitFloats);
+
+const bladeShaderPath=join(destination,'src/platform/blade/shaders.wgsl');
+const bladeShader=await readFile(bladeShaderPath,'utf8');
+const originalPolySample=`fn fs_poly_sprite(input: PolySpriteVarying) -> @location(0) vec4<f32> {
+    let sample = textureSample(t_sprite, s_sprite, input.tile_position);`;
+const clampedPolySample=`fn fs_poly_sprite(input: PolySpriteVarying) -> @location(0) vec4<f32> {
+    let tile = b_poly_sprites[input.sprite_id].tile;
+    let origin = vec2<f32>(tile.bounds.origin);
+    let size = vec2<f32>(tile.bounds.size);
+    let atlas_size = vec2<f32>(textureDimensions(t_sprite, 0));
+    let first_texel = (origin + vec2<f32>(0.5)) / atlas_size;
+    let last_texel = (origin + size - vec2<f32>(0.5)) / atlas_size;
+    let sample = textureSample(t_sprite, s_sprite, clamp(input.tile_position, first_texel, last_texel));`;
+if(!bladeShader.includes(clampedPolySample)) {
+  if(!bladeShader.includes(originalPolySample))throw Error('GPUI source changed: refusing an unmatched atlas sampling patch');
+  await writeFile(bladeShaderPath,bladeShader.replace(originalPolySample,clampedPolySample));
+}
+
+async function patchBladeFile(name, changes) {
+  const path=join(destination,'src/platform/blade',name);
+  const original=await readFile(path,'utf8');
+  let updated=original;
+  for(const [before,after] of changes) {
+    if(updated.includes(after))continue;
+    if(updated.split(before).length!==2)throw Error(`GPUI source changed: refusing an unmatched ${name} patch`);
+    updated=updated.replace(before,after);
+  }
+  if(updated!==original)await writeFile(path,updated);
+}
+
+await patchBladeFile('blade_atlas.rs', [
+  [
+    '    uploads: Vec<PendingUpload>,',
+    `    uploads: Vec<PendingUpload>,
+    retired_pending: Vec<AtlasTextureId>,
+    retired_submitted: Vec<AtlasTextureId>,`,
+  ],
+  [
+    '            uploads: Vec::new(),',
+    `            uploads: Vec::new(),
+            retired_pending: Vec::new(),
+            retired_submitted: Vec::new(),`,
+  ],
+  [
+    `    pub fn get_texture_info(&self, id: AtlasTextureId) -> BladeTextureInfo {
+        let lock = self.0.lock();
+        let texture = &lock.storage[id];
+        BladeTextureInfo {
+            raw_view: texture.raw_view,
+        }
+    }`,
+    `    // Called after submitting the current scene and waiting for the preceding one.
+    pub fn reclaim_retired(&self) {
+        let mut lock = self.0.lock();
+        for id in std::mem::take(&mut lock.retired_submitted) {
+            if let Some(mut texture) = lock.storage[id.kind].textures[id.index as usize].take() {
+                texture.destroy(&lock.gpu);
+                lock.storage[id.kind].free_list.push(id.index as usize);
+            }
+        }
+        lock.retired_submitted = std::mem::take(&mut lock.retired_pending);
+    }
+
+    pub fn get_texture_info(&self, id: AtlasTextureId) -> BladeTextureInfo {
+        let mut lock = self.0.lock();
+        let texture = &lock.storage[id];
+        let raw_view = texture.raw_view;
+        // A retained scene can still present an old slot. Track that use in the
+        // current submission, so its fence also protects the texture.
+        if texture.live_atlas_keys == 0
+            && let Some(index) = lock.retired_submitted.iter().position(|retired| *retired == id)
+        {
+            lock.retired_submitted.swap_remove(index);
+            lock.retired_pending.push(id);
+        }
+        BladeTextureInfo { raw_view }
+    }`,
+  ],
+  [
+    `        if let Some(mut texture) = texture_slot.take() {
+            texture.decrement_ref_count();
+            if texture.is_unreferenced() {
+                lock.storage[id.kind]
+                    .free_list
+                    .push(texture.id.index as usize);
+                texture.destroy(&lock.gpu);
+            } else {
+                *texture_slot = Some(texture);
+            }
+        }`,
+    `        if let Some(texture) = texture_slot.as_mut() {
+            texture.decrement_ref_count();
+            if texture.is_unreferenced() {
+                lock.retired_pending.push(id);
+            }
+        }`,
+  ],
+  [
+    '                .find_map(|texture| texture.allocate(size))',
+    `                .filter(|texture| texture.live_atlas_keys != 0)
+                .find_map(|texture| texture.allocate(size))`,
+  ],
+  [
+    `        gpu.destroy_texture(self.raw);
+        gpu.destroy_texture_view(self.raw_view);`,
+    `        gpu.destroy_texture_view(self.raw_view);
+        gpu.destroy_texture(self.raw);`,
+  ],
+]);
+
+await patchBladeFile('blade_renderer.rs', [
+  [
+    `        self.wait_for_gpu();
+        self.last_sync_point = Some(sync_point);`,
+    `        self.wait_for_gpu();
+        self.atlas.reclaim_retired();
+        self.last_sync_point = Some(sync_point);`,
+  ],
+]);

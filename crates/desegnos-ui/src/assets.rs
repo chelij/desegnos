@@ -1,4 +1,3 @@
-//! Bundled UI artwork: the React icon set plus the gpui-component icons.
 use gpui::{AssetSource, Result, SharedString};
 use std::borrow::Cow;
 

@@ -21,6 +21,13 @@ pub struct SessionHistory {
     pub version: u64,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ExecutionWork {
+    pub project_clones: usize,
+    pub responsive_layouts: usize,
+    pub changed_layers: usize,
+}
+
 impl Project {
     fn carry_metadata(&mut self, current: &Project, transition: HistoryTransition) {
         self.carry_generation_metadata(current, transition);
@@ -33,20 +40,28 @@ impl Project {
     }
 }
 
+#[derive(Debug, Clone)]
+enum HistoryStep {
+    Snapshot(Project, Option<uuid::Uuid>),
+    Change(crate::journal::ReversibleChange),
+    Responsive(crate::journal::ResponsiveChange),
+}
+
 pub struct Session {
     project: Project,
-    undo: Vec<Project>,
+    undo: Vec<HistoryStep>,
     history_entries: Vec<HistoryEntry>,
-    redo: Vec<Project>,
+    redo: Vec<HistoryStep>,
     user_revision_floor: u64,
     history_id: uuid::Uuid,
     history_start: usize,
     history_version: u64,
     burst: Option<(crate::commands::HistoryBurst, std::time::Instant)>,
     version_labels: Vec<String>,
+    last_work: ExecutionWork,
 }
 
-#[derive(ts_rs::TS, Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct HistoryEntry {
     pub label: String,
     pub at: i64,
@@ -68,6 +83,10 @@ impl HistoryEntry {
 impl Session {
     pub fn new(mut project: Project) -> Result<Self> {
         project.prune_picture_store()?;
+        Self::adopt(project)
+    }
+
+    pub fn adopt(mut project: Project) -> Result<Self> {
         project.keep_one_request_per_layer();
         project.validate()?;
         let user_revision_floor = project.revision;
@@ -82,10 +101,14 @@ impl Session {
             history_version: user_revision_floor,
             burst: None,
             version_labels: vec![],
+            last_work: ExecutionWork::default(),
         })
     }
     pub fn project(&self) -> &Project {
         &self.project
+    }
+    pub fn last_work(&self) -> ExecutionWork {
+        self.last_work
     }
     pub fn can_undo(&self) -> bool {
         !self.undo.is_empty()
@@ -110,18 +133,107 @@ impl Session {
     }
 
     pub fn execute(&mut self, revision: u64, command: Command) -> Result<()> {
+        self.execute_with_geometry_delta(revision, command, None).map(|_| ())
+    }
+
+    pub fn execute_with_geometry_delta(
+        &mut self,
+        revision: u64,
+        command: Command,
+        delta_page: Option<uuid::Uuid>,
+    ) -> Result<Option<crate::GeometryDelta>> {
         self.assert_revision(revision)?;
+        self.last_work = ExecutionWork::default();
+        let command = match command {
+            Command::RenameProject { name } => {
+                return self.rename_project(revision, name).map(|_| None);
+            }
+            command => command,
+        };
         let policy = command.history(&self.project);
+        if policy.burst.is_none()
+            && let Some(change) = crate::journal::ReversibleChange::plan(&self.project, &command)
+        {
+            return self.execute_reversible(change, delta_page, policy.label);
+        }
+        if policy.burst.is_none()
+            && let Some(plan) = crate::journal::ResponsivePlan::plan(&self.project, &command)
+        {
+            return self.execute_responsive(plan, delta_page, policy.label);
+        }
+        let tagged_geometry = policy.burst.is_none()
+            && delta_page.is_some()
+            && command.geometry_page() == delta_page;
+        self.last_work.project_clones = 1;
         let candidate = self.project.apply(self.project.revision, command)?;
         if candidate.revision == self.project.revision {
-            return Ok(());
+            return Ok(None);
         }
-        self.commit_or_merge_at(
-            candidate,
-            policy.burst,
-            std::time::Instant::now(),
-            policy.label,
-        );
+        let delta = delta_page
+            .and_then(|page| crate::GeometryDelta::between(page, &self.project, &candidate));
+        if tagged_geometry && let Some(receipt) = delta.as_ref().filter(|delta| delta.is_dense()) {
+            self.commit_snapshot(candidate, policy.label, Some(receipt.page_id));
+        } else {
+            self.commit_or_merge_at(
+                candidate,
+                policy.burst,
+                std::time::Instant::now(),
+                policy.label,
+            );
+        }
+        Ok(delta)
+    }
+
+    fn execute_reversible(
+        &mut self,
+        change: crate::journal::ReversibleChange,
+        delta_page: Option<uuid::Uuid>,
+        label: &str,
+    ) -> Result<Option<crate::GeometryDelta>> {
+        let previous_revision = self.project.revision;
+        let revision = next_revision(previous_revision)?;
+        change.apply(&mut self.project, true)?;
+        self.project.revision = revision;
+        if let Err(error) = self.project.validate() {
+            self.project.revision = previous_revision;
+            let _ = change.apply(&mut self.project, false);
+            return Err(error);
+        }
+        let delta = (delta_page == Some(change.page_id)).then(|| {
+            let index = change.changes_geometry().then_some(change.index);
+            crate::GeometryDelta::single(
+                self.project.id,
+                previous_revision,
+                revision,
+                change.page_id,
+                index,
+                change.after.clone(),
+            )
+        });
+        self.last_work.changed_layers = usize::from(change.changes_geometry());
+        self.commit_step(HistoryStep::Change(change), label);
+        Ok(delta)
+    }
+
+    fn execute_responsive(
+        &mut self,
+        plan: crate::journal::ResponsivePlan,
+        delta_page: Option<uuid::Uuid>,
+        label: &str,
+    ) -> Result<Option<crate::GeometryDelta>> {
+        let previous_revision = self.project.revision;
+        let revision = next_revision(previous_revision)?;
+        let (change, delta) =
+            plan.commit(&mut self.project, previous_revision, revision, delta_page)?;
+        self.last_work.responsive_layouts = change.layouts();
+        self.last_work.changed_layers = change.changed_layers();
+        self.commit_step(HistoryStep::Responsive(change), label);
+        Ok(delta)
+    }
+
+    pub fn apply_geometry_delta(&mut self, delta: crate::GeometryDelta) -> Result<()> {
+        delta.apply(&mut self.project)?;
+        self.set_user_floor(self.project.revision);
         Ok(())
     }
 
@@ -129,7 +241,6 @@ impl Session {
         std::mem::take(&mut self.version_labels)
     }
 
-    /// Cache accepted code and wire its pointers without replacing the last output folder.
     pub fn record_behaviours(&mut self, mut record: ExportRecord) -> Result<()> {
         if let Some(mut previous) = self.project.last_export.clone() {
             previous.pointers.extend(record.pointers);
@@ -196,6 +307,20 @@ impl Session {
         Ok(())
     }
 
+    pub fn commit_external_edit(
+        &mut self,
+        revision: u64,
+        mut next: Project,
+        label: &str,
+    ) -> Result<()> {
+        self.assert_revision(revision)?;
+        next.revision = next_revision(revision)?;
+        next.prune_picture_store()?;
+        next.validate()?;
+        self.commit(next, label);
+        Ok(())
+    }
+
     pub fn import_context(
         &mut self,
         revision: u64,
@@ -243,6 +368,40 @@ impl Session {
         };
     }
 
+    pub fn apply_rename(&mut self, revision: u64, name: String) -> Result<()> {
+        ensure(
+            revision == next_revision(self.project.revision)?,
+            "The project changed before the rename could be applied.",
+        )?;
+        self.project.name = name;
+        self.project.revision = revision;
+        self.user_revision_floor = revision;
+        self.history_version = revision;
+        Ok(())
+    }
+
+    pub fn rename_project(&mut self, revision: u64, name: String) -> Result<()> {
+        self.assert_revision(revision)?;
+        let next = next_revision(self.project.revision)?;
+        let command = Command::RenameProject { name };
+        let policy = command.history(&self.project);
+        let Command::RenameProject { name } = command else {
+            unreachable!("constructed above")
+        };
+        let name = name.trim();
+        Project::validate_name(name)?;
+        let mut candidate = self.project.clone();
+        candidate.name = name.into();
+        candidate.revision = next;
+        self.commit_or_merge_at(
+            candidate,
+            policy.burst,
+            std::time::Instant::now(),
+            policy.label,
+        );
+        Ok(())
+    }
+
     pub fn end_history_step(&mut self) {
         if !self
             .burst
@@ -253,7 +412,7 @@ impl Session {
         }
     }
 
-    fn commit(&mut self, candidate: Project, label: &str) {
+    fn record_history_step(&mut self, label: &str) {
         self.burst = None;
         let position = self.history_start + self.undo.len() + 1;
         self.history_entries
@@ -261,15 +420,42 @@ impl Session {
         self.history_entries
             .push(HistoryEntry::new(label, position));
         self.version_labels.push(label.to_owned());
-        self.set_user_floor(candidate.revision);
-        self.undo
-            .push(std::mem::replace(&mut self.project, candidate));
+    }
+
+    fn trim_history(&mut self) {
         if self.undo.len() > MAX_UNDO_STEPS {
             self.undo.remove(0);
             self.history_start += 1;
             self.history_entries
                 .retain(|entry| entry.position >= self.history_start);
         }
+    }
+
+    fn commit(&mut self, candidate: Project, label: &str) {
+        self.commit_snapshot(candidate, label, None);
+    }
+
+    fn commit_snapshot(
+        &mut self,
+        candidate: Project,
+        label: &str,
+        dense_page: Option<uuid::Uuid>,
+    ) {
+        self.record_history_step(label);
+        self.set_user_floor(candidate.revision);
+        self.undo.push(HistoryStep::Snapshot(
+            std::mem::replace(&mut self.project, candidate),
+            dense_page,
+        ));
+        self.trim_history();
+        self.redo.clear();
+    }
+
+    fn commit_step(&mut self, step: HistoryStep, label: &str) {
+        self.record_history_step(label);
+        self.set_user_floor(self.project.revision);
+        self.undo.push(step);
+        self.trim_history();
         self.redo.clear();
     }
 
@@ -278,22 +464,7 @@ impl Session {
         self.history_version = revision;
     }
 
-    fn move_history(&mut self, transition: HistoryTransition) -> Result<()> {
-        let undo = matches!(transition, HistoryTransition::Undo);
-        let stack = if undo { &self.undo } else { &self.redo };
-        let mut candidate = stack.last().cloned().ok_or_else(|| {
-            Error(
-                if undo {
-                    "There is no edit to undo."
-                } else {
-                    "There is no edit to redo."
-                }
-                .into(),
-            )
-        })?;
-        candidate.revision = next_revision(self.project.revision)?;
-        candidate.carry_metadata(&self.project, transition);
-        candidate.validate()?;
+    fn finish_history_move(&mut self, undo: bool, revision: u64) {
         self.burst = None;
         self.version_labels.push(
             if undo {
@@ -303,17 +474,124 @@ impl Session {
             }
             .into(),
         );
-        // Traversal changes the current revision, while history version identifies the same timeline.
-        self.user_revision_floor = candidate.revision;
-        let previous = std::mem::replace(&mut self.project, candidate);
+        self.user_revision_floor = revision;
+    }
+
+    fn move_history(&mut self, transition: HistoryTransition) -> Result<()> {
+        self.move_history_inner(transition, false).map(|_| ())
+    }
+
+    fn move_history_with_geometry_delta(
+        &mut self,
+        transition: HistoryTransition,
+    ) -> Result<Option<crate::GeometryDelta>> {
+        self.move_history_inner(transition, true)
+    }
+
+    fn move_history_inner(
+        &mut self,
+        transition: HistoryTransition,
+        include_delta: bool,
+    ) -> Result<Option<crate::GeometryDelta>> {
+        let undo = matches!(transition, HistoryTransition::Undo);
+        let step = {
+            let stack = if undo { &self.undo } else { &self.redo };
+            stack.last().cloned().ok_or_else(|| {
+                Error(
+                    if undo {
+                        "There is no edit to undo."
+                    } else {
+                        "There is no edit to redo."
+                    }
+                    .into(),
+                )
+            })?
+        };
+        let apply_step = |step: &HistoryStep, project: &mut Project, forward: bool| match step {
+            HistoryStep::Change(change) => change.apply(project, forward),
+            HistoryStep::Responsive(change) => change.apply(project, forward),
+            HistoryStep::Snapshot(..) => unreachable!("snapshot steps do not use the journal path"),
+        };
+        let mut delta = None;
+        let step = match step {
+            HistoryStep::Snapshot(mut candidate, dense_page) => {
+                candidate.revision = next_revision(self.project.revision)?;
+                candidate.carry_metadata(&self.project, transition);
+                candidate.validate()?;
+                if include_delta
+                    && let Some(page_id) = dense_page
+                {
+                    delta = crate::GeometryDelta::between(page_id, &self.project, &candidate)
+                        .filter(crate::GeometryDelta::is_dense);
+                }
+                self.finish_history_move(undo, candidate.revision);
+                let previous = std::mem::replace(&mut self.project, candidate);
+                HistoryStep::Snapshot(previous, dense_page)
+            }
+            step @ (HistoryStep::Change(_) | HistoryStep::Responsive(_)) => {
+                let previous_revision = self.project.revision;
+                let revision = next_revision(previous_revision)?;
+                let has_generation_metadata = self.project.latest_generation.is_some()
+                    || !self.project.applied_job_ids.is_empty();
+                if has_generation_metadata {
+                    let mut candidate = self.project.clone();
+                    candidate.revision = revision;
+                    apply_step(&step, &mut candidate, !undo)?;
+                    candidate.carry_metadata(&self.project, transition);
+                    candidate.validate()?;
+                    self.project = candidate;
+                } else {
+                    apply_step(&step, &mut self.project, !undo)?;
+                    self.project.revision = revision;
+                    if let Err(error) = self.project.validate() {
+                        self.project.revision = previous_revision;
+                        let _ = apply_step(&step, &mut self.project, undo);
+                        return Err(error);
+                    }
+                }
+                if include_delta && !has_generation_metadata {
+                    delta = match &step {
+                        HistoryStep::Change(change) => Some(crate::GeometryDelta::single(
+                            self.project.id,
+                            previous_revision,
+                            revision,
+                            change.page_id,
+                            change.changes_geometry().then_some(change.index),
+                            if undo {
+                                change.before.clone()
+                            } else {
+                                change.after.clone()
+                            },
+                        )),
+                        HistoryStep::Responsive(change) => {
+                            let page_elements = self
+                                .project
+                                .page(change.page_id())
+                                .map_or(0, |page| page.elements.len());
+                            let limit = (page_elements / 4).clamp(1, 64);
+                            change.geometry_delta(
+                                self.project.id,
+                                previous_revision,
+                                revision,
+                                !undo,
+                                limit,
+                            )
+                        }
+                        HistoryStep::Snapshot(..) => None,
+                    };
+                }
+                self.finish_history_move(undo, revision);
+                step
+            }
+        };
         if undo {
             self.undo.pop();
-            self.redo.push(previous);
+            self.redo.push(step);
         } else {
             self.redo.pop();
-            self.undo.push(previous);
+            self.undo.push(step);
         }
-        Ok(())
+        Ok(delta)
     }
 
     pub fn undo(&mut self) -> Result<()> {
@@ -321,6 +599,12 @@ impl Session {
     }
     pub fn redo(&mut self) -> Result<()> {
         self.move_history(HistoryTransition::Redo)
+    }
+    pub fn undo_with_geometry_delta(&mut self) -> Result<Option<crate::GeometryDelta>> {
+        self.move_history_with_geometry_delta(HistoryTransition::Undo)
+    }
+    pub fn redo_with_geometry_delta(&mut self) -> Result<Option<crate::GeometryDelta>> {
+        self.move_history_with_geometry_delta(HistoryTransition::Redo)
     }
 
     pub fn restore(&mut self, project: Project) -> Result<()> {
@@ -559,6 +843,47 @@ mod tests {
     }
 
     #[test]
+    fn rename_project_reuses_command_validation_and_history() {
+        let mut fast = session();
+        let original = fast.project.clone();
+        for name in [
+            "   ".to_string(),
+            "x".repeat(crate::limits::MAX_NAME_CHARS + 1),
+            "bad\0name".to_string(),
+        ] {
+            let expected = original
+                .apply(
+                    original.revision,
+                    Command::RenameProject { name: name.clone() },
+                )
+                .unwrap_err();
+            let actual = fast.rename_project(original.revision, name).unwrap_err();
+            assert_eq!(actual.to_string(), expected.to_string());
+            assert_eq!(fast.project(), &original);
+            assert_eq!(fast.history().position, 0);
+            assert!(!fast.can_undo());
+        }
+
+        fast.rename_project(original.revision, "  One  ".into())
+            .unwrap();
+        let mut ordinary = Session::new(original.clone()).unwrap();
+        ordinary
+            .execute(
+                original.revision,
+                Command::RenameProject { name: "  One  ".into() },
+            )
+            .unwrap();
+        assert_eq!(fast.project(), ordinary.project());
+        assert_eq!(fast.history().position, ordinary.history().position);
+        assert_eq!(fast.project().name, "One");
+
+        fast.undo().unwrap();
+        assert_eq!(fast.project().name, original.name);
+        fast.redo().unwrap();
+        assert_eq!(fast.project().name, "One");
+    }
+
+    #[test]
     fn edits_under_the_step_gap_fold_into_one_history_step() {
         let mut session = session();
         let start = std::time::Instant::now();
@@ -610,5 +935,176 @@ mod tests {
         assert_eq!(session.undo.len(), 2);
         session.undo().unwrap();
         assert_eq!(session.project.name, "Two");
+    }
+
+    #[test]
+    fn apply_rename_patches_only_the_next_revision() {
+        let mut mirror = session();
+        let original = mirror.project.clone();
+        let next = original.revision + 1;
+        mirror.apply_rename(next, "Renamed".into()).unwrap();
+        assert_eq!(mirror.project().name, "Renamed");
+        assert_eq!(mirror.project().revision, next);
+        assert_eq!(mirror.history().position, 0);
+        assert!(!mirror.can_undo());
+
+        let mut stale = Session::new(original.clone()).unwrap();
+        assert!(stale.apply_rename(next + 1, "Stale".into()).is_err());
+        assert_eq!(stale.project(), &original);
+    }
+
+    #[test]
+    fn rapid_property_edits_coalesce_into_one_undo_step_per_property() {
+        let mut session = session();
+        let page_id = session.project().home_page_id;
+        let mut text = crate::empty_element(
+            crate::ElementKind::Text,
+            crate::Rect {
+                x: 10.,
+                y: 10.,
+                width: 200.,
+                height: 40.,
+            },
+        );
+        text.style.text_style.size = 24.0;
+        text.style.text_style.letter_spacing = 0.0;
+        let id = text.id;
+        let rev = session.project().revision;
+        session
+            .execute(
+                rev,
+                Command::InsertElements {
+                    page_id,
+                    parent_id: None,
+                    index: 0,
+                    elements: vec![text],
+                    size_id: None,
+                    picture_data_uri: None,
+                },
+            )
+            .unwrap();
+        let before_undo = session.undo.len();
+
+        for size in [25.0, 26.0, 27.0, 28.0] {
+            let rev = session.project().revision;
+            let mut style = session.project().page(page_id).unwrap().elements[0]
+                .style
+                .clone();
+            style.text_style.size = size;
+            session
+                .execute(
+                    rev,
+                    Command::UpdateElements {
+                        page_id,
+                        patches: vec![crate::ElementPatch {
+                            id,
+                            style: Some(style),
+                            ..Default::default()
+                        }],
+                    },
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            session.undo.len(),
+            before_undo + 1,
+            "four rapid font size steps should merge into one undo entry"
+        );
+
+        let rev = session.project().revision;
+        let mut style = session.project().page(page_id).unwrap().elements[0]
+            .style
+            .clone();
+        style.text_style.letter_spacing = 2.0;
+        session
+            .execute(
+                rev,
+                Command::UpdateElements {
+                    page_id,
+                    patches: vec![crate::ElementPatch {
+                        id,
+                        style: Some(style),
+                        ..Default::default()
+                    }],
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            session.undo.len(),
+            before_undo + 2,
+            "editing a different property starts a new undo entry"
+        );
+
+        session.undo().unwrap();
+        let elem = &session.project().page(page_id).unwrap().elements[0];
+        assert_eq!(elem.style.text_style.letter_spacing, 0.0);
+        assert_eq!(elem.style.text_style.size, 28.0);
+
+        session.undo().unwrap();
+        let elem = &session.project().page(page_id).unwrap().elements[0];
+        assert_eq!(elem.style.text_style.size, 24.0);
+    }
+
+    #[test]
+    fn rapid_code_css_patches_coalesce_and_undo_restores_exact_prior_code() {
+        let mut session = session();
+        let page_id = session.project().home_page_id;
+        let rev = session.project().revision;
+        session
+            .execute(
+                rev,
+                Command::InsertCodeElement {
+                    page_id,
+                    parent_id: None,
+                    element_id: "headline".into(),
+                    tag: "h1".into(),
+                    text: "Hello".into(),
+                    rect: crate::Rect {
+                        x: 20.,
+                        y: 30.,
+                        width: 300.,
+                        height: 48.,
+                    },
+                },
+            )
+            .unwrap();
+        let before_code = session.project().page(page_id).unwrap().code.clone().unwrap();
+        let before_undo = session.undo.len();
+
+        for px in ["25px", "26px", "27px", "28px"] {
+            let rev = session.project().revision;
+            let mut decls = std::collections::BTreeMap::new();
+            decls.insert("font-size".into(), Some(px.into()));
+            session
+                .execute(
+                    rev,
+                    Command::PatchPageCss {
+                        page_id,
+                        selector_id: "headline".into(),
+                        breakpoint_max_width: None,
+                        declarations: decls,
+                    },
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            session.undo.len(),
+            before_undo + 1,
+            "four rapid PatchPageCss font-size updates coalesce into one undo step"
+        );
+        let after_code = session.project().page(page_id).unwrap().code.as_ref().unwrap();
+        assert_eq!(
+            crate::read_managed_css(&after_code.css, "headline", None)
+                .get("font-size")
+                .map(String::as_str),
+            Some("28px")
+        );
+
+        session.undo().unwrap();
+        assert_eq!(
+            session.project().page(page_id).unwrap().code.as_ref(),
+            Some(&before_code),
+            "Ctrl+Z restores exact prior HTML/CSS bytes"
+        );
     }
 }

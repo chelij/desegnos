@@ -1,9 +1,3 @@
-//! Import a website as canvas elements.
-//!
-//! Native code fetches a public site or reads a local folder/ZIP with the same bounded, no-code
-//! rules as brand import, serves the snapshot from a loopback server, and turns the browser's
-//! rendered-tree captures into project elements. Page code never runs: the served page is
-//! rendered inside a script-disabled nested frame, and only our extraction wrapper runs.
 use crate::local_site::{LocalSite, decode_path as decode_site_path};
 use crate::native_files::{LockExt, NativeResult, message};
 use crate::workspace::WorkspaceState;
@@ -40,7 +34,6 @@ struct ImportPage {
     title: String,
 }
 
-/// The one website snapshot currently served for rendering.
 #[derive(Default)]
 pub struct WebsiteImportState {
     revision: u64,
@@ -64,7 +57,7 @@ impl WebsiteImportState {
     }
 }
 
-#[derive(ts_rs::TS, Clone, Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WebsiteImportPageView {
     route: String,
@@ -72,8 +65,7 @@ pub struct WebsiteImportPageView {
     url: String,
 }
 
-#[derive(ts_rs::TS, Clone, Serialize)]
-#[ts(rename = "WebsiteImportSourceView")]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WebsiteImportView {
     id: Uuid,
@@ -87,7 +79,7 @@ pub struct WebsiteImportView {
     skipped: Vec<String>,
 }
 
-#[derive(ts_rs::TS, Serialize)]
+#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WebsiteImportResultView {
     workspace: crate::workspace::WorkspaceView,
@@ -201,7 +193,6 @@ fn install(
     Ok(view)
 }
 
-#[tauri::command]
 pub async fn prepare_website_import_url(
     state: ImportState<'_>,
     identity: State<'_, Mutex<crate::identity::IdentityService>>,
@@ -218,7 +209,6 @@ pub async fn prepare_website_import_url(
         .await
 }
 
-#[tauri::command]
 pub async fn pick_website_import_source(
     app: AppHandle,
     state: ImportState<'_>,
@@ -286,7 +276,6 @@ pub async fn pick_website_import_source(
         .await
 }
 
-#[tauri::command]
 pub fn cancel_website_import(
     state: ImportState<'_>,
 ) -> Result<(), crate::native_error::NativeFailure> {
@@ -308,7 +297,6 @@ fn image_mime(name: &str) -> Option<&'static str> {
     }
 }
 
-/// A site path with no empty, `.` or `..` segment.
 fn decode_path(path: &str) -> Option<String> {
     decode_site_path(path)
         .filter(|value| !value.is_empty() && value.split('/').all(|part| !part.is_empty()))
@@ -347,7 +335,6 @@ fn element_count(page: &desegnos_core::Page) -> usize {
     count(&page.elements)
 }
 
-#[tauri::command]
 pub async fn import_website_pages(
     state: ImportState<'_>,
     workspace: WorkspaceState<'_>,
@@ -429,9 +416,8 @@ pub async fn import_website_pages(
             warnings.push("Picture downloads reached the import size limit.".into());
             break;
         }
-        let uri = desegnos_core::limits::image_data_uri(&mime, &bytes);
         let (picture, stored) =
-            desegnos_core::Project::prepare_picture(&uri, DEFAULT_PICTURE_WIDTH)
+            desegnos_core::Project::prepare_picture_bytes(&mime, &bytes, DEFAULT_PICTURE_WIDTH)
                 .map_err(message)?;
         picture_ids.insert(source, picture);
         pictures.insert(picture, stored);

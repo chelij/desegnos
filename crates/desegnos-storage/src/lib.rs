@@ -1,4 +1,3 @@
-//! Desegnos storage: the project database, folders, exports and import sources.
 pub mod identity_source;
 pub mod project_db;
 pub mod project_folder;
@@ -62,8 +61,6 @@ fn atomic_write(
     sync_parent(path)
 }
 
-/// `atomic_write` without the directory fsync, so a batch of files in one directory pays for a
-/// single one. The caller must sync the directory before the files are referenced.
 fn atomic_write_unsynced(
     path: &Path,
     write: impl FnOnce(&mut File) -> Result<()>,
@@ -134,7 +131,6 @@ fn sync_parent(path: &Path) -> Result<()> {
 fn sync_directory(directory: &Path) -> Result<()> {
     #[cfg(unix)]
     File::open(directory).map_err(io)?.sync_all().map_err(io)?;
-    // Portable Rust has no directory flush operation on Windows.
     #[cfg(not(unix))]
     let _ = directory;
     Ok(())

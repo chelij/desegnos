@@ -45,19 +45,13 @@ impl Project {
                 "Only a reference picture takes picture bytes.",
             )?;
         }
-        ensure(
-            self.reference.len() < MAX_REFERENCE_ITEMS,
-            format!(
-                "A reference holds at most {} items.",
-                crate::limits::MAX_REFERENCE_ITEMS
-            ),
-        )?;
-        ensure(
-            !self.reference.iter().any(|existing| existing.id == item.id),
-            "This reference item already exists.",
-        )?;
-        self.reference.push(item);
-        Ok(())
+        crate::validation::admit!(
+            self.reference,
+            item,
+            MAX_REFERENCE_ITEMS,
+            format!("A reference holds at most {} items.", crate::limits::MAX_REFERENCE_ITEMS),
+            "This reference item already exists."
+        )
     }
 
     pub(crate) fn update_reference_item(
@@ -143,8 +137,6 @@ impl Project {
         Ok(())
     }
 
-    /// Moving a layer into reference preserves its complete editable tree. Requests follow
-    /// their targets into reference, rather than turning layer names into prompts.
     pub(crate) fn element_to_reference(
         &mut self,
         page_id: Uuid,
@@ -233,7 +225,6 @@ impl Project {
                         None,
                         Some(url.clone()),
                     ),
-                    // Reference pictures travel by name only; their bytes never leave the project.
                     ReferenceKind::Image { picture, name } => (
                         reference_picture_name(*picture, name),
                         crate::attachments::AttachmentKind::Text,
@@ -339,8 +330,6 @@ impl Project {
             ReferenceKind::Element { element, size } => {
                 let mut element = *element;
                 let page = self.page(page_id)?;
-                // On a different page, carry the visible design into the destination rather
-                // than leaving overrides tied to sizes that page does not own.
                 fn rebase(
                     element: &mut crate::elements::Element,
                     sizes: &[PageSize],

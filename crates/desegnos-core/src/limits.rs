@@ -95,6 +95,11 @@ pub fn decode_image_data_uri(value: &str) -> Result<(&str, Vec<u8>)> {
         !bytes.is_empty() && STANDARD.encode(&bytes) == encoded,
         "An image must use canonical base64 data.",
     )?;
+    validate_image_bytes(mime, &bytes)?;
+    Ok((mime, bytes))
+}
+
+pub(crate) fn validate_image_bytes(mime: &str, bytes: &[u8]) -> Result<()> {
     let matches = match mime {
         "image/png" => {
             bytes.len() >= 33
@@ -116,13 +121,12 @@ pub fn decode_image_data_uri(value: &str) -> Result<(&str, Vec<u8>)> {
                 && bytes.ends_with(b";")
         }
         "image/svg+xml" => {
-            crate::svg_validation::validate_svg(&bytes)?;
+            crate::svg_validation::validate_svg(bytes)?;
             true
         }
         _ => false,
     };
-    ensure(matches, "An image's contents do not match its media type.")?;
-    Ok((mime, bytes))
+    ensure(matches, "An image's contents do not match its media type.")
 }
 
 pub const MAX_EXPORT_DESTINATION: usize = 4_096;
@@ -157,7 +161,6 @@ pub const MAX_ELEMENT_REQUESTS: usize = 100;
 
 pub const MAX_ELEMENT_CONTEXT: usize = 32;
 
-/// Unsaved edits reach the autosave branch at most this often while the project is dirty.
 pub const AUTOSAVE_INTERVAL_MS: u64 = 3000;
 
 pub const MAX_ELEMENT_OPTIONS: usize = 100;
@@ -183,9 +186,7 @@ pub const MAX_PHOTO_DESCRIPTION_CHARS: usize = 200;
 pub const MAX_IMPORTED_ITEMS: usize = 64;
 
 pub const AI_PREVIEW_BYTES: usize = 48 * 1024;
-/// Upper bound reserved per preview when estimating a request.
 pub const AI_PREVIEW_TOKEN_RESERVE: u64 = 512;
-/// One provider image tile (~85–350 tokens).
 pub const AI_PREVIEW_EDGE: u32 = 512;
 pub const MAX_REQUEST_IMAGES: usize = 8;
 
@@ -245,9 +246,7 @@ pub const MAX_PHOTOS: usize = 32;
 
 pub const MAX_WEBSITE_LINKS: usize = 128;
 
-/// A website snapshot read from disk or served to the import preview.
 pub const MAX_WEBSITE_BYTES: usize = 128 * 1024 * 1024;
-/// What fetching a live site may download; kept under `MAX_WEBSITE_BYTES` so the snapshot still loads.
 pub const MAX_SNAPSHOT_PAGE_BYTES: usize = 1024 * 1024;
 pub const MAX_DISCOVERED_PAGES: usize = 256;
 pub const MAX_SNAPSHOT_ASSETS: usize = 240;
@@ -266,10 +265,8 @@ pub const IMAGE_GENERATION_SIZE: &str = "1024x1024";
 
 pub const MAX_PROJECT_STYLES: usize = 1000;
 
-/// Bounds allocation and embedded image size for PDF shadow masks.
 pub const MAX_PDF_SHADOW_PIXELS: u32 = 4_000_000;
 
-/// Editor creation defaults and shared route validation data.
 pub const MAX_ATTACHMENT_TEXT_CHARS: usize = 65_536;
 pub const MAX_EDITOR_COORDINATE: f64 = 1_000_000.0;
 pub const MAX_PASTED_IMAGE_WIDTH: u32 = 480;

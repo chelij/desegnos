@@ -1,7 +1,7 @@
 use crate::generation::{
     ElementDraft, ElementOperation, GeneratedImage, GenerationCandidate, GenerationResult,
     PointerClassification, RequestOutcome, RequestStatus, ValidationEvent, ValidationEventKind,
-    reject,
+    out_of_scope, reject,
 };
 use crate::generation_scope::{RequestScope, area_allows, scope_for};
 use crate::limits::MAX_EXPLANATION_CHARS;
@@ -28,7 +28,6 @@ fn build_element(
         && requested_picture.is_none()
         && draft.image.is_none()
     {
-        // No picture generation available: keep the prompt visible in a Box instead.
         let prompt = draft
             .image_request
             .as_ref()
@@ -116,7 +115,6 @@ fn fits(parent: &crate::model::Rect, child: &crate::model::Rect) -> bool {
         && child.y + child.height <= parent.height + FIT_TOLERANCE
 }
 
-/// How a rejected layer is named in a message: its name when it has one, its kind, and its box.
 fn describe(name: Option<&str>, kind: &ElementKind, rect: &crate::model::Rect) -> String {
     let label = match name.map(str::trim).filter(|name| !name.is_empty()) {
         Some(name) => format!("{name} ({})", kind.label()),
@@ -130,13 +128,6 @@ fn describe(name: Option<&str>, kind: &ElementKind, rect: &crate::model::Rect) -
 
 fn describe_element(element: &Element) -> String {
     describe(element.name.as_deref(), &element.kind, &element.rect)
-}
-
-fn collect_history_ids(element: &Element, ids: &mut BTreeSet<Uuid>) {
-    ids.insert(element.id);
-    for child in &element.children {
-        collect_history_ids(child, ids);
-    }
 }
 
 fn apply_operations(
@@ -189,10 +180,9 @@ pub(crate) fn apply_operations_with_sources(
                 path,
                 background,
             } => {
-                ensure(
-                    scope.boundary_pages.contains(page_id),
-                    "The generation result changed a boundary outside its request.",
-                )?;
+                if !scope.boundary_pages.contains(page_id) {
+                    return Err(out_of_scope(Some(*page_id), "The generation result changed a boundary outside its request."));
+                }
                 let page = project.page(*page_id)?;
                 if let Some(path) = path {
                     crate::model::validate_path(path)?;
@@ -233,7 +223,7 @@ pub(crate) fn apply_operations_with_sources(
                 let target = anchor
                     .filter(|id| scope.allowed.contains(id))
                     .ok_or_else(|| {
-                        Error("The generation result changed a layer outside its request.".into())
+                        out_of_scope(anchor, "The generation result changed a layer outside its request.")
                     })?;
                 let mut built = Vec::with_capacity(children.len());
                 for child in children {
@@ -258,7 +248,7 @@ pub(crate) fn apply_operations_with_sources(
                     }
                 }
                 for element in &built {
-                    collect_history_ids(element, &mut touched);
+                    crate::elements::collect_ids(std::slice::from_ref(element), &mut touched);
                 }
                 touched.insert(target);
                 project
@@ -288,10 +278,9 @@ pub(crate) fn apply_operations_with_sources(
                         },
                     )
                 } else if let Some(id) = element_id {
-                    ensure(
-                        scope.allowed.contains(id),
-                        "The generation result changed a layer outside its request.",
-                    )?;
+                    if !scope.allowed.contains(id) {
+                        return Err(out_of_scope(Some(*id), "The generation result changed a layer outside its request."));
+                    }
                     let (page, _) = project
                         .element(*id)
                         .ok_or_else(|| Error("This layer no longer exists.".into()))?;
@@ -349,10 +338,9 @@ pub(crate) fn apply_operations_with_sources(
             }
             ElementOperation::Update { patches } => {
                 for patch in patches {
-                    ensure(
-                        scope.allowed.contains(&patch.element_id),
-                        "The generation result changed a layer outside its request.",
-                    )?;
+                    if !scope.allowed.contains(&patch.element_id) {
+                        return Err(out_of_scope(Some(patch.element_id), "The generation result changed a layer outside its request."));
+                    }
                     let (owner, current) = project
                         .element(patch.element_id)
                         .ok_or_else(|| Error("This layer no longer exists.".into()))?;
@@ -399,10 +387,9 @@ pub(crate) fn apply_operations_with_sources(
                 index,
                 element,
             } => {
-                ensure(
-                    scope.allowed.contains(parent_id),
-                    "The generation result inserted outside its request.",
-                )?;
+                if !scope.allowed.contains(parent_id) {
+                    return Err(out_of_scope(Some(*parent_id), "The generation result inserted outside its request."));
+                }
                 let parent_rect = project
                     .element(*parent_id)
                     .map(|(_, parent)| parent.rect)
@@ -429,14 +416,13 @@ pub(crate) fn apply_operations_with_sources(
                 let at = index
                     .unwrap_or(parent.children.len())
                     .min(parent.children.len());
-                collect_history_ids(&built, &mut touched);
+                crate::elements::collect_ids(std::slice::from_ref(&built), &mut touched);
                 parent.children.insert(at, built);
             }
             ElementOperation::Remove { element_id } => {
-                ensure(
-                    scope.allowed.contains(element_id),
-                    "The generation result removed a layer outside its request.",
-                )?;
+                if !scope.allowed.contains(element_id) {
+                    return Err(out_of_scope(Some(*element_id), "The generation result removed a layer outside its request."));
+                }
                 ensure(
                     project.remove_editable_element(*element_id),
                     "This layer no longer exists.",
@@ -445,6 +431,7 @@ pub(crate) fn apply_operations_with_sources(
             ElementOperation::InsertInBoundary {
                 page_id,
                 size_id,
+                behind,
                 element,
             } => {
                 let boundary = scope
@@ -452,11 +439,11 @@ pub(crate) fn apply_operations_with_sources(
                     .as_ref()
                     .filter(|area| area.page == Some(*page_id))
                     .is_some()
-                    || scope.boundary_pages.contains(page_id);
-                ensure(
-                    boundary,
-                    "The generation result inserted into a boundary outside its request.",
-                )?;
+                    || scope.boundary_pages.contains(page_id)
+                    || scope.root_target_pages.contains(page_id);
+                if !boundary {
+                    return Err(out_of_scope(Some(*page_id), "The generation result inserted into a boundary outside its request."));
+                }
                 let page = project.page(*page_id)?;
                 ensure(
                     size_id.is_none_or(|size| page.sizes.iter().any(|item| item.id == size)),
@@ -475,8 +462,6 @@ pub(crate) fn apply_operations_with_sources(
                 let outside_width =
                     built.rect.x < 0.0 || right > f64::from(size.width) + FIT_TOLERANCE;
                 let outside_height = bottom > f64::from(size.height) + FIT_TOLERANCE;
-                // A website page scrolls: a layer below the boundary grows it instead of being
-                // rejected. Every other output keeps its fixed height.
                 let grows = outside_height
                     && !outside_width
                     && built.rect.y >= 0.0
@@ -493,7 +478,6 @@ pub(crate) fn apply_operations_with_sources(
                     ));
                 }
                 if grows {
-                    // Grow to the lowest edge of the new layer, rounded up, within a size's limit.
                     let height = bottom.ceil();
                     ensure(
                         height <= f64::from(crate::limits::MAX_VIEWPORT_SIDE),
@@ -523,8 +507,13 @@ pub(crate) fn apply_operations_with_sources(
                         ),
                     ));
                 }
-                collect_history_ids(&built, &mut touched);
-                project.page_mut(*page_id)?.elements.push(built);
+                crate::elements::collect_ids(std::slice::from_ref(&built), &mut touched);
+                let elements = &mut project.page_mut(*page_id)?.elements;
+                if *behind == Some(true) {
+                    elements.insert(0, built);
+                } else {
+                    elements.push(built);
+                }
             }
             ElementOperation::AddReference { item } => {
                 let area = scope
@@ -532,7 +521,7 @@ pub(crate) fn apply_operations_with_sources(
                     .as_ref()
                     .filter(|area| area.page.is_none())
                     .ok_or_else(|| {
-                        Error("Reference items may only be added through an area outside every boundary.".into())
+                        out_of_scope(None, "Reference items may only be added through an area outside every boundary.")
                     })?;
                 if !area_allows(area, &item.rect) {
                     return Err(reject(
@@ -918,8 +907,6 @@ pub(crate) fn apply_request(
     if !matches!(request.status, RequestStatus::Implemented) {
         return Ok(());
     }
-    // The reply may name the pending request; older replies name one layer. Either way the
-    // request is read before it is changed so its text can become layer history.
     let pending = pending_for(original, request).cloned();
     let untouched = pending
         .as_ref()
@@ -968,7 +955,6 @@ pub(crate) fn apply_request(
                 matches!(target,
                 crate::model::RequestTarget::Boundary { page, .. } if untouched.contains(page))
             });
-            // The narrowed targets define the follow-up; an old area must not grant more scope.
             remaining.area = None;
             project.requests.push(remaining);
         }
@@ -999,8 +985,6 @@ pub(crate) fn apply_pointer_classifications(
     Ok(())
 }
 
-/// Apply one validated generation reply as one project state: element operations, pointer
-/// classifications, accepted decisions and the applied job id.
 pub fn apply_generation_output(
     project: &Project,
     snapshot: &RequirementsSnapshot,
@@ -1014,7 +998,7 @@ pub fn apply_generation_output(
     candidate.validate(snapshot, project)?;
     let candidate = &candidate;
     let mut next = project.clone();
-    next.store_request_pictures(&snapshot.request_ids()?)?;
+    next.store_snapshot_pictures(snapshot)?;
     next.revision = next
         .revision
         .checked_add(1)
@@ -1080,10 +1064,12 @@ pub fn apply_generation_output(
         dossier.applied_at_revision = Some(next.revision);
         dossier.accepted_decision_indices = accepted_decision_indices.to_vec();
     }
-    // AI layers arrive without names; give them the same numbered default names as hand edits.
     let mut used = crate::element_edit::used_default_names(&next);
     for page in &mut next.pages {
         crate::element_edit::assign_default_names(&mut page.elements, &mut used);
+    }
+    if !snapshot.licensed_images.is_empty() {
+        next.prune_unreferenced_pictures();
     }
     next.validate()?;
     crate::text_layout::sync_fit_rects(&mut next);

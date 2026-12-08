@@ -41,30 +41,13 @@ impl AppView {
         content = content.child(crate::ui::section_label("Rules", cx));
         for decision in self.session.project().decisions.clone() {
             let id = decision.id;
-            let record = div()
-                .flex()
-                .flex_col()
-                .gap(px(crate::theme::SPACE_1))
-                .child(
-                    div()
-                        .flex()
-                        .items_baseline()
-                        .justify_between()
-                        .gap(px(crate::theme::SPACE_5))
-                        .child(crate::ui::h3(decision.topic.clone(), cx))
-                        .child(if decision.protected {
-                            crate::ui::badge("Fixed", cx).into_any_element()
-                        } else {
-                            div().into_any_element()
-                        }),
-                )
-                .child(div().child(decision.value.clone()))
-                .child(
-                    div()
-                        .text_size(px(crate::theme::TEXT_SM))
-                        .text_color(muted)
-                        .child(self.scope_name(&decision.scope)),
-                )
+            let record = super::project_panels::decision_record(
+                decision.topic.clone(),
+                decision.value.clone(),
+                self.scope_name(&decision.scope),
+                decision.protected.then_some("Fixed"),
+                cx,
+            )
                 .child(
                     div()
                         .flex()

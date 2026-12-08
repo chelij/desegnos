@@ -1,9 +1,3 @@
-//! Turn rendered website pages into canvas elements.
-//!
-//! The browser capture is the only source of truth about layout and computed styles; this file
-//! is a pure conversion from that compact tree in the browser to the project's element model.
-//! It never fetches, writes or runs page code. Images arrive as picture ids resolved by the
-//! native layer through the ordinary project picture store.
 use crate::limits::{
     DEFAULT_PICTURE_WIDTH, LINE_HEIGHT_MAX, MAX_FONT_FAMILY_CHARS, MAX_FONT_WEIGHT,
     MAX_GRID_COLUMNS, MAX_IMPORT_CAPTURES, MAX_IMPORT_PAGES, MAX_LAYOUT_SPACING,
@@ -17,21 +11,19 @@ use crate::{
     elements::StackAlign, elements::StackDirection, elements::StackJustify, elements::TextAlign,
     model::BoundaryKind, model::OutputType, model::Page, model::PageSize, model::Pointer,
     model::PointerSource, model::PointerTarget, model::Project, model::Rect, model::ReferenceItem,
-    model::ReferenceKind, validation::ensure,
+    model::ReferenceKind, stable_uuid, validation::ensure,
 };
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use uuid::Uuid;
 
-/// A page rendered at one width. `url` is the absolute local-static-server URL the browser
-/// loaded, so image sources are already absolute and can be mapped back to snapshot files.
-#[derive(ts_rs::TS, Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WebCapture {
     pub url: String,
-    /// The site name shown to the user; page paths are built from it instead of the loopback host.
     #[serde(default)]
     pub site: String,
-    /// The original site route (`/about`), not the loopback server path that carries a token.
     #[serde(default)]
     pub route: String,
     pub title: String,
@@ -42,7 +34,7 @@ pub struct WebCapture {
     pub scripts: Vec<WebScript>,
 }
 
-#[derive(ts_rs::TS, Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Default)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Default)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WebScript {
     #[serde(default)]
@@ -51,7 +43,7 @@ pub struct WebScript {
     pub text: Option<String>,
 }
 
-#[derive(ts_rs::TS, Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WebNode {
     pub tag: String,
@@ -81,8 +73,7 @@ pub struct WebNode {
     pub children: Vec<WebNode>,
 }
 
-#[derive(ts_rs::TS, Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Default)]
-#[ts(rename = "WebNodeAttributes")]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Default)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WebAttributes {
     #[serde(default)]
@@ -101,8 +92,7 @@ pub struct WebAttributes {
     pub name: Option<String>,
 }
 
-#[derive(ts_rs::TS, Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
-#[ts(rename = "WebNodeStyles")]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct WebStyles {
     pub background: String,
@@ -167,7 +157,6 @@ impl Default for WebStyles {
     }
 }
 
-/// Everything one import adds to a project. The caller applies it as a single undo step.
 #[derive(Debug, Clone, Default)]
 pub struct ImportedWebsite {
     pub pages: Vec<Page>,
@@ -176,37 +165,31 @@ pub struct ImportedWebsite {
     pub warnings: Vec<String>,
 }
 
-/// The unique image, video-poster and background sources the native layer must resolve into
-/// project pictures before conversion.
 pub fn web_capture_image_sources(captures: &[WebCapture]) -> Vec<String> {
     let mut sources = BTreeSet::new();
     for capture in captures {
         collect_sources(&capture.nodes, &mut sources);
     }
-    sources.into_iter().collect()
+    sources.into_iter().map(str::to_owned).collect()
 }
 
-fn collect_sources(nodes: &[WebNode], sources: &mut BTreeSet<String>) {
+fn collect_sources<'a>(nodes: &'a [WebNode], sources: &mut BTreeSet<&'a str>) {
     for node in nodes {
-        let tag = node.tag.trim().to_ascii_lowercase();
-        if tag == "img"
-            && let Some(src) = node.src.as_deref().filter(|value| !value.trim().is_empty())
-        {
-            sources.insert(src.to_owned());
-        }
-        if tag == "video"
-            && let Some(poster) = node
-                .poster
-                .as_deref()
-                .filter(|value| !value.trim().is_empty())
-        {
-            sources.insert(poster.to_owned());
+        let tag = node.tag.trim();
+        let source = if tag.eq_ignore_ascii_case("img") {
+            node.src.as_deref()
+        } else if tag.eq_ignore_ascii_case("video") {
+            node.poster.as_deref()
+        } else {
+            None
+        };
+        if let Some(source) = source.filter(|value| !value.trim().is_empty()) {
+            sources.insert(source);
         }
         collect_sources(&node.children, sources);
     }
 }
 
-/// A page plan: the desktop capture is the base, the phone capture becomes linked-size overrides.
 struct PagePlan<'a> {
     url: String,
     desktop: &'a WebCapture,
@@ -218,26 +201,11 @@ struct PagePlan<'a> {
     phone_size_id: Uuid,
 }
 
-/// A stable identifier from a string. Importing the same page twice therefore gives the same
-/// layer ids, which lets the phone pass target the desktop pass's layers.
-fn stable_uuid(seed: &str) -> Uuid {
-    let hash = crate::validation::digest(seed.as_bytes());
-    let mut bytes = [0_u8; 16];
-    for (index, byte) in bytes.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&hash[index * 2..index * 2 + 2], 16).unwrap_or(0);
-    }
-    bytes[6] = (bytes[6] & 0x0f) | 0x50;
-    bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    Uuid::from_bytes(bytes)
-}
-
 fn normalize_url(value: &str) -> String {
     let mut value = value.trim().to_owned();
     if let Some(index) = value.find(['#', '?']) {
         value.truncate(index);
     }
-    // A page is the same whether a link names its file or its route: `about.html`, `about`
-    // and `about/index.html` all lead to the captured `about`.
     for suffix in ["/index.html", "/index.htm"] {
         if value.to_ascii_lowercase().ends_with(suffix) {
             value.truncate(value.len() - suffix.len() + 1);
@@ -269,13 +237,8 @@ fn internal_href(
     if let Some(path) = page_paths.get(&target) {
         return Some(path.clone());
     }
-    // A page served by the loopback server of a folder or ZIP import keeps its imported path
-    // after the random first segment. Old sites link to their own pages with absolute URLs on
-    // their original domain and with different letter case, so match those paths without case.
     let page_path = served_path(&page)?;
     let linked = url::Url::parse(page_url).ok()?.join(href).ok()?;
-    // Another domain counts only when the site links to several of its own pages there, so
-    // a link to https://social.example/ never lands on the imported home page.
     let linked_path = served_path(linked.as_str()).or_else(|| {
         (matches!(linked.scheme(), "http" | "https")
             && linked
@@ -294,8 +257,6 @@ fn internal_href(
         .map(|(_, path)| path.clone())
 }
 
-/// Hosts the site uses for its own pages: absolute links there reach an imported page by its
-/// .htm or .html file name, or at least two different imported pages other than the home page.
 fn own_hosts(captures: &[WebCapture], page_paths: &BTreeMap<String, String>) -> BTreeSet<String> {
     fn hrefs<'a>(nodes: &'a [WebNode], out: &mut Vec<&'a str>) {
         for node in nodes {
@@ -344,7 +305,6 @@ fn own_hosts(captures: &[WebCapture], page_paths: &BTreeMap<String, String>) -> 
         .collect()
 }
 
-/// The path a loopback URL serves, without the first segment that is a serving token.
 fn served_path(url: &str) -> Option<String> {
     let parsed = url::Url::parse(url).ok()?;
     let host = parsed.host_str()?;
@@ -400,6 +360,51 @@ fn parse_colour(value: &str) -> Option<String> {
     }
 }
 
+struct ColourEntry {
+    raw: [u8; 96],
+    len: usize,
+    colour: Option<String>,
+}
+
+impl Default for ColourEntry {
+    fn default() -> Self {
+        Self { raw: [0; 96], len: 0, colour: None }
+    }
+}
+
+#[derive(Default)]
+struct Colours(RefCell<[ColourEntry; 16]>);
+
+impl Colours {
+    fn map<T>(&self, raw: &str, f: impl FnOnce(&Option<String>) -> T) -> T {
+        if raw.is_empty() || raw == "transparent" {
+            return f(&None);
+        }
+        if raw.len() > 96 || raw.starts_with('#') {
+            return f(&parse_colour(raw));
+        }
+        let mut h = DefaultHasher::new();
+        raw.hash(&mut h);
+        let mut slots = self.0.borrow_mut();
+        let i = h.finish() as usize % slots.len();
+        let entry = &mut slots[i];
+        if raw.as_bytes() != &entry.raw[..entry.len] {
+            entry.len = raw.len();
+            entry.raw[..entry.len].copy_from_slice(raw.as_bytes());
+            entry.colour = parse_colour(raw);
+        }
+        f(&entry.colour)
+    }
+
+    fn colour(&self, raw: &str) -> Option<String> {
+        self.map(raw, Clone::clone)
+    }
+
+    fn visible(&self, raw: &str) -> bool {
+        self.map(raw, Option::is_some)
+    }
+}
+
 fn text_align(value: &str) -> TextAlign {
     match value.trim().to_ascii_lowercase().as_str() {
         "center" => TextAlign::Center,
@@ -417,7 +422,7 @@ fn font_family(value: &str) -> String {
     }
 }
 
-fn text_style(styles: &WebStyles) -> ElementTextStyle {
+fn text_style(styles: &WebStyles, colours: &Colours) -> ElementTextStyle {
     ElementTextStyle {
         font_family: font_family(&styles.font_family),
         size: styles.font_size.clamp(TEXT_SIZE_RANGE.0, TEXT_SIZE_RANGE.1),
@@ -430,13 +435,14 @@ fn text_style(styles: &WebStyles) -> ElementTextStyle {
         letter_spacing: styles
             .letter_spacing
             .clamp(-MAX_LETTER_SPACING, MAX_LETTER_SPACING),
-        color: parse_colour(&styles.color).unwrap_or_else(|| ElementTextStyle::default().color),
+        color: colours.colour(&styles.color).unwrap_or_else(|| ElementTextStyle::default().color),
         align: text_align(&styles.align),
+        vertical_align: crate::elements::VerticalAlign::Top,
         decoration: None,
     }
 }
 
-fn element_style(styles: &WebStyles, text: bool) -> ElementStyle {
+fn element_style(styles: &WebStyles, text: bool, colours: &Colours) -> ElementStyle {
     let radius = styles.radius.clamp(0.0, MAX_RADIUS);
     ElementStyle {
         flip_x: false,
@@ -447,7 +453,7 @@ fn element_style(styles: &WebStyles, text: bool) -> ElementStyle {
         fill: if text {
             None
         } else {
-            parse_colour(&styles.background)
+            colours.colour(&styles.background)
         },
         stroke: if text {
             ElementStroke {
@@ -456,19 +462,20 @@ fn element_style(styles: &WebStyles, text: bool) -> ElementStyle {
             }
         } else {
             ElementStroke {
-                color: parse_colour(&styles.border_color).filter(|_| styles.border_width >= 0.5),
+                color: colours.colour(&styles.border_color).filter(|_| styles.border_width >= 0.5),
                 width: styles.border_width.clamp(0.0, MAX_STROKE_WIDTH),
             }
         },
         radius,
         opacity: styles.opacity.clamp(0.0, 1.0),
+        color_filter: None,
         shadow: ElementShadow {
             x: styles.shadow_x.clamp(-MAX_SHADOW_OFFSET, MAX_SHADOW_OFFSET),
             y: styles.shadow_y.clamp(-MAX_SHADOW_OFFSET, MAX_SHADOW_OFFSET),
             blur: styles.shadow_blur.clamp(0.0, MAX_SHADOW_BLUR),
-            color: parse_colour(&styles.shadow_color),
+            color: colours.colour(&styles.shadow_color),
         },
-        text_style: text_style(styles),
+        text_style: text_style(styles, colours),
     }
 }
 
@@ -521,10 +528,10 @@ fn layout_for(styles: &WebStyles) -> ElementLayout {
     ElementLayout::Free
 }
 
-fn visual(styles: &WebStyles) -> bool {
-    parse_colour(&styles.background).is_some()
-        || (styles.border_width >= 0.5 && parse_colour(&styles.border_color).is_some())
-        || styles.shadow_blur > 0.0 && parse_colour(&styles.shadow_color).is_some()
+fn visual(styles: &WebStyles, colours: &Colours) -> bool {
+    colours.visible(&styles.background)
+        || (styles.border_width >= 0.5 && colours.visible(&styles.border_color))
+        || styles.shadow_blur > 0.0 && colours.visible(&styles.shadow_color)
         || styles.radius > 0.0
         || styles.opacity < 0.999
 }
@@ -594,23 +601,6 @@ fn is_skipped(tag: &str) -> bool {
     )
 }
 
-fn input_type(value: Option<&str>) -> InputType {
-    match value.unwrap_or("text").trim().to_ascii_lowercase().as_str() {
-        "email" => InputType::Email,
-        "password" => InputType::Password,
-        "number" => InputType::Number,
-        "search" => InputType::Search,
-        "tel" => InputType::Tel,
-        "url" => InputType::Url,
-        "date" => InputType::Date,
-        "time" => InputType::Time,
-        "color" => InputType::Color,
-        "range" => InputType::Range,
-        "file" => InputType::File,
-        _ => InputType::Text,
-    }
-}
-
 fn clip_text(value: &str) -> String {
     value
         .split('\0')
@@ -644,6 +634,7 @@ struct Converter<'a> {
     picture_ids: &'a BTreeMap<String, Uuid>,
     page_paths: &'a BTreeMap<String, String>,
     own_hosts: &'a BTreeSet<String>,
+    colours: &'a Colours,
     element_count: usize,
     warnings: Vec<String>,
 }
@@ -669,7 +660,6 @@ impl Converter<'_> {
         if let Some(path) = internal_href(href, &self.page.url, self.page_paths, self.own_hosts) {
             return Some(path);
         }
-        // A local server address that is not an imported page would export as localhost.
         if let (Ok(page), Ok(target)) = (url::Url::parse(&self.page.url), url::Url::parse(href))
             && page.origin() == target.origin()
         {
@@ -684,7 +674,7 @@ impl Converter<'_> {
     }
 
     fn node_style(&self, node: &WebNode, text: bool) -> ElementStyle {
-        let mut style = element_style(&node.styles, text);
+        let mut style = element_style(&node.styles, text, self.colours);
         let limit = node.rect.width.min(node.rect.height) / 2.0;
         if limit.is_finite() {
             style.radius = style.radius.min(limit.max(0.0));
@@ -692,7 +682,6 @@ impl Converter<'_> {
         style
     }
 
-    /// One DOM node becomes zero or more elements positioned relative to `origin`.
     fn elements(
         &self,
         node: &WebNode,
@@ -700,7 +689,6 @@ impl Converter<'_> {
         path: &mut Vec<usize>,
         depth: usize,
     ) -> Vec<Element> {
-        // Conversion can add wrappers around a captured DOM node.
         if depth > crate::limits::MAX_ELEMENT_DEPTH.saturating_sub(4)
             || self.element_count >= crate::limits::MAX_ELEMENTS
         {
@@ -823,7 +811,7 @@ impl Converter<'_> {
                 "radio" => ElementKind::Radio,
                 "submit" | "button" | "reset" | "image" => ElementKind::Button,
                 _ => ElementKind::Input {
-                    input_type: input_type(Some(&kind)),
+                    input_type: InputType::from_html_keyword(&kind),
                 },
             };
             return [self.base_element(
@@ -879,7 +867,6 @@ impl Converter<'_> {
                     .then(|| descendant_text(&node.children))
                     .flatten()
             });
-            // An anchor around a card keeps its content as a linked box.
             if let Some(label) = label.filter(|_| children.is_empty() || inline_children) {
                 if url.is_some() {
                     return [self.base_element(
@@ -952,7 +939,7 @@ impl Converter<'_> {
             ));
             merged.insert(0, text_element);
             let layout = layout_for(&node.styles);
-            if !visual(&node.styles) && matches!(layout, ElementLayout::Free) {
+            if !visual(&node.styles, self.colours) && matches!(layout, ElementLayout::Free) {
                 return merged
                     .into_iter()
                     .map(|mut child| {
@@ -974,13 +961,9 @@ impl Converter<'_> {
             );
             return [boxed].into();
         }
-        // Without its own text, a cell or list item is a container like any other: its
-        // children move into the parent's coordinates and a painted background stays.
 
-        // Every other visible element is a container. Transparent wrappers are merged into
-        // their parent; visual boxes and flex/grid containers stay as real layers.
         let layout = layout_for(&node.styles);
-        let keep = visual(&node.styles) || !matches!(layout, ElementLayout::Free);
+        let keep = visual(&node.styles, self.colours) || !matches!(layout, ElementLayout::Free);
         if !keep {
             if let Some(text) = text {
                 let mut merged = children;
@@ -1025,6 +1008,36 @@ impl Converter<'_> {
         elements
     }
 
+    fn body_elements(&self, nodes: &[WebNode], width: f64, height: u32) -> Vec<Element> {
+        let mut path = Vec::new();
+        self.children_elements(
+            &WebNode {
+                tag: "body".into(),
+                rect: Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width,
+                    height: height as f64,
+                },
+                text: None,
+                src: None,
+                poster: None,
+                href: None,
+                input_type: None,
+                placeholder: None,
+                value: None,
+                alt: None,
+                options: vec![],
+                attributes: WebAttributes::default(),
+                styles: WebStyles::default(),
+                children: nodes.to_vec(),
+            },
+            &mut path,
+            0,
+            (0.0, 0.0),
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn base_element(
         &self,
@@ -1037,7 +1050,6 @@ impl Converter<'_> {
         url: Option<String>,
         children: Vec<Element>,
     ) -> Element {
-        // A flex or grid link or button keeps its place; only boxes lay out children.
         let layout = if kind.holds_children() {
             layout_for(&node.styles)
         } else {
@@ -1066,9 +1078,6 @@ impl Converter<'_> {
         Element {
             id: self.element_id(path, &format!("{tag}:text")),
             style: {
-                // A single line that stands alone hugs its text, so a substitute font that runs
-                // wider than the site's own never cuts it short. Text sharing its line with a
-                // link or other inline child keeps its width, so it does not run into them.
                 let mut style = self.node_style(node, true);
                 if node.children.is_empty()
                     && rect.height <= style.text_style.size * style.text_style.line_height * 1.5
@@ -1214,12 +1223,7 @@ fn snake(value: &str) -> String {
 }
 
 fn reserved_segment(segment: &str) -> bool {
-    matches!(
-        segment,
-        "assets" | "src" | "node_modules" | "con" | "prn" | "aux" | "nul"
-    ) || (segment.len() == 4
-        && (segment.starts_with("com") || segment.starts_with("lpt"))
-        && segment.ends_with(['1', '2', '3', '4', '5', '6', '7', '8', '9']))
+    crate::limits::RESERVED_ROUTE_NAMES.contains(&segment)
 }
 
 fn path_slug(raw_path: &str, base: &str) -> String {
@@ -1281,7 +1285,6 @@ fn segment_name(raw_path: &str) -> String {
         .unwrap_or_else(|| "Page".into())
 }
 
-/// Convert rendered pages into boundaries, layers, script notes and behaviour pointers.
 pub fn import_website(
     captures: &[WebCapture],
     picture_ids: &BTreeMap<String, Uuid>,
@@ -1324,83 +1327,29 @@ pub fn import_website(
     let mut reference_room =
         crate::limits::MAX_REFERENCE_ITEMS.saturating_sub(project.reference.len());
     let mut script_ranges = Vec::new();
+    let colours = Colours::default();
     for plan in &plans {
         let page_x = right;
         let page_y = top;
         let desktop_height = plan.desktop.height.clamp(1.0, 100_000.0).round() as u32;
-        let converter = Converter {
+        let make_converter = |warnings| Converter {
             page: plan,
             picture_ids,
             page_paths: &page_paths,
             own_hosts: &own_hosts,
+            colours: &colours,
             element_count: 0,
-            warnings: Vec::new(),
+            warnings,
         };
-        let mut base_path = Vec::new();
-        let mut base_elements = converter.children_elements(
-            &WebNode {
-                tag: "body".into(),
-                rect: Rect {
-                    x: 0.0,
-                    y: 0.0,
-                    width: plan.desktop.width,
-                    height: desktop_height as f64,
-                },
-                text: None,
-                src: None,
-                poster: None,
-                href: None,
-                input_type: None,
-                placeholder: None,
-                value: None,
-                alt: None,
-                options: vec![],
-                attributes: WebAttributes::default(),
-                styles: WebStyles::default(),
-                children: plan.desktop.nodes.clone(),
-            },
-            &mut base_path,
-            0,
-            (0.0, 0.0),
-        );
+        let converter = make_converter(Vec::new());
+        let mut base_elements =
+            converter.body_elements(&plan.desktop.nodes, plan.desktop.width, desktop_height);
         let mut phone_size = Vec::new();
         if let Some(phone) = plan.phone {
             let phone_height = phone.height.clamp(1.0, 100_000.0).round() as u32;
-            let phone_converter = Converter {
-                page: plan,
-                picture_ids,
-                page_paths: &page_paths,
-                own_hosts: &own_hosts,
-                element_count: 0,
-                warnings: Vec::new(),
-            };
-            let mut phone_path = Vec::new();
-            let phone_elements = phone_converter.children_elements(
-                &WebNode {
-                    tag: "body".into(),
-                    rect: Rect {
-                        x: 0.0,
-                        y: 0.0,
-                        width: phone.width,
-                        height: phone_height as f64,
-                    },
-                    text: None,
-                    src: None,
-                    poster: None,
-                    href: None,
-                    input_type: None,
-                    placeholder: None,
-                    value: None,
-                    alt: None,
-                    options: vec![],
-                    attributes: WebAttributes::default(),
-                    styles: WebStyles::default(),
-                    children: phone.nodes.clone(),
-                },
-                &mut phone_path,
-                0,
-                (0.0, 0.0),
-            );
+            let phone_converter = make_converter(Vec::new());
+            let phone_elements =
+                phone_converter.body_elements(&phone.nodes, phone.width, phone_height);
             let mut overrides = BTreeMap::new();
             collect_overrides(&phone_elements, &mut overrides);
             apply_overrides(&mut base_elements, &overrides, plan.phone_size_id);
@@ -1445,7 +1394,6 @@ pub fn import_website(
         }
         element_total += page_elements;
 
-        // Scripts are reference notes below the boundary, not layers inside it.
         let script_start = imported.reference.len();
         let mut note_x = page_x;
         let mut note_y = page_y + f64::from(desktop_height) + 24.0;
@@ -1502,7 +1450,8 @@ pub fn import_website(
             output: OutputType::Webpage,
             sizes,
             background: "#ffffff".into(),
-            elements: base_elements,
+            elements: base_elements.into(),
+            code: None,
         };
         for pointer in pointers {
             if pointer_total >= pointer_room {
@@ -1521,7 +1470,6 @@ pub fn import_website(
     Ok(imported)
 }
 
-/// Keep the stored page order intact; only canvas positions follow the site's navigation.
 fn layout_sitemap(
     imported: &mut ImportedWebsite,
     plans: &[PagePlan<'_>],
@@ -1624,7 +1572,6 @@ fn layout_sitemap(
         .flat_map(|page| &page.sizes)
         .map(|size| size.y)
         .fold(0.0_f64, f64::min);
-    // A long level wraps after a few pages, so it reads as a block rather than a strip.
     const PAGES_PER_LINE: usize = 6;
     let label_room = if labelled { 120.0 } else { 0.0 };
     for (depth, mut row) in rows {
@@ -1683,7 +1630,6 @@ fn layout_sitemap(
                 right = right.max(size.x + f64::from(size.width));
                 page_bottom = page_bottom.max(size.y + f64::from(size.height));
             }
-            // Script notes clear both sizes, including a phone taller than the desktop.
             let notes = &mut imported.reference[script_ranges[index].clone()];
             if let Some(first) = notes.first() {
                 let note_dy = page_bottom + 24.0 - first.rect.y;
@@ -1882,7 +1828,6 @@ mod tests {
             ),
             None
         );
-        // A domain the site does not use for its own pages stays external, even at a matching path.
         assert_eq!(
             internal_href("https://social.example/", page, &pages, &own()),
             None
