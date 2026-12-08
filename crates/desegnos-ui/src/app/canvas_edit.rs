@@ -13,6 +13,13 @@ struct CopyInsertion {
     elements: Vec<Element>,
 }
 
+pub(super) struct FlowDrag {
+    parent: Uuid,
+    bounds: Rect,
+    layout: desegnos_core::ElementLayout,
+    siblings: Vec<(usize, Rect)>,
+}
+
 impl AppView {
     pub(super) fn selection(&self) -> Vec<Hit> {
         let copies = self.drag.as_ref().filter(|d| {
@@ -50,6 +57,16 @@ impl AppView {
     }
 
     pub(super) fn down(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.down_at(e, None, window, cx);
+    }
+
+    pub(super) fn down_at(
+        &mut self,
+        e: &MouseDownEvent,
+        browser_hit: Option<Option<(Uuid, Uuid, Uuid)>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.modal.is_some() || self.panel.is_some() || self.web.is_some() {
             return;
         }
@@ -70,7 +87,7 @@ impl AppView {
             }
         }
         // A press on a resize handle keeps that handle's keyboard focus for arrow-key resizing.
-        if !self.point_on_handle(e.position) {
+        if browser_hit.is_some() || !self.point_on_handle(e.position) {
             window.focus(&self.focus);
         }
         if self.play.is_some() {
@@ -118,10 +135,15 @@ impl AppView {
             && let Some(hit) = self.hits.iter().rev().find(|h| {
                 h.editable
                     && super::properties::is_text_kind(&h.element.kind)
-                    && wx >= h.rect.x
-                    && wx <= h.rect.x + h.rect.width
-                    && wy >= h.rect.y
-                    && wy <= h.rect.y + h.rect.height
+                    && browser_hit.map_or_else(
+                        || {
+                            wx >= h.rect.x
+                                && wy >= h.rect.y
+                                && wx <= h.rect.x + h.rect.width
+                                && wy <= h.rect.y + h.rect.height
+                        },
+                        |hit| hit == Some((h.page, h.element.id, h.size)),
+                    )
             })
         {
             let target = (hit.page, hit.element.id, hit.size);
@@ -153,18 +175,19 @@ impl AppView {
         let mut marquee = false;
         let mut toggle = None;
         if !pan && resize.is_none() {
-            let target = self
-                .hits
-                .iter()
-                .rev()
-                .find(|h| {
-                    h.editable
-                        && wx >= h.rect.x
-                        && wy >= h.rect.y
-                        && wx <= h.rect.x + h.rect.width
-                        && wy <= h.rect.y + h.rect.height
-                })
-                .map(|h| (h.page, h.element.id, h.size));
+            let target = browser_hit.unwrap_or_else(|| {
+                self.hits
+                    .iter()
+                    .rev()
+                    .find(|h| {
+                        h.editable
+                            && wx >= h.rect.x
+                            && wy >= h.rect.y
+                            && wx <= h.rect.x + h.rect.width
+                            && wy <= h.rect.y + h.rect.height
+                    })
+                    .map(|h| (h.page, h.element.id, h.size))
+            });
             if e.modifiers.shift || e.modifiers.control || e.modifiers.platform {
                 if let Some(target) = target {
                     if self.selected == Some(target) || self.additional.contains(&target) {
@@ -202,6 +225,11 @@ impl AppView {
             .filter(|h| h.editable)
             .collect::<Vec<_>>();
         let copies = transform::copied_hits(&origins);
+        let flow = if pan || resize.is_some() {
+            None
+        } else {
+            self.flow_drag(&origins)
+        };
         self.drag = Some(Drag {
             modifiers: e.modifiers,
             item: None,
@@ -214,6 +242,8 @@ impl AppView {
             toggle,
             toggle_item: None,
             resize,
+            flow,
+            browser: browser_hit.is_some(),
             marquee,
             pan,
             zoom: self.hold_zoom,
@@ -233,82 +263,222 @@ impl AppView {
                 dx = 0.;
             }
         }
-        let locked_x = drag.modifiers.shift && dx == 0.;
-        let locked_y = drag.modifiers.shift && dy == 0.;
-        if drag.resize.is_none()
-            && !drag.modifiers.control
-            && !drag.modifiers.platform
-            && self.session.project().grid_settings.snap
-            && let Some(first) = drag.origins.first()
-        {
-            let (gx, gy, ox, oy) = self.grid_axes(Some(first.size));
+        let locked_x = drag
+            .resize
+            .map_or(drag.modifiers.shift && dx == 0., |handle| handle.0 == 0);
+        let locked_y = drag
+            .resize
+            .map_or(drag.modifiers.shift && dy == 0., |handle| handle.1 == 0);
+        let Some(first) = drag.origins.first() else {
+            return ((dx, dy), [None; 2]);
+        };
+        if drag.modifiers.control || drag.modifiers.platform {
+            return ((dx, dy), [None; 2]);
+        }
+        let Some(selection) = transform::bounds(&drag.origins) else {
+            return ((dx, dy), [None; 2]);
+        };
+        let mut bounds = selection;
+        if let Some(handle) = drag.resize {
+            let (x, y) = handle_point(selection, handle);
+            bounds = Rect {
+                x,
+                y,
+                width: 0.,
+                height: 0.,
+            };
+        }
+        let mut grid_guides = [None; 2];
+        if self.session.project().grid_settings.snap {
+            let origin = if drag.resize.is_some() {
+                bounds
+            } else {
+                first.rect
+            };
+            let (snap_x, snap_y) =
+                self.snap_point((origin.x + dx, origin.y + dy), Some(first.size));
             if !locked_x {
-                dx = ((first.rect.x + dx - ox) / gx).round() * gx + ox - first.rect.x;
+                if (origin.x + dx - snap_x).abs() > 0.01 {
+                    grid_guides[0] = Some(snap_x);
+                }
+                dx = snap_x - origin.x;
             }
             if !locked_y {
-                dy = ((first.rect.y + dy - oy) / gy).round() * gy + oy - first.rect.y;
+                if (origin.y + dy - snap_y).abs() > 0.01 {
+                    grid_guides[1] = Some(snap_y);
+                }
+                dy = snap_y - origin.y;
             }
         }
-        let mut guides = [None, None];
-        if drag.resize.is_none()
-            && !drag.modifiers.control
-            && !drag.modifiers.platform
-            && let Some(first) = drag.origins.first()
-            && let Some(bounds) = transform::bounds(&drag.origins)
+        let mut targets = self
+            .hits
+            .iter()
+            .filter(|hit| {
+                hit.painted
+                    && hit.page == first.page
+                    && hit.size == first.size
+                    && hit.parent == first.parent
+                    && !drag
+                        .copies
+                        .iter()
+                        .any(|copy| copy.element.id == hit.element.id)
+                    && (drag.modifiers.alt
+                        || !drag.origins.iter().any(|origin| {
+                            origin.element.id == hit.element.id
+                                || transform::contains(&origin.element, hit.element.id)
+                        }))
+            })
+            .map(|hit| hit.rect)
+            .collect::<Vec<_>>();
+        if let Some(size) = self
+            .session
+            .project()
+            .page(first.page)
+            .ok()
+            .and_then(|p| p.size(first.size))
         {
-            let mut targets = self
-                .hits
-                .iter()
-                .filter(|hit| {
-                    hit.painted
-                        && hit.page == first.page
-                        && hit.size == first.size
-                        && !drag.copies.iter().any(|copy| {
-                            copy.element.id == hit.element.id
-                                || transform::contains(&copy.element, hit.element.id)
-                        })
-                        && (drag.modifiers.alt
-                            || !drag.origins.iter().any(|origin| {
-                                origin.element.id == hit.element.id
-                                    || transform::contains(&origin.element, hit.element.id)
-                            }))
-                })
-                .map(|hit| hit.rect)
-                .collect::<Vec<_>>();
-            if let Some(size) = self
-                .session
-                .project()
-                .page(first.page)
-                .ok()
-                .and_then(|p| p.size(first.size))
-            {
-                targets.push(Rect {
-                    x: size.x,
-                    y: size.y,
-                    width: size.width as f64,
-                    height: size.height as f64,
-                });
-            }
-            ((dx, dy), guides) = transform::aligned(
-                bounds,
-                (dx, dy),
-                &targets,
-                6. / drag.camera[2],
-                (locked_x, locked_y),
-            );
+            targets.push(Rect {
+                x: size.x,
+                y: size.y,
+                width: f64::from(size.width),
+                height: f64::from(size.height),
+            });
         }
+        #[cfg(target_os = "linux")]
+        let lines = self.canvas_guides.lines(self.session.project().id);
+        #[cfg(not(target_os = "linux"))]
+        let lines = &[];
+        // Give guides priority over the grid when both are nearby.
+        let ((dx, dy), guides) = transform::aligned(
+            bounds,
+            (dx, dy),
+            &targets,
+            lines,
+            6. / drag.camera[2],
+            (locked_x, locked_y),
+        );
+        let guides = [guides[0].or(grid_guides[0]), guides[1].or(grid_guides[1])];
         ((dx, dy), guides)
     }
 
     /// React's drop retargets a dragged layer to the boundary under the pointer, moving it to
     /// that page and linked size and measuring it from that boundary's own origin.
-    fn dragged_moves(&self, drag: &Drag) -> Vec<desegnos_core::ElementMove> {
-        let [offset_x, offset_y, zoom] = drag.camera;
+    fn flow_drag(&self, origins: &[Hit]) -> Option<FlowDrag> {
+        let [hit] = origins else { return None };
+        let parent_id = hit.parent?;
+        let parent = self.hits.iter().find(|parent| {
+            parent.page == hit.page && parent.size == hit.size && parent.element.id == parent_id
+        })?;
+        if parent.element.layout.is_free()
+            || self.session.project().element(hit.element.id).is_none()
+        {
+            return None;
+        }
+        let siblings = self
+            .hits
+            .iter()
+            .filter(|sibling| {
+                sibling.page == hit.page
+                    && sibling.size == hit.size
+                    && sibling.parent == Some(parent_id)
+                    && sibling.painted
+                    && sibling.element.id != hit.element.id
+            })
+            .map(|sibling| (sibling.index, sibling.rect))
+            .collect();
+        Some(FlowDrag {
+            parent: parent_id,
+            bounds: parent.rect,
+            layout: parent.element.layout.clone(),
+            siblings,
+        })
+    }
+
+    fn flow_move(&self, drag: &Drag) -> Option<desegnos_core::ElementMove> {
+        use desegnos_core::{ElementLayout, StackDirection};
+
+        let flow = drag.flow.as_ref()?;
+        if drag.modifiers.alt {
+            return None;
+        }
+        let hit = &drag.origins[0];
+        let [x, y, zoom] = drag.camera;
+        let px = (f64::from(drag.start.x) + drag.dx - x) / zoom;
+        let py = (f64::from(drag.start.y) + drag.dy - y) / zoom;
+        if px < flow.bounds.x
+            || px > flow.bounds.x + flow.bounds.width
+            || py < flow.bounds.y
+            || py > flow.bounds.y + flow.bounds.height
+        {
+            return None;
+        }
+        let index = flow_index(hit.index, &flow.siblings, |r| match flow.layout {
+            ElementLayout::Stack {
+                direction: StackDirection::Column,
+                wrap: false,
+                ..
+            } => py < r.y + r.height / 2.,
+            ElementLayout::Stack {
+                direction: StackDirection::Row,
+                wrap: false,
+                ..
+            } => px < r.x + r.width / 2.,
+            _ => py < r.y || (py < r.y + r.height && px < r.x + r.width / 2.),
+        });
+        Some(desegnos_core::ElementMove {
+            id: hit.element.id,
+            to_page_id: hit.page,
+            to_parent_id: Some(flow.parent),
+            index,
+            rect: hit.element.rect,
+            size_id: Some(hit.size),
+            all_sizes: self.edit_all_sizes,
+        })
+    }
+
+    pub(super) fn drag_target(&self, drag: &Drag) -> Option<(Uuid, desegnos_core::PageSize)> {
+        let [x, y, zoom] = drag.camera;
         let point = (
-            (f64::from(drag.start.x) - offset_x + drag.dx) / zoom,
-            (f64::from(drag.start.y) - offset_y + drag.dy) / zoom,
+            (f64::from(drag.start.x) - x + drag.dx) / zoom,
+            (f64::from(drag.start.y) - y + drag.dy) / zoom,
         );
-        let target = self.boundary_at(point.0, point.1);
+        let pointed = self.boundary_at(point.0, point.1)?;
+        if !drag.browser {
+            return Some(pointed);
+        }
+        let Some(mut moved) = transform::bounds(&drag.origins) else {
+            return Some(pointed);
+        };
+        let ((dx, dy), _) = self.drag_translation(drag);
+        moved.x += dx;
+        moved.y += dy;
+        self.session
+            .project()
+            .pages
+            .iter()
+            .rev()
+            .flat_map(|page| page.sizes.iter().rev().map(move |size| (page.id, size)))
+            .filter_map(|(page, size)| {
+                let width = (moved.x + moved.width).min(size.x + f64::from(size.width))
+                    - moved.x.max(size.x);
+                let height = (moved.y + moved.height).min(size.y + f64::from(size.height))
+                    - moved.y.max(size.y);
+                (width > 0. && height > 0.).then_some((page, size, width * height))
+            })
+            .max_by(|(a_page, a_size, a), (b_page, b_size, b)| {
+                a.total_cmp(b).then_with(|| {
+                    (*a_page == pointed.0 && a_size.id == pointed.1.id)
+                        .cmp(&(*b_page == pointed.0 && b_size.id == pointed.1.id))
+                })
+            })
+            .map_or(Some(pointed), |(page, size, _)| Some((page, size.clone())))
+    }
+
+    fn dragged_moves(&self, drag: &Drag) -> Vec<desegnos_core::ElementMove> {
+        if let Some(movement) = self.flow_move(drag) {
+            return vec![movement];
+        }
+        let target = self.drag_target(drag);
         let ((dx, dy), _) = self.drag_translation(drag);
         let mut moves = Vec::with_capacity(drag.origins.len());
         for hit in &drag.origins {
@@ -408,11 +578,20 @@ impl AppView {
             .collect()
     }
 
-    fn gesture_commands(&self, drag: &Drag, commit: bool) -> Vec<Command> {
+    pub(super) fn gesture_commands(&self, drag: &Drag, commit: bool) -> Vec<Command> {
         if let Some(item) = &drag.item
             && !matches!(item, DragItem::Reference(_))
         {
             return self.item_gesture(item, drag);
+        }
+        if let Some(movement) = self.flow_move(drag) {
+            return if drag.origins[0].index == movement.index {
+                vec![]
+            } else {
+                vec![Command::MoveElements {
+                    moves: vec![movement],
+                }]
+            };
         }
         let ((dx, dy), _) = self.drag_translation(drag);
         if drag.modifiers.alt && drag.resize.is_none() && !drag.origins.is_empty() {
@@ -630,6 +809,12 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        #[cfg(target_os = "linux")]
+        if self.canvas_guides.active()
+            && self.guide_input(&PlatformInput::MouseMove(e.clone()), window, cx)
+        {
+            return;
+        }
         self.track_hover(e.position, cx);
         if self.scrub_move(e, window, cx) {
             return;
@@ -677,6 +862,13 @@ impl AppView {
             && !matches!(drag.item, Some(DragItem::Draw(_)))
             && drag.dx.abs() + drag.dy.abs() > 2.
         {
+            #[cfg(target_os = "linux")]
+            if self.display_project.is_none()
+                && self.canvas_web.can_preview(self.drag.as_ref().unwrap())
+            {
+                cx.notify();
+                return;
+            }
             let commands = self.gesture_commands(self.drag.as_ref().unwrap(), false);
             let mut preview = self.session.project().clone();
             for command in commands {
@@ -691,6 +883,12 @@ impl AppView {
     }
 
     pub(super) fn up(&mut self, e: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(target_os = "linux")]
+        if self.canvas_guides.active()
+            && self.guide_input(&PlatformInput::MouseUp(e.clone()), window, cx)
+        {
+            return;
+        }
         if self.reference_resize.is_some() {
             self.finish_reference_resize(e.position, cx);
             return;
@@ -842,6 +1040,19 @@ impl AppView {
         }
         cx.notify();
     }
+}
+
+fn flow_index(original: usize, siblings: &[(usize, Rect)], before: impl Fn(Rect) -> bool) -> usize {
+    let mut end = original;
+    for &(index, rect) in siblings {
+        // MoveElements inserts into the list after removing the moving layer.
+        let index = index - usize::from(index > original);
+        if before(rect) {
+            return index;
+        }
+        end = index + 1;
+    }
+    end
 }
 
 /// The layer selection's eight handles, as the reference draws them: corners and edge midpoints.
@@ -1515,6 +1726,34 @@ impl AppView {
             screen.y + screen.height + 8.
         } else {
             above
+        };
+        // A native child is above the GPUI scene. Keep the selection toolbar out of its
+        // rectangle when it would otherwise be clipped through the middle of its controls.
+        #[cfg(target_os = "linux")]
+        let top = if let Some([pane_x, pane_y, pane_width, pane_height]) =
+            self.canvas_web.visible_bounds()
+        {
+            let y = f64::from(pane_y) - TOP;
+            let bottom = y + f64::from(pane_height);
+            let left_edge = f64::from(pane_x) - LEFT;
+            let right_edge = left_edge + f64::from(pane_width);
+            if top + SELECTION_BAR_HEIGHT > y
+                && top < bottom
+                && left < right_edge
+                && left + width > left_edge
+            {
+                if y >= SELECTION_BAR_HEIGHT + BOUNDARY_LABEL_HEIGHT + 8. {
+                    y - BOUNDARY_LABEL_HEIGHT - 8. - SELECTION_BAR_HEIGHT
+                } else if bottom + 8. + SELECTION_BAR_HEIGHT <= self.canvas_view(window).1 {
+                    bottom + 8.
+                } else {
+                    return div().into_any_element();
+                }
+            } else {
+                top
+            }
+        } else {
+            top
         };
         let text: Hsla = crate::theme::tokens(cx).text.into();
         let fill = self.selection_fill();

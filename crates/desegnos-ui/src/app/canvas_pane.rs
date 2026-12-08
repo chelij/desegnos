@@ -5,6 +5,7 @@ use std::sync::{Arc, RwLock};
 use wry::http::{Method, Response, StatusCode, Uri};
 
 use super::canvas_document::CanvasDocument;
+use super::canvas_overlay::{Overlay, RULER};
 
 const SCHEME: &str = "desegnos-canvas";
 const ORIGIN: &str = "desegnos-canvas://editor";
@@ -39,7 +40,7 @@ impl Layout {
         }
     }
 
-    fn place_frame(self) -> String {
+    fn placement(self) -> String {
         let [left, top, ..] = self.viewport;
         let Rect {
             x,
@@ -52,7 +53,28 @@ impl Layout {
         let y = y - f64::from(top);
         let width = (width / zoom).round();
         let height = (height / zoom).round();
-        format!("window.placeCanvas({x},{y},{width},{height},{zoom})")
+        format!("[{x},{y},{width},{height},{zoom}]")
+    }
+
+    fn local_point(self, position: Point<Pixels>) -> Option<(f64, f64)> {
+        let [left, top, width, height] = self.viewport;
+        let x = f64::from(position.x) - f64::from(left);
+        let y = f64::from(position.y) - f64::from(top);
+        (x >= 0. && x < f64::from(width) && y >= 0. && y < f64::from(height)).then_some((x, y))
+    }
+
+    fn ruler_at(self, position: Point<Pixels>) -> Option<usize> {
+        let [_, _, width, height] = self.viewport;
+        if width < 80 || height < 80 {
+            return None;
+        }
+        let (x, y) = self.local_point(position)?;
+        let edge = f64::from(RULER);
+        match (x < edge, y < edge) {
+            (true, false) => Some(0),
+            (false, true) => Some(1),
+            _ => None,
+        }
     }
 
     fn clipped(
@@ -97,6 +119,10 @@ pub(super) struct CanvasPane {
     visible: bool,
     layout: Option<Layout>,
     origin: Rc<Cell<(i32, i32)>>,
+    artboard: Option<(Uuid, Uuid)>,
+    overlay: Option<Overlay>,
+    held_revision: Option<u64>,
+    hits: Rc<RefCell<Option<HitReply>>>,
 }
 
 impl CanvasPane {
@@ -120,32 +146,21 @@ impl CanvasPane {
         let host_url = format!("{ORIGIN}{HOST}");
         let page = json!(page_url);
         let secret = json!(token);
-        let place = layout.place_frame();
+        let place = layout.placement();
         let host = format!(
             r#"<!doctype html><meta charset="utf-8"><title>Canvas</title>
 <style>
-html,body{{margin:0;overflow:hidden}} iframe{{position:absolute;border:0;transform-origin:top left}}
+html,body{{margin:0;overflow:hidden}}
+iframe{{position:absolute;border:0;transform-origin:top left}}
+canvas{{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}}
 </style>
-<iframe sandbox="allow-scripts" title="Canvas page"></iframe>
-<script>
-const frame = document.querySelector("iframe");
-addEventListener("message", event => {{
-    if (window === top && event.source === frame.contentWindow && event.data === "canvas-ready") {{
-        ipc.postMessage({secret});
-    }}
-}});
-window.placeCanvas = (x,y,width,height,zoom) => {{
-    Object.assign(frame.style, {{
-        left: x+"px", top: y+"px", width: width+"px", height: height+"px", transform: "scale("+zoom+")"
-    }});
-}};
-window.patchCanvas = (css,html,js) => frame.contentWindow.postMessage({{css,html,js}}, "*");
-{place};
-frame.src = {page};
-</script>"#
+<iframe sandbox="allow-scripts" title="Canvas page"></iframe><canvas aria-hidden="true"></canvas>
+<script>window.startCanvasHost({secret},{page},{place});</script>"#
         );
         let ready = Rc::new(Cell::new(false));
         let loaded = ready.clone();
+        let hits = Rc::new(RefCell::new(None));
+        let hit_reply = hits.clone();
         let nav_host = host_url.clone();
         let builder = wry::WebViewBuilder::new()
             .with_incognito(true)
@@ -161,8 +176,15 @@ frame.src = {page};
             })
             .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
             .with_ipc_handler(move |request| {
-                if request.body() == &token && !loaded.replace(true) {
-                    wake.set(true);
+                if request.body() == &token {
+                    if !loaded.replace(true) {
+                        wake.set(true);
+                    }
+                } else if request.body().len() <= 2048
+                    && let Ok(reply) = serde_json::from_str::<HitReply>(request.body())
+                    && reply.token == token
+                {
+                    *hit_reply.borrow_mut() = Some(reply);
                 }
             });
         let browser = browser::BrowserView::build_embedded(window, builder)?;
@@ -176,6 +198,10 @@ frame.src = {page};
             visible: false,
             layout: None,
             origin,
+            artboard: None,
+            overlay: None,
+            held_revision: None,
+            hits,
         })
     }
 
@@ -197,8 +223,14 @@ frame.src = {page};
         *previous = next;
         drop(previous);
         if !css.is_null() || !html.is_null() {
-            self.browser
-                .evaluate(&format!("window.patchCanvas({css},{html},{js})"))?;
+            let clear_draft = self.held_revision.is_some();
+            self.browser.evaluate(&format!(
+                "window.patchCanvas({css},{html},{js},{clear_draft},{js_changed})"
+            ))?;
+            if clear_draft {
+                self.overlay = None;
+                self.held_revision = None;
+            }
         }
         self.current = reply.key;
         Ok(())
@@ -209,7 +241,10 @@ frame.src = {page};
             let [left, top, ..] = layout.viewport;
             self.origin.set((left, top));
             if self.browser.set_bounds(layout.bounds()).is_err()
-                || self.browser.evaluate(&layout.place_frame()).is_err()
+                || self
+                    .browser
+                    .evaluate(&format!("window.placeCanvas(...{})", layout.placement()))
+                    .is_err()
             {
                 self.hide();
                 return;
@@ -218,6 +253,44 @@ frame.src = {page};
         }
         if !self.visible {
             self.visible = self.browser.set_visible(true).is_ok();
+        }
+    }
+
+    fn pick(&self, request: u64, position: Point<Pixels>) -> bool {
+        if !self.visible || !self.ready.get() {
+            return false;
+        }
+        let Some((x, y)) = self.layout.and_then(|layout| layout.local_point(position)) else {
+            return false;
+        };
+        self.browser
+            .evaluate(&format!("window.pickCanvas({request},{x},{y})"))
+            .is_ok()
+    }
+
+    fn draw_overlay(&mut self, mut overlay: Overlay, revision: u64, committing: bool) {
+        if !overlay.draft.is_empty() {
+            self.held_revision = Some(revision);
+        } else if let Some(old) = self.overlay.as_ref()
+            && self
+                .held_revision
+                .is_some_and(|held| self.current.revision == held)
+            && (committing || revision != self.current.revision)
+        {
+            // Keep the last drawn geometry until the authoritative CSS/HTML is installed.
+            overlay.draft.clone_from(&old.draft);
+            overlay.selection = old.selection;
+        } else {
+            self.held_revision = None;
+        }
+        if self.overlay.as_ref() != Some(&overlay)
+            && let Ok(serialized) = serde_json::to_string(&overlay)
+            && self
+                .browser
+                .evaluate(&format!("window.overlayCanvas({serialized})"))
+                .is_ok()
+        {
+            self.overlay = Some(overlay);
         }
     }
 
@@ -279,6 +352,20 @@ fn serve(
         .unwrap()
 }
 
+#[derive(serde::Deserialize)]
+struct HitReply {
+    token: String,
+    request: u64,
+    ids: Vec<String>,
+}
+
+struct Pick {
+    request: u64,
+    started: Instant,
+    event: PlatformInput,
+    artboard: (Uuid, Uuid),
+}
+
 #[derive(Default)]
 pub(super) struct CanvasState {
     pane: Option<CanvasPane>,
@@ -287,9 +374,45 @@ pub(super) struct CanvasState {
     reply: Option<DocumentReply>,
     wake: Rc<Cell<bool>>,
     input: Rc<RefCell<Vec<PlatformInput>>>,
+    queued: VecDeque<PlatformInput>,
+    pick: Option<Pick>,
+    request: u64,
 }
 
 impl CanvasState {
+    pub(super) fn visible_bounds(&self) -> Option<[i32; 4]> {
+        self.pane
+            .as_ref()
+            .filter(|pane| pane.visible)?
+            .layout
+            .map(|layout| layout.viewport)
+    }
+
+    pub(super) fn can_preview(&self, drag: &Drag) -> bool {
+        if drag.item.is_some()
+            || drag.flow.is_some()
+            || drag.modifiers.alt
+            || drag.origins.is_empty()
+            || !drag.references.is_empty()
+        {
+            return false;
+        }
+        let Some(pane) = self.pane.as_ref().filter(|pane| pane.visible) else {
+            return false;
+        };
+        let position = point(
+            drag.start.x + px(drag.dx as f32),
+            drag.start.y + px(drag.dy as f32),
+        );
+        pane.layout
+            .and_then(|layout| layout.local_point(position))
+            .is_some()
+            && drag
+                .origins
+                .iter()
+                .all(|hit| pane.artboard == Some((hit.page, hit.size)))
+    }
+
     pub(super) fn hide(&mut self) {
         if let Some(pane) = &mut self.pane {
             pane.hide();
@@ -302,19 +425,164 @@ impl AppView {
         if self.canvas_web.wake.replace(false) {
             cx.notify();
         }
-        let events = std::mem::take(&mut *self.canvas_web.input.borrow_mut());
-        for event in events {
-            match event {
-                PlatformInput::MouseDown(e) if e.button == MouseButton::Right => {
-                    self.context_click(&e, window, cx);
-                }
-                PlatformInput::MouseDown(e) => self.down(&e, window, cx),
-                PlatformInput::MouseUp(e) => self.up(&e, window, cx),
-                PlatformInput::MouseMove(e) => self.movement(&e, window, cx),
-                PlatformInput::ScrollWheel(e) => self.scroll_canvas(&e, window, cx),
-                _ => {}
+        self.canvas_web
+            .queued
+            .extend(std::mem::take(&mut *self.canvas_web.input.borrow_mut()));
+        if let Some(pick) = self.canvas_web.pick.take() {
+            let reply = self.canvas_web.pane.as_ref().and_then(|pane| {
+                pane.hits
+                    .borrow_mut()
+                    .take()
+                    .filter(|reply| reply.request == pick.request)
+            });
+            if reply.is_none() && pick.started.elapsed() < Duration::from_millis(40) {
+                self.canvas_web.pick = Some(pick);
+                return;
             }
+            let target = reply.map(|reply| {
+                let (page, size) = pick.artboard;
+                reply
+                    .ids
+                    .iter()
+                    .filter_map(|id| Uuid::parse_str(id.strip_prefix("d-").unwrap_or(id)).ok())
+                    .find_map(|id| {
+                        self.hits
+                            .iter()
+                            .any(|hit| {
+                                hit.page == page
+                                    && hit.size == size
+                                    && hit.element.id == id
+                                    && hit.editable
+                            })
+                            .then_some((page, id, size))
+                    })
+            });
+            self.canvas_input(pick.event, target, window, cx);
         }
+        while let Some(mut event) = self.canvas_web.queued.pop_front() {
+            // Keep the latest motion before a button transition. The release retains its own
+            // position, even when the browser drops an intermediate frame.
+            while matches!(event, PlatformInput::MouseMove(_))
+                && matches!(
+                    self.canvas_web.queued.front(),
+                    Some(PlatformInput::MouseMove(_))
+                )
+            {
+                event = self.canvas_web.queued.pop_front().unwrap();
+            }
+            if self.guide_input(&event, window, cx) {
+                continue;
+            }
+            let position = match &event {
+                PlatformInput::MouseDown(e) if e.button == MouseButton::Left => Some(e.position),
+                PlatformInput::MouseUp(e)
+                    if e.button == MouseButton::Left && self.drag.is_some() =>
+                {
+                    Some(e.position)
+                }
+                PlatformInput::MouseMove(e) if self.drag.is_none() => Some(e.position),
+                _ => None,
+            };
+            if let Some(position) = position
+                && let Some(pane) = &self.canvas_web.pane
+                && let Some(artboard) = pane.artboard
+            {
+                self.canvas_web.request += 1;
+                let request = self.canvas_web.request;
+                if pane.pick(request, position) {
+                    self.canvas_web.pick = Some(Pick {
+                        request,
+                        artboard,
+                        started: Instant::now(),
+                        event,
+                    });
+                    break;
+                }
+            }
+            self.canvas_input(event, None, window, cx);
+        }
+    }
+
+    fn canvas_input(
+        &mut self,
+        event: PlatformInput,
+        browser_hit: Option<Option<(Uuid, Uuid, Uuid)>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            PlatformInput::MouseDown(e) if e.button == MouseButton::Right => {
+                self.context_click(&e, window, cx);
+            }
+            PlatformInput::MouseDown(e) => self.down_at(&e, browser_hit, window, cx),
+            PlatformInput::MouseUp(e) => self.up(&e, window, cx),
+            PlatformInput::MouseMove(e) => {
+                self.movement(&e, window, cx);
+                if let Some(hit) = browser_hit
+                    && self.hovered_layer != hit
+                {
+                    self.hovered_layer = hit;
+                    cx.notify();
+                }
+            }
+            PlatformInput::ScrollWheel(e) => self.scroll_canvas(&e, window, cx),
+            _ => {}
+        }
+    }
+
+    pub(super) fn guide_input(
+        &mut self,
+        event: &PlatformInput,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let (position, release, press) = match event {
+            PlatformInput::MouseDown(e) if e.button == MouseButton::Left => {
+                (e.position, false, true)
+            }
+            PlatformInput::MouseMove(e) => (e.position, false, false),
+            PlatformInput::MouseUp(e) if e.button == MouseButton::Left => (e.position, true, false),
+            _ => return false,
+        };
+        let layout = self
+            .canvas_web
+            .pane
+            .as_ref()
+            .filter(|pane| pane.visible)
+            .and_then(|pane| pane.layout);
+        let [x, y, zoom] = self.camera;
+        let world = [
+            (f64::from(position.x) - x) / zoom,
+            (f64::from(position.y) - y) / zoom,
+        ];
+        if self.canvas_guides.active() {
+            let outside = layout
+                .and_then(|layout| layout.local_point(position))
+                .is_none();
+            let on_ruler = layout
+                .and_then(|layout| layout.ruler_at(position))
+                .is_some();
+            self.canvas_guides
+                .update(world, release, outside || on_ruler);
+        } else if !press
+            || self.drag.is_some()
+            || self.hold_pan
+            || self.hold_zoom
+            || self.tool != "select"
+            || !self.canvas_guides.grab(
+                self.session.project().id,
+                world,
+                layout.and_then(|layout| layout.ruler_at(position)),
+                3. / zoom,
+            )
+        {
+            return false;
+        }
+        if press {
+            window.focus(&self.focus);
+        }
+        cx.notify();
+        true
     }
 
     pub(super) fn sync_canvas_pane(
@@ -405,8 +673,7 @@ impl AppView {
             || self.request_draft.is_some()
             || self.width_preview.is_some()
             || self.play.is_some()
-            || self.drag.is_some()
-            || self.selected.is_some()
+            || self.layer_field.is_some()
             || !self.selected_items.is_empty();
 
         let viewport = window.viewport_size();
@@ -434,6 +701,12 @@ impl AppView {
             self.canvas_web.hide();
             return None;
         };
+        let overlay = self.web_overlay((key.page, size_id), layout.viewport, artwork, cx);
+        let committing = self.pending.iter().any(|p| p.command == "edit_project")
+            || self
+                .native_queue
+                .iter()
+                .any(|(name, _, _)| name == "edit_project");
         let web = &mut self.canvas_web;
         if web.reply.as_ref().is_some_and(|reply| reply.key != key) {
             web.reply = None;
@@ -452,6 +725,8 @@ impl AppView {
                     return None;
                 }
                 pane.show(layout);
+                pane.artboard = Some((key.page, size_id));
+                pane.draw_overlay(overlay, key.revision, committing);
                 // The tile is still needed through a cutout, or in the uncovered part of
                 // the artwork under the floating tool strip.
                 if pane.visible
@@ -518,7 +793,7 @@ mod tests {
 
     #[test]
     #[ignore = "requires an isolated Xvfb display"]
-    fn webkit_renders_and_patches_the_same_canvas_document() {
+    fn webkit_hits_and_patches_the_same_canvas_document() {
         use super::{CanvasPane, DocumentKey, DocumentReply};
         use gpui::{
             AppContext as _, Application, Bounds, Context, Render, Timer, Window, WindowBounds,
@@ -567,7 +842,7 @@ mod tests {
                         key: DocumentKey { revision, ..key },
                         path: "index.html".into(),
                         document: CanvasDocument {
-                            html: format!(r#"<!doctype html><link rel="stylesheet" href="index.css"><script src="behaviours.js" defer></script><body><main id="{id}">Canvas</main></body>"#),
+                            html: format!(r#"<!doctype html><link rel="stylesheet" href="index.css"><script src="behaviours.js" defer></script><body><main id="{id}" data-d="{}"><span data-desegnos-id="{}">Canvas</span></main></body>"#, key.page, key.project),
                             css: css.into(),
                             js: "document.body.classList.add('ready')".into(),
                             assets: BTreeMap::new(),
@@ -587,6 +862,7 @@ mod tests {
                     cx.spawn(async move |cx| {
                         let deadline = Instant::now() + Duration::from_secs(8);
                         let mut phase = 0;
+                        let mut picking = false;
                         while Instant::now() < deadline {
                             crate::platform::pump_browser();
                             if pane.ready.get() {
@@ -596,7 +872,14 @@ mod tests {
                                     let sample = root.pixbuf(x + 150, y + 150, 1, 1)
                                         .map(|pixel| pixel.read_pixel_bytes());
                                     match (phase, sample.as_ref().map(|bytes| &bytes.as_ref()[..3])) {
-                                        (0, Some([18,110,34])) => {
+                                        (0, Some([18,110,34])) if !picking => {
+                                            picking = pane.pick(1, point(px(76.), px(56.)));
+                                        }
+                                        (0, Some([18,110,34]))
+                                            if pane.hits.borrow().as_ref().is_some_and(|result| {
+                                                result.request == 1 && result.ids.first() == Some(&key.project.to_string())
+                                            }) =>
+                                        {
                                             pane.patch(fixture(1, "body.ready { background: rgb(23,42,117) }", "initial")).unwrap();
                                             phase = 1;
                                         }
