@@ -268,7 +268,14 @@ canvas{{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}}
 
     fn show(&mut self, layout: Layout) {
         if !self.visible {
-            // Allocate after mapping: X11 can leave a newly shown WebView unpainted.
+            // Position and place before mapping so X11 never flashes at the old pre-pan bounds,
+            // then allocate again after mapping so X11 paints the newly shown WebView.
+            let [left, top, ..] = layout.viewport;
+            self.origin.set((left, top, layout.scale));
+            let _ = self.browser.set_bounds(layout.bounds());
+            let _ = self
+                .browser
+                .evaluate(&format!("window.placeCanvas(...{})", layout.placement()));
             if self.browser.set_visible(true).is_err() {
                 return;
             }

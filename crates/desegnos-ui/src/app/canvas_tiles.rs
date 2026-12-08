@@ -520,6 +520,9 @@ impl AppView {
                 ));
             }
             if covered_by_web {
+                if let Some(tile) = self.tiles.get(&overview_key) {
+                    result.push((tile.image.clone(), r));
+                }
                 continue;
             }
             let mut found_all = true;
