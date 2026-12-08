@@ -139,6 +139,7 @@ pub(super) struct CanvasPane {
     current: DocumentKey,
     files: Arc<RwLock<CanvasDocument>>,
     ready: Rc<Cell<bool>>,
+    mapped: bool,
     visible: bool,
     layout: Option<Layout>,
     origin: Rc<Cell<(i32, i32, f64)>>,
@@ -224,6 +225,7 @@ canvas{{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}}
             current: key,
             files,
             ready,
+            mapped: false,
             visible: false,
             layout: None,
             origin,
@@ -267,9 +269,7 @@ canvas{{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}}
     }
 
     fn show(&mut self, layout: Layout) {
-        if !self.visible {
-            // Position and place before mapping so X11 never flashes at the old pre-pan bounds,
-            // then allocate again after mapping so X11 paints the newly shown WebView.
+        if !self.mapped {
             let [left, top, ..] = layout.viewport;
             self.origin.set((left, top, layout.scale));
             let _ = self.browser.set_bounds(layout.bounds());
@@ -279,6 +279,10 @@ canvas{{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}}
             if self.browser.set_visible(true).is_err() {
                 return;
             }
+            self.mapped = true;
+            self.visible = true;
+            self.layout = None;
+        } else if !self.visible {
             self.visible = true;
             self.layout = None;
         }
@@ -337,8 +341,17 @@ canvas{{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}}
     }
 
     pub(super) fn hide(&mut self) {
-        if self.visible && self.browser.set_visible(false).is_ok() {
-            self.visible = false;
+        if self.visible {
+            // Park offscreen instead of unmapping so XWayland/Hyprland does not
+            // tear down and recreate the child surface with a transparent flicker.
+            let offscreen = wry::Rect {
+                position: wry::dpi::LogicalPosition::new(-10_000, -10_000).into(),
+                size: wry::dpi::LogicalSize::new(1, 1).into(),
+            };
+            if self.browser.set_bounds(offscreen).is_ok() {
+                self.visible = false;
+                self.layout = None;
+            }
         }
     }
 }
