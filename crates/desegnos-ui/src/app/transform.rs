@@ -40,6 +40,7 @@ pub(super) fn aligned(
     bounds: Rect,
     delta: (f64, f64),
     targets: &[Rect],
+    guide_lines: &[(usize, f64)],
     tolerance: f64,
     locked: (bool, bool),
 ) -> ((f64, f64), [Option<f64>; 2]) {
@@ -61,20 +62,29 @@ pub(super) fn aligned(
         ];
         let mut closest = tolerance;
         let mut correction = 0.;
-        for target in targets {
-            let (start, length) = if axis == 0 {
-                (target.x, target.width)
-            } else {
-                (target.y, target.height)
-            };
-            for coordinate in [start, start + length / 2., start + length] {
-                for moving in moving {
-                    let difference = coordinate - moving;
-                    if difference.abs() < closest {
-                        closest = difference.abs();
-                        correction = difference;
-                        guides[axis] = Some(coordinate);
-                    }
+        let magnetic = targets
+            .iter()
+            .flat_map(|target| {
+                let (start, length) = if axis == 0 {
+                    (target.x, target.width)
+                } else {
+                    (target.y, target.height)
+                };
+                [start, start + length / 2., start + length]
+            })
+            .chain(
+                guide_lines
+                    .iter()
+                    .filter(|(guide_axis, _)| *guide_axis == axis)
+                    .map(|&(_, position)| position),
+            );
+        for coordinate in magnetic {
+            for moving in moving {
+                let difference = coordinate - moving;
+                if difference.abs() < closest {
+                    closest = difference.abs();
+                    correction = difference;
+                    guides[axis] = Some(coordinate);
                 }
             }
         }
@@ -137,15 +147,9 @@ pub(super) fn distributed(rects: &[Rect], horizontal: bool) -> Vec<(usize, Rect)
     for index in &order[1..order.len() - 1] {
         let rect = rects[*index];
         let target = if horizontal {
-            Rect {
-                x: cursor,
-                ..rect
-            }
+            Rect { x: cursor, ..rect }
         } else {
-            Rect {
-                y: cursor,
-                ..rect
-            }
+            Rect { y: cursor, ..rect }
         };
         if horizontal {
             cursor += rect.width + gap;
@@ -376,15 +380,36 @@ mod tests {
             width: 40.,
             height: 40.,
         };
-        let (delta, guides) = aligned(bounds, (87., 102.), &[target], 6., (false, false));
+        let (delta, guides) = aligned(bounds, (87., 102.), &[target], &[], 6., (false, false));
         assert_eq!(delta, (90., 100.));
         assert_eq!(guides, [Some(200.), Some(200.)]);
-        let (delta, guides) = aligned(bounds, (87., 102.), &[target], 6., (false, true));
+        let (delta, guides) = aligned(bounds, (87., 102.), &[target], &[], 6., (false, true));
         assert_eq!(delta, (90., 102.));
         assert_eq!(guides, [Some(200.), None]);
         assert_eq!(
-            aligned(bounds, (70., 80.), &[target], 6., (false, false)),
+            aligned(bounds, (70., 80.), &[target], &[], 6., (false, false)),
             ((70., 80.), [None, None])
+        );
+    }
+
+    #[test]
+    fn a_resize_edge_snaps_to_a_ruler_guide_only_on_its_moving_axis() {
+        let handle = Rect {
+            x: 20.,
+            y: 60.,
+            width: 0.,
+            height: 0.,
+        };
+        assert_eq!(
+            aligned(
+                handle,
+                (17., 9.),
+                &[],
+                &[(0, 41.), (1, 70.)],
+                5.,
+                (false, true)
+            ),
+            ((21., 9.), [Some(41.), None]),
         );
     }
 
@@ -433,7 +458,10 @@ mod tests {
                 height: 10.,
             },
         ];
-        assert_eq!(distributed(&rects, true), vec![(1, Rect { x: 50., ..rects[1] })]);
+        assert_eq!(
+            distributed(&rects, true),
+            vec![(1, Rect { x: 50., ..rects[1] })]
+        );
         assert_eq!(distributed(&rects[..2], true), vec![]);
     }
 
@@ -547,9 +575,7 @@ mod tests {
         );
         assert_eq!(patch.rect, Some(narrower));
         assert!(
-            resized_layer(&hit(authored), wider, true)
-                .style
-                .is_none(),
+            resized_layer(&hit(authored), wider, true).style.is_none(),
             "a wider authored text keeps the width it has"
         );
         // A pure move keeps the text hugging, and a box keeps the sizing it had.

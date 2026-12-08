@@ -84,6 +84,8 @@ struct Drag {
     toggle: Option<(Uuid, Uuid, Uuid)>,
     toggle_item: Option<CanvasItem>,
     resize: Option<(i8, i8)>,
+    flow: Option<canvas_edit::FlowDrag>,
+    browser: bool,
     marquee: bool,
     pan: bool,
     zoom: bool,
@@ -253,6 +255,8 @@ pub struct AppView {
     web: Option<browser::BrowserView>,
     #[cfg(target_os = "linux")]
     canvas_web: canvas_pane::CanvasState,
+    #[cfg(target_os = "linux")]
+    canvas_guides: canvas_overlay::Guides,
     import_web: Option<browser::BrowserView>,
     import_html: Option<String>,
     messages: Rc<RefCell<Vec<Value>>>,
@@ -433,6 +437,8 @@ impl AppView {
             web: None,
             #[cfg(target_os = "linux")]
             canvas_web: Default::default(),
+            #[cfg(target_os = "linux")]
+            canvas_guides: Default::default(),
             import_web: None,
             import_html: None,
             messages: Rc::default(),
@@ -1645,11 +1651,16 @@ impl Render for AppView {
                     .h(px((rect.height * z) as f32)),
             );
         }
+        let owning_boundary = self.drag.as_ref()
+            .filter(|drag| drag.browser && !drag.pan && !drag.marquee && drag.item.is_none()
+                && drag.resize.is_none() && drag.dx.abs() + drag.dy.abs() > 2.)
+            .and_then(|drag| self.drag_target(drag))
+            .map(|(page, size)| (page, size.id));
         // Each page boundary's outline paints over its content tiles; below them a cached tile
         // hid the edge, so a page smaller than one tile looked borderless.
         for p in &self.canvas_project().pages {
             for size in &p.sizes {
-                let selected = self.boundary == Some((p.id, size.id));
+                let selected = owning_boundary.or(self.boundary) == Some((p.id, size.id));
                 let (left, top) = (
                     (x - LEFT + size.x * z) as f32,
                     (y - TOP + size.y * z) as f32,
@@ -2089,6 +2100,8 @@ mod canvas_items;
 mod canvas_document;
 #[cfg(target_os = "linux")]
 mod canvas_pane;
+#[cfg(target_os = "linux")]
+mod canvas_overlay;
 mod canvas_tiles;
 mod chrome;
 mod clipboard;
