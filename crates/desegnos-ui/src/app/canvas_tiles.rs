@@ -480,9 +480,7 @@ impl AppView {
             .filter(|(epoch, _)| self.tile_raster.epoch.load(Ordering::SeqCst) == *epoch)
             .map(|(_, key)| key);
         for surface in &self.surfaces {
-            if web_artwork == Some((surface.page, surface.size)) {
-                continue;
-            }
+            let covered_by_web = web_artwork == Some((surface.page, surface.size));
             if self.presenting()
                 && self
                     .play
@@ -520,6 +518,9 @@ impl AppView {
                         height: r.height,
                     },
                 ));
+            }
+            if covered_by_web {
+                continue;
             }
             let mut found_all = true;
             let start = result.len();
