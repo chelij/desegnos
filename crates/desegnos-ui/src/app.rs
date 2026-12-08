@@ -383,6 +383,8 @@ struct Drag {
     toggle: Option<(Uuid, Uuid, Uuid)>,
     toggle_item: Option<CanvasItem>,
     resize: Option<(i8, i8)>,
+    flow: Option<canvas_edit::FlowDrag>,
+    browser: bool,
     marquee: bool,
     pan: bool,
     zoom: bool,
@@ -619,6 +621,10 @@ pub struct AppView {
     first_page_focus: FocusHandle,
     start_focus: BTreeMap<String, FocusHandle>,
     web: Option<browser::BrowserView>,
+    #[cfg(target_os = "linux")]
+    canvas_web: canvas_pane::CanvasState,
+    #[cfg(target_os = "linux")]
+    canvas_guides: canvas_overlay::Guides,
     import_web: Option<browser::BrowserView>,
     import_html: Option<String>,
     messages: Rc<RefCell<Vec<Value>>>,
@@ -790,6 +796,10 @@ impl AppView {
             first_page_focus: cx.focus_handle().tab_stop(true),
             start_focus: BTreeMap::new(),
             web: None,
+            #[cfg(target_os = "linux")]
+            canvas_web: Default::default(),
+            #[cfg(target_os = "linux")]
+            canvas_guides: Default::default(),
             import_web: None,
             import_html: None,
             messages: Rc::default(),
@@ -905,6 +915,10 @@ impl AppView {
                         return false;
                     }
                     app.web = None;
+                    #[cfg(target_os = "linux")]
+                    {
+                        app.canvas_web = Default::default();
+                    }
                     app.import_web = None;
                     crate::platform::sync_browser();
                     true
@@ -912,7 +926,7 @@ impl AppView {
                 .unwrap_or(true)
         });
         let wake = app.wake.clone();
-        cx.spawn(async move |entity, cx| {
+        cx.spawn_in(window, async move |entity, cx| {
             loop {
                 let delay = entity
                     .update(cx, |app, _| {
@@ -936,7 +950,9 @@ impl AppView {
                 wake.wait(Timer::after(delay)).await;
                 crate::platform::pump_browser();
                 if entity
-                    .update(cx, |app, cx| {
+                    .update_in(cx, |app, _window, cx| {
+                        #[cfg(target_os = "linux")]
+                        app.handle_canvas_browser(_window, cx);
                         let rows = app.messages.borrow_mut().drain(..).collect::<Vec<_>>();
                         for row in rows {
                             app.browser_message(row, cx);
@@ -2016,6 +2032,25 @@ impl AppView {
             _ => CursorStyle::Arrow,
         }
     }
+
+    fn scroll_canvas(&mut self, e: &ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let d = e.delta.pixel_delta(px(20.));
+        if e.modifiers.control {
+            let before = self.camera[2];
+            let after = (before * (f64::from(d.y) * 0.002).exp()).clamp(0.001, 4.);
+            let x = f64::from(e.position.x);
+            let y = f64::from(e.position.y);
+            view::zoom_anchor(self.camera, &mut self.camera, x, y, after);
+            if after != before {
+                self.zoom_detail_deadline = Some(Instant::now() + Duration::from_millis(45));
+            }
+        } else {
+            self.camera[0] += f64::from(d.x);
+            self.camera[1] += f64::from(d.y);
+            self.zoom_detail_deadline = None;
+        }
+        cx.notify();
+    }
 }
 impl AppView {
     fn arm_zoom_detail_refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2104,6 +2139,8 @@ impl Render for AppView {
         }
         self.scale_canvas_pictures(cx);
         if self.presenting() {
+            #[cfg(target_os = "linux")]
+            self.canvas_web.hide();
             return self.render_presentation(window, cx).into_any_element();
         }
         self.open_preview(window, cx);
@@ -2112,6 +2149,8 @@ impl Render for AppView {
         let height = f64::from(window.viewport_size().height);
         if self.home {
             self.last_window_size = Some((width, height));
+            #[cfg(target_os = "linux")]
+            self.canvas_web.hide();
             return self.render_home(window, cx).into_any_element();
         }
         if let Some((old_w, old_h)) = self.last_window_size
@@ -2190,25 +2229,7 @@ impl Render for AppView {
             .on_mouse_up(MouseButton::Middle, cx.listener(Self::up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::up))
             .on_mouse_up_out(MouseButton::Middle, cx.listener(Self::up))
-            .on_scroll_wheel(cx.listener(|s, e: &ScrollWheelEvent, _, cx| {
-                let d = e.delta.pixel_delta(px(20.));
-                if e.modifiers.control {
-                    let before = s.camera[2];
-                    let after = (before * (f64::from(d.y) * 0.002).exp()).clamp(0.001, 4.);
-                    let x = f64::from(e.position.x);
-                    let y = f64::from(e.position.y);
-                    view::zoom_anchor(s.camera, &mut s.camera, x, y, after);
-                    if after != before {
-                        s.zoom_detail_deadline =
-                            Some(Instant::now() + Duration::from_millis(45));
-                    }
-                } else {
-                    s.camera[0] += f64::from(d.x);
-                    s.camera[1] += f64::from(d.y);
-                    s.zoom_detail_deadline = None;
-                }
-                cx.notify();
-            }));
+            .on_scroll_wheel(cx.listener(Self::scroll_canvas));
         canvas = canvas.child(self.render_grid());
         if self.tool == "select"
             && !self.hold_pan
@@ -2339,7 +2360,11 @@ impl Render for AppView {
                     );
             }
         }
-        let mut tiles = self.visible_tiles(width, height, window, cx);
+        #[cfg(target_os = "linux")]
+        let web_artwork = self.sync_canvas_pane(window, cx);
+        #[cfg(not(target_os = "linux"))]
+        let web_artwork = None;
+        let mut tiles = self.visible_tiles(width, height, window, cx, web_artwork);
         if let Some(sprite) = &self.drag_sprite
             && let Some(img) = &sprite.image
         {
@@ -2837,6 +2862,12 @@ mod boundary_layout;
 mod browser;
 mod canvas_edit;
 mod canvas_items;
+#[cfg(target_os = "linux")]
+mod canvas_document;
+#[cfg(target_os = "linux")]
+mod canvas_pane;
+#[cfg(target_os = "linux")]
+mod canvas_overlay;
 mod canvas_tiles;
 mod chrome;
 mod clipboard;

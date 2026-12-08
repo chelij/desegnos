@@ -412,6 +412,7 @@ impl AppView {
         height: f64,
         window: &mut Window,
         cx: &mut Context<Self>,
+        web_artwork: Option<(Uuid, Uuid)>,
     ) -> Vec<(Arc<RenderImage>, Rect)> {
         self.visible_tiles_in(
             Rect {
@@ -422,6 +423,7 @@ impl AppView {
             },
             window,
             cx,
+            web_artwork,
         )
     }
     pub(super) fn visible_tiles_in(
@@ -429,6 +431,7 @@ impl AppView {
         viewport: Rect,
         window: &mut Window,
         cx: &mut Context<Self>,
+        web_artwork: Option<(Uuid, Uuid)>,
     ) -> Vec<(Arc<RenderImage>, Rect)> {
         let [x, y, zoom] = self.camera;
         let level = zoom.log2().ceil() as i32;
@@ -477,6 +480,9 @@ impl AppView {
             .filter(|(epoch, _)| self.tile_raster.epoch.load(Ordering::SeqCst) == *epoch)
             .map(|(_, key)| key);
         for surface in &self.surfaces {
+            if web_artwork == Some((surface.page, surface.size)) {
+                continue;
+            }
             if self.presenting()
                 && self
                     .play

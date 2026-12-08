@@ -92,6 +92,8 @@ impl AppView {
             toggle: None,
             toggle_item: None,
             resize: None,
+            flow: None,
+            browser: false,
             marquee: false,
             pan: false,
             zoom: false,

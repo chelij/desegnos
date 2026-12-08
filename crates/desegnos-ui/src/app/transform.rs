@@ -211,15 +211,9 @@ pub(super) fn distributed(rects: &[Rect], horizontal: bool) -> Vec<(usize, Rect)
     for index in &order[1..order.len() - 1] {
         let rect = rects[*index];
         let target = if horizontal {
-            Rect {
-                x: cursor,
-                ..rect
-            }
+            Rect { x: cursor, ..rect }
         } else {
-            Rect {
-                y: cursor,
-                ..rect
-            }
+            Rect { y: cursor, ..rect }
         };
         if horizontal {
             cursor += rect.width + gap;
@@ -497,6 +491,20 @@ mod tests {
     }
 
     #[test]
+    fn a_resize_edge_snaps_to_a_ruler_guide_only_on_its_moving_axis() {
+        let handle = Rect {
+            x: 20.,
+            y: 60.,
+            width: 0.,
+            height: 0.,
+        };
+        assert_eq!(
+            aligned(handle, (17., 9.), &[41.], &[70.], 5., (false, true)),
+            ((21., 9.), [Some(41.), None]),
+        );
+    }
+
+    #[test]
     fn alignment_edges_place_every_rectangle_inside_the_same_box() {
         let bounds = Rect {
             x: 10.,
@@ -541,7 +549,10 @@ mod tests {
                 height: 10.,
             },
         ];
-        assert_eq!(distributed(&rects, true), vec![(1, Rect { x: 50., ..rects[1] })]);
+        assert_eq!(
+            distributed(&rects, true),
+            vec![(1, Rect { x: 50., ..rects[1] })]
+        );
         assert_eq!(distributed(&rects[..2], true), vec![]);
     }
 
@@ -707,9 +718,7 @@ mod tests {
         );
         assert_eq!(patch.rect, Some(narrower));
         assert!(
-            resized_layer(&hit(authored), wider, true)
-                .style
-                .is_none(),
+            resized_layer(&hit(authored), wider, true).style.is_none(),
             "a wider authored text keeps the width it has"
         );
         assert!(
