@@ -347,8 +347,10 @@ impl BrowserView {
         use wry::WebViewExtUnix;
         sync_gtk_color_scheme(dark);
         let webview = self.web().webview();
+        webview.set_app_paintable(false);
         if let Some(window) = webview.toplevel().and_downcast::<gtk::Window>() {
             window.set_app_paintable(false);
+            window.set_opacity(1.0);
         }
     }
 
@@ -455,10 +457,8 @@ impl BrowserView {
             } else {
                 return Propagation::Proceed;
             };
-            let handled = matches!(translated, PlatformInput::ScrollWheel(_))
-                || matches!(&translated, PlatformInput::MouseDown(e) if e.button == MouseButton::Right);
             input.borrow_mut().push(translated);
-            if handled { Propagation::Stop } else { Propagation::Proceed }
+            Propagation::Stop
         });
     }
 }

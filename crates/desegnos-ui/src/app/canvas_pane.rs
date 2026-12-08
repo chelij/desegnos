@@ -431,13 +431,17 @@ impl CanvasState {
         let Some(pane) = self.pane.as_ref().filter(|pane| pane.visible) else {
             return false;
         };
-        let position = point(
-            drag.start.x + px(drag.dx as f32),
-            drag.start.y + px(drag.dy as f32),
-        );
-        pane.layout
-            .and_then(|layout| layout.local_point(position))
-            .is_some()
+        let inside_or_resize = drag.resize.is_some()
+            || pane
+                .layout
+                .and_then(|layout| {
+                    layout.local_point(point(
+                        drag.start.x + px(drag.dx as f32),
+                        drag.start.y + px(drag.dy as f32),
+                    ))
+                })
+                .is_some();
+        inside_or_resize
             && drag
                 .origins
                 .iter()
@@ -624,7 +628,12 @@ impl AppView {
         if !browser::supports_embedded(window) {
             return None;
         }
-        let project = self.canvas_project();
+        let use_preview = self.display_project.is_some() && self.drag_sprite.is_none();
+        let project = if use_preview {
+            self.canvas_project()
+        } else {
+            self.session.project()
+        };
         let target = self
             .boundary
             .or_else(|| self.selected.map(|(page, _, size)| (page, size)));
@@ -644,7 +653,7 @@ impl AppView {
             project: project.id,
             page: page.id,
             revision: project.revision,
-            preview: if self.display_project.is_some() {
+            preview: if use_preview {
                 self.preview_generation
             } else {
                 0
@@ -721,7 +730,6 @@ impl AppView {
             || self.guide_drag.is_some()
             || !self.polygon_points.is_empty()
             || !matches!(self.tool, "select" | "pan")
-            || self.zoom_detail_deadline.is_some()
             || self.drag.as_ref().is_some_and(|d| {
                 d.pan || d.zoom || matches!(d.item, Some(DragItem::Draw(_)))
             })

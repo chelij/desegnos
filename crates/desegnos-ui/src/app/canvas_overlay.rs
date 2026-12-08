@@ -138,19 +138,7 @@ impl AppView {
             self.selection()
                 .iter()
                 .filter(|hit| belongs(hit) && hit.editable)
-                .map(|hit| {
-                    if self.display_project.is_none()
-                        && let Some(patch) = draft.iter().find(|patch| patch.id == hit.element.id)
-                    {
-                        return Rect {
-                            x: hit.rect.x + patch.dx,
-                            y: hit.rect.y + patch.dy,
-                            width: patch.width.unwrap_or(hit.rect.width),
-                            height: patch.height.unwrap_or(hit.rect.height),
-                        };
-                    }
-                    hit.rect
-                }),
+                .map(|hit| hit.rect),
         )
         .map(local);
         let snap = moving.map_or([None, None], |d| {
