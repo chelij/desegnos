@@ -185,6 +185,7 @@ impl GeometryDelta {
                 output,
                 sizes,
                 background,
+                appearance,
                 elements,
                 code,
             } = old;
@@ -195,6 +196,7 @@ impl GeometryDelta {
                 || output != &new.output
                 || sizes != &new.sizes
                 || background != &new.background
+                || appearance != &new.appearance
                 || code != &new.code
                 || elements.len() != new.elements.len()
             {

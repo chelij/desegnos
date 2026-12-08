@@ -966,6 +966,32 @@ impl AppView {
                     })),
             );
         }
+        let appearance_now = match page.appearance {
+            Some(desegnos_core::Appearance::Light) => "light",
+            Some(desegnos_core::Appearance::Dark) => "dark",
+            None => "auto",
+        };
+        let mode_choice = self.field_choice(
+            &format!("boundary-appearance-{page_id}"),
+            "Mode",
+            Some(appearance_now),
+            &[("auto", "Auto"), ("light", "Light"), ("dark", "Dark")],
+            move |s, value, cx| {
+                let appearance = match value {
+                    "light" => Some(desegnos_core::Appearance::Light),
+                    "dark" => Some(desegnos_core::Appearance::Dark),
+                    _ => None,
+                };
+                s.execute(
+                    Command::SetPageAppearance {
+                        page_id,
+                        appearance,
+                    },
+                    cx,
+                );
+            },
+            cx,
+        );
         body = body.child(self.property_section(
             "boundary-background",
             "Background",
@@ -975,7 +1001,8 @@ impl AppView {
                 .flex_col()
                 .gap(px(crate::theme::PROPS_ROW))
                 .child(colour)
-                .child(swatches),
+                .child(swatches)
+                .child(mode_choice),
             cx,
         ));
 

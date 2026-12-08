@@ -427,36 +427,32 @@ impl AppView {
                     ),
                 );
             }
-            let mut checks = div()
-                .w_full()
-                .flex()
-                .flex_col()
-                .gap(px(crate::theme::SPACE_3))
-                .child(self.field_check(
-                    "property-dot-grid",
-                    "Show grid",
-                    show_grid,
-                    move |s, cx| s.execute(Command::SetGrid { enabled: !show_grid }, cx),
-                    cx,
-                ));
-            checks = checks.child(self.field_check(
-                "property-snap",
-                "Snap",
-                snap,
-                move |s, cx| {
-                    let mut settings = s.session.project().grid_settings.clone();
-                    settings.snap = !snap;
-                    s.execute(Command::SetGridSettings { settings }, cx);
-                },
+            let _ = (show_grid, snap);
+            let brief_body = self.project_panel(
+                div()
+                    .id("props-project-brief-body")
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(crate::theme::PROPS_ROW)),
+                window,
                 cx,
-            ));
-            checks = checks.child(
-                div().w_full().flex().child(
-                    crate::ui::dock_action("property-snap-settings", "Snap settings…", cx)
-                        .on_click(cx.listener(|s, _, _, cx| s.show_panel("grid", cx))),
-                ),
             );
-            return body.child(checks);
+            let brief_section = self.property_section(
+                "props-project-brief",
+                "Brief",
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(crate::theme::PROPS_ROW))
+                    .child(self.brief_tabs(cx))
+                    .child(brief_body),
+                cx,
+            );
+            return body
+                .child(self.styles_section(window, cx))
+                .child(brief_section);
         }
         self.element_properties(body, hits, window, cx)
     }
@@ -1247,6 +1243,55 @@ impl AppView {
                 cx,
             ));
         }
+        let lock_ratio = self
+            .cache
+            .get("property-lock-ratio")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let t = crate::theme::tokens(cx);
+        let lock_button = div()
+            .id("property-lock-ratio")
+            .flex_none()
+            .w(px(crate::theme::CONTROL_SM))
+            .h(px(crate::theme::CONTROL_SM))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(crate::theme::RADIUS_SM))
+            .border_1()
+            .border_color(if lock_ratio { t.accent } else { t.border })
+            .bg(if lock_ratio {
+                t.selected
+            } else {
+                t.surface_raised
+            })
+            .cursor_pointer()
+            .tooltip(crate::ui::tip(if lock_ratio {
+                "Unlock aspect ratio"
+            } else {
+                "Lock aspect ratio"
+            }))
+            .hover(move |s| s.bg(t.surface_muted))
+            .child(icon(
+                if lock_ratio { "lock" } else { "unlock" },
+                12.,
+                if lock_ratio { t.accent_ink } else { t.muted },
+            ))
+            .on_click(cx.listener(|s, _, _, cx| {
+                let locked = s
+                    .cache
+                    .get("property-lock-ratio")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                s.cache.insert("property-lock-ratio".into(), json!(!locked));
+                cx.notify();
+            }));
+        let mut size_rows = div()
+            .flex_1()
+            .min_w(px(0.))
+            .flex()
+            .flex_col()
+            .gap(px(crate::theme::PROPS_ROW));
         for (width, prefix) in [(true, "W"), (false, "H")] {
             let value = shared(hits, |element| {
                 if width {
@@ -1283,11 +1328,27 @@ impl AppView {
                         else {
                             return;
                         };
+                        let locked = s
+                            .cache
+                            .get("property-lock-ratio")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
                         s.patch_targets(&targets, true, cx, move |hit| {
                             let mut rect = hit.element.rect;
+                            let max_side = f64::from(limits::MAX_VIEWPORT_SIDE);
                             if width {
+                                if locked && rect.width > 0. && rect.height > 0. {
+                                    rect.height = (value * (rect.height / rect.width))
+                                        .round()
+                                        .clamp(1., max_side);
+                                }
                                 rect.width = value;
                             } else {
+                                if locked && rect.height > 0. && rect.width > 0. {
+                                    rect.width = (value * (rect.width / rect.height))
+                                        .round()
+                                        .clamp(1., max_side);
+                                }
                                 rect.height = value;
                             }
                             ElementPatch {
@@ -1331,10 +1392,30 @@ impl AppView {
                 ));
             }
             if single.is_some() {
-                body = body.child(cell);
+                size_rows = size_rows.child(cell);
             } else {
                 grid = grid.child(cell);
             }
+        }
+        if single.is_some() {
+            body = body.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(crate::theme::SPACE_1))
+                    .child(size_rows)
+                    .child(lock_button),
+            );
+        } else {
+            body = body.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .child(lock_button),
+            );
         }
         let rotation_field = self.field_number(
             "property-rotation",

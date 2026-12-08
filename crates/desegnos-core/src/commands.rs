@@ -68,6 +68,10 @@ pub enum Command {
         page_id: Uuid,
         output: OutputType,
     },
+    SetPageAppearance {
+        page_id: Uuid,
+        appearance: Option<crate::Appearance>,
+    },
     SetPageCode {
         page_id: Uuid,
         code: crate::PageCode,
@@ -588,6 +592,7 @@ impl Command {
             Self::InsertCodeElement { .. } => "Added element",
             Self::SetCodeLayoutMode { .. } => "Changed layout mode",
             Self::SetPageOutput { .. } => "Changed a boundary's output",
+            Self::SetPageAppearance { .. } => "Changed a page's mode",
             Self::AdaptSize { .. } => "Adapted layout",
             Self::UpdatePageSize { .. } => "Changed a size",
             Self::CreateBoundary { .. } | Self::AddCanvasPage { .. } => "Added a boundary",
@@ -754,6 +759,12 @@ impl Project {
             Command::SetPageOutput { page_id, output } => {
                 next.page_mut(page_id)?.output = output;
             }
+            Command::SetPageAppearance {
+                page_id,
+                appearance,
+            } => {
+                next.page_mut(page_id)?.appearance = appearance;
+            }
             Command::AdaptSize { page_id, size_id } => {
                 let styles = next.styles.clone();
                 crate::adapt::adapt_with_styles(next.page_mut(page_id)?, size_id, &styles)?;
@@ -838,6 +849,7 @@ impl Project {
                     output: OutputType::default(),
                     sizes: vec![size],
                     background: crate::limits::DEFAULT_PAGE_BACKGROUND.into(),
+                    appearance: None,
                     elements: vec![].into(),
                     code: None,
                 });

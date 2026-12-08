@@ -644,6 +644,12 @@ impl AppView {
             },
         };
         let page_bg = page.background.clone();
+        let page_dark = page
+            .appearance
+            .map(|a| a == desegnos_core::Appearance::Dark)
+            .unwrap_or_else(|| {
+                gpui_component::Theme::global(cx).mode == gpui_component::ThemeMode::Dark
+            });
         let size_id = size.id;
         let [x, y, zoom] = self.camera;
         let artwork = Rect {
@@ -772,6 +778,7 @@ impl AppView {
         }
         if let Some(pane) = &mut web.pane {
             if pane.ready.get() {
+                browser::sync_gtk_color_scheme(page_dark);
                 if let Some(reply) = web.reply.take()
                     && pane.patch(reply).is_err()
                 {
@@ -792,12 +799,11 @@ impl AppView {
                 }
             }
         } else if let Some(reply) = web.reply.take() {
-            let dark = gpui_component::Theme::global(cx).mode == gpui_component::ThemeMode::Dark;
             web.pane = CanvasPane::open(
                 reply,
                 layout,
                 Some(page_bg.as_str()),
-                dark,
+                page_dark,
                 window,
                 web.wake.clone(),
                 web.input.clone(),

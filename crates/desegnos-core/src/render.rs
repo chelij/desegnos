@@ -175,7 +175,7 @@ pub fn reference_canvas_snapshot(project:&Project,item_id:uuid::Uuid)->Result<Ca
     if let Some(size)=size{crate::elements::apply_size_overrides(&mut elements,*size);}
     crate::elements::resolve_shared_styles(project,&mut elements);
     elements[0].rect=Rect{x:0.,y:0.,width:item.rect.width,height:item.rect.height};
-    let page=Page{id:item.id,name:String::new(),path:"/".into(),included:false,output:crate::OutputType::Image,sizes:vec![],background:"transparent".into(),elements:vec![].into(),code:None};
+    let page=Page{id:item.id,name:String::new(),path:"/".into(),included:false,output:crate::OutputType::Image,sizes:vec![],background:"transparent".into(),appearance:None,elements:vec![].into(),code:None};
     Ok(canvas(project,&page,item.rect.width,item.rect.height,&elements))
 }
 
