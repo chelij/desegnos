@@ -634,11 +634,14 @@ impl AppView {
             .w_full()
             .when(busy, |field| field.opacity(0.4).cursor_default())
             .on_scroll_wheel(cx.listener(move |s, e: &ScrollWheelEvent, window, cx| {
-                cx.stop_propagation();
+                if busy || !scroll_state.read(cx).focus_handle(cx).is_focused(window) {
+                    return;
+                }
                 let dy = f64::from(e.delta.pixel_delta(px(16.)).y);
                 if dy.abs() < 0.01 {
                     return;
                 }
+                cx.stop_propagation();
                 let dir = if dy > 0.0 { 1.0 } else { -1.0 };
                 let step = if e.modifiers.shift { 10.0 } else { 1.0 };
                 let current = number(&scroll_state.read(cx).value()).unwrap_or(0.0);

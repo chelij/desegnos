@@ -1154,47 +1154,7 @@ impl AppView {
             self.layers_selection = focus;
             self.layers_reveal = focus;
         }
-        if !self.fields.contains("layers-search") {
-            let input = self
-                .fields
-                .state("layers-search", "", FieldMode::SingleClearing, window, cx);
-            cx.subscribe_in(&input, window, |_, _, event, _, cx| {
-                if matches!(event, InputEvent::Change) {
-                    cx.notify();
-                }
-            })
-            .detach();
-        }
-        let search = self
-            .fields
-            .state("layers-search", "", FieldMode::SingleClearing, window, cx);
-        if !self.cache.contains_key("layers-search-placeholder") {
-            search.update(cx, |input, cx| {
-                input.set_placeholder("Search layers", window, cx)
-            });
-            self.cache
-                .insert("layers-search-placeholder".into(), json!(true));
-        }
         let query = self.fields.value("layers-search", cx).trim().to_lowercase();
-        let (prefix, _, _, _) = project_kind(self.session.project());
-        let controls = div()
-            .flex()
-            .flex_col()
-            .gap(px(crate::theme::SPACE_2))
-            .pb(px(crate::theme::SPACE_2))
-            .child(crate::ui::field_input(&search, cx))
-            .child(
-                div().flex().child(
-                    crate::ui::labeled_icon(
-                        "layers-add-boundary",
-                        "plus",
-                        format!("Add {}", prefix.to_lowercase()),
-                        false,
-                        cx,
-                    )
-                    .on_click(cx.listener(|s, _, _, cx| s.add_boundary(None, cx))),
-                ),
-            );
         let mut tree = div()
             .id("layers-tree")
             .flex_1()
@@ -1204,7 +1164,6 @@ impl AppView {
             .flex()
             .flex_col()
             .gap(px(1.));
-        tree = tree.child(self.styles_section(window, cx));
         tree = tree.child(self.views_section(window, cx));
         tree = tree.child(
             self.boundary_sections(&query, window, cx)
@@ -1224,9 +1183,126 @@ impl AppView {
             .px(px(crate::theme::SPACE_5))
             .pt(px(crate::theme::SPACE_5))
             .pb(px(crate::theme::SPACE_5))
-            .child(controls)
             .child(tree)
+            .child(self.layers_toolbar(window, cx))
     }
+
+    fn layers_toolbar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let t = crate::theme::tokens(cx);
+        let panel = self.cache.get("layers-toolbar-panel").and_then(Value::as_str);
+        let adding = panel == Some("new");
+        let searching = panel == Some("search");
+        let button = |id, label| {
+            crate::ui::dock_action(id, label, cx)
+                .flex_grow()
+                .px(px(2.))
+                .text_size(px(crate::theme::TEXT_XS))
+        };
+        let new = button("layers-new", "New")
+            .when(adding, |button| button.border_color(t.accent))
+            .on_click(cx.listener(|s, _, window, cx| s.toggle_layers_toolbar("new", window, cx)));
+        let delete = button("layers-delete", "Delete");
+        let delete = if self.menu_action_enabled("delete") || self.boundary.is_some() {
+            delete.on_click(cx.listener(|s, _, _, cx| s.delete_selection(cx)))
+        } else {
+            crate::ui::disabled(delete)
+        };
+        let duplicate = button("layers-duplicate", "Duplicate");
+        let duplicate = if self.menu_action_enabled("duplicate") {
+            duplicate.on_click(cx.listener(|s, _, window, cx| s.paste(true, window, cx)))
+        } else {
+            crate::ui::disabled(duplicate)
+        };
+        let search = button("layers-search-toggle", "Search")
+            .when(searching, |button| button.border_color(t.accent))
+            .on_click(cx.listener(|s, _, window, cx| {
+                s.toggle_layers_toolbar("search", window, cx);
+            }));
+
+        let mut footer = div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap(px(crate::theme::SPACE_2))
+            .pt(px(crate::theme::SPACE_2))
+            .border_t_1()
+            .border_color(t.border_soft);
+        if searching {
+            let input = self
+                .fields
+                .state("layers-search", "", FieldMode::SingleClearing, window, cx);
+            footer = footer.child(crate::ui::field_input(&input, cx));
+        }
+        if adding {
+            let (prefix, _, _, _) = project_kind(self.session.project());
+            footer = footer.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(crate::theme::SPACE_2))
+                    .child(
+                        crate::ui::dock_link_action(
+                            "layers-add-boundary",
+                            format!("Add {}", prefix.to_lowercase()),
+                            cx,
+                        )
+                        .on_click(cx.listener(|s, _, window, cx| {
+                            s.cache.remove("layers-toolbar-panel");
+                            s.add_boundary(Some(window), cx);
+                        })),
+                    )
+                    .child(
+                        crate::ui::dock_link_action("layers-add-layer", "Insert layer…", cx)
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                s.cache.remove("layers-toolbar-panel");
+                                s.show_panel("insert", cx);
+                            })),
+                    ),
+            );
+        }
+        footer.child(
+            div()
+                .flex()
+                .gap(px(2.))
+                .child(new)
+                .child(delete)
+                .child(duplicate)
+                .child(search),
+        )
+    }
+
+    fn toggle_layers_toolbar(
+        &mut self,
+        panel: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let old = self.cache.remove("layers-toolbar-panel");
+        if old.as_ref().and_then(Value::as_str) == Some("search") {
+            self.fields.reset("layers-search");
+            window.focus(&self.layers_focus);
+        }
+        if old.as_ref().and_then(Value::as_str) != Some(panel) {
+            self.cache.insert("layers-toolbar-panel".into(), json!(panel));
+            if panel == "search" {
+                let state = self
+                    .fields
+                    .state("layers-search", "", FieldMode::SingleClearing, window, cx);
+                state.update(cx, |input, cx| {
+                    input.set_placeholder("Search layers", window, cx)
+                });
+                cx.subscribe_in(&state, window, |_, _, event, _, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        cx.notify();
+                    }
+                })
+                .detach();
+                window.focus(&state.read(cx).focus_handle(cx));
+            }
+        }
+        cx.notify();
+    }
+
     fn reveal_target(&self) -> Option<LayerReveal> {
         if let Some((_, id, _)) = self.selected {
             Some(LayerReveal::Element(id))
@@ -1327,9 +1403,55 @@ impl AppView {
     }
 
     pub(super) fn styles_section(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        let open = self.section_open("styles");
+        const SECTION: &str = "props-project-styles";
+        if !self.property_section_open(SECTION) {
+            return self.property_section(SECTION, "Styles", div(), cx);
+        }
+
         let styles = self.session.project().styles.clone();
-        let mut body = div().flex().flex_col().gap_2().w_full();
+        let heading = |label, add| {
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(crate::theme::SPACE_2))
+                .child(crate::ui::section_label(label, cx))
+                .child(add)
+        };
+        let mut body = div().flex().flex_col().gap_2().w_full().child(heading(
+            "Colours",
+            crate::ui::dock_link_action("styles-add-colour", "Add colour", cx).on_click(
+                cx.listener(|s, _, _, cx| {
+                    let styles = &s.session.project().styles.colours;
+                    let style = ColourStyle {
+                        id: Uuid::new_v4(),
+                        name: format!("Colour {}", styles.len() + 1),
+                        value: desegnos_core::ElementTextStyle::default().color,
+                    };
+                    s.execute(Command::AddColourStyle { style }, cx);
+                }),
+            ),
+        ));
+        let text_heading = heading(
+            "Text styles",
+            crate::ui::dock_link_action("styles-add-text", "Add text style", cx).on_click(
+                cx.listener(|s, _, _, cx| {
+                    let styles = &s.session.project().styles.text;
+                    let defaults = desegnos_core::ElementTextStyle::default();
+                    let style = desegnos_core::TextStyle {
+                        id: Uuid::new_v4(),
+                        name: format!("Text {}", styles.len() + 1),
+                        font_family: defaults.font_family,
+                        size: defaults.size,
+                        weight: defaults.weight,
+                        line_height: defaults.line_height,
+                        letter_spacing: defaults.letter_spacing,
+                        italic: defaults.italic,
+                    };
+                    s.execute(Command::AddTextStyle { style }, cx);
+                }),
+            ),
+        );
         for style in styles.colours {
             let id = style.id;
             let name = style.name.clone();
@@ -1384,6 +1506,7 @@ impl AppView {
                 );
             body = body.child(row);
         }
+        body = body.child(text_heading);
         for style in styles.text {
             let id = style.id;
             let name = style.name.clone();
@@ -1515,19 +1638,9 @@ impl AppView {
                 body = body.child(details);
             }
         }
-        let mut section = div()
-            .flex()
-            .flex_col()
-            .gap(px(1.))
-            .w_full()
-            .border_t_1()
-            .border_color(crate::theme::tokens(cx).border_soft);
-        section = section.child(self.layer_section_header("styles", "Styles", None, cx));
-        if open {
-            section = section.child(body);
-        }
-        section
+        self.property_section(SECTION, "Styles", body, cx)
     }
+
     fn jump_to_view(&mut self, id: Uuid) {
         if let Some(view) = self
             .session
