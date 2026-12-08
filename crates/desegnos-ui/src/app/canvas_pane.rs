@@ -153,6 +153,7 @@ impl CanvasPane {
         reply: DocumentReply,
         layout: Layout,
         reply_bg: Option<&str>,
+        dark: bool,
         window: &Window,
         wake: Rc<Cell<bool>>,
         input: Rc<RefCell<Vec<PlatformInput>>>,
@@ -215,7 +216,7 @@ canvas{{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}}
                 }
             });
         let browser = browser::BrowserView::build_embedded(window, builder)?;
-        browser.ensure_opaque_backing();
+        browser.ensure_opaque_backing(dark);
         let origin = Rc::new(Cell::new((0, 0, layout.scale)));
         browser.connect_canvas_input(origin.clone(), input);
         Ok(Self {
@@ -791,10 +792,12 @@ impl AppView {
                 }
             }
         } else if let Some(reply) = web.reply.take() {
+            let dark = gpui_component::Theme::global(cx).mode == gpui_component::ThemeMode::Dark;
             web.pane = CanvasPane::open(
                 reply,
                 layout,
                 Some(page_bg.as_str()),
+                dark,
                 window,
                 web.wake.clone(),
                 web.input.clone(),
@@ -938,6 +941,7 @@ mod tests {
                         fixture(0, "body.ready { background: rgb(18,110,34) }", "initial"),
                         layout,
                         Some("#ffffff"),
+                        false,
                         window, Rc::new(Cell::new(false)), Rc::new(RefCell::new(Vec::new())),
                     ).unwrap();
                     let handle = window.window_handle();

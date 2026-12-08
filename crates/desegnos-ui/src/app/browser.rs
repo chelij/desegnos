@@ -303,6 +303,14 @@ impl BrowserHost {
 }
 
 #[cfg(target_os = "linux")]
+pub(super) fn sync_gtk_color_scheme(dark: bool) {
+    use gtk::prelude::GtkSettingsExt;
+    if let Some(settings) = gtk::Settings::default() {
+        settings.set_gtk_application_prefer_dark_theme(dark);
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn gdk_wayland() -> bool {
     gtk::gdk::Display::default()
         .is_some_and(|display| gtk::glib::ObjectExt::type_(&display).name() == "GdkWaylandDisplay")
@@ -334,9 +342,10 @@ impl BrowserView {
         self.web().webview().scale_factor().max(1)
     }
 
-    pub(super) fn ensure_opaque_backing(&self) {
+    pub(super) fn ensure_opaque_backing(&self, dark: bool) {
         use gtk::prelude::CastNone;
         use wry::WebViewExtUnix;
+        sync_gtk_color_scheme(dark);
         let webview = self.web().webview();
         if let Some(window) = webview.toplevel().and_downcast::<gtk::Window>() {
             window.set_app_paintable(false);

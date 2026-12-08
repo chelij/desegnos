@@ -2102,6 +2102,8 @@ impl Render for AppView {
         if gpui_component::Theme::global(cx).mode != mode {
             gpui_component::Theme::change(mode, Some(window), cx);
             crate::theme::apply_fonts(cx);
+            #[cfg(target_os = "linux")]
+            browser::sync_gtk_color_scheme(mode == gpui_component::ThemeMode::Dark);
         }
         self.dock_layout.dock_width = self.dock_layout.dock_width.clamp(
             200.,
