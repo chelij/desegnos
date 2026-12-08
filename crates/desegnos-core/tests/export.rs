@@ -1500,3 +1500,39 @@ fn export_does_not_invent_required_enum_or_boolean_values() {
         assert!(parse_export_reply(&plan, &reply.to_string()).is_err());
     }
 }
+
+#[test]
+fn browser_image_artifact_keeps_authored_css_out_of_legacy_svg() {
+    let mut project = project();
+    let page = &mut project.pages[0];
+    page.output = OutputType::Image;
+    page.code = Some(desegnos_core::PageCode {
+        html: "<main>Authored card</main>".into(),
+        css: "main { display: grid; }".into(),
+        js: "document.body.classList.add('card');".into(),
+    });
+    let id = page.id;
+    let plan = plan_export(&project, &[id], Uuid::new_v4()).unwrap();
+    let png = plan.pages[0].file.clone();
+    let svg = plan.pages[0].companion_file.as_ref().unwrap();
+    let rendered = BTreeMap::from([(png.clone(), b"fixture browser PNG".to_vec())]);
+    let bundle =
+        desegnos_core::direct_export_bundle_with_rendered(&project, &plan, rendered).unwrap();
+    assert_eq!(bundle.files[&png], b"fixture browser PNG");
+    assert!(!bundle.files.contains_key(svg));
+
+    let document = desegnos_core::CanvasDocument::for_page(&project, id).unwrap();
+    assert!(document.html.contains("Authored card"));
+    assert!(document.css.contains("display: grid"));
+    let script = desegnos_core::CanvasDocument::page_script(id);
+    assert!(document.html.contains(&script));
+    assert_eq!(
+        document.file("index.html", &script),
+        Some(b"document.body.classList.add('card');".as_slice()),
+    );
+
+    let unrelated = BTreeMap::from([("unplanned.png".to_owned(), Vec::new())]);
+    assert!(
+        desegnos_core::direct_export_bundle_with_rendered(&project, &plan, unrelated).is_err()
+    );
+}

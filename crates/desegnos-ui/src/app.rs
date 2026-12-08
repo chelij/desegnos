@@ -2870,8 +2870,6 @@ mod browser;
 mod canvas_edit;
 mod canvas_items;
 #[cfg(target_os = "linux")]
-mod canvas_document;
-#[cfg(target_os = "linux")]
 mod canvas_pane;
 #[cfg(target_os = "linux")]
 mod canvas_overlay;

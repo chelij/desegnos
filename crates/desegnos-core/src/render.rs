@@ -127,8 +127,11 @@ impl<'a> RenderPage<'a> {
 #[cfg(test)]
 pub fn boundary_svg(project: &Project, page: &Page, size_id: uuid::Uuid) -> Result<String> {
     let render = RenderPage::new(project, page, size_id)?;
-    let scene = build_scene(project, &render, false);
-    Ok(scene_svg(&scene))
+    Ok(boundary_svg_for_render(project, &render))
+}
+
+pub(crate) fn boundary_svg_for_render(project: &Project, render: &RenderPage<'_>) -> String {
+    scene_svg(&build_scene(project, render, false))
 }
 
 pub struct CanvasSnapshot {
