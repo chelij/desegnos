@@ -1,4 +1,3 @@
-//! Pointer endpoints, clash states and export fingerprints.
 use desegnos_core::{
     Appearance, Command, Element, ElementKind, ExportRecord, ExportedPage, ExportedPointer,
     Pointer, PointerSource, PointerState, PointerTarget, Project, Rect, ReferenceItem,
@@ -242,7 +241,6 @@ fn pointers_from_one_source_with_different_comments_clash() {
         3
     );
 
-    // Resolving the clash merges the comment and drops the other pointer.
     let resolved = apply(
         &project,
         Command::ResolvePointerClash {

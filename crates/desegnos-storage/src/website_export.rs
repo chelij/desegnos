@@ -1,4 +1,3 @@
-//! Bounded, staged website output. Destination names are always host-generated.
 use desegnos_core::{Error, Result, WebsiteExport, digest};
 use std::{
     collections::BTreeMap,
@@ -19,7 +18,6 @@ pub struct WrittenWebsiteExport {
     directory_identity: (u64, u64),
 }
 impl WrittenWebsiteExport {
-    /// Re-check the actual output before granting native folder-opening authority.
     pub fn verify(&self) -> Result<()> {
         let metadata = fs::symlink_metadata(&self.path).map_err(io)?;
         if !metadata.is_dir()
@@ -105,8 +103,6 @@ pub(crate) fn checked_path(root: &Path, relative: &str) -> Result<PathBuf> {
     }
     Ok(path)
 }
-/// Read one file back from an export folder, for pointer clash checks. The path must be a safe
-/// relative name that resolves to an ordinary file inside the folder.
 fn read_export_file(root: &Path, relative: &str) -> Result<Vec<u8>> {
     let path = checked_path(root, relative)?;
     let metadata = fs::symlink_metadata(&path).map_err(io)?;
@@ -120,9 +116,6 @@ fn read_export_file(root: &Path, relative: &str) -> Result<Vec<u8>> {
     crate::source_files::read_exact_bounded(&mut input, metadata.len(), MAX_BYTES)
 }
 
-/// Every HTML, CSS and JavaScript file of an export folder, up to two folders deep, keyed by
-/// relative path. A file that is unreadable, replaced or larger than `max_file_bytes` fails the
-/// whole read, so a pointer clash check never reports code as missing because it was skipped.
 pub fn read_export_folder(root: &Path, max_file_bytes: usize) -> Result<BTreeMap<String, Vec<u8>>> {
     let mut paths = Vec::new();
     collect_text_files(root, "", &mut paths, 0)?;
@@ -186,8 +179,6 @@ fn collect_text_files(
     Ok(())
 }
 
-/// Write an export into an existing private folder, used by preview exports. Every path is
-/// created fresh; an existing file or symbolic link is never replaced.
 pub fn write_export_into(root: &Path, export: &WebsiteExport) -> Result<()> {
     validate(export)?;
     let metadata = fs::symlink_metadata(root).map_err(io)?;
@@ -244,11 +235,11 @@ fn export_folder_name(name: &str) -> String {
     if clean.is_empty() { "desegnos" } else { clean }.to_owned()
 }
 
-/// Choose the first free readable name and rebuild destination-dependent files on a race.
 pub fn write_export_named(
     parent: &Path,
     name: &str,
-    mut build: impl FnMut(&Path) -> Result<WebsiteExport>,
+    mut export: WebsiteExport,
+    mut prepare: impl FnMut(&Path, &mut WebsiteExport) -> Result<()>,
 ) -> Result<WrittenWebsiteExport> {
     let parent = parent_directory(parent)?;
     let base = export_folder_name(name);
@@ -268,7 +259,7 @@ pub fn write_export_named(
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(io(error)),
         }
-        let export = build(&path)?;
+        prepare(&path, &mut export)?;
         match write_export_at(&parent, &name, &export) {
             Ok(None) => continue,
             Ok(Some(written)) => return Ok(written),
@@ -277,8 +268,6 @@ pub fn write_export_named(
     }
 }
 
-/// Write an export into a specific new folder name. The exporter derives the final folder before
-/// writing, so the manifest inside it can name its own destination.
 fn write_export_at(
     parent: &Path,
     name: &str,
@@ -357,6 +346,35 @@ fn write_at(
             return Err(io(error));
         }
     };
+    fn sync_batch(files: &[File]) -> Result<()> {
+        std::thread::scope(|scope| {
+            let mut workers = Vec::with_capacity(files.len());
+            let mut first_error = None;
+            for file in files {
+                match std::thread::Builder::new()
+                    .spawn_scoped(scope, move || file.sync_all().map_err(io))
+                {
+                    Ok(worker) => workers.push(worker),
+                    Err(_) => {
+                        let outcome = file.sync_all().map_err(io);
+                        first_error = first_error.or(outcome.err());
+                    }
+                }
+            }
+            for worker in workers {
+                let outcome = worker.join().unwrap_or_else(|_| {
+                    Err(Error(
+                        "The website export could not be written: file synchronization worker failed"
+                            .into(),
+                    ))
+                });
+                first_error = first_error.or(outcome.err());
+            }
+            first_error.map_or(Ok(()), Err)
+        })
+    }
+    const FLUSH_BATCH: usize = 4;
+    let mut pending = Vec::with_capacity(FLUSH_BATCH);
     let mut created_files = Vec::new();
     let mut directories = std::collections::BTreeSet::new();
     let mut published = false;
@@ -395,14 +413,29 @@ fn write_at(
             created_files.push(relative.clone());
             let mut file = File::from(descriptor);
             file.write_all(bytes).map_err(io)?;
-            file.sync_all().map_err(io)?;
+            pending.push(file);
+            if pending.len() == FLUSH_BATCH {
+                sync_batch(&pending)?;
+                pending.clear();
+            }
+        }
+        if !pending.is_empty() {
+            sync_batch(&pending)?;
+            pending.clear();
+        }
+        for path in directories.iter().rev() {
+            let directory = openat(
+                &stage,
+                path.as_str(),
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW,
+                Mode::empty(),
+            )
+            .map_err(io)?;
             File::from(directory).sync_all().map_err(io)?;
         }
         File::from(stage.try_clone().map_err(io)?)
             .sync_all()
             .map_err(io)?;
-        // Absolute identity is checked before publication, while every actual
-        // write and rename remains anchored to the held parent descriptor.
         let current = open(
             parent_path,
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW,
@@ -430,10 +463,9 @@ fn write_at(
             .map_err(|error| Error(format!("The complete website was written to {}, but its destination could not confirm durable storage: {error}", parent_path.join(name).display())))?;
         Ok(true)
     })();
+    pending.clear();
     let mut cleanup_errors = Vec::new();
     if !published {
-        // Cleanup uses descriptor-relative paths and never follows a replaced
-        // parent or a symbolic link. Only entries created in our private stage.
         for path in created_files.iter().rev() {
             if let Err(error) = unlinkat(&stage, path.as_str(), AtFlags::empty()) {
                 cleanup_errors.push(error.to_string());
@@ -459,8 +491,6 @@ fn write_at(
 
 #[cfg(not(unix))]
 fn write_at(parent: &Path, stage_name: &str, name: &str, export: &WebsiteExport) -> Result<bool> {
-    // Windows directory rename refuses an existing destination. Fresh private
-    // staging paths and create_new prevent replacement of any authored file.
     use std::fs::OpenOptions;
     let stage = parent.join(stage_name);
     fs::create_dir(&stage).map_err(io)?;
@@ -522,11 +552,11 @@ mod tests {
     fn website_export_writer_commits_exact_files_and_repeated_exports_keep_existing_data() {
         let root = directory();
         fs::write(root.join("keep.txt"), b"original").unwrap();
-        let first = write_export_named(&root, "My site", |_| Ok(website())).unwrap();
-        let second = write_export_named(&root, "My site", |_| Ok(website())).unwrap();
+        let first = write_export_named(&root, "My site", website(), |_, _| Ok(())).unwrap();
+        let second = write_export_named(&root, "My site", website(), |_, _| Ok(())).unwrap();
         assert_eq!(first.path, root.join("my-site"));
         assert_eq!(second.path, root.join("my-site-2"));
-        let third = write_export_named(&root, "My site", |_| Ok(website())).unwrap();
+        let third = write_export_named(&root, "My site", website(), |_, _| Ok(())).unwrap();
         assert_eq!(third.path, root.join("my-site-3"));
         assert_eq!(fs::read(root.join("keep.txt")).unwrap(), b"original");
         assert_eq!(first.page_count, 2);
@@ -545,31 +575,66 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
     #[test]
+    fn website_export_writes_many_files_with_one_directory_sync_and_exact_bytes() {
+        let root = directory();
+        let mut export = website();
+        for index in 0..128 {
+            export.files.insert(
+                format!("assets/{index:03}.bin"),
+                vec![index as u8, (index >> 8) as u8, index as u8],
+            );
+        }
+        let written = write_export_named(&root, "images", export.clone(), |_, _| Ok(())).unwrap();
+        assert_eq!(written.file_count, 131);
+        written.verify().unwrap();
+        for (name, bytes) in &export.files {
+            assert_eq!(fs::read(written.path.join(name)).unwrap(), *bytes, "{name}");
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn website_export_readable_name_retries_publication_race_and_uses_first_gap() {
         let root = directory();
         fs::create_dir(root.join("my-site-3")).unwrap();
         let mut attempts = 0;
-        let written = write_export_named(&root, "My site", |path| {
+        #[cfg(unix)]
+        let mut occupied = None;
+        let written = write_export_named(&root, "My site", website(), |path, export| {
             attempts += 1;
             if attempts == 1 {
                 fs::create_dir(path).unwrap();
+                #[cfg(unix)]
+                {
+                    occupied = Some(File::open(path).unwrap());
+                }
             }
-            let mut export = website();
             export.files.insert(
                 "destination.txt".into(),
                 path.to_string_lossy().as_bytes().to_vec(),
             );
-            Ok(export)
+            Ok(())
         })
         .unwrap();
         assert_eq!(attempts, 2);
+        assert_eq!(fs::read_dir(root.join("my-site")).unwrap().count(), 0);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let prior = occupied.unwrap().metadata().unwrap();
+            let current = fs::metadata(root.join("my-site")).unwrap();
+            assert_eq!((prior.dev(), prior.ino()), (current.dev(), current.ino()));
+        }
+        for (name, bytes) in website().files {
+            assert_eq!(fs::read(written.path.join(name)).unwrap(), bytes);
+        }
         assert_eq!(written.path, root.join("my-site-2"));
         assert_eq!(
             fs::read(written.path.join("destination.txt")).unwrap(),
             written.path.to_string_lossy().as_bytes()
         );
         fs::remove_dir_all(&written.path).unwrap();
-        let next = write_export_named(&root, "My site", |_| Ok(website())).unwrap();
+        let next = write_export_named(&root, "My site", website(), |_, _| Ok(())).unwrap();
         assert_eq!(next.path, root.join("my-site-2"));
         assert_eq!(export_folder_name("???"), "desegnos");
         fs::remove_dir_all(root).unwrap();
@@ -590,15 +655,15 @@ mod tests {
             let mut export = website();
             export.files.insert(path.into(), vec![0]);
             assert!(
-                write_export_named(&root, "bad", |_| Ok(export.clone())).is_err(),
+                write_export_named(&root, "bad", export.clone(), |_, _| Ok(())).is_err(),
                 "{path}"
             );
         }
         let mut export = website();
         export.files.insert("INDEX.HTML".into(), vec![0]);
-        assert!(write_export_named(&root, "bad", |_| Ok(export.clone())).is_err());
+        assert!(write_export_named(&root, "bad", export.clone(), |_, _| Ok(())).is_err());
         export.files.clear();
-        assert!(write_export_named(&root, "bad", |_| Ok(export.clone())).is_err());
+        assert!(write_export_named(&root, "bad", export.clone(), |_, _| Ok(())).is_err());
         assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
         fs::remove_dir_all(root).unwrap();
     }
@@ -607,14 +672,14 @@ mod tests {
         let root = directory();
         let mut export = website();
         export.files.insert("index.html/child".into(), vec![0]);
-        assert!(write_export_named(&root, "bad", |_| Ok(export.clone())).is_err());
+        assert!(write_export_named(&root, "bad", export.clone(), |_, _| Ok(())).is_err());
         assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
         fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn website_export_receipt_rejects_modified_or_replaced_files() {
         let root = directory();
-        let written = write_export_named(&root, "site", |_| Ok(website())).unwrap();
+        let written = write_export_named(&root, "site", website(), |_, _| Ok(())).unwrap();
         fs::write(written.path.join("index.html"), b"changed").unwrap();
         assert!(written.verify().is_err());
         fs::remove_dir_all(root).unwrap();
@@ -628,9 +693,9 @@ mod tests {
         fs::create_dir(&real).unwrap();
         let link = root.join("link");
         symlink(&real, &link).unwrap();
-        assert!(write_export_named(&link, "bad", |_| Ok(website())).is_err());
+        assert!(write_export_named(&link, "bad", website(), |_, _| Ok(())).is_err());
         assert_eq!(fs::read_dir(&real).unwrap().count(), 0);
-        let written = write_export_named(&real, "site", |_| Ok(website())).unwrap();
+        let written = write_export_named(&real, "site", website(), |_, _| Ok(())).unwrap();
         let index = written.path.join("index.html");
         fs::remove_file(&index).unwrap();
         symlink(root.join("private"), index).unwrap();

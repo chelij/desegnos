@@ -41,14 +41,12 @@ impl ChatgptState {
         Ok(*self.revocations.locked().get(&account).unwrap_or(&0))
     }
 
-    /// The account a job is bound to with its current sign-out epoch.
     pub fn binding(&self, account: Option<Uuid>) -> NativeResult<Option<(Uuid, u64)>> {
         account
             .map(|id| self.epoch(id).map(|epoch| (id, epoch)))
             .transpose()
     }
 
-    /// Run a step only while the bound account has not been signed out since `binding`.
     pub fn with_binding<T>(
         &self,
         binding: Option<(Uuid, u64)>,
@@ -74,7 +72,6 @@ impl ChatgptState {
     }
 }
 
-#[tauri::command]
 pub async fn set_ai_authentication(
     state: SettingsState<'_>,
     chatgpt: State<'_, ChatgptState>,
@@ -88,7 +85,6 @@ pub async fn set_ai_authentication(
         .await
 }
 
-#[tauri::command]
 pub async fn begin_chatgpt_sign_in(
     state: SettingsState<'_>,
     chatgpt: State<'_, ChatgptState>,
@@ -117,7 +113,6 @@ pub async fn begin_chatgpt_sign_in(
         .await
 }
 
-#[tauri::command]
 pub async fn cancel_chatgpt_sign_in(
     state: SettingsState<'_>,
     chatgpt: State<'_, ChatgptState>,
@@ -130,7 +125,6 @@ pub async fn cancel_chatgpt_sign_in(
         .await
 }
 
-#[tauri::command]
 pub async fn select_chatgpt_account(
     state: SettingsState<'_>,
     chatgpt: State<'_, ChatgptState>,
@@ -156,7 +150,6 @@ pub async fn select_chatgpt_account(
         .await
 }
 
-#[tauri::command]
 pub async fn retry_chatgpt_secure_storage(
     state: SettingsState<'_>,
     chatgpt: State<'_, ChatgptState>,
@@ -174,7 +167,6 @@ pub async fn retry_chatgpt_secure_storage(
         .await
 }
 
-#[tauri::command]
 pub async fn sign_out_chatgpt(
     generation: State<'_, Mutex<crate::generation::GenerationService>>,
     identity: State<'_, Mutex<crate::identity::IdentityService>>,
@@ -225,19 +217,15 @@ async fn sign_out_after_cancellation<T>(
             "Late output is blocked, but a local cancellation receipt needs attention: {reason}"
         )
     });
-    let result = sign_out.await;
-    match result {
-        Ok(value) => Ok((value, warning)),
-        Err(reason) => Err(match warning {
-            Some(warning) => {
-                format!("{reason} Local cancellation also needs attention: {warning}")
-            }
-            None => reason,
-        }),
+    match (sign_out.await, warning) {
+        (Ok(value), warning) => Ok((value, warning)),
+        (Err(reason), Some(warning)) => {
+            Err(format!("{reason} Local cancellation also needs attention: {warning}"))
+        }
+        (Err(reason), None) => Err(reason),
     }
 }
 
-#[tauri::command]
 pub fn open_chatgpt_usage() -> Result<(), crate::native_error::NativeFailure> {
     crate::testing::open_usage(USAGE_URL)
         .map_err(|_| {
@@ -246,8 +234,6 @@ pub fn open_chatgpt_usage() -> Result<(), crate::native_error::NativeFailure> {
         .map_err(crate::native_error::NativeErrorKind::AiSettings.failure())
 }
 
-/// Sign-out stops running work in every service. All services are attempted; the first
-/// failure to record a cancellation is returned afterwards.
 fn cancel_account(
     generation: &Mutex<GenerationService>,
     identity: &Mutex<IdentityService>,

@@ -1,7 +1,3 @@
-//! The one step that turns "this job uses the selected AI connection" into a ready `Access`:
-//! the ChatGPT account or API key, the model it will use, and the same input check the paid
-//! send performs. Generation, export and identity analysis all go through it, so they cannot
-//! drift apart on repair checks, sign-out epochs or model validation.
 use crate::{
     ai_settings::{AiSettingsStore, api_model_for_key, provider_key},
     chatgpt::ChatgptState,
@@ -17,7 +13,6 @@ use serde_json::Value;
 use std::sync::Mutex;
 use uuid::Uuid;
 
-/// Which AI connection a job uses, and the ChatGPT account it is bound to.
 #[derive(Clone)]
 pub struct Connection {
     pub provider: ProviderId,
@@ -26,15 +21,12 @@ pub struct Connection {
     pub account_id: Option<Uuid>,
 }
 
-/// A connection ready to send: credentials resolved and the model confirmed. Credentials
-/// never enter an IPC view, project, source snapshot, or persisted record.
 pub struct Access {
     pub provider: ProviderId,
     pub authentication: AuthenticationMethod,
     pub settings: ProviderSettings,
     pub client: ProviderClient,
     pub key: ApiKey,
-    /// The ChatGPT account and its sign-out epoch when the access was resolved.
     pub account: Option<(Uuid, u64)>,
     account_model: Option<ChatgptModel>,
     api_model: Option<ModelInfo>,
@@ -70,7 +62,6 @@ impl From<ProviderError> for AccessFailure {
 }
 
 impl AccessFailure {
-    /// The failure as a provider error, for a job that records one.
     pub fn into_provider_error(self) -> ProviderError {
         self.provider_error.map(|error| *error).unwrap_or_else(|| {
             ProviderError::new(
@@ -81,8 +72,6 @@ impl AccessFailure {
     }
 }
 
-/// The ChatGPT account a new job binds to, or none when it does not use ChatGPT. `action`
-/// completes "before ...".
 pub async fn bound_account(
     chatgpt: &ChatgptState,
     authentication: AuthenticationMethod,
@@ -95,7 +84,6 @@ pub async fn bound_account(
     }
 }
 
-/// Best effort: a failed discovery stays visible in the account's model status.
 pub async fn refresh_chatgpt_models(
     chatgpt: &ChatgptState,
     settings: &Mutex<AiSettingsStore>,
@@ -137,7 +125,6 @@ fn check_account(account: &ChatgptAccount, action: &str) -> NativeResult<()> {
     Ok(())
 }
 
-/// Resolve the credentials and model for a job. Cancelling stops it with a cancelled error.
 pub async fn resolve(
     service: &Mutex<AiSettingsStore>,
     chatgpt: &ChatgptState,
@@ -209,15 +196,17 @@ async fn resolve_credentials(
             None,
         )
     };
-    let api_model = if *authentication == AuthenticationMethod::ApiKey {
-        Some(api_model_for_key(service, *provider, settings, &key, cancellation).await?)
+    let (api_model, settings) = if *authentication == AuthenticationMethod::ApiKey {
+        let (model, normalized) =
+            api_model_for_key(service, *provider, settings, &key, cancellation).await?;
+        (Some(model), normalized)
     } else {
-        None
+        (None, settings.clone())
     };
     Ok(Access {
         provider: *provider,
         authentication: *authentication,
-        settings: settings.clone(),
+        settings,
         client,
         key,
         account,
@@ -226,7 +215,6 @@ async fn resolve_credentials(
     })
 }
 
-/// The API key for a provider, read off the async runtime.
 pub async fn credential_key(
     service: &Mutex<AiSettingsStore>,
     provider: ProviderId,
@@ -247,7 +235,6 @@ pub async fn credential_key(
 }
 
 impl Access {
-    /// Reject an input the selected model cannot take.
     pub fn validate_input(&self, input_tokens: u64) -> desegnos_ai::Result<()> {
         if let Some(model) = &self.account_model {
             model.validate_input(input_tokens)?;
@@ -258,7 +245,6 @@ impl Access {
         Ok(())
     }
 
-    /// The cost estimate for a request, after checking it fits the model.
     pub fn check(
         &self,
         snapshot: &RequirementsSnapshot,
@@ -276,7 +262,6 @@ impl Access {
         self.account.map(|(id, _)| id)
     }
 
-    /// Run a step only while the account has not been signed out since this access was resolved.
     pub fn while_signed_in<T>(
         &self,
         chatgpt: &ChatgptState,

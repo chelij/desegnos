@@ -67,7 +67,6 @@ impl ChunkFailure {
     }
 }
 
-/// The next body chunk, ending early on cancellation, the overall deadline or `idle` of silence.
 pub(crate) async fn next_chunk(
     response: &mut (impl BodyResponse + Send),
     cancellation: &CancellationToken,
@@ -113,7 +112,6 @@ pub(crate) async fn bounded_body(
     }
 }
 
-/// What both provider stacks keep from a failed response before reading its body.
 pub(crate) struct ErrorHead {
     pub status: u16,
     pub request_id: Option<String>,

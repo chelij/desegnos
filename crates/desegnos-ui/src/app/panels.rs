@@ -1,14 +1,9 @@
 use super::*;
 use gpui_component::input::InputEvent;
-// `ToastRow` in React: a toast shows for 4 s, fades in over `--duration-base` and, once its time
-// is up, fades out before it is dropped (`toast-in` and `.leaving` in `src/notice.css`).
 const TOAST_LIFETIME: Duration = Duration::from_secs(4);
-// `--duration-base`, shared by `toast-in` and the banners' `notice-in`.
 const FADE_IN: Duration = Duration::from_millis(160);
 const TOAST_FADE_OUT: Duration = Duration::from_millis(200);
 
-/// `--ease-standard`, `cubic-bezier(0.2, 0, 0, 1)`: a sharp ease-out, which a cubic matches to
-/// within a percent over a fade this short.
 pub(super) fn ease_standard(delta: f32) -> f32 {
     1. - (1. - delta).powi(3)
 }
@@ -21,7 +16,6 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> Div {
         let mut root = root;
-        root = root.child(self.render_notices(cx));
         if self.pending_recovery.is_some() {
             root = root.child(self.recovery_banner(cx));
         }
@@ -31,20 +25,21 @@ impl AppView {
         if let Some(panel) = self.panel {
             root = root.child(self.render_panel(panel, window, cx));
         }
+        root = root.child(self.render_notices(cx));
         if self.palette_open {
             root = root.child(self.palette_overlay(window, cx));
         }
         if self.paste_choice.is_some() {
             root = root.child(self.render_paste_choice(window, cx));
         }
-        // The native picker's blocker sits under our own dialogs so the dialogs stay usable.
         if self.choosing_file() {
             root = root.child(
                 div()
                     .absolute()
                     .inset_0()
                     .bg(rgba(0x00000022))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()),
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation()),
             );
         }
         if let Some(modal) = self.modal.clone() {
@@ -64,8 +59,6 @@ impl AppView {
             match modal {
                 Modal::Save => {
                     title = "Save project".into();
-                    // React's untitled-save form prints the picked file, else the default project
-                    // location, else a prompt (`src/dock/properties.tsx`).
                     let location = self
                         .cache
                         .get("save-path")
@@ -113,13 +106,10 @@ impl AppView {
                                     cx,
                                 )),
                         );
-                    // React's untitled-save form keeps a failed pick or save in the dialog
-                    // (`src/dock/properties.tsx`), not in the shell's error notice.
                     if let Some(error) = self.cache.get("save-error").and_then(Value::as_str) {
                         body = body
                             .child(div().text_sm().text_color(t.muted).child(error.to_owned()));
                     }
-                    // React's submit reads "Saving…" while a save it started is in flight.
                     let saving = self
                         .pending
                         .iter()
@@ -133,6 +123,7 @@ impl AppView {
                 }
                 Modal::Quit => {
                     let updating = self.cache.contains_key("update-version");
+                    let resizing = self.cache.contains_key("restart-interface");
                     let installing = self.pending.iter().any(|p| p.command == "install_update");
                     if installing {
                         let progress = self
@@ -155,6 +146,8 @@ impl AppView {
                     } else {
                         let action = if updating {
                             "Install and restart Desegnos"
+                        } else if resizing {
+                            "Restart Desegnos"
                         } else {
                             "Close Desegnos"
                         };
@@ -165,6 +158,8 @@ impl AppView {
                                 "save-all-close",
                                 if updating {
                                     "Save all and install"
+                                } else if resizing {
+                                    "Save all and restart"
                                 } else {
                                     "Save all and close"
                                 },
@@ -179,6 +174,8 @@ impl AppView {
                                 "close-with-recovery",
                                 if updating {
                                     "Install and keep recovery"
+                                } else if resizing {
+                                    "Restart and keep recovery"
                                 } else {
                                     "Close and keep recovery"
                                 },
@@ -247,6 +244,13 @@ impl AppView {
                         "Continue",
                         move |s, _, cx| {
                             s.modal = None;
+                            if command == "search_web_reference"
+                                && (s.panel != Some("request")
+                                    || s.cache.get("web-reference-context") != args.get("context"))
+                            {
+                                cx.notify();
+                                return;
+                            }
                             s.invoke(&command, args.clone(), cx);
                         },
                         cx,
@@ -265,6 +269,7 @@ impl AppView {
                         s.cache.remove("quit-save-after-flush");
                         s.cache.remove("quit-after-flush");
                         s.cache.remove("update-version");
+                        s.cache.remove("restart-interface");
                         s.cache.remove("close-after-save");
                         s.cache.remove("playing-preview");
                         cx.notify();
@@ -307,13 +312,7 @@ impl AppView {
                 )
                 .child(actions);
             root = root.child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .bg(rgba(0x00000073))
-                    .flex()
-                    .items_center()
-                    .justify_center()
+                modal_scrim()
                     .capture_key_down(cx.listener(
                         |s, event: &KeyDownEvent, _, cx| {
                             if event.keystroke.key == "escape" {
@@ -322,6 +321,7 @@ impl AppView {
                                 s.cache.remove("quit-save-after-flush");
                                 s.cache.remove("quit-after-flush");
                                 s.cache.remove("update-version");
+                                s.cache.remove("restart-interface");
                                 s.cache.remove("playing-preview");
                                 cx.stop_propagation();
                                 cx.notify();
@@ -333,8 +333,6 @@ impl AppView {
         }
         root
     }
-    /// React's `confirmExit` message before closing or restarting
-    /// (`src/session/useWindowClose.ts`).
     fn quit_message(&self, action: &str) -> String {
         let generation = self.cache.get("generation").cloned().unwrap_or_default();
         let identity = self
@@ -396,6 +394,11 @@ impl AppView {
                 kind: NoticeActionKind::AiSettings,
                 disabled: false,
             }),
+            "generationReviewPending" => Some(NoticeAction {
+                label: "Open review".into(),
+                kind: NoticeActionKind::GenerationReview,
+                disabled: false,
+            }),
             "saveLocation" => Some(NoticeAction {
                 label: "Choose another location".into(),
                 kind: NoticeActionKind::ChooseLocation,
@@ -406,7 +409,14 @@ impl AppView {
     }
     fn notice_list(&self) -> Vec<Notice> {
         let mut notices = self.notices.clone();
-        if let Some(error) = &self.error {
+        let inline_storage_error = self
+            .cache
+            .get("ai")
+            .filter(|ai| self.showing_settings(SettingsSection::Ai) && ai["authentication"] == "chatgpt")
+            .and_then(|ai| ai["chatgpt"]["storageError"].as_str());
+        if let Some(error) = &self.error
+            && inline_storage_error != Some(error.as_str())
+        {
             notices.push(Notice {
                 id: u64::MAX - 4,
                 variant: NoticeVariant::Error,
@@ -564,8 +574,6 @@ impl AppView {
             self.dismissed_recovery.insert(format!("error:{message}"));
             changed = true;
         }
-        // A toast holds while it is hovered; once its 4 s are up it fades out, so the row stays
-        // for the fade and only then goes.
         if !self.notice_hovered {
             for notice in &mut self.notices {
                 if notice.toast()
@@ -624,7 +632,13 @@ impl AppView {
                 self.error = None;
                 self.error_seen = None;
                 self.error_kind = None;
-                self.panel = Some("ai");
+                self.open_settings(SettingsSection::Ai, cx);
+            }
+            NoticeActionKind::GenerationReview => {
+                self.error = None;
+                self.error_seen = None;
+                self.error_kind = None;
+                self.show_panel("generation", cx);
             }
             NoticeActionKind::ChooseLocation => {
                 self.error = None;
@@ -656,8 +670,6 @@ impl AppView {
     fn notice_row(&self, notice: &Notice, cx: &Context<Self>) -> AnyElement {
         let t = crate::theme::tokens(cx);
         let toast = notice.toast();
-        // In React the toast also carries `floating-bar`, which loads after `notice.css`: the raised
-        // surface, neutral border and body text colour win over `.notice-info`'s accent tint.
         let (background, border, strong) = match notice.variant {
             NoticeVariant::Error => (t.danger_tint, t.notice_error_border, t.danger),
             NoticeVariant::Warning => (t.warning_tint, t.notice_warning_border, t.warning),
@@ -665,13 +677,7 @@ impl AppView {
             NoticeVariant::Info => (t.accent_tint, t.accent_mix_40, t.accent_ink),
         };
         let id = notice.id;
-        let mut actions = div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(crate::theme::SPACE_3))
-            .ml_auto()
-            .whitespace_nowrap();
+        let mut actions = notice_actions();
         if notice.undo {
             let action = NoticeActionKind::Undo;
             actions = actions.child(
@@ -720,17 +726,10 @@ impl AppView {
         }
         if notice.show_dismiss && !toast {
             actions = actions.child(
-                div()
-                    .id(SharedString::from(format!("notice-dismiss-{id}")))
-                    .w(px(crate::theme::CONTROL_SM))
-                    .h(px(crate::theme::CONTROL_SM))
-                    .min_h(px(crate::theme::CONTROL_SM))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(crate::theme::RADIUS_SM))
-                    .border_1()
+                crate::ui::square_action_frame(
+                    SharedString::from(format!("notice-dismiss-{id}")),
+                    crate::theme::CONTROL_SM,
+                )
                     .border_color(rgba(0x00000000))
                     .cursor_pointer()
                     .hover(move |d| d.bg(t.surface_muted))
@@ -757,7 +756,6 @@ impl AppView {
                     })),
             );
         }
-        // React sets `title` on the copy so text cut by the ellipsis can still be read.
         let tip_text = match &notice.title {
             Some(title) if !title.is_empty() => format!("{title} · {}", notice.message),
             _ => notice.message.clone(),
@@ -770,8 +768,7 @@ impl AppView {
             .items_baseline()
             .gap(px(crate::theme::SPACE_4))
             .px(px(crate::theme::SPACE_3))
-            .overflow_hidden()
-            .whitespace_nowrap()
+            .when(toast, |d| d.overflow_hidden().whitespace_nowrap())
             .tooltip(crate::ui::tip(tip_text));
         if let Some(title) = &notice.title {
             copy = copy.child(
@@ -787,7 +784,7 @@ impl AppView {
         copy = copy.child(
             div()
                 .min_w(px(0.))
-                .truncate()
+                .when(toast, |d| d.truncate())
                 .child(notice.message.clone()),
         );
         let row = div()
@@ -797,6 +794,8 @@ impl AppView {
             .child(copy)
             .child(actions);
         let mut column = div()
+            .min_w(px(0.))
+            .flex_1()
             .flex()
             .flex_col()
             .gap(px(crate::theme::SPACE_2))
@@ -843,7 +842,7 @@ impl AppView {
             .min_h(px(if toast {
                 crate::theme::CONTROL_MD
             } else {
-                48.
+                32.
             }))
             .when(toast, |d| {
                 d.py(px(crate::theme::SPACE_1))
@@ -852,9 +851,9 @@ impl AppView {
                     .rounded(px(crate::theme::RADIUS_LG))
             })
             .when(!toast, |d| {
-                d.py(px(crate::theme::SPACE_4))
-                    .px(px(crate::theme::SPACE_5))
-                    .rounded(px(crate::theme::RADIUS_XL))
+                d.py(px(crate::theme::SPACE_2))
+                    .px(px(crate::theme::SPACE_3))
+                    .rounded(px(crate::theme::RADIUS_LG))
             })
             .border_1()
             .border_color(border)
@@ -868,8 +867,6 @@ impl AppView {
                     cx.notify();
                 }
             }));
-        // `prefers-reduced-motion: reduce` drops both fades: a banner arrives without one and a
-        // toast appears and goes at once, saying nothing about the slide it would have made.
         if crate::platform::prefers_reduced_motion() {
             return if toast && notice.leaving.is_some() {
                 div().into_any_element()
@@ -878,11 +875,6 @@ impl AppView {
             };
         }
         if !toast {
-            // A banner arrives on `notice-in`: it fades in over `--duration-base` and stays put,
-            // unlike the toast's fade-and-slide. A toast's id is new on every raise, but a banner's
-            // is fixed, and GPUI keeps a fade's progress by element id: the raise it came in on
-            // gives the id, so one raised again after being cleared fades in again instead of
-            // inheriting the finished fade.
             let fade = self.notice_fades.get(&id).copied().unwrap_or_default();
             return card
                 .with_animation(
@@ -892,9 +884,6 @@ impl AppView {
                 )
                 .into_any_element();
         }
-        // A toast arrives on `toast-in`, sliding up 6px as it fades in, and leaves sliding down
-        // 4px as it fades out. The second run gets its own id so it starts from full opacity
-        // instead of inheriting the finished fade-in.
         match notice.leaving {
             None => card.with_animation(
                 SharedString::from(format!("notice-in-{id}")),
@@ -911,9 +900,6 @@ impl AppView {
     }
     fn render_notices(&mut self, cx: &mut Context<Self>) -> Div {
         let notices = self.notice_list();
-        // React replays a notice's entrance whenever it mounts. GPUI does not, so each notice
-        // carries the raise it is showing on, which only changes once it has left the list: a
-        // notice that stays up keeps its fade even when its state is rebuilt every frame.
         let live = notices.iter().map(|notice| notice.id).collect::<BTreeSet<_>>();
         self.notice_fades.retain(|id, _| live.contains(id));
         let mut raised = Vec::new();
@@ -937,11 +923,13 @@ impl AppView {
                 .top(px(TOP as f32 + crate::theme::SPACE_3))
                 .left_0()
                 .w_full()
+                .px(px(crate::theme::SPACE_5))
                 .flex()
                 .justify_center()
                 .child(
                     div()
-                        .max_w(px(760.))
+                        .min_w(px(0.))
+                        .max_w(px(620.))
                         .flex()
                         .child(self.notice_row(&notice, cx)),
                 );
@@ -976,8 +964,6 @@ impl AppView {
         }
         stack
     }
-    /// React's recovery banner (`workspace-banner` over `RecoveryChoice`): it appears when
-    /// opening a project returns `pendingRecovery` and offers the unsaved work or the saved file.
     fn recovery_banner(&self, cx: &Context<Self>) -> AnyElement {
         let t = crate::theme::tokens(cx);
         let Some((project_id, path)) = self.pending_recovery.clone() else {
@@ -1106,6 +1092,17 @@ impl AppView {
                 cx.notify();
             }),
         );
+        let header = Self::pane_header(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .truncate()
+                .text_size(px(crate::theme::TEXT_MD))
+                .font_weight(crate::theme::WEIGHT_SEMIBOLD)
+                .child("Unsaved changes"),
+            close,
+            cx,
+        );
         div()
             .id("recovery-banner")
             .absolute()
@@ -1117,30 +1114,7 @@ impl AppView {
             .border_b_1()
             .border_color(t.border)
             .bg(t.surface_raised)
-            .child(
-                div()
-                    .h(px(36.))
-                    .min_h(px(36.))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(crate::theme::SPACE_4))
-                    .px(px(crate::theme::SPACE_4))
-                    .border_b_1()
-                    .border_color(t.border_soft)
-                    .bg(t.surface_header)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .truncate()
-                            .text_size(px(crate::theme::TEXT_MD))
-                            .font_weight(crate::theme::WEIGHT_SEMIBOLD)
-                            .child("Unsaved changes"),
-                    )
-                    .child(close),
-            )
+            .child(header)
             .child(
                 div()
                     .flex()
@@ -1151,8 +1125,6 @@ impl AppView {
             )
             .into_any_element()
     }
-    /// React's save conflict (`src/SaveConflict.tsx`): a warning notice in the banner place with
-    /// no header, whose sentence names the file rather than repeating the backend's message.
     fn save_conflict_banner(&self, cx: &Context<Self>) -> AnyElement {
         let t = crate::theme::tokens(cx);
         let Some(conflict) = self.save_conflict.clone() else {
@@ -1164,13 +1136,7 @@ impl AppView {
             Some("differentProject") => format!("“{file}” belongs to another project."),
             _ => "This file cannot be replaced.".to_owned(),
         };
-        let mut actions = div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(crate::theme::SPACE_3))
-            .ml_auto()
-            .whitespace_nowrap();
+        let mut actions = notice_actions();
         let token = conflict["token"].clone();
         actions = actions.child(
             notice_button("save-conflict-copy".into(), "Save as copy", true, cx).on_click(
@@ -1212,8 +1178,6 @@ impl AppView {
                 },
             )),
         );
-        // `.notice.floating-bar`: the bar's own raised surface and border win over the warning
-        // tint, leaving the sentence in body text with the notice's buttons inside it.
         let row = div()
             .flex()
             .items_center()
@@ -1267,22 +1231,19 @@ impl AppView {
         if panel == "menu" {
             return self.render_menu_dropdown(window, cx).into_any_element();
         }
-        if panel == "ai" {
-            return self.render_ai_settings(window, cx).into_any_element();
+        if panel == "settings" {
+            return self.render_settings(window, cx);
         }
         let t = crate::theme::tokens(cx);
         let header = self.surface_header(
             match panel {
                 "style" => "Style guide",
-                "generation" => "AI conversation",
                 "history" => "History",
                 "export" => "Export",
-                "request" => "Request",
                 "import" => "Import",
                 "project" => "Project brief",
-                "grid" => "Grid settings",
+                "grid" => "Snap settings",
                 "rules" => "Design rules",
-                "settings" => "Settings",
                 "help" => "Keyboard shortcuts",
                 "updates" => "Updates",
                 "layout" => "Layout",
@@ -1315,14 +1276,9 @@ impl AppView {
             .flex_col()
             .gap(px(crate::theme::SPACE_6));
         match panel {
-            "ai" => {
-                content = self.ai_panel(content, window, cx);
-            }
             "linked" => content = self.linked_panel(content, window, cx),
             "link" => content = self.link_panel(content, cx),
-            "generation" => content = self.generation_panel(content, window, cx),
             "import" => content = self.import_panel(content, window, cx),
-            "request" => content = self.request_panel(content, window, cx),
             "views" => content = self.views_panel(content, window, cx),
             "insert" => content = self.insert_panel(content, window, cx),
             "assets" => content = self.assets_panel(content, window, cx),
@@ -1332,7 +1288,6 @@ impl AppView {
             "rules" => content = self.rules_panel(content, window, cx),
             "edit" => content = self.edit_panel(content, cx),
             "history" => content = self.history_panel(content, window, cx),
-            "settings" => content = self.settings_panel(content, window, cx),
             "project" => content = self.project_panel(content, window, cx),
             "export" => content = self.export_panel(content, window, cx),
             "style" => content = self.style_guide_panel(content, window, cx),
@@ -1366,8 +1321,6 @@ impl AppView {
                         .flex()
                         .flex_col()
                         .child(
-                            // Shortcut help group headings keep the `.04em` tracking from
-                            // `shell.css`; only ordinary section labels use the final `.02em`.
                             crate::ui::section_label_tracked(
                                 group.to_uppercase(),
                                 crate::theme::TRACKING_LABEL,
@@ -1453,7 +1406,6 @@ impl AppView {
                             }))),
                     );
                 if fresh {
-                    // React focuses the name field when the panel opens, and Enter submits the form.
                     cx.subscribe_in(&input, window, |s, _, event, _, cx| {
                         if !matches!(event, InputEvent::PressEnter { secondary: false }) {
                             return;
@@ -1522,32 +1474,169 @@ impl AppView {
             _ => {}
         }
         body = body.child(content);
-        div()
+        let is_ai_float = matches!(panel, "generation" | "request");
+        let focused = self.cache.get("ai-float-focused") == Some(&json!(true))
+            || (is_ai_float && self.selected.is_some());
+        let float_width = if is_ai_float {
+            340.0_f32
+        } else if self.side_panel_width() > 0. {
+            self.side_panel_width() as f32
+        } else {
+            360.0_f32
+        };
+        let mut header = header;
+        let float_coords = if is_ai_float && !self.home {
+            let anchor = self
+                .selection()
+                .first()
+                .and_then(|h| {
+                    self.request_target_rect(&desegnos_core::RequestTarget::Element {
+                        page: h.page,
+                        size: Some(h.size),
+                        id: h.element.id,
+                    })
+                })
+                .or_else(|| {
+                    let (page, size) = self.boundary?;
+                    let page = self.session.project().page(page).ok()?;
+                    let size = page.sizes.iter().find(|s| s.id == size)?;
+                    Some(size.rect())
+                })
+                .or_else(|| {
+                    let page = self.session.project().pages.first()?;
+                    page.sizes.first().map(|s| s.rect())
+                });
+            let [to_x, to_y, zoom] = self.camera;
+            let vw = f64::from(window.viewport_size().width);
+            let vh = f64::from(window.viewport_size().height);
+            let min_left = LEFT + 12.;
+            let max_left = (vw - self.panel_right() - f64::from(float_width) - 16.).max(min_left);
+            let min_top = TOP + 12.;
+            let max_top = (vh - crate::theme::STATUS_BAR_HEIGHT as f64 - 452.).max(min_top);
+            let (left, top) = if let Some(pos) =
+                self.cache.get("ai-float-pos").and_then(Value::as_array)
+                && pos.len() == 2
+                && let (Some(px_x), Some(px_y)) = (pos[0].as_f64(), pos[1].as_f64())
+            {
+                (px_x.clamp(min_left, max_left), px_y.clamp(min_top, max_top))
+            } else if let Some(b) = anchor {
+                let elem_left = to_x + b.x * zoom;
+                let elem_right = elem_left + b.width * zoom;
+                let elem_top = to_y + b.y * zoom;
+                let elem_bottom = elem_top + b.height * zoom;
+                if elem_right + 12. <= max_left {
+                    (elem_right + 12., elem_top.clamp(min_top, max_top))
+                } else if elem_left - f64::from(float_width) - 12. >= min_left {
+                    (
+                        elem_left - f64::from(float_width) - 12.,
+                        elem_top.clamp(min_top, max_top),
+                    )
+                } else if elem_bottom + 12. <= max_top {
+                    (elem_left.clamp(min_left, max_left), elem_bottom + 12.)
+                } else if elem_top - 452. >= min_top {
+                    (elem_left.clamp(min_left, max_left), elem_top - 452.)
+                } else {
+                    (min_left, min_top)
+                }
+            } else {
+                (min_left, min_top)
+            };
+            header = header.cursor_grab().on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |s, e: &MouseDownEvent, _, cx| {
+                    s.cache.insert("ai-float-focused".into(), json!(true));
+                    s.cache.insert(
+                        "ai-card-drag".into(),
+                        json!({
+                            "key": "ai-float-pos",
+                            "startX": f64::from(e.position.x),
+                            "startY": f64::from(e.position.y),
+                            "origX": left,
+                            "origY": top,
+                            "minX": min_left,
+                            "maxX": max_left,
+                            "minY": min_top,
+                            "maxY": max_top,
+                        }),
+                    );
+                    cx.notify();
+                    cx.stop_propagation();
+                }),
+            );
+            Some((left, top))
+        } else {
+            None
+        };
+        let mut card = div()
             .id("workspace-panel")
             .absolute()
-            .right(px(self.panel_right() as f32))
-            .top(px(TOP as f32))
-            .bottom(px(if self.home {
-                0.
-            } else {
-                crate::theme::STATUS_BAR_HEIGHT
-            }))
-            .w(px(self.side_panel_width() as f32))
+            .w(px(float_width))
             .flex()
             .flex_col()
             .overflow_hidden()
+            .rounded(px(crate::theme::RADIUS_MD))
             .bg(t.surface)
-            .border_l_1()
+            .border_1()
             .border_color(t.border)
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .shadow_lg()
+            .opacity(if is_ai_float && !focused { 0.72 } else { 1.0 })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |s, _, _, cx| {
+                    if is_ai_float {
+                        s.cache.insert("ai-float-focused".into(), json!(true));
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                }),
+            )
+            .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|s, _, _, cx| {
+                    if s.cache.remove("ai-card-drag").is_some() {
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                }),
+            )
             .child(header)
-            .child(body)
-            .into_any_element()
+            .child(body);
+        if let Some((left, top)) = float_coords {
+            card = card.left(px(left as f32)).top(px(top as f32)).max_h(px(440.));
+        } else {
+            card = card
+                .right(px(self.panel_right() as f32 + 12.))
+                .top(px(TOP as f32 + 12.))
+                .max_h(px(620.));
+        }
+        card.into_any_element()
     }
 
-    /// The 36px surface header from `.generation-log > header`: title plus the close button.
     fn surface_header(&self, title: &str, cx: &Context<Self>) -> Div {
+        Self::pane_header(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .truncate()
+                .text_size(px(crate::theme::TEXT_MD))
+                .font_weight(crate::theme::WEIGHT_SEMIBOLD)
+                .text_color(crate::theme::tokens(cx).text)
+                .child(title.to_owned()),
+            crate::ui::close_button("close-panel", cx).on_click(cx.listener(
+                |s, _, _, cx| {
+                    s.panel = None;
+                    s.cache.remove("ai-float-pos");
+                    s.cache.remove("ai-card-drag");
+                    cx.notify();
+                },
+            )),
+            cx,
+        )
+    }
+
+    fn pane_header(title: Div, close: Stateful<Div>, cx: &Context<Self>) -> Div {
         let t = crate::theme::tokens(cx);
         div()
             .h(px(36.))
@@ -1561,87 +1650,85 @@ impl AppView {
             .border_b_1()
             .border_color(t.border_soft)
             .bg(t.surface_header)
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .truncate()
-                    .text_size(px(crate::theme::TEXT_MD))
-                    .font_weight(crate::theme::WEIGHT_SEMIBOLD)
-                    .text_color(t.text)
-                    // `.surface-title` keeps normal tracking in the final `ui.css`; this is not
-                    // the generic `h2`/`h3` heading tracking. The dialog titles below are the
-                    // actual headings and keep their `-.015em`.
-                    .child(title.to_owned()),
-            )
-            .child(
-                crate::ui::close_button("close-panel", cx).on_click(cx.listener(
-                    |s, _, _, cx| {
-                        s.panel = None;
-                        cx.notify();
-                    },
-                )),
-            )
+            .child(title)
+            .child(close)
     }
 
-    /// `.ai-settings-dialog`: a 480px modal with a sticky header over its own scroll.
-    fn render_ai_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = crate::theme::tokens(cx);
-        let mut content = div()
-            .id("ai-settings-scroll")
+        let section = self.settings_section;
+        let viewport = window.viewport_size();
+        let content = div()
+            .id(SharedString::from(format!("settings-scroll-{}", section.slug())))
             .flex_1()
             .min_h(px(0.))
             .overflow_y_scroll()
-            .p(px(crate::theme::SPACE_5))
+            .p(px(crate::theme::SPACE_6))
             .flex()
             .flex_col()
             .gap(px(crate::theme::SPACE_5));
-        content = self.ai_panel(content, window, cx);
+        let content = match section {
+            SettingsSection::General => self.general_settings_panel(content, cx),
+            SettingsSection::Appearance => self.appearance_settings_panel(content, cx),
+            SettingsSection::Ai => self.ai_settings_panel(content, window, cx),
+            SettingsSection::WebSearch => self.web_search_panel(content, window, cx),
+        };
         let header = div()
             .flex_none()
             .flex()
             .items_center()
             .justify_between()
             .gap(px(crate::theme::SPACE_4))
-            .p(px(crate::theme::SPACE_5))
-            .border_b_1()
-            .border_color(t.border_soft)
-            .bg(t.surface_raised)
+            .px(px(crate::theme::SPACE_6))
+            .py(px(crate::theme::SPACE_4))
             .child(
                 div()
-                    .flex_1()
-                    .min_w(px(0.))
                     .text_size(px(crate::theme::TEXT_LG))
                     .font_weight(crate::theme::WEIGHT_SEMIBOLD)
                     .text_color(t.text)
-                    .child(crate::theme::tracked(
-                        "AI settings",
-                        crate::theme::TEXT_LG,
-                        -0.015,
-                    )),
+                    .child("Settings"),
             )
-            .child(
-                crate::ui::close_button("close-ai-settings", cx).on_click(cx.listener(
-                    |s, _, _, cx| {
-                        s.panel = None;
-                        cx.notify();
-                    },
-                )),
-            );
-        div()
-            .absolute()
-            .inset_0()
-            .bg(rgba(0x00000073))
+            .child(crate::ui::close_button("close-settings", cx).on_click(cx.listener(
+                |s, _, window, cx| {
+                    s.clear_settings_credentials();
+                    s.panel = None;
+                    window.focus(&s.focus);
+                    cx.notify();
+                },
+            )));
+        let mut tabs = div()
             .flex()
-            .items_center()
-            .justify_center()
+            .flex_wrap()
+            .gap_2()
+            .flex_none()
+            .border_b_1()
+            .border_color(t.border_soft)
+            .px(px(crate::theme::SPACE_6))
+            .pb(px(crate::theme::SPACE_4));
+        for tab in SettingsSection::ALL {
+            tabs = tabs.child(self.panel_button(
+                &format!("settings-tab-{}", tab.slug()),
+                tab.label(),
+                tab == section,
+                false,
+                move |s, window, cx| {
+                    window.focus(&s.focus);
+                    s.open_settings(tab, cx);
+                },
+                cx,
+            ));
+        }
+        modal_scrim()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
             .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 div()
-                    .w(px(480.))
-                    .max_w(px(f32::from(window.viewport_size().width) - 32.))
-                    .max_h(px(f32::from(window.viewport_size().height) - 48.))
+                    .w(px(640.))
+                    .h(px(600.))
+                    .max_w(px((f32::from(viewport.width) - 32.).max(0.)))
+                    .max_h(px((f32::from(viewport.height) - 48.).max(0.)))
                     .flex()
                     .flex_col()
                     .overflow_hidden()
@@ -1651,21 +1738,34 @@ impl AppView {
                     .rounded(px(crate::theme::RADIUS_LG))
                     .shadow(t.shadow_3())
                     .child(header)
+                    .child(tabs)
                     .child(content),
             )
             .into_any_element()
     }
-    fn ai_panel(
-        &mut self,
-        content: Stateful<Div>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        self.ai_settings_panel(content, window, cx)
-    }
+
 }
 
-/// `.notice .notice-actions button`: 28px, 8px inset, the primary reads in accent-strong.
+fn modal_scrim() -> Div {
+    div()
+        .absolute()
+        .inset_0()
+        .bg(rgba(0x00000073))
+        .flex()
+        .items_center()
+        .justify_center()
+}
+
+fn notice_actions() -> Div {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(crate::theme::SPACE_3))
+        .ml_auto()
+        .whitespace_nowrap()
+}
+
 fn notice_button(
     id: SharedString,
     label: &str,
@@ -1713,7 +1813,6 @@ enum RecoveryTone {
     Danger,
 }
 
-/// `.recovery-choice button`: 24px high on the warning tint, primary filled and danger in red.
 fn recovery_button(
     id: &'static str,
     label: &str,

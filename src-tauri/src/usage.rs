@@ -1,9 +1,3 @@
-//! Local record of how the editor is used: control names, shortcuts and command outcomes.
-//! It never holds request text, page content or credentials, and nothing is sent anywhere.
-//! A failed command keeps its native error message (first 200 characters) so the failure can
-//! be diagnosed; successful commands keep only their name. One JSON line per event in
-//! `usage/YYYY-MM-DD.jsonl` beside the recovery files, at most 2 MiB per day, kept for 30 days.
-//! `scripts/usage-report.mjs` reads it.
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, OpenOptions},
@@ -16,7 +10,7 @@ const MAX_EVENTS: usize = 500;
 const MAX_DAY_BYTES: u64 = 2 * 1024 * 1024;
 const KEEP_DAYS: i64 = 30;
 
-#[derive(ts_rs::TS, Deserialize, Serialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum UsageKind {
     Click,
@@ -26,26 +20,19 @@ pub enum UsageKind {
     Session,
 }
 
-#[derive(ts_rs::TS, Deserialize, Serialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct UsageEvent {
-    /// Milliseconds since the Unix epoch.
     pub t: u64,
     pub kind: UsageKind,
     pub name: String,
-    /// Where it happened (dialog, panel or canvas), the edit type of a command, or the native
-    /// error message of a failed command.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub detail: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub count: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub ok: Option<bool>,
 }
 
@@ -59,7 +46,6 @@ impl UsageEvent {
     }
 }
 
-/// Days since 1970-01-01 to a calendar date (Howard Hinnant's civil_from_days).
 fn date(days: i64) -> String {
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
@@ -105,7 +91,6 @@ fn append(directory: &Path, today: i64, events: &[UsageEvent]) -> Result<(), Str
     Ok(())
 }
 
-#[tauri::command]
 pub fn record_usage(
     data: tauri::State<'_, crate::data_location::DataDirectory>,
     events: Vec<UsageEvent>,

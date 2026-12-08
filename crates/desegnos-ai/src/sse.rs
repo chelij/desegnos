@@ -8,25 +8,19 @@ use std::collections::BTreeMap;
 
 pub(crate) const MAX_STREAM_BYTES: usize = 32 * 1024 * 1024;
 pub(crate) const MAX_EVENT_BYTES: usize = MAX_OUTPUT_BYTES * 2 + 65_536;
-// A JSON reply never needs this much whitespace in a row; strict structured output can get
-// stuck emitting it until the provider closes the stream.
 pub(crate) const MAX_WHITESPACE_RUN: usize = 2_000;
-// A model stuck in a loop repeats the same operations until the stream is cut off.
 const REPETITION_CHECK_BYTES: usize = 4096;
 const REPETITION_TIMES: usize = 8;
-// Large enough that text written to repeat on purpose (a marquee, a looping list) is not a loop.
 const REPETITION_MIN_BYTES: usize = 32 * 1024;
 const REPETITION_MAX_PERIOD: usize = 16 * 1024;
 const REPETITION_NEEDLE: usize = 64;
 
-// True when the end of the text is one block repeated back to back.
 pub(crate) fn ends_in_repetition(text: &[u8]) -> bool {
     let Some(start) = text.len().checked_sub(REPETITION_NEEDLE) else {
         return false;
     };
     let needle = &text[start..];
     let earliest = start.saturating_sub(REPETITION_MAX_PERIOD);
-    // Try the nearest few earlier copies of the tail as the loop's period.
     (earliest..start)
         .rev()
         .filter(|&at| &text[at..at + REPETITION_NEEDLE] == needle)
@@ -40,7 +34,6 @@ pub(crate) fn ends_in_repetition(text: &[u8]) -> bool {
         })
 }
 
-// About six bytes per token of the ChatGPT plan's output allowance: far beyond any real candidate.
 const CHATGPT_MAX_TEXT_BYTES: usize = CHATGPT_MAX_OUTPUT_TOKENS as usize * 6;
 
 #[derive(Default)]
@@ -70,6 +63,15 @@ impl SseDecoder {
         }
     }
     pub(crate) fn push(&mut self, bytes: &[u8]) -> Result<Vec<Frame>> {
+        if bytes.len() >= 256
+            && !self.skip_lf
+            && bytes.len() <= MAX_EVENT_BYTES.saturating_sub(self.event_bytes)
+            && !bytes.iter().any(|&b| matches!(b, b'\r' | b'\n'))
+        {
+            self.event_bytes += bytes.len();
+            self.line.extend_from_slice(bytes);
+            return Ok(Vec::new());
+        }
         let mut frames = vec![];
         for &byte in bytes {
             if self.skip_lf {
@@ -166,18 +168,14 @@ pub(crate) fn event_stream_prefix(bytes: &[u8]) -> Option<bool> {
     Some(false)
 }
 
-/// One streamed output text part.
 #[derive(Default)]
 struct StreamedText {
     item_id: Option<String>,
     phase: TextPhase,
 }
 
-/// A text part is either still growing by deltas or already complete with its final text.
 enum TextPhase {
-    /// Still growing; `delta` is the text received so far.
     Streaming { delta: String },
-    /// The provider sent the part's final text.
     Done { text: String },
 }
 
@@ -190,12 +188,10 @@ impl Default for TextPhase {
 }
 
 impl StreamedText {
-    /// Whether the provider already sent this part's final text.
     fn is_done(&self) -> bool {
         matches!(self.phase, TextPhase::Done { .. })
     }
 
-    /// The deltas received so far, while the part is still streaming.
     fn streaming_delta(&self) -> Option<&str> {
         match &self.phase {
             TextPhase::Streaming { delta } => Some(delta),
@@ -217,12 +213,8 @@ struct StreamedItem {
     phase: ItemPhase,
 }
 
-/// An output item is announced first and completed later; only completing carries data.
 enum ItemPhase {
-    /// Announced by `response.output_item.added`.
     Added,
-    /// Completed by `response.output_item.done`; a message keeps the body that is later
-    /// checked against the terminal output.
     Done { message: Option<Value> },
 }
 
@@ -231,7 +223,6 @@ impl ItemPhase {
         matches!(self, Self::Done { .. })
     }
 
-    /// The body a completed message item carried.
     fn message(&self) -> Option<&Value> {
         match self {
             Self::Added => None,
@@ -254,7 +245,6 @@ struct Message<'a> {
 }
 
 pub(crate) struct ResponseStream<'a> {
-    /// Output text not yet handed to a progress event.
     text_delta: String,
     authentication: AuthenticationMethod,
     key: &'a ApiKey,
@@ -300,7 +290,6 @@ impl<'a> ResponseStream<'a> {
             job_id,
             digest,
             max_output_tokens,
-            // ChatGPT ignores max_output_tokens, so its reply text is capped here instead.
             max_text_bytes: match authentication {
                 AuthenticationMethod::ApiKey => MAX_OUTPUT_BYTES,
                 AuthenticationMethod::Chatgpt => CHATGPT_MAX_TEXT_BYTES,
@@ -340,19 +329,17 @@ impl<'a> ResponseStream<'a> {
             )
     }
 
+    fn response<'d>(&self, data: &'d Value, outcome: SubmissionOutcome) -> Result<&'d Value> {
+        data.get("response")
+            .ok_or_else(|| self.reject(ResponseRejection::ResponseIdentity, outcome))
+    }
+
     pub(crate) fn byte_limit_error(
         &self,
         limit: usize,
         outcome: SubmissionOutcome,
     ) -> ProviderError {
-        let mut error = self.error(ErrorKind::OutputLimit, outcome);
-        let format = error
-            .response_format
-            .as_mut()
-            .expect("response format added");
-        format.body_truncated = true;
-        format.limit_bytes = Some(limit);
-        error
+        self.error(ErrorKind::OutputLimit, outcome).mark_truncated(limit)
     }
 
     fn reject(&self, reason: ResponseRejection, outcome: SubmissionOutcome) -> ProviderError {
@@ -395,6 +382,15 @@ impl<'a> ResponseStream<'a> {
             content_index: location.1,
         }));
         error
+    }
+
+    fn text_identity_error(&self, location: (Option<u64>, u64)) -> ProviderError {
+        self.correlation_error(
+            ResponseRejection::TextIdentity,
+            CorrelationCause::IdentityChanged,
+            (location.0, Some(location.1)),
+            SubmissionOutcome::Unknown,
+        )
     }
 
     fn item_id<'b>(
@@ -625,12 +621,7 @@ impl<'a> ResponseStream<'a> {
         let tracked_item = location.0.and_then(|index| self.items.get(&index));
         if let Some(item) = tracked_item {
             if item.kind != ItemKind::Message || item_id.is_some_and(|id| id != item.id) {
-                return Err(self.correlation_error(
-                    ResponseRejection::TextIdentity,
-                    CorrelationCause::IdentityChanged,
-                    (location.0, Some(location.1)),
-                    SubmissionOutcome::Unknown,
-                ));
+                return Err(self.text_identity_error(location));
             }
             if item.phase.is_done() {
                 return Err(self.reject(ResponseRejection::TextOrder, SubmissionOutcome::Unknown));
@@ -643,12 +634,7 @@ impl<'a> ResponseStream<'a> {
                 .iter()
                 .any(|(other, item)| *other != index && item.id == id)
         {
-            return Err(self.correlation_error(
-                ResponseRejection::TextIdentity,
-                CorrelationCause::IdentityChanged,
-                (location.0, Some(location.1)),
-                SubmissionOutcome::Unknown,
-            ));
+            return Err(self.text_identity_error(location));
         }
         let previous = self.texts.get(&location);
         if previous.is_some_and(StreamedText::is_done) {
@@ -664,12 +650,7 @@ impl<'a> ResponseStream<'a> {
                     || (key.0 != location.0 && part.item_id.as_deref() == Some(id))
             })
         {
-            return Err(self.correlation_error(
-                ResponseRejection::TextIdentity,
-                CorrelationCause::IdentityChanged,
-                (location.0, Some(location.1)),
-                SubmissionOutcome::Unknown,
-            ));
+            return Err(self.text_identity_error(location));
         }
         if done
             && previous
@@ -714,7 +695,6 @@ impl<'a> ResponseStream<'a> {
             return Ok(());
         }
         let TextPhase::Streaming { delta } = &mut part.phase else {
-            // Unreachable: a completed part rejects new text above.
             return Err(self.reject(ResponseRejection::TextOrder, SubmissionOutcome::Unknown));
         };
         delta.push_str(text);
@@ -767,12 +747,7 @@ impl<'a> ResponseStream<'a> {
         }
         match kind {
             "response.created" | "response.in_progress" => {
-                let response = data.get("response").ok_or_else(|| {
-                    self.reject(
-                        ResponseRejection::ResponseIdentity,
-                        SubmissionOutcome::Unknown,
-                    )
-                })?;
+                let response = self.response(&data, SubmissionOutcome::Unknown)?;
                 self.read_identity(response)?;
             }
             "response.output_text.delta" => {
@@ -788,12 +763,7 @@ impl<'a> ResponseStream<'a> {
             "response.output_item.done" => self.track_item(&data, true)?,
             "response.refusal.delta" | "response.refusal.done" => self.refused = true,
             "response.completed" => {
-                let response = data.get("response").ok_or_else(|| {
-                    self.reject(
-                        ResponseRejection::ResponseIdentity,
-                        SubmissionOutcome::Received,
-                    )
-                })?;
+                let response = self.response(&data, SubmissionOutcome::Received)?;
                 self.read_identity(response)?;
                 self.read_usage(response)?;
                 if response.get("status").and_then(Value::as_str) != Some("completed") {
@@ -802,12 +772,7 @@ impl<'a> ResponseStream<'a> {
                 return self.complete(response).map(Some);
             }
             "response.failed" | "response.incomplete" => {
-                let response = data.get("response").ok_or_else(|| {
-                    self.reject(
-                        ResponseRejection::ResponseIdentity,
-                        SubmissionOutcome::Unknown,
-                    )
-                })?;
+                let response = self.response(&data, SubmissionOutcome::Unknown)?;
                 self.read_identity(response)?;
                 self.read_usage(response)?;
                 let code = response.pointer("/error/code").and_then(Value::as_str);
@@ -1069,7 +1034,6 @@ impl<'a> ResponseStream<'a> {
                     outcome,
                 ));
             };
-            // The streamed text is either the deltas received so far or the part's final text.
             let streamed_text = match &streamed.phase {
                 TextPhase::Streaming { delta } => delta.as_str(),
                 TextPhase::Done { text: done } => done.as_str(),

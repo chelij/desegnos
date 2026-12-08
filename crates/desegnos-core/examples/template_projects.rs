@@ -1,5 +1,3 @@
-//! Prints the start-page templates as the editor receives them. The Node editor-shell test
-//! feeds this JSON through the real React render path.
 use desegnos_core::{
     Appearance, CanvasTemplate, ElementKind, Project, Rect, ReferenceItem, ReferenceKind,
     empty_element,

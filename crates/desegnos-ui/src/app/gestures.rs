@@ -3,17 +3,13 @@ use desegnos_core::{
     BoundaryKind, OutputType, PageSize, ReferenceItem, ReferenceKind, RequestShape, RequestTarget,
 };
 
-/// New-layer colours, named as the reference canvas names them.
 const SHAPE_FILL: &str = "#d9d9d9";
 const BORDER_COLOUR: &str = "#d2d2d2";
 const SURFACE_COLOUR: &str = "#ffffff";
 const TEXT_COLOUR: &str = "#1a1a1a";
-/// New text and lines take this on a dark page so they stay readable, as in the reference.
 pub(super) const DARK_TEXT_COLOUR: &str = "#f2f2f2";
 
 impl AppView {
-    /// The fill a new shape starts with: the last one picked in Properties, like a paint
-    /// program, unless it matches the boundary it is drawn into and would hide the shape.
     fn shape_fill(&self, background: &str) -> Option<String> {
         let Some(picked) = self.picked("fill") else {
             return Some(SHAPE_FILL.to_owned());
@@ -25,10 +21,6 @@ impl AppView {
             picked => picked,
         }
     }
-    /// The fill, stroke and text colour last picked in Properties, applied to a layer that
-    /// was not drawn: shapes take the fill and stroke, lines the stroke, text the text
-    /// colour. `surface` is the fill of the box, or the page background, a new shape is
-    /// drawn into, whose fill it must not repeat, as React's `withPickedColours` has it.
     pub(super) fn with_picked_colours(
         &self,
         mut element: Element,
@@ -50,8 +42,6 @@ impl AppView {
         }
         element
     }
-    /// New layers on a dark page start with light text and lines so they stay readable, as
-    /// React's `forBackground` does.
     pub(super) fn for_background(
         mut element: Element,
         page: Option<&desegnos_core::Page>,
@@ -59,7 +49,6 @@ impl AppView {
         if !page.is_some_and(|page| page.color_scheme() == "dark") {
             return element;
         }
-        // On a dark page the default button turns light so it does not disappear.
         if element.kind == ElementKind::Button && element.style.fill.as_deref() == Some(TEXT_COLOUR)
         {
             element.style.fill = Some(SURFACE_COLOUR.into());
@@ -74,7 +63,6 @@ impl AppView {
         }
         element
     }
-    /// Switch tools, dropping the request draft when the request tool is left.
     pub(super) fn set_tool(&mut self, tool: &'static str) {
         self.tool = tool;
         if tool != "request" && self.request_draft.take().is_some() {
@@ -91,10 +79,7 @@ impl AppView {
         self.drag = Some(Drag {
             modifiers: e.modifiers,
             item: Some(item.clone()),
-            points: vec![desegnos_core::RequestPoint {
-                x: (f64::from(e.position.x) - self.camera[0]) / self.camera[2],
-                y: (f64::from(e.position.y) - self.camera[1]) / self.camera[2],
-            }],
+            points: vec![transform::request_point(self.camera, e.position)],
             start: e.position,
             camera: self.camera,
             origins,
@@ -203,29 +188,14 @@ impl AppView {
                 x: rect.x,
                 y: rect.y,
             };
-            let (moves, reference) =
-                super::boundary_layout::place(self.session.project(), Uuid::nil(), &size);
-            let name = super::layers::next_boundary_name(self.session.project(), prefix);
-            let path = super::layers::new_page_path(self.session.project(), &name);
-            self.execute(
-                Command::CreateBoundary {
-                    page: desegnos_core::Page {
-                        id: page_id,
-                        name,
-                        path,
-                        included: true,
-                        output,
-                        sizes: vec![size],
-                        background: "#ffffff".into(),
-                        elements: vec![],
-                    },
-                    after_page_id: None,
-                    moves,
-                    reference,
-                },
-                cx,
+            let command = super::layers::boundary_command(
+                self.session.project(),
+                prefix,
+                output,
+                page_id,
+                size,
             );
-            // The new boundary stays selected, so Properties shows its Page section.
+            self.execute(command, cx);
             self.select_boundary_size(page_id, size_id, cx);
         } else if tool == "note" {
             if click {
@@ -247,26 +217,11 @@ impl AppView {
                 cx,
             );
             self.reference = Some(id);
-            self.selected = None;
-            self.additional.clear();
-            self.selected_items.clear();
+            self.clear_elements();
         } else if tool == "request" {
             let boundary = self.boundary_at(x, y);
-            let picked = self
-                .hits
-                .iter()
-                .rev()
-                .find(|h| {
-                    h.painted
-                        && x >= h.rect.x
-                        && y >= h.rect.y
-                        && x <= h.rect.x + h.rect.width
-                        && y <= h.rect.y + h.rect.height
-                })
-                .map(|h| (h.page, h.element.id, h.size));
+            let picked = self.painted_hit_at(x, y);
             if click {
-                // Shift-click picks the layer into the open draft instead of replacing its scope:
-                // the draft keeps the text typed so far and the keyboard focus of its field.
                 if drag.modifiers.shift {
                     let target = picked
                         .map(|(page, id, size)| RequestTarget::Element {
@@ -285,8 +240,6 @@ impl AppView {
                     }
                     return;
                 }
-                // The draft asks about exactly what this click picked, never about the layers an
-                // earlier gesture left in the selection.
                 self.selected = picked;
                 self.additional.clear();
                 self.boundary = boundary.map(|(p, s)| (p, s.id));
@@ -297,7 +250,6 @@ impl AppView {
                 self.selected = None;
                 self.additional.clear();
                 self.selected_items.clear();
-                // The grid frames the request area, as the reference request tool does.
                 let size = boundary.as_ref().map(|(_, size)| size.id);
                 let (start_x, start_y) = self.snap_point((rect.x, rect.y), size);
                 let (end_x, end_y) =
@@ -326,15 +278,12 @@ impl AppView {
             if click {
                 self.begin_request_on_selection(cx);
             }
-            // The tool stays armed while its draft is open, so the next click can extend it.
             if self.request_draft.is_some() {
                 return;
             }
         } else if tool == "text"
             && let Some((page, size)) = self.boundary_at(x, y)
         {
-            // Text is typed where it is placed: the draft becomes a layer, sized to its text,
-            // when the typing is committed.
             self.begin_text_draft(page, size, rect, click, cx);
         } else {
             let kind = match tool {
@@ -375,8 +324,6 @@ impl AppView {
                     .map(|page| page.background.clone())
                     .unwrap_or_else(|| "#ffffff".into());
                 element.style.fill = self.shape_fill(&background);
-                // A box is outlined; an ellipse starts with no border, as in the reference. A
-                // stroke picked in Properties wins, as it does for a line.
                 element.style.stroke.color = self
                     .picked("stroke")
                     .unwrap_or_else(|| Some(BORDER_COLOUR.into()));
@@ -387,7 +334,6 @@ impl AppView {
                     .unwrap_or_else(|| Some(TEXT_COLOUR.into()));
                 element.style.stroke.width = 2.;
             }
-            // On a dark page new layers start with light text and lines, as in the reference.
             if page.is_some_and(|page| page.color_scheme() == "dark") {
                 element.style.text_style.color = DARK_TEXT_COLOUR.into();
                 if element.style.stroke.color.as_deref() == Some(TEXT_COLOUR) {
@@ -398,12 +344,7 @@ impl AppView {
             if let Some((page, size)) = target {
                 element.rect.x -= size.x;
                 element.rect.y -= size.y;
-                let index = self
-                    .session
-                    .project()
-                    .page(page)
-                    .map(|p| p.elements.len())
-                    .unwrap_or(0);
+                let index = self.insertion_index(page);
                 self.execute(
                     Command::InsertElements {
                         page_id: page,
@@ -415,9 +356,7 @@ impl AppView {
                     },
                     cx,
                 );
-                self.selected = Some((page, id, size.id));
-                self.additional.clear();
-                self.selected_items.clear();
+                self.set_selected_element((page, id, size.id));
                 self.reference = None;
                 self.boundary = Some((page, size.id));
                 self.focus_text = kind == ElementKind::Text;
@@ -461,9 +400,7 @@ impl AppView {
                     },
                     cx,
                 );
-                self.selected = None;
-                self.additional.clear();
-                self.selected_items.clear();
+                self.clear_elements();
             }
         }
         self.tool = "select";

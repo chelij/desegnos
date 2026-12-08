@@ -1,14 +1,6 @@
-//! Split a project into named, content-addressed parts and join them back.
-//!
-//! One part per boundary holds that boundary's sizes (each with its canvas placement) and its
-//! element tree, including every element's per-size overrides. The
-//! rest of the design is split into `reference`, `pointers`, `brief`, `identity`, `dossier`
-//! and `settings` (everything a boundary does not own: grid, mode, decisions, revision).
-//! Picture bytes are parts of their own. Every part is canonical JSON or raw picture bytes,
-//! so equal content always hashes equally and unchanged parts are stored once.
 use crate::ensure;
 use base64::{Engine, engine::general_purpose::STANDARD};
-use desegnos_core::{Error, Project, Result};
+use desegnos_core::{Error, Page, PageCode, Project, Result};
 use serde_json::{Map, Value};
 use std::{collections::BTreeMap, sync::Arc};
 use uuid::Uuid;
@@ -22,38 +14,52 @@ pub const DOSSIER: &str = "dossier";
 
 const BOUNDARY: &str = "boundary";
 const PICTURE: &str = "picture";
+const CODE: &str = "code";
 
-/// One part of a project, ready to be stored as a blob.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PartData {
     Json(Vec<u8>),
-    Picture { mime: String, bytes: Vec<u8> },
+    Code(Vec<u8>),
+    Picture { uri: Arc<str> },
 }
 
 impl PartData {
-    /// The blob kind: JSON parts share one kind, a picture carries its media type.
-    pub fn kind(&self) -> &str {
+    pub fn json(&self) -> Option<&[u8]> {
         match self {
-            Self::Json(_) => "json",
-            Self::Picture { mime, .. } => mime,
-        }
-    }
-
-    pub fn bytes(&self) -> &[u8] {
-        match self {
-            Self::Json(bytes) => bytes,
-            Self::Picture { bytes, .. } => bytes,
+            Self::Json(bytes) => Some(bytes),
+            Self::Code(_) | Self::Picture { .. } => None,
         }
     }
 }
 
-/// `boundary/<index>/<uuid>`: the index keeps page order, and moving a page reuses its blob.
 pub fn boundary_part(index: usize, id: Uuid) -> String {
     format!("{BOUNDARY}/{index:04}/{id}")
 }
 
 pub fn picture_part(id: Uuid) -> String {
     format!("{PICTURE}/{id}")
+}
+
+pub fn code_html_part(id: Uuid) -> String {
+    format!("{CODE}/{id}/index.html")
+}
+
+pub fn code_css_part(id: Uuid) -> String {
+    format!("{CODE}/{id}/styles.css")
+}
+
+pub fn code_js_part(id: Uuid) -> String {
+    format!("{CODE}/{id}/script.js")
+}
+
+fn parse_code_part(name: &str) -> Option<(Uuid, &str)> {
+    let rest = name.strip_prefix(CODE)?.strip_prefix('/')?;
+    let (id_str, file) = rest.split_once('/')?;
+    let id = Uuid::parse_str(id_str).ok()?;
+    match file {
+        "index.html" | "styles.css" | "script.js" => Some((id, file)),
+        _ => None,
+    }
 }
 
 fn boundary_index(name: &str) -> Option<usize> {
@@ -66,56 +72,15 @@ fn picture_id(name: &str) -> Option<Uuid> {
     Uuid::parse_str(name.strip_prefix(PICTURE)?.strip_prefix('/')?).ok()
 }
 
-/// One place for the bytes a hash stands for. Sorted keys make equal content equal.
 pub fn canonical_json(value: &Value) -> Vec<u8> {
-    let mut bytes = Vec::new();
-    write_canonical(value, &mut bytes);
-    bytes
+    canonical_json_owned(value.clone())
 }
 
-fn write_canonical(value: &Value, out: &mut Vec<u8>) {
-    match value {
-        Value::Null => out.extend_from_slice(b"null"),
-        Value::Bool(true) => out.extend_from_slice(b"true"),
-        Value::Bool(false) => out.extend_from_slice(b"false"),
-        Value::Number(number) => out.extend_from_slice(number.to_string().as_bytes()),
-        Value::String(text) => out.extend_from_slice(
-            serde_json::to_string(text)
-                .expect("serializing a JSON string is infallible")
-                .as_bytes(),
-        ),
-        Value::Array(items) => {
-            out.push(b'[');
-            for (index, item) in items.iter().enumerate() {
-                if index > 0 {
-                    out.push(b',');
-                }
-                write_canonical(item, out);
-            }
-            out.push(b']');
-        }
-        Value::Object(map) => {
-            let mut keys: Vec<&String> = map.keys().collect();
-            keys.sort();
-            out.push(b'{');
-            for (index, key) in keys.into_iter().enumerate() {
-                if index > 0 {
-                    out.push(b',');
-                }
-                out.extend_from_slice(
-                    serde_json::to_string(key)
-                        .expect("serializing a JSON object key is infallible")
-                        .as_bytes(),
-                );
-                out.push(b':');
-                write_canonical(&map[key], out);
-            }
-            out.push(b'}');
-        }
-    }
+pub fn canonical_json_owned(mut value: Value) -> Vec<u8> {
+    value.sort_all_objects();
+    serde_json::to_vec(&value).expect("serializing a JSON value is infallible")
 }
 
-/// Split a project into its parts. The same design always splits to the same bytes.
 pub fn split_project(project: &Project) -> Result<BTreeMap<String, PartData>> {
     project.validate()?;
     let value = serde_json::to_value(project).map_err(json)?;
@@ -130,20 +95,48 @@ pub fn split_project(project: &Project) -> Result<BTreeMap<String, PartData>> {
         Value::Array(pages) => pages,
         _ => return Err(Error("The project boundaries are not a list.".into())),
     };
-    for (index, page) in pages.iter().enumerate() {
+    for (index, mut page) in pages.into_iter().enumerate() {
         let id = page
             .get("id")
             .and_then(Value::as_str)
             .and_then(|id| Uuid::parse_str(id).ok())
             .ok_or_else(|| Error("A boundary in the project has no valid id.".into()))?;
+        if let Value::Object(map) = &mut page {
+            map.remove("code");
+        }
         parts.insert(
             boundary_part(index, id),
-            PartData::Json(canonical_json(page)),
+            PartData::Json(canonical_json_owned(page)),
         );
+        if let Some(code) = project.pages.get(index).and_then(|p| p.code.as_ref()) {
+            parts.insert(code_html_part(id), PartData::Code(code.html.as_bytes().to_vec()));
+            parts.insert(code_css_part(id), PartData::Code(code.css.as_bytes().to_vec()));
+            parts.insert(code_js_part(id), PartData::Code(code.js.as_bytes().to_vec()));
+        }
     }
 
-    // Optional fields that were skipped as empty still get a part with the right shape, so
-    // joining always has something to put back.
+    split_header(project, root, &mut parts)?;
+    Ok(parts)
+}
+
+pub(crate) fn split_project_header(project: &Project) -> Result<BTreeMap<String, PartData>> {
+    let mut header = project.clone();
+    header.pages.clear();
+    header.pictures.clear();
+    let Value::Object(mut root) = serde_json::to_value(&header).map_err(json)? else {
+        return Err(Error("The project did not serialize as an object.".into()));
+    };
+    root.remove("pages");
+    let mut parts = BTreeMap::new();
+    split_header(project, root, &mut parts)?;
+    Ok(parts)
+}
+
+fn split_header(
+    project: &Project,
+    mut root: Map<String, Value>,
+    parts: &mut BTreeMap<String, PartData>,
+) -> Result<()> {
     for (key, name, empty) in [
         ("reference", REFERENCE, Value::Array(vec![])),
         ("pointers", POINTERS, Value::Array(vec![])),
@@ -152,46 +145,62 @@ pub fn split_project(project: &Project) -> Result<BTreeMap<String, PartData>> {
         ("latestGeneration", DOSSIER, Value::Null),
     ] {
         let part = root.remove(key).unwrap_or(empty);
-        parts.insert(name.to_owned(), PartData::Json(canonical_json(&part)));
+        parts.insert(name.to_owned(), PartData::Json(canonical_json_owned(part)));
     }
 
     root.remove("pictures");
     parts.insert(
         SETTINGS.to_owned(),
-        PartData::Json(canonical_json(&Value::Object(root))),
+        PartData::Json(canonical_json_owned(Value::Object(root))),
     );
     for (id, uri) in &project.pictures {
-        let (mime, bytes) = decode_picture(uri)?;
-        parts.insert(picture_part(*id), PartData::Picture { mime, bytes });
+        ensure_picture_uri(uri)?;
+        parts.insert(picture_part(*id), PartData::Picture { uri: uri.clone() });
     }
-    Ok(parts)
+    Ok(())
 }
 
-/// Join parts back into a project, rejecting any part that is missing or does not add up.
 pub fn join_project(parts: &BTreeMap<String, PartData>) -> Result<Project> {
     let mut root = match read(parts, SETTINGS)? {
         Value::Object(map) => map,
         _ => return Err(Error("The project settings part is not an object.".into())),
     };
 
-    let mut pages: Vec<(usize, Value)> = Vec::new();
-    let mut pictures = Map::new();
+    let mut pages: Vec<(usize, Page)> = Vec::new();
+    let mut pictures = BTreeMap::new();
+    let mut code_parts: BTreeMap<Uuid, (Option<String>, Option<String>, Option<String>)> =
+        BTreeMap::new();
     for (name, part) in parts {
         if let Some(index) = boundary_index(name) {
-            let page = parse(name, part)?;
+            let page = match part {
+                PartData::Json(bytes) => match serde_json::from_slice::<Page>(bytes) {
+                    Ok(page) => page,
+                    Err(_) => serde_json::from_value(parse(name, part)?).map_err(json)?,
+                },
+                PartData::Code(_) | PartData::Picture { .. } => {
+                    return Err(Error(format!("The {name} part does not hold JSON.")));
+                }
+            };
             pages.push((index, page));
+        } else if let Some((id, file)) = parse_code_part(name) {
+            let PartData::Code(bytes) = part else {
+                return Err(Error(format!("The code part {name} does not hold code.")));
+            };
+            let text = String::from_utf8(bytes.clone())
+                .map_err(|error| Error(format!("The code part {name} is not valid UTF-8: {error}")))?;
+            let entry = code_parts.entry(id).or_default();
+            match file {
+                "index.html" => entry.0 = Some(text),
+                "styles.css" => entry.1 = Some(text),
+                "script.js" => entry.2 = Some(text),
+                _ => {}
+            }
         } else if let Some(id) = picture_id(name) {
-            let PartData::Picture { mime, bytes } = part else {
+            let PartData::Picture { uri } = part else {
                 return Err(Error(format!("The picture part {name} holds JSON.")));
             };
-            ensure(
-                mime.starts_with("image/") && !bytes.is_empty(),
-                format!("The picture part {name} is not a picture."),
-            )?;
-            pictures.insert(
-                id.to_string(),
-                Value::String(desegnos_core::limits::image_data_uri(mime, bytes)),
-            );
+            ensure_picture_uri(uri)?;
+            pictures.insert(id, Arc::clone(uri));
         }
     }
     pages.sort_by_key(|(index, _)| *index);
@@ -201,10 +210,16 @@ pub fn join_project(parts: &BTreeMap<String, PartData>) -> Result<Project> {
             "The saved project is missing a boundary.".to_string(),
         )?;
     }
-    root.insert(
-        "pages".into(),
-        Value::Array(pages.into_iter().map(|(_, page)| page).collect()),
-    );
+    for (_, page) in &mut pages {
+        if let Some((html, css, js)) = code_parts.remove(&page.id) {
+            page.code = Some(PageCode {
+                html: html.unwrap_or_default(),
+                css: css.unwrap_or_default(),
+                js: js.unwrap_or_default(),
+            });
+        }
+    }
+    root.insert("pages".into(), Value::Array(vec![]));
     root.insert("reference".into(), list(read(parts, REFERENCE)?)?);
     root.insert("pointers".into(), list(read(parts, POINTERS)?)?);
     root.insert("brief".into(), read(parts, BRIEF)?);
@@ -214,15 +229,18 @@ pub fn join_project(parts: &BTreeMap<String, PartData>) -> Result<Project> {
     }
     root.insert("latestGeneration".into(), read(parts, DOSSIER)?);
     if !pictures.is_empty() {
-        root.insert("pictures".into(), Value::Object(pictures));
+        root.remove("pictures");
     }
 
-    let project: Project = serde_json::from_value(Value::Object(root)).map_err(json)?;
+    let mut project: Project = serde_json::from_value(Value::Object(root)).map_err(json)?;
+    project.pages = pages.into_iter().map(|(_, page)| page).collect();
+    if !pictures.is_empty() {
+        project.pictures = pictures;
+    }
     project.validate()?;
     Ok(project)
 }
 
-/// An empty optional list may have been written as null; it means the same thing.
 fn list(value: Value) -> Result<Value> {
     match value {
         Value::Null => Ok(Value::Array(vec![])),
@@ -243,12 +261,20 @@ fn parse(name: &str, part: &PartData) -> Result<Value> {
         PartData::Json(bytes) => {
             serde_json::from_slice(bytes).map_err(|error| Error(format!("{name}: {error}")))
         }
+        PartData::Code(_) => Err(Error(format!("The {name} part holds code."))),
         PartData::Picture { .. } => Err(Error(format!("The {name} part holds a picture."))),
     }
 }
 
-/// Pictures are stored as canonical base64 data URIs, so the bytes round-trip exactly.
-fn decode_picture(uri: &Arc<str>) -> Result<(String, Vec<u8>)> {
+fn ensure_picture_uri(uri: &str) -> Result<()> {
+    let (mime, encoded) = desegnos_core::limits::split_image_data_uri(uri)?;
+    ensure(
+        mime.starts_with("image/") && !encoded.is_empty(),
+        "A project picture is not an embedded image.",
+    )
+}
+
+pub(crate) fn decode_picture(uri: &Arc<str>) -> Result<(String, Vec<u8>)> {
     let rest = uri
         .strip_prefix("data:")
         .ok_or_else(|| Error("A project picture is not a data URI.".into()))?;
@@ -268,4 +294,105 @@ fn decode_picture(uri: &Arc<str>) -> Result<(String, Vec<u8>)> {
 
 fn json(error: serde_json::Error) -> Error {
     Error(error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use desegnos_core::{Appearance, Viewport};
+
+    fn sample_project() -> Project {
+        Project::new(
+            "Untitled".into(),
+            Viewport {
+                width: 800,
+                height: 600,
+            },
+            Appearance::Light,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn join_reuses_picture_storage_and_preserves_legacy_header_pictures() {
+        let mut project = sample_project();
+        let id = Uuid::from_u128(1);
+        let uri: Arc<str> = Arc::from("data:image/gif;base64,R0lGODlhAQABAAAAOw==");
+        project.pictures.insert(id, uri.clone());
+        let mut parts = split_project(&project).unwrap();
+        let joined = join_project(&parts).unwrap();
+        assert_eq!(joined, project);
+        assert!(Arc::ptr_eq(&joined.pictures[&id], &uri));
+
+        let mut header = read(&parts, SETTINGS).unwrap();
+        header["pictures"] = serde_json::json!({ "not a UUID": "ignored legacy data" });
+        parts.insert(
+            SETTINGS.into(),
+            PartData::Json(canonical_json_owned(header.clone())),
+        );
+        assert_eq!(join_project(&parts).unwrap(), project);
+
+        parts.remove(&picture_part(id));
+        assert!(join_project(&parts).is_err());
+        header["pictures"] = serde_json::json!({ id.to_string(): uri });
+        parts.insert(
+            SETTINGS.into(),
+            PartData::Json(canonical_json_owned(header)),
+        );
+        assert_eq!(join_project(&parts).unwrap(), project);
+
+        parts.insert(
+            picture_part(id),
+            PartData::Picture {
+                uri: Arc::from("not a data URI"),
+            },
+        );
+        assert!(
+            join_project(&parts)
+                .unwrap_err()
+                .to_string()
+                .contains("base64 data URI")
+        );
+    }
+
+    #[test]
+    fn join_keeps_legacy_duplicate_field_parsing_and_rejects_corrupt_pages() {
+        let project = sample_project();
+        let mut parts = split_project(&project).unwrap();
+        let name = boundary_part(0, project.pages[0].id);
+        let mut bytes = br#"{"name":"shadowed field","#.to_vec();
+        bytes.extend_from_slice(&parts[&name].json().unwrap()[1..]);
+        parts.insert(name.clone(), PartData::Json(bytes));
+        assert_eq!(join_project(&parts).unwrap(), project);
+
+        parts.insert(name.clone(), PartData::Json(b"{".to_vec()));
+        assert!(
+            join_project(&parts)
+                .unwrap_err()
+                .to_string()
+                .contains(&name)
+        );
+        parts.insert(name, PartData::Json(b"{}".to_vec()));
+        assert!(
+            join_project(&parts)
+                .unwrap_err()
+                .to_string()
+                .contains("missing field")
+        );
+    }
+
+    #[test]
+    fn canonical_json_sorts_every_object_and_preserves_the_rest_byte_for_byte() {
+        let input: Value = serde_json::from_str(
+            r#"{
+                "z": {"b": 2, "a": {"y": [{"d": 4, "c": 3}], "x": 1e100}},
+                "a": ["é", {"q": -0.0, "p": 9007199254740993}, "\u0007\n\"\\/"],
+                "m": {"nested": {"b": true, "a": null}}
+            }"#,
+        )
+        .unwrap();
+        let expected = r#"{"a":["é",{"p":9007199254740993,"q":-0.0},"\u0007\n\"\\/"],"m":{"nested":{"a":null,"b":true}},"z":{"a":{"x":1e+100,"y":[{"c":3,"d":4}]},"b":2}}"#.as_bytes();
+        assert_eq!(canonical_json_owned(input.clone()), expected);
+        assert_eq!(canonical_json(&input), expected);
+    }
 }

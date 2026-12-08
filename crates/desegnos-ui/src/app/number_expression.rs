@@ -1,18 +1,9 @@
-//! React's `numberExpression.ts`: arithmetic in compact number fields.
-//!
-//! Typing accepts arithmetic (`120*2`, `(10+5)*2`, `100/3`) and relative entries
-//! (`+16`, `*2`, `/2`; subtraction is `+-8` because a leading `-` is an absolute number).
-//! Units typed by habit (`24px`, `50%`) are ignored and results round to two decimals.
-//! Anything else resolves to `None` and the field keeps its previous value.
 
-/// The CSS units a stray suffix may name, longest alternatives first as in React.
 const UNITS: [&str; 21] = [
     "vmin", "vmax", "rem", "deg", "rad", "turn", "px", "pt", "pc", "cm", "mm", "in", "ch", "ex",
     "fr", "ms", "em", "s", "vh", "vw", "%",
 ];
 
-/// Turn a field draft into the text to commit, or `None` when it is not arithmetic.
-/// An empty draft resolves to the empty string so optional fields can be cleared.
 pub(super) fn resolve(input: &str, current: &str) -> Option<String> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
@@ -47,7 +38,6 @@ fn skip_space(cursor: &mut Cursor<'_>) {
     }
 }
 
-/// `24px` -> `24`, `24px + 8px` -> `24 + 8`; only strips a unit directly after a number.
 fn strip_units(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
@@ -90,7 +80,6 @@ fn unit_len(rest: &[u8]) -> Option<usize> {
     })
 }
 
-/// `[0-9]+(\.[0-9]*)?` or `\.[0-9]+`, as React's number pattern reads it.
 fn read_number(text: &str, start: usize) -> Option<(usize, f64)> {
     let bytes = text.as_bytes();
     let mut i = start;
@@ -226,7 +215,6 @@ fn read_primary(cursor: &mut Cursor<'_>) -> Option<f64> {
     Some(value)
 }
 
-/// Round to at most two decimals as `Math.round` does, and normalise negative zero.
 fn round_number(value: f64) -> f64 {
     let rounded = (value * 100. + 0.5).floor() / 100.;
     if rounded == 0. { 0. } else { rounded }

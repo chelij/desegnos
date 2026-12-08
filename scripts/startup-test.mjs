@@ -32,7 +32,7 @@ async function socketOwner(path) {
     let fds;
     try { fds = await readdir(`/proc/${pid}/fd`); } catch { continue; }
     for (const fd of fds) {
-      try { if (inodes.has(await readlink(`/proc/${pid}/fd/${fd}`))) return Number(pid); } catch { /* the descriptor closed */ }
+      try { if (inodes.has(await readlink(`/proc/${pid}/fd/${fd}`))) return Number(pid); } catch {   }
     }
   }
   return null;
@@ -77,8 +77,6 @@ async function isolated() {
   assert.ok((await readlink(`/proc/${process.ppid}/exe`)).endsWith('/dbus-run-session'), 'Startup must run inside its private dbus-run-session');
   const socketPath = `/tmp/.X11-unix/X${display[1]}`;
   const lockPath = `/tmp/.X${display[1]}-lock`;
-  // A display wrapper that reserves per-display lock files can name their directory inside the
-  // private runtime directory here; a plain xvfb-run has none.
   const guardDirectory = process.env.DESEGNOS_XVFB_GUARD_DIR;
   const guardLockPath = guardDirectory ? join(process.env.XDG_RUNTIME_DIR, guardDirectory, display[1]) : null;
   const displayResources = {};
@@ -89,8 +87,6 @@ async function isolated() {
   const ownership = { display: process.env.DISPLAY, serverPid: null, socketPath, lockPath, guardLockPath, displayResources, ownershipVerified: false };
   await writeFile(join(scratch, 'display.json'), JSON.stringify(ownership));
   assert.ok(displayResources[socketPath].exists, 'The owned X socket is missing');
-  // The server is whichever process holds the display's listening socket; lock files are optional
-  // (a guarded Xvfb may run with -nolock), but any that exist must name the same process.
   const serverPid = await socketOwner(socketPath);
   assert.ok(serverPid, 'No process of this user owns the isolated X socket');
   const guarded = Boolean(guardLockPath && displayResources[guardLockPath].exists);

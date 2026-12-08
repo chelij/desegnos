@@ -1,11 +1,32 @@
 use serde::{Serialize, Serializer, ser::SerializeMap, ser::SerializeSeq};
 use serde_json::Value;
 
-/// Structured output follows schema property order. Keep identifiers and discriminators
-/// ahead of content, and recursive children last. Do this only on the wire: changing
-/// serde_json's global map ordering would also change persisted project fingerprints.
 pub(crate) fn serialize_body(body: &Value) -> serde_json::Result<Vec<u8>> {
     serde_json::to_vec(&WireValue(body, false))
+}
+
+pub(crate) fn serialize_responses(
+    body: &Value,
+    input: &impl Serialize,
+) -> serde_json::Result<Vec<u8>> {
+    serde_json::to_vec(&WireResponses(body, input))
+}
+
+struct WireResponses<'a, T>(&'a Value, &'a T);
+
+impl<T: Serialize> Serialize for WireResponses<'_, T> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let body = self.0.as_object().ok_or_else(|| serde::ser::Error::custom("Expected a request object"))?;
+        let mut map = serializer.serialize_map(Some(body.len()))?;
+        for (key, value) in body {
+            if key == "input" {
+                map.serialize_entry(key, self.1)?;
+            } else {
+                map.serialize_entry(key, &WireValue(value, key == "properties"))?;
+            }
+        }
+        map.end()
+    }
 }
 
 struct WireValue<'a>(&'a Value, bool);

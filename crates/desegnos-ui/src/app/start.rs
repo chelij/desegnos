@@ -45,7 +45,6 @@ fn opened_label(opened_at_ms: u64) -> String {
     }
 }
 
-/// `openedTitle()` in `StartPage.tsx`: the exact open time, empty when unknown.
 fn opened_title(opened_at_ms: u64) -> String {
     chrono::DateTime::from_timestamp_millis(opened_at_ms as i64)
         .map(|date| {
@@ -56,7 +55,6 @@ fn opened_title(opened_at_ms: u64) -> String {
         .unwrap_or_default()
 }
 
-/// `editedAgo()` in `RecoveryList.tsx`: how long ago a recovery was edited.
 fn edited_ago(edited_at_ms: u64) -> String {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -74,13 +72,11 @@ fn edited_ago(edited_at_ms: u64) -> String {
     }
 }
 
-/// Enter and Space activate a focused control, as a native button does.
 fn pressed(event: &KeyDownEvent) -> bool {
     matches!(event.keystroke.key.as_str(), "enter" | "space" | " ")
 }
 
 impl AppView {
-    /// The focus handle for one Home control, reused across frames so Tab keeps its place.
     fn start_handle(&mut self, key: &str, cx: &mut Context<Self>) -> FocusHandle {
         if let Some(handle) = self.start_focus.get(key) {
             return handle.clone();
@@ -104,7 +100,6 @@ impl AppView {
         self.native_busy || !self.pending.is_empty() || !self.native_queue.is_empty()
     }
 
-    /// `.recovery-confirmation`: the inline warning that replaces a row's discard actions.
     fn recovery_confirmation(ids: &[String], busy: bool, cx: &Context<Self>) -> Div {
         let ids = ids.to_vec();
         let discard =
@@ -146,7 +141,6 @@ impl AppView {
             )
     }
 
-    /// `.start-preview`: an 8/5 tile on the canvas dot bed with the template outline on top.
     fn start_preview(
         &self,
         kind: CanvasTemplate,
@@ -157,8 +151,6 @@ impl AppView {
     ) -> Div {
         let t = theme::tokens(cx);
         let dot_colour = t.start_dot;
-        // `.start-preview svg` fills the padded bed, and the drawing's 180x120 viewBox
-        // keeps its 3:2 ratio (`preserveAspectRatio` meet): contain, then centre.
         let inner_width = (bed.0 - theme::SPACE_3 * 2.).max(0.);
         let inner_height = (bed.1 - theme::SPACE_3 * 2.).max(0.);
         let outline_width = inner_width.min(inner_height * 3. / 2.);
@@ -176,8 +168,6 @@ impl AppView {
                 gpui::canvas(
                     |_, _, _| {},
                     move |bounds: Bounds<Pixels>, _, window, _| {
-                        // `radial-gradient(circle, var(--start-dot) 1px, transparent 1.2px)`
-                        // on an 8px step: a 1px-radius dot, as on the canvas bed.
                         const STEP: f32 = 8.;
                         const RADIUS: f32 = 1.;
                         let mut y = 4.;
@@ -205,8 +195,6 @@ impl AppView {
                 .left_0()
                 .size_full(),
             )
-            // `Svg` paints only when its own style carries a colour, so the outline
-            // gets the tile's line colour here instead of inheriting it.
             .child(
                 svg()
                     .path(preview_asset(kind))
@@ -269,8 +257,6 @@ impl AppView {
                     .border_t_1()
                     .border_color(t.border_soft)
                     .text_size(px(theme::TEXT_MD))
-                    // The name sits in a button, whose line height React leaves at the font's
-                    // own: one 13 px line.
                     .line_height(px(theme::TEXT_MD))
                     .font_weight(theme::WEIGHT_SEMIBOLD)
                     .text_color(t.text)
@@ -293,11 +279,18 @@ impl AppView {
 
     pub(super) fn render_home(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let t = theme::tokens(cx);
+        let focus_colour = t.focus;
+        let focus_ring = move |d: Div| d.border_2().border_color(focus_colour);
+        let stateful_focus_ring = move |d: gpui::Stateful<Div>| d.border_2().border_color(focus_colour);
+        let heading = |text: &'static str| {
+            div()
+                .text_size(px(theme::TEXT_LG))
+                .font_weight(theme::WEIGHT_SEMIBOLD)
+                .child(theme::tracked(text, theme::TEXT_LG, -0.01))
+        };
         let busy = self.start_busy();
         let width = f32::from(window.viewport_size().width);
         let compact = width <= 860.;
-        // `.start-rail` collapses to an icon-only 52 px strip with a floating
-        // preferences card, then the tiles drop to one column.
         let narrow = width <= 620.;
         let rail_width = if narrow {
             52.
@@ -323,12 +316,8 @@ impl AppView {
         } else {
             theme::SPACE_9
         };
-        // `.start-content-inner` caps the column at 1280 px, and the tile grid is 1fr
-        // inside it, so tiles stop growing once the window passes that width.
         let content_width = (width - rail_width - padding * 2.).min(1280.);
         let tile_width = ((content_width - gap * (columns as f32 - 1.)) / columns as f32).max(80.);
-        // React's 180x120 preview drawing sets the height: it fills the padded width at 3:2,
-        // which overrides the bed's nominal 8:5 (measured: 138 px in a 1380 px window).
         let preview_inner = tile_width - 2. - theme::SPACE_3 * 2.;
         let preview_height = preview_inner * 2. / 3. + theme::SPACE_3 * 2.;
         let mut body = div()
@@ -413,9 +402,7 @@ impl AppView {
                 .font_weight(theme::WEIGHT_MEDIUM)
                 .text_color(t.text)
                 .cursor_pointer()
-                .when(focused, move |d| {
-                    d.border_2().border_color(t.focus)
-                })
+                .when(focused, stateful_focus_ring)
                 .hover(move |d| d.bg(t.surface_muted))
                 .active(move |d| d.bg(t.surface_sunken))
                 .child(icon(icon_name, 16., t.muted));
@@ -480,9 +467,7 @@ impl AppView {
             .font_weight(theme::WEIGHT_MEDIUM)
             .cursor_pointer()
             .track_focus(&preferences_handle)
-            .when(preferences_focused, move |d| {
-                d.border_2().border_color(t.focus)
-            })
+            .when(preferences_focused, stateful_focus_ring)
             .hover(move |d| d.bg(t.surface_muted))
             .child(icon("properties", 16., t.muted));
         let summary = if narrow {
@@ -522,9 +507,7 @@ impl AppView {
                 .rounded(px(theme::RADIUS_XS))
                 .border_1()
                 .border_color(if show_start { t.focus } else { t.border })
-                .when(launch_focused, move |d| {
-                    d.border_2().border_color(t.focus)
-                })
+                .when(launch_focused, focus_ring)
                 .bg(if show_start { t.accent } else { t.surface_raised })
                 .flex()
                 .items_center()
@@ -560,8 +543,6 @@ impl AppView {
                 .on_click(cx.listener(move |s, _, _, cx| {
                     s.invoke("set_show_start_page", json!({"value":!show_start}), cx)
                 }));
-            // `.start-pref` becomes a card floating beside the collapsed rail. It
-            // lives outside the rail so it paints over the scrolled content.
             if narrow {
                 floating = Some(
                     div()
@@ -598,59 +579,29 @@ impl AppView {
                     .flex_col()
                     .gap(px(theme::SPACE_5))
                     .child(
-                        div()
-                            .text_size(px(theme::TEXT_LG))
-                            // `.start-section-title` inherits the page's 1.45 leading: one
-                            // 15 px line, 21.75 px tall, not the text style's 1.618.
-                            .line_height(px(theme::TEXT_LG * 1.45))
-                            .font_weight(theme::WEIGHT_SEMIBOLD)
-                            .child(theme::tracked("New", theme::TEXT_LG, -0.01)),
+                        heading("New").line_height(px(theme::TEXT_LG * 1.45)),
                     )
                     .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap(px(gap))
-                            .child(self.start_tile(
-                                CanvasTemplate::Blank,
-                                "Blank canvas",
-                                (tile_width, preview_height),
-                                busy,
-                                window,
-                                cx,
-                            ))
-                            .child(self.start_tile(
-                                CanvasTemplate::Website,
-                                "Website",
-                                (tile_width, preview_height),
-                                busy,
-                                window,
-                                cx,
-                            ))
-                            .child(self.start_tile(
-                                CanvasTemplate::AppScreen,
-                                "App screen",
-                                (tile_width, preview_height),
-                                busy,
-                                window,
-                                cx,
-                            ))
-                            .child(self.start_tile(
-                                CanvasTemplate::SlideDeck,
-                                "Slide deck",
-                                (tile_width, preview_height),
-                                busy,
-                                window,
-                                cx,
-                            ))
-                            .child(self.start_tile(
-                                CanvasTemplate::SocialImage,
-                                "Social image",
-                                (tile_width, preview_height),
-                                busy,
-                                window,
-                                cx,
-                            )),
+                        {
+                            let mut tiles = div().flex().flex_wrap().gap(px(gap));
+                            for (template, label) in [
+                                (CanvasTemplate::Blank, "Blank canvas"),
+                                (CanvasTemplate::Website, "Website"),
+                                (CanvasTemplate::AppScreen, "App screen"),
+                                (CanvasTemplate::SlideDeck, "Slide deck"),
+                                (CanvasTemplate::SocialImage, "Social image"),
+                            ] {
+                                tiles = tiles.child(self.start_tile(
+                                    template,
+                                    label,
+                                    (tile_width, preview_height),
+                                    busy,
+                                    window,
+                                    cx,
+                                ));
+                            }
+                            tiles
+                        }
                     ),
             );
         let recoveries = self.recoveries();
@@ -665,12 +616,7 @@ impl AppView {
                 .flex()
                 .flex_col()
                 .gap(px(theme::SPACE_4))
-                .child(
-                    div()
-                        .text_size(px(theme::TEXT_LG))
-                        .font_weight(theme::WEIGHT_SEMIBOLD)
-                        .child(theme::tracked("Unsaved work", theme::TEXT_LG, -0.01)),
-                );
+                .child(heading("Unsaved work"));
             for recovery in recoveries {
                 let id = recovery["projectId"].as_str().unwrap_or_default().to_owned();
                 let name = recovery["name"].as_str().unwrap_or("Untitled").to_owned();
@@ -855,6 +801,19 @@ impl AppView {
                 let key_pin_path = path.clone();
                 let key_forget_path = path.clone();
                 let row_path = path.clone();
+                let key_action = |action: &'static str, payload: Value| {
+                    cx.listener(move |s, event: &KeyDownEvent, _, cx| {
+                        if pressed(event) {
+                            cx.stop_propagation();
+                            s.invoke(action, payload.clone(), cx);
+                        }
+                    })
+                };
+                let click_action = |action: &'static str, payload: Value| {
+                    cx.listener(move |s, _: &ClickEvent, _, cx| {
+                        s.invoke(action, payload.clone(), cx)
+                    })
+                };
                 table = table.child(
                     div()
                         .id(SharedString::from(format!("recent-{path}")))
@@ -866,7 +825,6 @@ impl AppView {
                         .border_color(t.border_soft)
                         .when(row_focused, move |d| d.bg(t.surface_muted))
                         .hover(move |d| d.bg(t.surface_muted))
-                        // `.start-recent` opens on a double click anywhere but the actions.
                         .on_click(cx.listener(move |s, e: &ClickEvent, _, cx| {
                             if matches!(e, ClickEvent::Mouse(mouse) if mouse.up.click_count >= 2) {
                                 s.invoke(
@@ -895,29 +853,16 @@ impl AppView {
                                 .truncate()
                                 .tooltip(ui::tip(name_tip))
                                 .track_focus(&open_focus)
-                                .when(open_focused, move |d| {
-                                    d.border_2().border_color(t.focus)
-                                })
+                                .when(open_focused, stateful_focus_ring)
                                 .child(name)
-                                .on_key_down(cx.listener(
-                                    move |s, event: &KeyDownEvent, _, cx| {
-                                        if pressed(event) {
-                                            cx.stop_propagation();
-                                            s.invoke(
-                                                "open_recent_project",
-                                                json!({"path":key_open_path}),
-                                                cx,
-                                            );
-                                        }
-                                    },
+                                .on_key_down(key_action(
+                                    "open_recent_project",
+                                    json!({"path":key_open_path}),
                                 ))
-                                .on_click(cx.listener(move |s, _, _, cx| {
-                                    s.invoke(
-                                        "open_recent_project",
-                                        json!({"path":open_path}),
-                                        cx,
-                                    )
-                                })),
+                                .on_click(click_action(
+                                    "open_recent_project",
+                                    json!({"path":open_path}),
+                                )),
                         )
                         .child(
                             div()
@@ -956,28 +901,15 @@ impl AppView {
                                     ui::icon_action(pin_id, "pin", 14., pin_colour, cx)
                                         .tooltip(ui::tip(if pinned { "Unpin" } else { "Pin" }))
                                         .track_focus(&pin_focus)
-                                        .when(pin_focused, move |d| {
-                                            d.border_2().border_color(t.focus)
-                                        })
-                                        .on_key_down(cx.listener(
-                                            move |s, event: &KeyDownEvent, _, cx| {
-                                                if pressed(event) {
-                                                    cx.stop_propagation();
-                                                    s.invoke(
-                                                        "set_recent_project_pin",
-                                                        json!({"path":key_pin_path,"pinned":!pinned}),
-                                                        cx,
-                                                    );
-                                                }
-                                            },
+                                        .when(pin_focused, stateful_focus_ring)
+                                        .on_key_down(key_action(
+                                            "set_recent_project_pin",
+                                            json!({"path":key_pin_path,"pinned":!pinned}),
                                         ))
-                                        .on_click(cx.listener(move |s, _, _, cx| {
-                                            s.invoke(
-                                                "set_recent_project_pin",
-                                                json!({"path":pin_path,"pinned":!pinned}),
-                                                cx,
-                                            )
-                                        })),
+                                        .on_click(click_action(
+                                            "set_recent_project_pin",
+                                            json!({"path":pin_path,"pinned":!pinned}),
+                                        )),
                                 )
                                 .child(
                                     ui::icon_action(
@@ -992,28 +924,15 @@ impl AppView {
                                     .group_hover(group, |d| d.opacity(1.))
                                     .tooltip(ui::tip("Remove from recent projects"))
                                     .track_focus(&forget_focus)
-                                    .when(forget_focused, move |d| {
-                                        d.border_2().border_color(t.focus)
-                                    })
-                                    .on_key_down(cx.listener(
-                                        move |s, event: &KeyDownEvent, _, cx| {
-                                            if pressed(event) {
-                                                cx.stop_propagation();
-                                                s.invoke(
-                                                    "forget_recent_project",
-                                                    json!({"path":key_forget_path}),
-                                                    cx,
-                                                );
-                                            }
-                                        },
+                                    .when(forget_focused, stateful_focus_ring)
+                                    .on_key_down(key_action(
+                                        "forget_recent_project",
+                                        json!({"path":key_forget_path}),
                                     ))
-                                    .on_click(cx.listener(move |s, _, _, cx| {
-                                        s.invoke(
-                                            "forget_recent_project",
-                                            json!({"path":forget_path}),
-                                            cx,
-                                        )
-                                    })),
+                                    .on_click(click_action(
+                                        "forget_recent_project",
+                                        json!({"path":forget_path}),
+                                    )),
                                 ),
                         ),
                 );
@@ -1023,12 +942,7 @@ impl AppView {
                     .flex()
                     .flex_col()
                     .gap(px(theme::SPACE_4))
-                    .child(
-                        div()
-                            .text_size(px(theme::TEXT_LG))
-                            .font_weight(theme::WEIGHT_SEMIBOLD)
-                            .child(theme::tracked("Recent", theme::TEXT_LG, -0.01)),
-                    )
+                    .child(heading("Recent"))
                     .child(table),
             );
         }

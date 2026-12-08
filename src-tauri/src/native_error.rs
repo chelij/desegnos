@@ -2,7 +2,7 @@ use crate::native_files::NativeResult;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-#[derive(ts_rs::TS, Clone, Copy, Serialize, Deserialize)]
+#[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum NativeErrorKind {
     Command,
@@ -13,12 +13,10 @@ pub enum NativeErrorKind {
 }
 
 impl NativeErrorKind {
-    /// The `map_err` argument that turns a command's error into a typed `NativeFailure`.
     pub fn failure<E: Serialize>(self) -> impl Fn(E) -> NativeFailure {
         move |error| NativeFailure::from_serializable(error, self)
     }
 
-    /// Run a command's body, typing its error as a `NativeFailure`.
     pub fn run<T, E: Serialize>(
         self,
         body: impl FnOnce() -> Result<T, E>,
@@ -26,7 +24,6 @@ impl NativeErrorKind {
         body().map_err(self.failure())
     }
 
-    /// Async twin of `run` for commands whose body awaits.
     pub async fn run_async<T>(
         self,
         body: impl std::future::Future<Output = NativeResult<T>>,
@@ -35,12 +32,11 @@ impl NativeErrorKind {
     }
 }
 
-#[derive(ts_rs::TS, Serialize)]
+#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NativeFailure {
     pub kind: NativeErrorKind,
     pub message: String,
-    #[ts(skip)]
     #[serde(flatten)]
     details: Map<String, Value>,
 }
@@ -66,7 +62,6 @@ impl NativeFailure {
             .get("kind")
             .and_then(|value| serde_json::from_value(value.clone()).ok())
             .unwrap_or(kind);
-        // Preserve recovery codes, provider errors and browser URLs alongside the native kind.
         details.remove("kind");
         Self {
             kind,

@@ -1,7 +1,3 @@
-//! Small property-panel controls: draft fields that commit on Enter or blur, segmented
-//! choices, check rows and collapsible sections. Values arrive as `Option`, where `None` is
-//! the "Mixed" state of a multi-selection. Every control commits through a closure that gets
-//! the raw draft text, so one control can edit all selected layers.
 use super::*;
 use super::properties::number;
 use gpui_component::{
@@ -13,19 +9,16 @@ use gpui_component::{
 pub(super) type Commit = Rc<dyn Fn(&mut AppView, &str, &mut Context<AppView>)>;
 pub(super) type Resolve = Rc<dyn Fn(&str, &str) -> Option<String>>;
 pub(super) type SliderCommit = Rc<dyn Fn(&mut AppView, f64, &mut Context<AppView>)>;
+pub(super) type SliderPreview = Rc<dyn Fn(&AppView, f64) -> Option<(Project, Option<Uuid>)>>;
+pub(super) type TextPreview = Rc<dyn Fn(&AppView, &str) -> Option<(Project, Option<Uuid>)>>;
 
-/// React's `useFieldDraft` constraint: what a draft must be before it commits, and the hint
-/// shown under the field when the last entry was rejected.
 #[derive(Clone)]
 pub(super) struct FieldRule {
     valid: Rc<dyn Fn(&str) -> bool>,
     constraint: SharedString,
-    /// React's `resolve`: turns a draft into the text to commit, or `None` when invalid.
     resolve: Option<Resolve>,
-    /// The bounds the value is checked against and a scrub clamps to.
     min: Option<f64>,
     max: Option<f64>,
-    /// React's `normalise`, for values such as an angle that has a natural range.
     normalise: Option<Rc<dyn Fn(f64) -> f64>>,
 }
 
@@ -44,7 +37,6 @@ impl FieldRule {
         }
     }
 
-    /// React's `CompactNumberField`: a number within the field's bounds.
     pub(super) fn number(min: Option<f64>, max: Option<f64>) -> Self {
         Self::new(
             move |text| number(text).is_some_and(|value| within(value, min, max)),
@@ -54,7 +46,6 @@ impl FieldRule {
         .arithmetic()
     }
 
-    /// A number field that accepts an empty draft to clear the value.
     pub(super) fn optional_number(min: Option<f64>, max: Option<f64>) -> Self {
         Self::new(
             move |text| {
@@ -66,7 +57,6 @@ impl FieldRule {
         .arithmetic()
     }
 
-    /// A boundary side: a whole number within `min..=max`.
     pub(super) fn whole(min: f64, max: f64) -> Self {
         Self::new(
             move |text| {
@@ -84,7 +74,6 @@ impl FieldRule {
         .arithmetic()
     }
 
-    /// Apply `normalise` to a scrubbed value before it commits.
     pub(super) fn normalised(mut self, normalise: impl Fn(f64) -> f64 + 'static) -> Self {
         self.normalise = Some(Rc::new(normalise));
         self
@@ -124,16 +113,12 @@ fn number_constraint(min: Option<f64>, max: Option<f64>) -> String {
     }
 }
 
-/// React's `PropsSection add`: a header '+' with its tooltip label, whether its row is open,
-/// and what pressing it does.
 pub(super) struct SectionAdd {
     pub(super) label: &'static str,
     pub(super) expanded: bool,
     pub(super) action: fn(&mut AppView, &mut Context<AppView>),
 }
 
-/// A labelled text field's own text: its draft key, the muted label above it, the current
-/// value (`None` when a multi-selection differs) and the placeholder of an empty draft.
 pub(super) struct LabeledText<'a> {
     pub(super) key: &'a str,
     pub(super) label: &'a str,
@@ -145,14 +130,11 @@ pub(super) struct PropertyInput {
     pub(super) state: Entity<InputState>,
     pub(super) initial: String,
     pub(super) commit: Commit,
-    /// Multiline code editors keep Enter for newlines; ordinary fields commit on it.
+    pub(super) preview: Option<TextPreview>,
     pub(super) enter_commits: bool,
-    /// What the field accepts, when a rejected entry must be explained rather than kept.
     pub(super) rule: Option<FieldRule>,
 }
 
-/// React's prefix scrub: dragging a number field's label changes its value by one unit per
-/// two pixels, ten while Shift is held, and commits once on release.
 pub(super) struct Scrub {
     key: String,
     start: f64,
@@ -169,17 +151,13 @@ pub(super) struct PropertyFields {
     pub(super) inputs: BTreeMap<String, PropertyInput>,
     pub(super) pickers: BTreeMap<String, Entity<gpui_component::color_picker::ColorPickerState>>,
     pub(super) images: BTreeMap<Uuid, Option<Arc<Image>>>,
-    /// Decoded thumbnails for request attachment chips, by attachment id.
     pub(super) attachment_images: BTreeMap<String, Option<Arc<Image>>>,
     pub(super) images_loading: usize,
     pub(super) sliders: BTreeMap<String, Entity<gpui_component::slider::SliderState>>,
-    /// The slider's dragged value while the pointer is down; it commits once on release.
     pub(super) slider_preview: Option<f64>,
     pub(super) slider_commit: Option<SliderCommit>,
-    /// The number field whose prefix is being dragged, and the value it shows meanwhile.
+    pub(super) slider_preview_project: Option<SliderPreview>,
     pub(super) scrub: Option<Scrub>,
-    /// The hint under a field whose last entry was rejected, with the attempt that showed it so
-    /// an older timer cannot clear a newer hint.
     pub(super) constraints: BTreeMap<String, (u64, SharedString)>,
     pub(super) constraint_attempt: u64,
 }
@@ -191,6 +169,7 @@ impl PropertyFields {
         self.sliders.clear();
         self.slider_preview = None;
         self.slider_commit = None;
+        self.slider_preview_project = None;
         self.scrub = None;
         self.images.clear();
         self.attachment_images.clear();
@@ -198,7 +177,6 @@ impl PropertyFields {
     }
 }
 
-/// Numbers show rounded to at most two decimals, like every other editor field.
 pub(super) fn shown_number(value: f64) -> String {
     let rounded = (value * 100.).round() / 100.;
     if rounded.fract() == 0. {
@@ -208,9 +186,18 @@ pub(super) fn shown_number(value: f64) -> String {
     }
 }
 
+pub(super) enum NumberFieldPrefix<'a> {
+    Text(&'a str),
+    Icon(&'a str),
+}
+
+impl<'a> From<&'a str> for NumberFieldPrefix<'a> {
+    fn from(prefix: &'a str) -> Self {
+        Self::Text(prefix)
+    }
+}
+
 impl AppView {
-    /// React's `busy`: an edit is in flight or queued, so every property field and action is
-    /// inert until it lands.
     pub(super) fn properties_busy(&self) -> bool {
         self.pending.iter().any(|p| p.command == "edit_project")
             || self
@@ -219,7 +206,6 @@ impl AppView {
                 .any(|(command, ..)| command == "edit_project")
     }
 
-    /// A dock action that goes inert while an edit is in flight, like React's `disabled`.
     pub(super) fn property_action(
         &self,
         action: Stateful<Div>,
@@ -247,19 +233,22 @@ impl AppView {
     ) -> Entity<InputState> {
         if let Some(existing) = self.property_fields.inputs.get(key) {
             let state = existing.state.clone();
-            let initial = existing.initial.clone();
-            let focused = state.read(cx).focus_handle(cx).is_focused(window);
-            let current = state.read(cx).value().to_string();
-            // A native draft may lag behind a React-style echo; only acknowledge a matching
-            // text, and only overwrite a field the user is not editing.
-            let replaced = !focused && initial != value && current == initial;
+            let (replaced, adopt_initial) = if existing.initial == value {
+                (false, false)
+            } else {
+                let input = state.read(cx);
+                let current = input.text();
+                let replaced = !input.focus_handle(cx).is_focused(window)
+                    && current == existing.initial.as_str();
+                (replaced, replaced || current == value)
+            };
             if replaced {
                 state.update(cx, |input, cx| {
                     input.set_value(value.to_owned(), window, cx)
                 });
             }
             if let Some(existing) = self.property_fields.inputs.get_mut(key) {
-                if replaced || current == value {
+                if adopt_initial {
                     existing.initial = value.to_owned();
                 }
                 existing.commit = commit;
@@ -269,21 +258,28 @@ impl AppView {
             return state;
         }
         let state = cx.new(|cx| {
-            let input = InputState::new(window, cx).placeholder(placeholder.to_owned());
-            let input = match mode {
-                FieldMode::Multiline => input.multi_line(true),
-                FieldMode::Password => input.masked(true),
-                FieldMode::SingleClearing => input.clean_on_escape(),
-                FieldMode::Single => input,
-            };
-            input.default_value(value.to_owned())
+            mode.input(InputState::new(window, cx).placeholder(placeholder.to_owned()))
+                .default_value(value.to_owned())
         });
         let owned = key.to_owned();
         cx.subscribe_in(&state, window, move |s, input, event, window, cx| {
-            if matches!(event, InputEvent::Change)
-                && s.property_fields.constraints.remove(&owned).is_some()
-            {
-                cx.notify();
+            if matches!(event, InputEvent::Change) {
+                let mut changed = s.property_fields.constraints.remove(&owned).is_some();
+                if let Some(preview) = s
+                    .property_fields
+                    .inputs
+                    .get(&owned)
+                    .and_then(|field| field.preview.clone())
+                {
+                    let live = input.read(cx).value().to_string();
+                    if let Some((project, page)) = preview(s, &live) {
+                        s.show_preview(project, page);
+                        changed = true;
+                    }
+                }
+                if changed {
+                    cx.notify();
+                }
             }
             let commit_now = match event {
                 InputEvent::Blur => true,
@@ -329,10 +325,17 @@ impl AppView {
                 None => text.clone(),
             };
             if resolved == initial {
+                if s.property_fields
+                    .inputs
+                    .get(&owned)
+                    .is_some_and(|field| field.preview.is_some())
+                {
+                    s.refresh();
+                    cx.notify();
+                }
                 return;
             }
             if resolved != text {
-                // Show the resolved expression before the edit lands, like React.
                 input.update(cx, |input, cx| {
                     input.set_value(resolved.clone(), window, cx)
                 });
@@ -347,6 +350,7 @@ impl AppView {
                 state: state.clone(),
                 initial: value.to_owned(),
                 commit,
+                preview: None,
                 enter_commits,
                 rule,
             },
@@ -354,7 +358,6 @@ impl AppView {
         state
     }
 
-    /// Keep the rejected draft, like React, and explain it under the field for a moment.
     fn show_constraint(&mut self, key: &str, constraint: SharedString, cx: &mut Context<Self>) {
         self.property_fields.constraint_attempt += 1;
         let attempt = self.property_fields.constraint_attempt;
@@ -380,7 +383,6 @@ impl AppView {
         cx.notify();
     }
 
-    /// React's `.property-constraint`: the hint a rejected entry leaves under its field.
     pub(super) fn constraint_hint(&self, key: &str, cx: &App) -> Option<Div> {
         let (_, constraint) = self.property_fields.constraints.get(key)?;
         let t = crate::theme::tokens(cx);
@@ -430,7 +432,6 @@ impl AppView {
             .child(crate::ui::field_input(&state, cx).disabled(busy))
     }
 
-    /// A `.dock-field`: a muted label above a full-width text input.
     pub(super) fn field_labeled_text(
         &mut self,
         field: LabeledText<'_>,
@@ -473,6 +474,91 @@ impl AppView {
             .child(crate::ui::field_input(&state, cx).disabled(busy))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn field_note(
+        &mut self,
+        key: &str,
+        label: &str,
+        value: &str,
+        placeholder: &str,
+        commit: impl Fn(&mut AppView, &str, &mut Context<AppView>) + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let state = self.property_state(
+            key,
+            value,
+            placeholder,
+            FieldMode::Multiline,
+            false,
+            Rc::new(commit),
+            None,
+            window,
+            cx,
+        );
+        let t = crate::theme::tokens(cx);
+        div()
+            .w_full()
+            .min_w(px(0.))
+            .flex()
+            .flex_col()
+            .gap(px(crate::theme::SPACE_3))
+            .child(
+                div()
+                    .text_size(px(crate::theme::TEXT_XS))
+                    .font_weight(crate::theme::WEIGHT_REGULAR)
+                    .text_color(t.muted)
+                    .child(label.to_owned()),
+            )
+            .child(
+                Input::new(&state)
+                    .small()
+                    .h(px(96.))
+                    .w_full()
+                    .rounded(px(crate::theme::RADIUS_SM))
+                    .border_color(t.border)
+                    .bg(t.surface_raised)
+                    .text_size(px(crate::theme::TEXT_SM)),
+            )
+    }
+
+    pub(super) fn field_long_text_preview(
+        &mut self,
+        key: &str,
+        value: Option<&str>,
+        placeholder: &str,
+        commit: impl Fn(&mut AppView, &str, &mut Context<AppView>) + 'static,
+        preview: impl Fn(&AppView, &str) -> Option<(Project, Option<Uuid>)> + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let state = self.property_state(
+            key,
+            value.unwrap_or_default(),
+            placeholder,
+            FieldMode::Multiline,
+            true,
+            Rc::new(commit),
+            None,
+            window,
+            cx,
+        );
+        if let Some(field) = self.property_fields.inputs.get_mut(key) {
+            field.preview = Some(Rc::new(preview));
+        }
+        let t = crate::theme::tokens(cx);
+        div().w_full().min_w(px(0.)).child(
+            Input::new(&state)
+                .small()
+                .h(px(96.))
+                .w_full()
+                .rounded(px(crate::theme::RADIUS_SM))
+                .border_color(t.border)
+                .bg(t.surface_raised)
+                .text_size(px(crate::theme::TEXT_SM)),
+        )
+    }
+
     pub(super) fn field_long_text(
         &mut self,
         key: &str,
@@ -497,7 +583,7 @@ impl AppView {
         div().w_full().min_w(px(0.)).child(
             Input::new(&state)
                 .small()
-                .h(px(64.))
+                .h(px(96.))
                 .w_full()
                 .rounded(px(crate::theme::RADIUS_SM))
                 .border_color(t.border)
@@ -507,27 +593,26 @@ impl AppView {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn field_number(
+    fn number_field_frame(
         &mut self,
         key: &str,
-        prefix: &str,
-        unit: Option<&str>,
         value: Option<f64>,
         placeholder: &str,
         commit: impl Fn(&mut AppView, &str, &mut Context<AppView>) + 'static,
         rule: FieldRule,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Div {
+    ) -> (Entity<InputState>, Div, bool, Option<crate::ui::ScrubStart>, Option<Div>) {
         let text = value.map(shown_number).unwrap_or_default();
         let busy = self.properties_busy();
+        let commit_rc: Commit = Rc::new(commit);
         let state = self.property_state(
             key,
             &text,
             placeholder,
             FieldMode::Single,
             true,
-            Rc::new(commit),
+            commit_rc.clone(),
             Some(rule.clone()),
             window,
             cx,
@@ -538,11 +623,90 @@ impl AppView {
             Some(self.scrub_start(key, &rule, &state, cx))
         };
         let hint = self.constraint_hint(key, cx);
-        div()
+        let nudge_state = state.clone();
+        let nudge_rule = rule.clone();
+        let nudge_commit = commit_rc.clone();
+        let scroll_state = state.clone();
+        let scroll_rule = rule;
+        let scroll_commit = commit_rc;
+        let frame = div()
             .relative()
             .w_full()
             .when(busy, |field| field.opacity(0.4).cursor_default())
-            .child(crate::ui::prefixed_field(
+            .on_scroll_wheel(cx.listener(move |s, e: &ScrollWheelEvent, window, cx| {
+                cx.stop_propagation();
+                let dy = f64::from(e.delta.pixel_delta(px(16.)).y);
+                if dy.abs() < 0.01 {
+                    return;
+                }
+                let dir = if dy > 0.0 { 1.0 } else { -1.0 };
+                let step = if e.modifiers.shift { 10.0 } else { 1.0 };
+                let current = number(&scroll_state.read(cx).value()).unwrap_or(0.0);
+                let mut next = (current + dir * step).round();
+                if let Some(min) = scroll_rule.min {
+                    next = next.max(min);
+                }
+                if let Some(max) = scroll_rule.max {
+                    next = next.min(max);
+                }
+                if let Some(normalise) = &scroll_rule.normalise {
+                    next = normalise(next);
+                }
+                let formatted = shown_number(next);
+                scroll_state.update(cx, |input, cx| {
+                    input.set_value(formatted.clone(), window, cx)
+                });
+                scroll_commit(s, &formatted, cx);
+                cx.notify();
+            }))
+            .when(!busy, |field| {
+                field.on_key_down(cx.listener(move |s, e: &KeyDownEvent, window, cx| {
+                    let dir = match e.keystroke.key.as_str() {
+                        "up" => 1.0,
+                        "down" => -1.0,
+                        _ => return,
+                    };
+                    let current = number(&nudge_state.read(cx).value()).unwrap_or(0.0);
+                    let step = if e.keystroke.modifiers.shift { 10.0 } else { 1.0 };
+                    let mut next = current + dir * step;
+                    if let Some(min) = nudge_rule.min {
+                        next = next.max(min);
+                    }
+                    if let Some(max) = nudge_rule.max {
+                        next = next.min(max);
+                    }
+                    if let Some(normalise) = &nudge_rule.normalise {
+                        next = normalise(next);
+                    }
+                    let formatted = shown_number(next);
+                    nudge_state.update(cx, |input, cx| {
+                        input.set_value(formatted.clone(), window, cx)
+                    });
+                    nudge_commit(s, &formatted, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                }))
+            });
+        (state, frame, busy, scrub, hint)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn field_number<'a>(
+        &mut self,
+        key: &str,
+        prefix: impl Into<NumberFieldPrefix<'a>>,
+        unit: Option<&str>,
+        value: Option<f64>,
+        placeholder: &str,
+        commit: impl Fn(&mut AppView, &str, &mut Context<AppView>) + 'static,
+        rule: FieldRule,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let (state, frame, busy, scrub, hint) =
+            self.number_field_frame(key, value, placeholder, commit, rule, window, cx);
+        let field = match prefix.into() {
+            NumberFieldPrefix::Text(prefix) => crate::ui::prefixed_field(
                 SharedString::from(format!("field-{key}")),
                 prefix.to_owned(),
                 unit,
@@ -550,48 +714,8 @@ impl AppView {
                 busy,
                 scrub,
                 cx,
-            ))
-            .children(hint)
-    }
-
-    /// A `.props-num` whose prefix is an icon instead of a letter.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn field_number_icon(
-        &mut self,
-        key: &str,
-        icon_name: &str,
-        unit: Option<&str>,
-        value: Option<f64>,
-        placeholder: &str,
-        commit: impl Fn(&mut AppView, &str, &mut Context<AppView>) + 'static,
-        rule: FieldRule,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let text = value.map(shown_number).unwrap_or_default();
-        let busy = self.properties_busy();
-        let state = self.property_state(
-            key,
-            &text,
-            placeholder,
-            FieldMode::Single,
-            true,
-            Rc::new(commit),
-            Some(rule.clone()),
-            window,
-            cx,
-        );
-        let scrub = if busy {
-            None
-        } else {
-            Some(self.scrub_start(key, &rule, &state, cx))
-        };
-        let hint = self.constraint_hint(key, cx);
-        div()
-            .relative()
-            .w_full()
-            .when(busy, |field| field.opacity(0.4).cursor_default())
-            .child(crate::ui::prefixed_icon_field(
+            ),
+            NumberFieldPrefix::Icon(icon_name) => crate::ui::prefixed_icon_field(
                 SharedString::from(format!("field-{key}")),
                 icon_name,
                 unit,
@@ -599,11 +723,11 @@ impl AppView {
                 busy,
                 scrub,
                 cx,
-            ))
-            .children(hint)
+            ),
+        };
+        frame.child(field).children(hint)
     }
 
-    /// A segmented row of mutually exclusive choices with a muted label on the left.
     pub(super) fn field_choice(
         &mut self,
         key: &str,
@@ -611,6 +735,33 @@ impl AppView {
         value: Option<&str>,
         choices: &[(&'static str, &'static str)],
         choose: impl Fn(&mut AppView, &str, &mut Context<AppView>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        self.field_choice_inner(key, label, value, choices, choose, None, cx)
+    }
+
+    pub(super) fn field_choice_preview(
+        &mut self,
+        key: &str,
+        label: &str,
+        value: Option<&str>,
+        choices: &[(&'static str, &'static str)],
+        choose: impl Fn(&mut AppView, &str, &mut Context<AppView>) + 'static,
+        preview: impl Fn(&AppView, &str) -> Option<(Project, Option<Uuid>)> + 'static,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        self.field_choice_inner(key, label, value, choices, choose, Some(Rc::new(preview)), cx)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn field_choice_inner(
+        &mut self,
+        key: &str,
+        label: &str,
+        value: Option<&str>,
+        choices: &[(&'static str, &'static str)],
+        choose: impl Fn(&mut AppView, &str, &mut Context<AppView>) + 'static,
+        preview: Option<Rc<dyn Fn(&AppView, &str) -> Option<(Project, Option<Uuid>)>>>,
         cx: &mut Context<Self>,
     ) -> Div {
         let busy = self.properties_busy();
@@ -630,7 +781,31 @@ impl AppView {
             segmented = segmented.child(if busy {
                 button
             } else {
-                button.on_click(cx.listener(move |s, _, _, cx| choose(s, &picked, cx)))
+                let button = if let Some(preview) = preview.clone() {
+                    let preview_value = (*id).to_owned();
+                    let hover_token = format!("{key}:choice:{id}");
+                    button.on_hover(cx.listener(move |s, hovered: &bool, _, cx| {
+                        if *hovered {
+                            s.cache
+                                .insert("property-hover-preview".into(), json!(hover_token));
+                            if let Some((project, page)) = preview(s, &preview_value) {
+                                s.show_preview(project, page);
+                                cx.notify();
+                            }
+                        } else if s.cache.get("property-hover-preview") == Some(&json!(hover_token))
+                        {
+                            s.cache.remove("property-hover-preview");
+                            s.refresh();
+                            cx.notify();
+                        }
+                    }))
+                } else {
+                    button
+                };
+                button.on_click(cx.listener(move |s, _, _, cx| {
+                    s.cache.remove("property-hover-preview");
+                    choose(s, &picked, cx);
+                }))
             });
         }
         let mut row = div().w_full().min_w(px(0.)).flex().items_center().gap(px(crate::theme::SPACE_4));
@@ -648,19 +823,19 @@ impl AppView {
             .child(div().flex_1().min_w(px(0.)).child(segmented))
     }
 
-    /// A slim slider for percentages; it previews while dragging and commits once on release,
-    /// like the web editor's opacity slider.
     pub(super) fn field_slider(
         &mut self,
         key: &str,
         percent: Option<f64>,
         commit: impl Fn(&mut AppView, f64, &mut Context<AppView>) + 'static,
+        preview: impl Fn(&AppView, f64) -> Option<(Project, Option<Uuid>)> + 'static,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
         let busy = self.properties_busy();
         let settle: SliderCommit = Rc::new(commit);
         self.property_fields.slider_commit = Some(settle);
+        self.property_fields.slider_preview_project = Some(Rc::new(preview));
         let shown = self.property_fields.slider_preview.or(percent).unwrap_or(0.);
         let state = match self.property_fields.sliders.get(key).cloned() {
             Some(state) => state,
@@ -674,13 +849,15 @@ impl AppView {
                 });
                 cx.subscribe(&state, move |s, _, event: &SliderEvent, cx| {
                     let SliderEvent::Change(value) = event;
-                    // A change made while an edit is in flight must not queue another.
                     if s.properties_busy() {
                         return;
                     }
                     let percent = f64::from(value.start());
                     if s.property_fields.slider_preview != Some(percent) {
                         s.property_fields.slider_preview = Some(percent);
+                        if s.property_fields.slider_preview_project.is_some() {
+                            s.queue_slider_preview(cx);
+                        }
                         cx.notify();
                     }
                 })
@@ -706,7 +883,6 @@ impl AppView {
         )
     }
 
-    /// React settles the opacity slider on release, so the whole drag is one undo step.
     pub(super) fn settle_slider_preview(&mut self, cx: &mut Context<Self>) {
         let Some(percent) = self.property_fields.slider_preview.take() else {
             return;
@@ -717,8 +893,39 @@ impl AppView {
         commit(self, percent, cx);
     }
 
-    /// React's `beginScrub`: a press on a number field's prefix starts a drag that changes the
-    /// value, from the draft it shows or this bound when the draft is not a number.
+    fn queue_slider_preview(&mut self, cx: &mut Context<Self>) {
+        if self.slider_preview_queued {
+            return;
+        }
+        self.slider_preview_queued = true;
+        cx.spawn(async move |view, cx| {
+            Timer::after(Duration::from_millis(0)).await;
+            view.update(cx, |s, cx| {
+                s.slider_preview_queued = false;
+                let Some(percent) = s.property_fields.slider_preview else {
+                    return;
+                };
+                let Some(build) = s.property_fields.slider_preview_project.clone() else {
+                    return;
+                };
+                if let Some((project, page)) = build(s, percent) {
+                    let page = page.filter(|page| {
+                        page_local_preview(
+                            s.session.project(),
+                            &project,
+                            *page,
+                            s.play.is_some() || s.width_preview.is_some() || s.drag.is_some(),
+                        )
+                    });
+                    s.show_preview(project, page);
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     fn scrub_start(
         &self,
         key: &str,
@@ -751,8 +958,6 @@ impl AppView {
         }))
     }
 
-    /// Continue a prefix scrub, showing its value without committing it; returns whether the
-    /// move belonged to one, like React's pointer capture.
     pub(super) fn scrub_move(
         &mut self,
         e: &MouseMoveEvent,
@@ -781,8 +986,6 @@ impl AppView {
         true
     }
 
-    /// React's `endScrub`: a release commits the scrubbed value once, and a plain press focuses
-    /// the field instead.
     pub(super) fn settle_scrub(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(scrub) = self.property_fields.scrub.take() else {
             return;
@@ -810,7 +1013,6 @@ impl AppView {
         commit(self, &next, cx);
     }
 
-    /// Segmented buttons without a label, sized to their text; used inside titles.
     pub(super) fn field_segmented(
         &mut self,
         key: &str,
@@ -941,7 +1143,6 @@ impl AppView {
             .child(crate::ui::props_caret(&state, width.unwrap_or(px(32.)), cx).disabled(busy))
     }
 
-    /// A collapsible Properties section: muted title with a caret on the right.
     pub(super) fn property_section(
         &mut self,
         id: &'static str,
@@ -952,8 +1153,6 @@ impl AppView {
         self.property_section_with(id, title, None, body, cx)
     }
 
-    /// The same section with React's `PropsSection add`: a '+' beside the title that opens an
-    /// add row, placed ahead of the caret.
     pub(super) fn property_section_add(
         &mut self,
         id: &'static str,
@@ -983,7 +1182,6 @@ impl AppView {
                 cx,
             )
             .on_click(cx.listener(move |s, _, _, cx| {
-                // The header toggles the section; the '+' only opens its add row.
                 cx.stop_propagation();
                 (add.action)(s, cx);
             }))
@@ -1023,27 +1221,10 @@ impl AppView {
     }
 
     pub(super) fn property_section_open(&self, id: &str) -> bool {
-        !self
-            .cache
-            .get("properties-collapsed")
-            .and_then(Value::as_array)
-            .is_some_and(|list| list.iter().any(|v| v.as_str() == Some(id)))
+        super::CollapsedSections::open(&self.cache, "properties-collapsed", id)
     }
 
     fn toggle_section(&mut self, id: &str) {
-        let mut list = self
-            .cache
-            .get("properties-collapsed")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        match list.iter().position(|v| v.as_str() == Some(id)) {
-            Some(index) => {
-                list.remove(index);
-            }
-            None => list.push(json!(id)),
-        }
-        self.cache
-            .insert("properties-collapsed".into(), json!(list));
+        super::CollapsedSections::toggle(&mut self.cache, "properties-collapsed", id);
     }
 }

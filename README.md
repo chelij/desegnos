@@ -25,7 +25,7 @@ Desegnos uses a native GPUI editor written in Rust. The existing project, storag
 
 **Projects and history.** Several projects can be open as project tabs. A project is one `.desegnos` SQLite file holding the design and its version history. Saves create labelled versions; History restores one as a single undo step; Alternatives are named branches. Exports stay ordinary folders outside the project.
 
-**Keyboard.** Every tool and action has a shortcut from one keymap in [src/shortcuts.ts](src/shortcuts.ts). The tool strip tooltips, the menu and **Menu → Keyboard shortcuts** read the same table. Shortcuts stay out of text fields except where saving and preview still make sense.
+**Keyboard.** Every tool and action has a shortcut from one keymap in [keymap.json](crates/desegnos-ui/assets/keymap.json). The tool strip tooltips, the menu and **Menu → Keyboard shortcuts** read the same table. Shortcuts stay out of text fields except where saving and preview still make sense.
 
 The next milestone is [three finished examples](CANVAS.md#next-milestone-three-finished-examples): a social image, a short slide deck and a responsive two-page website that preserve their intended appearance through editing, export and reopening. Current [capability status](CANVAS.md#capability-status) records implementation and limited test evidence separately; finished-output quality remains unverified. App screens export as web files, not native packages.
 
@@ -35,32 +35,64 @@ Requirements: Node.js, the pinned Rust toolchain, GPUI graphics dependencies, We
 
 ```sh
 npm install
-npm run dev        # Native GPUI editor
+npm run dev        # Native GPUI editor, painted on the GPU through Vulkan
 npm run desktop    # Same native editor
 npm run gpui       # Explicit native editor command
 ```
 
+On a machine without a usable Vulkan device the editor launches anyway and retries with
+software rendering. Pass `--software` (`npm run desktop -- --software`) to use software
+rendering up front.
+
 Checks:
 
 ```sh
-npm run typecheck
-npm run build
-node scripts/run.mjs cargo check --workspace --all-targets
+npm run check:rust   # Clippy, all targets, warnings denied
+npm test             # Cargo workspace tests
+npm run test:editor  # Node tests for release orchestration and the launcher
 ```
 
 Build both native executables with `npm run build`, or use `npm run release:local` for the local release profile and an isolated Linux editor check. Keep `desegnos` and `desegnos-gpui` together; `desegnos` starts the editor and also provides its private services. Bundles include GPUI as a sidecar. Linux runtime workflows are tested; the new macOS/Windows bundles still need validation.
 
-`npm run dev:web` and `npm run build:web` retain the previous frontend for migration reference. It is not embedded in native releases. The old `prototype:gpui` command is an alias for the native editor; the synthetic benchmark has been retired.
+The old `prototype:gpui` command is an alias for the native editor.
 
 ## Custom AI providers
 
-In AI settings, choose **Custom API**, enter the provider's OpenAI-compatible base URL,
+In **Settings → AI**, choose **Custom API**, enter the provider's OpenAI-compatible base URL,
 then click **Connect**. For Synthetic, use `https://api.synthetic.new/openai/v1`.
 Connect your API key, select a discovered model, enter its input/output price ceilings,
 and save. Use the provider's published rates (or zero for a subscription with no extra charges).
 Custom APIs must support `/models`, streaming `/chat/completions`, and JSON-object responses.
 HTTPS is required except for loopback servers. Keys are stored separately for each base URL;
 changing the URL resets the selected model and its pricing. Existing providers keep their settings.
+
+## OpenCode Go
+
+Create a personal API key for your Go workspace in the [OpenCode Console](https://opencode.ai/docs/console/harnesses/#get-an-api-key).
+In Desegnos, open **Settings → AI**, choose **OpenCode Go**, connect the key, and choose a model.
+Enter the model's input and output price ceilings and save. You can use zero for both if your subscription covers the requests and Extra Usage is off.
+
+## Website design references
+
+Select a canvas request and choose **Edit request & references**. Under **Website design
+reference**, paste a public HTTPS URL and choose **Use URL**, or search for a site and choose
+**Use as design reference** on the matching result. Save the request before generating.
+The attachment records the source and a short sample of static layout and styles. It does
+not run page scripts, copy assets, or reproduce the rendered site. For a site that needs
+JavaScript to render, an attached screenshot makes a better visual reference.
+
+Choose **Menu → Settings → Web Search** and save a Firecrawl API key (kept in your system credential vault), your own SearXNG URL, or temporary SearXNG. **Automatic** uses these launch environment variables in order:
+
+1. `DESEGNOS_SEARXNG_URL`: an existing SearXNG instance with JSON results enabled.
+2. `FIRECRAWL_API_KEY`: [Firecrawl Search](https://docs.firecrawl.dev/api-reference/endpoint/search), without scraping.
+3. If both are unset, Desegnos uses rootless Podman on Linux to start a temporary SearXNG
+   instance for the search. The first download asks for approval; the image stays cached,
+   but the container is removed after the search. It is bound to loopback and has a hard
+   runtime limit even if the app exits unexpectedly.
+
+Search sends only the phrase you enter, not your request or project. A configured backend
+that returns no results or an error does not trigger a fallback. **Use URL** bypasses search
+and needs no API key or Podman. The AI provider stays the same.
 
 ## Project layout
 
@@ -70,8 +102,6 @@ crates/desegnos-storage/  .desegnos SQLite project, versions, safe writing, impo
 crates/desegnos-ai/       Providers, credentials, ChatGPT, image APIs, safe website fetching.
 crates/desegnos-ui/       Native GPUI editor, controls, canvas, browser preview and service client.
 src-tauri/                Native services, workspace, generation, export and private pipe transport.
-src/                      Previous React editor (migration reference): canvas, dock, menus, dialogs, import, keyboard map.
-src/projectCanvas/        Boundaries, elements, requests, reference, pointers and canvas helpers.
 docs/                     Contracts, guides and the project map.
 ```
 

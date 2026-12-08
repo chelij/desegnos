@@ -1,7 +1,7 @@
 use gpui::{prelude::*, *};
 use gpui_component::input::{Input, InputState};
 use gpui_component::{
-    ActiveTheme as _, IndexPath,
+    IndexPath,
     select::{SearchableVec, SelectItem, SelectState},
 };
 use std::collections::BTreeMap;
@@ -9,10 +9,15 @@ use std::collections::BTreeMap;
 #[derive(Clone, Copy)]
 pub enum FieldMode {
     Single,
-    /// Single line whose Escape key clears the text instead of propagating.
     SingleClearing,
     Multiline,
     Password,
+}
+
+impl FieldMode {
+    pub fn input(self, input: InputState) -> InputState {
+        match self { Self::Multiline => input.multi_line(true).rows(4), Self::Password => input.masked(true), Self::SingleClearing => input.clean_on_escape(), Self::Single => input }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -136,19 +141,13 @@ impl Fields {
             .entry(key.into())
             .or_insert_with(|| Field {
                 initial: value.clone(),
-                input: cx.new(|cx| {
-                    let input = InputState::new(window, cx);
-                    let input = match mode {
-                        FieldMode::Multiline => input.multi_line(true),
-                        FieldMode::Password => input.masked(true),
-                        FieldMode::SingleClearing => input.clean_on_escape(),
-                        FieldMode::Single => input,
-                    };
-                    input.default_value(value)
-                }),
+                input: cx.new(|cx| mode.input(InputState::new(window, cx)).default_value(value)),
             })
             .input
             .clone()
+    }
+    pub fn existing_state(&self, key: &str) -> Option<Entity<InputState>> {
+        self.values.get(key).map(|field| field.input.clone())
     }
     pub fn contains(&self, key: &str) -> bool {
         self.values.contains_key(key)
@@ -176,10 +175,8 @@ impl Fields {
         window: &mut Window,
         cx: &mut App,
     ) -> Div {
-        let input = self.control(key, value, mode, false, window, cx);
-        field_row(label, input, cx)
+        self.labelled_input(key, label, value, mode, false, window, cx)
     }
-    /// [`input`](Self::input) drawn on the theme's field surface, as the Properties fields are.
     pub fn surface_input(
         &mut self,
         key: &str,
@@ -189,19 +186,18 @@ impl Fields {
         window: &mut Window,
         cx: &mut App,
     ) -> Div {
-        let input = self.control(key, value, mode, true, window, cx);
-        field_row(label, input, cx)
+        self.labelled_input(key, label, value, mode, true, window, cx)
     }
-    /// The field's input control, kept in step with the value the caller renders.
-    fn control(
+    fn labelled_input(
         &mut self,
         key: &str,
+        label: &str,
         value: impl Into<SharedString>,
         mode: FieldMode,
         on_surface: bool,
         window: &mut Window,
         cx: &mut App,
-    ) -> Input {
+    ) -> Div {
         let value = value.into();
         let state = self.state(key, value.clone(), mode, window, cx);
         if let Some(field) = self.values.get_mut(key) {
@@ -215,26 +211,26 @@ impl Fields {
                 field.initial = value;
             }
         }
-        if on_surface {
+        let input = if on_surface {
             crate::ui::field_input(&state, cx)
         } else {
-            Input::new(&state).w_full()
-        }
+            let input = Input::new(&state).w_full();
+            match mode {
+                FieldMode::Multiline => input.h(px(96.)),
+                _ => input,
+            }
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .w_full()
+            .child(
+                div()
+                    .text_size(px(crate::theme::TEXT_SM))
+                    .text_color(crate::theme::tokens(cx).muted)
+                    .child(label.to_owned()),
+            )
+            .child(input)
     }
-}
-
-/// A dialog field's caption above its input.
-fn field_row(label: &str, input: impl IntoElement, cx: &App) -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .w_full()
-        .child(
-            div()
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child(label.to_owned()),
-        )
-        .child(input)
 }

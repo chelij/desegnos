@@ -17,7 +17,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
 impl Project {
-    /// The page and element for an id, wherever the tree holds it.
     pub fn element(&self, id: Uuid) -> Option<(&Page, &Element)> {
         self.pages
             .iter()
@@ -33,8 +32,6 @@ impl Project {
         None
     }
 
-    /// Element ids in a layer's subtree, including the layer itself and the layers a linked
-    /// copy resolves from its definition.
     pub fn element_subtree_ids(&self, element_id: Uuid) -> BTreeSet<Uuid> {
         let mut ids = BTreeSet::new();
         if let Some((_, element)) = self.element(element_id) {
@@ -57,8 +54,6 @@ impl Project {
         ids
     }
 
-    /// The layer a generation step edits: a stored layer, or the definition behind a copy's
-    /// nested layer. A copy's position, parent and request history stay with the copy.
     pub(crate) fn editable_element_mut(&mut self, id: Uuid) -> Option<&mut Element> {
         let location = link_location(self, id);
         match location {
@@ -103,8 +98,6 @@ impl Project {
         false
     }
 
-    /// Add shared elements to a boundary. The complete changed tree is adapted for narrower
-    /// linked sizes at the end of the project transaction.
     pub(crate) fn insert_elements(
         &mut self,
         page_id: Uuid,
@@ -125,21 +118,15 @@ impl Project {
                 }
             }
         }
-        // New layers get numbered default names per kind, counting the whole project so two
-        // boxes never share a name. Pasted and duplicated layers arrive with a name already.
         let mut used = used_default_names(self);
         assign_default_names(&mut elements, &mut used);
-        let page = self
-            .pages
-            .iter_mut()
-            .find(|page| page.id == page_id)
-            .ok_or_else(|| Error("This page no longer exists.".into()))?;
+        let page = self.page_mut(page_id)?;
         let source = size_id.unwrap_or(page.base_size_id());
         ensure(
             page.size(source).is_some(),
             "This size is not part of the boundary.",
         )?;
-        let children = match parent_id {
+        let children: &mut Vec<Element> = match parent_id {
             None => &mut page.elements,
             Some(parent_id) => {
                 let parent = find_element_mut(&mut page.elements, parent_id)
@@ -162,11 +149,7 @@ impl Project {
         patches: Vec<ElementPatch>,
     ) -> Result<()> {
         ensure(!patches.is_empty(), "Choose a layer to change.")?;
-        let page = self
-            .pages
-            .iter()
-            .find(|page| page.id == page_id)
-            .ok_or_else(|| Error("This page no longer exists.".into()))?;
+        let page = self.page(page_id)?;
         let targets: Vec<SizeTarget> = patches
             .iter()
             .map(|patch| size_target_for_patch(self, page, patch))
@@ -183,11 +166,7 @@ impl Project {
                 self.apply_linked_patch(location, patch, picture, target)?;
                 continue;
             }
-            let page = self
-                .pages
-                .iter_mut()
-                .find(|page| page.id == page_id)
-                .ok_or_else(|| Error("This page no longer exists.".into()))?;
+            let page = self.page_mut(page_id)?;
             let element = find_element_mut(&mut page.elements, patch.id)
                 .ok_or_else(|| Error("This layer no longer exists.".into()))?;
             if let Some(picture) = picture {
@@ -202,7 +181,6 @@ impl Project {
         Ok(())
     }
 
-    /// A patch on a copy: content changes the definition, position and visibility stay here.
     fn apply_linked_patch(
         &mut self,
         location: LinkLocation,
@@ -210,8 +188,6 @@ impl Project {
         picture: Option<Uuid>,
         target: SizeTarget,
     ) -> Result<()> {
-        // Only a copy's own layer stores a per-size override; a layer inside the shared
-        // definition edits every copy, so it keeps its values in the definition.
         let target = if location.path.is_empty() {
             target
         } else {
@@ -251,7 +227,6 @@ impl Project {
             patch.image = Some(Some(picture));
         }
         if location.path.is_empty() {
-            // A copy's own name stays on the layer; the linked name renames the shared group.
             if let Some(name) = patch.name.take() {
                 let name = name
                     .map(|name| name.trim().to_string())
@@ -291,36 +266,68 @@ impl Project {
                 element.locked = locked;
             }
         }
+        let node = self.linked_node_mut(location.definition, &location.path)?;
+        patch.apply(node)?;
+        Ok(())
+    }
+
+    fn linked_node(&self, definition: Uuid, path: &[usize]) -> Result<&Element> {
         let definition = self
             .linked
-            .get_mut(&location.definition)
+            .get(&definition)
+            .ok_or_else(|| Error("This linked element no longer exists.".into()))?;
+        let mut node = &definition.master;
+        for index in path {
+            node = node
+                .children
+                .get(*index)
+                .ok_or_else(|| Error("This linked layer no longer exists.".into()))?;
+        }
+        Ok(node)
+    }
+
+    fn linked_node_mut(&mut self, definition: Uuid, path: &[usize]) -> Result<&mut Element> {
+        let definition = self
+            .linked
+            .get_mut(&definition)
             .ok_or_else(|| Error("This linked element no longer exists.".into()))?;
         let mut node = &mut definition.master;
-        for index in &location.path {
+        for index in path {
             node = node
                 .children
                 .get_mut(*index)
                 .ok_or_else(|| Error("This linked layer no longer exists.".into()))?;
         }
-        patch.apply(node)?;
-        Ok(())
+        Ok(node)
     }
 
-    /// The stored element a copy's size override belongs to: the copy itself for its root, the
-    /// definition node for a layer inside it.
+    fn insert_definition(&mut self, name: String, content: &Element) -> Uuid {
+        let id = Uuid::new_v4();
+        self.linked.insert(
+            id,
+            LinkedDefinition {
+                id,
+                name,
+                master: definition_master(content),
+            },
+        );
+        id
+    }
+
+    fn link_element(&mut self, id: Uuid, definition: Uuid) {
+        if let Some(element) = self.element_mut(id) {
+            element.link = Some(definition);
+            element.children.clear();
+        }
+    }
+
     fn override_owner_mut(&mut self, location: &LinkLocation) -> Option<&mut Element> {
         if location.path.is_empty() {
             return self.element_mut(location.instance);
         }
-        let definition = self.linked.get_mut(&location.definition)?;
-        let mut node = &mut definition.master;
-        for index in &location.path {
-            node = node.children.get_mut(*index)?;
-        }
-        Some(node)
+        self.linked_node_mut(location.definition, &location.path).ok()
     }
 
-    /// The design one linked size shows, after linked-element resolution and size overrides.
     pub fn resolve_for_size(&self, page_id: Uuid, size_id: Uuid) -> Result<Vec<Element>> {
         let page = self.page(page_id)?;
         ensure(
@@ -331,41 +338,16 @@ impl Project {
     }
 
     fn definition_node(&self, location: &LinkLocation) -> Result<&Element> {
-        let definition = self
-            .linked
-            .get(&location.definition)
-            .ok_or_else(|| Error("This linked element no longer exists.".into()))?;
-        let mut node = &definition.master;
-        for index in &location.path {
-            node = node
-                .children
-                .get(*index)
-                .ok_or_else(|| Error("This linked layer no longer exists.".into()))?;
-        }
-        Ok(node)
+        self.linked_node(location.definition, &location.path)
     }
 
-    /// Making a layer linked: its tree becomes the shared definition, while the layer keeps
-    /// its own name.
     fn promote_to_linked(&mut self, element_id: Uuid, name: String) -> Result<()> {
         let content = self
             .element(element_id)
             .map(|(_, element)| resolve_element(self, element))
             .ok_or_else(|| Error("This layer no longer exists.".into()))?;
-        let definition = Uuid::new_v4();
-        self.linked.insert(
-            definition,
-            LinkedDefinition {
-                id: definition,
-                name: name.clone(),
-                master: definition_master(&content),
-            },
-        );
-        let element = self
-            .element_mut(element_id)
-            .ok_or_else(|| Error("This layer no longer exists.".into()))?;
-        element.link = Some(definition);
-        element.children.clear();
+        let definition = self.insert_definition(name, &content);
+        self.link_element(element_id, definition);
         Ok(())
     }
 
@@ -407,7 +389,6 @@ impl Project {
         }
     }
 
-    /// Detaches one copy into a plain layer with its current resolved content.
     fn detach_instance(&mut self, instance: Uuid) -> Result<()> {
         let mut concrete = self
             .element(instance)
@@ -421,8 +402,6 @@ impl Project {
         Ok(())
     }
 
-    /// Make one layer linked, or join two or more under one definition. The definition takes
-    /// the layer's label as its name when it is free; every layer keeps its own name.
     pub(crate) fn link_elements(&mut self, ids: Vec<Uuid>, source_id: Option<Uuid>) -> Result<()> {
         ensure(!ids.is_empty(), "Choose a layer to link.")?;
         let mut unique = BTreeSet::new();
@@ -454,20 +433,9 @@ impl Project {
             )?;
         }
         let name = self.unique_link_name(Some(&winner.label()));
-        let definition = Uuid::new_v4();
-        self.linked.insert(
-            definition,
-            LinkedDefinition {
-                id: definition,
-                name: name.clone(),
-                master: definition_master(&winner),
-            },
-        );
+        let definition = self.insert_definition(name, &winner);
         for (id, _) in &contents {
-            if let Some(element) = self.element_mut(*id) {
-                element.link = Some(definition);
-                element.children.clear();
-            }
+            self.link_element(*id, definition);
         }
         Ok(())
     }
@@ -489,8 +457,6 @@ impl Project {
         Ok(())
     }
 
-    /// Delete a linked definition with its copies: each copy becomes a plain layer with the
-    /// definition's content, so no layer loses what it showed.
     pub(crate) fn delete_linked_definition(&mut self, id: Uuid) -> Result<()> {
         ensure(
             self.linked.contains_key(&id),
@@ -539,19 +505,8 @@ impl Project {
                         .map(|(_, element)| resolve_element(self, element))
                         .ok_or_else(|| Error("This layer no longer exists.".into()))?;
                     let name = self.unique_link_name(Some(&content.label()));
-                    let definition = Uuid::new_v4();
-                    self.linked.insert(
-                        definition,
-                        LinkedDefinition {
-                            id: definition,
-                            name: name.clone(),
-                            master: definition_master(&content),
-                        },
-                    );
-                    if let Some(element) = self.element_mut(item.source_id) {
-                        element.link = Some(definition);
-                        element.children.clear();
-                    }
+                    let definition = self.insert_definition(name, &content);
+                    self.link_element(item.source_id, definition);
                     definition
                 }
             };
@@ -591,11 +546,7 @@ impl Project {
             pages.entry(movement.to_page_id).or_default().push(movement);
         }
         for (page_id, moves) in pages {
-            let page = self
-                .pages
-                .iter()
-                .find(|page| page.id == page_id)
-                .ok_or_else(|| Error("This page no longer exists.".into()))?;
+            let page = self.page(page_id)?;
             let resolved = resolve_elements(self, &page.elements);
             let mut patches = Vec::with_capacity(moves.len());
             for movement in moves {
@@ -634,15 +585,12 @@ impl Project {
                 "A layer was moved twice in one step.",
             )?;
             let destination = self
-                .pages
-                .iter()
-                .find(|page| page.id == movement.to_page_id)
-                .ok_or_else(|| Error("The destination page no longer exists.".into()))?;
+                .page(movement.to_page_id)
+                .map_err(|_| Error("The destination page no longer exists.".into()))?;
             let target = size_target(destination, movement.size_id, movement.all_sizes)?;
             targets.push(target);
             validate_element_rect(&movement.rect)?;
             let Some(element) = self.element(movement.id).map(|(_, element)| element) else {
-                // A layer inside a linked copy moves in the definition; parent and order stay.
                 let location = link_location(self, movement.id)
                     .filter(|location| !location.path.is_empty())
                     .ok_or_else(|| Error("This layer no longer exists.".into()))?;
@@ -685,18 +633,7 @@ impl Project {
             }
         }
         for (location, rect, _target) in nested {
-            let definition = self
-                .linked
-                .get_mut(&location.definition)
-                .ok_or_else(|| Error("This linked element no longer exists.".into()))?;
-            let mut node = &mut definition.master;
-            for index in &location.path {
-                node = node
-                    .children
-                    .get_mut(*index)
-                    .ok_or_else(|| Error("This linked layer no longer exists.".into()))?;
-            }
-            // A nested layer keeps its position in the shared definition.
+            let node = self.linked_node_mut(location.definition, &location.path)?;
             write_rect(node, rect, SizeTarget::Base);
         }
         let stored: Vec<(ElementMove, SizeTarget)> = moves
@@ -709,12 +646,12 @@ impl Project {
         }
         let mut removed = Vec::with_capacity(stored.len());
         for (movement, _) in &stored {
-            let (source_page_id, element) = self
-                .pages
-                .iter_mut()
-                .find_map(|page| {
-                    remove_element(&mut page.elements, movement.id).map(|element| (page.id, element))
-                })
+            let source_page_id = self
+                .element(movement.id)
+                .map(|(page, _)| page.id)
+                .ok_or_else(|| Error("This layer no longer exists.".into()))?;
+            let page = self.page_mut(source_page_id)?;
+            let element = remove_element(&mut page.elements, movement.id)
                 .ok_or_else(|| Error("This layer no longer exists.".into()))?;
             removed.push((source_page_id, element));
         }
@@ -722,16 +659,10 @@ impl Project {
             stored.into_iter().zip(removed)
         {
             if source_page_id != movement.to_page_id {
-                let source = self
-                    .pages
-                    .iter()
-                    .find(|page| page.id == source_page_id)
-                    .ok_or_else(|| Error("This page no longer exists.".into()))?;
+                let source = self.page(source_page_id)?;
                 let destination = self
-                    .pages
-                    .iter()
-                    .find(|page| page.id == movement.to_page_id)
-                    .ok_or_else(|| Error("The destination page no longer exists.".into()))?;
+                    .page(movement.to_page_id)
+                    .map_err(|_| Error("The destination page no longer exists.".into()))?;
                 let mapping = cross_page_size_mapping(source, destination);
                 let destination_sizes: BTreeSet<Uuid> =
                     destination.sizes.iter().map(|size| size.id).collect();
@@ -744,11 +675,9 @@ impl Project {
             }
             write_rect(&mut element, movement.rect, target);
             let page = self
-                .pages
-                .iter_mut()
-                .find(|page| page.id == movement.to_page_id)
-                .ok_or_else(|| Error("The destination page no longer exists.".into()))?;
-            let children = match movement.to_parent_id {
+                .page_mut(movement.to_page_id)
+                .map_err(|_| Error("The destination page no longer exists.".into()))?;
+            let children: &mut Vec<Element> = match movement.to_parent_id {
                 None => &mut page.elements,
                 Some(parent_id) => {
                     let parent = find_element_mut(&mut page.elements, parent_id)
@@ -768,24 +697,14 @@ impl Project {
 
     pub(crate) fn remove_elements(&mut self, page_id: Uuid, ids: Vec<Uuid>) -> Result<()> {
         ensure(!ids.is_empty(), "Choose a layer to remove.")?;
-        let page = self
-            .pages
-            .iter_mut()
-            .find(|page| page.id == page_id)
-            .ok_or_else(|| Error("This page no longer exists.".into()))?;
+        let page = self.page_mut(page_id)?;
         for id in &ids {
             ensure(
                 find_element(&page.elements, *id).is_some(),
                 "This layer no longer exists.",
             )?;
         }
-        // Removing an ancestor removes its subtree; never remove the same element twice.
-        let mut present = BTreeSet::new();
-        for id in &ids {
-            if find_element(&page.elements, *id).is_some() {
-                present.insert(*id);
-            }
-        }
+        let present: BTreeSet<Uuid> = ids.iter().copied().collect();
         remove_selected(&mut page.elements, &present);
         self.prune_requests();
         Ok(())
@@ -797,11 +716,7 @@ impl Project {
 
     pub(crate) fn stack_elements(&mut self, page_id: Uuid, ids: Vec<Uuid>) -> Result<()> {
         if ids.len() == 1 {
-            let page = self
-                .pages
-                .iter()
-                .find(|page| page.id == page_id)
-                .ok_or_else(|| Error("This page no longer exists.".into()))?;
+            let page = self.page(page_id)?;
             let resolved = resolve_elements(self, &page.elements);
             if let Some(element) = find_element(&resolved, ids[0])
                 && element.kind == ElementKind::Box
@@ -809,7 +724,6 @@ impl Project {
                 if matches!(element.layout, ElementLayout::Stack { .. }) {
                     return Ok(());
                 }
-                // Like switching to Stack in Properties, a box with children then hugs them.
                 let mut style = element.style.clone();
                 if !element.children.is_empty() {
                     style.sizing.width = SizingMode::Fit;
@@ -838,7 +752,6 @@ impl Project {
                 "Choose at least two layers to group."
             },
         )?;
-        // A new group or stack is a new layer too, so it takes the next numbered name.
         let group_name = next_default_name(
             self,
             if stack {
@@ -847,16 +760,11 @@ impl Project {
                 &ElementKind::Group
             },
         );
-        let page = self
-            .pages
-            .iter_mut()
-            .find(|page| page.id == page_id)
-            .ok_or_else(|| Error("This page no longer exists.".into()))?;
+        let page = self.page_mut(page_id)?;
         let mut unique = BTreeSet::new();
         for id in &ids {
             ensure(unique.insert(*id), "A layer was grouped twice.")?;
         }
-        // Every selected layer must be a direct sibling.
         let mut parent: Option<Vec<usize>> = None;
         let mut positions = Vec::with_capacity(unique.len());
         for id in &unique {
@@ -900,7 +808,6 @@ impl Project {
         if stack {
             group.kind = ElementKind::Box;
             group.layout = default_stack();
-            // A new stack wraps its children, like switching a box to Stack in Properties.
             group.style.sizing.width = SizingMode::Fit;
             group.style.sizing.height = SizingMode::Fit;
         }
@@ -914,11 +821,7 @@ impl Project {
     }
 
     pub(crate) fn ungroup_elements(&mut self, page_id: Uuid, id: Uuid) -> Result<()> {
-        let page = self
-            .pages
-            .iter_mut()
-            .find(|page| page.id == page_id)
-            .ok_or_else(|| Error("This page no longer exists.".into()))?;
+        let page = self.page_mut(page_id)?;
         let path = path_to_element(&page.elements, id)
             .ok_or_else(|| Error("This group no longer exists.".into()))?;
         let (index, parent_path) = path.split_last().expect("an element path");
@@ -959,8 +862,7 @@ impl Project {
     }
 }
 
-/// A patch changes only the fields it names; every other setting stays as it was.
-#[derive(ts_rs::TS, Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ElementPatch {
     pub id: Uuid,
@@ -996,7 +898,6 @@ pub struct ElementPatch {
         skip_serializing_if = "Option::is_none"
     )]
     pub name: Option<Option<String>>,
-    /// Renames the shared linked element a copy belongs to, without renaming the copy itself.
     #[serde(
         default,
         deserialize_with = "double_option",
@@ -1011,18 +912,12 @@ pub struct ElementPatch {
     pub language: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
-    /// A freshly picked picture; its bytes enter the project store in the same undo step.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub picture_data_uri: Option<String>,
-    /// The linked size this edit belongs to. The base size edits base values; any other size
-    /// stores the field as an override, so the other sizes keep what they inherit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size_id: Option<Uuid>,
-    /// Double-click editing: change base values and clear the same fields from every override.
     #[serde(default)]
-    #[ts(optional = nullable)]
     pub all_sizes: bool,
-    /// Keeps a layer hidden in one size without a placeholder (Dismiss).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dismissed: Option<bool>,
 }
@@ -1127,8 +1022,6 @@ impl ElementPatch {
     }
 }
 
-/// Where an element edit lands. The base size edits base values; any other size stores the
-/// field as an override; double-click editing changes base values and clears the overrides.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SizeTarget {
     Base,
@@ -1152,9 +1045,6 @@ pub(crate) fn size_target(
     }
 }
 
-/// Where a patch lands, with one exception: a placeholder hides a layer in a size with an
-/// override. Include and dismiss are edits to that override even when it belongs to the base
-/// size, whose other values stay inherited.
 pub(crate) fn size_target_for_patch(
     project: &Project,
     page: &Page,
@@ -1183,7 +1073,6 @@ pub(crate) fn size_target_for_patch(
     })
 }
 
-/// The fields a double-click edit changes in base values and clears from every size override.
 fn cleared_fields(patch: &ElementPatch) -> (bool, bool, bool, bool) {
     (
         patch.rect.is_some(),
@@ -1193,7 +1082,6 @@ fn cleared_fields(patch: &ElementPatch) -> (bool, bool, bool, bool) {
     )
 }
 
-/// The part of a single-size patch that becomes an override, and the visibility flags it sets.
 fn sized_override(
     patch: &mut ElementPatch,
 ) -> Result<(ElementOverride, Option<bool>, Option<bool>)> {
@@ -1261,8 +1149,6 @@ fn merge_override(
     }
 }
 
-/// A single-size patch changes that size's override; everything shared (kind, name,
-/// children) still lands in the base model.
 pub(crate) fn apply_sized_patch(
     element: &mut Element,
     mut patch: ElementPatch,
@@ -1304,9 +1190,6 @@ pub(crate) fn apply_sized_patch(
     }
 }
 
-/// The linked sizes that correspond between two boundaries. Base sizes only correspond to
-/// base sizes; a linked size only corresponds to another linked size. A label match wins over
-/// an exact viewport match, and a size only maps when the destination match is unambiguous.
 fn cross_page_size_mapping(source: &Page, destination: &Page) -> BTreeMap<Uuid, Option<Uuid>> {
     let source_base = source.base_size_id();
     let destination_base = destination.base_size_id();
@@ -1348,7 +1231,6 @@ fn cross_page_size_mapping(source: &Page, destination: &Page) -> BTreeMap<Uuid, 
         };
         mapping.insert(source_size.id, destination_size);
     }
-    // Two source sizes cannot both become one destination size.
     let mut used = BTreeMap::new();
     for destination_size in mapping.values().flatten() {
         *used.entry(*destination_size).or_insert(0_usize) += 1;
@@ -1361,9 +1243,6 @@ fn cross_page_size_mapping(source: &Page, destination: &Page) -> BTreeMap<Uuid, 
     mapping
 }
 
-/// Re-key or drop a moved subtree's size overrides. Destination sizes stay valid; a source
-/// size with an unambiguous destination match keeps its override. Base-size coordinates live
-/// on the element itself, so a mapped base override never carries a page-specific rect.
 fn normalize_moved_element(
     element: &mut Element,
     destination_sizes: &BTreeSet<Uuid>,
@@ -1411,7 +1290,7 @@ fn write_rect(element: &mut Element, rect: Rect, target: SizeTarget) {
     }
 }
 
-#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ElementMove {
     pub id: Uuid,
@@ -1419,16 +1298,12 @@ pub struct ElementMove {
     pub to_parent_id: Option<Uuid>,
     pub index: usize,
     pub rect: Rect,
-    /// The linked size the move happened in; a non-base size stores the position as an override.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size_id: Option<Uuid>,
-    /// Double-click editing: move in base values and clear every size's position override.
     #[serde(default)]
-    #[ts(optional = nullable)]
     pub all_sizes: bool,
 }
 
-/// A named optional field can be cleared: missing keeps it, null clears it.
 fn double_option<'de, D, T>(deserializer: D) -> std::result::Result<Option<Option<T>>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -1448,7 +1323,6 @@ fn union_rect(first: &Rect, second: &Rect) -> Rect {
     }
 }
 
-/// The highest number already used for each default base name across the whole project.
 pub(crate) fn used_default_names(project: &Project) -> BTreeMap<String, u32> {
     fn walk(elements: &[Element], used: &mut BTreeMap<String, u32>) {
         for element in elements {
@@ -1479,7 +1353,6 @@ pub(crate) fn used_default_names(project: &Project) -> BTreeMap<String, u32> {
     used
 }
 
-/// Gives every unnamed layer its next numbered default name, children included.
 pub(crate) fn assign_default_names(elements: &mut [Element], used: &mut BTreeMap<String, u32>) {
     for element in elements {
         if element
@@ -1496,7 +1369,6 @@ pub(crate) fn assign_default_names(elements: &mut [Element], used: &mut BTreeMap
     }
 }
 
-/// The next free numbered default name for one new layer.
 fn next_default_name(project: &Project, kind: &ElementKind) -> String {
     let used = used_default_names(project);
     let base = default_layer_name_base(kind);
@@ -1504,7 +1376,6 @@ fn next_default_name(project: &Project, kind: &ElementKind) -> String {
     format!("{base} {next}")
 }
 
-/// An element with the neutral visuals every new layer starts from.
 pub fn empty_element(kind: ElementKind, rect: Rect) -> Element {
     let fill =
         matches!(&kind, ElementKind::Box | ElementKind::Ellipse).then(|| "#d9d9d9".to_owned());
@@ -1530,6 +1401,7 @@ pub fn empty_element(kind: ElementKind, rect: Rect) -> Element {
             },
             radius: 0.0,
             opacity: 1.0,
+            color_filter: None,
             shadow: ElementShadow {
                 x: 0.0,
                 y: 0.0,
@@ -1548,7 +1420,6 @@ pub fn empty_element(kind: ElementKind, rect: Rect) -> Element {
     }
 }
 
-/// Group visuals are empty: no fill, no stroke, no shadow, no text.
 fn group_element(rect: Rect, children: Vec<Element>) -> Element {
     Element {
         children,
@@ -1583,8 +1454,6 @@ fn remove_selected(elements: &mut Vec<Element>, ids: &BTreeSet<Uuid>) {
     }
 }
 
-/// A compact subtree for the AI: kinds, rects, styles, text, layout and children, without
-/// request history, context or pending requests.
 pub fn element_subtree(element: &Element) -> serde_json::Value {
     serde_json::json!({
         "id": element.id,
@@ -1604,7 +1473,6 @@ pub fn element_subtree(element: &Element) -> serde_json::Value {
     })
 }
 
-/// A compact outline of one boundary's elements, used to describe the design to the AI.
 pub fn element_outline(elements: &[Element]) -> Vec<serde_json::Value> {
     fn walk(elements: &[Element], depth: usize) -> Vec<serde_json::Value> {
         let mut rows = Vec::new();
@@ -1794,7 +1662,6 @@ mod tests {
             .map(|element| element.name.clone().unwrap())
             .collect();
         assert_eq!(names, vec!["Rectangle 1".to_string(), "Text 1".to_string()]);
-        // A default-named text layer still reads as its text in Layers and Properties.
         assert_eq!(project.pages[0].elements[1].label(), "Hello");
         let project = insert(
             &project,

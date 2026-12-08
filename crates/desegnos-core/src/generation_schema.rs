@@ -57,13 +57,11 @@ pub fn candidate_schema() -> serde_json::Value {
     ]});
     let kind = json!({"type":"string","enum":["box","group","text","ellipse","line","image","button","link","input","textarea","select","checkbox","radio","video","audio","embed","code"]});
     let input_type = json!({"type":"string","enum":["text","email","password","number","search","tel","url","date","time","color","range","file"]});
-    // Strict structured output requires every property of every object, so a field the reply may
-    // omit is required and reads null as omitted. The element kind fields stay nullable because
-    // the flattened kind decides which of them applies.
     let draft = object(json!({
         "kind":kind,"rect":rect,"name":nullable(text(120)),
         "rotation":{"type":"number"},"visible":{"type":"boolean"},"locked":{"type":"boolean"},
-        "style":style,"text":text(MAX_PROMPT_CHARS),"image":nullable(uuid.clone()),
+        "style":style,"text":text(MAX_PROMPT_CHARS),
+        "image":{"anyOf":[uuid.clone(),{"type":"null"}],"description":"Exact id of an existing project picture or a verified licensed image candidate supplied with this request."},
         "imageRequest":nullable(text(120)),"url":nullable(text(MAX_HTTP_URL_BYTES)),"layout":layout,
         "inputType":nullable(input_type.clone()),
         "options":nullable(json!({"type":"array","minItems":1,"maxItems":MAX_ELEMENT_OPTIONS,"items":text(120)})),
@@ -91,7 +89,7 @@ pub fn candidate_schema() -> serde_json::Value {
         object(json!({"kind":{"type":"string","enum":["insert"]},"parentId":uuid.clone(),"index":nullable(json!({"type":"integer","minimum":0})),"element":{"$ref":"#/$defs/element"}})),
         object(json!({"kind":{"type":"string","enum":["remove"]},"elementId":uuid.clone()})),
         object(json!({"kind":{"type":"string","enum":["setBehaviour"]},"elementId":nullable(uuid.clone()),"behaviour":text(MAX_PROMPT_CHARS)})),
-        object(json!({"kind":{"type":"string","enum":["insertInBoundary"]},"pageId":uuid.clone(),"sizeId":nullable(uuid.clone()),"element":{"$ref":"#/$defs/element"}})),
+        object(json!({"kind":{"type":"string","enum":["insertInBoundary"]},"pageId":uuid.clone(),"sizeId":nullable(uuid.clone()),"behind":nullable(json!({"type":"boolean"})),"element":{"$ref":"#/$defs/element"}})),
         object(json!({"kind":{"type":"string","enum":["setPage"]},"pageId":uuid.clone(),"name":nullable(json!({"type":"string","minLength":1,"maxLength":120})),"path":nullable(json!({"type":"string","minLength":1,"maxLength":1024})),"background":nullable(json!({"type":"string","pattern":"^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$"}))})),
         object(json!({"kind":{"type":"string","enum":["addReference"]},"item":object(json!({"rect":rect,"kind":reference_kind}))}))
     ]});

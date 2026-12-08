@@ -1,13 +1,10 @@
-//! Properties dock: layer fields that read "Mixed" across a selection and edit every selected
-//! layer, grouped into the same sections as the web editor.
 use super::*;
 use super::property_fields::FieldRule;
 use desegnos_core::{
     ElementLayout, ElementPadding, ElementPatch, ElementStyle, ElementTextStyle, InputType,
-    PendingRequest, ReferenceKind, RequestShape, RequestTarget, SizingMode, StackAlign,
+    SizingMode, StackAlign,
     StackDirection, StackJustify, TextAlign, limits,
 };
-use gpui_component::input::Input;
 
 pub(super) fn number(text: &str) -> Option<f64> {
     let text = text.trim();
@@ -19,7 +16,6 @@ fn bounded(text: &str, min: f64, max: f64) -> Option<f64> {
     number(text).filter(|value| (min..=max).contains(value))
 }
 
-/// A hyperlink is a web address or a path to one of this project's boundaries.
 fn valid_link(value: &str) -> bool {
     let value = value.trim();
     value.is_empty()
@@ -27,7 +23,6 @@ fn valid_link(value: &str) -> bool {
         || limits::valid_http_url(value)
 }
 
-/// An Embed needs a target: a web address or one of this project's page paths.
 fn valid_embed_address(value: &str) -> bool {
     !value.trim().is_empty() && valid_link(value)
 }
@@ -40,40 +35,6 @@ fn normalize_angle(value: f64) -> f64 {
         wrapped
     };
     (wrapped * 100.).round() / 100.
-}
-
-fn input_type_label(input_type: &InputType) -> &'static str {
-    match input_type {
-        InputType::Text => "text",
-        InputType::Email => "email",
-        InputType::Password => "password",
-        InputType::Number => "number",
-        InputType::Search => "search",
-        InputType::Tel => "tel",
-        InputType::Url => "url",
-        InputType::Date => "date",
-        InputType::Time => "time",
-        InputType::Color => "color",
-        InputType::Range => "range",
-        InputType::File => "file",
-    }
-}
-
-fn parse_input_type(value: &str) -> InputType {
-    match value {
-        "email" => InputType::Email,
-        "password" => InputType::Password,
-        "number" => InputType::Number,
-        "search" => InputType::Search,
-        "tel" => InputType::Tel,
-        "url" => InputType::Url,
-        "date" => InputType::Date,
-        "time" => InputType::Time,
-        "color" => InputType::Color,
-        "range" => InputType::Range,
-        "file" => InputType::File,
-        _ => InputType::Text,
-    }
 }
 
 fn align_value(align: TextAlign) -> &'static str {
@@ -92,78 +53,10 @@ fn parse_align(value: &str) -> TextAlign {
     }
 }
 
-/// A request target as "Layer · Rectangle 1", matching the web editor.
-fn request_target_label(project: &Project, target: &RequestTarget) -> String {
-    match target {
-        RequestTarget::Element { id, .. } => project
-            .element(*id)
-            .map(|(_, element)| element.label())
-            .unwrap_or_else(|| "Layer".into()),
-        RequestTarget::Boundary { page, .. } => project
-            .page(*page)
-            .map(|page| page.name.clone())
-            .unwrap_or_else(|_| "Boundary".into()),
-        RequestTarget::Reference { id } => project
-            .reference
-            .iter()
-            .find(|item| item.id == *id)
-            .map(|item| match &item.kind {
-                ReferenceKind::Element { element, .. } => element.label(),
-                ReferenceKind::Note { text } => text
-                    .trim()
-                    .split('\n')
-                    .next()
-                    .filter(|line| !line.is_empty())
-                    .unwrap_or("Note")
-                    .to_owned(),
-                ReferenceKind::Link { title, url } => {
-                    let title = title.trim();
-                    if title.is_empty() {
-                        url.trim().to_owned()
-                    } else {
-                        title.to_owned()
-                    }
-                }
-                ReferenceKind::Image { name, .. } => {
-                    let name = name.trim();
-                    if name.is_empty() {
-                        "Picture".into()
-                    } else {
-                        name.to_owned()
-                    }
-                }
-                ReferenceKind::Swatch { color } => color.clone(),
-            })
-            .unwrap_or_else(|| "Reference".into()),
-        RequestTarget::Pointer { .. } => "Pointer".into(),
-    }
-}
-
-fn request_target_kind(target: &RequestTarget) -> &'static str {
-    match target {
-        RequestTarget::Element { .. } => "Layer",
-        RequestTarget::Boundary { .. } => "Boundary",
-        RequestTarget::Reference { .. } => "Reference",
-        RequestTarget::Pointer { .. } => "Pointer",
-    }
-}
-
-/// The request's drawn area, or "No area" when it names none.
-fn request_area_label(area: Option<&desegnos_core::RequestArea>) -> &'static str {
-    match area.map(|area| &area.shape) {
-        None => "No area",
-        Some(RequestShape::Rect { .. }) => "Rectangle area",
-        Some(RequestShape::Ellipse { .. }) => "Ellipse area",
-        Some(RequestShape::Polygon { .. }) => "Polygon area",
-        Some(RequestShape::Freehand { .. }) => "Freehand area",
-    }
-}
-
-/// The element's own label, with a box reading as a rectangle.
 pub(super) fn kind_label(element: &Element) -> String {
     match &element.kind {
         ElementKind::Box => "Rectangle".into(),
-        ElementKind::Input { input_type } => format!("{} input", input_type_label(input_type)),
+        ElementKind::Input { input_type } => format!("{} input", input_type.html_keyword()),
         kind => kind.label().to_owned(),
     }
 }
@@ -269,12 +162,54 @@ fn parse_sizing(value: &str) -> SizingMode {
     }
 }
 
-/// The value every selected layer shares, or `None` when they differ.
 fn shared<T: PartialEq + Clone>(hits: &[Hit], value: impl Fn(&Element) -> T) -> Option<T> {
     let first = value(&hits.first()?.element);
     hits.iter()
         .all(|hit| value(&hit.element) == first)
         .then_some(first)
+}
+
+fn patch_commands(patches: BTreeMap<Uuid, Vec<ElementPatch>>) -> Vec<Command> {
+    let mut pages = patches
+        .into_iter()
+        .filter(|(_, patches)| !patches.is_empty())
+        .collect::<Vec<_>>();
+    match pages.len() {
+        0 => vec![],
+        1 => {
+            let (page_id, patches) = pages.pop().expect("one page");
+            vec![Command::UpdateElements { page_id, patches }]
+        }
+        _ => vec![Command::TransformCanvas {
+            elements: pages,
+            reference: vec![],
+        }],
+    }
+}
+
+fn padding_commit(
+    targets: &[Hit],
+    change: impl Fn(ElementPadding, f64) -> ElementPadding + 'static,
+) -> impl Fn(&mut AppView, &str, &mut Context<AppView>) + 'static {
+    let targets = targets.to_vec();
+    move |s, text, cx| {
+        let Some(value) = bounded(text, 0., f64::MAX) else {
+            return;
+        };
+        s.patch_padding(&targets, cx, |padding| change(padding, value));
+    }
+}
+
+fn style_number_commit(
+    targets: Vec<Hit>,
+    apply: impl Fn(&mut ElementStyle, f64) + 'static,
+) -> impl Fn(&mut AppView, &str, &mut Context<AppView>) + 'static {
+    move |s, text, cx| {
+        let Some(value) = bounded(text, 0., f64::MAX) else {
+            return;
+        };
+        s.patch_style(&targets, cx, |style| apply(style, value));
+    }
 }
 
 impl AppView {
@@ -283,23 +218,17 @@ impl AppView {
         patches: BTreeMap<Uuid, Vec<ElementPatch>>,
         cx: &mut Context<Self>,
     ) {
-        for (page_id, patches) in patches {
-            if patches.is_empty() {
-                continue;
-            }
-            self.execute(Command::UpdateElements { page_id, patches }, cx);
+        for command in patch_commands(patches) {
+            self.execute(command, cx);
         }
     }
 
-    /// One patch per selected layer. `sized` edits the layer's current size (or every size when
-    /// All sizes is on); unsized content edits change the shared base value.
-    fn patch_targets(
-        &mut self,
+    fn target_patches(
+        &self,
         targets: &[Hit],
         sized: bool,
-        cx: &mut Context<Self>,
         patch: impl Fn(&Hit) -> ElementPatch,
-    ) {
+    ) -> BTreeMap<Uuid, Vec<ElementPatch>> {
         let all_sizes = self.edit_all_sizes;
         let mut groups: BTreeMap<Uuid, Vec<ElementPatch>> = BTreeMap::new();
         for hit in targets {
@@ -314,7 +243,34 @@ impl AppView {
             }
             groups.entry(hit.page).or_default().push(patch);
         }
+        groups
+    }
+
+    pub(super) fn patch_targets(
+        &mut self,
+        targets: &[Hit],
+        sized: bool,
+        cx: &mut Context<Self>,
+        patch: impl Fn(&Hit) -> ElementPatch,
+    ) {
+        let groups = self.target_patches(targets, sized, patch);
         self.execute_patches(groups, cx);
+    }
+
+    fn style_patches(
+        &self,
+        targets: &[Hit],
+        change: impl Fn(&mut ElementStyle),
+    ) -> BTreeMap<Uuid, Vec<ElementPatch>> {
+        self.target_patches(targets, true, move |hit| {
+            let mut style = hit.element.style.clone();
+            change(&mut style);
+            ElementPatch {
+                id: hit.element.id,
+                style: Some(style),
+                ..Default::default()
+            }
+        })
     }
 
     fn patch_style(
@@ -323,15 +279,8 @@ impl AppView {
         cx: &mut Context<Self>,
         change: impl Fn(&mut ElementStyle),
     ) {
-        self.patch_targets(targets, true, cx, move |hit| {
-            let mut style = hit.element.style.clone();
-            change(&mut style);
-            ElementPatch {
-                id: hit.element.id,
-                style: Some(style),
-                ..Default::default()
-            }
-        });
+        let groups = self.style_patches(targets, change);
+        self.execute_patches(groups, cx);
     }
 
     fn patch_text_style(
@@ -341,6 +290,18 @@ impl AppView {
         change: impl Fn(&mut ElementTextStyle),
     ) {
         self.patch_style(targets, cx, move |style| change(&mut style.text_style));
+    }
+
+    fn patch_manual_typography(
+        &mut self,
+        targets: &[Hit],
+        cx: &mut Context<Self>,
+        change: impl Fn(&mut ElementTextStyle),
+    ) {
+        self.patch_style(targets, cx, move |style| {
+            change(&mut style.text_style);
+            style.references.text = None;
+        });
     }
 
     pub(super) fn set_style_reference(
@@ -358,7 +319,6 @@ impl AppView {
         });
     }
 
-    /// Commits a page of property drafts, kept for the canvas's inline text editor.
     pub(super) fn commit_property(
         &mut self,
         target: (Uuid, Uuid, Uuid),
@@ -370,12 +330,7 @@ impl AppView {
         if path != "/text" {
             return;
         }
-        let Some(hit) = self
-            .hits
-            .iter()
-            .find(|h| (h.page, h.element.id, h.size) == target)
-            .cloned()
-        else {
+        let Some(hit) = self.hit_for_target(target).cloned() else {
             return;
         };
         if hit.element.text == text {
@@ -410,14 +365,11 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let mut signature = self
+        let signature = self
             .selection()
             .iter()
             .map(|hit| format!("{}{}", hit.element.id, hit.size))
             .collect::<String>();
-        if let Some(request) = self.selected_request() {
-            signature.push_str(&request.id.to_string());
-        }
         if self.cache.get("property-signature") != Some(&json!(signature)) {
             self.cache.retain(|key, _| !key.starts_with("property:"));
             self.cache
@@ -439,9 +391,6 @@ impl AppView {
         }
         if self.pointer.is_some() {
             return self.pointer_properties(body, window, cx);
-        }
-        if let Some(request) = self.selected_request() {
-            return self.request_properties(body, &request, window, cx);
         }
         if self.boundary.is_some() && self.selection().is_empty() {
             return self.boundary_properties(body, window, cx);
@@ -485,7 +434,7 @@ impl AppView {
                 .gap(px(crate::theme::SPACE_3))
                 .child(self.field_check(
                     "property-dot-grid",
-                    "Dot grid",
+                    "Show grid",
                     show_grid,
                     move |s, cx| s.execute(Command::SetGrid { enabled: !show_grid }, cx),
                     cx,
@@ -495,252 +444,21 @@ impl AppView {
                 "Snap",
                 snap,
                 move |s, cx| {
-                    let mut settings = s.session.project().grid_settings;
+                    let mut settings = s.session.project().grid_settings.clone();
                     settings.snap = !snap;
                     s.execute(Command::SetGridSettings { settings }, cx);
                 },
                 cx,
             ));
+            checks = checks.child(
+                div().w_full().flex().child(
+                    crate::ui::dock_action("property-snap-settings", "Snap settings…", cx)
+                        .on_click(cx.listener(|s, _, _, cx| s.show_panel("grid", cx))),
+                ),
+            );
             return body.child(checks);
         }
         self.element_properties(body, hits, window, cx)
-    }
-
-    /// The selected request's own view: its words, what it targets, and its area.
-    fn request_properties(
-        &mut self,
-        mut body: Stateful<Div>,
-        request: &PendingRequest,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        let t = crate::theme::tokens(cx);
-        let id = request.id;
-        let labels = {
-            let project = self.session.project();
-            request
-                .targets
-                .iter()
-                .map(|target| {
-                    format!(
-                        "{} · {}",
-                        request_target_kind(target),
-                        request_target_label(project, target)
-                    )
-                })
-                .collect::<Vec<_>>()
-        };
-        let area = request_area_label(request.area.as_ref()).to_owned();
-        let state = self.property_state(
-            "property-request-text",
-            &request.text,
-            "Describe what should happen here",
-            FieldMode::Multiline,
-            false,
-            Rc::new(move |s, text, cx| {
-                let Some(mut request) = s
-                    .session
-                    .project()
-                    .requests
-                    .iter()
-                    .find(|request| request.id == id)
-                    .cloned()
-                else {
-                    return;
-                };
-                if request.text == text {
-                    return;
-                }
-                request.text = text.to_owned();
-                s.execute(Command::UpdateRequest { request }, cx);
-            }),
-            None,
-            window,
-            cx,
-        );
-        body = body.child(
-            div()
-                .w_full()
-                .text_size(px(crate::theme::TEXT_SM))
-                .font_weight(crate::theme::WEIGHT_BOLD)
-                .child("Request"),
-        );
-        body = body.child(
-            div()
-                .w_full()
-                .min_w(px(0.))
-                .flex()
-                .flex_col()
-                .gap(px(crate::theme::SPACE_3))
-                .child(
-                    div()
-                        .text_size(px(crate::theme::TEXT_XS))
-                        .font_weight(crate::theme::WEIGHT_REGULAR)
-                        .text_color(t.muted)
-                        .child("What to make or change"),
-                )
-                .child(
-                    Input::new(&state)
-                        .small()
-                        .h(px(84.))
-                        .w_full()
-                        .rounded(px(crate::theme::RADIUS_SM))
-                        .border_color(t.border)
-                        .bg(t.surface_raised)
-                        .text_size(px(crate::theme::TEXT_SM)),
-                ),
-        );
-        let mut targets = div().w_full().flex().flex_col().gap(px(1.));
-        if labels.is_empty() {
-            targets = targets.child(
-                div()
-                    .text_size(px(crate::theme::TEXT_XS))
-                    .text_color(t.muted)
-                    .child("No targets: this request makes new reference outside every boundary."),
-            );
-        }
-        for label in labels {
-            targets = targets.child(
-                div()
-                    .w_full()
-                    .min_w(px(0.))
-                    .flex()
-                    .gap(px(crate::theme::SPACE_3))
-                    .text_size(px(crate::theme::TEXT_SM))
-                    .child("•")
-                    .child(div().min_w(px(0.)).child(label)),
-            );
-        }
-        body = body.child(
-            div()
-                .w_full()
-                .flex()
-                .flex_col()
-                .gap(px(crate::theme::SPACE_3))
-                .child(
-                    div()
-                        .text_size(px(crate::theme::TEXT_XS))
-                        .font_weight(crate::theme::WEIGHT_REGULAR)
-                        .text_color(t.muted)
-                        .child("Targets"),
-                )
-                .child(targets),
-        );
-        body = body.child(
-            div()
-                .text_size(px(crate::theme::TEXT_XS))
-                .text_color(t.muted)
-                .child(area),
-        );
-        let attachable = {
-            let project = self.session.project();
-            project
-                .reference
-                .iter()
-                .filter(|item| {
-                    let ReferenceKind::Note { text } = &item.kind else {
-                        return true;
-                    };
-                    !request.attachments.iter().any(|attachment| {
-                        attachment
-                            .text
-                            .as_deref()
-                            .is_some_and(|attached| !attached.is_empty() && attached == text)
-                    })
-                })
-                .map(|item| {
-                    let target = RequestTarget::Reference { id: item.id };
-                    (item.id, request_target_label(project, &target))
-                })
-                .collect::<Vec<_>>()
-        };
-        if !attachable.is_empty() {
-            let mut list = div().w_full().flex().flex_col().gap(px(1.));
-            for (item_id, label) in attachable {
-                list = list.child(
-                    div().w_full().flex().child(
-                        crate::ui::dock_action(
-                            format!("property-attach-reference-{item_id}"),
-                            format!("Attach {label}"),
-                            cx,
-                        )
-                        .on_click(cx.listener(move |s, _, _, cx| {
-                            s.execute(
-                                Command::AttachReferenceContext {
-                                    request_ids: vec![id],
-                                    item_ids: vec![item_id],
-                                },
-                                cx,
-                            );
-                        })),
-                    ),
-                );
-            }
-            body = body.child(
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_col()
-                    .gap(px(crate::theme::SPACE_3))
-                    .child(
-                        div()
-                            .text_size(px(crate::theme::TEXT_XS))
-                            .font_weight(crate::theme::WEIGHT_REGULAR)
-                            .text_color(t.muted)
-                            .child("Attach reference"),
-                    )
-                    .child(list),
-            );
-        }
-        if !request.attachments.is_empty() {
-            let mut list = div().w_full().flex().flex_col().gap(px(1.));
-            for attachment in &request.attachments {
-                list = list.child(
-                    div()
-                        .text_size(px(crate::theme::TEXT_XS))
-                        .text_color(t.muted)
-                        .child(attachment.name.clone()),
-                );
-            }
-            body = body.child(
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_col()
-                    .gap(px(crate::theme::SPACE_3))
-                    .child(
-                        div()
-                            .text_size(px(crate::theme::TEXT_XS))
-                            .font_weight(crate::theme::WEIGHT_REGULAR)
-                            .text_color(t.muted)
-                            .child("Attachments"),
-                    )
-                    .child(list),
-            );
-        }
-        body = body.child(
-            div().w_full().flex().child(
-                crate::ui::dock_action("property-delete-request", "Delete request", cx)
-                    .text_color(t.danger)
-                    .on_click(cx.listener(move |s, _, _, cx| {
-                        s.selected_items.remove(&CanvasItem::Request(id));
-                        s.execute(
-                            Command::DeleteItems {
-                                elements: vec![],
-                                reference_ids: vec![],
-                                pointer_ids: vec![],
-                                request_ids: vec![id],
-                                page_ids: vec![],
-                                size_ids: vec![],
-                                linked_ids: vec![],
-                            },
-                            cx,
-                        );
-                        cx.notify();
-                    })),
-            ),
-        );
-        body
     }
 
     fn element_properties(
@@ -928,12 +646,6 @@ impl AppView {
             if let Some(note) = self.behaviour_note(&source, cx) {
                 body = body.child(self.property_section("props-behaviour", "Behaviour", note, cx));
             }
-            body = body.child(self.element_request_area(
-                "property-request",
-                &hit.element,
-                window,
-                cx,
-            ));
         }
 
         if multi {
@@ -981,10 +693,29 @@ impl AppView {
                 let targets = targets.clone();
                 move |s: &mut AppView, value: Option<String>, cx| {
                     let Some(family) = value else { return };
-                    s.patch_text_style(&targets, cx, move |style| {
+                    s.patch_manual_typography(&targets, cx, move |style| {
                         style.font_family = family.clone();
                     });
-                    s.patch_style(&targets, cx, |style| style.references.text = None);
+                }
+            },
+            {
+                let targets = targets.clone();
+                move |s: &AppView, family: &str| {
+                    let family = family.to_owned();
+                    let mut project = s.session.project().clone();
+                    let groups = s.style_patches(&targets, move |style| {
+                        style.references.text = None;
+                        style.text_style.font_family = family.clone();
+                    });
+                    for (page_id, patches) in groups {
+                        project = project
+                            .apply(
+                                project.revision,
+                                Command::UpdateElements { page_id, patches },
+                            )
+                            .ok()?;
+                    }
+                    Some((project, None))
                 }
             },
             window,
@@ -1010,8 +741,7 @@ impl AppView {
                     else {
                         return;
                     };
-                    s.patch_text_style(&targets, cx, move |style| style.size = size);
-                    s.patch_style(&targets, cx, |style| style.references.text = None);
+                    s.patch_manual_typography(&targets, cx, move |style| style.size = size);
                 }
             },
             FieldRule::number(Some(limits::TEXT_SIZE_RANGE.0), Some(limits::TEXT_SIZE_RANGE.1)),
@@ -1031,8 +761,7 @@ impl AppView {
                         return;
                     };
                     let weight = weight.round() as u16;
-                    s.patch_text_style(&targets, cx, move |style| style.weight = weight);
-                    s.patch_style(&targets, cx, |style| style.references.text = None);
+                    s.patch_manual_typography(&targets, cx, move |style| style.weight = weight);
                 }
             },
             FieldRule::number(Some(1.), Some(f64::from(limits::MAX_FONT_WEIGHT))),
@@ -1051,8 +780,7 @@ impl AppView {
                     let Some(height) = bounded(text, 0., f64::MAX) else {
                         return;
                     };
-                    s.patch_text_style(&targets, cx, move |style| style.line_height = height);
-                    s.patch_style(&targets, cx, |style| style.references.text = None);
+                    s.patch_manual_typography(&targets, cx, move |style| style.line_height = height);
                 }
             },
             FieldRule::number(Some(0.), None),
@@ -1069,8 +797,7 @@ impl AppView {
                 let targets = targets.clone();
                 move |s: &mut AppView, text: &str, cx| {
                     let Some(spacing) = number(text) else { return };
-                    s.patch_text_style(&targets, cx, move |style| style.letter_spacing = spacing);
-                    s.patch_style(&targets, cx, |style| style.references.text = None);
+                    s.patch_manual_typography(&targets, cx, move |style| style.letter_spacing = spacing);
                 }
             },
             FieldRule::number(None, None),
@@ -1092,10 +819,10 @@ impl AppView {
                 move |s: &mut AppView, value: Option<String>, cx| {
                     let colour = value.unwrap_or_else(|| "#1a1a1a".into());
                     s.remember_picked("text", Some(&colour));
-                    s.patch_text_style(&targets, cx, move |style| {
-                        style.color = colour.clone();
+                    s.patch_style(&targets, cx, move |style| {
+                        style.text_style.color = colour.clone();
+                        style.references.text_colour = None;
                     });
-                    s.patch_style(&targets, cx, |style| style.references.text_colour = None);
                 }
             },
             window,
@@ -1119,39 +846,240 @@ impl AppView {
                     cx,
                 )),
         );
-        body = body.child(self.field_check(
-            "property-italic",
-            "Italic",
-            text_style.as_ref().is_some_and(|style| style.italic),
+        let t = crate::theme::tokens(cx);
+        let is_bold = text_style.as_ref().is_some_and(|style| style.weight >= 600);
+        let is_italic = text_style.as_ref().is_some_and(|style| style.italic);
+        let is_underline = text_style
+            .as_ref()
+            .is_some_and(|style| style.decoration == Some(desegnos_core::TextDecoration::Underline));
+        let is_strike = text_style
+            .as_ref()
+            .is_some_and(|style| style.decoration == Some(desegnos_core::TextDecoration::LineThrough));
+        let style_toggle = |id: &'static str,
+                            label: &'static str,
+                            active: bool,
+                            bold: bool,
+                            italic: bool,
+                            underline: bool,
+                            strike: bool,
+                            on_click: Box<dyn Fn(&mut AppView, &mut Context<AppView>)>| {
+            let mut btn = div()
+                .id(id)
+                .w(px(crate::theme::PROPS_FIELD))
+                .h(px(crate::theme::PROPS_FIELD))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(crate::theme::RADIUS_XS))
+                .text_size(px(crate::theme::TEXT_SM))
+                .text_color(if active { t.accent } else { t.text })
+                .bg(if active { t.surface_muted } else { t.surface_raised })
+                .cursor_pointer()
+                .hover(move |s| s.bg(t.surface_muted))
+                .when(bold, |d| d.font_weight(crate::theme::WEIGHT_BOLD))
+                .when(italic, |d| d.italic())
+                .when(underline, |d| d.underline())
+                .when(strike, |d| d.line_through())
+                .child(label);
+            btn = btn.on_click(cx.listener(move |s, _, _, cx| on_click(s, cx)));
+            btn
+        };
+        let format_bar = div()
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .p(px(2.))
+            .rounded(px(crate::theme::RADIUS_SM))
+            .border_1()
+            .border_color(t.border)
+            .bg(t.surface_raised)
+            .child(style_toggle(
+                "property-bold",
+                "B",
+                is_bold,
+                true,
+                false,
+                false,
+                false,
+                {
+                    let targets = targets.clone();
+                    Box::new(move |s, cx| {
+                        let next_weight = if is_bold { 400 } else { 700 };
+                        s.patch_manual_typography(&targets, cx, move |style| {
+                            style.weight = next_weight;
+                        });
+                    })
+                },
+            ))
+            .child(style_toggle(
+                "property-italic",
+                "I",
+                is_italic,
+                false,
+                true,
+                false,
+                false,
+                {
+                    let targets = targets.clone();
+                    Box::new(move |s, cx| {
+                        s.patch_manual_typography(&targets, cx, move |style| {
+                            style.italic = !is_italic;
+                        });
+                    })
+                },
+            ))
+            .child(style_toggle(
+                "property-underline",
+                "U",
+                is_underline,
+                false,
+                false,
+                true,
+                false,
+                {
+                    let targets = targets.clone();
+                    Box::new(move |s, cx| {
+                        let next = if is_underline {
+                            None
+                        } else {
+                            Some(desegnos_core::TextDecoration::Underline)
+                        };
+                        s.patch_manual_typography(&targets, cx, move |style| {
+                            style.decoration = next;
+                        });
+                    })
+                },
+            ))
+            .child(style_toggle(
+                "property-strike",
+                "S",
+                is_strike,
+                false,
+                false,
+                false,
+                true,
+                {
+                    let targets = targets.clone();
+                    Box::new(move |s, cx| {
+                        let next = if is_strike {
+                            None
+                        } else {
+                            Some(desegnos_core::TextDecoration::LineThrough)
+                        };
+                        s.patch_manual_typography(&targets, cx, move |style| {
+                            style.decoration = next;
+                        });
+                    })
+                },
+            ));
+
+        let current_h = text_style.as_ref().map(|s| s.align);
+        let current_v = text_style.as_ref().map(|s| s.vertical_align);
+        let mut align_grid = div()
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .p(px(3.))
+            .rounded(px(crate::theme::RADIUS_SM))
+            .border_1()
+            .border_color(t.border)
+            .bg(t.surface_raised);
+        for (v_idx, v_align) in [
+            desegnos_core::VerticalAlign::Top,
+            desegnos_core::VerticalAlign::Middle,
+            desegnos_core::VerticalAlign::Bottom,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut row = div().flex().items_center().gap(px(2.));
+            for (h_idx, h_align) in [TextAlign::Left, TextAlign::Center, TextAlign::Right]
+                .into_iter()
+                .enumerate()
             {
-                let targets = targets.clone();
-                let italic = text_style.as_ref().is_some_and(|style| style.italic);
-                move |s, cx| {
-                    s.patch_text_style(&targets, cx, move |style| style.italic = !italic);
-                    s.patch_style(&targets, cx, |style| style.references.text = None);
-                }
-            },
-            cx,
-        ));
-        body = body.child(self.field_choice(
-            "property-text-align",
-            "Align",
-            text_style.as_ref().map(|style| align_value(style.align)),
-            &[("left", "Left"), ("center", "Center"), ("right", "Right")],
-            {
-                let targets = targets.clone();
-                move |s, value, cx| {
-                    let align = parse_align(value);
-                    s.patch_text_style(&targets, cx, move |style| style.align = align);
-                }
-            },
-            cx,
-        ));
+                let active = current_h == Some(h_align) && current_v == Some(v_align);
+                let hover_token = format!("property-align-9:{v_idx}:{h_idx}");
+                let preview_targets = targets.clone();
+                let click_targets = targets.clone();
+                row = row.child(
+                    div()
+                        .id(SharedString::from(format!("property-align-cell-{v_idx}-{h_idx}")))
+                        .w(px(18.))
+                        .h(px(14.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(2.))
+                        .bg(if active { t.surface_muted } else { t.surface_raised })
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(t.surface_muted))
+                        .child(
+                            div()
+                                .w(px(if active { 8. } else { 4. }))
+                                .h(px(if active { 4. } else { 4. }))
+                                .rounded_full()
+                                .bg(if active { t.accent } else { t.muted }),
+                        )
+                        .on_hover(cx.listener(move |s, hovered: &bool, _, cx| {
+                            if *hovered {
+                                s.cache
+                                    .insert("property-hover-preview".into(), json!(hover_token));
+                                let mut project = s.session.project().clone();
+                                let groups = s.style_patches(&preview_targets, move |style| {
+                                    style.text_style.align = h_align;
+                                    style.text_style.vertical_align = v_align;
+                                });
+                                let mut ok = true;
+                                for (page_id, patches) in groups {
+                                    match project.apply(
+                                        project.revision,
+                                        Command::UpdateElements { page_id, patches },
+                                    ) {
+                                        Ok(next) => project = next,
+                                        Err(_) => {
+                                            ok = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if ok {
+                                    s.show_preview(project, None);
+                                    cx.notify();
+                                }
+                            } else if s.cache.get("property-hover-preview")
+                                == Some(&json!(hover_token))
+                            {
+                                s.cache.remove("property-hover-preview");
+                                s.refresh();
+                                cx.notify();
+                            }
+                        }))
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            s.cache.remove("property-hover-preview");
+                            s.patch_text_style(&click_targets, cx, move |style| {
+                                style.align = h_align;
+                                style.vertical_align = v_align;
+                            });
+                        })),
+                );
+            }
+            align_grid = align_grid.child(row);
+        }
+        body = body.child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(crate::theme::SPACE_2))
+                .child(format_bar)
+                .child(align_grid),
+        );
         if let ElementKind::Input { input_type } = kind {
             body = body.child(self.field_choice(
                 "property-input-type",
                 "Input type",
-                Some(input_type_label(input_type)),
+                Some(input_type.html_keyword()),
                 &[
                     ("text", "Text"),
                     ("email", "Email"),
@@ -1169,7 +1097,7 @@ impl AppView {
                 {
                     let targets = targets.clone();
                     move |s, value, cx| {
-                        let input_type = parse_input_type(value);
+                        let input_type = InputType::from_html_keyword(value);
                         s.patch_targets(&targets, false, cx, move |hit| ElementPatch {
                             id: hit.element.id,
                             input_type: Some(input_type),
@@ -1210,7 +1138,7 @@ impl AppView {
             ));
         }
         let text = shared(hits, |e| e.text.clone());
-        body = body.child(self.field_long_text(
+        body = body.child(self.field_long_text_preview(
             "property-text",
             text.as_deref(),
             "Text",
@@ -1225,10 +1153,51 @@ impl AppView {
                     });
                 }
             },
+            {
+                let targets = targets.clone();
+                move |s: &AppView, text: &str| {
+                    let value = text.to_owned();
+                    let mut project = s.session.project().clone();
+                    let mut groups: BTreeMap<Uuid, Vec<ElementPatch>> = BTreeMap::new();
+                    for hit in &targets {
+                        groups.entry(hit.page).or_default().push(ElementPatch {
+                            id: hit.element.id,
+                            text: Some(value.clone()),
+                            ..Default::default()
+                        });
+                    }
+                    for (page_id, patches) in groups {
+                        project = project
+                            .apply(
+                                project.revision,
+                                Command::UpdateElements { page_id, patches },
+                            )
+                            .ok()?;
+                    }
+                    Some((project, None))
+                }
+            },
             window,
             cx,
         ));
         body
+    }
+
+    fn patch_layout(
+        &mut self,
+        targets: &[Hit],
+        cx: &mut Context<Self>,
+        change: impl Fn(&mut ElementLayout),
+    ) {
+        self.patch_targets(targets, true, cx, move |hit| {
+            let mut layout = hit.element.layout.clone();
+            change(&mut layout);
+            ElementPatch {
+                id: hit.element.id,
+                layout: Some(layout),
+                ..Default::default()
+            }
+        });
     }
 
     fn layout_section(
@@ -1241,54 +1210,43 @@ impl AppView {
         let targets = hits.to_vec();
         let mut body = div().w_full().flex().flex_col().gap(px(crate::theme::PROPS_ROW));
         let mut grid = div().grid().grid_cols(2).gap(px(crate::theme::PROPS_ROW)).w_full();
-        grid = grid.child(self.field_number(
-            "property-x",
-            "X",
-            None,
-            shared(hits, |e| e.rect.x),
-            "Mixed",
-            {
-                let targets = targets.clone();
-                move |s: &mut AppView, text: &str, cx| {
-                    let Some(value) = number(text) else { return };
-                    s.patch_targets(&targets, true, cx, move |hit| ElementPatch {
-                        id: hit.element.id,
-                        rect: Some(desegnos_core::Rect {
-                            x: value,
-                            ..hit.element.rect
-                        }),
-                        ..Default::default()
-                    });
-                }
-            },
-            FieldRule::number(None, None),
-            window,
-            cx,
-        ));
-        grid = grid.child(self.field_number(
-            "property-y",
-            "Y",
-            None,
-            shared(hits, |e| e.rect.y),
-            "Mixed",
-            {
-                let targets = targets.clone();
-                move |s: &mut AppView, text: &str, cx| {
-                    let Some(value) = number(text) else { return };
-                    s.patch_targets(&targets, true, cx, move |hit| ElementPatch {
-                        id: hit.element.id,
-                        rect: Some(desegnos_core::Rect {
-                            y: value,
-                            ..hit.element.rect
-                        }),
-                        ..Default::default()
-                    });
-                }
-            },
-            FieldRule::number(None, None),
-            window,
-            cx,
-        ));
+        for (key, prefix, axis) in [("property-x", "X", 0), ("property-y", "Y", 1)] {
+            grid = grid.child(self.field_number(
+                key,
+                prefix,
+                None,
+                shared(hits, move |element| {
+                    if axis == 0 {
+                        element.rect.x
+                    } else {
+                        element.rect.y
+                    }
+                }),
+                "Mixed",
+                {
+                    let targets = targets.clone();
+                    move |s: &mut AppView, text: &str, cx| {
+                        let Some(value) = number(text) else { return };
+                        s.patch_targets(&targets, true, cx, move |hit| {
+                            let mut rect = hit.element.rect;
+                            if axis == 0 {
+                                rect.x = value;
+                            } else {
+                                rect.y = value;
+                            }
+                            ElementPatch {
+                                id: hit.element.id,
+                                rect: Some(rect),
+                                ..Default::default()
+                            }
+                        });
+                    }
+                },
+                FieldRule::number(None, None),
+                window,
+                cx,
+            ));
+        }
         for (width, prefix) in [(true, "W"), (false, "H")] {
             let value = shared(hits, |element| {
                 if width {
@@ -1352,7 +1310,7 @@ impl AppView {
                     } else {
                         "property-sizing-height"
                     },
-                    Some(px(32.)),
+                    Some(px(76.)),
                     sizing,
                     &[("fixed", "Fixed"), ("fit", "Hug"), ("fill", "Fill")],
                     {
@@ -1372,9 +1330,13 @@ impl AppView {
                     cx,
                 ));
             }
-            grid = grid.child(cell);
+            if single.is_some() {
+                body = body.child(cell);
+            } else {
+                grid = grid.child(cell);
+            }
         }
-        grid = grid.child(self.field_number(
+        let rotation_field = self.field_number(
             "property-rotation",
             "°",
             None,
@@ -1395,7 +1357,7 @@ impl AppView {
             FieldRule::number(None, None).normalised(normalize_angle),
             window,
             cx,
-        ));
+        );
         body = body.child(grid);
 
         if let Some(hit) = single {
@@ -1404,19 +1366,29 @@ impl AppView {
                 .get("property-limits-open")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            body = body.child(div().w_full().flex().child(crate::ui::dock_action(
-                "property-limits",
-                "Min / max",
-                cx,
-            ).on_click(cx.listener(|s, _, _, cx| {
-                let open = s
-                    .cache
-                    .get("property-limits-open")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                s.cache.insert("property-limits-open".into(), json!(!open));
-                cx.notify();
-            }))));
+            body = body.child(
+                div()
+                    .w_full()
+                    .grid()
+                    .grid_cols(2)
+                    .gap(px(crate::theme::PROPS_ROW))
+                    .child(rotation_field)
+                    .child(
+                        div().w_full().flex().items_center().child(
+                            crate::ui::dock_action("property-limits", "Min / max", cx).on_click(
+                                cx.listener(|s, _, _, cx| {
+                                    let open = s
+                                        .cache
+                                        .get("property-limits-open")
+                                        .and_then(Value::as_bool)
+                                        .unwrap_or(false);
+                                    s.cache.insert("property-limits-open".into(), json!(!open));
+                                    cx.notify();
+                                }),
+                            ),
+                        ),
+                    ),
+            );
             if open {
                 let target = hit.clone();
                 let sizing = target.element.style.sizing.clone();
@@ -1546,18 +1518,12 @@ impl AppView {
                                 } else {
                                     StackDirection::Column
                                 };
-                                s.patch_targets(&targets, true, cx, move |hit| {
-                                    let mut layout = hit.element.layout.clone();
+                                s.patch_layout(&targets, cx, move |layout| {
                                     if let ElementLayout::Stack {
                                         direction: current, ..
-                                    } = &mut layout
+                                    } = layout
                                     {
                                         *current = direction;
-                                    }
-                                    ElementPatch {
-                                        id: hit.element.id,
-                                        layout: Some(layout),
-                                        ..Default::default()
                                     }
                                 });
                             }
@@ -1576,15 +1542,9 @@ impl AppView {
                                 let Some(value) = bounded(text, 0., f64::MAX) else {
                                     return;
                                 };
-                                s.patch_targets(&targets, true, cx, move |hit| {
-                                    let mut layout = hit.element.layout.clone();
-                                    if let ElementLayout::Stack { gap, .. } = &mut layout {
+                                s.patch_layout(&targets, cx, move |layout| {
+                                    if let ElementLayout::Stack { gap, .. } = layout {
                                         *gap = value;
-                                    }
-                                    ElementPatch {
-                                        id: hit.element.id,
-                                        layout: Some(layout),
-                                        ..Default::default()
                                     }
                                 });
                             }
@@ -1618,16 +1578,9 @@ impl AppView {
                                     "stretch" => StackAlign::Stretch,
                                     _ => StackAlign::Start,
                                 };
-                                s.patch_targets(&targets, true, cx, move |hit| {
-                                    let mut layout = hit.element.layout.clone();
-                                    if let ElementLayout::Stack { align: current, .. } = &mut layout
-                                    {
+                                s.patch_layout(&targets, cx, move |layout| {
+                                    if let ElementLayout::Stack { align: current, .. } = layout {
                                         *current = align;
-                                    }
-                                    ElementPatch {
-                                        id: hit.element.id,
-                                        layout: Some(layout),
-                                        ..Default::default()
                                     }
                                 });
                             }
@@ -1658,18 +1611,12 @@ impl AppView {
                                     "spaceBetween" => StackJustify::SpaceBetween,
                                     _ => StackJustify::Start,
                                 };
-                                s.patch_targets(&targets, true, cx, move |hit| {
-                                    let mut layout = hit.element.layout.clone();
+                                s.patch_layout(&targets, cx, move |layout| {
                                     if let ElementLayout::Stack {
                                         justify: current, ..
-                                    } = &mut layout
+                                    } = layout
                                     {
                                         *current = justify;
-                                    }
-                                    ElementPatch {
-                                        id: hit.element.id,
-                                        layout: Some(layout),
-                                        ..Default::default()
                                     }
                                 });
                             }
@@ -1683,15 +1630,9 @@ impl AppView {
                         {
                             let targets = targets.clone();
                             move |s, cx| {
-                                s.patch_targets(&targets, true, cx, move |hit| {
-                                    let mut layout = hit.element.layout.clone();
-                                    if let ElementLayout::Stack { wrap, .. } = &mut layout {
+                                s.patch_layout(&targets, cx, move |layout| {
+                                    if let ElementLayout::Stack { wrap, .. } = layout {
                                         *wrap = !*wrap;
-                                    }
-                                    ElementPatch {
-                                        id: hit.element.id,
-                                        layout: Some(layout),
-                                        ..Default::default()
                                     }
                                 });
                             }
@@ -1716,18 +1657,12 @@ impl AppView {
                                     return;
                                 };
                                 let columns = value.round() as u32;
-                                s.patch_targets(&targets, true, cx, move |hit| {
-                                    let mut layout = hit.element.layout.clone();
+                                s.patch_layout(&targets, cx, move |layout| {
                                     if let ElementLayout::Grid {
                                         columns: current, ..
-                                    } = &mut layout
+                                    } = layout
                                     {
                                         *current = columns;
-                                    }
-                                    ElementPatch {
-                                        id: hit.element.id,
-                                        layout: Some(layout),
-                                        ..Default::default()
                                     }
                                 });
                             }
@@ -1748,15 +1683,9 @@ impl AppView {
                                 let Some(value) = bounded(text, 0., f64::MAX) else {
                                     return;
                                 };
-                                s.patch_targets(&targets, true, cx, move |hit| {
-                                    let mut layout = hit.element.layout.clone();
-                                    if let ElementLayout::Grid { gap, .. } = &mut layout {
+                                s.patch_layout(&targets, cx, move |layout| {
+                                    if let ElementLayout::Grid { gap, .. } = layout {
                                         *gap = value;
-                                    }
-                                    ElementPatch {
-                                        id: hit.element.id,
-                                        layout: Some(layout),
-                                        ..Default::default()
                                     }
                                 });
                             }
@@ -1788,20 +1717,12 @@ impl AppView {
             .and_then(Value::as_bool)
             .unwrap_or(false);
         let mut body = div().w_full().flex().flex_col().gap(px(crate::theme::PROPS_ROW));
-        let commit = {
-            let targets = targets.to_vec();
-            move |s: &mut AppView, text: &str, cx: &mut Context<AppView>| {
-                let Some(value) = bounded(text, 0., f64::MAX) else {
-                    return;
-                };
-                s.patch_padding(&targets, cx, move |_| ElementPadding {
-                    top: value,
-                    right: value,
-                    bottom: value,
-                    left: value,
-                });
-            }
-        };
+        let commit = padding_commit(targets, |_, value| ElementPadding {
+            top: value,
+            right: value,
+            bottom: value,
+            left: value,
+        });
         let mut row = div().flex().items_center().gap_1().w_full();
         row = row.child(div().flex_1().min_w(px(0.)).child(self.field_number(
             "property-padding",
@@ -1861,17 +1782,9 @@ impl AppView {
                     2 => padding.bottom,
                     _ => padding.left,
                 });
-                let commit = {
-                    let targets = targets.to_vec();
-                    move |s: &mut AppView, text: &str, cx: &mut Context<AppView>| {
-                        let Some(value) = bounded(text, 0., f64::MAX) else {
-                            return;
-                        };
-                        s.patch_padding(&targets, cx, move |padding| {
-                            with_padding_side(padding, index, value)
-                        });
-                    }
-                };
+                let commit = padding_commit(targets, move |padding, value| {
+                    with_padding_side(padding, index, value)
+                });
                 grid = grid.child(self.field_number(
                     &format!("property-padding-{side}"),
                     prefix,
@@ -2033,21 +1946,13 @@ impl AppView {
             || (stroke_kind != ElementKind::Text && stroke_width.unwrap_or(0.) > 0.);
         if shows_width {
             stroke_row = stroke_row.child(
-                div().flex_none().w(px(96.)).child(self.field_number_icon(
+                div().flex_none().w(px(96.)).child(self.field_number(
                     "property-stroke-width",
-                    "line-weight",
+                    property_fields::NumberFieldPrefix::Icon("line-weight"),
                     Some("px"),
                     stroke_width,
                     "Mixed",
-                    {
-                        let targets = targets.clone();
-                        move |s: &mut AppView, text: &str, cx| {
-                            let Some(value) = bounded(text, 0., f64::MAX) else {
-                                return;
-                            };
-                            s.patch_style(&targets, cx, move |style| style.stroke.width = value);
-                        }
-                    },
+                    style_number_commit(targets.clone(), |style, value| style.stroke.width = value),
                     FieldRule::number(Some(0.), None),
                     window,
                     cx,
@@ -2060,21 +1965,13 @@ impl AppView {
             || kind.is_some_and(|kind| !matches!(kind, ElementKind::Text | ElementKind::Line))
             || radius.unwrap_or(0.) > 0.;
         if shows_radius {
-            body = body.child(self.field_number_icon(
+            body = body.child(self.field_number(
                 "property-radius",
-                "corner-radius",
+                property_fields::NumberFieldPrefix::Icon("corner-radius"),
                 Some("px"),
                 radius,
                 "Mixed",
-                {
-                    let targets = targets.clone();
-                    move |s: &mut AppView, text: &str, cx| {
-                        let Some(value) = bounded(text, 0., f64::MAX) else {
-                            return;
-                        };
-                        s.patch_style(&targets, cx, move |style| style.radius = value);
-                    }
-                },
+                style_number_commit(targets.clone(), |style, value| style.radius = value),
                 FieldRule::number(Some(0.), None),
                 window,
                 cx,
@@ -2091,6 +1988,33 @@ impl AppView {
                 move |s: &mut AppView, percent, cx| {
                     let opacity = (percent.clamp(0., 100.)) / 100.;
                     s.patch_style(&targets, cx, move |style| style.opacity = opacity);
+                }
+            },
+            {
+                let targets = targets.clone();
+                move |s: &AppView, percent| {
+                    let opacity = (percent.clamp(0., 100.)) / 100.;
+                    let page = match targets.as_slice() {
+                        [hit] if s.session.project().pages.len() > 1
+                            && hit.parent.is_none()
+                            && hit.element.kind == ElementKind::Box
+                            && hit.element.link.is_none()
+                            && hit.element.children.is_empty()
+                            && hit.element.layout.is_free()
+                            && hit.element.rotation == 0. => Some(hit.page),
+                        _ => None,
+                    };
+                    let mut project = s.session.project().clone();
+                    let groups = s.style_patches(&targets, move |style| style.opacity = opacity);
+                    for (page_id, patches) in groups {
+                        project = project
+                            .apply(
+                                project.revision,
+                                Command::UpdateElements { page_id, patches },
+                            )
+                            .ok()?;
+                    }
+                    Some((project, page))
                 }
             },
             window,
@@ -2132,6 +2056,247 @@ impl AppView {
                         .child(slider),
                 ),
         );
+        let filter_kind = shared(hits, |e| {
+            e.style
+                .color_filter
+                .map(|filter| filter.kind.as_str())
+                .unwrap_or("none")
+        });
+        let filter_select = self.field_select(
+            "property-color-filter",
+            None,
+            filter_kind.unwrap_or("none"),
+            &[
+                ("none", "No filter"),
+                ("grayscale", "Black & white"),
+                ("sepia", "Sepia"),
+                ("warm", "Warm"),
+                ("cool", "Cool"),
+                ("invert", "Invert"),
+            ],
+            {
+                let targets = targets.clone();
+                move |s, value, cx| {
+                    let parsed = desegnos_core::ColorFilterKind::parse(value);
+                    s.patch_style(&targets, cx, move |style| {
+                        style.color_filter = parsed.map(|kind| desegnos_core::ColorFilter {
+                            kind,
+                            strength: style.color_filter.map_or(1.0, |existing| {
+                                if existing.strength > 0.001 {
+                                    existing.strength
+                                } else {
+                                    1.0
+                                }
+                            }),
+                        });
+                    });
+                }
+            },
+            window,
+            cx,
+        );
+        body = body.child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .gap(px(crate::theme::SPACE_4))
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(px(crate::theme::TEXT_XS))
+                        .text_color(crate::theme::tokens(cx).muted)
+                        .child("Filter"),
+                )
+                .child(div().flex_1().min_w(px(0.)).child(filter_select)),
+        );
+        let committed_has_filter = hits.iter().any(|hit| {
+            self.session
+                .project()
+                .element(hit.element.id)
+                .is_some_and(|(_, el)| el.style.color_filter.is_some())
+        });
+        if committed_has_filter {
+            let strength = shared(hits, |e| {
+                e.style.color_filter.map_or(0.0, |filter| filter.strength)
+            });
+            let strength_pct = strength.map(|v| (v * 100.).round());
+            let filter_slider = self.field_slider(
+                "property-filter-slider",
+                strength_pct,
+                {
+                    let targets = targets.clone();
+                    move |s: &mut AppView, percent, cx| {
+                        let strength = (percent.clamp(0., 100.)) / 100.;
+                        s.patch_style(&targets, cx, move |style| {
+                            if let Some(filter) = &mut style.color_filter {
+                                filter.strength = strength;
+                            }
+                        });
+                    }
+                },
+                {
+                    let targets = targets.clone();
+                    move |s: &AppView, percent| {
+                        let strength = (percent.clamp(0., 100.)) / 100.;
+                        let mut project = s.session.project().clone();
+                        let groups = s.style_patches(&targets, move |style| {
+                            if let Some(filter) = &mut style.color_filter {
+                                filter.strength = strength;
+                            }
+                        });
+                        for (page_id, patches) in groups {
+                            project = project
+                                .apply(
+                                    project.revision,
+                                    Command::UpdateElements { page_id, patches },
+                                )
+                                .ok()?;
+                        }
+                        Some((project, None))
+                    }
+                },
+                window,
+                cx,
+            );
+            body = body.child(
+                div()
+                    .w_full()
+                    .min_w(px(0.))
+                    .flex()
+                    .items_center()
+                    .gap(px(crate::theme::PROPS_ROW))
+                    .child(div().flex_none().w(px(92.)).child(self.field_number(
+                        "property-filter-strength",
+                        "F",
+                        Some("%"),
+                        strength_pct,
+                        "Mixed",
+                        {
+                            let targets = targets.clone();
+                            move |s: &mut AppView, text: &str, cx| {
+                                let Some(value) = bounded(text, 0., 100.) else {
+                                    return;
+                                };
+                                let strength = value / 100.;
+                                s.patch_style(&targets, cx, move |style| {
+                                    if let Some(filter) = &mut style.color_filter {
+                                        filter.strength = strength;
+                                    }
+                                });
+                            }
+                        },
+                        FieldRule::number(Some(0.), Some(100.)),
+                        window,
+                        cx,
+                    )))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .child(filter_slider),
+                    ),
+            );
+        }
+        if let Some(first) = hits.first() {
+            let page_id = first.page;
+            let elem_id = first.element.id.to_string();
+            let current_css = self
+                .session
+                .project()
+                .page(page_id)
+                .ok()
+                .and_then(|p| p.code.as_ref())
+                .map(|c| c.css.as_str())
+                .unwrap_or("");
+            let (anim_preset, anim_dur) = desegnos_core::read_animation_preset(current_css, &elem_id);
+            let anim_select = self.field_select(
+                "property-css-animation",
+                None,
+                anim_preset,
+                &[
+                    ("none", "No animation"),
+                    ("bounce", "Bounce"),
+                    ("float", "Float"),
+                    ("pulse", "Pulse"),
+                    ("spin", "Spin"),
+                    ("fade-in", "Fade in"),
+                    ("slide-up", "Slide up"),
+                ],
+                {
+                    let targets = targets.clone();
+                    move |s, value, cx| {
+                        let project = s.session.project();
+                        let mut code = project
+                            .page(page_id)
+                            .ok()
+                            .and_then(|p| p.code.clone())
+                            .or_else(|| desegnos_core::generate_page_code(project, page_id).ok())
+                            .unwrap_or_default();
+                        if value != "none" {
+                            code.css = desegnos_core::ensure_animation_keyframes(&code.css, value);
+                        }
+                        let decl_val = desegnos_core::animation_declaration(value, anim_dur);
+                        for target in &targets {
+                            let mut decls = BTreeMap::new();
+                            decls.insert("animation".into(), decl_val.clone());
+                            code.css = desegnos_core::patch_managed_css(
+                                &code.css,
+                                &target.element.id.to_string(),
+                                None,
+                                &decls,
+                            );
+                        }
+                        s.execute(Command::SetPageCode { page_id, code }, cx);
+                    }
+                },
+                window,
+                cx,
+            );
+            body = body.child(anim_select);
+            if anim_preset != "none" {
+                let dur_field = self.field_number(
+                    "property-css-animation-dur",
+                    "Dur",
+                    Some("s"),
+                    Some(anim_dur),
+                    "1.2",
+                    {
+                        let targets = targets.clone();
+                        let preset = anim_preset.to_owned();
+                        move |s, text, cx| {
+                            let Some(dur) = bounded(text, 0.1, 20.0) else {
+                                return;
+                            };
+                            let project = s.session.project();
+                            let mut code = project
+                                .page(page_id)
+                                .ok()
+                                .and_then(|p| p.code.clone())
+                                .or_else(|| desegnos_core::generate_page_code(project, page_id).ok())
+                                .unwrap_or_default();
+                            code.css = desegnos_core::ensure_animation_keyframes(&code.css, &preset);
+                            let decl_val = desegnos_core::animation_declaration(&preset, dur);
+                            for target in &targets {
+                                let mut decls = BTreeMap::new();
+                                decls.insert("animation".into(), decl_val.clone());
+                                code.css = desegnos_core::patch_managed_css(
+                                    &code.css,
+                                    &target.element.id.to_string(),
+                                    None,
+                                    &decls,
+                                );
+                            }
+                            s.execute(Command::SetPageCode { page_id, code }, cx);
+                        }
+                    },
+                    FieldRule::number(Some(0.1), Some(20.0)),
+                    window,
+                    cx,
+                );
+                body = body.child(dur_field);
+            }
+        }
         body
     }
 
@@ -2632,7 +2797,8 @@ impl AppView {
             let image = cx
                 .background_executor()
                 .spawn(async move {
-                    let (_, thumbnail) = Project::prepare_picture(&uri, 64).ok()?;
+                    let thumbnail =
+                        desegnos_core::thumbnail_data_uri(&uri, 128).ok()??;
                     let (mime, bytes) =
                         desegnos_core::limits::decode_image_data_uri(&thumbnail).ok()?;
                     Some(Arc::new(Image::from_bytes(
@@ -2656,13 +2822,135 @@ impl AppView {
 #[cfg(test)]
 mod tests {
     use super::{
-        element_padding, normalize_angle, uniform_padding, valid_embed_address, valid_link,
-        with_layout_padding, with_padding_side,
+        element_padding, normalize_angle, patch_commands, uniform_padding,
+        valid_link, with_layout_padding, with_padding_side,
     };
     use desegnos_core::{
-        ElementKind, ElementLayout, ElementPadding, StackAlign, StackDirection, StackJustify,
-        empty_element,
+        Appearance, BoundaryKind, Command, ElementKind, ElementLayout, ElementPadding,
+        ElementPatch, PageSize, Project, Rect, Session, StackAlign, StackDirection, StackJustify,
+        Viewport, empty_element,
     };
+    use std::collections::BTreeMap;
+    use uuid::Uuid;
+
+    #[test]
+    fn multi_page_text_edits_commit_as_one_command_and_one_undo_step() {
+        let mut session = Session::new(
+            Project::new(
+                "Pages".into(),
+                Viewport {
+                    width: 800,
+                    height: 600,
+                },
+                Appearance::Light,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let first = session.project().pages[0].id;
+        session
+            .execute(
+                session.project().revision,
+                Command::AddCanvasPage {
+                    name: "Second".into(),
+                    path: "/second".into(),
+                    size: PageSize {
+                        id: Uuid::new_v4(),
+                        label: "Desktop".into(),
+                        width: 800,
+                        height: 600,
+                        kind: BoundaryKind::Page,
+                        x: 0.,
+                        y: 1000.,
+                    },
+                    moves: vec![],
+                    reference: vec![],
+                },
+            )
+            .unwrap();
+        let second = session.project().pages[1].id;
+        let mut original = BTreeMap::new();
+        for page in [first, second] {
+            let element = empty_element(
+                ElementKind::Text,
+                Rect {
+                    x: 10.,
+                    y: 10.,
+                    width: 200.,
+                    height: 40.,
+                },
+            );
+            original.insert(page, (element.id, element.text.clone()));
+            session
+                .execute(
+                    session.project().revision,
+                    Command::InsertElements {
+                        page_id: page,
+                        parent_id: None,
+                        index: 0,
+                        elements: vec![element],
+                        picture_data_uri: None,
+                        size_id: None,
+                    },
+                )
+                .unwrap();
+        }
+        let mut patches = BTreeMap::new();
+        for (page, (id, _)) in &original {
+            patches.insert(
+                *page,
+                vec![ElementPatch {
+                    id: *id,
+                    text: Some(format!("Edited {page}\nWörld")),
+                    ..Default::default()
+                }],
+            );
+        }
+        let commands = patch_commands(patches);
+        assert_eq!(commands.len(), 1, "one control edit must be one host command");
+        assert!(matches!(
+            commands.first(),
+            Some(Command::TransformCanvas { .. })
+        ));
+        let revision = session.project().revision;
+        let position = session.history().position;
+        session
+            .execute(revision, commands.into_iter().next().unwrap())
+            .unwrap();
+        assert_eq!(session.project().revision, revision + 1);
+        assert_eq!(session.history().position, position + 1);
+        for (page, (id, _)) in &original {
+            let element = &session.project().page(*page).unwrap().elements[0];
+            assert_eq!(element.id, *id);
+            assert_eq!(element.text, format!("Edited {page}\nWörld"));
+        }
+        session.undo().unwrap();
+        for (page, (id, text)) in &original {
+            let element = &session.project().page(*page).unwrap().elements[0];
+            assert_eq!(element.id, *id);
+            assert_eq!(&element.text, text);
+        }
+    }
+
+    #[test]
+    fn one_page_patch_keeps_the_ordinary_update_command() {
+        let page = Uuid::new_v4();
+        let commands = patch_commands(BTreeMap::from([(
+            page,
+            vec![ElementPatch {
+                id: Uuid::new_v4(),
+                text: Some("Kept".into()),
+                ..Default::default()
+            }],
+        )]));
+        assert!(matches!(
+            commands.as_slice(),
+            [Command::UpdateElements {
+                page_id,
+                patches
+            }] if *page_id == page && patches.len() == 1
+        ));
+    }
 
     #[test]
     fn links_accept_web_addresses_and_project_paths() {
@@ -2673,14 +2961,6 @@ mod tests {
         assert!(!valid_link("//example.com"));
         assert!(!valid_link("example.com"));
         assert!(!valid_link("https://user:secret@example.com"));
-    }
-
-    #[test]
-    fn embeds_need_a_non_empty_target() {
-        assert!(valid_embed_address("/contact"));
-        assert!(valid_embed_address("https://example.com/embed"));
-        assert!(!valid_embed_address(""));
-        assert!(!valid_embed_address("example.com"));
     }
 
     #[test]

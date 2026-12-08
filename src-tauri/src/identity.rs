@@ -1,5 +1,3 @@
-//! Native identity import owns source snapshots and analysis lifecycle. Imported
-//! files are evidence only: they never execute or gain provider/native authority.
 use crate::{
     ai_access::{Access, AccessFailure, bound_account, resolve},
     ai_job::{ActiveJobs, Failure, interrupted_notice, stopped_notice},
@@ -34,7 +32,6 @@ const MAX_IDENTITY_MARKDOWN_BYTES: usize = 512 * 1024;
 use desegnos_core::limits::MAX_IDENTITY_RECORD_BYTES;
 const MAX_CANDIDATE_BYTES: usize = 256 * 1024;
 const MAX_SOURCES: usize = 8;
-/// An identity analysis is a single attempt.
 const ANALYSIS_ATTEMPT: usize = 0;
 const TOO_MUCH: &str =
     "That's more than the AI can read at once. Untick a few files, or click 'Pick for me'.";
@@ -64,8 +61,7 @@ fn portable(asset: &IdentitySourceAsset) -> IdentityAsset {
     }
 }
 
-#[derive(ts_rs::TS, Clone, Debug, Serialize)]
-#[ts(rename = "IdentitySource")]
+#[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IdentitySourceManifest {
     id: Uuid,
@@ -76,7 +72,7 @@ pub struct IdentitySourceManifest {
     photos: Vec<IdentityPhotoManifest>,
     pages: Vec<desegnos_core::SourcePage>,
 }
-#[derive(ts_rs::TS, Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct IdentityPhotoManifest {
     id: Uuid,
@@ -86,7 +82,7 @@ struct IdentityPhotoManifest {
     thumbnail: String,
     source_pages: Vec<desegnos_core::SourcePageRef>,
 }
-#[derive(ts_rs::TS, Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct IdentityFileManifest {
     id: Uuid,
@@ -130,7 +126,7 @@ impl From<&IdentitySource> for IdentitySourceManifest {
     }
 }
 
-#[derive(ts_rs::TS, Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum AnalysisStatus {
     Analyzing,
@@ -139,14 +135,14 @@ pub enum AnalysisStatus {
     Unknown,
     Cancelled,
 }
-#[derive(ts_rs::TS, Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum Confidence {
     High,
     Medium,
     Low,
 }
-#[derive(ts_rs::TS, Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct IdentityFinding {
     pub topic: String,
@@ -154,7 +150,7 @@ pub struct IdentityFinding {
     pub evidence: Vec<Uuid>,
     pub confidence: Confidence,
 }
-#[derive(ts_rs::TS, Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct IdentityCandidate {
     pub job_id: Uuid,
@@ -165,19 +161,16 @@ pub struct IdentityCandidate {
     pub findings: Vec<IdentityFinding>,
     pub logo_asset_ids: Vec<Uuid>,
     pub warnings: Vec<String>,
-    /// One short description per imported photo, so generation can choose fitting pictures.
     pub photos: Vec<PhotoDescription>,
-    /// The user's existing work and pages found in the sources, so generation knows what to link.
     pub content: Vec<desegnos_core::ImportedItem>,
 }
-#[derive(ts_rs::TS, Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PhotoDescription {
     pub id: Uuid,
     pub description: String,
 }
-#[derive(ts_rs::TS, Clone, Debug, Serialize)]
-#[ts(rename = "IdentityAnalysis")]
+#[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AnalysisView {
     pub job_id: Uuid,
@@ -457,8 +450,6 @@ fn freeze(
         markdown.push('\n');
     }
     markdown.push_str("\n## Existing work and pages\n\nAlso list the user's existing work and pages that these sources show, such as projects, tutorials, articles and products, in content: kind (project, tutorial, article, page, product or other), its title, a one-line summary of at most 300 characters, and url. Use a public address (https://...) or a site path (/projects/name) only when the source shows one; otherwise leave url empty. For each item, sourcePages must identify the supplied sourcePage of the selected file where that item appears (path, title, url). The item url is its destination, not its source page. Include at most 64 items and never invent work.\n\n");
-    // Keep every photo for the user's project, but read a bounded sample of previews.
-    // Photos must leave room for the site's styles and pages, even in a large portfolio.
     let mut preview_bytes = 0;
     let photo_previews: Vec<_> = source
         .photos
@@ -500,14 +491,18 @@ fn freeze(
         dependencies: BTreeMap::new(),
         dossier_context: None,
         request_history: String::new(),
+        clarification_history: String::new(),
+        search_sources: vec![],
+        licensed_images: vec![],
         capabilities: None,
         images: vec![],
+        clarification_images: vec![],
         layer_requests: vec![],
     };
     Ok((snapshot, images))
 }
 
-#[derive(ts_rs::TS, Debug, Serialize)]
+#[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IdentitySelection {
     file_ids: Vec<Uuid>,
@@ -579,8 +574,6 @@ fn select_files(
     }
 }
 
-/// Local preview only: no credentials are loaded and nothing is sent to an AI service.
-#[tauri::command]
 pub fn prepare_identity_selection(
     state: IdentityState<'_>,
     generation: State<'_, Mutex<AiSettingsStore>>,
@@ -617,8 +610,6 @@ fn candidate_schema() -> Value {
             "content":{"type":"array","maxItems":desegnos_core::limits::MAX_IMPORTED_ITEMS,"items":{"type":"object","additionalProperties":false,"required":["kind","title","url","summary","sourcePages"],"properties":{
                 "kind":{"type":"string","enum":["project","tutorial","article","page","product","other"]},"title":string,"url":string,"summary":string,"sourcePages":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["path","title","url"],"properties":{"path":string,"title":string,"url":{"type":["string","null"]}}}}}}}}})
 }
-/// The result format for one analysis: evidence and logos may only name the files actually sent.
-/// Without this, a model can cite a file name instead of its identifier and the reply is rejected.
 fn candidate_schema_for(source: &IdentitySource, file_ids: &[Uuid]) -> Value {
     let mut schema = candidate_schema();
     let files: Vec<String> = file_ids.iter().map(Uuid::to_string).collect();
@@ -660,8 +651,6 @@ fn candidate_schema_for(source: &IdentitySource, file_ids: &[Uuid]) -> Value {
 }
 fn attribute_content(candidate: &mut IdentityCandidate, record: &AnalysisRecord) {
     for item in &mut candidate.content {
-        // The AI only identifies pages by path; take title and URL from the import itself,
-        // since a folder import has no URL and the AI tends to fill in "" or a site path.
         item.source_pages = item
             .source_pages
             .iter()
@@ -893,8 +882,6 @@ impl IdentityService {
         }
         Ok(())
     }
-    /// Save the record. A failed save is kept on the record itself, so the user sees that
-    /// the receipt is missing and nothing is sent again automatically.
     fn persist_noting(&self, record: &mut AnalysisRecord) {
         let Err(reason) = self.persist(record) else {
             return;
@@ -939,7 +926,6 @@ impl IdentityService {
         self.sources.insert(source.id, source);
         Ok(view)
     }
-    /// Reuse the native page snapshot; the renderer never supplies filesystem paths.
     pub(crate) fn retain_import_snapshot(
         &mut self,
         snapshot: &desegnos_storage::WebsiteSnapshot,
@@ -1058,20 +1044,25 @@ impl IdentityService {
             record.received_bytes = progress.received_bytes.min(desegnos_ai::MAX_OUTPUT_BYTES);
         }
     }
+    fn active_record(&self, job_id: Uuid) -> NativeResult<Option<AnalysisRecord>> {
+        if !self.active.is_current(job_id, ANALYSIS_ATTEMPT) {
+            return Ok(None);
+        }
+        self.latest
+            .as_ref()
+            .filter(|record| record.requirements.job_id == job_id)
+            .cloned()
+            .map(Some)
+            .ok_or_else(|| "The identity analysis record is unavailable.".into())
+    }
     fn finish(
         &mut self,
         job_id: Uuid,
         result: Result<ProviderResponse, desegnos_ai::ProviderError>,
     ) -> NativeResult<()> {
-        if !self.active.is_current(job_id, ANALYSIS_ATTEMPT) {
+        let Some(mut record) = self.active_record(job_id)? else {
             return Ok(());
-        }
-        let mut record = self
-            .latest
-            .as_ref()
-            .filter(|record| record.requirements.job_id == job_id)
-            .ok_or("The identity analysis record is unavailable.")?
-            .clone();
+        };
         match result {
             Ok(response) => {
                 record.response_id = Some(response.response_id);
@@ -1083,7 +1074,6 @@ impl IdentityService {
                         record.requirements.job_id,
                         &record.requirements.sha256,
                     ).map_err(|reason| {
-                        // Name the failing field so a rejected reply can be diagnosed.
                         let detail: String = reason.to_string().chars().take(160).collect();
                         format!("The identity reply did not match the required result format ({detail}).")
                     })
@@ -1126,15 +1116,9 @@ impl IdentityService {
         Ok(())
     }
     fn fail_before_send(&mut self, job_id: Uuid, reason: String) -> NativeResult<()> {
-        if !self.active.is_current(job_id, ANALYSIS_ATTEMPT) {
+        let Some(mut record) = self.active_record(job_id)? else {
             return Ok(());
-        }
-        let mut record = self
-            .latest
-            .as_ref()
-            .filter(|record| record.requirements.job_id == job_id)
-            .ok_or("The identity analysis record is unavailable.")?
-            .clone();
+        };
         record.status = AnalysisStatus::Failed;
         record.error = Some(reason);
         record.message = "Identity analysis could not start. Check AI settings and the selected sources, then explicitly analyze again.".into();
@@ -1275,8 +1259,6 @@ impl IdentityService {
         for index in chosen {
             let finding = &candidate.findings[index];
             let (topic, value) = (finding.topic.trim(), finding.value.trim());
-            // Findings may explain the name at length; the dedicated field holds
-            // the concise name. Use it only when this finding was selected.
             let value = if topic.eq_ignore_ascii_case("brand name")
                 && !candidate.brand_name.trim().is_empty()
             {
@@ -1310,7 +1292,6 @@ impl IdentityService {
                     .join(", ")
             ));
         }
-        // Only the reviewed photos are kept.
         let photos: Vec<_> = record
             .source
             .photos
@@ -1375,7 +1356,6 @@ impl IdentityService {
     }
 }
 
-#[tauri::command]
 pub fn get_identity_analysis(
     state: IdentityState<'_>,
 ) -> Result<Option<AnalysisView>, crate::native_error::NativeFailure> {
@@ -1387,7 +1367,6 @@ pub fn get_identity_analysis(
         Ok(service.latest.as_ref().map(AnalysisRecord::view))
     })
 }
-#[tauri::command]
 pub fn cancel_identity_analysis(
     state: IdentityState<'_>,
     job_id: Uuid,
@@ -1397,7 +1376,6 @@ pub fn cancel_identity_analysis(
         .cancel(job_id)
         .map_err(crate::native_error::NativeErrorKind::Command.failure())
 }
-/// Access for an analysis of the selected connection, confirmed once more after sign-in.
 async fn identity_access(
     state: &Mutex<AiSettingsStore>,
     chatgpt: &ChatgptState,
@@ -1447,15 +1425,12 @@ fn validate_identity_account(
     Ok(())
 }
 
-/// The background analysis has no caller to return to, so a failure to record its outcome
-/// goes to the log; the record itself already carries any failed save.
 fn report<T>(result: NativeResult<T>) {
     if let Err(reason) = result {
         eprintln!("Identity analysis could not record its outcome: {reason}");
     }
 }
 
-#[tauri::command]
 pub fn analyze_identity(
     app: AppHandle,
     state: IdentityState<'_>,
@@ -1579,9 +1554,6 @@ mod strict_schema_tests {
         }
     }
 
-    /// OpenAI Structured Outputs strict mode rejects `oneOf` and any object that does not
-    /// require every property, so validate the real identity reply schema the same way the
-    /// generation reply schema is validated.
     fn assert_strict_schema(schema: &Value, path: &str) {
         let object = schema
             .as_object()
@@ -1693,7 +1665,6 @@ mod strict_schema_tests {
         assert_eq!(source.sha256, retained.sha256);
         assert_eq!(source.files.len(), retained.files.len());
 
-        // A source that fails validation is reported and leaves the retained one intact.
         let rejected = IdentitySource {
             id: Uuid::nil(),
             name: "Rejected site".into(),

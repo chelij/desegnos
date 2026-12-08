@@ -192,9 +192,19 @@ def main():
         if action == "inspect":
             print(json.dumps(result))
             return
+        if action == "resize":
+            width, height = request.get("width"), request.get("height")
+            if not (
+                type(width) is int and 320 <= width <= result["screen"]["width"] - target["x"]
+                and type(height) is int and 240 <= height <= result["screen"]["height"] - target["y"]
+            ):
+                raise RuntimeError("Resize must stay inside the isolated screen")
+            resize = bind(x, "XResizeWindow", integer, [pointer, window, c.c_uint, c.c_uint])
+            resize(display, target["id"], width, height)
+            sync(display, 0)
+            print(json.dumps(result))
+            return
         if action == "close":
-            # Deliver the same owned-window protocol as its title-bar Close button,
-            # without blurring an unfinished DOM edit or needing a window manager.
             event = XEvent()
             event.client.type = 33
             event.client.display = display

@@ -1,4 +1,3 @@
-//! Optional developer tools. Never source shell profiles or search the selected website.
 use std::{env, ffi::OsString, fs, io, path::PathBuf};
 
 #[derive(Clone)]
@@ -14,8 +13,6 @@ impl Default for ToolSearch {
                     .collect()
             })
             .unwrap_or_default();
-        // GUI launches often omit shell-managed tools. These are optional candidates,
-        // never requirements; inherited absolute PATH entries retain precedence.
         #[cfg(unix)]
         let directories = {
             let mut directories = directories;
@@ -64,8 +61,6 @@ impl Default for ToolSearch {
     }
 }
 impl ToolSearch {
-    /// Search exactly these directories. Callers that already know where to look
-    /// (such as tests with controlled launchers) avoid the inherited PATH.
     pub fn from_directories(directories: impl IntoIterator<Item = PathBuf>) -> Self {
         Self {
             directories: directories.into_iter().collect(),

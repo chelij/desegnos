@@ -39,7 +39,7 @@ fn overflowing_row_stacks_and_grows_parent_and_page() {
     p.pages[0].size_mut(id).unwrap().height = 20;
     let mut parent = empty_element(ElementKind::Group, rect(0.0, 0.0, 1440.0, 40.0));
     parent.children = vec![text(20.0, 0.0, 600.0, 40.0), text(700.0, 0.0, 600.0, 40.0)];
-    p.pages[0].elements = vec![parent];
+    p.pages[0].elements = vec![parent].into();
     adapt_size(&mut p, id);
     let e = resolve_for_size(&p, &p.pages[0], id);
     assert!(e[0].children[1].rect.y >= e[0].children[0].rect.y + e[0].children[0].rect.height);
@@ -53,7 +53,7 @@ fn fitting_row_stays_horizontal() {
     let (mut p, id) = project();
     let a = empty_element(ElementKind::Image, rect(0.0, 10.0, 80.0, 40.0));
     let b = empty_element(ElementKind::Image, rect(120.0, 10.0, 80.0, 40.0));
-    p.pages[0].elements = vec![a, b];
+    p.pages[0].elements = vec![a, b].into();
     adapt_size(&mut p, id);
     let e = resolve_for_size(&p, &p.pages[0], id);
     assert_eq!(e[0].rect.y, e[1].rect.y);
@@ -68,7 +68,7 @@ fn preserves_manual_override_on_readapt() {
         ..Default::default()
     };
     e.overrides.insert(id, over.clone());
-    p.pages[0].elements = vec![e];
+    p.pages[0].elements = vec![e].into();
     adapt_size(&mut p, id);
     adapt_size(&mut p, id);
     assert_eq!(p.pages[0].elements[0].overrides[&id], over);
@@ -76,7 +76,7 @@ fn preserves_manual_override_on_readapt() {
 #[test]
 fn editing_size_clears_automatic_and_undo_restores_it() {
     let (mut p, id) = project();
-    p.pages[0].elements = vec![text(0.0, 0.0, 600.0, 100.0)];
+    p.pages[0].elements = vec![text(0.0, 0.0, 600.0, 100.0)].into();
     adapt_size(&mut p, id);
     let eid = p.pages[0].elements[0].id;
     let page_id = p.pages[0].id;
@@ -100,7 +100,7 @@ fn editing_size_clears_automatic_and_undo_restores_it() {
 #[test]
 fn body_text_is_readable_and_repeated_adaptation_converges() {
     let (mut p, id) = project();
-    p.pages[0].elements = vec![text(0.0, 0.0, 1000.0, 24.0)];
+    p.pages[0].elements = vec![text(0.0, 0.0, 1000.0, 24.0)].into();
     adapt_size(&mut p, id);
     let e = resolve_for_size(&p, &p.pages[0], id);
     assert!(e[0].style.text_style.size >= 14.0);
@@ -122,7 +122,7 @@ fn stack_rows_turn_into_columns_and_grids_drop_columns() {
         justify: StackJustify::Start,
         wrap: false,
     };
-    p.pages[0].elements = vec![parent];
+    p.pages[0].elements = vec![parent].into();
     adapt_size(&mut p, id);
     let e = resolve_for_size(&p, &p.pages[0], id);
     assert!(matches!(
@@ -148,7 +148,7 @@ fn stack_rows_turn_into_columns_and_grids_drop_columns() {
 #[test]
 fn base_edits_adapt_in_one_undo_step() {
     let (mut p, id) = project();
-    p.pages[0].elements = vec![text(0.0, 0.0, 1000.0, 24.0)];
+    p.pages[0].elements = vec![text(0.0, 0.0, 1000.0, 24.0)].into();
     let page_id = p.pages[0].id;
     let eid = p.pages[0].elements[0].id;
     let revision = p.revision;
@@ -174,7 +174,7 @@ fn backgrounds_do_not_join_rows_and_images_keep_aspect_ratio() {
         empty_element(ElementKind::Box, rect(0.0, 0.0, 1440.0, 300.0)),
         empty_element(ElementKind::Image, rect(0.0, 20.0, 1000.0, 500.0)),
         text(0.0, 550.0, 800.0, 40.0),
-    ];
+    ].into();
     adapt_size(&mut p, id);
     let e = resolve_for_size(&p, &p.pages[0], id);
     assert_eq!(e[0].rect.width, 390.0);
@@ -197,7 +197,7 @@ fn shared_text_styles_are_measured_and_updates_readapt() {
     };
     let mut e = text(0.0, 0.0, 300.0, 30.0);
     e.style.references.text = Some(style.id);
-    p.pages[0].elements = vec![e];
+    p.pages[0].elements = vec![e].into();
     p.styles.text.push(style.clone());
     p = p
         .apply(
@@ -271,7 +271,7 @@ fn repeated_tiles_use_two_phone_columns_and_four_tablet_columns() {
             tile
         })
         .collect();
-    p.pages[0].elements = vec![parent];
+    p.pages[0].elements = vec![parent].into();
     adapt_size(&mut p, id);
     let phone = resolve_for_size(&p, &p.pages[0], id);
     let tiles = &phone[0].children;
@@ -308,7 +308,7 @@ fn wrapped_price_rows_keep_the_parent_content_inset() {
     let mut body = text(32.0, 150.0, 316.0, 40.0);
     body.text = "Every stage".into();
     card.children = vec![title, price, suffix, body];
-    p.pages[0].elements = vec![card];
+    p.pages[0].elements = vec![card].into();
     adapt_size(&mut p, id);
     let tree = resolve_for_size(&p, &p.pages[0], id);
     let children = &tree[0].children;
@@ -335,7 +335,7 @@ fn field_labels_wrap_with_their_controls() {
             rect(x, 150.0, 400.0, 52.0),
         ));
     }
-    p.pages[0].elements = vec![parent];
+    p.pages[0].elements = vec![parent].into();
     for width in [390, 820] {
         p.pages[0].size_mut(id).unwrap().width = width;
         adapt_size(&mut p, id);
@@ -372,7 +372,7 @@ fn uneven_headliner_cards_share_a_tablet_grid_without_overlapping() {
         card.children = vec![title];
         parent.children.push(card);
     }
-    p.pages[0].elements = vec![parent];
+    p.pages[0].elements = vec![parent].into();
     adapt_size(&mut p, id);
     let tree = resolve_for_size(&p, &p.pages[0], id);
     let cards = &tree[0].children;
@@ -387,7 +387,7 @@ fn uneven_headliner_cards_share_a_tablet_grid_without_overlapping() {
 fn adding_a_linked_size_adapts_without_resizing_the_base_in_one_undo_step() {
     let (mut p, phone_id) = project();
     let phone = p.pages[0].sizes.pop().unwrap();
-    p.pages[0].elements = vec![text(20.0, 0.0, 1200.0, 24.0)];
+    p.pages[0].elements = vec![text(20.0, 0.0, 1200.0, 24.0)].into();
     let before = p.pages[0].clone();
     let mut session = Session::new(p.clone()).unwrap();
     session
@@ -442,8 +442,6 @@ fn letter_by_letter_headline_stays_on_one_line_at_phone() {
     );
 }
 
-/// Runs the AdaptSize command on fixtures that are completed first (the command validates the
-/// project) and keeps the revision, so repeated adaptation can be compared for equality.
 fn adapt_size(p: &mut Project, size_id: Uuid) {
     let uri = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
     let (picture, uri) = Project::prepare_picture(uri, 1).unwrap();

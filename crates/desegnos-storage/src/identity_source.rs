@@ -1,5 +1,3 @@
-//! Read-only, bounded snapshots for identity analysis. Sources are untrusted data;
-//! collecting a website never runs its scripts or extracts its archive.
 
 use crate::source_files::{SourcePurpose, excluded as source_excluded};
 use crate::source_files::{
@@ -9,7 +7,9 @@ use crate::source_files::{
 use crate::{io, load_project};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
-use desegnos_core::{Error, ProjectPhoto, Result, digest, limits::MAX_PROJECT_PHOTO_BYTES};
+use desegnos_core::{
+    Error, ProjectPhoto, Result, digest, limits::MAX_PROJECT_PHOTO_BYTES, stable_uuid,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -36,36 +36,26 @@ const MIN_PHOTO_EDGE: u32 = 200;
 const PHOTO_EDGE: u32 = 1280;
 const THUMBNAIL_EDGE: u32 = 256;
 
-/// A file the snapshot left out, and why. The editor words each reason for the user.
-#[derive(ts_rs::TS, Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SkippedFile {
-    /// Empty when the entry is a notice about the whole source rather than one file.
     pub path: String,
     pub reason: SkipReason,
 }
 
-#[derive(ts_rs::TS, Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
 pub enum SkipReason {
-    /// A credential or private key, so it was not read.
     Private,
-    /// A size, count or budget limit was reached.
     OverLimit,
-    /// Not useful for reading the brand, or excluded by type or location.
     NotNeeded,
-    /// A logo candidate that lost to better ones.
     NotSelected,
-    /// The content could not be read as text or as a picture.
     Unreadable,
     Symlink,
-    /// The same picture as another file.
     Duplicate,
-    /// More entries than the report holds.
     Omitted {
         count: usize,
     },
-    /// A note about the whole source, already worded for the user.
     Notice {
         message: String,
     },
@@ -79,7 +69,6 @@ pub struct IdentitySource {
     pub sha256: String,
     pub files: Vec<IdentitySourceFile>,
     pub skipped: Vec<SkippedFile>,
-    /// Pictures that are not logos (portfolio, products, people), resized for the project.
     #[serde(default)]
     pub photos: Vec<IdentitySourcePhoto>,
     #[serde(default)]
@@ -89,9 +78,7 @@ pub struct IdentitySource {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct IdentitySourcePhoto {
-    /// Description is empty until analysis describes the photo.
     pub photo: ProjectPhoto,
-    /// A small JPEG the analysis looks at to describe the photo.
     pub thumbnail: String,
 }
 
@@ -106,7 +93,7 @@ pub struct IdentitySourceFile {
     pub source_page: Option<desegnos_core::SourcePageRef>,
 }
 
-#[derive(ts_rs::TS, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct IdentitySourceAsset {
     pub id: Uuid,
@@ -141,8 +128,6 @@ impl Collector {
         }
         self.collected_bytes += bytes.len();
         self.candidates.push(Candidate { name, bytes });
-        // Retain identity notes and design tokens ahead of incidental scripts
-        // even when a large website fills the bounded collection snapshot.
         while self.collected_bytes > MAX_COLLECTED_BYTES {
             let index = self
                 .candidates
@@ -194,8 +179,6 @@ impl Collector {
     }
 
     fn finish(mut self, name: String) -> Result<IdentitySource> {
-        // A linked game is content on the site, not the site's own design. Keep a
-        // script in an asset app only when a site page actually loads it as a script.
         let scripts = site_scripts(&self.candidates);
         let mut candidates = std::mem::take(&mut self.candidates);
         candidates.retain(|candidate| {
@@ -252,7 +235,7 @@ impl Collector {
             }
             let fingerprint = digest(&candidate.bytes);
             files.push(IdentitySourceFile {
-                id: stable_id(&format!("file:{}:{fingerprint}", candidate.name)),
+                id: stable_uuid(&format!("file:{}:{fingerprint}", candidate.name)),
                 source_page: self
                     .page_overrides
                     .get(&candidate.name)
@@ -323,9 +306,6 @@ impl Collector {
                 },
             });
         }
-        // Hash only the immutable, ordered snapshot, including image bytes via
-        // their data URIs. It does not depend on timestamps, selection order,
-        // the absolute local path, or fresh random IDs.
         self.photos.sort_by(|a, b| a.photo.name.cmp(&b.photo.name));
         let sha256 = if self.photos.is_empty() {
             digest(&serde_json::to_vec(&files).map_err(io)?)
@@ -333,7 +313,7 @@ impl Collector {
             digest(&serde_json::to_vec(&(&files, &self.photos)).map_err(io)?)
         };
         Ok(IdentitySource {
-            id: stable_id(&format!("source:{sha256}")),
+            id: stable_uuid(&format!("source:{sha256}")),
             name,
             sha256,
             files,
@@ -344,8 +324,6 @@ impl Collector {
     }
 }
 
-/// Snapshot of files fetched from a website address. The same text, secret, size and
-/// logo-selection rules apply as for a folder or ZIP.
 pub fn identity_source_from_files(
     name: &str,
     files: Vec<(String, Vec<u8>)>,
@@ -372,8 +350,6 @@ pub fn identity_source_from_files(
     collector.finish(name.to_owned())
 }
 
-/// Creates a deterministic snapshot without changing the source or acquiring a
-/// project writer lock. Folder/ZIP limits apply before provider submission.
 pub fn collect_identity_source(path: &Path) -> Result<IdentitySource> {
     let metadata = fs::symlink_metadata(path).map_err(io)?;
     if metadata.file_type().is_symlink() {
@@ -414,6 +390,22 @@ pub fn collect_identity_source(path: &Path) -> Result<IdentitySource> {
     collector.finish(name)
 }
 
+fn read_source_file(
+    root: &Path,
+    path: &Path,
+    metadata: &Metadata,
+    limit: usize,
+) -> Result<Vec<u8>> {
+    let canonical = path.canonicalize().map_err(io)?;
+    if !canonical.starts_with(root) {
+        return Err(Error(
+            "A source path changed during collection. Choose the original folder again.".into(),
+        ));
+    }
+    let mut file = open_unchanged(path, metadata)?;
+    read_exact_bounded(&mut file, metadata.len(), limit)
+}
+
 fn collect_folder(
     root: &Path,
     directory: &Path,
@@ -452,24 +444,14 @@ fn collect_folder(
             if metadata.len() > MAX_PHOTO_FILE_BYTES as u64 {
                 collector.skip(&name, SkipReason::OverLimit);
             } else {
-                let canonical = path.canonicalize().map_err(io)?;
-                if !canonical.starts_with(root) {
-                    return Err(Error("A source path changed during collection. Choose the original folder again.".into()));
-                }
-                let mut file = open_unchanged(&path, &metadata)?;
-                let bytes = read_exact_bounded(&mut file, metadata.len(), MAX_PHOTO_FILE_BYTES)?;
+                let bytes = read_source_file(root, &path, &metadata, MAX_PHOTO_FILE_BYTES)?;
                 collector.add_photo(name, &bytes);
             }
         } else if metadata.is_file() && relevant(&name) {
             if metadata.len() > MAX_TEXT_BYTES as u64 {
                 collector.skip(&name, SkipReason::OverLimit);
             } else {
-                let canonical = path.canonicalize().map_err(io)?;
-                if !canonical.starts_with(root) {
-                    return Err(Error("A source path changed during collection. Choose the original folder again.".into()));
-                }
-                let mut file = open_unchanged(&path, &metadata)?;
-                let bytes = read_exact_bounded(&mut file, metadata.len(), MAX_TEXT_BYTES)?;
+                let bytes = read_source_file(root, &path, &metadata, MAX_TEXT_BYTES)?;
                 collector.add(name, bytes);
             }
         } else if !metadata.is_dir() {
@@ -558,8 +540,6 @@ fn collect_zip(path: &Path, metadata: &Metadata, collector: &mut Collector) -> R
 }
 
 fn collect_project(path: &Path, metadata: &Metadata, collector: &mut Collector) -> Result<()> {
-    // Use the existing archive integrity and schema checks. The reader does not
-    // create .lock/.previous files and works while the project is open.
     let file = open_unchanged(path, metadata)?;
     drop(file);
     let project = load_project(path)?;
@@ -608,7 +588,6 @@ fn collect_project(path: &Path, metadata: &Metadata, collector: &mut Collector) 
     Ok(())
 }
 
-/// PNG, JPEG and WebP pictures that are not logos or icons.
 fn is_photo(name: &str) -> bool {
     matches!(extension(name).as_str(), "png" | "jpg" | "jpeg" | "webp") && !logo_name(name)
 }
@@ -621,8 +600,6 @@ fn jpeg(image: &image::DynamicImage, quality: u8) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-/// Decodes a photo within pixel limits, applies its camera orientation, and keeps a JPEG within
-/// `PHOTO_EDGE` and `MAX_PROJECT_PHOTO_BYTES` plus a small thumbnail. Transparent areas become white.
 fn prepare_photo(name: &str, bytes: &[u8]) -> std::result::Result<IdentitySourcePhoto, SkipReason> {
     use image::{ImageDecoder, ImageReader, imageops::FilterType};
     let reader = ImageReader::new(std::io::Cursor::new(bytes))
@@ -677,7 +654,7 @@ fn prepare_photo(name: &str, bytes: &[u8]) -> std::result::Result<IdentitySource
     let sha256 = digest(&bytes);
     Ok(IdentitySourcePhoto {
         photo: ProjectPhoto {
-            id: stable_id(&format!("photo:{sha256}")),
+            id: stable_uuid(&format!("photo:{sha256}")),
             name: display_name(name),
             data_uri: desegnos_core::limits::image_data_uri("image/jpeg", &bytes).into(),
             sha256,
@@ -830,25 +807,35 @@ fn source_priority(name: &str) -> u8 {
     }
 }
 
+const CREDENTIAL_SUFFIXES: [&str; 11] = [
+    "apikey",
+    "accesstoken",
+    "refreshtoken",
+    "clientsecret",
+    "password",
+    "passwd",
+    "authorization",
+    "privatekey",
+    "awsaccesskeyid",
+    "awssecretaccesskey",
+    "token",
+];
+
+const CREDENTIAL_WORDS: [&str; 8] = [
+    "token",
+    "secret",
+    "consttoken",
+    "lettoken",
+    "vartoken",
+    "constsecret",
+    "letsecret",
+    "varsecret",
+];
+
 fn contains_secret(text: &str) -> bool {
     fn credential_key(key: &str) -> bool {
-        matches!(
-            key.to_ascii_lowercase()
-                .replace(['-', '_', ' '], "")
-                .as_str(),
-            "apikey"
-                | "accesstoken"
-                | "refreshtoken"
-                | "clientsecret"
-                | "password"
-                | "passwd"
-                | "authorization"
-                | "privatekey"
-                | "awsaccesskeyid"
-                | "awssecretaccesskey"
-                | "token"
-                | "secret"
-        )
+        let key = key.to_ascii_lowercase().replace(['-', '_', ' '], "");
+        CREDENTIAL_SUFFIXES.contains(&key.as_str()) || key == "secret"
     }
     fn literal_secret(value: &str) -> bool {
         !value.is_empty()
@@ -900,31 +887,10 @@ fn contains_secret(text: &str) -> bool {
             .trim()
             .trim_matches(['\'', '"', '`', '{', ' '])
             .replace(['-', '_', ' '], "");
-        if [
-            "apikey",
-            "accesstoken",
-            "refreshtoken",
-            "clientsecret",
-            "password",
-            "passwd",
-            "authorization",
-            "privatekey",
-            "awsaccesskeyid",
-            "awssecretaccesskey",
-        ]
-        .iter()
-        .any(|name| key.ends_with(name))
-            || [
-                "token",
-                "secret",
-                "consttoken",
-                "lettoken",
-                "vartoken",
-                "constsecret",
-                "letsecret",
-                "varsecret",
-            ]
-            .contains(&key.as_str())
+        if CREDENTIAL_SUFFIXES
+            .iter()
+            .any(|name| *name != "token" && key.ends_with(name))
+            || CREDENTIAL_WORDS.contains(&key.as_str())
         {
             let value = value
                 .trim()
@@ -935,18 +901,6 @@ fn contains_secret(text: &str) -> bool {
         }
     }
     false
-}
-
-fn stable_id(value: &str) -> Uuid {
-    let hash = digest(value.as_bytes());
-    let mut bytes = [0_u8; 16];
-    for (index, byte) in bytes.iter_mut().enumerate() {
-        *byte =
-            u8::from_str_radix(&hash[index * 2..index * 2 + 2], 16).expect("digest is hexadecimal");
-    }
-    bytes[6] = (bytes[6] & 0x0f) | 0x50;
-    bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    Uuid::from_bytes(bytes)
 }
 
 fn display_name(value: &str) -> String {
@@ -1060,7 +1014,7 @@ fn choose_assets(candidates: &[Candidate]) -> BTreeMap<String, IdentitySourceAss
         result.insert(
             candidate.name.clone(),
             IdentitySourceAsset {
-                id: stable_id(&format!("asset:{sha256}")),
+                id: stable_uuid(&format!("asset:{sha256}")),
                 name: candidate.name.clone(),
                 mime: mime.into(),
                 data_uri,
@@ -1095,7 +1049,7 @@ fn checked_asset(candidate: &Candidate) -> Option<desegnos_core::IdentityAsset> 
     let mime = desegnos_core::limits::image_mime_for_extension(&extension(&candidate.name))?;
     let sha256 = digest(&candidate.bytes);
     let asset = desegnos_core::IdentityAsset {
-        id: stable_id(&format!("asset:{sha256}")),
+        id: stable_uuid(&format!("asset:{sha256}")),
         name: candidate.name.clone(),
         mime: mime.into(),
         data_uri: desegnos_core::limits::image_data_uri(mime, &candidate.bytes),
@@ -1122,8 +1076,6 @@ fn separate_site(path: &Path) -> bool {
         || path.join("index.html").is_file() && path.join("package.json").is_file()
 }
 
-/// Routing evidence is computed before the bounded analysis snapshot is ranked.
-/// Configuration is inspected by name only; no project code is ever executed.
 fn source_routes(
     inventory: &BTreeSet<String>,
     candidates: &[Candidate],
@@ -1193,7 +1145,6 @@ fn source_routes(
         {
             continue;
         }
-        // Independent exports inside ZIPs have the same boundary as folders.
         if name.match_indices('/').any(|(i, _)| {
             let prefix = &name[..i];
             inventory.contains(&format!("{prefix}/.desegnos"))
@@ -1258,7 +1209,6 @@ fn source_routes(
         {
             continue;
         }
-        // API handlers and local administration tools are not visitor pages.
         if route
             .split('/')
             .any(|part| ["api", "admin"].contains(&part))
@@ -1280,8 +1230,6 @@ fn source_routes(
             let Ok(text) = std::str::from_utf8(&candidate.bytes) else {
                 continue;
             };
-            // Only expand the collection named by this route, with literal evidence
-            // that the route renders that collection.
             let collection = text
                 .split_once("getCollection(")
                 .and_then(|(_, rest)| {

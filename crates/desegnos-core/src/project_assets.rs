@@ -1,4 +1,3 @@
-//! Project image bytes stay in Desegnos; elements and reference items reference them by id.
 use crate::{Result, attachments::AttachmentKind, model::Project, validation::ensure};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
@@ -36,7 +35,6 @@ impl Project {
         }
         Ok(())
     }
-    /// Read the displayed dimensions of a validated embedded picture, without decoding pixels.
     pub fn picture_dimensions(uri:&str)->Result<(u32,u32)>{
         use image::ImageDecoder as _;
         let(mime,bytes)=crate::limits::decode_image_data_uri(uri)?;
@@ -54,9 +52,7 @@ impl Project {
         ensure(width>0&&height>0&&u64::from(width)*u64::from(height)<=crate::limits::MAX_IMAGE_PIXELS,"The picture exceeds the pixel limit.")?;
         Ok((width,height))
     }
-    /// A picture id resolves from the shared project store or an imported identity catalogue;
-    /// its bytes stay in the project.
-    pub(crate) fn picture_uri(&self, id: Uuid) -> Option<std::sync::Arc<str>> {
+    pub fn picture_uri(&self, id: Uuid) -> Option<std::sync::Arc<str>> {
         self.pictures.get(&id).cloned().or_else(|| {
             let identity = self.imported_identity.as_ref()?;
             identity
@@ -74,12 +70,21 @@ impl Project {
         })
     }
 
-    fn referenced_picture_ids(&self) -> BTreeSet<Uuid> {
+    pub(crate) fn referenced_picture_ids(&self) -> BTreeSet<Uuid> {
         let mut ids = referenced_ids(&self.pages, &self.reference);
         for definition in self.linked.values() {
             collect_element_pictures(std::slice::from_ref(&definition.master), &mut ids);
         }
         ids
+    }
+
+    pub(crate) fn prune_unreferenced_pictures(&mut self) {
+        let used = self.referenced_picture_ids();
+        self.pictures.retain(|id, _| used.contains(id));
+        if let Some(identity) = self.imported_identity.as_mut() {
+            identity.assets.retain(|asset| used.contains(&asset.id));
+            identity.photos.retain(|photo| used.contains(&photo.id));
+        }
     }
 
     pub fn prune_picture_store(&mut self) -> Result<()> {
@@ -91,8 +96,6 @@ impl Project {
         Ok(())
     }
 
-    /// Runs on every edit, so it only checks that each reference is known. Picture bytes are
-    /// verified when they enter the store and when a project is opened.
     pub(crate) fn validate_picture_store(&self) -> Result<()> {
         let referenced = self.referenced_picture_ids();
         for id in referenced {
@@ -144,8 +147,29 @@ pub(crate) fn collect_element_pictures(
 }
 
 impl Project {
-    /// Validate and optionally scale a picture before it enters the project store. Returns the
-    /// id and the bytes that were actually stored, so the caller can build the picture map.
+    pub fn prepare_picture_bytes(
+        mime: &str,
+        bytes: &[u8],
+        display_width: u32,
+    ) -> Result<(Uuid, String)> {
+        use crate::limits::{base64_encoded_len, image_data_uri, validate_image_bytes};
+
+        let invalid = |_| crate::Error("Drop a PNG, JPEG, WebP or GIF picture.".into());
+        validate_image_bytes(mime, bytes).map_err(invalid)?;
+        let scaled = crate::picture_scaling::scaled_bytes_for_display(mime, bytes, display_width)?;
+        let (mime, bytes) = if let Some((scaled_bytes, scaled_mime)) = &scaled
+            && scaled_mime.len() + base64_encoded_len(scaled_bytes.len())
+                < mime.len() + base64_encoded_len(bytes.len())
+        {
+            validate_image_bytes(scaled_mime, scaled_bytes).map_err(invalid)?;
+            (*scaled_mime, scaled_bytes.as_slice())
+        } else {
+            (mime, bytes)
+        };
+        let uri = image_data_uri(mime, bytes);
+        Ok((inline_image_id(&uri), uri))
+    }
+
     pub fn prepare_picture(uri: &str, display_width: u32) -> Result<(Uuid, String)> {
         store_picture_uri(uri)?;
         let scaled = crate::picture_scaling::scaled_for_display(uri, display_width)?
@@ -174,8 +198,6 @@ fn validate_pictures(pictures: &BTreeMap<Uuid, std::sync::Arc<str>>) -> Result<(
 }
 
 impl crate::model::Project {
-    /// Promote the frozen requests' original pictures before validating or applying their
-    /// generated elements. The live project is unchanged until the whole reply is accepted.
     pub(crate) fn store_request_pictures(&mut self, request_ids: &[uuid::Uuid]) -> Result<()> {
         for request in self
             .requests
@@ -190,6 +212,23 @@ impl crate::model::Project {
                     self.pictures.insert(id, uri.clone());
                 }
             }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn store_snapshot_pictures(
+        &mut self,
+        snapshot: &crate::requirements::RequirementsSnapshot,
+    ) -> Result<()> {
+        self.store_request_pictures(&snapshot.request_ids()?)?;
+        for candidate in &snapshot.licensed_images {
+            let id = crate::project_assets::store_picture_uri(&candidate.data_uri)?;
+            ensure(
+                id == candidate.id,
+                "A licensed image candidate failed its integrity check.",
+            )?;
+            self.pictures
+                .insert(id, std::sync::Arc::from(candidate.data_uri.as_str()));
         }
         Ok(())
     }

@@ -1,6 +1,3 @@
-//! Signed updates through Tauri's configured updater endpoint. The editor intentionally
-//! checks quietly after startup as well as on request. Installation always requires a
-//! user action and the same unsaved-work confirmation as closing the window.
 
 use serde::Serialize;
 use std::sync::{Arc, Mutex};
@@ -17,7 +14,7 @@ const INSTALL_FAILED: &str = "Couldn't install the update. Try again or download
 #[derive(Default)]
 pub struct UpdateState(pub tokio::sync::Mutex<Option<Update>>);
 
-#[derive(ts_rs::TS, Debug, Serialize)]
+#[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateCheck {
     pub current: String,
@@ -26,8 +23,7 @@ pub struct UpdateCheck {
     pub install_supported: bool,
 }
 
-#[derive(ts_rs::TS, Debug, Clone, Serialize)]
-#[ts(rename = "UpdateRelease")]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Release {
     pub version: String,
@@ -35,7 +31,7 @@ pub struct Release {
     pub url: String,
 }
 
-#[derive(ts_rs::TS, Clone, Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateProgress {
     pub percent: Option<u8>,
@@ -43,13 +39,9 @@ pub struct UpdateProgress {
 }
 
 fn install_supported(app: &tauri::AppHandle) -> bool {
-    // Windows installers exit the host and forward its command line on restart.
-    // Until that handoff can also retire the separate editor, use the release page.
     if cfg!(windows) && std::env::args().any(|arg| arg == "--gpui-backend") {
         return false;
     }
-    // Self-update is offered only for AppImage on Linux. Package-managed installs use the
-    // release page instead of overwriting a binary owned by the package manager.
     #[cfg(target_os = "linux")]
     {
         app.env().appimage.is_some()
@@ -75,7 +67,6 @@ fn download_percent(downloaded: u64, total: Option<u64>) -> Option<u8> {
         .map(|total| ((u128::from(downloaded) * 100 / u128::from(total)).min(100)) as u8)
 }
 
-#[tauri::command]
 pub async fn check_for_updates(
     app: tauri::AppHandle,
     state: tauri::State<'_, UpdateState>,
@@ -86,7 +77,6 @@ pub async fn check_for_updates(
                 .0
                 .try_lock()
                 .map_err(|_| "An update is already in progress.")?;
-            // Retain metadata even if this manifest has no installer for our target.
             let metadata = Arc::new(Mutex::new(None));
             let captured = metadata.clone();
             let before_exit = app.clone();
@@ -119,7 +109,7 @@ pub async fn check_for_updates(
             let metadata = metadata.lock().unwrap().take();
             let (latest, newer) = match metadata {
                 Some((release, newer)) => (Some(release), newer),
-                None => (None, false), // e.g. an endpoint returning HTTP 204
+                None => (None, false),
             };
             let supported = install_supported(&app) && update.is_some();
             *pending = if supported { update } else { None };
@@ -133,8 +123,6 @@ pub async fn check_for_updates(
         .await
 }
 
-/// The editor confirms before invoking: Windows installers can exit the app themselves.
-#[tauri::command]
 pub async fn install_update(
     app: tauri::AppHandle,
     state: tauri::State<'_, UpdateState>,
@@ -184,7 +172,6 @@ pub async fn install_update(
                 .await
                 .map_err(|_| INSTALL_FAILED)?;
             if std::env::args().any(|arg| arg == "--gpui-backend") {
-                // GPUI closes this host before starting the normal editor entry point.
                 return Ok(());
             }
             crate::shutdown::finish(&app);

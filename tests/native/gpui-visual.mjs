@@ -1,11 +1,3 @@
-// Visual parity sweep: replay the React/Tauri canvas smoke states on the native GPUI editor.
-//
-// tests/native/canvas-smoke.mjs screenshotted 41 states of the React editor. This script drives
-// the GPUI app through the same states, in the same order, and writes one window-cropped PNG per
-// state into test-results/visual-audit/gpui/ using the same NN-<step>.png names.
-//
-// The GPUI app runs on its own Xvfb display and private XDG/store, driven by physical XTest input
-// (tests/native/x11-input.py), never the developer's desktop display.
 import assert from 'node:assert/strict';
 import {spawn, execFile} from 'node:child_process';
 import {promisify} from 'node:util';
@@ -19,7 +11,6 @@ import {resolveXvfbRun, resolveDbusRunSession, xvfbEnvironment} from '../../scri
 
 const exec = promisify(execFile);
 const root = fileURLToPath(new URL('../../', import.meta.url));
-// GPUI_VISUAL_THEME=dark captures the dark theme into test-results/visual-audit/gpui-dark/.
 const THEME = process.env.GPUI_VISUAL_THEME === 'dark' ? 'dark' : 'light';
 
 async function staleBinaries() {
@@ -35,7 +26,6 @@ async function staleBinaries() {
 }
 
 if (!process.argv.includes('--isolated')) {
-  // The outer process owns the virtual display, the private session and the evidence folder.
   if (await staleBinaries()) {
     console.log('Building the native binaries…');
     const build = spawn('node', [join(root, 'scripts/gpui.mjs'), 'build'], {cwd: root, stdio: 'inherit'});
@@ -75,9 +65,6 @@ if (!process.argv.includes('--isolated')) {
   process.exit();
 }
 
-// ---------------------------------------------------------------------------------------------
-// Isolated session: guarded display, owned app process, cropped screenshots.
-// ---------------------------------------------------------------------------------------------
 
 assert.match(process.env.DISPLAY ?? '', /^:(9\d|[1-9]\d{2,})(\.\d+)?$/);
 assert.notEqual(process.env.DISPLAY, process.env.DESEGNOS_DESKTOP_DISPLAY);
@@ -91,13 +78,10 @@ const native = join(root, 'target/debug/desegnos');
 await mkdir(shots, {recursive: true});
 const log = createWriteStream(join(evidence, 'gpui.log'));
 
-// The window is 1380x900 (see the editor's fixed startup size); the virtual screen is 1600x1100.
 const WINDOW = {width: 1380, height: 900};
 const captured = [];
 const skipped = [];
 
-// Layout constants mirrored from crates/desegnos-ui/src/theme.rs and app/start.rs, so a restyled
-// dock does not move these clicks. Only the app window's own chrome is described here.
 const APP_BAR = 44;
 const SPACE = {2: 4, 3: 6, 4: 8, 5: 12, 6: 16, 8: 32, 9: 48};
 const START_RAIL = 196;
@@ -108,30 +92,25 @@ const TILE_W = (WINDOW.width - START_RAIL - HOME_PAD * 2 - TILE_GAP * (TILE_COLU
 const TILE_PREVIEW = Math.round((TILE_W - 2 - SPACE[3] * 2) * 2 / 3 + SPACE[3] * 2);
 const HOME_HEADING_LINE = 24;
 const TILE_TOP = APP_BAR + SPACE[8] + HOME_HEADING_LINE + SPACE[5];
-// The tile label bar: 6px padding either side, a 13px/1.45 line, and the 1px top border.
 const TILE_LABEL = SPACE[3] * 2 + 13 + 1;
 const TILE_LABEL_CENTRE = TILE_TOP + TILE_PREVIEW + TILE_LABEL / 2;
 const tileCentre = index => START_RAIL + HOME_PAD + index * (TILE_W + TILE_GAP) + TILE_W / 2;
-// The command palette is centred at the top; its first result row sits under the search field.
 const PALETTE_ROW = {x: 690, y: 100, step: 29};
-// Panels float at right: 12, top: 52, width: 520; their shared header Close sits at the right.
 const PANEL = {close: {x: 1331, y: 71}, text: {x: 1100, y: 192}, action: {x: 1108, y: 226}};
-const PROPERTIES = {x: 1240, y: 300};          // middle of the Properties dock body (scroll target)
-const TEXT_FIELD = {x: 1260, y: 408};          // text layer's multiline "Text" field
-const FILL_FIELD = {x: 1212, y: 220};          // fill row once the properties body is scrolled to the end
-const BOUNDARY_LABEL = {x: 90, y: 49};       // the label above the first page boundary
-const SECOND_PAGE_ROW = {x: 1200, y: 713};       // Page 2, the first Layers row with the tree scrolled to the top
-const SIZES_PLUS = {x: 1338, y: 375};         // Sizes header's "Add a linked size"
-const ADD_PHONE = {x: 1150, y: 402};           // "Add phone size" with the boundary panel at the end
-const GRID_BUTTON = {x: 1242, y: 888};         // status bar's "8 px grid" button
-const HISTORY_BUTTON = {x: 966, y: 22};        // app bar clock, with the Preview button present
-const DOCK_CLOSE = {x: 1361, y: 60};           // dock section's close cross
+const PROPERTIES = {x: 1240, y: 300};
+const TEXT_FIELD = {x: 1260, y: 408};
+const FILL_FIELD = {x: 1212, y: 220};
+const BOUNDARY_LABEL = {x: 90, y: 49};
+const SECOND_PAGE_ROW = {x: 1200, y: 713};
+const SIZES_PLUS = {x: 1338, y: 375};
+const ADD_PHONE = {x: 1150, y: 402};
+const GRID_BUTTON = {x: 1242, y: 888};
+const HISTORY_BUTTON = {x: 966, y: 22};
+const DOCK_CLOSE = {x: 1361, y: 60};
 const LAYERS = {boundary: {x: 1200, y: 739}, top: {x: 1200, y: 768}};
-// The save dialog's name field and submit button, as the native editor smoke test drives them.
 const SAVE = {name: {x: WINDOW.width / 2, y: WINDOW.height / 2 - 36}, submit: {x: WINDOW.width / 2 + 76, y: WINDOW.height / 2 + 86}};
 const RECENT_ROW = {x: 300, y: 392};
 
-// Canvas points, all inside the first page boundary (300,180)-(900,620).
 const PAGE = {from: {x: 74, y: 59}, to: {x: 554, y: 483}};
 const PAGE_TWO = {from: {x: 810, y: 60}, to: {x: 1090, y: 204}};
 const RECT = {from: {x: 114, y: 290}, to: {x: 374, y: 360}};
@@ -141,9 +120,9 @@ const TEXT_POINT = {x: 124, y: 413};
 const REQUEST_AREA = {from: {x: 396, y: 111}, to: {x: 532, y: 227}};
 const MOVE = {from: {x: 170, y: 425}, to: {x: 230, y: 445}};
 const SECOND_RECT = {from: {x: 114, y: 129}, to: {x: 274, y: 209}};
-const DRAW_RECT_BUTTON = {x: 890, y: 110};     // request panel's "Draw rectangle" shape button
-const PASTE_INDEPENDENT = {x: 1108, y: 146};   // paste panel's second choice
-const REQUEST_LABEL = {x: 430, y: 102};        // queued request area's label, above REQUEST_AREA
+const DRAW_RECT_BUTTON = {x: 890, y: 110};
+const PASTE_INDEPENDENT = {x: 1108, y: 146};
+const REQUEST_LABEL = {x: 430, y: 102};
 
 let app = spawn(binary, [], {
   cwd: root,
@@ -178,7 +157,6 @@ const inspect = async () => {
   return state;
 };
 
-// Physically drive the app and wait until its window is ours.
 async function waitForWindow() {
   const deadline = Date.now() + 30000;
   let state;
@@ -203,7 +181,6 @@ const wheel = (x, y, count = 20) => input({
   action: 'wheel', point: {x: window.x + x, y: window.y + y}, direction: 'down', count,
 });
 
-// The screenshot is cropped to the app window: (left, top, right, bottom) in screen pixels.
 const chunk = (name, path) => new Promise((resolve, reject) => {
   const right = window.x + WINDOW.width;
   const bottom = window.y + WINDOW.height;
@@ -220,9 +197,6 @@ const chunk = (name, path) => new Promise((resolve, reject) => {
 
 const shot = name => chunk(name, join(shots, name));
 
-// Read the latest autosaved settings from the private untitled project databases. The app commits
-// these asynchronously, so the request states below wait for the queued request instead of
-// assuming that a fixed delay has elapsed.
 async function readUntitledRequests() {
   const script = `import sqlite3,json,sys,glob,os
 out=[]
@@ -258,7 +232,6 @@ async function waitForRequest(text, predicate, label) {
       if (match) return match;
       lastError = null;
     } catch (error) {
-      // A read-only snapshot can race the autosave commit; retry until the bounded deadline.
       lastError = error;
     }
     await delay(250);
@@ -298,7 +271,6 @@ async function waitForSavedProject(file, expectedName) {
           assert.equal(settings.name, expectedName, `Saved project ${file} has the wrong name`);
           return path;
         } catch (error) {
-          // The project file appears just before its first committed version is readable.
           lastError = error;
         }
       }
@@ -325,10 +297,8 @@ const debugShot = async label => {
   try { await chunk(label, join(evidence, `${label}.png`)); } catch {}
 };
 
-// Run one React smoke state: act, settle, capture the cropped window, then move on.
 async function step(file, action, after) {
   try {
-    // Diagnosis aid: DESEGNOS_ABORT_AT=12 aborts the app before that step so a core dump shows where it is.
     if (process.env.DESEGNOS_ABORT_AT && file.startsWith(process.env.DESEGNOS_ABORT_AT)) {
       process.kill(app.pid, 'SIGABRT');
       await delay(4000);
@@ -347,7 +317,6 @@ async function step(file, action, after) {
   }
 }
 
-// Clear keyboard focus from a text field by clicking an empty part of the canvas.
 const clickAway = () => click(400, 700);
 
 async function palette(query, row = 0) {
@@ -357,14 +326,11 @@ async function palette(query, row = 0) {
     await type(query);
     await delay(450);
   }
-  // Enter runs the highlighted first match; only later rows need a click.
   if (row === 0) await key('Return');
   else await click(PALETTE_ROW.x, PALETTE_ROW.y + PALETTE_ROW.step * row);
   await delay(700);
 }
 
-// Return to Home through the shortcut, then come back to the active canvas through the palette
-// (the app bar's tabs can overflow once several templates are open).
 const goHome = async () => {
   await clickAway();
   await delay(250);
@@ -386,7 +352,6 @@ try {
   });
 
   await step('02-Create-every-start-page-template-and-return-Home.png', async () => {
-    // Step 1 left the editor open; the template tiles are on Home.
     await key('N', ['Control']);
     await delay(1200);
     for (let index = 1; index <= 4; index++) {
@@ -456,7 +421,6 @@ try {
     await delay(800);
     await type('Smoke text');
     await delay(250);
-    // Escape commits the typed text; Enter would add a new line.
     await key('Escape');
     await delay(700);
   });
@@ -471,7 +435,6 @@ try {
     await type('Make these two layers one card');
     await delay(300);
     await key('Return');
-    // The queued request must be autosaved with both selected layers before the capture.
     await waitForRequest('Make these two layers one card',
       request => request.targets.length >= 2, 'State 12');
   });
@@ -484,8 +447,6 @@ try {
     await type('Turn this ellipse into a badge');
     await delay(300);
     await key('Return');
-    // Wait for the autosaved request with its rectangular target, then select its queued marker
-    // as the React capture does so the shot shows the request rather than an unsubmitted draft.
     await waitForRequest('Turn this ellipse into a badge',
       request => request.targets.length >= 1 && request.area?.shape?.kind === 'rect', 'State 13');
     await delay(500);
@@ -511,7 +472,6 @@ try {
     await type('#ff0000');
     await delay(200);
     await key('Return');
-    // The canvas rasteriser catches up a moment after the style change.
     await delay(2600);
   });
 
@@ -522,7 +482,6 @@ try {
     await delay(200);
     await drag(SECOND_RECT);
     await delay(900);
-    // The React state undoes this probe rectangle before its shot.
     await key('Z', ['Control']);
     await delay(500);
   });
@@ -572,7 +531,6 @@ try {
   });
 
   await step('21-Delete-removes-a-selected-boundary-from-Layers.png', async () => {
-    // The linked Phone size covers the second page on the canvas, so pick its Layers row.
     await input({action: 'wheel', point: {x: window.x + LAYERS.top.x, y: window.y + LAYERS.top.y}, direction: 'up', count: 20});
     await delay(400);
     await click(SECOND_PAGE_ROW.x, SECOND_PAGE_ROW.y);
@@ -634,7 +592,6 @@ try {
   });
 
   await step('29-Surface-sweep-Command-palette.png', async () => {
-    // The palette's search field swallows Escape, so leave it by running a harmless command.
     await type('Keyboard shortcuts');
     await delay(600);
     await click(PALETTE_ROW.x, PALETTE_ROW.y);
@@ -708,8 +665,6 @@ try {
     await key('F1');
     await delay(1000);
   }, async () => {
-    // Return to the drawing's canvas through Home's Back to canvas command, then frame the page
-    // again so the saved view (and its reopened state) shows the work.
     await key('Escape');
     await delay(600);
     await backToCanvas();
@@ -726,15 +681,12 @@ try {
     await type('Smoke canvas');
     await delay(300);
     await click(SAVE.submit.x, SAVE.submit.y);
-    // Only capture after the actual project file has landed in the evidence folder.
     await waitForSavedProject('Smoke canvas.desegnos', 'Smoke canvas');
     await delay(1200);
   });
 
   await step('40-Reopen-the-saved-project-from-Home.png', async () => {
     await goHome();
-    // Home must be on screen before the recent row click, otherwise the click lands on the
-    // previous surface (the save dialog in the failed runs).
     await waitForTitle('Desegnos', 'State 40 did not reach Home');
     await click(RECENT_ROW.x, RECENT_ROW.y);
     await waitForTitle(/Smoke canvas/, 'State 40 did not reopen the saved project');
@@ -744,8 +696,6 @@ try {
   await step('41-Closed-surfaces-stay-closed-after-relaunch.png', async () => {
     await input({action: 'close'});
     await delay(900);
-    // The template projects from step 2 are still open; keep them for recovery instead of
-    // saving every untitled project on the way out.
     if (app.exitCode === null) {
       await click(688, 481);
       await delay(400);

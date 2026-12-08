@@ -1,4 +1,3 @@
-//! Named views: one undo step per command, validated names and cameras, and project storage.
 use desegnos_core::{Appearance, Command, Project, Viewport};
 use serde_json::json;
 

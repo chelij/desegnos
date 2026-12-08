@@ -105,7 +105,7 @@ fn canvas_edits_preserve_fixed_geometry_and_synchronize_hug() {
     parent.style.sizing.height = SizingMode::Fit;
     child.id = uuid::Uuid::new_v4();
     child.children = vec![parent.clone()];
-    project.pages[0].elements = vec![child];
+    project.pages[0].elements = vec![child].into();
     let changed = project
         .apply(
             project.revision,
@@ -130,7 +130,7 @@ fn canvas_edits_preserve_fixed_geometry_and_synchronize_hug() {
             ..Default::default()
         },
     );
-    project.pages[0].elements = vec![parent];
+    project.pages[0].elements = vec![parent].into();
     let changed = project
         .apply(
             project.revision,

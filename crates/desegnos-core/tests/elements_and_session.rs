@@ -1,4 +1,3 @@
-//! Element commands, linked definitions, linked sizes and their undo behaviour.
 use desegnos_core::{
     Appearance, BoundaryKind, Command, Element, ElementKind, ElementMove, ElementPatch, OutputType,
     Page, PageSize, Project, Rect, Session, Viewport, empty_element, nested_element_id,
@@ -74,9 +73,6 @@ fn step(session: &Session) -> usize {
     session.history().position
 }
 
-// ---------------------------------------------------------------------------
-// Element validation
-// ---------------------------------------------------------------------------
 
 #[test]
 fn element_validation_rejects_bad_geometry_kind_content_and_duplicates() {
@@ -115,9 +111,6 @@ fn element_validation_rejects_bad_geometry_kind_content_and_duplicates() {
     assert!(insert(&project, vec![missing_link]).is_err());
 }
 
-// ---------------------------------------------------------------------------
-// One undo step per element command
-// ---------------------------------------------------------------------------
 
 #[test]
 fn insert_update_move_reparent_and_remove_are_one_undo_step_each() {
@@ -148,7 +141,6 @@ fn insert_update_move_reparent_and_remove_are_one_undo_step_each() {
     assert!(session.project().page(page).unwrap().elements.is_empty());
     session.redo().unwrap();
 
-    // Update: rect and text in one patch and one history step.
     let before = step(&session);
     let mut update = patch(text_id);
     update.rect = Some(rect(30.0, 40.0, 200.0, 60.0));
@@ -172,7 +164,6 @@ fn insert_update_move_reparent_and_remove_are_one_undo_step_each() {
     assert_eq!(session.project().element(text_id).unwrap().1.text, "Hello");
     assert_eq!(session.project().element(text_id).unwrap().1.rect.x, 10.0);
 
-    // Reparent into the box: the position becomes parent-relative.
     let before = step(&session);
     session
         .execute(
@@ -209,7 +200,6 @@ fn insert_update_move_reparent_and_remove_are_one_undo_step_each() {
             .is_empty()
     );
 
-    // Remove one layer.
     let before = step(&session);
     session
         .execute(
@@ -304,9 +294,6 @@ fn group_and_ungroup_are_one_undo_step_each() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// Linked elements
-// ---------------------------------------------------------------------------
 
 fn linked_boxes(project: &Project) -> (Project, Uuid, Uuid) {
     let left = Uuid::new_v4();
@@ -389,7 +376,6 @@ fn linked_copies_resolve_one_definition_and_edit_together() {
         "each copy keeps its own nested ids"
     );
 
-    // Editing a nested layer through one copy changes the shared definition, one undo step.
     let nested_id = nested_element_id(left, &[0]);
     let mut update = patch(nested_id);
     update.text = Some("Edited once".into());
@@ -420,7 +406,6 @@ fn linked_copies_resolve_one_definition_and_edit_together() {
     assert_eq!(location.path, vec![0]);
     assert!(next.element_subtree_ids(left).contains(&nested_id));
 
-    // Unlinking one copy detaches it with the current content.
     let unlinked = apply(&next, Command::UnlinkElements { ids: vec![left] }).unwrap();
     assert!(unlinked.element(left).unwrap().1.link.is_none());
     assert!(!unlinked.element(left).unwrap().1.children.is_empty());
@@ -429,7 +414,6 @@ fn linked_copies_resolve_one_definition_and_edit_together() {
         "Edited once"
     );
 
-    // Editing the detached copy no longer changes the other copy.
     let mut detach_update = patch(nested_id);
     detach_update.text = Some("Only left".into());
     let unlinked = apply(
@@ -465,7 +449,6 @@ fn linked_copies_resolve_one_definition_and_edit_together() {
 fn linking_creates_a_named_definition_when_unnamed() {
     let left = Uuid::new_v4();
     let right = Uuid::new_v4();
-    // Built on the page directly, so both layers keep a missing name; insert would number them.
     let mut start = project();
     start.pages[0]
         .elements
@@ -489,9 +472,6 @@ fn linking_creates_a_named_definition_when_unnamed() {
     assert_eq!(project.element(right).unwrap().1.name, None);
 }
 
-// ---------------------------------------------------------------------------
-// Linked sizes
-// ---------------------------------------------------------------------------
 
 fn project_with_phone() -> (Project, Uuid, Uuid, Uuid) {
     let element_id = Uuid::new_v4();
@@ -530,7 +510,7 @@ fn add_page(project: &mut Project, path: &str, sizes: Vec<PageSize>) -> Uuid {
         output: OutputType::Webpage,
         sizes,
         background: "#ffffff".into(),
-        elements: vec![],
+        elements: vec![].into(),
     });
     id
 }
@@ -579,7 +559,6 @@ fn size_override_edits_only_that_size_and_all_sizes_edits_clear_overrides() {
         "a phone edit preserves base text"
     );
 
-    // Base-size edits change the inherited value and leave the phone override alone.
     let mut base_patch = patch(element_id);
     base_patch.rect = Some(rect(5.0, 6.0, 130.0, 26.0));
     let project = apply(
@@ -594,7 +573,6 @@ fn size_override_edits_only_that_size_and_all_sizes_edits_clear_overrides() {
     assert_eq!(resolve_for_size(&project, page_ref, base)[0].rect.x, 5.0);
     assert_eq!(resolve_for_size(&project, page_ref, phone)[0].rect.x, 40.0);
 
-    // Double-click editing changes the base and clears every size's override.
     let mut all = patch(element_id);
     all.rect = Some(rect(70.0, 80.0, 140.0, 28.0));
     all.text = Some("All sizes".into());
@@ -677,7 +655,6 @@ fn new_layers_are_shared_and_can_still_be_hidden_per_size() {
             .contains_key(&base)
     );
 
-    // Explicit This size edits can still hide the element in one size without a ghost.
     let mut dismiss = patch(added);
     dismiss.visible = Some(false);
     dismiss.dismissed = Some(true);
@@ -699,7 +676,6 @@ fn new_layers_are_shared_and_can_still_be_hidden_per_size() {
     let over = &dismissed.element(added).unwrap().1.overrides[&phone];
     assert!(over.hidden && over.dismissed);
 
-    // Including it in the phone size clears the placeholder override.
     let mut include = patch(added);
     include.visible = Some(true);
     include.size_id = Some(phone);
@@ -722,7 +698,6 @@ fn new_layers_are_shared_and_can_still_be_hidden_per_size() {
         "including retains responsive geometry and clears visibility"
     );
 
-    // Dismissing in the phone size leaves the phone placeholder state on its own.
     let mut phone_dismiss = patch(added);
     phone_dismiss.visible = Some(false);
     phone_dismiss.dismissed = Some(true);
@@ -964,7 +939,6 @@ fn placing_text_and_typing_it_is_one_undo_step() {
             },
         )
         .unwrap();
-    // The editor closing ends the step before its text arrives.
     session.end_history_step();
     let mut typed = patch(id);
     typed.text = Some("hello".into());
@@ -1054,7 +1028,6 @@ fn reference_round_trip_preserves_shapes_text_children_pictures_and_history() {
             original.image = Some(picture);
         }
         let mut project = insert(&project, vec![original.clone()]).unwrap();
-        // Inserting names unnamed layers, so compare against the layer as it was placed.
         let original = project.page(page).unwrap().elements[0].clone();
         project = apply(
             &project,

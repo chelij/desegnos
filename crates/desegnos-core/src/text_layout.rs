@@ -7,8 +7,8 @@ use crate::{
     elements::TextAlign, model::Project, model::Rect,
 };
 use fontdb::{Database, Family, Query, Stretch, Style, Weight};
-use std::collections::BTreeMap;
-use ttf_parser::{Face, OutlineBuilder};
+use std::collections::{BTreeMap, HashMap};
+use ttf_parser::{Face, GlyphId, OutlineBuilder};
 const ARCHIVO: &[u8] = include_bytes!("../assets/Archivo-variable.ttf");
 pub(crate) fn sized_in(fonts: &mut FontSet, element: &Element, parent: Rect) -> Rect {
     let mut rect = element.rect;
@@ -30,7 +30,6 @@ pub(crate) fn offset(content: Rect, rect: Rect) -> Rect {
     }
 }
 
-/// Space offered to children, including borders, layout padding and grid column widths.
 pub(crate) fn child_content_rect(element: &Element, at: Rect) -> Rect {
     let content = inset(at, border_width(element));
     match element.layout {
@@ -87,18 +86,17 @@ pub(crate) fn line_height(style: &ElementTextStyle) -> f64 {
     (style.size * style.line_height).max(style.size)
 }
 
+fn natural_extent(element: &Element, content: f64, before: f64, after: f64) -> f64 {
+    content.ceil() + 1.0 + before + after + border_width(element) * 2.0
+}
 fn natural_text_width(fonts: &mut FontSet, element: &Element) -> f64 {
     let padding = control_padding(&element.kind);
-    text_of(element)
+    let width = text_of(element)
         .unwrap_or_default()
         .split('\n')
         .map(|line| line_width(fonts, line, &element.style.text_style))
-        .fold(0.0, f64::max)
-        .ceil()
-        + 1.0
-        + padding.left
-        + padding.right
-        + border_width(element) * 2.0
+        .fold(0.0, f64::max);
+    natural_extent(element, width, padding.left, padding.right)
 }
 fn text_height(fonts: &mut FontSet, element: &Element, width: f64) -> f64 {
     let padding = control_padding(&element.kind);
@@ -122,15 +120,10 @@ fn text_height(fonts: &mut FontSet, element: &Element, width: f64) -> f64 {
         content.width,
         wraps(&element.kind),
     );
-    (lines.len().max(1) as f64 * line_height(&element.style.text_style)).ceil()
-        + 1.0
-        + padding.top
-        + padding.bottom
-        + border_width(element) * 2.0
+    let content = lines.len().max(1) as f64 * line_height(&element.style.text_style);
+    natural_extent(element, content, padding.top, padding.bottom)
 }
 
-/// Hug text takes its natural width up to the available container space, then wraps before
-/// measuring automatic height. Fixed widths keep their editing intent.
 pub(crate) fn resolve_auto_size(
     fonts: &mut FontSet,
     element: &Element,
@@ -152,8 +145,6 @@ pub(crate) fn resolve_auto_size(
             at.height = text_height(fonts, element, at.width);
         }
     } else if fit_width || fit_height {
-        // A Hug parent has no definite width yet: use its containing space rather than its
-        // previous stored width, so edits can both grow and shrink the intrinsic content.
         let offered = if fit_width {
             Rect {
                 width: sizing
@@ -242,10 +233,6 @@ pub(crate) fn resolve_auto_size(
     at
 }
 
-/// Persist Hug dimensions in the same transaction as content, typography and layout changes.
-/// Resolve shared styles and linked sizes before measuring, just as rendering does. Only Hug
-/// axes are written; fixed dimensions and every layer's position remain editing intent.
-/// Returns whether measurement ran, requiring validation of the resulting geometry.
 pub(crate) fn sync_fit_rects(project: &mut Project) -> bool {
     fn has_fit(elements: &[Element]) -> bool {
         elements.iter().any(|element| {
@@ -262,8 +249,6 @@ pub(crate) fn sync_fit_rects(project: &mut Project) -> bool {
         })
     }
 
-    // Fixed-only projects cannot change here. Avoid resolving/cloning every size and loading
-    // font resources on ordinary moves, inserts and unrelated project edits.
     if !project.pages.iter().any(|page| has_fit(&page.elements))
         && !project
             .linked
@@ -287,7 +272,6 @@ pub(crate) fn sync_fit_rects(project: &mut Project) -> bool {
                 inner,
                 !element.layout.is_free(),
             );
-            // Children may have grown taller after wrapping; remeasure Hug parents afterwards.
             rect = resolve_auto_size(fonts, element, rect, available);
             if element.style.sizing.width == crate::elements::SizingMode::Fit {
                 element.rect.width = rect.width;
@@ -407,7 +391,6 @@ pub(crate) fn sync_fit_rects(project: &mut Project) -> bool {
     true
 }
 
-/// Where a text-bearing element's first line box starts, and how its lines align.
 pub(crate) fn text_box(element: &Element, content: Rect) -> (Rect, TextAlign) {
     let style = &element.style.text_style;
     let padding = control_padding(&element.kind);
@@ -436,7 +419,6 @@ pub(crate) fn line_width(fonts: &mut FontSet, line: &str, style: &ElementTextSty
         .sum()
 }
 
-/// Greedy word wrapping with long words broken up, matching the canvas's `pre-wrap` text.
 pub(crate) fn wrap_text(
     fonts: &mut FontSet,
     text: &str,
@@ -445,7 +427,12 @@ pub(crate) fn wrap_text(
     wrap: bool,
 ) -> Vec<String> {
     let run = Run::of(style);
+    let nonnegative = run.size.is_finite()
+        && run.size >= 0.0
+        && style.letter_spacing.is_finite()
+        && style.letter_spacing >= 0.0;
     let mut lines = Vec::new();
+    let mut space = None;
     for paragraph in text.split('\n') {
         if !wrap || width <= 1.0 {
             lines.push(paragraph.to_owned());
@@ -454,34 +441,27 @@ pub(crate) fn wrap_text(
         let mut line = String::new();
         let mut line_len = 0.0;
         for word in paragraph.split(' ') {
-            let mut word = word.to_owned();
-            let mut word_len = line_width(fonts, &word, style);
-            let space = fonts.advance(run, ' ');
+            let mut word = word;
+            let mut word_len = line_width(fonts, word, style);
+            let space = *space.get_or_insert_with(|| fonts.advance(run, ' '));
             if line_len > 0.0 && line_len + space + word_len > width {
                 lines.push(std::mem::take(&mut line));
                 line_len = 0.0;
             }
-            while word_len > width && word.chars().count() > 1 {
-                let mut fitting = String::new();
+            while word_len > width
+                && word.chars().next().is_some_and(|first| first.len_utf8() < word.len())
+            {
                 let mut fitting_len = 0.0;
-                let mut rest = String::new();
-                let mut overflowed = false;
-                for character in word.chars() {
-                    if overflowed {
-                        rest.push(character);
-                        continue;
-                    }
+                let mut split = word.len();
+                for (index, character) in word.char_indices() {
                     let advance = fonts.advance(run, character);
-                    if !fitting.is_empty() && fitting_len + advance > width {
-                        overflowed = true;
-                        rest.push(character);
-                    } else {
-                        fitting.push(character);
-                        fitting_len += advance;
+                    if index != 0 && fitting_len + advance > width {
+                        split = index;
+                        break;
                     }
+                    fitting_len += advance;
                 }
-                if rest.is_empty() {
-                    word = fitting;
+                if split == word.len() {
                     word_len = fitting_len;
                     break;
                 }
@@ -489,16 +469,27 @@ pub(crate) fn wrap_text(
                     lines.push(std::mem::take(&mut line));
                     line_len = 0.0;
                 }
-                lines.push(fitting);
-                word = rest;
-                word_len = line_width(fonts, &word, style);
+                lines.push(word[..split].to_owned());
+                word = &word[split..];
+                word_len = if nonnegative
+                    && word.chars().next().is_some_and(|first| first.len_utf8() < word.len())
+                {
+                    word.chars()
+                        .try_fold(-0.0, |length, character| {
+                            let length = length + (fonts.advance(run, character) + style.letter_spacing);
+                            (length <= width).then_some(length)
+                        })
+                        .unwrap_or(f64::INFINITY)
+                } else {
+                    line_width(fonts, word, style)
+                };
             }
             if line.is_empty() {
-                line = word;
+                line = word.to_owned();
                 line_len = word_len;
             } else {
                 line.push(' ');
-                line.push_str(&word);
+                line.push_str(word);
                 line_len += space + word_len;
             }
         }
@@ -507,12 +498,7 @@ pub(crate) fn wrap_text(
     lines
 }
 
-// ---------------------------------------------------------------------------
-// Fonts
-// ---------------------------------------------------------------------------
 
-/// The exact primary face used by exports and the canvas. The ID identifies file contents
-/// and collection index, so aliases and styles selecting one face share a browser load.
 #[derive(Clone)]
 pub struct ResolvedFont {
     pub id: String,
@@ -523,8 +509,6 @@ pub struct ResolvedFont {
     pub italic: bool,
 }
 
-/// Family names the editor can offer: the bundled face first, then installed families.
-/// Generic CSS families resolve through `resolve_font` and are not repeated here.
 pub fn font_families() -> Vec<String> {
     use std::sync::{Mutex, OnceLock};
     static FAMILIES: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
@@ -551,7 +535,6 @@ pub fn font_families() -> Vec<String> {
         .clone()
 }
 
-/// Resolve a CSS family list with the same database and fallback policy as the renderer.
 pub fn resolve_font(family: &str, weight: u16, italic: bool) -> ResolvedFont {
     use std::sync::{Mutex, OnceLock};
     type Requests = BTreeMap<(String, u16, bool), ResolvedFont>;
@@ -575,8 +558,6 @@ fn resolve_font_uncached(family: &str, weight: u16, italic: bool) -> ResolvedFon
         .get_or_init(|| Mutex::new((system_fonts(), BTreeMap::new())))
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    // A missing serif or monospace family keeps its kind through the installed generic face,
-    // the same kind the web export names as its fallback.
     let inferred = crate::element_style::generic_fallback(family);
     let candidates = family
         .split(',')
@@ -621,10 +602,6 @@ fn resolve_font_uncached(family: &str, weight: u16, italic: bool) -> ResolvedFon
     bundled_font(true)
 }
 
-/// Installed fonts with the CSS generic families pointed at real installed faces. fontdb
-/// defaults to Windows names such as Times New Roman; where those are missing it can land on
-/// a symbol font that draws Latin letters as Greek. A generic family with no installed match
-/// resolves to nothing, so the bundled Archivo stands in.
 pub(crate) fn system_fonts() -> Database {
     let mut database = Database::new();
     database.load_system_fonts();
@@ -694,9 +671,6 @@ fn bundled_font(fell_back: bool) -> ResolvedFont {
     }
 }
 
-/// A standalone SFNT copy of one face from a TrueType/OpenType collection. A file that is not a
-/// collection is already standalone. Browsers load only a collection's first face, so an export
-/// needs the selected member's table directory rewritten to point at its own tables.
 pub fn standalone_face(bytes: &[u8], index: u32) -> Option<Vec<u8>> {
     if bytes.get(..4)? != b"ttcf" {
         return Some(bytes.to_vec());
@@ -732,8 +706,6 @@ struct FaceData {
     index: u32,
 }
 
-/// One text style's font choice: everything about a run of glyphs that does not change per
-/// character.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Run<'a> {
     family: &'a str,
@@ -753,7 +725,6 @@ impl<'a> Run<'a> {
     }
 }
 
-/// A CSS generic family keyword as the face fontdb resolves it to.
 pub(crate) fn generic_family(name: &str) -> Family<'_> {
     match crate::element_style::generic_keyword(name) {
         Some("sans-serif") => Family::SansSerif,
@@ -765,14 +736,37 @@ pub(crate) fn generic_family(name: &str) -> Family<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
+struct GlyphMetrics {
+    face: usize,
+    id: Option<GlyphId>,
+    units: f64,
+    advance: f64,
+}
+
+impl GlyphMetrics {
+    fn read(face: &Face<'_>, index: usize, character: char) -> Self {
+        let units = f64::from(face.units_per_em().max(1));
+        let id = face.glyph_index(character);
+        let advance = id
+            .and_then(|glyph| face.glyph_hor_advance(glyph))
+            .map_or(units / 2.0, f64::from);
+        Self {
+            face: index,
+            id,
+            units,
+            advance,
+        }
+    }
+}
+
 pub(crate) struct FontSet {
     faces: Vec<FaceData>,
     database: Option<Database>,
-    /// The face each `font-family` value resolves to, in request order.
     families: BTreeMap<(String, u16, bool), usize>,
     resolved: BTreeMap<String, usize>,
-    /// The face that covers a character the primary face does not.
     fallbacks: BTreeMap<(usize, char), usize>,
+    metrics: Option<HashMap<(usize, u16, char), GlyphMetrics>>,
 }
 
 impl FontSet {
@@ -786,6 +780,14 @@ impl FontSet {
             families: BTreeMap::new(),
             resolved: BTreeMap::from([(BUNDLED_FONT_ID.into(), 0)]),
             fallbacks: BTreeMap::new(),
+            metrics: None,
+        }
+    }
+
+    pub(crate) fn for_render() -> Self {
+        Self {
+            metrics: Some(HashMap::new()),
+            ..Self::new()
         }
     }
 
@@ -797,8 +799,6 @@ impl FontSet {
         })
     }
 
-    /// The face a `font-family` value asks for: each comma-separated family in turn, generic
-    /// keywords through fontdb, and the bundled Archivo when nothing else is available.
     pub(crate) fn primary(&mut self, family: &str, weight: u16, italic: bool) -> usize {
         let key = (family.trim().to_ascii_lowercase(), weight, italic);
         if let Some(index) = self.families.get(&key) {
@@ -820,8 +820,6 @@ impl FontSet {
         index
     }
 
-    /// The face that draws one character: the family's own face, else a system face with the
-    /// glyph, else the family's face again so the character keeps its place in the line.
     fn face_for(&mut self, character: char, primary: usize) -> usize {
         if let Some(index) = self.fallbacks.get(&(primary, character)) {
             return *index;
@@ -866,7 +864,6 @@ impl FontSet {
         primary
     }
 
-    /// The family's ascent and its ascent plus descent in pixels: how a CSS line box measures it.
     pub(crate) fn line_metrics(&mut self, run: Run<'_>) -> (f64, f64) {
         let primary = self.primary(run.family, run.weight, run.italic);
         let data = &self.faces[primary];
@@ -879,15 +876,19 @@ impl FontSet {
 
     pub(crate) fn advance(&mut self, run: Run<'_>, character: char) -> f64 {
         let primary = self.primary(run.family, run.weight, run.italic);
-        let face_index = self.face_for(character, primary);
-        let data = &self.faces[face_index];
-        let face = weighted_face(data, run.weight);
-        let units = f64::from(face.units_per_em().max(1));
-        let advance = face
-            .glyph_index(character)
-            .and_then(|glyph| face.glyph_hor_advance(glyph))
-            .map_or(units / 2.0, f64::from);
-        advance / units * run.size
+        let key = (primary, run.weight, character);
+        if let Some(metrics) = self.metrics.as_ref().and_then(|cache| cache.get(&key)) {
+            return metrics.advance / metrics.units * run.size;
+        }
+        let index = self.face_for(character, primary);
+        let face = weighted_face(&self.faces[index], run.weight);
+        let metrics = GlyphMetrics::read(&face, index, character);
+        if let Some(cache) = &mut self.metrics
+            && cache.len() < 4096
+        {
+            cache.insert(key, metrics);
+        }
+        metrics.advance / metrics.units * run.size
     }
 
     pub(crate) fn glyph(
@@ -898,20 +899,24 @@ impl FontSet {
         baseline: f64,
     ) -> (f64, Option<Path>) {
         let primary = self.primary(run.family, run.weight, run.italic);
-        let face_index = self.face_for(character, primary);
-        let data = &self.faces[face_index];
-        let face = weighted_face(data, run.weight);
-        let units = f64::from(face.units_per_em().max(1));
-        let Some(glyph) = face.glyph_index(character) else {
+        let cached = self
+            .metrics
+            .as_ref()
+            .and_then(|cache| cache.get(&(primary, run.weight, character)))
+            .copied();
+        let face_index =
+            cached.map_or_else(|| self.face_for(character, primary), |metrics| metrics.face);
+        let face = weighted_face(&self.faces[face_index], run.weight);
+        let metrics = cached.unwrap_or_else(|| GlyphMetrics::read(&face, face_index, character));
+        let Some(glyph) = metrics.id else {
             return (run.size * 0.5, None);
         };
-        let advance =
-            face.glyph_hor_advance(glyph).map_or(units / 2.0, f64::from) / units * run.size;
+        let advance = metrics.advance / metrics.units * run.size;
         let mut builder = PathBuilder {
             path: Path::default(),
             pen,
             baseline,
-            scale: run.size / units,
+            scale: run.size / metrics.units,
             italic: run.italic && !face.is_italic(),
         };
         let outline = face.outline_glyph(glyph, &mut builder).is_some();
@@ -923,7 +928,6 @@ fn weighted_face(data: &FaceData, weight: u16) -> Face<'_> {
     let mut face = Face::parse(&data.bytes, data.index)
         .unwrap_or_else(|_| Face::parse(ARCHIVO, 0).expect("bundled Archivo face"));
     let tag = ttf_parser::Tag::from_bytes(b"wght");
-    // Static faces use the weight selected by fontdb and have no variation axis.
     if face
         .variation_axes()
         .into_iter()
@@ -991,18 +995,12 @@ impl OutlineBuilder for PathBuilder {
     }
 }
 
-// ---------------------------------------------------------------------------
-// SVG
-// ---------------------------------------------------------------------------
 
-/// A shadow filter's region and its Gaussian standard deviation.
-/// Uses exactly the same font advances and word wrapping as canvas fit-text.
 pub(crate) struct ResponsiveTextMeasure(FontSet, crate::model::ProjectStyles, f64);
 impl ResponsiveTextMeasure {
     pub(crate) fn new(styles: crate::model::ProjectStyles) -> Self {
         Self(FontSet::new(), styles, f64::INFINITY)
     }
-    /// The width of the size being adapted; display text never grows past a share of it.
     pub(crate) fn set_viewport(&mut self, width: f64) {
         self.2 = width;
     }
@@ -1027,7 +1025,6 @@ impl ResponsiveTextMeasure {
         measured.style = style.clone();
         text_height(&mut self.0, &measured, width)
     }
-    /// The width the text needs on one line at this style, padding included.
     pub(crate) fn natural_width(
         &mut self,
         element: &Element,
@@ -1036,5 +1033,51 @@ impl ResponsiveTextMeasure {
         let mut measured = element.clone();
         measured.style = style.clone();
         natural_text_width(&mut self.0, &measured)
+    }
+}
+
+#[cfg(test)]
+mod glyph_metric_cache_tests {
+    use super::*;
+
+    #[test]
+    fn render_metrics_match_uncached_font_variants_and_geometry() {
+        let mut plain = FontSet::new();
+        let mut cached = FontSet::for_render();
+        let text = "AV fi Café  e\u{301}\u{200d} ก Ω العربية 日 🦀 \u{10ffff}\n  wrap  this  ";
+        for family in ["Archivo", "monospace", "serif", "Missing #81 Typeface"] {
+            for weight in [100, 400, 800] {
+                for italic in [false, true] {
+                    for size in [0.0, 11.75, 47.5] {
+                        let style = ElementTextStyle {
+                            font_family: family.into(),
+                            weight,
+                            italic,
+                            size,
+                            letter_spacing: if italic { -1.25 } else { 2.5 },
+                            ..Default::default()
+                        };
+                        let run = Run::of(&style);
+                        let measure = |fonts: &mut FontSet| {
+                            let widths: Vec<_> = text.lines().map(|line| {
+                                line_width(fonts, line, &style).to_bits()
+                            }).collect();
+                            let wrapped = [3.0, 40.0, 200.0].map(|width| {
+                                wrap_text(fonts, text, &style, width, true)
+                            });
+                            let outlines: Vec<_> = text.chars().map(|char| {
+                                let (advance, outline) = fonts.glyph(run, char, 13.75, 29.25);
+                                (advance.to_bits(), outline.map(|outline| outline.svg_data()))
+                            }).collect();
+                            (widths, wrapped, outlines)
+                        };
+                        assert_eq!(measure(&mut cached), measure(&mut plain), "{family} {weight} {italic} {size}");
+                    }
+                }
+            }
+        }
+        assert!(cached.metrics.as_ref().unwrap().len() > 72);
+        assert!(FontSet::for_render().metrics.as_ref().unwrap().is_empty());
+        assert!(plain.metrics.is_none());
     }
 }

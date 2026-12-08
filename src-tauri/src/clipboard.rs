@@ -1,8 +1,6 @@
 use tauri::AppHandle;
 use tauri_plugin_clipboard_manager::ClipboardExt;
 
-// The core validates the typed layer packet separately. This adapter bounds
-// platform text transfers without exposing general clipboard commands to JS.
 use desegnos_core::limits::MAX_CLIPBOARD_BYTES;
 
 fn check_size(text: &str) -> Result<(), String> {
@@ -12,8 +10,6 @@ fn check_size(text: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Copy a short piece of app-owned text, such as a local site address, at the user's request.
-#[tauri::command]
 pub fn copy_text(app: AppHandle, text: String) -> Result<(), crate::native_error::NativeFailure> {
     write(&app, text).map_err(crate::native_error::NativeErrorKind::Clipboard.failure())
 }

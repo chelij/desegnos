@@ -1,5 +1,3 @@
-//! Small helpers shared by the native services: private directories, regular-file checks,
-//! size-limited JSON reads and writes, and poison-tolerant locking.
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File, OpenOptions},
@@ -10,18 +8,14 @@ use std::{
 
 pub type NativeResult<T> = Result<T, String>;
 
-/// The one format for persisted timestamps.
 pub fn now() -> String {
     time::OffsetDateTime::now_utc()
         .format(&time::format_description::well_known::Rfc3339)
         .expect("UTC timestamps fit RFC3339")
 }
 
-/// The size limit of a small settings or list record, for reading and writing alike.
 pub const SMALL_RECORD_BYTES: u64 = 1024 * 1024;
 
-/// Lock shared state even if another thread panicked while holding it. Refusing to lock would
-/// leave a running job with no recorded outcome and every command on that service failing.
 pub trait LockExt<T> {
     fn locked(&self) -> MutexGuard<'_, T>;
 }
@@ -36,7 +30,6 @@ pub fn message(error: impl std::fmt::Display) -> String {
     error.to_string()
 }
 
-/// Make sure `path` is a real directory (not a link), creating it private to the user.
 pub fn private_directory(path: &Path, noun: &str) -> NativeResult<()> {
     match fs::symlink_metadata(path) {
         Ok(metadata) => {
@@ -69,7 +62,6 @@ pub fn regular_directory(path: &Path, noun: &str) -> NativeResult<()> {
     Ok(())
 }
 
-/// A regular file with no other names, so a record cannot alias something else.
 pub fn regular_file(path: &Path, noun: &str) -> NativeResult<()> {
     let metadata = fs::symlink_metadata(path).map_err(message)?;
     if !metadata.is_file() || metadata.file_type().is_symlink() {
@@ -130,7 +122,6 @@ pub fn write_json(path: &Path, value: &impl Serialize, limit: u64, noun: &str) -
     desegnos_storage::write_text(path, &bytes).map_err(message)
 }
 
-/// Open (creating if needed) a lock file readable only by the user.
 pub fn open_lock_file(path: &Path) -> std::io::Result<File> {
     let mut options = OpenOptions::new();
     options.create(true).truncate(false).read(true).write(true);
@@ -142,9 +133,6 @@ pub fn open_lock_file(path: &Path) -> std::io::Result<File> {
     options.open(path)
 }
 
-/// Take the exclusive lock that serializes two windows updating one record. A child process
-/// forked by another thread can inherit the descriptor for the instant before exec closes it,
-/// so one try can race; retry briefly and stay bounded so the UI is never held for long.
 pub fn lock_for_update(path: &Path, noun: &str) -> NativeResult<File> {
     let lock = open_lock_file(path).map_err(message)?;
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(100);

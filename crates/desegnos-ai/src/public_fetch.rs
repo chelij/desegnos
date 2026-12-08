@@ -1,4 +1,3 @@
-//! Unauthenticated public-web fetching with DNS pinning and bounded bodies.
 use reqwest::Url;
 use std::net::{IpAddr, SocketAddr};
 
@@ -10,7 +9,6 @@ pub(crate) struct FetchRequest<'a> {
     pub limit: usize,
     pub host_lock: Option<&'a str>,
 }
-/// Why a public fetch failed. `Display` completes the sentence "The source ...".
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FetchError {
     InvalidAddress,
@@ -57,6 +55,7 @@ impl std::fmt::Display for FetchError {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct PublicFetcher {
     #[cfg(any(test, feature = "test-support"))]
     fixture: Option<Url>,
@@ -84,7 +83,6 @@ impl PublicFetcher {
             None
         }
     }
-    /// Only a test fixture's own origin may use loopback and plain http.
     fn loopback(&self, url: &Url) -> bool {
         self.fixture()
             .is_some_and(|origin| url.origin() == origin.origin())
@@ -209,8 +207,6 @@ pub(crate) fn public_address(ip: IpAddr) -> bool {
         }
         IpAddr::V6(ip) => {
             let s = ip.segments();
-            // Permit global unicast only, excluding special-use, transition,
-            // benchmark and documentation ranges (including IPv4 mappings).
             s[0] & 0xe000 == 0x2000
                 && s[0] != 0x2002
                 && !(s[0] == 0x2001 && (s[1] < 0x200 || s[1] == 0xdb8))

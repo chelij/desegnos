@@ -1,4 +1,3 @@
-//! Shared cost rules; transport-specific wire and context reserves are explicit inputs.
 use crate::{CostEstimate, ErrorKind, ModelInfo, ProviderError, ProviderSettings, Result};
 
 pub(crate) const WIRE_FRAMING_TOKENS: u64 = 4096;
@@ -67,10 +66,7 @@ pub(crate) fn estimate(
         .mul_add(100.0, 0.0)
         .ceil()
         / 100.0;
-    if !settings.spending_limit_usd.is_finite()
-        || settings.spending_limit_usd <= 0.0
-        || estimate > settings.spending_limit_usd
-    {
+    if !settings.spending_limit_allows(estimate) {
         return Err(ProviderError::before(ErrorKind::SpendingLimit));
     }
     Ok(CostEstimate {

@@ -5,7 +5,6 @@ fn script_json(value: &Value) -> String {
 }
 
 impl AppView {
-    /// A website read is in flight, from the address or a picked source.
     pub(super) fn reading_website(&self) -> bool {
         self.pending.iter().any(|p| {
             matches!(
@@ -27,7 +26,6 @@ impl AppView {
             let address = self
                 .fields
                 .state("import-url", "", FieldMode::Single, window, cx);
-            // The Read button follows the address, as React's does.
             cx.subscribe_in(&address, window, |_, _, event, _, cx| {
                 if matches!(event, gpui_component::input::InputEvent::Change) {
                     cx.notify();
@@ -334,8 +332,6 @@ addEventListener('DOMContentLoaded',async()=>{{let captures=[],warnings=[];for(l
             return;
         };
         let messages = self.messages.clone();
-        // The import renders in the background: an invisible GTK widget on Wayland, and the
-        // existing hidden embedded child on X11 and the other platforms.
         let host = browser::BrowserHost::background();
         let builder = wry::WebViewBuilder::new()
             .with_html(html)

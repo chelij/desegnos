@@ -5,6 +5,14 @@ use crate::{
 use uuid::Uuid;
 
 impl Project {
+    fn ensure_behaviour_source(&self, pointer: &Pointer, excluded: Option<Uuid>) -> Result<()> {
+        ensure(
+            !pointer.is_behaviour()
+                || !self.pointers.iter().any(|e| Some(e.id) != excluded && e.is_behaviour() && e.from == pointer.from),
+            "A source can have at most one behaviour pointer.",
+        )
+    }
+
     pub(crate) fn pointer_mut(&mut self, id: Uuid) -> Result<&mut Pointer> {
         self.pointers
             .iter_mut()
@@ -13,31 +21,17 @@ impl Project {
     }
 
     pub(crate) fn add_pointer(&mut self, pointer: Pointer) -> Result<()> {
-        ensure(
-            self.pointers.len() < MAX_POINTERS,
-            format!(
-                "A project holds at most {} pointers.",
-                crate::limits::MAX_POINTERS
-            ),
-        )?;
-        ensure(
-            !self
-                .pointers
-                .iter()
-                .any(|existing| existing.id == pointer.id),
+        crate::validation::admit!(
+            self.pointers,
+            pointer,
+            MAX_POINTERS,
+            format!("A project holds at most {} pointers.", crate::limits::MAX_POINTERS),
             "This pointer already exists.",
-        )?;
-        pointer.validate()?;
-        ensure(
-            !pointer.is_behaviour()
-                || !self
-                    .pointers
-                    .iter()
-                    .any(|existing| existing.is_behaviour() && existing.from == pointer.from),
-            "A source can have at most one behaviour pointer.",
-        )?;
-        self.pointers.push(pointer);
-        Ok(())
+            {
+                pointer.validate()?;
+                self.ensure_behaviour_source(&pointer, None)?;
+            }
+        )
     }
 
     pub(crate) fn update_pointer(
@@ -62,15 +56,7 @@ impl Project {
             pointer.kind = kind;
         }
         pointer.validate()?;
-        ensure(
-            !pointer.is_behaviour()
-                || !self.pointers.iter().any(|existing| {
-                    existing.id != pointer_id
-                        && existing.is_behaviour()
-                        && existing.from == pointer.from
-                }),
-            "A source can have at most one behaviour pointer.",
-        )?;
+        self.ensure_behaviour_source(&pointer, Some(pointer_id))?;
         *self.pointer_mut(pointer_id)? = pointer;
         Ok(())
     }

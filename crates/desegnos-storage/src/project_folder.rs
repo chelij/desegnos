@@ -1,5 +1,3 @@
-//! A project file lives in its own folder. The folder holds the `.desegnos` file and nothing
-//! else; saving never touches neighbouring files.
 use crate::io;
 use desegnos_core::{Error as CoreError, Result};
 use std::{
@@ -33,14 +31,12 @@ pub fn sanitize_project_name(name: &str) -> String {
     {
         clean.insert(0, '_');
     }
-    // Bound bytes as well as characters for common filesystem component limits.
     while clean.len() > 180 {
         clean.pop();
     }
     clean.trim_end_matches([' ', '.']).to_owned()
 }
 
-/// Reserve with create_dir, so simultaneous creates and case-insensitive collisions converge.
 pub fn create_project_folder(parent: &Path, name: &str) -> Result<PathBuf> {
     if !parent.is_absolute() || parent.components().any(|c| c == Component::ParentDir) {
         return Err(CoreError("Choose an absolute project location.".into()));
@@ -54,7 +50,6 @@ pub fn create_project_folder(parent: &Path, name: &str) -> Result<PathBuf> {
         } else {
             format!("{name} {number}")
         };
-        // Use portable collision rules even on a case-sensitive host.
         if fs::read_dir(&parent).map_err(io)?.any(|entry| {
             entry.is_ok_and(|e| {
                 e.file_name().to_string_lossy().to_lowercase() == name.to_lowercase()

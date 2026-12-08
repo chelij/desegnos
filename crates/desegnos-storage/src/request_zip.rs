@@ -1,4 +1,3 @@
-//! Bounded, in-memory ZIP imports. Never materialize archive paths on disk.
 use desegnos_core::{AttachmentKind, Error, RequestAttachment, Result};
 use serde::Serialize;
 use std::io::{Read, Seek, SeekFrom};
@@ -214,8 +213,6 @@ mod tests {
     }
     #[test]
     fn mixed_contents_are_images_first_then_sorted_text_and_count_capped() {
-        // Pictures must pass the same signature checks as any attachment, so these are minimal
-        // well-formed headers rather than bare magic numbers.
         let png = [&b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"[..], &[0; 17]].concat();
         let gif = [&b"GIF89a"[..], &[0; 7], b";"].concat();
         let bytes = archive(&[

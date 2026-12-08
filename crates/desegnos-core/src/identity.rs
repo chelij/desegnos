@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use uuid::Uuid;
 
-#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SourcePageRef {
     pub path: String,
@@ -18,7 +18,7 @@ pub struct SourcePageRef {
     pub url: Option<String>,
 }
 
-#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SourcePage {
     pub path: String,
@@ -39,8 +39,7 @@ impl SourcePage {
     }
 }
 
-/// The content reviewed for an actual Desegnos page. Photo bytes remain shared in identity.
-#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ImportedPageContext {
     pub page_id: Uuid,
@@ -49,12 +48,11 @@ pub struct ImportedPageContext {
     pub content: Vec<ImportedItem>,
 }
 
-#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ImportedItem {
     pub kind: String,
     pub title: String,
-    /// A public https address or a site path such as /projects/robot; empty when unknown.
     pub url: String,
     pub summary: String,
     #[serde(default)]
@@ -86,8 +84,7 @@ impl ImportedItem {
     }
 }
 
-/// A photo kept with the project. Bytes are shared, so undo history does not copy them.
-#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ProjectPhoto {
     pub id: Uuid,
@@ -147,7 +144,7 @@ impl ProjectPhoto {
     }
 }
 
-#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct IdentityAsset {
     pub id: Uuid,
@@ -157,7 +154,7 @@ pub struct IdentityAsset {
     pub sha256: String,
 }
 
-#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ImportedIdentity {
     pub source_name: String,
@@ -232,7 +229,6 @@ impl IdentityAsset {
     }
 }
 
-/// Reviewed brand findings and logos to merge into an open project ("Import context").
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImportedContext {
     pub source_name: String,
@@ -316,9 +312,6 @@ impl ImportedIdentity {
 }
 
 impl Project {
-    /// Merge reviewed context into an existing project as one change. Findings become project
-    /// rules (protected rules are never overwritten), brand name and tone fill the brief, and
-    /// logos join the project's images up to the usual limit of four.
     pub fn import_context(&self, revision: u64, context: ImportedContext) -> Result<Self> {
         ensure(
             revision == self.revision,
@@ -382,7 +375,6 @@ impl Project {
                         existing.photos.push(photo);
                     }
                 }
-                // The same title and link from a newer import replaces the older entry.
                 for item in context.content {
                     existing.content.retain(|old| {
                         !(old.title.eq_ignore_ascii_case(&item.title) && old.url == item.url)
@@ -422,7 +414,6 @@ impl Project {
 }
 
 pub fn raster_dimensions(mime: &str, bytes: &[u8]) -> Option<(u32, u32)> {
-    // GIF decoding is not enabled: retain animation and inspect its logical screen size.
     if mime == "image/gif" {
         return Some((
             u16::from_le_bytes(bytes.get(6..8)?.try_into().ok()?) as u32,

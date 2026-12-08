@@ -1,10 +1,4 @@
 #!/usr/bin/env node
-// Summarizes how Desegnos is actually used, from local data only:
-// - usage/*.jsonl: clicks, shortcuts, typing counts and commands (src/usage.ts)
-// - generation/<project>/<job>/: every request sent to the AI and its outcome
-//
-//   node scripts/usage-report.mjs --data <data folder> [--out <file.md>]
-// The data folder is the one Desegnos shows in its data-location settings; DESEGNOS_DATA_DIR works too.
 import { readFile, readdir, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
@@ -19,12 +13,11 @@ const count = (map, key, by = 1) => map.set(key, (map.get(key) ?? 0) + by);
 const top = (map, limit = 15) => [...map].sort((a, b) => b[1] - a[1]).slice(0, limit);
 const table = (rows, head) => rows.length ? [`| ${head.join(' | ')} |`, `| ${head.map(() => '---').join(' | ')} |`, ...rows.map(row => `| ${row.join(' | ')} |`)].join('\n') : '_None yet._';
 
-// Usage log.
 const events = [];
 for (const name of (await list(join(data, 'usage'))).filter(name => name.endsWith('.jsonl')).sort()) {
   for (const line of (await readFile(join(data, 'usage', name), 'utf8')).split('\n')) {
     if (!line.trim()) continue;
-    try { events.push(JSON.parse(line)); } catch { /* a partial last line */ }
+    try { events.push(JSON.parse(line)); } catch {   }
   }
 }
 events.sort((a, b) => a.t - b.t);
@@ -42,19 +35,17 @@ for (const event of events) {
     if ((event.ms ?? 0) > 500) count(slow, name);
   }
 }
-// Three-step sequences show the flows people repeat.
 const flows = new Map();
 for (let index = 0; index + 2 < steps.length; index++) if (new Set(steps.slice(index, index + 3)).size > 1) count(flows, steps.slice(index, index + 3).join(' → '));
 const sessions = events.filter(event => event.kind === 'session' && event.name === 'start').length;
 
-// Generation history.
 const jobs = [];
 for (const project of await list(join(data, 'generation'))) {
   for (const job of await list(join(data, 'generation', project))) {
     const folder = join(data, 'generation', project, job);
     let record, markdown = '';
     try { record = JSON.parse(await readFile(join(folder, 'job.json'), 'utf8')); } catch { continue; }
-    try { markdown = await readFile(join(folder, 'REQUIREMENTS.md'), 'utf8'); } catch { /* A failed write may leave the report unavailable. */ }
+    try { markdown = await readFile(join(folder, 'REQUIREMENTS.md'), 'utf8'); } catch {   }
     const { view } = record;
     const prompts = [...markdown.matchAll(/"prompt": "((?:[^"\\]|\\.)*)"/g)].map(match => JSON.parse(`"${match[1]}"`));
     const files = await list(folder);
@@ -64,7 +55,6 @@ for (const project of await list(join(data, 'generation'))) {
 jobs.sort((a, b) => a.when - b.when);
 const byStatus = new Map();
 for (const job of jobs) count(byStatus, job.status);
-// The same requests sent again right after a discard: the result was not what was wanted.
 let retries = 0;
 for (let index = 1; index < jobs.length; index++) if (jobs[index - 1].status === 'discarded' && jobs[index].prompts[0]?.slice(0, 40) === jobs[index - 1].prompts[0]?.slice(0, 40)) retries++;
 

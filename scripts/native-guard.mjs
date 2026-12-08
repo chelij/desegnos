@@ -1,5 +1,3 @@
-// Shared guards for the native test scripts: owned process groups, private XDG storage and
-// proof that the developer's own desktop X11 session was left alone.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -53,7 +51,6 @@ export async function unusedPort() {
   return port;
 }
 
-// Creates the private XDG directories under `scratch` and points `environment` at them.
 export async function createPrivateXdg(scratch, environment) {
   for (const [variable, directory] of Object.entries(XDG_DIRECTORIES)) {
     environment[variable] = join(scratch, directory);
@@ -61,9 +58,6 @@ export async function createPrivateXdg(scratch, environment) {
   }
 }
 
-// Every XDG variable must resolve to its private directory under `scratch`, owned by this
-// user and closed to others. `processEnvironment` (NAME=value lines) also proves that a
-// spawned helper process was started inside the same private session.
 export async function assertPrivateXdg(scratch, processEnvironment) {
   for (const [variable, directory] of Object.entries(XDG_DIRECTORIES)) {
     const expected = join(scratch, directory);

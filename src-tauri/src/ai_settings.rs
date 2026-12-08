@@ -44,7 +44,7 @@ struct AuthenticationPreference {
     authentication: AuthenticationMethod,
 }
 
-#[derive(ts_rs::TS, Serialize)]
+#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AiReadiness {
     ready: bool,
@@ -56,7 +56,7 @@ pub struct AiReadiness {
     accounts: BTreeMap<Uuid, bool>,
 }
 
-#[derive(ts_rs::TS, Serialize)]
+#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AiSettingsView {
     readiness: AiReadiness,
@@ -196,7 +196,7 @@ pub(super) async fn api_model_for_key(
     settings: &ProviderSettings,
     key: &ApiKey,
     cancellation: &CancellationToken,
-) -> desegnos_ai::Result<ModelInfo> {
+) -> desegnos_ai::Result<(ModelInfo, ProviderSettings)> {
     let models = api_catalogue_for_key(state, provider, settings, key, cancellation, false).await?;
     let model = models
         .into_iter()
@@ -204,8 +204,10 @@ pub(super) async fn api_model_for_key(
         .ok_or_else(|| {
             ProviderError::new(ErrorKind::ModelUnavailable, SubmissionOutcome::NotSubmitted)
         })?;
-    model.validate_api_settings(settings)?;
-    Ok(model)
+    let mut settings = settings.clone();
+    provider.normalize_subscription_settings(&mut settings, Some(&model));
+    model.validate_api_settings(&settings)?;
+    Ok((model, settings))
 }
 
 pub(super) async fn refresh_api_models(state: &Mutex<AiSettingsStore>) -> NativeResult<()> {
@@ -218,7 +220,6 @@ pub(super) async fn refresh_api_models(state: &Mutex<AiSettingsStore>) -> Native
     };
     let key = credential_key(state, provider, &settings).await;
     if let Ok(key) = key {
-        // Safe provider failures belong in the returned model status, not an API-key fallback.
         let _ = api_catalogue_for_key(
             state,
             provider,
@@ -286,7 +287,6 @@ impl AiSettingsStore {
     pub(super) fn invalidate_image_account(&mut self, account: Uuid) -> NativeResult<()> {
         let id = format!("chatgpt:{account}");
         self.image_access.remove(&id);
-        // A reconnect invalidates any outstanding probe for the previous session.
         self.image_access_checking.remove(&id);
         write_json(
             &self.directory.join("image-api-access.json"),
@@ -465,11 +465,12 @@ impl AiSettingsStore {
             AuthenticationMethod::ApiKey
         };
         let path = self.settings_path(provider);
-        let settings = if path.exists() {
+        let mut settings = if path.exists() {
             read_json::<ProviderSettings>(&path, SMALL_RECORD_BYTES)?
         } else {
             provider.defaults()
         };
+        provider.normalize_subscription_settings(&mut settings, None);
         provider
             .validate(&settings, authentication)
             .map_err(message)?;
@@ -528,7 +529,6 @@ impl AiSettingsStore {
         Ok(self.connection())
     }
 
-    /// The same complete request check the paid send performs, without credentials or network.
     pub(super) fn export_estimate(
         &self,
         plan: &desegnos_core::ExportPlan,
@@ -576,7 +576,6 @@ impl AiSettingsStore {
     }
 }
 
-/// No lock is held across network I/O. The cache key binds results to the captured credential/account.
 pub(super) async fn refresh_image_access(
     state: &Mutex<AiSettingsStore>,
     chatgpt: &ChatgptState,
@@ -698,7 +697,6 @@ async fn refresh_main_image_access(
         return Ok(());
     }
     service.image_access_checking.remove(&id);
-    // A runtime rejection or reconnect during this probe takes precedence over its late answer.
     if service.image_access.get(&id) != prior_access.as_ref() {
         return Ok(());
     }
@@ -905,7 +903,6 @@ pub(super) async fn settings_view(
     })
 }
 
-#[tauri::command]
 pub async fn get_ai_settings(
     state: SettingsState<'_>,
     chatgpt: State<'_, ChatgptState>,
@@ -932,7 +929,6 @@ pub async fn get_ai_settings(
         .await
 }
 
-#[tauri::command]
 pub async fn set_ai_provider(
     state: SettingsState<'_>,
     chatgpt: State<'_, ChatgptState>,
@@ -947,7 +943,6 @@ pub async fn set_ai_provider(
         .await
 }
 
-#[tauri::command]
 pub async fn save_ai_settings(
     state: SettingsState<'_>,
     chatgpt: State<'_, ChatgptState>,
@@ -956,6 +951,7 @@ pub async fn save_ai_settings(
 ) -> Result<AiSettingsView, crate::native_error::NativeFailure> {
     crate::native_error::NativeErrorKind::AiSettings
         .run_async(async {
+            let mut settings = settings;
             if connection_only.unwrap_or(false) {
                 {
                     let mut service = state.locked();
@@ -1000,9 +996,11 @@ pub async fn save_ai_settings(
             };
             if authentication == AuthenticationMethod::ApiKey {
                 let key = credential_key(&state, provider, &settings).await?;
-                api_model_for_key(&state, provider, &settings, &key, &CancellationToken::new())
-                    .await
-                    .map_err(message)?;
+                let (_, normalized) =
+                    api_model_for_key(&state, provider, &settings, &key, &CancellationToken::new())
+                        .await
+                        .map_err(message)?;
+                settings = normalized;
             }
             {
                 let mut service = state.locked();
@@ -1033,7 +1031,19 @@ pub async fn save_ai_settings(
         .await
 }
 
-#[tauri::command]
+fn key_credentials(
+    state: &SettingsState<'_>,
+    image: Option<bool>,
+) -> (Arc<CredentialManager>, ProviderId) {
+    let service = state.locked();
+    let credentials = if image.unwrap_or(false) {
+        service.image_credentials.clone()
+    } else {
+        service.credentials.clone()
+    };
+    (credentials, service.provider)
+}
+
 pub async fn set_ai_key(
     state: SettingsState<'_>,
     chatgpt: State<'_, ChatgptState>,
@@ -1043,14 +1053,7 @@ pub async fn set_ai_key(
 ) -> Result<AiSettingsView, crate::native_error::NativeFailure> {
     crate::native_error::NativeErrorKind::AiSettings
         .run_async(async {
-            let (credentials, provider) = {
-                let service = state.locked();
-                if image.unwrap_or(false) {
-                    (service.image_credentials.clone(), service.provider)
-                } else {
-                    (service.credentials.clone(), service.provider)
-                }
-            };
+            let (credentials, provider) = key_credentials(&state, image);
             tauri::async_runtime::spawn_blocking(move || credentials.set_key(key, storage))
                 .await
                 .map_err(message)?
@@ -1067,7 +1070,6 @@ pub async fn set_ai_key(
         .await
 }
 
-#[tauri::command]
 pub async fn remove_ai_key(
     state: SettingsState<'_>,
     chatgpt: State<'_, ChatgptState>,
@@ -1075,14 +1077,7 @@ pub async fn remove_ai_key(
 ) -> Result<AiSettingsView, crate::native_error::NativeFailure> {
     crate::native_error::NativeErrorKind::AiSettings
         .run_async(async {
-            let (credentials, provider) = {
-                let service = state.locked();
-                if image.unwrap_or(false) {
-                    (service.image_credentials.clone(), service.provider)
-                } else {
-                    (service.credentials.clone(), service.provider)
-                }
-            };
+            let (credentials, provider) = key_credentials(&state, image);
             tauri::async_runtime::spawn_blocking(move || credentials.remove_key())
                 .await
                 .map_err(message)?
@@ -1096,14 +1091,13 @@ pub async fn remove_ai_key(
         .await
 }
 
-#[derive(ts_rs::TS, Serialize)]
+#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AccessResult {
     provider_error: Option<ProviderError>,
     message: String,
 }
 
-#[tauri::command]
 pub async fn test_ai_access(
     state: SettingsState<'_>,
     chatgpt: State<'_, ChatgptState>,
@@ -1252,7 +1246,6 @@ mod api_model_cache_tests {
         service
             .api_models
             .insert((ProviderId::Local, identity), Ok(Vec::new()));
-        // Anonymous mode must not consult the credential store, even when no key exists.
         assert!(
             provider_key(
                 ProviderId::Local,

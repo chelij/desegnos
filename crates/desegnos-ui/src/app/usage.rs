@@ -1,5 +1,3 @@
-//! Local usage log: which commands ran and how they ended, never what was typed.
-//! Events are batched to the native `record_usage` command, mirroring the previous frontend.
 use super::*;
 
 const MAX_BATCH: usize = 200;
@@ -8,7 +6,6 @@ const FLUSH_INTERVAL: Duration = Duration::from_secs(5);
 const MAX_NAME: usize = 80;
 const MAX_DETAIL: usize = 200;
 
-/// Reads and polling say nothing about what the user did, unless they fail.
 pub(super) fn quiet(command: &str) -> bool {
     command.starts_with("get_")
         || command.starts_with("list_")
@@ -84,7 +81,6 @@ impl Usage {
         });
     }
 
-    /// Record one finished host command. `elapsed` is its round trip in milliseconds.
     pub(super) fn command(
         &mut self,
         command: &str,
@@ -94,7 +90,6 @@ impl Usage {
         error: Option<&str>,
         now: u64,
     ) {
-        // The usage upload is transport, not an editor action.
         if command == "record_usage" || (ok && quiet(command)) {
             return;
         }
@@ -102,6 +97,7 @@ impl Usage {
             args.get("command")
                 .and_then(|value| value["type"].as_str())
                 .and_then(|kind| clean(kind, MAX_DETAIL))
+                .or_else(|| (command == "rename_project").then(|| "rename_project".to_owned()))
         } else {
             error.and_then(|error| message(error, MAX_DETAIL))
         };
@@ -145,7 +141,6 @@ pub(super) fn now_ms() -> u64 {
 }
 
 impl AppView {
-    /// Send the queued events through the normal host call. Failures only reach the log.
     pub(super) fn flush_usage(&mut self, cx: &mut Context<Self>) {
         if self.pending.iter().any(|pending| pending.command == "record_usage") {
             return;

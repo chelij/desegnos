@@ -1,4 +1,3 @@
-//! Token rotation and recovery of accepted credentials.
 use super::*;
 
 impl ChatgptManager {
@@ -96,19 +95,8 @@ impl ChatgptManager {
                 &tokens.nonce,
                 tokens.storage,
             );
-            if next.storage == CredentialStorage::System {
-                if let Err(error) = self.save_system(&next).await {
-                    let mut state = self.inner.state.lock().await;
-                    state.pending_rotations.insert(
-                        account_id,
-                        PendingRotation {
-                            id: rotation_id,
-                            tokens: next,
-                        },
-                    );
-                    state.storage_error = Some(ROTATION_STORAGE_MESSAGE.into());
-                    return Err(error);
-                }
+            let saved = if next.storage == CredentialStorage::System {
+                self.save_system(&next).await
             } else {
                 self.inner
                     .state
@@ -116,8 +104,12 @@ impl ChatgptManager {
                     .await
                     .sessions
                     .insert(account_id, next.clone());
-            }
-            if let Err(error) = self.set_refresh_pending(&metadata, account_id, None) {
+                Ok(())
+            };
+            if let Err(error) = saved.and_then(|()| {
+                self.set_refresh_pending(&metadata, account_id, None)
+                    .map(|_| ())
+            }) {
                 let mut state = self.inner.state.lock().await;
                 state.pending_rotations.insert(
                     account_id,

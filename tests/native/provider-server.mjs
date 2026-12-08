@@ -16,7 +16,6 @@ function jsonBlocks(markdown) {
 
 function sourceFor(record, endpoint, options) {
   if (options.editorAudit) return {
-    // Request boxes authorize area markup, not page-wide scripts or styles.
     html: '<main style="padding:20px;background:#162329;color:#f4f0e8;font:16px system-ui"><h1 style="font-size:22px;margin:0 0 12px">Generated native preview</h1><p id="fixture-status">Local website preview</p><button id="fixture-action" type="button">Try generated interaction</button><a id="fixture-retained" href="#retained">Open retained preview</a></main>',
     css: '',
     javascript: '',
@@ -77,7 +76,6 @@ function candidateFor(record, endpoint, options) {
     summary: 'Native fixture candidate with complete source and explicit review choices',
     regions: requests.map(value => ({ regionId: value.regionId, status: conflict ? 'conflict' : 'implemented', explanation: conflict ? 'The requested remote service is unavailable in this dependency gate.' : 'Implemented with native HTML, CSS and browser DOM behavior.' })),
     pages: conflict ? [] : pageIds.map(pageId => {
-      // Element fixes return replacements for selected elements only; this fixture keeps them as they are.
       if ((record.markdown.includes("\n## Selected elements\n"))) return { pageId, elements: [], ...(/^Requirements format: 1[234]$/m.test(record.markdown) ? { css: "" } : {}) };
       let content = sourceFor(record, endpoint, options);
       const areas = requests.filter(value => value.pageId === pageId);
@@ -96,7 +94,6 @@ function candidateFor(record, endpoint, options) {
         return {pageId,content};
       }
       if (format >= 8) {
-        // placeAttachments: put each attached picture in its request, as the AI is asked to.
         const pictures = area => options.placeAttachments ? (area.attachments ?? []).filter(item => item.kind === 'image').map(item => `<img data-desegnos-attachment="${item.id}" src="#" width="320" height="200" alt="Attached picture">`).join('') : '';
         content.html = content.html.replace('<main', `<main data-desegnos-region="${areas[0].regionId}"`).replace('</main>', `${pictures(areas[0])}</main>`);
         content.html += areas.slice(1).map(area => `<section data-desegnos-region="${area.regionId}"><p>Requested supporting content</p>${pictures(area)}</section>`).join('');
@@ -205,7 +202,6 @@ function readRequest(bytes, ordinal, mode, authentication) {
     assert.ok(body.text.format.schema.properties.findings?.items?.additionalProperties === false);
     assert.ok(body.text.format.schema.required.includes('logoAssetIds'));
   } else {
-    // Format 13 adds a labelled low-detail preview per attached picture.
     const previews = content.filter(value => value.type === 'input_image');
     assert.ok(previews.every(value => value.detail === 'low' && value.image_url.startsWith('data:image/jpeg;base64,')));
     assert.equal(content.filter(value => value.type === 'input_text').length, 1 + previews.length);
@@ -305,7 +301,6 @@ export async function startProviderServer() {
         const id = source.outline.map(line => line.split(' ')[0]).find(id => !selectedIds.has(id));
         assert.ok(id); record.candidate.pages = []; record.candidate.needs = [id];
       }
-      // Tour fixture: retain a real previewable result that cannot replace a scoped area.
       if (selected.options.tourDraft && record.purpose === 'generation') {
         record.candidate.regions[0].status = 'conflict';
         record.candidate.regions[0].explanation = 'Which booking service should the contact form use?';

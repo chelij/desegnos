@@ -5,6 +5,8 @@ mod estimate;
 mod identity;
 mod image_access;
 mod image_generation;
+pub mod inline_agent;
+pub mod licensed_images;
 mod model_discovery;
 mod net;
 mod providers;
@@ -17,6 +19,7 @@ mod settings;
 mod sse;
 mod transport;
 mod website;
+pub mod web_reference;
 
 #[cfg(any(test, feature = "test-support"))]
 pub use chatgpt::ChatgptTestVault;
@@ -38,9 +41,10 @@ pub use identity::{
 
 pub use image_access::{ImageAccess, ImageAvailability, image_access_now, use_image_key};
 pub use providers::{
-    DEFAULT_LOCAL_ENDPOINT, GenerationRequest, IdentityRequest, ProviderClient, ProviderDescriptor,
-    ProviderId, custom_endpoint, estimate_identity_for_provider, local_endpoint, models_error,
-    models_need_key, provider_catalogue,
+    DEFAULT_LOCAL_ENDPOINT, GenerationPlan, GenerationQuestion, GenerationRequest,
+    IdentityRequest, ProviderClient, ProviderDescriptor, ProviderId, SearchPlanRequest,
+    custom_endpoint, estimate_identity_for_provider, local_endpoint,
+    models_error, models_need_key, provider_catalogue,
 };
 
 pub use settings::{

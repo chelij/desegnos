@@ -19,8 +19,6 @@ use serde_json::Value;
 use std::time::Duration;
 use tokio::{sync::watch, time::Instant};
 
-// A long, high-effort generation can stream for well over five minutes. Give up only when
-// the provider goes silent for IDLE, or after DEADLINE overall.
 
 #[derive(Clone)]
 pub struct CancellationToken(watch::Sender<bool>);
@@ -41,7 +39,6 @@ impl CancellationToken {
     pub fn is_cancelled(&self) -> bool {
         *self.0.borrow()
     }
-    /// Drop in-flight preparation or I/O as soon as cancellation is requested.
     pub async fn run_until_cancelled<T>(
         &self,
         future: impl std::future::Future<Output = T>,
@@ -74,13 +71,38 @@ pub struct ProviderProgress {
     pub response_id: Option<String>,
     pub web_search_calls: usize,
     pub citations: usize,
-    /// Model text that arrived since the previous progress event. It stays in the process
-    /// (never serialised) so a caller can show live progress and keep a cut-off reply.
     #[serde(skip)]
     pub text_delta: String,
 }
+impl ProviderProgress {
+    pub(crate) fn new(received_bytes: usize) -> Self {
+        Self {
+            retry: None,
+            received_bytes,
+            response_id: None,
+            web_search_calls: 0,
+            citations: 0,
+            text_delta: String::new(),
+        }
+    }
+    pub(crate) fn stream(
+        received_bytes: usize,
+        response_id: Option<String>,
+        web_search_calls: usize,
+        citations: usize,
+        text_delta: String,
+    ) -> Self {
+        Self {
+            response_id,
+            web_search_calls,
+            citations,
+            text_delta,
+            ..Self::new(received_bytes)
+        }
+    }
+}
 
-#[derive(ts_rs::TS, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderRetry {
     pub attempt: u8,
@@ -130,16 +152,6 @@ pub(crate) struct Timeouts {
     pub deadline: Duration,
     pub idle: Duration,
     pub retry_backoff: [Duration; 2],
-}
-
-struct PreparedRequest<'a> {
-    authentication: AuthenticationMethod,
-    job_id: uuid::Uuid,
-    requirements_sha256: &'a str,
-    settings: &'a ProviderSettings,
-    key: &'a ApiKey,
-    cancellation: &'a CancellationToken,
-    body: Vec<u8>,
 }
 
 impl OpenAiClient {
@@ -203,7 +215,6 @@ impl OpenAiClient {
         Ok(client)
     }
 
-    // Test timeouts must stay well above the loopback `retry_backoff` of 20/80 ms.
     #[cfg(test)]
     pub(crate) fn with_test_deadline(mut self, deadline: Duration) -> Self {
         self.timeouts.deadline = deadline;
@@ -232,7 +243,6 @@ impl OpenAiClient {
             .body(body))
     }
 
-    /// Shared wire contract for Responses generation and capability probes.
     pub(crate) fn responses_request(
         &self,
         key: &ApiKey,
@@ -247,7 +257,6 @@ impl OpenAiClient {
             .body(body))
     }
 
-    /// Send one frozen generation request and stream its reply.
     pub async fn generate(
         &self,
         request: crate::GenerationRequest<'_>,
@@ -264,16 +273,14 @@ impl OpenAiClient {
         } = request;
         async {
             let body = prepare_body(authentication, snapshot, mode, schema, settings)?;
-            self.submit_for_auth(
-                PreparedRequest {
-                    authentication,
-                    job_id: snapshot.job_id,
-                    requirements_sha256: &snapshot.sha256,
-                    settings,
-                    key,
-                    cancellation,
-                    body,
-                },
+            self.submit_body(
+                authentication,
+                snapshot.job_id,
+                &snapshot.sha256,
+                settings,
+                key,
+                cancellation,
+                body,
                 progress,
             )
             .await
@@ -282,10 +289,6 @@ impl OpenAiClient {
         .map_err(|error| error.with_authentication(authentication))
     }
 
-    /// Analyze reusable identity from a frozen source packet without generating website code.
-    ///
-    /// The caller validates the identity-specific candidate after the shared transport verifies
-    /// the completed stream and its exact job ID and requirements digest.
     pub async fn analyze_identity(
         &self,
         request: crate::IdentityRequest<'_>,
@@ -302,16 +305,14 @@ impl OpenAiClient {
         } = request;
         let result = async {
             let body = prepare_identity_body(authentication, snapshot, schema, settings, images)?;
-            self.submit_for_auth(
-                PreparedRequest {
-                    authentication,
-                    job_id: snapshot.job_id,
-                    requirements_sha256: &snapshot.sha256,
-                    settings,
-                    key,
-                    cancellation,
-                    body,
-                },
+            self.submit_body(
+                authentication,
+                snapshot.job_id,
+                &snapshot.sha256,
+                settings,
+                key,
+                cancellation,
+                body,
                 progress,
             )
             .await
@@ -320,33 +321,23 @@ impl OpenAiClient {
         result.map_err(|error| error.with_authentication(authentication))
     }
 
-    async fn submit_for_auth(
+    async fn submit_body(
         &self,
-        request: PreparedRequest<'_>,
+        authentication: AuthenticationMethod,
+        job_id: uuid::Uuid,
+        requirements_sha256: &str,
+        settings: &ProviderSettings,
+        key: &ApiKey,
+        cancellation: &CancellationToken,
+        body: Vec<u8>,
         progress: impl Fn(ProviderProgress) + Send + Sync,
     ) -> Result<ProviderResponse> {
-        let PreparedRequest {
-            authentication,
-            job_id,
-            requirements_sha256,
-            settings,
-            key,
-            cancellation,
-            body,
-        } = request;
         if cancellation.is_cancelled() {
             return Err(ProviderError::before(ErrorKind::Cancelled));
         }
         let deadline = Instant::now() + self.timeouts.deadline;
         let request = self.responses_request(key, body)?;
-        progress(ProviderProgress {
-            retry: None,
-            received_bytes: 0,
-            response_id: None,
-            web_search_calls: 0,
-            citations: 0,
-            text_delta: String::new(),
-        });
+        progress(ProviderProgress::new(0));
         if cancellation.is_cancelled() {
             return Err(ProviderError::before(ErrorKind::Cancelled));
         }
@@ -402,16 +393,7 @@ impl OpenAiClient {
                     .map_err(|failure| stream.error(failure.kind(), SubmissionOutcome::Unknown))?;
             let Some(bytes) = bytes else {
                 if !streaming {
-                    return Err(non_stream_error(
-                        &mut response,
-                        authentication,
-                        key,
-                        cancellation,
-                        deadline,
-                        prefix,
-                        &progress,
-                    )
-                    .await);
+                    break;
                 }
                 return Err(stream.error(ErrorKind::Truncated, SubmissionOutcome::Unknown));
             };
@@ -431,27 +413,9 @@ impl OpenAiClient {
                         streaming = true;
                         stream.body_kind = ResponseBodyKind::EventStream;
                     }
-                    Some(false) => {
-                        return Err(non_stream_error(
-                            &mut response,
-                            authentication,
-                            key,
-                            cancellation,
-                            deadline,
-                            prefix,
-                            &progress,
-                        )
-                        .await);
-                    }
+                    Some(false) => break,
                     None => {
-                        progress(ProviderProgress {
-                            retry: None,
-                            received_bytes: received,
-                            response_id: None,
-                            web_search_calls: 0,
-                            citations: 0,
-                            text_delta: String::new(),
-                        });
+                        progress(ProviderProgress::new(received));
                         continue;
                     }
                 }
@@ -473,26 +437,34 @@ impl OpenAiClient {
                     if Instant::now() >= deadline {
                         return Err(stream.error(ErrorKind::Deadline, SubmissionOutcome::Received));
                     }
-                    progress(ProviderProgress {
-                        retry: None,
-                        received_bytes: received,
-                        response_id: stream.response_id.clone(),
-                        web_search_calls: stream.web_search_calls(),
-                        citations: stream.citations(),
-                        text_delta: stream.take_text_delta(),
-                    });
+                    progress(ProviderProgress::stream(
+                        received,
+                        stream.response_id.clone(),
+                        stream.web_search_calls(),
+                        stream.citations(),
+                        stream.take_text_delta(),
+                    ));
                     return Ok(complete);
                 }
             }
-            progress(ProviderProgress {
-                retry: None,
-                received_bytes: received,
-                response_id: stream.response_id.clone(),
-                web_search_calls: stream.web_search_calls(),
-                citations: stream.citations(),
-                text_delta: stream.take_text_delta(),
-            });
+            progress(ProviderProgress::stream(
+                received,
+                stream.response_id.clone(),
+                stream.web_search_calls(),
+                stream.citations(),
+                stream.take_text_delta(),
+            ));
         }
+        Err(non_stream_error(
+            &mut response,
+            authentication,
+            key,
+            cancellation,
+            deadline,
+            prefix,
+            &progress,
+        )
+        .await)
     }
 
     pub async fn test_model_access(
@@ -552,14 +524,7 @@ async fn non_stream_error(
     let mut received = body.len();
     let mut truncated = body.len() > ERROR_BODY_LIMIT;
     body.truncate(ERROR_BODY_LIMIT);
-    progress(ProviderProgress {
-        retry: None,
-        received_bytes: received,
-        response_id: None,
-        web_search_calls: 0,
-        citations: 0,
-        text_delta: String::new(),
-    });
+    progress(ProviderProgress::new(received));
     while !truncated {
         let chunk = tokio::select! {
             biased;
@@ -591,14 +556,7 @@ async fn non_stream_error(
             }
         };
         received = received.saturating_add(chunk.len());
-        progress(ProviderProgress {
-            retry: None,
-            received_bytes: received,
-            response_id: None,
-            web_search_calls: 0,
-            citations: 0,
-            text_delta: String::new(),
-        });
+        progress(ProviderProgress::new(received));
         let retained = chunk.len().min(ERROR_BODY_LIMIT - body.len());
         body.extend_from_slice(&chunk[..retained]);
         truncated = retained < chunk.len();
@@ -635,12 +593,7 @@ async fn non_stream_error(
         .with_response_format(key, content_type.as_deref(), body_kind, received, message)
         .with_diagnostic_reply(&String::from_utf8_lossy(&body), key);
     if truncated {
-        let format = error
-            .response_format
-            .as_mut()
-            .expect("response format added");
-        format.body_truncated = true;
-        format.limit_bytes = Some(ERROR_BODY_LIMIT);
+        error = error.mark_truncated(ERROR_BODY_LIMIT);
     }
     error
 }

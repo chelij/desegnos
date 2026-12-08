@@ -38,6 +38,9 @@ generation::retry_generation
 generation::cancel_generation
 generation::discard_generation
 generation::apply_generation
+inline_edit::start_inline_edit
+inline_edit::get_inline_edit
+inline_edit::cancel_inline_edit
 identity::prepare_identity_selection
 identity::analyze_identity
 identity::get_identity_analysis
@@ -46,6 +49,7 @@ project_location::get_project_location
 project_location::get_app_settings
 project_location::set_show_start_page
 project_location::set_editor_theme
+project_location::set_editor_ui_scale
 project_location::set_editor_layout
 project_location::set_recent_commands
 project_location::set_paste_mode
@@ -57,6 +61,12 @@ recent::set_recent_project_pin
 updates::check_for_updates
 updates::install_update
 usage::record_usage
+web_reference::get_web_search_settings
+web_reference::set_web_search_settings
+web_reference::remove_web_search_key
+web_reference::search_web_reference
+web_reference::cancel_web_reference_search
+web_reference::inspect_website_reference
 website_import::prepare_website_import_url
 website_import::pick_website_import_source
 website_import::cancel_website_import
@@ -71,9 +81,13 @@ workspace::open_recent_project
 workspace::new_untitled_project
 workspace::save_untitled_project
 workspace::pick_project_save_path
+workspace::rename_project
 workspace::edit_project
+workspace::edit_project_delta
 workspace::undo_project
 workspace::redo_project
+workspace::undo_project_delta
+workspace::redo_project_delta
 workspace::end_history_step
 workspace::open_project
 workspace::save_project_checked

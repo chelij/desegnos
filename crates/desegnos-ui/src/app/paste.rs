@@ -1,8 +1,6 @@
 use super::*;
 use desegnos_core::{PendingRequest, ReferenceItem, ReferenceKind, RequestShape, RequestTarget};
 
-/// How plain Ctrl/Cmd+V pastes. Unset means Unlinked; the explicit choice shortcut
-/// (Ctrl/Cmd+Shift+V) always asks, as the React app's `desegnos.paste-mode` does.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum PasteMode {
     Linked,
@@ -26,8 +24,6 @@ fn parse_paste_mode(value: &Value) -> Option<PasteMode> {
     }
 }
 
-/// Each copied layer's boundary origin, as React's `boundaryOrigin` records it, so a paste
-/// can localise the copy against the boundary it came from.
 pub(super) fn clipboard_origins(data: &Value) -> Vec<Option<(f64, f64)>> {
     data.get("origins")
         .and_then(Value::as_array)
@@ -43,7 +39,6 @@ pub(super) fn clipboard_origins(data: &Value) -> Vec<Option<(f64, f64)>> {
         .unwrap_or_default()
 }
 
-/// `encodeURIComponent`, which React uses to write the payload into the HTML attribute.
 fn encode_uri_component(text: &str) -> String {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut encoded = String::with_capacity(text.len());
@@ -76,8 +71,6 @@ fn decode_uri_component(text: &str) -> Option<String> {
     String::from_utf8(decoded).ok()
 }
 
-/// React's `clipboardHtml`: the canvas payload rides in `data-desegnos-clipboard`, URI
-/// encoded, beside the escaped plain text.
 pub(super) fn clipboard_html(value: &Value, text: &str) -> String {
     let escaped = text
         .replace('&', "&amp;")
@@ -89,8 +82,6 @@ pub(super) fn clipboard_html(value: &Value, text: &str) -> String {
     )
 }
 
-/// React's `readCanvasClipboard`: the payload in a copied window's HTML, under the same size,
-/// shape and rectangle checks.
 pub(super) fn read_canvas_clipboard(html: &str) -> Option<Value> {
     const ATTRIBUTE: &str = "data-desegnos-clipboard=\"";
     fn rect(item: &Value) -> bool {
@@ -142,14 +133,12 @@ pub(super) fn read_canvas_clipboard(html: &str) -> Option<Value> {
     Some(value)
 }
 
-/// The native canvas fields the rest of the app pastes from, rebuilt from React's portable
-/// layers: each copy's `world` rectangle is its canvas place, as the native copy records it.
-pub(super) fn canvas_data(value: &Value) -> Option<Value> {
-    let layers = value["layers"].as_array()?;
+pub(super) fn canvas_data(mut value: Value) -> Option<Value> {
+    let layers = value.get_mut("layers")?.as_array_mut()?;
     let mut elements = Vec::with_capacity(layers.len());
     let mut origins = Vec::with_capacity(layers.len());
     for layer in layers {
-        let mut element = serde_json::from_value::<Element>(layer["element"].clone()).ok()?;
+        let mut element = serde_json::from_value::<Element>(layer.get_mut("element")?.take()).ok()?;
         element.overrides.clear();
         element.link = None;
         element.rect.x = layer["world"]["x"].as_f64()?;
@@ -169,44 +158,34 @@ pub(super) fn canvas_data(value: &Value) -> Option<Value> {
         .iter()
         .map(|element| json!(element.id))
         .collect::<Vec<_>>();
-    Some(json!({
+    let mut data = json!({
         "format": "desegnos-native-canvas",
         "version": 1,
         "elements": elements,
         "origins": origins,
         "sources": sources,
-        "reference": value["reference"],
-        "requests": value["requests"],
-        "pictures": value["pictures"],
-        "projectId": value["projectId"],
-    }))
+    });
+    for key in ["reference", "requests", "pictures", "projectId"] {
+        data[key] = value.get_mut(key).map(Value::take).unwrap_or_default();
+    }
+    Some(data)
 }
 
-/// The inline paste choice Ctrl+Shift+V opens at the pointer.
 pub(super) struct PasteChoice {
-    /// Where the row sits, in window pixels.
     pub(super) at: Point<Pixels>,
     pub(super) linked: bool,
-    /// Whether confirming also makes this mode the plain-paste default.
     pub(super) use_default: bool,
 }
 
-/// Where a paste lands, as React's `PasteTarget` records it: the boundary, plus the box
-/// inside it that holds the copies.
 #[derive(Clone, Copy)]
 pub(super) struct PasteTarget {
     pub(super) page: Uuid,
     pub(super) size: Uuid,
-    /// The selected box the copies go into; `None` puts them straight on the boundary.
     pub(super) parent: Option<Uuid>,
-    /// Top-left of that box inside its boundary, which its children's rects are relative
-    /// to; React's `parentOrigin`, so the boundary's own offset never counts twice.
     pub(super) origin: (f64, f64),
 }
 
 impl AppView {
-    /// The host settings keep the plain-paste choice, as the React app keeps it in its
-    /// `desegnos.paste-mode` preference; no saved value means Unlinked.
     pub(super) fn load_paste_default(&mut self, value: &Value) {
         self.paste_default = value.get("pasteMode").and_then(parse_paste_mode);
     }
@@ -218,13 +197,10 @@ impl AppView {
         self.invoke("set_paste_mode", json!({"value":value}), cx);
     }
 
-    /// Plain Ctrl/Cmd+V only links while the saved choice says so.
     pub(super) fn pastes_linked_by_default(&self) -> bool {
         self.paste_default == Some(PasteMode::Linked)
     }
 
-    /// The copied layers still exist in this project, as React's `live` check decides
-    /// whether a plain paste links.
     pub(super) fn clipboard_is_live(&self, data: &Value) -> bool {
         data["projectId"] == json!(self.session.project().id)
             && data["sources"].as_array().is_some_and(|sources| {
@@ -244,8 +220,6 @@ impl AppView {
         cx.notify();
     }
 
-    /// Enter and the primary button paste with the chosen mode, and keep that mode as the
-    /// plain-paste default when the checkbox asked for it.
     pub(super) fn confirm_paste_choice(&mut self, window: &Window, cx: &mut Context<Self>) {
         let Some(choice) = self.paste_choice.take() else {
             return;
@@ -270,7 +244,6 @@ impl AppView {
         cx.notify();
     }
 
-    /// `.canvas-choice.paste-choice`: the small row at the paste point.
     pub(super) fn render_paste_choice(&self, window: &Window, cx: &Context<Self>) -> AnyElement {
         let Some(choice) = self.paste_choice.as_ref() else {
             return div().into_any_element();
@@ -279,6 +252,19 @@ impl AppView {
         let left = f32::from(choice.at.x)
             .clamp(8., (f32::from(window.viewport_size().width) - 300.).max(8.));
         let top = f32::from(choice.at.y).max(8.);
+        let button = |id: &'static str| {
+            div()
+                .id(id)
+                .flex()
+                .flex_col()
+                .gap(px(1.))
+                .min_h(px(26.))
+                .py(px(3.))
+                .px(px(crate::theme::SPACE_2))
+                .rounded(px(crate::theme::RADIUS_SM))
+                .text_size(px(crate::theme::TEXT_SM))
+                .cursor_pointer()
+        };
         let mut row = div()
             .id("paste-choice")
             .absolute()
@@ -298,6 +284,7 @@ impl AppView {
             .text_color(t.text)
             .shadow(t.shadow_2())
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
             .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 div()
@@ -310,33 +297,23 @@ impl AppView {
         for (linked, label) in [(true, "Linked"), (false, "Unlinked")] {
             let active = choice.linked == linked;
             row = row.child(
-                div()
-                    .id(if linked {
-                        "paste-choice-linked"
-                    } else {
-                        "paste-choice-unlinked"
-                    })
-                    .flex()
-                    .flex_col()
-                    .gap(px(1.))
-                    .min_h(px(26.))
-                    .py(px(3.))
-                    .px(px(crate::theme::SPACE_2))
-                    .rounded(px(crate::theme::RADIUS_SM))
-                    .border(px(if active { 2. } else { 1. }))
-                    .border_color(if active { t.accent } else { t.border_soft })
-                    .bg(t.surface)
-                    .text_size(px(crate::theme::TEXT_SM))
-                    .text_color(t.text)
-                    .cursor_pointer()
-                    .hover(move |d| d.bg(t.surface_muted))
-                    .on_click(cx.listener(move |s, _, _, cx| {
-                        if let Some(choice) = &mut s.paste_choice {
-                            choice.linked = linked;
-                        }
-                        cx.notify();
-                    }))
-                    .child(label),
+                button(if linked {
+                    "paste-choice-linked"
+                } else {
+                    "paste-choice-unlinked"
+                })
+                .border(px(if active { 2. } else { 1. }))
+                .border_color(if active { t.accent } else { t.border_soft })
+                .bg(t.surface)
+                .text_color(t.text)
+                .hover(move |d| d.bg(t.surface_muted))
+                .on_click(cx.listener(move |s, _, _, cx| {
+                    if let Some(choice) = &mut s.paste_choice {
+                        choice.linked = linked;
+                    }
+                    cx.notify();
+                }))
+                .child(label),
             );
         }
         row.child(
@@ -359,21 +336,11 @@ impl AppView {
                 .child("Use as default"),
         )
         .child(
-            div()
-                .id("paste-choice-confirm")
-                .flex()
-                .flex_col()
-                .gap(px(1.))
-                .min_h(px(26.))
-                .py(px(3.))
-                .px(px(crate::theme::SPACE_2))
-                .rounded(px(crate::theme::RADIUS_SM))
+            button("paste-choice-confirm")
                 .border_1()
                 .border_color(t.accent_strong)
                 .bg(t.accent_strong)
-                .text_size(px(crate::theme::TEXT_SM))
                 .text_color(t.accent_on)
-                .cursor_pointer()
                 .on_click(cx.listener(|s, _, w, cx| s.confirm_paste_choice(w, cx)))
                 .child("Paste"),
         )
@@ -382,16 +349,11 @@ impl AppView {
 }
 
 impl AppView {
-    /// Each paste after a copy steps the copies another 16 canvas pixels, as React's
-    /// `pasteCount` does; copying starts the run again.
     pub(super) fn paste_offset(&mut self) -> f64 {
         self.paste_count += 1;
         16. * self.paste_count as f64
     }
 
-    /// React's `pasteTarget`: a selected box holds the copies, else the selected layer's
-    /// boundary, else the boundary in focus, else the boundary under the pointer, else the
-    /// project's first boundary.
     pub(super) fn paste_target(&self, window: &Window) -> Option<PasteTarget> {
         let project = self.session.project();
         let has = |page: Uuid, size: Uuid| {
@@ -400,22 +362,17 @@ impl AppView {
                 .ok()
                 .is_some_and(|page| page.size(size).is_some())
         };
-        // React takes the first selected layer, which select-all lists in model order.
         let selected = self.hits.iter().find(|hit| {
             self.selected == Some((hit.page, hit.element.id, hit.size))
                 || self
                     .additional
                     .contains(&(hit.page, hit.element.id, hit.size))
         });
-        // A selected box takes the copies. A layer resolved from a linked definition keeps
-        // the definition's parent and order, so it pastes beside it instead.
         if let Some(hit) = selected
             && hit.element.kind == ElementKind::Box
             && desegnos_core::link_location(project, hit.element.id)
                 .is_none_or(|location| location.path.is_empty())
         {
-            // The copy's rect is local to the box, so the box's place inside the boundary is
-            // what it is measured against, as React's `parentOrigin` is.
             let (x, y) = project
                 .page(hit.page)
                 .ok()
@@ -465,10 +422,6 @@ impl AppView {
             })
     }
 
-    /// Where a duplicate lands: the boundary and the parent its original sits in, as
-    /// React's `duplicateElements` groups its copies, so the copy steps beside its source
-    /// instead of falling to the top of the page. The recorded boundary origin picks the
-    /// size the copy was taken from when a layer sits in several.
     fn duplicate_target(&self, source: Uuid, origin: Option<(f64, f64)>) -> Option<PasteTarget> {
         let project = self.session.project();
         let matches = self.hits.iter().filter(|hit| hit.element.id == source);
@@ -485,13 +438,10 @@ impl AppView {
             })
             .or_else(|| matches.into_iter().next())?;
         let size = project.page(hit.page).ok()?.size(hit.size)?;
-        // A layer inside a linked element is copied beside its copy, not into the shared box.
         let parent = hit.parent.filter(|parent| {
             desegnos_core::link_location(project, *parent)
                 .is_none_or(|location| location.path.is_empty())
         });
-        // The copy's rect is local to its parent, so the parent's place inside the boundary
-        // is what it is measured against, as React's `parentOrigin` is.
         let origin = parent
             .and_then(|parent| {
                 self.hits.iter().find(|parent_hit| {
@@ -513,21 +463,29 @@ impl AppView {
 
     pub(super) fn paste_canvas_data(
         &mut self,
-        data: Value,
+        mut data: Value,
         duplicate: bool,
         target: Option<PasteTarget>,
         cx: &mut Context<Self>,
     ) {
         let parsed = (|| -> Result<_, serde_json::Error> {
             Ok((
-                serde_json::from_value::<Vec<Element>>(data["elements"].clone())?,
+                serde_json::from_value::<Vec<Element>>(
+                    data.get_mut("elements").map(Value::take).unwrap_or_default(),
+                )?,
                 serde_json::from_value::<Vec<ReferenceItem>>(
-                    data.get("reference").cloned().unwrap_or(json!([])),
+                    data.get_mut("reference")
+                        .map(Value::take)
+                        .unwrap_or_else(|| json!([])),
                 )?,
                 serde_json::from_value::<Vec<PendingRequest>>(
-                    data.get("requests").cloned().unwrap_or(json!([])),
+                    data.get_mut("requests")
+                        .map(Value::take)
+                        .unwrap_or_else(|| json!([])),
                 )?,
-                serde_json::from_value::<BTreeMap<Uuid, String>>(data["pictures"].clone())?,
+                serde_json::from_value::<BTreeMap<Uuid, String>>(
+                    data.get_mut("pictures").map(Value::take).unwrap_or_default(),
+                )?,
             ))
         })();
         let (mut elements, mut reference, mut requests, pictures) = match parsed {
@@ -546,8 +504,6 @@ impl AppView {
         let boundary = target
             .and_then(|t| self.session.project().page(t.page).ok()?.size(t.size))
             .cloned();
-        // A paste lands in the selected box, as React's `pasteTarget` decides. A duplicate
-        // instead keeps each copy in the parent and boundary its original sits in.
         let fallback = target.map(|t| {
             let parent = if duplicate { None } else { t.parent };
             PasteTarget {
@@ -557,8 +513,6 @@ impl AppView {
                 origin: if parent.is_some() { t.origin } else { (0., 0.) },
             }
         });
-        // Copies land 16px right and down from their originals, another 16px per paste;
-        // a duplicate is one step. References and requests always take one step.
         let step = if duplicate || elements.is_empty() {
             16.
         } else {
@@ -567,7 +521,7 @@ impl AppView {
         let extras = 16.;
         let cross_project = data["projectId"] != json!(self.session.project().id);
         let origins = clipboard_origins(&data);
-        let sources = data["sources"].as_array().cloned().unwrap_or_default();
+        let sources = data["sources"].as_array().map(Vec::as_slice).unwrap_or_default();
         let mut ids = BTreeMap::new();
         fn renew(element: &mut Element, ids: &mut BTreeMap<Uuid, Uuid>, cross_project: bool) {
             let source = element.id;
@@ -584,8 +538,6 @@ impl AppView {
             renew(element, &mut ids, cross_project);
         }
         let mut selected = BTreeSet::new();
-        // Copies can land in different boxes and boundaries, so each keeps its own
-        // destination and they all go in as one command, one undo step.
         let mut groups: BTreeMap<(Uuid, Uuid, Option<Uuid>), Vec<Element>> = BTreeMap::new();
         for (index, mut element) in elements.into_iter().enumerate() {
             let origin = origins.get(index).copied().flatten();
@@ -598,9 +550,6 @@ impl AppView {
             } else {
                 fallback
             };
-            // The copy is localised against the boundary it came from, as React's
-            // `boundaryOrigin` does, so it keeps its place when the target differs, then
-            // stepped 16px past its original and moved into its parent's coordinates.
             let source = origin
                 .or_else(|| boundary.as_ref().map(|size| (size.x, size.y)))
                 .unwrap_or((0., 0.));
@@ -659,7 +608,6 @@ impl AppView {
                 })
                 .collect();
             if let Some(area) = &mut request.area {
-                // Areas are stored in canvas coordinates, including when associated with a size.
                 match &mut area.shape {
                     RequestShape::Rect { rect } | RequestShape::Ellipse { rect } => {
                         rect.x += extras;
@@ -685,8 +633,6 @@ impl AppView {
                 .into_iter()
                 .filter_map(|((page_id, size_id, parent), elements)| {
                     let page = project.page(page_id).ok()?;
-                    // The copies follow the layers already in their parent, as React's
-                    // `elementChildrenOf` places a paste.
                     let index = match parent {
                         Some(id) => super::project_panels::find_element(&page.elements, id)
                             .map(|element| element.children.len())

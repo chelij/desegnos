@@ -9,24 +9,22 @@ use tauri::{AppHandle, State};
 use tauri_plugin_dialog::DialogExt;
 use uuid::Uuid;
 
-/// App-level settings, kept beside the project files. Older files only hold the default
-/// project location; a missing start-page choice means the start page is shown.
 #[derive(Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Settings {
     default_project_location: Option<PathBuf>,
     show_start_page: Option<bool>,
     editor_theme: Option<EditorTheme>,
+    editor_ui_scale: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    web_search: Option<crate::web_reference::SearchPreferences>,
     editor_layout: Option<EditorLayout>,
-    /// The command palette's recent commands, newest first.
     recent_commands: Option<Vec<String>>,
-    /// How plain Ctrl/Cmd+V pastes; a missing choice means Unlinked.
     paste_mode: Option<PasteMode>,
-    /// The export folder chosen for each project, by project id.
     export_folders: Option<BTreeMap<String, String>>,
 }
 
-#[derive(ts_rs::TS, Serialize)]
+#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectLocationView {
     path: PathBuf,
@@ -34,7 +32,7 @@ pub struct ProjectLocationView {
     customized: bool,
 }
 
-#[derive(ts_rs::TS, Clone, Copy, Default, Serialize, Deserialize, Debug, PartialEq)]
+#[derive(Clone, Copy, Default, Serialize, Deserialize, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub enum EditorTheme {
     #[default]
@@ -43,8 +41,7 @@ pub enum EditorTheme {
     Dark,
 }
 
-/// How plain Ctrl/Cmd+V pastes. Unset means Unlinked; Ctrl+Shift+V always asks.
-#[derive(ts_rs::TS, Clone, Copy, Default, Serialize, Deserialize, Debug, PartialEq)]
+#[derive(Clone, Copy, Default, Serialize, Deserialize, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub enum PasteMode {
     Linked,
@@ -52,17 +49,15 @@ pub enum PasteMode {
     Unlinked,
 }
 
-#[derive(ts_rs::TS, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct EditorLayout {
     dock_width: f64,
     properties_height: f64,
     properties_collapsed: bool,
     layers_collapsed: bool,
-    /// Relative heights of the dock sections, by panel key.
     #[serde(default)]
     panel_weights: BTreeMap<String, f64>,
-    /// Dock sections the editor collapsed; History and Export start open.
     #[serde(default)]
     collapsed_panels: Vec<String>,
 }
@@ -80,23 +75,19 @@ impl Default for EditorLayout {
 }
 
 const PANEL_KEYS: [&str; 4] = ["history", "export", "properties", "layers"];
-/// The palette keeps a short list, so a stale or broken client cannot grow the settings file.
 const RECENT_COMMANDS_LIMIT: usize = 6;
 const RECENT_COMMAND_ID_CHARS: usize = 200;
-/// The settings file keeps one export folder per project, so a broken client cannot grow it.
 const EXPORT_FOLDERS_LIMIT: usize = 200;
 const EXPORT_PATH_CHARS: usize = 4096;
 
-#[derive(ts_rs::TS, Serialize)]
+#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettingsView {
     show_start_page: bool,
-    #[ts(optional)]
     editor_theme: Option<EditorTheme>,
-    #[ts(optional)]
+    editor_ui_scale: Option<u16>,
     editor_layout: Option<EditorLayout>,
     recent_commands: Vec<String>,
-    #[ts(optional)]
     paste_mode: Option<PasteMode>,
     export_folders: BTreeMap<String, String>,
 }
@@ -106,6 +97,7 @@ impl From<Settings> for AppSettingsView {
         Self {
             show_start_page: settings.show_start_page.unwrap_or(true),
             editor_theme: Some(settings.editor_theme.unwrap_or_default()),
+            editor_ui_scale: settings.editor_ui_scale,
             editor_layout: Some(settings.editor_layout.unwrap_or_default()),
             recent_commands: settings.recent_commands.unwrap_or_default(),
             paste_mode: settings.paste_mode,
@@ -126,8 +118,6 @@ fn read_settings(directory: &Path) -> Result<Settings, String> {
     read_json(&path, SMALL_RECORD_BYTES, "project settings file")
 }
 
-/// Read, change and write the settings under one lock so two windows cannot drop each
-/// other's choice.
 fn update_settings(
     directory: &Path,
     change: impl FnOnce(&mut Settings),
@@ -139,6 +129,18 @@ fn update_settings(
     desegnos_storage::write_text(&directory.join("project-settings.json"), &json)
         .map_err(|e| e.to_string())?;
     Ok(settings)
+}
+
+pub(crate) fn read_web_search(directory: &Path) -> Result<crate::web_reference::SearchPreferences, String> {
+    Ok(read_settings(directory)?.web_search.unwrap_or_default())
+}
+
+pub(crate) fn write_web_search(
+    directory: &Path,
+    preferences: crate::web_reference::SearchPreferences,
+) -> Result<(), String> {
+    update_settings(directory, |settings| settings.web_search = Some(preferences))?;
+    Ok(())
 }
 
 pub fn read(directory: &Path, default: &Path) -> Result<PathBuf, String> {
@@ -171,7 +173,16 @@ fn view(state: &crate::workspace::Workspace) -> Result<ProjectLocationView, Stri
     })
 }
 
-#[tauri::command]
+fn update_app_settings(
+    state: State<'_, Mutex<crate::workspace::Workspace>>,
+    change: impl FnOnce(&mut Settings),
+) -> Result<AppSettingsView, crate::native_error::NativeFailure> {
+    crate::native_error::NativeErrorKind::Command.run(|| -> Result<AppSettingsView, String> {
+        let state = state.locked();
+        Ok(update_settings(state.directory(), change)?.into())
+    })
+}
+
 pub fn get_project_location(
     state: State<'_, Mutex<crate::workspace::Workspace>>,
 ) -> Result<ProjectLocationView, crate::native_error::NativeFailure> {
@@ -181,7 +192,6 @@ pub fn get_project_location(
     })
 }
 
-#[tauri::command]
 pub fn get_app_settings(
     state: State<'_, Mutex<crate::workspace::Workspace>>,
 ) -> Result<AppSettingsView, crate::native_error::NativeFailure> {
@@ -192,35 +202,36 @@ pub fn get_app_settings(
     })
 }
 
-#[tauri::command]
 pub fn set_show_start_page(
     state: State<'_, Mutex<crate::workspace::Workspace>>,
     value: bool,
 ) -> Result<AppSettingsView, crate::native_error::NativeFailure> {
-    crate::native_error::NativeErrorKind::Command.run(|| -> Result<AppSettingsView, String> {
-        let state = state.locked();
-        let settings = update_settings(state.directory(), |settings| {
-            settings.show_start_page = Some(value);
-        })?;
-        Ok(settings.into())
-    })
+    update_app_settings(state, |settings| settings.show_start_page = Some(value))
 }
 
-#[tauri::command]
 pub fn set_editor_theme(
     state: State<'_, Mutex<crate::workspace::Workspace>>,
     value: EditorTheme,
 ) -> Result<AppSettingsView, crate::native_error::NativeFailure> {
+    update_app_settings(state, |settings| settings.editor_theme = Some(value))
+}
+
+pub fn set_editor_ui_scale(
+    state: State<'_, Mutex<crate::workspace::Workspace>>,
+    value: Option<u16>,
+) -> Result<AppSettingsView, crate::native_error::NativeFailure> {
     crate::native_error::NativeErrorKind::Command.run(|| -> Result<AppSettingsView, String> {
+        if !matches!(value, None | Some(90 | 110 | 125 | 150)) {
+            return Err("Choose an available interface size.".into());
+        }
         let state = state.locked();
         let settings = update_settings(state.directory(), |settings| {
-            settings.editor_theme = Some(value);
+            settings.editor_ui_scale = value;
         })?;
         Ok(settings.into())
     })
 }
 
-#[tauri::command]
 pub fn set_editor_layout(
     state: State<'_, Mutex<crate::workspace::Workspace>>,
     value: EditorLayout,
@@ -250,7 +261,6 @@ pub fn set_editor_layout(
     })
 }
 
-#[tauri::command]
 pub fn set_recent_commands(
     state: State<'_, Mutex<crate::workspace::Workspace>>,
     value: Vec<String>,
@@ -271,23 +281,13 @@ pub fn set_recent_commands(
     })
 }
 
-#[tauri::command]
 pub fn set_paste_mode(
     state: State<'_, Mutex<crate::workspace::Workspace>>,
     value: PasteMode,
 ) -> Result<AppSettingsView, crate::native_error::NativeFailure> {
-    crate::native_error::NativeErrorKind::Command.run(|| -> Result<AppSettingsView, String> {
-        let state = state.locked();
-        let settings = update_settings(state.directory(), |settings| {
-            settings.paste_mode = Some(value);
-        })?;
-        Ok(settings.into())
-    })
+    update_app_settings(state, |settings| settings.paste_mode = Some(value))
 }
 
-/// The export panel remembers the folder chosen for each project, as React keeps them in its
-/// `desegnos.export-folders` preference; a project without one exports to Documents/Desegnos.
-#[tauri::command]
 pub fn set_export_folders(
     state: State<'_, Mutex<crate::workspace::Workspace>>,
     value: BTreeMap<String, String>,
@@ -310,7 +310,6 @@ pub fn set_export_folders(
     })
 }
 
-#[tauri::command]
 pub async fn pick_project_location(
     app: AppHandle,
 ) -> Result<Option<PathBuf>, crate::native_error::NativeFailure> {
@@ -334,7 +333,6 @@ pub async fn pick_project_location(
         .await
 }
 
-#[tauri::command]
 pub fn set_project_location(
     state: State<'_, Mutex<crate::workspace::Workspace>>,
     path: Option<PathBuf>,
@@ -387,6 +385,8 @@ mod tests {
                 default_project_location: Some(root.clone()),
                 show_start_page: None,
                 editor_theme: None,
+                editor_ui_scale: None,
+                web_search: None,
                 editor_layout: None,
                 recent_commands: None,
                 paste_mode: None,

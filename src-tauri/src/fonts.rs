@@ -9,7 +9,7 @@ fn faces() -> &'static Mutex<HashMap<String, ResolvedFont>> {
     FACES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-#[derive(ts_rs::TS, Serialize)]
+#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CanvasFont {
     id: String,
@@ -18,7 +18,6 @@ pub struct CanvasFont {
     italic: bool,
 }
 
-#[tauri::command]
 pub fn resolve_canvas_font(family: String, weight: u16, italic: bool) -> CanvasFont {
     let face = resolve_font(&family, weight, italic);
     let result = CanvasFont {
@@ -31,12 +30,10 @@ pub fn resolve_canvas_font(family: String, weight: u16, italic: bool) -> CanvasF
     result
 }
 
-#[tauri::command]
 pub fn list_canvas_fonts() -> Vec<String> {
     desegnos_core::font_families()
 }
 
-#[tauri::command]
 pub fn load_canvas_font(id: String) -> Result<String, crate::native_error::NativeFailure> {
     crate::native_error::NativeErrorKind::Command.run(|| -> Result<String, String> {
         let faces = faces().locked();

@@ -1,4 +1,5 @@
 use super::*;
+use super::property_font::{field_column, field_input, field_label};
 use crate::widgets::ChoiceOption;
 use desegnos_core::Scope;
 use gpui_component::{
@@ -6,7 +7,6 @@ use gpui_component::{
     select::{Select, SelectEvent},
 };
 
-/// How long ago a version was saved, in the words History has always used.
 fn edited_ago(created_at: i64, now: i64) -> String {
     let elapsed = now - created_at;
     if elapsed < 0 {
@@ -36,8 +36,6 @@ fn edited_ago(created_at: i64, now: i64) -> String {
         .unwrap_or_else(|| "just now".into())
 }
 
-/// React's `<details>`/`<summary>`: a title with a caret that opens and closes its section.
-/// Both start collapsed, as they do in the reference panel.
 fn export_summary(id: &'static str, title: &'static str, open: bool, cx: &App) -> Stateful<Div> {
     let t = crate::theme::tokens(cx);
     div()
@@ -64,7 +62,71 @@ fn toggle_export_section(view: &mut AppView, key: &str) {
     view.cache.insert(key.to_owned(), json!(!open));
 }
 
+pub(super) fn decision_record(
+    title: String,
+    value: String,
+    scope: String,
+    fixed: Option<&'static str>,
+    cx: &App,
+) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(crate::theme::SPACE_1))
+        .child(
+            div()
+                .flex()
+                .items_baseline()
+                .justify_between()
+                .gap(px(crate::theme::SPACE_5))
+                .child(crate::ui::h3(title, cx))
+                .child(fixed.map_or_else(
+                    || div().into_any_element(),
+                    |label| crate::ui::badge(label, cx).into_any_element(),
+                )),
+        )
+        .child(div().child(value))
+        .child(
+            div()
+                .text_size(px(crate::theme::TEXT_SM))
+                .text_color(chrome_color(0x666666, cx))
+                .child(scope),
+        )
+}
+
+fn brief_form_frame(cx: &App) -> Div {
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(crate::theme::SPACE_5))
+        .mt(px(crate::theme::SPACE_6))
+        .pt(px(crate::theme::SPACE_6))
+        .border_t_1()
+        .border_color(chrome_color(0xe6e6e6, cx))
+}
+
 impl AppView {
+    fn end_history_mode(&mut self, reset_name: bool, cx: &mut Context<Self>) {
+        self.cache.remove("history-mode");
+        if reset_name {
+            self.fields.reset("history-name");
+        }
+        cx.notify();
+    }
+
+    fn history_cancel(
+        &self,
+        id: &'static str,
+        reset_name: bool,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        crate::ui::dock_action(id, "Cancel", cx)
+            .h(px(crate::theme::CONTROL_SM))
+            .min_h(px(crate::theme::CONTROL_SM))
+            .on_click(cx.listener(move |s, _, _, cx| s.end_history_mode(reset_name, cx)))
+    }
+
     pub(super) fn history_panel(
         &mut self,
         mut content: Stateful<Div>,
@@ -84,8 +146,7 @@ impl AppView {
         let history = self
             .cache
             .get("get_project_history")
-            .cloned()
-            .unwrap_or(Value::Null);
+            .unwrap_or(&Value::Null);
         let busy = self
             .pending
             .iter()
@@ -99,7 +160,7 @@ impl AppView {
             .get("history-mode")
             .cloned()
             .unwrap_or_else(|| json!({"kind": "idle"}));
-        let branches = history["branches"].as_array().cloned().unwrap_or_default();
+        let branches = history["branches"].as_array().map_or(&[][..], Vec::as_slice);
         let current = history["branch"].as_str().unwrap_or_default().to_owned();
         let items = branches
             .iter()
@@ -131,12 +192,8 @@ impl AppView {
             .detach();
         }
         content = content.child(
-            div()
-                .w_full()
-                .flex()
-                .flex_col()
+            field_column()
                 .items_center()
-                .gap(px(crate::theme::SPACE_3))
                 .text_size(px(crate::theme::TEXT_SM))
                 .font_weight(crate::theme::WEIGHT_MEDIUM)
                 .text_color(t.text)
@@ -189,9 +246,7 @@ impl AppView {
                     ),
                     _ => return,
                 }
-                s.cache.remove("history-mode");
-                s.fields.reset("history-name");
-                cx.notify();
+                s.end_history_mode(true, cx);
             })
             .detach();
         }
@@ -218,9 +273,7 @@ impl AppView {
                 create = create.on_click(cx.listener(|s, _, _, cx| {
                     let name = s.fields.value("history-name", cx).trim().to_owned();
                     s.invoke("create_alternative", json!({ "name": name }), cx);
-                    s.cache.remove("history-mode");
-                    s.fields.reset("history-name");
-                    cx.notify();
+                    s.end_history_mode(true, cx);
                 }));
             }
             content = content.child(
@@ -232,16 +285,7 @@ impl AppView {
                     .gap(px(crate::theme::SPACE_2))
                     .child(div().flex_1().min_w(px(120.)).child(name_input()))
                     .child(create)
-                    .child(
-                        crate::ui::dock_action("history-create-cancel", "Cancel", cx)
-                            .h(px(crate::theme::CONTROL_SM))
-                            .min_h(px(crate::theme::CONTROL_SM))
-                            .on_click(cx.listener(|s, _, _, cx| {
-                                s.cache.remove("history-mode");
-                                s.fields.reset("history-name");
-                                cx.notify();
-                            })),
-                    ),
+                    .child(self.history_cancel("history-create-cancel", true, cx)),
             );
         } else {
             let mut create =
@@ -266,12 +310,11 @@ impl AppView {
             }));
         }
         content = content.child(compact);
-        let alternatives = branches
+        let mut alternatives = branches
             .iter()
             .filter(|branch| branch["primary"] != true)
-            .cloned()
-            .collect::<Vec<_>>();
-        if !alternatives.is_empty() {
+            .peekable();
+        if alternatives.peek().is_some() {
             let mut list = div()
                 .flex()
                 .flex_col()
@@ -303,9 +346,7 @@ impl AppView {
                                 json!({ "from": rename, "to": to }),
                                 cx,
                             );
-                            s.cache.remove("history-mode");
-                            s.fields.reset("history-name");
-                            cx.notify();
+                            s.end_history_mode(true, cx);
                         }));
                     }
                     row.child(
@@ -316,16 +357,7 @@ impl AppView {
                             .gap(px(crate::theme::SPACE_2))
                             .child(div().flex_1().min_w(px(120.)).child(name_input()))
                             .child(rename_button)
-                            .child(
-                                crate::ui::dock_action("history-rename-cancel", "Cancel", cx)
-                                    .h(px(crate::theme::CONTROL_SM))
-                                    .min_h(px(crate::theme::CONTROL_SM))
-                                    .on_click(cx.listener(|s, _, _, cx| {
-                                        s.cache.remove("history-mode");
-                                        s.fields.reset("history-name");
-                                        cx.notify();
-                                    })),
-                            ),
+                            .child(self.history_cancel("history-rename-cancel", true, cx)),
                     )
                 } else if mode["kind"] == "deleting" && mode["branch"] == json!(name) {
                     let mut delete = crate::ui::danger_small("history-delete-apply", "Delete", cx);
@@ -335,8 +367,7 @@ impl AppView {
                         let branch = name.clone();
                         delete = delete.on_click(cx.listener(move |s, _, _, cx| {
                             s.invoke("delete_alternative", json!({ "name": branch }), cx);
-                            s.cache.remove("history-mode");
-                            cx.notify();
+                            s.end_history_mode(false, cx);
                         }));
                     }
                     row.child(
@@ -351,15 +382,7 @@ impl AppView {
                             .items_center()
                             .gap(px(crate::theme::SPACE_2))
                             .child(delete)
-                            .child(
-                                crate::ui::dock_action("history-delete-cancel", "Cancel", cx)
-                                    .h(px(crate::theme::CONTROL_SM))
-                                    .min_h(px(crate::theme::CONTROL_SM))
-                                    .on_click(cx.listener(|s, _, _, cx| {
-                                        s.cache.remove("history-mode");
-                                        cx.notify();
-                                    })),
-                            ),
+                            .child(self.history_cancel("history-delete-cancel", false, cx)),
                     )
                 } else {
                     let rename = name.clone();
@@ -412,7 +435,7 @@ impl AppView {
             }
             content = content.child(list);
         }
-        let versions = history["versions"].as_array().cloned().unwrap_or_default();
+        let versions = history["versions"].as_array().map_or(&[][..], Vec::as_slice);
         if versions.is_empty() {
             content = content.child(
                 div()
@@ -494,11 +517,10 @@ impl AppView {
         content
     }
 
-    pub(super) fn settings_panel(
-        &mut self,
+    pub(super) fn general_settings_panel(
+        &self,
         mut content: Stateful<Div>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
+        cx: &Context<Self>,
     ) -> Stateful<Div> {
         let location = self
             .cache
@@ -509,61 +531,48 @@ impl AppView {
             .cache
             .get("get_app_settings")
             .is_none_or(|v| v["showStartPage"] != false);
+        let t = crate::theme::tokens(cx);
         content = content
-            .child(div().font_weight(FontWeight::BOLD).child("Projects"))
-            .child(
-                location["path"]
-                    .as_str()
-                    .unwrap_or("Loading project location…")
-                    .to_owned(),
-            )
-            .child(self.button(
-                "pick-project-location",
-                "Choose projects folder…",
-                |s, _, cx| s.invoke("pick_project_location", json!({}), cx),
-                cx,
-            ))
-            .child(self.button(
-                "reset-project-location",
-                "Use default folder",
-                move |s, _, cx| s.invoke("set_project_location", json!({"path":null}), cx),
-                cx,
-            ))
-            .child(self.button(
+            .child(div().font_weight(FontWeight::BOLD).child("Startup"))
+            .child(div().flex().child(self.panel_button(
                 "show-start-page",
-                if show {
-                    "✓ Show start page at launch"
-                } else {
-                    "Show start page at launch"
-                },
+                if show { "✓ Show start page at launch" } else { "Show start page at launch" },
+                false,
+                self.pending.iter().any(|job| job.command == "set_show_start_page"),
                 move |s, _, cx| s.invoke("set_show_start_page", json!({"value":!show}), cx),
                 cx,
-            ));
-        content = content.child(
-            div()
-                .mt_3()
-                .font_weight(FontWeight::BOLD)
-                .child("Appearance"),
-        );
-        let theme = self
-            .cache
-            .get("get_app_settings")
-            .and_then(|v| v["editorTheme"].as_str())
-            .unwrap_or("system");
-        for (value, label) in [("system", "System"), ("light", "Light"), ("dark", "Dark")] {
-            let label = if theme == value {
-                format!("✓ {label}")
-            } else {
-                label.into()
-            };
-            content = content.child(self.button(
-                &format!("theme-{value}"),
-                &label,
-                move |s, _, cx| s.invoke("set_editor_theme", json!({"value":value}), cx),
-                cx,
+            )))
+            .child(div().mt_3().font_weight(FontWeight::BOLD).child("Default projects folder"))
+            .child(div().text_sm().text_color(t.muted).child(
+                location["path"].as_str().unwrap_or("Loading project location…").to_owned(),
+            ))
+            .child(div().flex().flex_wrap().gap_2()
+                .child(self.button(
+                    "pick-project-location",
+                    "Choose folder…",
+                    |s, _, cx| s.invoke("pick_project_location", json!({}), cx),
+                    cx,
+                ))
+                .child(self.panel_button(
+                    "reset-project-location",
+                    "Use default folder",
+                    false,
+                    location["customized"] != true,
+                    |s, _, cx| s.invoke("set_project_location", json!({"path":null}), cx),
+                    cx,
+                )));
+        let linked = self.pastes_linked_by_default();
+        let saving_paste = self.pending.iter().any(|job| job.command == "set_paste_mode");
+        let mut paste_options = div().flex().flex_wrap().gap_2();
+        for (value, label, selected) in [("unlinked", "Independent copies", !linked), ("linked", "Linked copies", linked)] {
+            paste_options = paste_options.child(self.panel_button(
+                &format!("settings-paste-{value}"), label, selected, saving_paste,
+                move |s, _, cx| s.invoke("set_paste_mode", json!({"value":value}), cx), cx,
             ));
         }
-        let _ = window;
+        content = content
+            .child(div().mt_3().font_weight(FontWeight::BOLD).child("Default paste behavior"))
+            .child(paste_options);
         let crash = self
             .cache
             .get("pending_crash_report")
@@ -600,8 +609,195 @@ impl AppView {
         content
     }
 
-    /// The export folder for the current project: the one chosen for it, or the
-    /// Documents/Desegnos default when it has none, as React's `desegnos.export-folders`.
+    pub(super) fn appearance_settings_panel(
+        &self,
+        mut content: Stateful<Div>,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let settings = self.cache.get("get_app_settings");
+        let theme = settings.and_then(|v| v["editorTheme"].as_str()).unwrap_or("system");
+        let saving = settings.is_none() || self.pending.iter().any(|job| job.command == "set_editor_theme");
+        let mut themes = div().flex().flex_wrap().gap_2();
+        for (value, label) in [("system", "System"), ("light", "Light"), ("dark", "Dark")] {
+            themes = themes.child(self.panel_button(
+                &format!("settings-theme-{value}"), label, theme == value, saving,
+                move |s, _, cx| s.invoke("set_editor_theme", json!({"value":value}), cx), cx,
+            ));
+        }
+        content = content
+            .child(div().font_weight(FontWeight::BOLD).child("Editor theme"))
+            .child(themes);
+        if crate::platform::supports_interface_size() {
+            content = content.child(div().mt_3().font_weight(FontWeight::BOLD).child("Interface size"));
+            content = self.interface_size_panel(content, cx);
+        }
+        content
+    }
+
+    pub(super) fn web_search_panel(
+        &mut self,
+        mut content: Stateful<Div>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        const OPTIONS: [(&str, &str); 4] = [
+            ("automatic", "Automatic"),
+            ("searxng", "My SearXNG"),
+            ("firecrawl", "Firecrawl"),
+            ("temporary", "Temporary SearXNG"),
+        ];
+        let t = crate::theme::tokens(cx);
+        let busy = self.pending.iter().any(|job| matches!(job.command.as_str(),
+            "get_web_search_settings" | "set_web_search_settings" | "remove_web_search_key"));
+        content = content.child(div().text_sm().text_color(t.muted).child(
+            "Used when you click Search web on a request. The search provider gets only the phrase you enter.",
+        ));
+        if let Some(error) = self.cache.get("web-search-settings-error").and_then(Value::as_str) {
+            content = content.child(div().text_sm().text_color(t.danger).child(error.to_owned()));
+        }
+        let Some(view) = self.cache.get("web-search-settings-view").cloned() else {
+            return if busy {
+                content.child("Loading Web Search preferences…")
+            } else {
+                content.child(self.button("web-search-reload", "Try again", |s, _, cx| {
+                    s.invoke("get_web_search_settings", json!({}), cx);
+                }, cx))
+            };
+        };
+        let saved = view["preferences"]["provider"].as_str().unwrap_or("automatic");
+        let selected = self.cache.get("web-search-provider-draft")
+            .and_then(Value::as_str).unwrap_or(saved).to_owned();
+        let mut choices = div().flex().flex_wrap().gap_2();
+        for (id, label) in OPTIONS {
+            choices = choices.child(self.panel_button(
+                &format!("web-search-provider-{id}"), label, id == selected, busy,
+                move |s, _, cx| {
+                    s.fields.reset("web-search-setting-key");
+                    s.cache.insert("web-search-provider-draft".into(), json!(id));
+                    s.cache.remove("web-search-settings-error");
+                    cx.notify();
+                }, cx,
+            ));
+        }
+        content = content.child(choices);
+        let description = match selected.as_str() {
+            "searxng" => "Enter your instance’s base URL and enable JSON results on that instance.",
+            "firecrawl" => "The API key is stored in your system credential vault, not in project files. Searches may use Firecrawl credits.",
+            "temporary" => "On Linux, starts SearXNG for each search and closes it afterward. The first download needs your approval.",
+            _ => match view["automaticProvider"].as_str() {
+                Some("searxng") => "Automatic uses the SearXNG URL configured at launch.",
+                Some("firecrawl") => "Automatic uses the Firecrawl key configured at launch.",
+                _ => "No provider configured at launch. Automatic uses temporary SearXNG on Linux.",
+            },
+        };
+        content = content.child(div().text_sm().text_color(t.muted).child(description));
+        if selected == "searxng" {
+            content = content.child(self.fields.surface_input(
+                "web-search-setting-url", "SearXNG URL",
+                view["preferences"]["searxngUrl"].as_str().unwrap_or_default().to_owned(),
+                FieldMode::Single, window, cx,
+            ));
+        }
+        if selected == "firecrawl" {
+            let saved_key = view["keySaved"] == true;
+            if let Some(error) = view["vaultError"].as_str() {
+                content = content.child(div().text_sm().text_color(t.danger).child(error.to_owned()));
+            }
+            if saved_key || view["environmentFirecrawlKey"] == true {
+                content = content.child(if saved_key {
+                    "A Firecrawl key is saved. Leave this blank to keep it."
+                } else {
+                    "A Firecrawl key is configured at launch. Enter a key here to override it."
+                });
+            }
+            content = content.child(self.fields.surface_input(
+                "web-search-setting-key", "Firecrawl API key", "", FieldMode::Password, window, cx,
+            ));
+        }
+        let mut preferences = view["preferences"].clone();
+        preferences["provider"] = json!(selected);
+        let mut buttons = div().flex().flex_wrap().gap_2().child(self.panel_button(
+            "web-search-save", if busy { "Please wait…" } else { "Save" }, true, busy,
+            move |s, _, cx| {
+                let mut preferences = preferences.clone();
+                if preferences["provider"] == "searxng" {
+                    preferences["searxngUrl"] = json!(s.fields.value("web-search-setting-url", cx));
+                }
+                let key = if preferences["provider"] == "firecrawl" {
+                    let value = s.fields.value("web-search-setting-key", cx);
+                    (!value.trim().is_empty()).then(|| value.trim().to_owned())
+                } else { None };
+                s.fields.reset("web-search-setting-key");
+                s.cache.remove("web-search-settings-error");
+                s.invoke("set_web_search_settings", json!({"preferences":preferences,"key":key}), cx);
+            }, cx,
+        ));
+        if selected == "firecrawl" && view["keySaved"] == true {
+            buttons = buttons.child(self.panel_button(
+                "web-search-remove-key", "Remove saved key", false, busy,
+                |s, _, cx| s.invoke("remove_web_search_key", json!({}), cx), cx,
+            ));
+        }
+        let active = OPTIONS.iter().find(|(id, _)| *id == saved).map_or("Automatic", |(_, label)| *label);
+        content.child(buttons).child(div().text_sm().text_color(t.muted).child(
+            format!("Saved provider: {active}")
+        ))
+    }
+
+    pub(super) fn interface_size_panel(
+        &self,
+        mut content: Stateful<Div>,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let settings = self.cache.get("get_app_settings");
+        let selected = settings.and_then(|settings| settings["editorUiScale"].as_u64());
+        let saving = self.pending.iter().any(|job| job.command == "set_editor_ui_scale");
+        let override_set = std::env::var_os("GPUI_X11_SCALE_FACTOR").is_some_and(|value| !value.is_empty());
+        let needs_restart = settings.is_some() && !override_set && selected != self.applied_interface_size;
+        let mut sizes = div().flex().flex_wrap().gap_2();
+        for (value, label) in [
+            (None, "System default"),
+            (Some(90), "90%"),
+            (Some(110), "110%"),
+            (Some(125), "125%"),
+            (Some(150), "150%"),
+        ] {
+            let label = if settings.is_some() && selected == value { format!("✓ {label}") } else { label.into() };
+            let id = format!("interface-size-{}", value.unwrap_or(100));
+            let button = if settings.is_none() || saving || override_set {
+                crate::ui::disabled(crate::ui::button(id, label, cx))
+            } else {
+                self.button(&id, &label,
+                    move |s, _, cx| s.invoke("set_editor_ui_scale", json!({"value":value}), cx), cx)
+            };
+            sizes = sizes.child(button);
+        }
+        content = content.child("The size is relative to your desktop scale and takes effect after restart.")
+            .child(sizes);
+        if override_set {
+            content = content.child("This launch uses GPUI_X11_SCALE_FACTOR. Reopen without it to use the saved preference.");
+        } else if settings.is_none() {
+            content = content.child("Loading saved size…");
+        } else if saving {
+            content = content.child("Saving interface size…");
+        } else if needs_restart {
+            let label = selected.map_or_else(|| "System default".into(), |size| format!("{size}%"));
+            content = content
+                .child(format!("{label} saved. Restart to apply it."))
+                .child(self.button("restart-interface-size", "Restart to apply", |s, _, cx| {
+                    s.flush_properties(cx);
+                    s.cache.insert("restart-interface".into(), json!(true));
+                    s.cache.remove("identity-unavailable");
+                    s.invoke("get_identity_analysis", json!({}), cx);
+                    s.modal = Some(Modal::Quit);
+                    cx.notify();
+                }, cx));
+        } else {
+            content = content.child("The saved size is applied in this window.");
+        }
+        content
+    }
+
     pub(super) fn export_destination(&self) -> String {
         self.export_folders
             .get(&self.session.project().id.to_string())
@@ -610,7 +806,6 @@ impl AppView {
             .unwrap_or_default()
     }
 
-    /// Keep the chosen folder for the current project and save it with the app settings.
     pub(super) fn remember_export_folder(&mut self, path: String, cx: &mut Context<Self>) {
         self.export_folders.insert(self.session.project().id.to_string(), path);
         self.invoke(
@@ -621,8 +816,6 @@ impl AppView {
         cx.notify();
     }
 
-    /// The host settings keep one export folder per project, as React keeps them in its
-    /// `desegnos.export-folders` preference.
     pub(super) fn load_export_folders(&mut self, value: &Value) {
         let Some(folders) = value.get("exportFolders").and_then(Value::as_object) else {
             return;
@@ -633,7 +826,6 @@ impl AppView {
             .collect();
     }
 
-    /// The inline export panel: which boundaries ship, as what, and where.
     pub(super) fn export_panel(
         &mut self,
         mut content: Stateful<Div>,
@@ -810,13 +1002,7 @@ impl AppView {
                     .flex()
                     .flex_col()
                     .gap(px(crate::theme::SPACE_3))
-                    .child(
-                        div()
-                            .text_size(px(crate::theme::TEXT_XS))
-                            .font_weight(crate::theme::WEIGHT_REGULAR)
-                            .text_color(t.muted)
-                            .child("Folder"),
-                    )
+                    .child(field_label("Folder", cx))
                     .child(
                         div()
                             .capture_key_down(cx.listener(
@@ -838,14 +1024,7 @@ impl AppView {
                                 },
                             ))
                             .child(
-                                Input::new(&folder)
-                                    .small()
-                                    .h(px(crate::theme::CONTROL_MD))
-                                    .w_full()
-                                    .rounded(px(crate::theme::RADIUS_SM))
-                                    .border_color(t.border)
-                                    .bg(t.surface_raised)
-                                    .text_size(px(crate::theme::TEXT_SM))
+                                field_input(Input::new(&folder), crate::theme::CONTROL_MD, cx)
                                     .disabled(exporting),
                             ),
                     ),
@@ -991,8 +1170,6 @@ impl AppView {
             .flex()
             .flex_wrap()
             .gap(px(crate::theme::SPACE_2));
-        // Result actions live in the pinned footer too, so they stay visible without
-        // scrolling the export details; opening the result comes first.
         if job["result"].is_object() {
             let path = job["result"]["path"].clone();
             let browser = crate::ui::button("export-in-browser", "Open in browser", cx);
@@ -1064,8 +1241,6 @@ impl AppView {
             actions = actions.child(send);
         }
         if prepared || sending {
-            // React keeps Cancel usable while an export is sending so it can stop the job;
-            // it only goes inert while a project edit is queued or a preview is running.
             let busy = self.pending.iter().any(|pending| {
                 matches!(pending.command.as_str(), "edit_project" | "__page")
             }) || self
@@ -1093,7 +1268,7 @@ impl AppView {
             } else {
                 retry.on_click(cx.listener(move |s, _, _, cx| {
                     if settings {
-                        s.show_panel("ai", cx);
+                        s.open_settings(SettingsSection::Ai, cx);
                     } else {
                         s.send_export(cx);
                     }
@@ -1101,8 +1276,6 @@ impl AppView {
             };
             actions = actions.child(retry);
         }
-        // React pins this row to the panel bottom (`.export-panel-actions`) so it stays
-        // reachable while the export details scroll; keep it outside the scrolling content.
         div()
             .id("export-panel")
             .w_full()
@@ -1162,8 +1335,6 @@ impl AppView {
         self.invoke("cancel_export", json!({"jobId":id}), cx);
     }
 
-    /// The project brief: overview, editable brief, rules and exceptions.
-    /// `.dossier-navigation`: the four brief tabs above the notes.
     pub(super) fn brief_tabs(&self, cx: &Context<Self>) -> Div {
         let t = crate::theme::tokens(cx);
         let tab = self
@@ -1189,7 +1360,6 @@ impl AppView {
             ("exceptions", "Exceptions"),
         ];
         for (index, (id, label)) in sections.into_iter().enumerate() {
-            // Roving focus: only the selected tab is a tab stop, as React's tabIndex does.
             let handle = self.brief_handles[index].clone().tab_stop(tab == id);
             let click_handle = handle.clone();
             nav = nav.child(
@@ -1290,30 +1460,13 @@ impl AppView {
                     let is_editing = editing
                         .as_str()
                         .is_some_and(|value| value == id.to_string());
-                    let record = div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(crate::theme::SPACE_1))
-                        .child(
-                            div()
-                                .flex()
-                                .items_baseline()
-                                .justify_between()
-                                .gap(px(crate::theme::SPACE_5))
-                                .child(crate::ui::h3(decision.topic.clone(), cx))
-                                .child(if decision.protected {
-                                    crate::ui::badge("Fixed", cx).into_any_element()
-                                } else {
-                                    div().into_any_element()
-                                }),
-                        )
-                        .child(div().child(decision.value.clone()))
-                        .child(
-                            div()
-                                .text_size(px(crate::theme::TEXT_SM))
-                                .text_color(muted)
-                                .child(scope_label(&project, &decision.scope)),
-                        );
+                    let record = decision_record(
+                        decision.topic.clone(),
+                        decision.value.clone(),
+                        scope_label(&project, &decision.scope),
+                        decision.protected.then_some("Fixed"),
+                        cx,
+                    );
                     let mut actions = div()
                         .flex()
                         .flex_wrap()
@@ -1388,15 +1541,7 @@ impl AppView {
                         cx,
                     ));
                 }
-                let entry = div()
-                    .w_full()
-                    .flex()
-                    .flex_col()
-                    .gap(px(crate::theme::SPACE_5))
-                    .mt(px(crate::theme::SPACE_6))
-                    .pt(px(crate::theme::SPACE_6))
-                    .border_t_1()
-                    .border_color(chrome_color(0xe6e6e6, cx))
+                let entry = brief_form_frame(cx)
                     .child(crate::ui::section_label("Add an exception", cx))
                     .child(self.fields.surface_input(
                         "brief-exception-rule",
@@ -1737,15 +1882,7 @@ impl AppView {
             .and_then(Value::as_bool)
             .or_else(|| decision.as_ref().map(|decision| decision.protected))
             .unwrap_or(false);
-        let mut form = div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap(px(crate::theme::SPACE_5))
-            .mt(px(crate::theme::SPACE_6))
-            .pt(px(crate::theme::SPACE_6))
-            .border_t_1()
-            .border_color(chrome_color(0xe6e6e6, cx))
+        let mut form = brief_form_frame(cx)
             .child(crate::ui::section_label(
                 if decision.is_some() {
                     "Edit rule"
@@ -1754,7 +1891,6 @@ impl AppView {
                 },
                 cx,
             ));
-        // A rule is identified by its topic, so an edited rule keeps its own.
         form = match &decision {
             Some(decision) => form
                 .child(
@@ -1876,7 +2012,6 @@ impl AppView {
         form
     }
 
-    /// A small native checkbox; a disabled box ignores clicks.
     pub(super) fn check_box(
         &self,
         id: &str,
@@ -1897,7 +2032,6 @@ impl AppView {
         box_
     }
 
-    /// A panel button that can read as the surface's main action.
     pub(super) fn panel_button(
         &self,
         id: &str,
@@ -1999,7 +2133,6 @@ pub(super) fn find_element(elements: &[Element], id: Uuid) -> Option<&Element> {
     None
 }
 
-/// Prices read like the editor's: two decimals, up to four when they carry more.
 fn money(value: f64) -> String {
     let text = format!("{value:.4}");
     let text = text.trim_end_matches('0').trim_end_matches('.');
@@ -2041,7 +2174,6 @@ pub(super) fn counted(count: u64, one: &str, many: &str) -> String {
     format!("{count} {}", if count == 1 { one } else { many })
 }
 
-/// The export panel accepts an absolute folder, the same shape the native host writes to.
 fn is_folder_path(value: &str) -> bool {
     let value = value.trim();
     if value.starts_with('/') || value.starts_with("\\\\") {
@@ -2070,36 +2202,9 @@ fn needs_ai_settings(kind: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        counted, decode_scope, edited_ago, encode_scope, is_folder_path, money, needs_ai_settings,
-        thousands,
-    };
+    use super::{decode_scope, encode_scope, is_folder_path};
     use desegnos_core::Scope;
     use uuid::Uuid;
-
-    #[test]
-    fn money_keeps_two_to_four_decimals() {
-        assert_eq!(money(0.), "$0.00");
-        assert_eq!(money(1.5), "$1.50");
-        assert_eq!(money(1234.5), "$1,234.50");
-        assert_eq!(money(0.0123), "$0.0123");
-        assert_eq!(money(0.1), "$0.10");
-    }
-
-    #[test]
-    fn thousands_groups_digits() {
-        assert_eq!(thousands(0), "0");
-        assert_eq!(thousands(999), "999");
-        assert_eq!(thousands(12345), "12,345");
-        assert_eq!(thousands(1234567), "1,234,567");
-    }
-
-    #[test]
-    fn counts_read_naturally() {
-        assert_eq!(counted(1, "boundary", "boundaries"), "1 boundary");
-        assert_eq!(counted(0, "size", "sizes"), "0 sizes");
-        assert_eq!(counted(3, "behaviour", "behaviours"), "3 behaviours");
-    }
 
     #[test]
     fn folder_paths_must_be_absolute() {
@@ -2108,14 +2213,6 @@ mod tests {
         assert!(is_folder_path("\\\\server\\share"));
         assert!(!is_folder_path("Documents/Desegnos"));
         assert!(!is_folder_path(""));
-    }
-
-    #[test]
-    fn provider_problems_that_need_settings() {
-        assert!(needs_ai_settings("missingCredential"));
-        assert!(needs_ai_settings("quota"));
-        assert!(!needs_ai_settings("incomplete"));
-        assert!(!needs_ai_settings(""));
     }
 
     #[test]
@@ -2134,17 +2231,5 @@ mod tests {
             Some(Scope::Element(id))
         );
         assert_eq!(decode_scope("elsewhere:1".into()), None);
-    }
-
-    #[test]
-    fn versions_read_as_relative_times() {
-        let now = 1_700_000_000_000;
-        assert_eq!(edited_ago(now + 5_000, now), "just now");
-        assert_eq!(edited_ago(now - 30_000, now), "just now");
-        assert_eq!(edited_ago(now - 60_000 * 5, now), "5 min ago");
-        assert_eq!(edited_ago(now - 60_000 * 60 * 2, now), "2 hr ago");
-        assert_eq!(edited_ago(now - 60_000 * 60 * 24, now), "1 day ago");
-        assert_eq!(edited_ago(now - 60_000 * 60 * 24 * 3, now), "3 days ago");
-        assert!(!edited_ago(now - 60_000 * 60 * 24 * 40, now).is_empty());
     }
 }

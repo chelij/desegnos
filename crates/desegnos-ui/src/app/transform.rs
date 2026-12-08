@@ -1,5 +1,22 @@
 use super::*;
 
+pub(super) fn camera_world(camera: [f64; 3], point: Point<Pixels>) -> (f64, f64) {
+    camera_world_xy(camera, f64::from(point.x), f64::from(point.y))
+}
+
+pub(super) fn camera_world_xy(camera: [f64; 3], x: f64, y: f64) -> (f64, f64) {
+    ((x - camera[0]) / camera[2], (y - camera[1]) / camera[2])
+}
+
+pub(super) fn drag_world(drag: &Drag, point: Point<Pixels>) -> (f64, f64) {
+    camera_world(drag.camera, point)
+}
+
+pub(super) fn request_point(camera: [f64; 3], point: Point<Pixels>) -> desegnos_core::RequestPoint {
+    let (x, y) = camera_world(camera, point);
+    desegnos_core::RequestPoint { x, y }
+}
+
 pub(super) fn contains(element: &Element, id: Uuid) -> bool {
     element
         .children
@@ -7,8 +24,6 @@ pub(super) fn contains(element: &Element, id: Uuid) -> bool {
         .any(|child| child.id == id || contains(child, id))
 }
 
-// Copy the resolved appearance, without retaining per-size patches or linked IDs.
-// These IDs live for the entire gesture so preview and committed layers agree.
 pub(super) fn renew_copy(element: &mut Element) {
     element.id = Uuid::new_v4();
     element.overrides.clear();
@@ -30,7 +45,9 @@ pub(super) fn copied_hits(hits: &[Hit]) -> Vec<Hit> {
         })
         .map(|hit| {
             let mut copy = hit.clone();
-            renew_copy(&mut copy.element);
+            let mut cloned = (*hit.element).clone();
+            renew_copy(&mut cloned);
+            copy.element = ElementHandle::owned(cloned);
             copy
         })
         .collect()
@@ -39,12 +56,14 @@ pub(super) fn copied_hits(hits: &[Hit]) -> Vec<Hit> {
 pub(super) fn aligned(
     bounds: Rect,
     delta: (f64, f64),
-    targets: &[Rect],
+    x_targets: &[f64],
+    y_targets: &[f64],
     tolerance: f64,
     locked: (bool, bool),
 ) -> ((f64, f64), [Option<f64>; 2]) {
     let mut delta = [delta.0, delta.1];
     let mut guides = [None, None];
+    let axes = [x_targets, y_targets];
     for axis in 0..2 {
         if [locked.0, locked.1][axis] {
             continue;
@@ -61,20 +80,13 @@ pub(super) fn aligned(
         ];
         let mut closest = tolerance;
         let mut correction = 0.;
-        for target in targets {
-            let (start, length) = if axis == 0 {
-                (target.x, target.width)
-            } else {
-                (target.y, target.height)
-            };
-            for coordinate in [start, start + length / 2., start + length] {
-                for moving in moving {
-                    let difference = coordinate - moving;
-                    if difference.abs() < closest {
-                        closest = difference.abs();
-                        correction = difference;
-                        guides[axis] = Some(coordinate);
-                    }
+        for &coordinate in axes[axis] {
+            for moving in moving {
+                let difference = coordinate - moving;
+                if difference.abs() < closest {
+                    closest = difference.abs();
+                    correction = difference;
+                    guides[axis] = Some(coordinate);
                 }
             }
         }
@@ -83,7 +95,70 @@ pub(super) fn aligned(
     ((delta[0], delta[1]), guides)
 }
 
-/// The rectangle an alignment edge asks for, relative to a target box.
+pub(super) fn snapped_resize(
+    after: Rect,
+    corner: (i8, i8),
+    x_targets: &[f64],
+    y_targets: &[f64],
+    tolerance: f64,
+) -> (Rect, [Option<f64>; 2]) {
+    let mut rect = after;
+    let mut guides = [None, None];
+    if corner.0 != 0 {
+        let edge = if corner.0 < 0 {
+            rect.x
+        } else {
+            rect.x + rect.width
+        };
+        let mut closest = tolerance;
+        let mut snapped = None;
+        for &coordinate in x_targets {
+            let diff = (coordinate - edge).abs();
+            if diff < closest {
+                closest = diff;
+                snapped = Some(coordinate);
+            }
+        }
+        if let Some(coordinate) = snapped {
+            if corner.0 < 0 {
+                let right = rect.x + rect.width;
+                rect.x = coordinate.min(right - 1.);
+                rect.width = (right - rect.x).max(1.);
+            } else {
+                rect.width = (coordinate - rect.x).max(1.);
+            }
+            guides[0] = Some(coordinate);
+        }
+    }
+    if corner.1 != 0 {
+        let edge = if corner.1 < 0 {
+            rect.y
+        } else {
+            rect.y + rect.height
+        };
+        let mut closest = tolerance;
+        let mut snapped = None;
+        for &coordinate in y_targets {
+            let diff = (coordinate - edge).abs();
+            if diff < closest {
+                closest = diff;
+                snapped = Some(coordinate);
+            }
+        }
+        if let Some(coordinate) = snapped {
+            if corner.1 < 0 {
+                let bottom = rect.y + rect.height;
+                rect.y = coordinate.min(bottom - 1.);
+                rect.height = (bottom - rect.y).max(1.);
+            } else {
+                rect.height = (coordinate - rect.y).max(1.);
+            }
+            guides[1] = Some(coordinate);
+        }
+    }
+    (rect, guides)
+}
+
 pub(super) fn aligned_rect(rect: Rect, bounds: Rect, operation: &str) -> Rect {
     let mut rect = rect;
     match operation {
@@ -98,7 +173,6 @@ pub(super) fn aligned_rect(rect: Rect, bounds: Rect, operation: &str) -> Rect {
     rect
 }
 
-/// Equal edge-to-edge gaps for the rectangles between the two outermost ones.
 pub(super) fn distributed(rects: &[Rect], horizontal: bool) -> Vec<(usize, Rect)> {
     if rects.len() < 3 {
         return vec![];
@@ -228,20 +302,25 @@ pub(super) fn resized(
         height,
     }
 }
-/// A Hug width is the text's own measurement, so the core re-measures it after every edit and a
-/// resize could never hold one. A layer the pointer gives a different width to keeps that width
-/// as an authored one instead, as a drawn text box does, so a narrower drag saves the width it
-/// was dragged to rather than the measured text; height always keeps hugging its lines, and a
-/// Fill width stays filled. Every other layer keeps the sizing it had.
 pub(super) fn resized_layer(hit: &Hit, rect: Rect, all_sizes: bool) -> ElementPatch {
     let width = &hit.element.style.sizing.width;
+    let height = &hit.element.style.sizing.height;
     let takes_width = hit.element.kind == ElementKind::Text
         && *width != desegnos_core::SizingMode::Fill
         && *width != desegnos_core::SizingMode::Fixed
         && rect.width != hit.element.rect.width;
-    let style = if takes_width {
+    let takes_height = hit.element.kind == ElementKind::Text
+        && *height != desegnos_core::SizingMode::Fill
+        && *height != desegnos_core::SizingMode::Fixed
+        && rect.height != hit.element.rect.height;
+    let style = if takes_width || takes_height {
         let mut style = hit.element.style.clone();
-        style.sizing.width = desegnos_core::SizingMode::Fixed;
+        if takes_width {
+            style.sizing.width = desegnos_core::SizingMode::Fixed;
+        }
+        if takes_height {
+            style.sizing.height = desegnos_core::SizingMode::Fixed;
+        }
         Some(style)
     } else {
         None
@@ -257,8 +336,6 @@ pub(super) fn resized_layer(hit: &Hit, rect: Rect, all_sizes: bool) -> ElementPa
 }
 
 impl AppView {
-    /// A draw gesture's press and pointer points, in world space and snapped to the grid, as the
-    /// reference tool's drawing does; only an element draw leaves Alt unsnapped.
     fn draw_points(&self, drag: &Drag) -> ((f64, f64), (f64, f64)) {
         let [x, y, z] = drag.camera;
         let start = (
@@ -266,8 +343,6 @@ impl AppView {
             (f64::from(drag.start.y) - y) / z,
         );
         let end = (start.0 + drag.dx / z, start.1 + drag.dy / z);
-        // Alt makes elements centre on the press point, which snapped points would fight; a
-        // boundary keeps the grid and takes its centre from the snapped press point instead.
         if drag.modifiers.alt
             && matches!(
                 drag.item,
@@ -279,7 +354,6 @@ impl AppView {
         let size = self.boundary_at(start.0, start.1).map(|(_, size)| size.id);
         (self.snap_point(start, size), self.snap_point(end, size))
     }
-    /// The rectangle a draw gesture asks for, from its snapped points.
     pub(super) fn drawn(&self, drag: &Drag) -> Rect {
         let (start, end) = self.draw_points(drag);
         let (sx, sy) = start;
@@ -313,8 +387,6 @@ impl AppView {
             }
         }
     }
-    /// A page boundary being drawn, aligned to the edges of the other boundaries within the
-    /// reference threshold before its grid-snapped fallback, as React's boundary tool does.
     pub(super) fn boundary_draw_rect(&self, drag: &Drag) -> Rect {
         let rect = self.drawn(drag);
         let (start, end) = self.draw_points(drag);
@@ -360,8 +432,12 @@ impl AppView {
 
 #[cfg(test)]
 mod tests {
-    use super::{aligned, aligned_rect, distributed, renew_copy, resized, resized_layer};
+    use super::{
+        aligned, aligned_rect, copied_hits, distributed, renew_copy, resized, resized_layer,
+        snapped_resize,
+    };
     use desegnos_core::{ElementKind, Rect, SizingMode, empty_element};
+    use std::sync::Arc;
     #[test]
     fn guides_snap_the_whole_selection_and_respect_locked_axes() {
         let bounds = Rect {
@@ -376,16 +452,48 @@ mod tests {
             width: 40.,
             height: 40.,
         };
-        let (delta, guides) = aligned(bounds, (87., 102.), &[target], 6., (false, false));
+        let tx = [target.x, target.x + target.width / 2., target.x + target.width];
+        let ty = [target.y, target.y + target.height / 2., target.y + target.height];
+        let (delta, guides) = aligned(bounds, (87., 102.), &tx, &ty, 6., (false, false));
         assert_eq!(delta, (90., 100.));
         assert_eq!(guides, [Some(200.), Some(200.)]);
-        let (delta, guides) = aligned(bounds, (87., 102.), &[target], 6., (false, true));
+        let (delta, guides) = aligned(bounds, (87., 102.), &tx, &ty, 6., (false, true));
         assert_eq!(delta, (90., 102.));
         assert_eq!(guides, [Some(200.), None]);
         assert_eq!(
-            aligned(bounds, (70., 80.), &[target], 6., (false, false)),
+            aligned(bounds, (70., 80.), &tx, &ty, 6., (false, false)),
             ((70., 80.), [None, None])
         );
+
+        let logo = Rect {
+            x: 120.,
+            y: 100.,
+            width: 400.,
+            height: 80.,
+        };
+        let lx = [logo.x, logo.x + logo.width / 2., logo.x + logo.width];
+        let ly = [logo.y, logo.y + logo.height / 2., logo.y + logo.height];
+        let text_after = Rect {
+            x: 123.,
+            y: 200.,
+            width: 394.,
+            height: 40.,
+        };
+        let (snapped_left, g_left) = snapped_resize(text_after, (-1, 0), &lx, &ly, 6.);
+        assert_eq!(snapped_left.x, 120.);
+        assert_eq!(snapped_left.width, 397.);
+        assert_eq!(g_left, [Some(120.), None]);
+
+        let text_right = Rect {
+            x: 120.,
+            y: 200.,
+            width: 397.,
+            height: 40.,
+        };
+        let (snapped_right, g_right) = snapped_resize(text_right, (1, 0), &lx, &ly, 6.);
+        assert_eq!(snapped_right.x, 120.);
+        assert_eq!(snapped_right.width, 400.);
+        assert_eq!(g_right, [Some(520.), None]);
     }
 
     #[test]
@@ -460,6 +568,59 @@ mod tests {
         assert_eq!(element.children[0].text, "Kept text");
         assert_eq!(element.rect, source.rect);
     }
+
+    #[test]
+    fn copied_nested_group_keeps_the_shared_hit_and_child_geometry_intact() {
+        let group_rect = Rect {
+            x: 5.,
+            y: 6.,
+            width: 70.,
+            height: 50.,
+        };
+        let child_rect = Rect {
+            x: 8.,
+            y: 9.,
+            width: 30.,
+            height: 20.,
+        };
+        let mut group = empty_element(ElementKind::Group, group_rect);
+        let mut child = empty_element(ElementKind::Box, child_rect);
+        child.children.push(empty_element(
+            ElementKind::Text,
+            Rect {
+                x: 10.,
+                y: 11.,
+                width: 12.,
+                height: 8.,
+            },
+        ));
+        let child_id = child.id;
+        let grandchild_id = child.children[0].id;
+        group.children.push(child);
+        let group_id = group.id;
+        let forest = Arc::new(vec![group]);
+        let hit = super::Hit {
+            page: uuid::Uuid::nil(),
+            size: uuid::Uuid::nil(),
+            element: super::ElementHandle::shared(forest, &[0usize], group_id),
+            rect: group_rect,
+            parent: None,
+            index: 0,
+            painted: true,
+            editable: true,
+        };
+        let copy = copied_hits(std::slice::from_ref(&hit)).pop().unwrap();
+        assert_ne!(copy.element.id, group_id);
+        assert_eq!(copy.element.rect, group_rect);
+        assert_eq!(copy.element.children[0].rect, child_rect);
+        assert_ne!(copy.element.children[0].id, child_id);
+        assert_ne!(copy.element.children[0].children[0].id, grandchild_id);
+        assert_eq!(hit.element.id, group_id);
+        assert_eq!(hit.element.rect, group_rect);
+        assert_eq!(hit.element.children[0].id, child_id);
+        assert_eq!(hit.element.children[0].rect, child_rect);
+        assert_eq!(hit.element.children[0].children[0].id, grandchild_id);
+    }
     #[test]
     fn resizing_preserves_the_opposite_corner_or_the_centre() {
         let before = Rect {
@@ -497,7 +658,7 @@ mod tests {
         let hit = |element: desegnos_core::Element| super::Hit {
             page: uuid::Uuid::nil(),
             size: uuid::Uuid::nil(),
-            element,
+            element: super::ElementHandle::owned(element),
             rect: Rect {
                 x: 20.,
                 y: 30.,
@@ -523,7 +684,6 @@ mod tests {
         );
         assert_eq!(patch.rect, Some(wider));
         assert_eq!(patch.size_id, Some(uuid::Uuid::nil()));
-        // Narrowing a text authors the width it was dragged to, so the core keeps it.
         let narrower = Rect {
             width: 60.,
             ..text.rect
@@ -552,7 +712,6 @@ mod tests {
                 .is_none(),
             "a wider authored text keeps the width it has"
         );
-        // A pure move keeps the text hugging, and a box keeps the sizing it had.
         assert!(
             resized_layer(&hit(text.clone()), text.rect, false)
                 .style

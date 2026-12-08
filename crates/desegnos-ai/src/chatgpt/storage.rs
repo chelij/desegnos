@@ -28,6 +28,8 @@ pub(super) struct Registration {
     #[serde(default)]
     pub refresh_pending: Option<Uuid>,
     pub last_plan_enabled: Option<bool>,
+    #[serde(default, rename = "welcomed", skip_serializing)]
+    pub(super) _legacy_welcomed: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -326,12 +328,22 @@ impl ChatgptTestVault {
             .store(true, std::sync::atomic::Ordering::SeqCst);
         value
     }
-    /// Uses the real platform vault. The caller must first isolate and verify its OS credential service.
     pub fn system() -> Self {
         Self {
             system: true,
             ..Self::default()
         }
+    }
+    fn ensure_available(&self) -> ChatgptResult<()> {
+        if self.unavailable.load(std::sync::atomic::Ordering::SeqCst)
+            || self
+                .write_failure_flag
+                .as_ref()
+                .is_some_and(|path| path.try_exists().unwrap_or(true))
+        {
+            return Err(Kind::VaultUnavailable.into());
+        }
+        Ok(())
     }
 }
 #[cfg(any(test, feature = "test-support"))]
@@ -351,14 +363,7 @@ impl Vault for ChatgptTestVault {
         if self.system {
             return SystemVault.set(account, value);
         }
-        if self.unavailable.load(std::sync::atomic::Ordering::SeqCst)
-            || self
-                .write_failure_flag
-                .as_ref()
-                .is_some_and(|path| path.try_exists().unwrap_or(true))
-        {
-            return Err(Kind::VaultUnavailable.into());
-        }
+        self.ensure_available()?;
         self.data
             .lock()
             .map_err(|_| Kind::VaultUnavailable)?
@@ -369,14 +374,7 @@ impl Vault for ChatgptTestVault {
         if self.system {
             return SystemVault.remove(account);
         }
-        if self.unavailable.load(std::sync::atomic::Ordering::SeqCst)
-            || self
-                .write_failure_flag
-                .as_ref()
-                .is_some_and(|path| path.try_exists().unwrap_or(true))
-        {
-            return Err(Kind::VaultUnavailable.into());
-        }
+        self.ensure_available()?;
         self.data
             .lock()
             .map_err(|_| Kind::VaultUnavailable)?

@@ -8,7 +8,6 @@ pub(super) struct WidthSlider {
     state: Entity<SliderState>,
 }
 
-// Match the website's breakpoint choice while keeping the project and its history intact.
 pub(super) fn preview(
     project: &Project,
     page_id: Uuid,
@@ -122,11 +121,9 @@ impl AppView {
             });
         }
         let state = self.width_slider.as_ref().unwrap().state.clone();
-        // Programmatic changes do not emit a user Change event.
         if state.read(cx).value().start() != shown as f32 {
             state.update(cx, |s, cx| s.set_value(shown as f32, window, cx));
         }
-        // `boundary-preview-heading`: the label sits left, the pixel value right-aligned.
         let mut heading = div()
             .w_full()
             .min_h(px(crate::theme::CONTROL_MD))

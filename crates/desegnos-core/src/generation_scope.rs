@@ -1,15 +1,13 @@
 use crate::model::Project;
 use std::collections::BTreeSet;
 use uuid::Uuid;
-/// What one reply outcome may change. Element targets grant their subtree plus what their
-/// change pointers grant; a boundary target grants every layer inside it; a change pointer target
-/// grants what that pointer points at. Reference pointers grant reads only.
 pub(crate) struct RequestScope {
     pub(crate) original_routes: Vec<(Uuid, String, String)>,
     pub(crate) request_text: String,
     pub(crate) behaviour_page: Option<Uuid>,
     pub(crate) allowed: BTreeSet<Uuid>,
     pub(crate) boundary_pages: BTreeSet<Uuid>,
+    pub(crate) root_target_pages: BTreeSet<Uuid>,
     pub(crate) area: Option<crate::model::RequestArea>,
 }
 
@@ -20,6 +18,7 @@ pub(crate) fn scope_for(
 ) -> RequestScope {
     let mut allowed = BTreeSet::new();
     let mut boundary_pages = BTreeSet::new();
+    let mut root_target_pages = BTreeSet::new();
     if let Some(request) = request {
         for target in &request.targets {
             match target {
@@ -27,6 +26,14 @@ pub(crate) fn scope_for(
                     let (elements, pages) = project.editable_element_ids(*page, *id);
                     allowed.extend(elements);
                     boundary_pages.extend(pages);
+                    if project
+                        .pages
+                        .iter()
+                        .find(|item| item.id == *page)
+                        .is_some_and(|item| item.elements.iter().any(|el| el.id == *id))
+                    {
+                        root_target_pages.insert(*page);
+                    }
                 }
                 crate::model::RequestTarget::Boundary { page, .. } => {
                     boundary_pages.insert(*page);
@@ -93,6 +100,7 @@ pub(crate) fn scope_for(
         },
         allowed,
         boundary_pages,
+        root_target_pages,
         area: request.and_then(|request| request.area.clone()),
     }
 }
@@ -117,7 +125,6 @@ fn shape_contains(shape: &crate::model::RequestShape, point: crate::model::Reque
         }
         crate::model::RequestShape::Polygon { points }
         | crate::model::RequestShape::Freehand { points } => {
-            // Even-odd ray casting, with boundary points counted as inside.
             let mut inside = false;
             let mut previous = points.last().expect("a shape has points");
             for current in points {
@@ -155,7 +162,6 @@ fn point_segment_distance(
     ((point.x - (start.x + t * dx)).powi(2) + (point.y - (start.y + t * dy)).powi(2)).sqrt()
 }
 
-/// A requested area is the real outline; new content must sit inside it.
 pub(crate) fn area_allows(area: &crate::model::RequestArea, rect: &crate::model::Rect) -> bool {
     let corners = [
         (rect.x, rect.y),

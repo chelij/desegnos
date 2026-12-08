@@ -1,4 +1,3 @@
-//! Source routes are evidence; they never grant file or network access.
 use crate::{identity::SourcePage, identity::SourcePageRef};
 use dom_query::Document;
 use url::Url;
@@ -23,7 +22,6 @@ pub fn source_page_kind(path: &str, title: &str) -> String {
     "Other".into()
 }
 
-/// Convert file-system page names or public URL paths to portable website routes.
 pub fn source_page_path(value: &str) -> String {
     let parsed = Url::parse(value).ok();
     let value = parsed.as_ref().map_or(value, |url| url.path());
@@ -85,7 +83,6 @@ pub fn source_page_path(value: &str) -> String {
     format!("/{}", parts.join("/")).chars().take(1000).collect()
 }
 
-/// A file alone is page evidence only for HTML or a conventional routing directory.
 pub fn identity_source_page(file: &str, text: &str) -> Option<SourcePage> {
     let ext = file.rsplit('.').next()?;
     if !["html", "htm", "astro", "md", "mdx"].contains(&ext) {
@@ -112,7 +109,6 @@ pub fn identity_source_page(file: &str, text: &str) -> Option<SourcePage> {
     source_page_at_route(file, text, &source_page_path(file))
 }
 
-/// Read scalar frontmatter only inside its delimiters, never from body text or code.
 pub fn page_frontmatter<'a>(text: &'a str, key: &str) -> Option<&'a str> {
     let mut lines = text.trim_start().lines();
     if lines.next()?.trim() != "---" {
@@ -178,8 +174,6 @@ pub fn source_page_at_route(file: &str, text: &str, route: &str) -> Option<Sourc
     {
         return None;
     }
-    // Insert separation before parsing so entities are decoded and inline/br/block
-    // boundaries cannot concatenate words. Inspect only the first title or h1.
     let body = text
         .trim_start()
         .strip_prefix("---")
@@ -241,8 +235,6 @@ fn readable_route_title(path: &str) -> String {
         .join(" ")
 }
 
-/// HTML, Markdown and Astro imports all contain literal resource references. Resolve
-/// these relative to their page, including ../, root paths and public/ assets.
 pub fn page_references_image(file: &str, text: &str, image: &str) -> bool {
     let crawl = text
         .strip_prefix("<!-- Source URL: ")

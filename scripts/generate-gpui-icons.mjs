@@ -1,85 +1,21 @@
-// Mirrors src/icons.tsx into the GPUI asset bundle: one monochrome SVG per icon
-// plus the include_bytes! table the asset source serves them from.
-import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
+import { readdirSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const source = readFileSync(resolve(root, 'src/icons.tsx'), 'utf8');
-const start = source.indexOf('const paths:');
-const end = source.indexOf('export function Icon');
-if (start < 0 || end < 0) throw new Error('src/icons.tsx no longer has a paths record');
-const block = source.slice(start, end);
-const entries = [...block.matchAll(/^ {2}'?([a-z-]+)'?: (.+),$/gm)].map(([, name, node]) => [name, node]);
-// The tool strip draws its own glyphs inline in src/EditorTools.tsx.
-const tools = [
-  ['select', 'M3.5 2 12.5 9 8 10 6.5 14.5Z'],
-  ['request', 'M2.5 2.5h11v11h-11Z M6 6h4M6 9h2.5'],
-  ['boundary', 'M2 3h12v10H2Z M2 6.5h12'],
-  ['pointer', 'M3 13 13 3 M13 3H8.5 M13 3v4.5'],
-  ['text', 'M3 3.5h10M8 3.5v9M5.5 12.5h5'],
-  ['rect', 'M2.2 3.2h11.6v9.6H2.2Z'],
-  ['ellipse', 'M2.2 8a5.8 4.8 0 1 0 11.6 0 5.8 4.8 0 1 0-11.6 0Z'],
-  ['line', 'M2.5 13.2 13.5 2.8'],
-  ['image', 'M2.2 3h11.6v10H2.2Z M3 12 7 8l2.5 2.5L12 8l2 2.5 M6 6.4a1.1 1.1 0 1 0 0 .01'],
-  ['note', 'M2.6 2.8h10.8v7.6l-3 3H2.6Z M13.4 10.4h-3v3'],
-  ['insert', 'M8 2.6v10.8M2.6 8h10.8'],
-  ['pan', 'M4.5 8V3Q4.5 1.5 6 3v4.5V2.5Q6 .5 7.5 2.5V7.5 3Q7.5 1.5 9 3v6 2.5Q9 3.5 10.5 5v4.5L8.5 13H4.5L1.5 9Q1.5 7.5 3 8.5l1.5 1Z'],
-  ['pick', 'M3.5 2 12.5 9 8 10 6.5 14.5Z'],
-  ['polygon', 'M8 2.2 13.8 6.4 11.6 13 4.4 13 2.2 6.4Z'],
-  ['freehand', 'M2.5 10.5C3.5 4 6.5 13 9 7.5S13 3.5 13.5 6'],
-];
-if (entries.length < 60) throw new Error(`Only found ${entries.length} icons`);
-
-function markup(node) {
-  return node
-    .replace(/^<>\s*|\s*<\/>$/g, '')
-    .replace(/<g fill="currentColor" stroke="none">/g, '<g fill="currentColor" stroke="none">')
-    .replace(/strokeWidth=/g, 'stroke-width=')
-    .replace(/strokeLinecap=/g, 'stroke-linecap=')
-    .replace(/strokeLinejoin=/g, 'stroke-linejoin=')
-    .replace(/\{([^}]*)\}/g, '"$1"');
-}
-
 const folder = resolve(root, 'crates/desegnos-ui/assets/icons');
-mkdirSync(folder, { recursive: true });
-for (const [name, node] of entries) {
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" color="#000000">${markup(node)}</svg>\n`;
-  writeFileSync(resolve(folder, `${name}.svg`), svg);
-}
-for (const [name, d] of tools) {
-  writeFileSync(resolve(folder, `tool-${name}.svg`), `<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" color="#000000"><path d="${d}"/></svg>\n`);
-}
-writeFileSync(resolve(folder, 'tool-caret.svg'), '<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10" viewBox="0 0 10 10" fill="currentColor" color="#000000"><path d="M9.6 0.4v9.2H0.4Z"/></svg>\n');
+const wordmark = /^desegnos-wordmark-.*\.svg$/;
 
-// Start-page tile previews: the same line-drawing proportions as src/StartPage.tsx
-// over the canvas dot bed, baked into one alpha mask.
-const previews = {
-  blank: '<path d="M77 60h26M90 47v26"/>',
-  website: '<rect x="6" y="24" width="88" height="55"/><rect x="100" y="24" width="50" height="72"/><rect x="156" y="24" width="22" height="48"/>',
-  'app-screen': '<rect x="66" y="8" width="48" height="104"/>',
-  'slide-deck': '<rect x="60" y="12" width="108" height="61"/><rect x="48" y="26" width="108" height="61"/><rect x="36" y="40" width="108" height="61"/>',
-  'social-image': '<rect x="42" y="8" width="96" height="96"/>',
-};
-const dots = Array.from({ length: 15 }, (_, row) => Array.from({ length: 23 }, (_, column) =>
-  `<circle cx="${4 + column * 8}" cy="${4 + row * 8}" r="0.6"/>`).join('')).join('');
-writeFileSync(resolve(folder, 'start-dots.svg'), `<svg xmlns="http://www.w3.org/2000/svg" width="180" height="120" viewBox="0 0 180 120" color="#000000"><g fill="currentColor">${dots}</g></svg>
-`);
-for (const [name, body] of Object.entries(previews)) {
-  const stroke = name === 'blank'
-    ? `<g fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">${body}</g>`
-    : `<g fill="none" stroke="currentColor" stroke-width="1.5">${body}</g>`;
-  writeFileSync(resolve(folder, `start-${name}.svg`), `<svg xmlns="http://www.w3.org/2000/svg" width="180" height="120" viewBox="0 0 180 120" color="#000000">
-  ${stroke}
-</svg>
-`);
-}
+const names = readdirSync(folder)
+  .filter(name => name.endsWith('.svg') && !wordmark.test(name))
+  .map(name => name.slice(0, -'.svg'.length))
+  .sort();
+if (!names.length) throw new Error(`${folder} has no icons`);
 
-const table = [...entries.map(([name]) => name), ...tools.map(([name]) => `tool-${name}`), 'tool-caret', ...Object.keys(previews).map(name => `start-${name}`), 'start-dots']
+const table = names
   .map(name => `    ("${name}", include_bytes!("../assets/icons/${name}.svg")),`)
   .join('\n');
-writeFileSync(resolve(root, 'crates/desegnos-ui/src/icons.rs'), `// Generated by scripts/generate-gpui-icons.mjs from src/icons.tsx. Do not edit.
-use gpui::{prelude::*, px, svg, Rgba, SharedString, Svg};
+writeFileSync(resolve(root, 'crates/desegnos-ui/src/icons.rs'), `use gpui::{prelude::*, px, svg, Rgba, SharedString, Svg};
 
 pub const ICONS: &[(&str, &[u8])] = &[
 ${table}
@@ -94,4 +30,4 @@ pub fn icon(name: &str, size: f32, color: Rgba) -> Svg {
         .text_color(color)
 }
 `);
-console.log(`Wrote ${entries.length} icons.`);
+console.log(`Wrote ${names.length} icons.`);

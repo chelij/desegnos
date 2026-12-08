@@ -190,9 +190,9 @@ Design uses the shared element tree, properties, linked sizes and editing tools.
 
 `slides_render_a_valid_pdf_and_images_render_png_and_svg` in [export.rs](crates/desegnos-core/tests/export.rs) asserts PNG signature/chunks, SVG dimensions, and a PDF header, page marker and EOF. These structural assertions do not prove appearance or a usable deck. No passing execution record for the current export changes was identified during this review.
 
-Play implements go-to, show, hide, toggle and swap in [play.ts](src/projectCanvas/play.ts). That shared path does not prove slide presentation, exported interaction fidelity or usable app behaviour. Static PNG/SVG/PDF outputs do not carry Play interactions.
+Play implements go-to, show, hide, toggle and swap in [play.ts](../crates/desegnos-ui/src/app/play.ts). That shared path does not prove slide presentation, exported interaction fidelity or usable app behaviour. Static PNG/SVG/PDF outputs do not carry Play interactions.
 
-Reopen uses the shared `.desegnos` database. `split_and_join_round_trip_and_unchanged_parts_keep_their_hash` in [storage.rs](crates/desegnos-storage/tests/storage.rs) checks model round-trip equality; [canvas-smoke.mjs](tests/native/canvas-smoke.mjs) includes “Reopen the saved project from Home”. Neither establishes intended appearance for each output type. No complete edit → export → reopen appearance evidence for the three finished examples was identified in the reviewed sources.
+Reopen uses the shared `.desegnos` database. `split_and_join_round_trip_and_unchanged_parts_keep_their_hash` in [storage.rs](crates/desegnos-storage/tests/storage.rs) checks model round-trip equality; [gpui-editor.mjs](tests/native/gpui-editor.mjs) includes “Reopen the saved project from Home”. Neither establishes intended appearance for each output type. No complete edit → export → reopen appearance evidence for the three finished examples was identified in the reviewed sources.
 
 ## Next milestone: three finished examples
 

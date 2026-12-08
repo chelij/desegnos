@@ -1,4 +1,3 @@
-//! Colour rows and the colour/text-style reference pickers.
 use super::*;
 use super::property_fields::FieldRule;
 use gpui_component::{
@@ -7,8 +6,6 @@ use gpui_component::{
     input::Input,
 };
 
-/// The editor's normalised hex form: lower case, short forms expanded. Named CSS colours and
-/// functional syntaxes are left to the project model, which validates them on commit.
 pub(super) fn colour_hex(value: &str) -> Option<String> {
     let text = value.trim();
     let digits = text.strip_prefix('#')?.to_ascii_lowercase();
@@ -33,17 +30,53 @@ fn colour_hsla(value: &str) -> Option<Hsla> {
 
 impl AppView {
     fn remembered(&self, kind: &str) -> Vec<Hsla> {
-        self.cache
+        let mut seen: Vec<String> = Vec::new();
+        let mut out: Vec<Hsla> = Vec::new();
+        let mut push_hex = |raw: &str| {
+            if out.len() >= 16 {
+                return;
+            }
+            if let Some(hex) = colour_hex(raw)
+                && !seen.iter().any(|existing| existing == &hex)
+                && let Ok(hsla) = Hsla::parse_hex(&hex)
+            {
+                seen.push(hex);
+                out.push(hsla);
+            }
+        };
+        if let Some(list) = self
+            .cache
             .get("property-colours")
             .and_then(|value| value.get(kind))
             .and_then(Value::as_array)
-            .map(|list| {
-                list.iter()
-                    .filter_map(Value::as_str)
-                    .filter_map(colour_hsla)
-                    .collect()
-            })
-            .unwrap_or_default()
+        {
+            for item in list.iter().filter_map(Value::as_str) {
+                push_hex(item);
+            }
+        }
+        fn collect_element_colours(elements: &[desegnos_core::Element], out: &mut Vec<String>) {
+            for el in elements {
+                if let Some(fill) = el.style.fill.as_deref() {
+                    out.push(fill.to_owned());
+                }
+                if let Some(stroke) = el.style.stroke.color.as_deref() {
+                    out.push(stroke.to_owned());
+                }
+                if !el.style.text_style.color.is_empty() {
+                    out.push(el.style.text_style.color.clone());
+                }
+                collect_element_colours(&el.children, out);
+            }
+        }
+        let mut project_colours = Vec::new();
+        for page in &self.session.project().pages {
+            project_colours.push(page.background.clone());
+            collect_element_colours(&page.elements, &mut project_colours);
+        }
+        for raw in project_colours {
+            push_hex(&raw);
+        }
+        out
     }
 
     pub(super) fn remember_colour(&mut self, kind: &str, value: &str) {
@@ -64,20 +97,16 @@ impl AppView {
         self.cache.insert("property-colours".into(), colours);
     }
 
-    /// The fill, stroke or text colour last picked in Properties; new layers start with it,
-    /// like a paint program.
     pub(super) fn remember_picked(&mut self, kind: &str, value: Option<&str>) {
         self.cache.insert(format!("picked-{kind}"), json!(value));
     }
 
-    /// `None` before the first pick, `Some(None)` when the pick cleared the colour.
     pub(super) fn picked(&self, kind: &str) -> Option<Option<String>> {
         self.cache
             .get(&format!("picked-{kind}"))
             .map(|value| value.as_str().map(str::to_owned))
     }
 
-    /// Swatch, colour picker and hex field. `value` is `None` when the selection disagrees.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn colour_field(
         &mut self,
@@ -99,8 +128,6 @@ impl AppView {
         let mut desired = colour_hsla(value.unwrap_or_default())
             .or_else(|| colour_hsla(fallback))
             .unwrap_or_else(|| rgb(0xffffff).into());
-        // An unset colour keeps the picker's own square transparent, so the diagonal slash
-        // behind it shows through and the picker stays clickable.
         if empty {
             desired.a = 0.;
         }
@@ -214,6 +241,52 @@ impl AppView {
                 .small()
                 .featured_colors(remembered),
         );
+        let eyedropper_active = self
+            .eyedropper
+            .as_ref()
+            .is_some_and(|d| d.key == key);
+        let eyedropper_commit = commit.clone();
+        let eyedropper_key = key.to_owned();
+        let eyedropper_btn = div()
+            .id(SharedString::from(format!("{key}-eyedropper")))
+            .flex_none()
+            .w(px(crate::theme::PROPS_FIELD))
+            .h(px(crate::theme::PROPS_FIELD))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(crate::theme::RADIUS_SM))
+            .border_1()
+            .border_color(if eyedropper_active { t.accent } else { t.border })
+            .bg(if eyedropper_active {
+                t.surface_muted
+            } else {
+                t.surface_raised
+            })
+            .cursor_pointer()
+            .tooltip(crate::ui::tip("Pick colour from canvas"))
+            .hover(move |style| style.bg(t.surface_muted))
+            .child(icon(
+                "eyedropper",
+                13.,
+                if eyedropper_active { t.accent } else { t.muted },
+            ))
+            .when(!busy, |btn| {
+                btn.on_click(cx.listener(move |s, _, _, cx| {
+                    if s.eyedropper.as_ref().is_some_and(|d| d.key == eyedropper_key) {
+                        s.eyedropper = None;
+                    } else {
+                        s.eyedropper = Some(super::EyedropperState {
+                            key: eyedropper_key.clone(),
+                            kind,
+                            commit: eyedropper_commit.clone(),
+                            cursor: None,
+                            hex: None,
+                        });
+                    }
+                    cx.notify();
+                }))
+            });
         div()
             .relative()
             .flex()
@@ -227,23 +300,27 @@ impl AppView {
                 div()
                     .flex_1()
                     .min_w(px(0.))
+                    .h(px(crate::theme::PROPS_FIELD))
+                    .flex()
+                    .items_center()
+                    .px(px(crate::theme::SPACE_2))
+                    .rounded(px(crate::theme::RADIUS_SM))
+                    .border_1()
+                    .border_color(t.border)
+                    .bg(t.surface_raised)
                     .child(
                         Input::new(&hex)
                             .small()
-                            .h(px(crate::theme::PROPS_FIELD))
+                            .appearance(false)
                             .w_full()
-                            .rounded(px(crate::theme::RADIUS_SM))
-                            .border_color(t.border)
-                            .bg(t.surface_raised)
                             .text_size(px(crate::theme::TEXT_SM))
                             .disabled(busy),
                     ),
             )
+            .child(eyedropper_btn)
             .children(hint)
     }
 
-    /// Custom / project styles / create-from-this, the reference picker beside a colour or the
-    /// text style picker.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn style_picker(
         &mut self,
@@ -320,7 +397,6 @@ impl AppView {
             )
     }
 
-    /// A style born from the current layer, then referenced so later colour edits follow it.
     fn create_style_from(&mut self, hit: &Hit, reference: &'static str, cx: &mut Context<AppView>) {
         let project = self.session.project();
         if reference == "text" {

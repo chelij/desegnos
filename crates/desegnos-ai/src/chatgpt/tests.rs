@@ -1186,6 +1186,36 @@ async fn failed_system_retirement_preserves_the_accepted_system_registration() {
 }
 
 #[tokio::test]
+async fn existing_account_with_retired_welcome_flag_can_sign_out_and_reconnect() {
+    let fixture = Fixture::new().await;
+    let directory = Directory::new();
+    let vault = ChatgptTestVault::memory();
+    let manager = fixture.manager(&directory, vault.clone());
+    let view = fixture
+        .sign_in(&manager, CredentialStorage::System, None)
+        .await;
+    let id = view.active_account_id.unwrap();
+    drop(manager);
+    let path = directory.0.join("accounts.json");
+    let mut metadata: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    metadata["registrations"][0]["welcomed"] = json!(true);
+    fs::write(&path, serde_json::to_vec(&metadata).unwrap()).unwrap();
+
+    let restarted = fixture.manager(&directory, vault);
+    let view = restarted.view().await;
+    assert_eq!(view.active_account_id, Some(id));
+    assert!(view.accounts[0].connected);
+    assert!(!restarted.sign_out(id).await.unwrap().accounts[0].connected);
+    let reconnected = fixture
+        .sign_in(&restarted, CredentialStorage::System, Some(id))
+        .await;
+    assert_eq!(reconnected.active_account_id, Some(id));
+    assert!(reconnected.accounts[0].connected);
+    let written: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    assert!(written["registrations"][0].get("welcomed").is_none());
+}
+
+#[tokio::test]
 async fn sign_out_revokes_the_saved_client_and_reports_remote_failure_honestly() {
     for remote in [200, 503] {
         let fixture = Fixture::new().await;

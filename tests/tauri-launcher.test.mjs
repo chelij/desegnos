@@ -5,7 +5,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 
-// A fake CLI records the actual child environment; --help must never run Cargo.
 test('Tauri launcher normalizes CI=1 and preserves other CI values', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'desegnos tauri launcher '));
   try {

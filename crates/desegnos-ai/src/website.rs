@@ -1,4 +1,3 @@
-//! Bounded public website snapshots and imported picture downloads.
 use crate::public_fetch::{FetchRequest, PublicFetcher};
 use reqwest::Url;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -270,59 +269,88 @@ impl WebsiteFetcher {
             ));
         }
         let mut downloaded = 0;
-        while let Some(url) = assets.pop_front() {
+        let mut large_asset = false;
+        'asset_batches: while !assets.is_empty() {
             if downloaded >= MAX_SNAPSHOT_ASSETS {
                 snapshot.skipped.push(format!(
                     "Only the first {MAX_SNAPSHOT_ASSETS} page assets are imported"
                 ));
                 break;
             }
-            let Some(file) = asset_file(&url) else {
-                continue;
-            };
-            if files.contains_key(&file) {
-                continue;
+            let parallel_assets: usize = if downloaded == 0 || large_asset { 1 } else { 4 };
+            let limit = parallel_assets
+                .min(MAX_SNAPSHOT_ASSETS - downloaded)
+                .min(((MAX_SNAPSHOT_TOTAL_BYTES - total) / MAX_WEBSITE_FILE_BYTES).max(1));
+            let mut batch = Vec::with_capacity(limit);
+            while batch.len() < limit {
+                let Some(url) = assets.pop_front() else { break };
+                let Some(file) = asset_file(&url) else { continue };
+                if files.contains_key(&file) {
+                    continue;
+                }
+                if batch.iter().any(|(_, pending_file)| *pending_file == file) {
+                    assets.push_front(url);
+                    break;
+                }
+                batch.push((url, file));
             }
-            let extension = file.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
-            match fetcher
-                .document(FetchRequest {
-                    url: url.as_str(),
-                    mimes: ASSET_MIMES,
-                    limit: MAX_WEBSITE_FILE_BYTES,
-                    host_lock: None,
-                })
-                .await
-            {
-                Ok((bytes, _mime, _)) => {
-                    downloaded += 1;
-                    total += bytes.len();
-                    if total > MAX_SNAPSHOT_TOTAL_BYTES {
-                        snapshot
-                            .skipped
-                            .push("Website assets reached the import size limit".into());
-                        break;
-                    }
-                    let stored = if extension == "css" {
-                        localize_same_site(&String::from_utf8_lossy(&bytes), &first).into_bytes()
-                    } else {
-                        bytes
-                    };
-                    if extension == "css" {
-                        for href in desegnos_core::css_urls(&String::from_utf8_lossy(&stored)) {
-                            let Ok(asset) = url.join(&href) else { continue };
-                            if asset.host_str() == first.host_str()
-                                && asset.origin() == first.origin()
-                                && asset_seen.insert(asset.to_string())
-                            {
-                                assets.push_back(asset);
+            let mut jobs = batch.into_iter();
+            let download = |job: Option<(Url, String)>| async move {
+                let (url, file) = job?;
+                let result = fetcher
+                    .document(FetchRequest {
+                        url: url.as_str(),
+                        mimes: ASSET_MIMES,
+                        limit: MAX_WEBSITE_FILE_BYTES,
+                        host_lock: None,
+                    })
+                    .await;
+                Some((url, file, result))
+            };
+            let (a, b, c, d) = tokio::join!(
+                download(jobs.next()),
+                download(jobs.next()),
+                download(jobs.next()),
+                download(jobs.next()),
+            );
+            for (url, file, result) in [a, b, c, d].into_iter().flatten() {
+                match result {
+                    Ok((bytes, _mime, _)) => {
+                        downloaded += 1;
+                        large_asset |= bytes.len() >= 1024 * 1024;
+                        total += bytes.len();
+                        if total > MAX_SNAPSHOT_TOTAL_BYTES {
+                            snapshot
+                                .skipped
+                                .push("Website assets reached the import size limit".into());
+                            break 'asset_batches;
+                        }
+                        let css = file
+                            .rsplit('.')
+                            .next()
+                            .is_some_and(|ext| ext.eq_ignore_ascii_case("css"));
+                        let stored = if css {
+                            localize_same_site(&String::from_utf8_lossy(&bytes), &first).into_bytes()
+                        } else {
+                            bytes
+                        };
+                        if css {
+                            for href in desegnos_core::css_urls(&String::from_utf8_lossy(&stored)) {
+                                let Ok(asset) = url.join(&href) else { continue };
+                                if asset.host_str() == first.host_str()
+                                    && asset.origin() == first.origin()
+                                    && asset_seen.insert(asset.to_string())
+                                {
+                                    assets.push_back(asset);
+                                }
                             }
                         }
+                        files.insert(file, stored);
                     }
-                    files.insert(file, stored);
+                    Err(reason) => snapshot
+                        .skipped
+                        .push(format!("{url}: asset skipped, it {reason}")),
                 }
-                Err(reason) => snapshot
-                    .skipped
-                    .push(format!("{url}: asset skipped, it {reason}")),
             }
         }
         snapshot.files = files.into_iter().collect();

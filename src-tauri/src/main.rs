@@ -1,15 +1,14 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 #[cfg(all(not(debug_assertions), dev))]
-compile_error!("Release builds must embed the frontend: enable the custom-protocol feature.");
+compile_error!("Release builds require the custom-protocol feature.");
 
 mod ai_access;
 mod ai_job;
 mod ai_settings;
+mod browser_capture;
 mod chatgpt;
 mod clipboard;
-#[cfg(test)]
-mod contract;
 mod crash_report;
 mod data_location;
 mod export;
@@ -17,7 +16,7 @@ mod file_dialogs;
 mod fonts;
 mod generation;
 mod identity;
-mod image_drop;
+mod inline_edit;
 #[cfg(target_os = "linux")]
 mod linux_startup;
 mod local_site;
@@ -36,18 +35,15 @@ mod testing;
 mod updates;
 mod usage;
 mod website_import;
+mod web_reference;
+#[cfg(target_os = "linux")]
+mod temporary_searxng;
 mod workspace;
-
-include!(concat!(env!("OUT_DIR"), "/registered_commands.rs"));
 
 use tauri::Manager;
 
 fn main() {
-    // The packaged entry point starts the native editor. The same executable remains
-    // the service host when GPUI connects through its inherited private pipe.
-    if !cfg!(feature = "native-tests")
-        && !std::env::args().any(|arg| matches!(arg.as_str(), "--gpui-backend" | "--web-editor"))
-    {
+    if !std::env::args().any(|arg| arg == "--gpui-backend") {
         let executable = match std::env::current_exe() {
             Ok(path) => path.with_file_name(if cfg!(windows) { "desegnos-gpui.exe" } else { "desegnos-gpui" }),
             Err(error) => { eprintln!("Desegnos could not find its editor: {error}"); std::process::exit(1); }
@@ -76,18 +72,12 @@ fn main() {
         eprintln!("Desegnos could not prepare its graphics startup: {error}");
         std::process::exit(1);
     }
-    let builder = tauri::Builder::default()
+    tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(updates::UpdateState::default())
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_clipboard_manager::init());
-    #[cfg(feature = "native-tests")]
-    let builder = builder.plugin(tauri_plugin_wdio_webdriver::init());
-    builder
-        .on_window_event(image_drop::handle)
+        .plugin(tauri_plugin_clipboard_manager::init())
         .setup(|app| {
-            // Startup storage failures come first: nothing is managed until the folder that
-            // holds Desegnos's own files has been proven usable.
             file_dialogs::note_missing_portal();
             let mut data = match data_location::start(app.handle()) {
                 Ok(data) => data,
@@ -104,6 +94,7 @@ fn main() {
                 }
             };
             app.manage(data);
+            app.manage(web_reference::WebSearchState::default());
             app.manage(std::sync::Mutex::new(services.workspace));
             app.manage(std::sync::Mutex::new(services.exports));
             app.manage(std::sync::Mutex::new(local_site::LocalSite::default()));
@@ -116,26 +107,11 @@ fn main() {
             app.manage(std::sync::Mutex::new(services.settings));
             app.manage(std::sync::Mutex::new(services.generation));
             app.manage(std::sync::Mutex::new(services.identity));
+            app.manage(std::sync::Mutex::new(inline_edit::InlineEditState::default()));
             shutdown::install(app.handle().clone())?;
-            if std::env::args().any(|arg| arg == "--gpui-backend") {
-                native_rpc::start(app.handle().clone());
-                return Ok(());
-            }
-            // The editor window is created only now, so its commands work from the first render.
-            let config = app
-                .config()
-                .app
-                .windows
-                .iter()
-                .find(|window| window.label == "editor")
-                .cloned()
-                .ok_or("The editor window is not configured.")?;
-            let window =
-                tauri::WebviewWindowBuilder::from_config(app.handle(), &config)?.build()?;
-            window.show()?;
+            native_rpc::start(app.handle().clone());
             Ok(())
         })
-        .invoke_handler(registered_commands!())
         .build(tauri::generate_context!())
         .expect("Desegnos could not start its native application")
         .run(|_app, event| {
@@ -145,8 +121,6 @@ fn main() {
         });
 }
 
-/// Every service that keeps Desegnos's own files, built before anything is managed. They share
-/// one `SwitchGuard`, so a running AI job in any of them blocks switching projects.
 struct Services {
     workspace: workspace::Workspace,
     settings: ai_settings::AiSettingsStore,
@@ -156,8 +130,6 @@ struct Services {
 }
 
 impl Services {
-    /// Builds the services on the chosen data folder. A storage failure can then be retried with
-    /// another folder without leaving half-managed state behind.
     fn initialize(
         app: &tauri::AppHandle,
         data: &std::path::Path,
@@ -176,7 +148,6 @@ impl Services {
     }
 }
 
-/// Reports the startup failure on stderr and stops, as the error dialog's Quit offers.
 fn quit(problem: &data_location::Problem) -> ! {
     crash_report::finish();
     eprintln!("{problem}");

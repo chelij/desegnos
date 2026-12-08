@@ -6,6 +6,14 @@ use crate::{
     ui,
 };
 
+const MENU_PADDING: f32 = 4.;
+const MENU_BORDER: f32 = 1.;
+const MENU_EDGE: f32 = 8.;
+const MENU_GAP: f32 = 2.;
+const MENU_MIN_WIDTH: f32 = 220.;
+const MENU_MAX_WIDTH: f32 = 340.;
+const MENU_ROW_INSET: f32 = MENU_PADDING + 2. * MENU_BORDER;
+
 impl AppView {
     pub(super) fn choosing_file(&self) -> bool {
         fn picker(name: &str) -> bool {
@@ -26,20 +34,12 @@ impl AppView {
         })
     }
     pub(super) fn show_panel(&mut self, panel: &'static str, cx: &mut Context<Self>) {
-        // The grid surface builds its draft from the project's settings every time it opens, so
-        // a closed-without-saving draft is dropped and re-opening it while it is already up
-        // keeps the draft, as a mounted form would.
         if panel == "grid" && self.panel != Some(panel) {
             self.reset_grid_draft();
         }
         self.panel = Some(panel);
         match panel {
             "history" => self.invoke("get_project_history", json!({}), cx),
-            "ai" => self.invoke("get_ai_settings", json!({"refreshModels":false}), cx),
-            "settings" => {
-                self.invoke("get_app_settings", json!({}), cx);
-                self.invoke("get_project_location", json!({}), cx);
-            }
             "generation" => {
                 self.invoke(
                     "get_generation",
@@ -57,22 +57,49 @@ impl AppView {
         cx.notify();
     }
 
+    pub(super) fn showing_settings(&self, section: SettingsSection) -> bool {
+        self.panel == Some("settings") && self.settings_section == section
+    }
+
+    pub(super) fn open_settings(&mut self, section: SettingsSection, cx: &mut Context<Self>) {
+        if self.showing_settings(section) {
+            return;
+        }
+        self.clear_settings_credentials();
+        self.panel = Some("settings");
+        self.settings_section = section;
+        match section {
+            SettingsSection::General => {
+                self.invoke("get_app_settings", json!({}), cx);
+                self.invoke("get_project_location", json!({}), cx);
+            }
+            SettingsSection::Appearance => self.invoke("get_app_settings", json!({}), cx),
+            SettingsSection::Ai => self.invoke("get_ai_settings", json!({"refreshModels":false}), cx),
+            SettingsSection::WebSearch => {
+                self.cache.remove("web-search-settings-view");
+                self.cache.remove("web-search-provider-draft");
+                self.cache.remove("web-search-settings-error");
+                self.fields.reset_prefix("web-search-setting-");
+                self.invoke("get_web_search_settings", json!({}), cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn clear_settings_credentials(&mut self) {
+        if self.showing_settings(SettingsSection::WebSearch) {
+            self.fields.reset("web-search-setting-key");
+        }
+        if self.showing_settings(SettingsSection::Ai) {
+            self.fields.reset("ai-key");
+            self.fields.reset("image-key");
+            self.cache.remove("ai-replacing-key");
+        }
+    }
+
     pub(super) fn close_tab(&mut self, id: String, cx: &mut Context<Self>) {
         self.flush_properties(cx);
         self.invoke("__close_project", json!({"projectId":id}), cx);
-    }
-
-    pub(super) fn prepare_generation(&mut self, cx: &mut Context<Self>) {
-        self.flush_properties(cx);
-        let project = self.session.project();
-        let elements = self
-            .selection()
-            .iter()
-            .map(|h| h.element.id)
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect::<Vec<_>>();
-        self.invoke("prepare_generation",json!({"projectId":project.id,"revision":project.revision,"elementIds":if elements.is_empty(){None}else{Some(elements)}}),cx);
     }
 
     pub(super) fn prepare_export(&mut self, cx: &mut Context<Self>) {
@@ -97,26 +124,14 @@ impl AppView {
             .any(|page| page.output == desegnos_core::OutputType::Webpage)
     }
 
-    fn generation_job(&self) -> Value {
+    pub(super) fn generation_job(&self) -> Value {
         self.cache.get("generation").cloned().unwrap_or(Value::Null)
-    }
-
-    fn generation_can_stop(&self) -> bool {
-        matches!(
-            self.generation_job()["status"].as_str(),
-            Some("prepared" | "generating" | "ready" | "applying")
-        ) || self.pending.iter().any(|p| {
-            matches!(
-                p.command.as_str(),
-                "prepare_generation" | "start_generation" | "retry_generation"
-            )
-        })
     }
 
     fn generation_working(&self) -> bool {
         matches!(
             self.generation_job()["status"].as_str(),
-            Some("generating" | "ready" | "applying")
+            Some("generating" | "ready" | "blocked" | "applying")
         ) || self.pending.iter().any(|p| {
             matches!(
                 p.command.as_str(),
@@ -130,7 +145,7 @@ impl AppView {
         })
     }
 
-    fn nothing_to_generate(&self) -> bool {
+    pub(super) fn nothing_to_generate(&self) -> bool {
         !(self.workspace["canGenerateFromBrief"] == true
             || self
                 .session
@@ -173,10 +188,8 @@ impl AppView {
             )
     }
 
-    /// The single 44px app bar from `src/AppBar.tsx`.
     pub(super) fn render_header(&self, window: &Window, cx: &Context<Self>) -> Div {
         let t = theme::tokens(cx);
-        // `@media (max-width: 1100px)` in `src/shell.css`: the labelled actions square up.
         let compact = f32::from(window.viewport_size().width) <= 1100.;
         let on_start = self.home || self.workspace["project"].is_null();
         let project_open = self.workspace["project"].is_object();
@@ -457,64 +470,14 @@ impl AppView {
             actions =
                 actions.child(export.on_click(cx.listener(|s, _, _, cx| s.show_panel("export", cx))));
         }
-        if !ai_connected && self.panel != Some("ai") {
+        if !ai_connected && !self.showing_settings(SettingsSection::Ai) {
             actions = actions.child(
                 ui::button("bar-connect-ai", "Connect AI", cx)
                     .px(px(theme::SPACE_4))
                     .border_color(rgba(0x00000000))
                     .tooltip(ui::tip("Connect AI to generate"))
-                    .on_click(cx.listener(|s, _, _, cx| s.show_panel("ai", cx))),
+                    .on_click(cx.listener(|s, _, _, cx| s.open_settings(SettingsSection::Ai, cx))),
             );
-        }
-        let job = self.generation_job();
-        if (!job.is_null() || self.generation_can_stop())
-            && self.panel != Some("generation")
-            && !on_start
-            && project_open
-        {
-            actions = actions.child(
-                ui::icon_button("bar-ai-log", "note", cx)
-                    .tooltip(ui::tip("AI conversation"))
-                    .on_click(cx.listener(|s, _, _, cx| {
-                        s.show_panel("generation", cx)
-                    })),
-            );
-        }
-        if !on_start && project_open {
-            if self.generation_can_stop() {
-                let stop = ui::button("bar-stop", "Stop", cx)
-                    .tooltip(ui::tip("Stop generation (Esc)"));
-                actions = actions.child(stop.on_click(cx.listener(|s, _, _, cx| {
-                    let id = s.generation_job()["jobId"].clone();
-                    if id.is_null() {
-                        s.panel = None;
-                        cx.notify();
-                    } else {
-                        s.invoke("cancel_generation", json!({"jobId":id}), cx);
-                    }
-                })));
-            } else {
-                let working = self.generation_working();
-                let disabled = self.nothing_to_generate() || working;
-                let tooltip = if self.nothing_to_generate() {
-                    "Describe at least one request first."
-                } else if working {
-                    "Wait for the current generation to finish."
-                } else if !ai_connected {
-                    "Connect AI to generate"
-                } else {
-                    "Generate the described changes"
-                };
-                let generate = ui::primary_button("bar-generate", "Generate", cx)
-                    .tooltip(ui::tip(tooltip));
-                actions = actions.child(if disabled {
-                    ui::disabled(generate)
-                } else if !ai_connected {
-                    generate.on_click(cx.listener(|s, _, _, cx| s.show_panel("ai", cx)))
-                } else {
-                    generate.on_click(cx.listener(|s, _, _, cx| s.prepare_generation(cx)))
-                });
-            }
         }
         bar.child(actions)
     }
@@ -524,7 +487,6 @@ impl AppView {
         let project = self.workspace["project"].is_object();
         let can_edit = project && !on_start;
         let recovery = self.recoveries();
-        // React disables AI style only while a generation is in flight, not for a local save.
         let working = self.generation_working();
         let recent = self
             .cache
@@ -651,12 +613,6 @@ impl AppView {
             ));
         }
         items.push(separator("ai-divider"));
-        items.push(menu_item(
-            "ai-settings",
-            "AI settings",
-            MenuAction::AiSettings,
-            false,
-        ));
         let mode = self.session.project().generation_mode;
         let mut style = menu_item("ai-style", "AI style", MenuAction::Home, !can_edit || working);
         style.action = None;
@@ -696,52 +652,7 @@ impl AppView {
             !can_edit,
         ));
         items.push(separator("help-divider"));
-        let show_start = self
-            .cache
-            .get("get_app_settings")
-            .is_none_or(|settings| settings["showStartPage"] != false);
-        let theme = self
-            .cache
-            .get("get_app_settings")
-            .and_then(|settings| settings["editorTheme"].as_str())
-            .unwrap_or("system");
-        let mut preferences = menu_item("preferences", "Preferences", MenuAction::Home, false);
-        preferences.action = None;
-        preferences.children = vec![
-            checked_menu_item(
-                "show-start-page",
-                "Show start page on launch",
-                MenuAction::ShowStartPage(!show_start),
-                false,
-                show_start,
-            ),
-            separator("preferences-divider"),
-            {
-                let mut appearance =
-                    menu_item("appearance", "Editor theme", MenuAction::Home, false);
-                appearance.action = None;
-                appearance.children = [("system", "System"), ("light", "Light"), ("dark", "Dark")]
-                    .into_iter()
-                    .map(|(value, label)| {
-                        checked_menu_item(
-                            &format!("theme-{value}"),
-                            label,
-                            MenuAction::Theme(value),
-                            false,
-                            theme == value,
-                        )
-                    })
-                    .collect();
-                appearance
-            },
-            menu_item(
-                "project-location",
-                "Default project location",
-                MenuAction::ProjectLocation,
-                false,
-            ),
-        ];
-        items.push(preferences);
+        items.push(menu_item("settings", "Settings…", MenuAction::Settings(SettingsSection::General), false));
         items.push(menu_item(
             "check-updates",
             "Check for updates…",
@@ -768,7 +679,7 @@ impl AppView {
         self.menu_active = None;
         self.menu_search.clear();
         match action {
-            MenuAction::Home => {
+            MenuAction::Home | MenuAction::New => {
                 self.flush_properties(cx);
                 self.web = None;
                 self.preview_url = None;
@@ -781,16 +692,6 @@ impl AppView {
             MenuAction::BackToCanvas => {
                 self.home = false;
                 window.focus(&self.focus);
-            }
-            MenuAction::New => {
-                self.flush_properties(cx);
-                self.web = None;
-                self.preview_url = None;
-                self.play = None;
-                self.hold_pan = false;
-                self.hold_zoom = false;
-                self.cache.remove("playing-preview");
-                self.home = true;
             }
             MenuAction::Open => self.open(window, cx),
             MenuAction::OpenFolder => {
@@ -819,18 +720,11 @@ impl AppView {
             MenuAction::OpenInBrowser => {
                 self.invoke("open_in_browser", json!({"projectId":self.session.project().id}), cx)
             }
-            MenuAction::AiSettings => self.show_panel("ai", cx),
+            MenuAction::Settings(section) => self.open_settings(section, cx),
             MenuAction::SetMode(mode) => self.execute(Command::SetGenerationMode { mode }, cx),
             MenuAction::StyleGuide => self.show_panel("style", cx),
             MenuAction::ImportContext => self.show_panel("import", cx),
             MenuAction::ProjectBrief => self.show_panel("project", cx),
-            MenuAction::ShowStartPage(value) => {
-                self.invoke("set_show_start_page", json!({"value":value}), cx)
-            }
-            MenuAction::Theme(value) => {
-                self.invoke("set_editor_theme", json!({"value":value}), cx)
-            }
-            MenuAction::ProjectLocation => self.show_panel("settings", cx),
             MenuAction::CheckUpdates => {
                 self.invoke("check_for_updates", json!({}), cx);
                 self.show_panel("updates", cx);
@@ -840,7 +734,6 @@ impl AppView {
         cx.notify();
     }
 
-    /// Opens the editor menu, highlighting its first or last row as ArrowDown/ArrowUp do.
     pub(super) fn open_menu(&mut self, last: bool, cx: &mut Context<Self>) {
         let rows = menu_rows(&self.menu_entries(), false);
         self.panel = Some("menu");
@@ -874,6 +767,15 @@ impl AppView {
         cx.notify();
     }
 
+    fn hover_menu_row(&mut self, entry: &MenuEntry, in_submenu: bool, cx: &mut Context<Self>) {
+        if !in_submenu {
+            self.menu_sub = (!entry.children.is_empty()).then(|| entry.id.clone());
+        }
+        self.menu_active = Some(entry.id.clone());
+        self.menu_search.clear();
+        cx.notify();
+    }
+
     fn menu_back(&mut self, cx: &mut Context<Self>) {
         if let Some(sub) = self.menu_sub.take() {
             self.menu_active = Some(sub);
@@ -894,13 +796,11 @@ impl AppView {
             return;
         }
         if let Some(action) = entry.action.clone() {
-            // React's close restores the trigger's focus before running the command.
             window.focus(&self.menu_focus);
             self.run_menu(action, window, cx);
         }
     }
 
-    /// React's editor-menu keyboard: arrows, Home/End, submenu in and out, Tab and type-ahead.
     pub(super) fn menu_key(
         &mut self,
         key: &str,
@@ -912,44 +812,37 @@ impl AppView {
         let (level, inline) = match self
             .menu_sub
             .as_deref()
-            .and_then(|id| find_submenu(&entries, id, 0.).map(|(entry, _)| entry))
+            .and_then(|id| entries.iter().find(|entry| entry.id == id))
         {
-            Some(entry) => (entry.children, true),
+            Some(entry) => (entry.children.clone(), true),
             None => (entries, false),
         };
         let rows = menu_rows(&level, inline);
         let active = rows
             .iter()
-            .position(|row| self.menu_active.as_deref() == Some(row.id.as_str()))
-            .unwrap_or(0);
+            .position(|row| self.menu_active.as_deref() == Some(row.id.as_str()));
         let key = normalized(key);
+        if rows.is_empty() && matches!(key.as_str(), "down" | "up") {
+            return true;
+        }
+        if rows.is_empty() && matches!(key.as_str(), "home" | "end") {
+            self.menu_active = None;
+            self.menu_search.clear();
+            cx.notify();
+            return true;
+        }
+        if let Some(next) = Self::menu_move(rows.len(), active, &key) {
+            self.menu_active = Some(rows[next].id.clone());
+            self.menu_search.clear();
+            cx.notify();
+            return true;
+        }
         match key.as_str() {
-            "down" | "up" => {
-                if rows.is_empty() {
-                    return true;
-                }
-                let next = if key == "down" {
-                    (active + 1) % rows.len()
-                } else {
-                    (active + rows.len() - 1) % rows.len()
-                };
-                self.menu_active = Some(rows[next].id.clone());
-                self.menu_search.clear();
-                cx.notify();
-                true
-            }
-            "home" | "end" => {
-                let row = if key == "home" { rows.first() } else { rows.last() };
-                self.menu_active = row.map(|row| row.id.clone());
-                self.menu_search.clear();
-                cx.notify();
-                true
-            }
             "right" => {
                 if inline {
                     return false;
                 }
-                match rows.get(active) {
+                match rows.get(active.unwrap_or(0)) {
                     Some(row) if !row.children.is_empty() => {
                         let entry = row.clone();
                         self.open_submenu(&entry, cx);
@@ -958,7 +851,6 @@ impl AppView {
                     _ => true,
                 }
             }
-            // A submenu goes back to the row that opened it; the root menu has nowhere to go.
             "left" => {
                 if inline {
                     self.menu_back(cx);
@@ -977,7 +869,7 @@ impl AppView {
                 self.close_menu(window, cx);
                 true
             }
-            "enter" => match rows.get(active) {
+            "enter" => match rows.get(active.unwrap_or(0)) {
                 Some(row) => {
                     let entry = row.clone();
                     self.menu_activate(&entry, window, cx);
@@ -1002,8 +894,9 @@ impl AppView {
                 }
                 self.menu_search.push_str(&key.to_lowercase());
                 self.menu_search_at = now;
+                let start = active.map_or(0, |i| i + 1);
                 for offset in 0..rows.len() {
-                    let row = &rows[(active + 1 + offset) % rows.len()];
+                    let row = &rows[(start + offset) % rows.len()];
                     if row.label.to_lowercase().starts_with(&self.menu_search) {
                         self.menu_active = Some(row.id.clone());
                         cx.notify();
@@ -1015,23 +908,19 @@ impl AppView {
         }
     }
 
-    /// `.editor-menu`: the dropdown under the Menu button, its submenus opening beside it.
     pub(super) fn render_menu_dropdown(
         &self,
         window: &Window,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         let bounds = self.menu_bounds.get();
-        let height = f32::from(window.viewport_size().height);
-        // The button's own 12px padding sits inside the captured box.
-        let left = (f32::from(bounds.left()) - 12.).max(8.);
-        let top = f32::from(bounds.bottom()) + 4.;
-        let scrim = div()
-            .id("menu-scrim")
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
+        let viewport = window.viewport_size();
+        let left = (bounds.left() - px(12.)).clamp(
+            px(MENU_EDGE),
+            (viewport.width - px(MENU_EDGE + MENU_MIN_WIDTH)).max(px(MENU_EDGE)),
+        );
+        let top = bounds.bottom() + px(4.);
+        let scrim = Self::menu_scrim("menu-scrim")
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|s, _, _, cx| {
@@ -1043,56 +932,35 @@ impl AppView {
                 }),
             );
         let entries = self.menu_entries();
-        let panel = self.menu_level(
-            &entries,
-            left,
-            top,
-            height,
-            None,
-            cx,
-        );
-        let mut root = scrim.child(panel);
-        if let Some(sub) = self.menu_sub.as_deref()
-            && let Some((entry, y)) = find_submenu(&entries, sub, top)
-        {
-            let sub_left = left + f32::from(self.menu_width.get()) + 2.;
-            root = root.child(self.menu_level(
-                &entry.children,
-                sub_left,
-                y,
-                height,
-                Some(entry.label.clone()),
-                cx,
-            ));
-        }
-        root
+        scrim.child(
+            self.menu_level(&entries, None, cx)
+                .absolute()
+                .left(left)
+                .top(top)
+                .max_w((viewport.width - left - px(MENU_EDGE))
+                    .clamp(px(MENU_MIN_WIDTH), px(MENU_MAX_WIDTH)))
+                .max_h((viewport.height - top - px(MENU_EDGE)).max(px(32.))),
+        )
     }
 
     fn menu_level(
         &self,
         entries: &[MenuEntry],
-        left: f32,
-        top: f32,
-        viewport: f32,
-        submenu_of: Option<String>,
+        submenu_of: Option<&str>,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         let t = crate::theme::tokens(cx);
-        let id = match &submenu_of {
-            Some(label) => SharedString::from(format!("editor-menu-{label}")),
+        let id = match submenu_of {
+            Some(id) => SharedString::from(format!("editor-menu-{id}")),
             None => SharedString::from("editor-menu"),
         };
         let mut panel = div()
             .id(id)
-            .absolute()
-            .left(px(left))
-            .top(px(top))
-            .min_w(px(220.))
-            .max_h(px((viewport - 16.).max(80.)))
+            .min_w(px(MENU_MIN_WIDTH))
             .flex()
             .flex_col()
             .gap(px(1.))
-            .p(px(4.))
+            .p(px(MENU_PADDING))
             .overflow_y_scroll()
             .rounded(px(crate::theme::RADIUS_LG))
             .border_1()
@@ -1101,20 +969,7 @@ impl AppView {
             .text_color(t.text)
             .shadow(t.shadow_2())
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(
-                gpui::canvas(
-                    {
-                        let width = self.menu_width.clone();
-                        move |painted: Bounds<Pixels>, _, _| width.set(painted.size.width)
-                    },
-                    |_, _, _, _| {},
-                )
-                .absolute()
-                .top_0()
-                .left_0()
-                .size_full(),
-            );
+            .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation());
         for entry in entries.iter() {
             if entry.separator {
                 panel = panel.child(
@@ -1122,12 +977,10 @@ impl AppView {
                         .my(px(crate::theme::SPACE_2))
                         .mx(px(6.))
                         .h(px(1.))
-                        .w_full()
                         .bg(t.border_soft),
                 );
                 continue;
             }
-            // A third level has no room for another flyout, so its rows open inline.
             if submenu_of.is_some() && !entry.children.is_empty() {
                 panel = panel.child(
                     div()
@@ -1146,29 +999,42 @@ impl AppView {
                                 .my(px(crate::theme::SPACE_2))
                                 .mx(px(6.))
                                 .h(px(1.))
-                                .w_full()
                                 .bg(t.border_soft),
                         );
                     } else {
-                        panel = panel.child(self.menu_row(child, cx));
+                        panel = panel.child(self.menu_row(child, true, cx));
                     }
                 }
                 continue;
             }
-            panel = panel.child(self.menu_row(entry, cx));
+            let mut row = self.menu_row(entry, submenu_of.is_some(), cx);
+            if submenu_of.is_none()
+                && !entry.disabled
+                && !entry.children.is_empty()
+                && self.menu_sub.as_deref() == Some(entry.id.as_str())
+            {
+                let flyout = self.menu_level(&entry.children, Some(&entry.id), cx);
+                row = row.child(menu_flyout(flyout));
+            }
+            panel = panel.child(row);
         }
         panel
     }
 
-    fn menu_row(&self, entry: &MenuEntry, cx: &Context<Self>) -> Stateful<Div> {
+    fn menu_row(
+        &self,
+        entry: &MenuEntry,
+        in_submenu: bool,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
         let t = crate::theme::tokens(cx);
         let row_id = SharedString::from(format!("menu-row-{}", entry.id));
-        let active = self.menu_active.as_deref() == Some(entry.id.as_str());
+        let active = self.menu_active.as_deref() == Some(entry.id.as_str())
+            || self.menu_sub.as_deref() == Some(entry.id.as_str());
         let mut row = div()
             .id(row_id)
             .h(px(crate::theme::CONTROL_MD))
             .min_h(px(crate::theme::CONTROL_MD))
-            .w_full()
             .flex()
             .items_center()
             .gap(px(crate::theme::SPACE_3))
@@ -1201,6 +1067,7 @@ impl AppView {
                 div()
                     .flex_1()
                     .min_w(px(0.))
+                    .truncate()
                     .child(entry.label.clone()),
             );
         if !entry.shortcut.is_empty() {
@@ -1219,21 +1086,18 @@ impl AppView {
         if entry.disabled {
             return row.opacity(0.4);
         }
-        if !entry.children.is_empty() {
-            let opened = self.menu_sub.as_deref() == Some(entry.id.as_str());
-            if opened {
-                row = row.bg(t.selected);
+        let hover_entry = entry.clone();
+        row = row.cursor_pointer().on_hover(cx.listener(move |s, hovered, _, cx| {
+            if *hovered {
+                s.hover_menu_row(&hover_entry, in_submenu, cx);
             }
+        }));
+        if !entry.children.is_empty() {
             let submenu = entry.clone();
-            return row
-                .cursor_pointer()
-                .hover(move |d| d.bg(t.selected))
-                .on_click(cx.listener(move |s, _, _, cx| s.open_submenu(&submenu, cx)));
+            return row.on_click(cx.listener(move |s, _, _, cx| s.open_submenu(&submenu, cx)));
         }
         if let Some(action) = entry.action.clone() {
             row = row
-                .cursor_pointer()
-                .hover(move |d| d.bg(t.selected))
                 .active(move |d| d.bg(t.accent_tint))
                 .on_click(cx.listener(move |s, _, w, cx| {
                     w.focus(&s.menu_focus);
@@ -1261,14 +1125,11 @@ pub(super) enum MenuAction {
     RecoverUnsaved,
     Export,
     OpenInBrowser,
-    AiSettings,
+    Settings(SettingsSection),
     SetMode(desegnos_core::GenerationMode),
     StyleGuide,
     ImportContext,
     ProjectBrief,
-    ShowStartPage(bool),
-    Theme(&'static str),
-    ProjectLocation,
     CheckUpdates,
     Help,
 }
@@ -1317,8 +1178,6 @@ fn checked_menu_item(
         ..menu_item(id, label, action, disabled)
     }
 }
-/// The rows a menu level can highlight with the keyboard, in render order. A submenu draws
-/// its third level inline, so those child rows stand in for their header.
 fn menu_rows(entries: &[MenuEntry], inline: bool) -> Vec<MenuEntry> {
     let mut rows = vec![];
     for entry in entries {
@@ -1339,21 +1198,59 @@ fn menu_rows(entries: &[MenuEntry], inline: bool) -> Vec<MenuEntry> {
     }
     rows
 }
-/// The open submenu's entry and its row offset, so the flyout lines up with its parent.
-fn find_submenu(entries: &[MenuEntry], id: &str, top: f32) -> Option<(MenuEntry, f32)> {
-    let mut y = top + 4.;
-    for entry in entries {
-        if entry.separator {
-            y += 18.;
-            continue;
-        }
-        if entry.id == id {
-            return Some((entry.clone(), y));
-        }
-        y += crate::theme::CONTROL_MD + 1.;
-    }
-    None
+fn menu_flyout(flyout: Stateful<Div>) -> impl IntoElement {
+    gpui::canvas(
+        move |trigger: Bounds<Pixels>, window, cx| {
+            if !window.content_mask().bounds.intersects(&trigger) {
+                return;
+            }
+            let viewport = window.viewport_size();
+            let inset = px(MENU_ROW_INSET + MENU_GAP + MENU_EDGE);
+            let left_space = trigger.left() - inset;
+            let right_space = viewport.width - trigger.right() - inset;
+            let mut flyout = flyout
+                .max_w(left_space.max(right_space).clamp(px(MENU_MIN_WIDTH), px(MENU_MAX_WIDTH)))
+                .max_h((viewport.height - px(2. * MENU_EDGE)).max(px(32.)))
+                .into_any_element();
+            let size = flyout.layout_as_root(
+                size(AvailableSpace::MaxContent, AvailableSpace::MaxContent),
+                window,
+                cx,
+            );
+            window.defer_draw(flyout, flyout_origin(trigger, size, viewport), 1);
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
 }
+
+fn flyout_origin(
+    trigger: Bounds<Pixels>,
+    flyout: Size<Pixels>,
+    viewport: Size<Pixels>,
+) -> Point<Pixels> {
+    let inset = px(MENU_ROW_INSET + MENU_GAP);
+    let right = trigger.right() + inset;
+    let left = trigger.left() - inset - flyout.width;
+    let margin = px(MENU_EDGE);
+    let last_x = (viewport.width - margin - flyout.width).max(margin);
+    let x = if right <= last_x {
+        right
+    } else if left >= margin || trigger.left() > viewport.width - trigger.right() {
+        left
+    } else {
+        right
+    };
+    let top = trigger.top() - px(MENU_ROW_INSET);
+    point(
+        x.clamp(margin, last_x),
+        top.clamp(margin, (viewport.height - margin - flyout.height).max(margin)),
+    )
+}
+
 fn separator(id: &str) -> MenuEntry {
     MenuEntry {
         id: id.into(),
@@ -1364,5 +1261,42 @@ fn separator(id: &str) -> MenuEntry {
         checked: false,
         separator: true,
         children: vec![],
+    }
+}
+
+#[cfg(test)]
+mod menu_layout_tests {
+    use super::flyout_origin;
+    use gpui::{Bounds, Pixels, point, px, size};
+
+    fn trigger(x: f32, y: f32) -> Bounds<Pixels> {
+        Bounds {
+            origin: point(px(x), px(y)),
+            size: size(px(208.), px(26.)),
+        }
+    }
+
+    #[test]
+    fn flyout_lines_up_with_trigger_content_on_the_right() {
+        assert_eq!(
+            flyout_origin(trigger(744., 382.), size(px(220.), px(68.)), size(px(1380.), px(900.))),
+            point(px(960.), px(376.)),
+        );
+    }
+
+    #[test]
+    fn flyout_flips_to_the_left_without_covering_its_trigger() {
+        assert_eq!(
+            flyout_origin(trigger(744., 382.), size(px(220.), px(68.)), size(px(1000.), px(900.))),
+            point(px(516.), px(376.)),
+        );
+    }
+
+    #[test]
+    fn flyout_shifts_up_to_remain_visible_near_the_bottom_edge() {
+        assert_eq!(
+            flyout_origin(trigger(500., 530.), size(px(220.), px(190.)), size(px(1000.), px(600.))),
+            point(px(716.), px(402.)),
+        );
     }
 }

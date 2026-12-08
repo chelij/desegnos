@@ -1,7 +1,6 @@
 use super::*;
 use desegnos_core::{CanvasPlacement, PageSize, ReferencePlacement};
 
-/// The gap React's push-apart leaves between boundaries it separates.
 const PUSH_GAP: f64 = 40.;
 
 fn push(mover: &mut Rect, stayer: Rect, gap: f64) -> bool {
@@ -28,9 +27,6 @@ fn push(mover: &mut Rect, stayer: Rect, gap: f64) -> bool {
     true
 }
 
-// React's canvas view draws a page-kind boundary at the height of its resolved content, so a
-// short stored height still pushes sideways when the page has grown. Screens keep their exact
-// height and clip, which is why only pages go through here.
 fn content_height(elements: &[Element], minimum: f64) -> f64 {
     fn bottom(element: &Element) -> f64 {
         let own = element.rect.y + element.rect.height;
@@ -57,8 +53,6 @@ fn row_height(project: &Project, page: &desegnos_core::Page, size: &PageSize) ->
     }
 }
 
-/// React's boundary rows: the home page first, then the other pages, with any size that has no
-/// stored spot laid out left to right past the rightmost one.
 fn rows(project: &Project) -> Vec<(Uuid, PageSize, Rect)> {
     let mut ordered = project
         .pages
@@ -108,7 +102,6 @@ fn rows(project: &Project) -> Vec<(Uuid, PageSize, Rect)> {
     result
 }
 
-/// Every page boundary's rectangle, for aligning a drawn or moved boundary to its neighbours.
 pub(super) fn boundary_rects(project: &Project) -> Vec<(Uuid, Rect)> {
     project
         .pages
@@ -117,20 +110,13 @@ pub(super) fn boundary_rects(project: &Project) -> Vec<(Uuid, Rect)> {
             page.sizes.iter().map(|size| {
                 (
                     size.id,
-                    Rect {
-                        x: size.x,
-                        y: size.y,
-                        width: size.width as f64,
-                        height: size.height as f64,
-                    },
+                    size.rect(),
                 )
             })
         })
         .collect()
 }
 
-/// React's snapBoundaryRect options: the rectangle an unmatched axis keeps, the moving corner
-/// of a draw, and whether Alt grows it from the press point.
 pub(super) struct BoundarySnap {
     pub(super) exclude: Option<Uuid>,
     pub(super) fallback: Rect,
@@ -138,8 +124,6 @@ pub(super) struct BoundarySnap {
     pub(super) from_centre: bool,
 }
 
-/// React's snapBoundaryRect: match moving edges to other boundaries' edges before falling back
-/// to the grid, one axis at a time. A match replaces that axis's fallback geometry.
 pub(super) fn snap_boundary_rect(
     rect: Rect,
     boundaries: &[(Uuid, Rect)],
@@ -153,7 +137,6 @@ pub(super) fn snap_boundary_rect(
         } else {
             (rect.y, rect.height)
         };
-        // A draw moves only the pressed corner; a move slides the whole rectangle.
         let direction = match options.corner {
             Some(corner) => {
                 let high = if axis == 0 { corner.0 } else { corner.1 };
@@ -233,8 +216,6 @@ pub(super) fn snap_boundary_rect(
     result
 }
 
-/// React's push-apart: the anchored row stays put and each overlapping pair pushes the boundary
-/// farther from it, so a new size never drifts away from its page.
 fn separate(rects: &mut [Rect], anchor: usize, gap: f64) {
     let centre = |rect: &Rect| (rect.x + rect.width / 2., rect.y + rect.height / 2.);
     let (x, y) = centre(&rects[anchor]);
@@ -265,9 +246,6 @@ fn separate(rects: &mut [Rect], anchor: usize, gap: f64) {
     }
 }
 
-/// React's add-size placement: the new size keeps the spot right of its page's last size while
-/// the neighbours it overlaps move out of the way. Reference material stays where it is, as
-/// React sends no reference moves with an added size.
 pub(super) fn place_added(
     project: &Project,
     page: Uuid,
@@ -278,12 +256,7 @@ pub(super) fn place_added(
     items.push((
         page,
         size.clone(),
-        Rect {
-            x: size.x,
-            y: size.y,
-            width: size.width as f64,
-            height: size.height as f64,
-        },
+        size.rect(),
     ));
     let mut rects = items.iter().map(|(_, _, rect)| *rect).collect::<Vec<_>>();
     separate(&mut rects, anchor, PUSH_GAP);
@@ -322,8 +295,6 @@ pub(super) fn place_added(
     )
 }
 
-// Same placement policy as the existing canvas: keep the edited boundary anchored,
-// push farther neighbours first, and move reference material out of their way.
 pub(super) fn place(
     project: &Project,
     page: Uuid,
