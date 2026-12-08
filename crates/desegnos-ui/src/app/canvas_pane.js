@@ -152,6 +152,10 @@
                     ipc.postMessage(JSON.stringify({token, request: hit.request, ids: hit.ids.slice(0, 24)}));
                 }
             });
+            addEventListener("resize", repaint);
+            if (typeof ResizeObserver === "function") {
+                new ResizeObserver(repaint).observe(overlay);
+            }
             window.placeCanvas(...placement);
             frame.src = url;
         };
