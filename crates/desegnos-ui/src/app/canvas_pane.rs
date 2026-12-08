@@ -30,14 +30,24 @@ struct Layout {
     viewport: [i32; 4],
     artwork: Rect,
     zoom: f64,
+    scale: f64,
 }
 
 impl Layout {
     fn bounds(self) -> wry::Rect {
         let [left, top, width, height] = self.viewport;
+        let s = self.scale;
         wry::Rect {
-            position: wry::dpi::LogicalPosition::new(left, top).into(),
-            size: wry::dpi::LogicalSize::new(width, height).into(),
+            position: wry::dpi::LogicalPosition::new(
+                (f64::from(left) * s).round() as i32,
+                (f64::from(top) * s).round() as i32,
+            )
+            .into(),
+            size: wry::dpi::LogicalSize::new(
+                (f64::from(width) * s).round().max(1.) as i32,
+                (f64::from(height) * s).round().max(1.) as i32,
+            )
+            .into(),
         }
     }
 
@@ -49,39 +59,33 @@ impl Layout {
             width,
             height,
         } = self.artwork;
+        let s = self.scale;
         let zoom = self.zoom;
-        let x = x - f64::from(left);
-        let y = y - f64::from(top);
+        let x = (x - f64::from(left)) * s;
+        let y = (y - f64::from(top)) * s;
         let width = (width / zoom).round();
         let height = (height / zoom).round();
-        format!("[{x},{y},{width},{height},{zoom}]")
+        let scaled_zoom = zoom * s;
+        format!("[{x},{y},{width},{height},{scaled_zoom}]")
     }
 
     fn local_point(self, position: Point<Pixels>) -> Option<(f64, f64)> {
         let [left, top, width, height] = self.viewport;
         let x = f64::from(position.x) - f64::from(left);
         let y = f64::from(position.y) - f64::from(top);
-        (x >= 0. && x < f64::from(width) && y >= 0. && y < f64::from(height)).then_some((x, y))
+        (x >= 0. && x < f64::from(width) && y >= 0. && y < f64::from(height))
+            .then_some((x * self.scale, y * self.scale))
     }
 
-    fn ruler_at(self, position: Point<Pixels>) -> Option<usize> {
-        let [_, _, width, height] = self.viewport;
-        if width < 80 || height < 80 {
-            return None;
-        }
-        let (x, y) = self.local_point(position)?;
-        let edge = f64::from(RULER);
-        match (x < edge, y < edge) {
-            (true, false) => Some(0),
-            (false, true) => Some(1),
-            _ => None,
-        }
+    fn ruler_at(self, _position: Point<Pixels>) -> Option<usize> {
+        None
     }
 
     fn clipped(
         [left, top, right, bottom]: [i32; 4],
         artwork: Rect,
         zoom: f64,
+        scale: f64,
         minimap: Option<[i32; 4]>,
     ) -> Option<Self> {
         let x = left.max(artwork.x.ceil() as i32);
@@ -108,6 +112,7 @@ impl Layout {
             viewport: [x, y, right - x, bottom - y],
             artwork,
             zoom,
+            scale,
         })
     }
 }
@@ -119,7 +124,7 @@ pub(super) struct CanvasPane {
     ready: Rc<Cell<bool>>,
     visible: bool,
     layout: Option<Layout>,
-    origin: Rc<Cell<(i32, i32)>>,
+    origin: Rc<Cell<(i32, i32, f64)>>,
     artboard: Option<(Uuid, Uuid)>,
     overlay: Option<Overlay>,
     held_revision: Option<u64>,
@@ -189,7 +194,7 @@ canvas{{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}}
                 }
             });
         let browser = browser::BrowserView::build_embedded(window, builder)?;
-        let origin = Rc::new(Cell::new((0, 0)));
+        let origin = Rc::new(Cell::new((0, 0, layout.scale)));
         browser.connect_canvas_input(origin.clone(), input);
         Ok(Self {
             browser,
@@ -249,7 +254,7 @@ canvas{{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}}
         }
         if self.layout != Some(layout) {
             let [left, top, ..] = layout.viewport;
-            self.origin.set((left, top));
+            self.origin.set((left, top, layout.scale));
             if self.browser.set_bounds(layout.bounds()).is_err()
                 || self
                     .browser
@@ -698,17 +703,27 @@ impl AppView {
             self.canvas_web.hide();
             return None;
         }
+        let gtk_scale = self
+            .canvas_web
+            .pane
+            .as_ref()
+            .map_or_else(browser::BrowserView::default_gtk_scale_factor, |pane| {
+                pane.browser.gtk_scale_factor()
+            });
+        let scale = f64::from(window.scale_factor()) / f64::from(gtk_scale.max(1));
         let Some(layout) = Layout::clipped(
             [left, top, right, bottom],
             artwork,
             zoom,
+            scale,
             self.minimap_visible(window)
                 .then(|| view::minimap_clip(right, bottom)),
         ) else {
             self.canvas_web.hide();
             return None;
         };
-        let overlay = self.web_overlay((key.page, size_id), layout.viewport, artwork, cx);
+        let overlay =
+            self.web_overlay((key.page, size_id), layout.viewport, artwork, layout.scale, cx);
         let committing = self.pending.iter().any(|p| p.command == "edit_project")
             || self
                 .native_queue
@@ -738,7 +753,7 @@ impl AppView {
                 // the artwork under the floating tool strip.
                 if pane.visible
                     && artwork.x >= f64::from(left)
-                    && Layout::clipped([left, top, right, bottom], artwork, zoom, None)
+                    && Layout::clipped([left, top, right, bottom], artwork, zoom, scale, None)
                         == Some(layout)
                 {
                     return Some((key.page, size_id));
@@ -765,8 +780,14 @@ mod tests {
             width: 900.,
             height: 900.,
         };
-        let layout =
-            Layout::clipped([60, 40, 460, 340], artwork, 1., Some([300, 225, 140, 100])).unwrap();
+        let layout = Layout::clipped(
+            [60, 40, 460, 340],
+            artwork,
+            1.,
+            1.,
+            Some([300, 225, 140, 100]),
+        )
+        .unwrap();
         assert_eq!(layout.viewport, [60, 40, 400, 185]);
         let small = Rect {
             x: 100.5,
@@ -774,8 +795,22 @@ mod tests {
             width: 50.,
             height: 100.,
         };
-        let layout = Layout::clipped([60, 40, 460, 340], small, 1., None).unwrap();
+        let layout = Layout::clipped([60, 40, 460, 340], small, 1., 1., None).unwrap();
         assert_eq!(layout.viewport, [101, 81, 49, 99]);
+
+        let hidpi = Layout::clipped([60, 40, 460, 340], small, 0.5, 1.25, None).unwrap();
+        assert_eq!(
+            hidpi.bounds().position.to_logical::<i32>(1.0),
+            wry::dpi::LogicalPosition::new(126, 101)
+        );
+        assert_eq!(
+            hidpi.bounds().size.to_logical::<i32>(1.0),
+            wry::dpi::LogicalSize::new(61, 124)
+        );
+        assert_eq!(
+            hidpi.local_point(gpui::point(gpui::px(121.), gpui::px(101.))),
+            Some((25., 25.))
+        );
     }
 
     #[test]
@@ -859,6 +894,7 @@ mod tests {
                             viewport: [60, 44, 430, 370],
                             artwork: Rect { x: 60., y: 44., width: 430., height: 370. },
                             zoom: 1.,
+                            scale: 1.,
                         };
                     let mut pane = CanvasPane::open(
                         fixture(0, "body.ready { background: rgb(18,110,34) }", "initial"),

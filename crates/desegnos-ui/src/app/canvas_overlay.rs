@@ -101,23 +101,25 @@ impl AppView {
     pub(super) fn web_overlay(
         &self,
         target: (Uuid, Uuid),
-        [left, top, width, height]: [i32; 4],
+        [left, top, _width, _height]: [i32; 4],
         artwork: Rect,
+        scale: f64,
         cx: &Context<Self>,
     ) -> Overlay {
         let [x, y, zoom] = self.camera;
         let coordinate = |axis, at| {
-            if axis == 0 {
+            let local = if axis == 0 {
                 x - f64::from(left) + at * zoom
             } else {
                 y - f64::from(top) + at * zoom
-            }
+            };
+            local * scale
         };
         let local = |rect: Rect| Rect {
             x: coordinate(0, rect.x),
             y: coordinate(1, rect.y),
-            width: rect.width * zoom,
-            height: rect.height * zoom,
+            width: rect.width * zoom * scale,
+            height: rect.height * zoom * scale,
         };
         let belongs = |hit: &Hit| (hit.page, hit.size) == target;
         let hover = self
@@ -159,10 +161,10 @@ impl AppView {
             ]
         });
         let marquee = drag.filter(|d| d.marquee || d.zoom).map(|d| Rect {
-            x: f64::from(d.start.x) - f64::from(left) + d.dx.min(0.),
-            y: f64::from(d.start.y) - f64::from(top) + d.dy.min(0.),
-            width: d.dx.abs(),
-            height: d.dy.abs(),
+            x: (f64::from(d.start.x) - f64::from(left) + d.dx.min(0.)) * scale,
+            y: (f64::from(d.start.y) - f64::from(top) + d.dy.min(0.)) * scale,
+            width: d.dx.abs() * scale,
+            height: d.dy.abs() * scale,
         });
         let dark = gpui_component::Theme::global(cx).mode == gpui_component::ThemeMode::Dark;
         let owner = moving
@@ -173,8 +175,8 @@ impl AppView {
         let grid_settings = &self.session.project().grid_settings;
         let grid = if self.session.project().show_grid {
             let (gx, gy, ox, oy) = self.grid_axes(Some(target.1));
-            let step_x = gx * zoom;
-            let step_y = gy * zoom;
+            let step_x = gx * zoom * scale;
+            let step_y = gy * zoom * scale;
             (step_x >= 4. && step_y >= 4.).then(|| OverlayGrid {
                 kind: match grid_settings.kind {
                     desegnos_core::GridKind::Dots => "dots",
@@ -207,19 +209,16 @@ impl AppView {
             selection,
             hover: if drag.is_some() { None } else { hover },
             boundary: (owner == Some(target)).then_some(Rect {
-                x: artwork.x - f64::from(left),
-                y: artwork.y - f64::from(top),
-                ..artwork
+                x: (artwork.x - f64::from(left)) * scale,
+                y: (artwork.y - f64::from(top)) * scale,
+                width: artwork.width * scale,
+                height: artwork.height * scale,
             }),
             marquee,
             snap,
             guides,
             grid,
-            ruler: if width >= 80 && height >= 80 {
-                RULER
-            } else {
-                0
-            },
+            ruler: 0,
             ruler_background: if dark { "#272727" } else { "#f1f1f1" },
             ruler_ink: if dark { "#ddd" } else { "#444" },
             draft,
