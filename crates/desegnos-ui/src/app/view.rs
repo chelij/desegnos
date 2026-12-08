@@ -1051,12 +1051,21 @@ impl AppView {
                 }),
             )
             .on_scroll_wheel(|_, _, cx| cx.stop_propagation());
-        let world_x0 = (f64::from(RULER) - (cam_x - LEFT)) / zoom;
-        let world_x1 = (canvas_width - (cam_x - LEFT)) / zoom;
-        let mut wx = (world_x0 / step).floor() * step;
+        let (origin_x, origin_y) = self
+            .canvas_project()
+            .pages
+            .first()
+            .map(|p| {
+                let s = p.base_size();
+                (s.x, s.y)
+            })
+            .unwrap_or((0., 0.));
+        let rel_x0 = (f64::from(RULER) - (cam_x - LEFT)) / zoom - origin_x;
+        let rel_x1 = (canvas_width - (cam_x - LEFT)) / zoom - origin_x;
+        let mut rx = (rel_x0 / step).floor() * step;
         let mut ticks = 0;
-        while wx <= world_x1 && ticks < 80 {
-            let sx = cam_x - LEFT + wx * zoom - f64::from(RULER);
+        while rx <= rel_x1 && ticks < 80 {
+            let sx = cam_x - LEFT + (origin_x + rx) * zoom - f64::from(RULER);
             if sx >= -20. && sx <= canvas_width {
                 top_ruler = top_ruler.child(
                     div()
@@ -1073,11 +1082,11 @@ impl AppView {
                                 .pb(px(3.))
                                 .text_size(px(9.))
                                 .text_color(t.muted)
-                                .child(format!("{:.0}", wx)),
+                                .child(format!("{:.0}", if rx.abs() < 0.5 { 0. } else { rx })),
                         ),
                 );
             }
-            wx += step;
+            rx += step;
             ticks += 1;
         }
 
@@ -1110,12 +1119,12 @@ impl AppView {
                 }),
             )
             .on_scroll_wheel(|_, _, cx| cx.stop_propagation());
-        let world_y0 = (f64::from(RULER) - (cam_y - TOP)) / zoom;
-        let world_y1 = (canvas_height - (cam_y - TOP)) / zoom;
-        let mut wy = (world_y0 / step).floor() * step;
+        let rel_y0 = (f64::from(RULER) - (cam_y - TOP)) / zoom - origin_y;
+        let rel_y1 = (canvas_height - (cam_y - TOP)) / zoom - origin_y;
+        let mut ry = (rel_y0 / step).floor() * step;
         let mut vticks = 0;
-        while wy <= world_y1 && vticks < 80 {
-            let sy = cam_y - TOP + wy * zoom - f64::from(RULER);
+        while ry <= rel_y1 && vticks < 80 {
+            let sy = cam_y - TOP + (origin_y + ry) * zoom - f64::from(RULER);
             if sy >= -20. && sy <= canvas_height {
                 left_ruler = left_ruler.child(
                     div()
@@ -1133,11 +1142,11 @@ impl AppView {
                                 .pt(px(1.))
                                 .text_size(px(8.))
                                 .text_color(t.muted)
-                                .child(format!("{:.0}", wy)),
+                                .child(format!("{:.0}", if ry.abs() < 0.5 { 0. } else { ry })),
                         ),
                 );
             }
-            wy += step;
+            ry += step;
             vticks += 1;
         }
 

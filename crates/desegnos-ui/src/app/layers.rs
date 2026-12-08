@@ -1754,7 +1754,9 @@ impl AppView {
                         })),
                 );
             }
-            let label = layer_row_content(SharedString::from(format!("boundary-select-{}", size.id)))
+            let size_id = size.id;
+            let fallback_rect = size.rect();
+            let label = layer_row_content(SharedString::from(format!("boundary-select-{size_id}")))
                 .rounded(px(crate::theme::RADIUS_SM))
                 .border_1()
                 .border_color(rgba(0x00000000))
@@ -1771,8 +1773,19 @@ impl AppView {
                 })
                 .child(icon(boundary_icon(page.output), 13., theme.muted))
                 .child(div().truncate().child(name.clone()))
-                .on_click(cx.listener(move |s, _, w, cx| {
-                    s.select_layer_boundary(page_id, size.id, cx);
+                .on_click(cx.listener(move |s, event: &ClickEvent, w, cx| {
+                    s.select_layer_boundary(page_id, size_id, cx);
+                    if event.click_count() >= 2 {
+                        let rect = s
+                            .canvas_project()
+                            .page(page_id)
+                            .ok()
+                            .and_then(|p| p.size(size_id))
+                            .map(|sz| sz.rect())
+                            .unwrap_or(fallback_rect);
+                        s.camera = s.fit_camera(w, rect);
+                        s.zoom_detail_deadline = None;
+                    }
                     w.focus(&s.focus);
                     cx.notify();
                 }));
