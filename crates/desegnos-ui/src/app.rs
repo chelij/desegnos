@@ -2083,9 +2083,10 @@ impl AppView {
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.home
-            && window
-                .focused(cx)
-                .is_some_and(|focused| self.start_focus.values().any(|h| *h == focused))
+            && (window.focused(cx).is_none()
+                || window
+                    .focused(cx)
+                    .is_some_and(|focused| self.start_focus.values().any(|h| *h == focused)))
         {
             window.focus(&self.focus);
         }

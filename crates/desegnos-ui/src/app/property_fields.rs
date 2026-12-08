@@ -664,6 +664,21 @@ impl AppView {
             }))
             .when(!busy, |field| {
                 field.on_key_down(cx.listener(move |s, e: &KeyDownEvent, window, cx| {
+                    let mods = e.keystroke.modifiers;
+                    if e.keystroke.key.eq_ignore_ascii_case("z")
+                        && (mods.control || mods.platform)
+                        && !mods.alt
+                    {
+                        window.focus(&s.focus);
+                        if mods.shift {
+                            s.redo(cx);
+                        } else {
+                            s.undo(cx);
+                        }
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
+                    }
                     let dir = match e.keystroke.key.as_str() {
                         "up" => 1.0,
                         "down" => -1.0,
