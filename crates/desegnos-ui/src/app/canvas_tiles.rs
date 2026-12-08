@@ -46,7 +46,7 @@ fn cached_tile_artwork<'a>(
 
 
 fn overview_scale(surface: Rect) -> f64 {
-    (768. / surface.width.max(surface.height).max(1.)).min(1.)
+    (1440. / surface.width.max(surface.height).max(1.)).min(1.)
 }
 
 fn has_current_overview(tile: Option<&CanvasTile>, revision: u64) -> bool {
@@ -1549,8 +1549,8 @@ mod tests {
             height: 900.,
         };
         let scale = super::overview_scale(surface);
-        assert_eq!(surface.width * scale, 768.);
-        assert_eq!(surface.height * scale, 480.);
+        assert_eq!(surface.width * scale, 1440.);
+        assert_eq!(surface.height * scale, 900.);
 
         assert!(super::should_paint_overview(false, true, true));
         assert!(!super::should_paint_overview(true, true, true));
