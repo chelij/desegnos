@@ -329,9 +329,21 @@ impl BrowserView {
         Some((x, y))
     }
 
+    pub(super) fn gtk_scale_factor(&self) -> i32 {
+        use wry::WebViewExtUnix;
+        self.web().webview().scale_factor().max(1)
+    }
+
+    pub(super) fn default_gtk_scale_factor() -> i32 {
+        use gtk::prelude::MonitorExt;
+        gtk::gdk::Display::default()
+            .and_then(|d| d.primary_monitor().or_else(|| d.monitor(0)))
+            .map_or(1, |m| m.scale_factor().max(1))
+    }
+
     pub(super) fn connect_canvas_input(
         &self,
-        position: Rc<Cell<(i32, i32)>>,
+        position: Rc<Cell<(i32, i32, f64)>>,
         input: Rc<RefCell<Vec<gpui::PlatformInput>>>,
     ) {
         use gpui::*;
@@ -367,8 +379,12 @@ impl BrowserView {
         );
         widget.connect_event(move |_, event| {
             let position_in_editor = |(x, y): (f64, f64)| {
-                let (left, top) = position.get();
-                point(px(left as f32 + x as f32), px(top as f32 + y as f32))
+                let (left, top, scale) = position.get();
+                let inv = if scale > 0. { 1. / scale } else { 1. };
+                point(
+                    px(left as f32 + (x * inv) as f32),
+                    px(top as f32 + (y * inv) as f32),
+                )
             };
             let kind = event.event_type();
             let translated = if let Some(event) = event.downcast_ref::<EventButton>() {
