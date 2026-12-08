@@ -7,6 +7,8 @@ mod ai_access;
 mod ai_job;
 mod ai_settings;
 mod browser_capture;
+#[cfg(target_os = "linux")]
+mod canvas_capture;
 mod chatgpt;
 mod clipboard;
 mod crash_report;

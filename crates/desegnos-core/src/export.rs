@@ -959,6 +959,15 @@ pub fn ai_export_bundle(
     plan: &ExportPlan,
     reply: &ExportReply,
 ) -> Result<ExportBundle> {
+    ai_export_bundle_with_rendered(project, plan, reply, BTreeMap::new())
+}
+
+pub fn ai_export_bundle_with_rendered(
+    project: &Project,
+    plan: &ExportPlan,
+    reply: &ExportReply,
+    rendered: BTreeMap<String, Vec<u8>>,
+) -> Result<ExportBundle> {
     validate_export_reply(plan, reply)?;
     let blocks = behaviour_blocks(&reply.shared.js)?;
     let mut behaviours = BTreeMap::new();
@@ -994,7 +1003,7 @@ pub fn ai_export_bundle(
             },
         );
     }
-    deterministic_bundle(project, plan, behaviours, &reply.pages)
+    deterministic_bundle(project, plan, behaviours, &reply.pages, rendered)
 }
 
 pub fn reused_export_behaviour_count(project: &Project, plan: &ExportPlan) -> usize {
@@ -1020,6 +1029,14 @@ pub fn direct_export_bundle_from_plan(
     project: &Project,
     plan: &ExportPlan,
 ) -> Result<ExportBundle> {
+    direct_export_bundle_with_rendered(project, plan, BTreeMap::new())
+}
+
+pub fn direct_export_bundle_with_rendered(
+    project: &Project,
+    plan: &ExportPlan,
+    rendered: BTreeMap<String, Vec<u8>>,
+) -> Result<ExportBundle> {
     ensure(
         plan.project_id == project.id
             && plan.base_revision == project.revision
@@ -1031,7 +1048,7 @@ pub fn direct_export_bundle_from_plan(
         .iter()
         .filter_map(|p| cached_behaviour(project, p).map(|code| (p.id, code.clone())))
         .collect();
-    deterministic_bundle(project, plan, behaviours, &[])
+    deterministic_bundle(project, plan, behaviours, &[], rendered)
 }
 
 fn deterministic_bundle(
@@ -1039,6 +1056,7 @@ fn deterministic_bundle(
     plan: &ExportPlan,
     mut behaviours: BTreeMap<Uuid, ExportBehaviour>,
     schemes: &[ExportReplyPage],
+    rendered: BTreeMap<String, Vec<u8>>,
 ) -> Result<ExportBundle> {
     let mut files = BTreeMap::new();
     let mut warnings = plan.warnings.clone();
@@ -1060,28 +1078,30 @@ fn deterministic_bundle(
         }
     }
     web_codegen::render(project, plan, &behaviours, schemes, &mut files)?;
-    let mut page_code_scripts = Vec::new();
-    for plan_page in &plan.pages {
+    for plan_page in plan.pages.iter().filter(|page| page.output.needs_ai()) {
         if let Ok(page) = project.page(plan_page.page_id)
             && let Some(code) = &page.code
         {
-            if !code.html.trim().is_empty() {
-                files.insert(plan_page.file.clone(), code.html.as_bytes().to_vec());
-            }
+            let css_file = plan_page.companion_file.as_deref().expect("planned CSS");
             if !code.css.trim().is_empty() {
-                let css_file = plan_page
-                    .file
-                    .strip_suffix(".html")
-                    .map(|stem| format!("{stem}.css"))
-                    .unwrap_or_else(|| "styles.css".to_owned());
-                files.insert(css_file, code.css.as_bytes().to_vec());
+                files.insert(css_file.to_owned(), code.css.as_bytes().to_vec());
             }
-            if !code.js.trim().is_empty() {
-                page_code_scripts.push(code.js.clone());
-            }
+            let script = (!code.js.trim().is_empty()).then(|| {
+                let name = crate::CanvasDocument::page_script(page.id);
+                files.insert(name.clone(), code.js.as_bytes().to_vec());
+                name
+            });
+            let html = if code.html.trim().is_empty() {
+                let Some(bytes) = files.get(&plan_page.file) else { continue };
+                String::from_utf8_lossy(bytes).into_owned()
+            } else {
+                code.html.clone()
+            };
+            let html = link_page_code(html, css_file, script.as_deref(), !behaviours.is_empty());
+            files.insert(plan_page.file.clone(), html.into_bytes());
         }
     }
-    if plan.pages.iter().any(|page| page.output.needs_ai()) || !page_code_scripts.is_empty() {
+    if plan.pages.iter().any(|page| page.output.needs_ai()) {
         let mut js = String::new();
         for (id, code) in &behaviours {
             check_script(&code.js, plan)?;
@@ -1094,15 +1114,18 @@ fn deterministic_bundle(
             let source = element.unwrap_or(page);
             js.push_str(&format!("/* desegnos-pointer:{id} */\n(() => {{\nif (!document.querySelector('[data-desegnos-id=\"{source}\"]')) return;\n{}\n}})();\n/* /desegnos-pointer:{id} */\n", code.js));
         }
-        for script in page_code_scripts {
-            if !js.is_empty() && !js.ends_with('\n') {
-                js.push('\n');
-            }
-            js.push_str(&script);
-        }
         if !js.is_empty() {
             files.insert(BEHAVIOURS_FILE.into(), js.into_bytes());
         }
+    }
+    // The desktop renderer can supply these artifacts. Keep core exports and platforms
+    // without a matching browser on the deterministic renderer.
+    for (name, bytes) in rendered {
+        ensure(
+            plan.pages.iter().any(|page| !page.output.needs_ai() && page.file == name),
+            "A rendered artifact does not belong to this export plan.",
+        )?;
+        files.insert(name, bytes);
     }
     add_direct_outputs(project, plan, &mut files)?;
     let fingerprints = pointer_fingerprints(&files);
@@ -1145,6 +1168,32 @@ fn deterministic_bundle(
     })
 }
 
+fn link_page_code(mut html: String, css_file: &str, script: Option<&str>, behaviours: bool) -> String {
+    let mut tags = String::new();
+    if !html.contains(&format!("href=\"{css_file}\""))
+        && !html.contains(&format!("href='{css_file}'"))
+    {
+        tags.push_str(&format!("<link rel=\"stylesheet\" href=\"{css_file}\">"));
+    }
+    for script in [behaviours.then_some(BEHAVIOURS_FILE), script].into_iter().flatten() {
+        if !html.contains(&format!("src=\"{script}\""))
+            && !html.contains(&format!("src='{script}'"))
+        {
+            tags.push_str(&format!("<script src=\"{script}\" defer></script>"));
+        }
+    }
+    if !tags.is_empty() {
+        if let Some(at) = html.find("</head>") {
+            html.insert_str(at, &tags);
+        } else if let Some(at) = html.find("<body") {
+            html.insert_str(at, &format!("<head>{tags}</head>"));
+        } else {
+            html = format!("<!doctype html><html><head>{tags}</head><body>{html}</body></html>");
+        }
+    }
+    html
+}
+
 fn add_direct_outputs(
     project: &Project,
     plan: &ExportPlan,
@@ -1155,7 +1204,10 @@ fn add_direct_outputs(
         .into_iter()
         .filter(|page| requested.contains(&page.id))
         .collect();
-    if !slides.is_empty() {
+    if let Some(output) = plan.pages.iter().find(|page| page.output == crate::model::OutputType::Slide)
+        && !slides.is_empty()
+        && !files.contains_key(&output.file)
+    {
         let mut render = Vec::new();
         for page in &slides {
             render.push(crate::render::RenderPage::new(
@@ -1165,12 +1217,7 @@ fn add_direct_outputs(
             )?);
         }
         files.insert(
-            plan.pages
-                .iter()
-                .find(|page| page.output == crate::model::OutputType::Slide)
-                .expect("planned slides")
-                .file
-                .clone(),
+            output.file.clone(),
             crate::render::slide_pdf(project, &render)?,
         );
     }
@@ -1190,11 +1237,20 @@ fn add_direct_outputs(
             .as_ref()
             .ok_or_else(|| Error("The image export plan has no SVG file.".into()))?;
         let render = crate::render::RenderPage::new(project, source, source.base_size_id())?;
-        let (svg_bytes, png_bytes) = crate::render::boundary_image(project, &render)?;
-        if is_vector_representable(&render.elements) {
-            files.insert(svg.clone(), svg_bytes.into_bytes());
+        if files.contains_key(&png) {
+            if source.code.is_none() && is_vector_representable(&render.elements) {
+                files.insert(
+                    svg.clone(),
+                    crate::render::boundary_svg_for_render(project, &render).into_bytes(),
+                );
+            }
+        } else {
+            let (svg_bytes, png_bytes) = crate::render::boundary_image(project, &render)?;
+            if is_vector_representable(&render.elements) {
+                files.insert(svg.clone(), svg_bytes.into_bytes());
+            }
+            files.insert(png, png_bytes);
         }
-        files.insert(png, png_bytes);
     }
     Ok(())
 }

@@ -4,11 +4,11 @@ use std::sync::{Arc, RwLock};
 
 use wry::http::{Method, Response, StatusCode, Uri};
 
-use super::canvas_document::CanvasDocument;
+use desegnos_core::CanvasDocument;
 use super::canvas_overlay::{Overlay, RULER};
 
-const SCHEME: &str = "desegnos-canvas";
-const ORIGIN: &str = "desegnos-canvas://editor";
+const SCHEME: &str = CanvasDocument::SCHEME;
+const ORIGIN: &str = CanvasDocument::ORIGIN;
 const HOST: &str = "/__editor_canvas__";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -210,7 +210,8 @@ canvas{{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}}
         let mut previous = self.files.write().expect("canvas files");
         let next = reply.document;
         let html_changed = next.html != previous.html || next.assets != previous.assets;
-        let js_changed = next.js != previous.js;
+        let script = next.patch_script(reply.key.page);
+        let js_changed = script != previous.patch_script(reply.key.page);
         // Publish assets before the browser can request them through the patched markup.
         let css = (next.css != previous.css)
             .then(|| json!(&next.css))
@@ -219,7 +220,7 @@ canvas{{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}}
             .then(|| json!(&next.html))
             .unwrap_or(Value::Null);
         let js = (html_changed || js_changed)
-            .then(|| json!(&next.js))
+            .then(|| json!(&script))
             .unwrap_or(Value::Null);
         *previous = next;
         drop(previous);
@@ -328,27 +329,16 @@ fn serve(
             .body(Cow::Borrowed(&[][..]))
             .unwrap();
     };
-    let mime = match path.rsplit('.').next().unwrap_or_default() {
-        "css" => "text/css; charset=utf-8",
-        "js" => "text/javascript; charset=utf-8",
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "gif" => "image/gif",
-        "webp" => "image/webp",
-        "svg" => "image/svg+xml",
-        "woff" => "font/woff",
-        "woff2" => "font/woff2",
-        "ttf" => "font/ttf",
-        "otf" => "font/otf",
-        "html" => "text/html; charset=utf-8",
-        _ if uri.path() == HOST => "text/html; charset=utf-8",
-        _ => "application/octet-stream",
+    let mime = if uri.path() == HOST {
+        "text/html; charset=utf-8"
+    } else {
+        CanvasDocument::content_type(path)
     };
     response
         .header("Content-Type", mime)
         .header("X-Content-Type-Options", "nosniff")
         .header("Access-Control-Allow-Origin", "*")
-        .header("Content-Security-Policy", "default-src 'none'; style-src desegnos-canvas: 'unsafe-inline'; script-src desegnos-canvas: 'unsafe-inline'; img-src desegnos-canvas: data: blob:; font-src desegnos-canvas: data:; frame-src desegnos-canvas:; form-action 'none'; base-uri 'none'")
+        .header("Content-Security-Policy", CanvasDocument::CSP)
         .body(Cow::Owned(file))
         .unwrap()
 }
@@ -602,7 +592,7 @@ impl AppView {
             .and_then(|(page, _)| project.page(page).ok())
             .or_else(|| project.page(project.home_page_id).ok())
             .or_else(|| project.pages.first());
-        let Some(page) = page.filter(|page| page.output.needs_ai()) else {
+        let Some(page) = page else {
             self.canvas_web.hide();
             return None;
         };

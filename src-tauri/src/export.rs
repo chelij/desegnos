@@ -493,8 +493,11 @@ pub async fn prepare_export(
                     estimate_export(&ai, &plan, &snapshot, project.generation_mode)?;
                 Some(connection)
             } else {
-                let mut bundle = desegnos_core::direct_export_bundle_from_plan(&project, &plan)
-                    .map_err(message)?;
+                let (rendered, warnings) = render_static(&app, &project, &plan, preview);
+                let mut bundle =
+                    desegnos_core::direct_export_bundle_with_rendered(&project, &plan, rendered)
+                        .map_err(message)?;
+                bundle.warnings.extend(warnings);
                 let written = commit(
                     &workspace,
                     &site,
@@ -589,6 +592,19 @@ fn export_record(
     }
 }
 
+fn render_static(
+    _app: &AppHandle,
+    _project: &Project,
+    _plan: &ExportPlan,
+    _preview: bool,
+) -> (BTreeMap<String, Vec<u8>>, Vec<String>) {
+    #[cfg(target_os = "linux")]
+    if !_preview {
+        return crate::canvas_capture::render(_app, _project, _plan);
+    }
+    (BTreeMap::new(), Vec::new())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn commit(
     workspace: &WorkspaceState<'_>,
@@ -601,6 +617,13 @@ fn commit(
     preview_page: Option<&str>,
     background: bool,
 ) -> NativeResult<ExportResultView> {
+    {
+        let workspace = workspace.locked();
+        let current = workspace.project()?;
+        if current.id != project.id || current.revision != project.revision {
+            return Err("The design changed while exporting. Export the current version again.".into());
+        }
+    }
     if preview && !bundle.behaviours.is_empty() {
         let record = export_record(project, 0, Vec::new(), bundle);
         workspace.locked().record_behaviours(record)?;
@@ -696,6 +719,7 @@ fn commit(
 
 #[allow(clippy::too_many_arguments)]
 pub async fn start_export(
+    app: AppHandle,
     workspace: WorkspaceState<'_>,
     ai: SettingsState<'_>,
     chatgpt: State<'_, ChatgptState>,
@@ -780,7 +804,7 @@ pub async fn start_export(
             {
                 job.view.provider_error = Some(error);
             }
-            let finished = finish(&workspace, &service, &site, job_id, plan, result);
+            let finished = finish(&app, &workspace, &service, &site, job_id, plan, result);
             service.locked().active.remove(job_id);
             finished
         })
@@ -788,6 +812,7 @@ pub async fn start_export(
 }
 
 fn finish(
+    app: &AppHandle,
     workspace: &WorkspaceState<'_>,
     service: &ExportState<'_>,
     site: &SiteState<'_>,
@@ -838,11 +863,22 @@ fn finish(
                     ExportPlanKind::Code => {
                         let parsed = desegnos_core::parse_export_reply(&plan, &response.text)
                             .and_then(|reply| {
-                                desegnos_core::ai_export_bundle(&project, &plan, &reply)
-                                    .map(|bundle| (reply, bundle))
+                                let (rendered, warnings) = render_static(app, &project, &plan, preview);
+                                let mut bundle = desegnos_core::ai_export_bundle_with_rendered(
+                                    &project, &plan, &reply, rendered,
+                                )?;
+                                bundle.warnings.extend(warnings);
+                                Ok((reply, bundle))
                             });
                         match parsed {
                             Ok((reply, mut bundle)) => {
+                                if service.locked().jobs[&job_id].cancellation.is_cancelled() {
+                                    let mut guard = service.locked();
+                                    let job = job_mut(&mut guard, job_id)?;
+                                    job.view.status = JobStatus::Cancelled;
+                                    job.view.message = stopped_notice(job.authentication());
+                                    return Ok(job.view.clone());
+                                }
                                 let Some(destination) = destination.as_deref() else {
                                     return record_failure(
                                         service,

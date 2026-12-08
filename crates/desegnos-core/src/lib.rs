@@ -7,6 +7,8 @@ mod element_edit;
 mod element_style;
 mod elements;
 mod export;
+mod canvas_document;
+pub use canvas_document::CanvasDocument;
 mod generation;
 mod generation_apply;
 mod generation_schema;
@@ -66,11 +68,11 @@ pub use elements::{
 };
 pub use export::{
     EXPORT_MANIFEST_FILE, ExportBehaviour, ExportBundle, ExportPlan, ExportPlanKind, ExportReply,
-    ExportReplyPage, ExportReplyPointer, ExportReplyShared, WebsiteExport, ai_export_bundle,
-    behaviour_fingerprint, direct_export_bundle, direct_export_bundle_from_plan, export_manifest,
+    ExportReplyPage, ExportReplyPointer, ExportReplyShared, WebsiteExport, ai_export_bundle, ai_export_bundle_with_rendered,
+    behaviour_fingerprint, direct_export_bundle, direct_export_bundle_from_plan, direct_export_bundle_with_rendered, export_manifest,
     export_schema, file_stem, marked_pointer_code, page_file, parse_comment_reply,
     parse_export_reply, plan_comment, plan_export, plan_snapshot, pointer_fingerprints,
-    preview_page_ids, reused_export_behaviour_count, validate_export_reply,
+    preview_page_ids, reused_export_behaviour_count, slide_order, validate_export_reply,
 };
 pub use generation::{
     ClassifiedAction, DecisionProposal, DesignCriticism, ElementDraft, ElementOperation,

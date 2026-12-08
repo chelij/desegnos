@@ -1890,9 +1890,11 @@ name = "desegnos-desktop"
 version = "0.2.2"
 dependencies = [
  "base64 0.23.1",
+ "cairo-rs",
  "desegnos-ai",
  "desegnos-core",
  "desegnos-storage",
+ "gtk",
  "http-body-util",
  "hyper",
  "hyper-util",
@@ -1911,6 +1913,7 @@ dependencies = [
  "tokio",
  "uuid",
  "webkit2gtk",
+ "wry",
  "zbus 5.19.0",
 ]
 

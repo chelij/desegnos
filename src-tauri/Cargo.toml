@@ -46,6 +46,9 @@ time = { version = "=0.3.55", features = ["formatting"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 webkit2gtk = "=2.0.2"
+gtk = "0.18"
+wry = "=0.57.0"
+cairo-rs = { version = "0.18", features = ["png", "pdf"] }
 # Asking the session bus whether the desktop portal is there. Same version as ashpd's.
 zbus = { version = "5", optional = true }
 

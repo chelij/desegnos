@@ -1,4 +1,4 @@
-use crate::{Error, Project, Result};
+use crate::{Project, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use uuid::Uuid;
@@ -435,54 +435,13 @@ fn add_data_d_attributes(html: &str) -> String {
 
 /// Generates real HTML, CSS, and JS for a single page from the current project using `web_codegen`.
 pub fn generate_page_code(project: &Project, page_id: Uuid) -> Result<PageCode> {
-    let page = project.page(page_id)?;
-    let bundle = crate::export::direct_export_bundle(project, &[page_id])?;
-    let html_name = crate::export::page_file(page);
-    let css_name = html_name
-        .strip_suffix(".html")
-        .map(|stem| format!("{stem}.css"))
-        .unwrap_or_else(|| "styles.css".to_owned());
-
-    let raw_html = bundle
-        .files
-        .get(&html_name)
-        .or_else(|| {
-            bundle
-                .files
-                .iter()
-                .find(|(k, _)| k.ends_with(".html"))
-                .map(|(_, v)| v)
-        })
-        .ok_or_else(|| Error(format!("Migration produced no HTML for page {page_id}.")))?;
-    let html = add_data_d_attributes(&String::from_utf8_lossy(raw_html));
-
-    let css = bundle
-        .files
-        .get(&css_name)
-        .or_else(|| {
-            bundle
-                .files
-                .iter()
-                .find(|(k, _)| k.ends_with(".css"))
-                .map(|(_, v)| v)
-        })
-        .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
-        .unwrap_or_default();
-
-    let js = bundle
-        .files
-        .get(crate::export::BEHAVIOURS_FILE)
-        .or_else(|| {
-            bundle
-                .files
-                .iter()
-                .find(|(k, _)| k.ends_with(".js"))
-                .map(|(_, v)| v)
-        })
-        .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
-        .unwrap_or_default();
-
-    Ok(PageCode { html, css, js })
+    let document = crate::CanvasDocument::single_page(project, page_id)?;
+    let js = document.patch_script(page_id);
+    Ok(PageCode {
+        html: add_data_d_attributes(&document.html),
+        css: document.css,
+        js,
+    })
 }
 
 /// Populates `Page::code` for any page that does not yet have HTML/CSS/JS source.
