@@ -31,6 +31,7 @@ fn page(path: &str) -> Page {
         }],
         background: "#ffffff".into(),
         elements: vec![].into(),
+        code: None,
     }
 }
 

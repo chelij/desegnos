@@ -71,6 +71,16 @@ pub(super) struct Draft {
     order: Option<usize>,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub(super) struct OverlayGrid {
+    kind: &'static str,
+    step_x: f64,
+    step_y: f64,
+    origin_x: f64,
+    origin_y: f64,
+    color: String,
+}
+
 #[derive(Clone, PartialEq, Serialize)]
 pub(super) struct Overlay {
     pub(super) selection: Option<Rect>,
@@ -79,10 +89,12 @@ pub(super) struct Overlay {
     marquee: Option<Rect>,
     snap: [Option<f64>; 2],
     guides: Vec<(usize, f64)>,
+    grid: Option<OverlayGrid>,
     ruler: i32,
     ruler_background: &'static str,
     ruler_ink: &'static str,
     pub(super) draft: Vec<Draft>,
+    pub(super) preview_css: Option<String>,
 }
 
 impl AppView {
@@ -140,7 +152,7 @@ impl AppView {
         )
         .map(local);
         let snap = moving.map_or([None, None], |d| {
-            let (_, guides) = self.drag_translation(d);
+            let guides = self.drag_guides(d);
             [
                 guides[0].map(|at| coordinate(0, at)),
                 guides[1].map(|at| coordinate(1, at)),
@@ -158,6 +170,39 @@ impl AppView {
             .and_then(|drag| self.drag_target(drag))
             .map(|(page, size)| (page, size.id))
             .or(self.boundary);
+        let grid_settings = &self.session.project().grid_settings;
+        let grid = if self.session.project().show_grid {
+            let (gx, gy, ox, oy) = self.grid_axes(Some(target.1));
+            let step_x = gx * zoom;
+            let step_y = gy * zoom;
+            (step_x >= 4. && step_y >= 4.).then(|| OverlayGrid {
+                kind: match grid_settings.kind {
+                    desegnos_core::GridKind::Dots => "dots",
+                    desegnos_core::GridKind::Lines => "lines",
+                    desegnos_core::GridKind::Crosses => "crosses",
+                },
+                step_x,
+                step_y,
+                origin_x: coordinate(0, ox),
+                origin_y: coordinate(1, oy),
+                color: grid_settings
+                    .color
+                    .clone()
+                    .unwrap_or_else(|| if dark { "#ffffff26".into() } else { "#0000001f".into() }),
+            })
+        } else {
+            None
+        };
+        let mut guides: Vec<(usize, f64)> = self
+            .canvas_guides
+            .lines(self.session.project().id)
+            .iter()
+            .map(|&(axis, at)| (axis, coordinate(axis, at)))
+            .collect();
+        for g in &self.user_guides {
+            let axis = usize::from(g.horizontal);
+            guides.push((axis, coordinate(axis, g.position)));
+        }
         Overlay {
             selection,
             hover: if drag.is_some() { None } else { hover },
@@ -168,12 +213,8 @@ impl AppView {
             }),
             marquee,
             snap,
-            guides: self
-                .canvas_guides
-                .lines(self.session.project().id)
-                .iter()
-                .map(|&(axis, at)| (axis, coordinate(axis, at)))
-                .collect(),
+            guides,
+            grid,
             ruler: if width >= 80 && height >= 80 {
                 RULER
             } else {
@@ -182,6 +223,7 @@ impl AppView {
             ruler_background: if dark { "#272727" } else { "#f1f1f1" },
             ruler_ink: if dark { "#ddd" } else { "#444" },
             draft,
+            preview_css: self.web_preview_css.clone(),
         }
     }
 

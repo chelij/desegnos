@@ -551,29 +551,146 @@ pub fn ensure_animation_keyframes(css: &str, preset: &str) -> String {
 }
 
 pub fn animation_declaration(preset: &str, duration_s: f64) -> Option<String> {
+    let default_loop = !matches!(preset, "fade-in" | "slide-up");
+    animation_declaration_full(preset, duration_s, 0.0, default_loop)
+}
+
+pub fn animation_declaration_full(
+    preset: &str,
+    duration_s: f64,
+    delay_s: f64,
+    loop_forever: bool,
+) -> Option<String> {
     let dur = (duration_s.clamp(0.1, 20.0) * 100.0).round() / 100.0;
-    match preset {
-        "bounce" | "float" | "pulse" => Some(format!("desegnos-{preset} {dur}s ease-in-out infinite")),
-        "spin" => Some(format!("desegnos-spin {dur}s linear infinite")),
-        "fade-in" | "slide-up" => Some(format!("desegnos-{preset} {dur}s ease-out both")),
-        _ => None,
+    let delay = (delay_s.clamp(0.0, 20.0) * 100.0).round() / 100.0;
+    let timing = match preset {
+        "bounce" | "float" | "pulse" => "ease-in-out",
+        "spin" => "linear",
+        "fade-in" | "slide-up" => "ease-out",
+        _ => return None,
+    };
+    let iter = if loop_forever { "infinite" } else { "1 both" };
+    if delay > 0.0 {
+        Some(format!("desegnos-{preset} {dur}s {timing} {delay}s {iter}"))
+    } else {
+        Some(format!("desegnos-{preset} {dur}s {timing} {iter}"))
     }
 }
 
 pub fn read_animation_preset(css: &str, selector_id: &str) -> (&'static str, f64) {
+    let (preset, dur, _, _) = read_animation_spec(css, selector_id);
+    (preset, dur)
+}
+
+pub fn read_animation_spec(css: &str, selector_id: &str) -> (&'static str, f64, f64, bool) {
     let decls = read_managed_css(css, selector_id, None);
     let Some(val) = decls.get("animation") else {
-        return ("none", 1.2);
+        return ("none", 1.2, 0.0, true);
     };
     let preset = ["bounce", "float", "pulse", "spin", "fade-in", "slide-up"]
         .into_iter()
         .find(|name| val.contains(&format!("desegnos-{name}")))
         .unwrap_or("none");
-    let dur = val
+    let mut times = val
         .split_whitespace()
-        .find_map(|tok| tok.strip_suffix('s')?.parse::<f64>().ok())
-        .unwrap_or(1.2);
-    (preset, dur)
+        .filter_map(|tok| tok.strip_suffix('s')?.parse::<f64>().ok());
+    let dur = times.next().unwrap_or(1.2);
+    let delay = times.next().unwrap_or(0.0);
+    let loop_forever = val.split_whitespace().any(|tok| tok == "infinite");
+    (preset, dur, delay, loop_forever)
+}
+
+pub fn animation_preview_css(
+    selector_ids: &[String],
+    preset: &str,
+    duration_s: f64,
+    delay_s: f64,
+    loop_forever: bool,
+) -> Option<String> {
+    if selector_ids.is_empty() {
+        return None;
+    }
+    let keyframes = animation_keyframes_block(preset)?;
+    let decl = animation_declaration_full(preset, duration_s, delay_s, loop_forever)?;
+    let selectors = selector_ids
+        .iter()
+        .map(|id| format!("[data-d=\"{id}\"],[data-desegnos-id=\"{id}\"]"))
+        .collect::<Vec<_>>()
+        .join(",");
+    Some(format!("{keyframes}\n{selectors} {{ animation: {decl} !important; }}\n"))
+}
+
+fn hover_effect_marker(selector_id: &str) -> String {
+    format!("[data-d=\"{selector_id}\"]:hover")
+}
+
+pub fn read_hover_effect(css: &str, selector_id: &str) -> &'static str {
+    let needle = hover_effect_marker(selector_id);
+    let blocks = scan_blocks(css);
+    let Some(block) = blocks
+        .iter()
+        .find(|b| normalized_header(css, b) == needle)
+    else {
+        return "none";
+    };
+    let body = &css[block.body_start..block.body_end];
+    if body.contains("translateY(-4px)") {
+        "lift"
+    } else if body.contains("scale(1.04)") {
+        "scale"
+    } else if body.contains("opacity: 0.78") || body.contains("opacity:0.78") {
+        "fade"
+    } else {
+        "none"
+    }
+}
+
+pub fn patch_hover_effect(css: &str, selector_id: &str, effect: &str) -> String {
+    let needle = hover_effect_marker(selector_id);
+    let blocks = scan_blocks(css);
+    let mut base = if let Some(block) = blocks
+        .iter()
+        .find(|b| normalized_header(css, b) == needle)
+    {
+        let mut start = block.header_start;
+        while start > 0 && css.as_bytes()[start - 1] == b'\n' {
+            start -= 1;
+        }
+        let mut end = block.block_end;
+        while end < css.len() && css.as_bytes()[end] == b'\n' {
+            end += 1;
+        }
+        format!("{}{}", &css[..start], &css[end..])
+    } else {
+        css.to_owned()
+    };
+
+    let rule_body = match effect {
+        "lift" => Some("transform: translateY(-4px);"),
+        "scale" => Some("transform: scale(1.04);"),
+        "fade" => Some("opacity: 0.78;"),
+        _ => None,
+    };
+
+    let mut decls = BTreeMap::new();
+    if let Some(body) = rule_body {
+        decls.insert(
+            "transition".into(),
+            Some("transform 0.2s ease, opacity 0.2s ease".into()),
+        );
+        base = patch_managed_css(&base, selector_id, None, &decls);
+        let rule = format!("{needle} {{\n  {body}\n}}");
+        if base.trim().is_empty() {
+            format!("{rule}\n")
+        } else if base.ends_with('\n') {
+            format!("{base}\n{rule}\n")
+        } else {
+            format!("{base}\n\n{rule}\n")
+        }
+    } else {
+        decls.insert("transition".into(), None);
+        patch_managed_css(&base, selector_id, None, &decls)
+    }
 }
 
 #[cfg(test)]
@@ -664,5 +781,46 @@ mod tests {
         assert!(code.html.contains("Hello Dreamweaver"));
         assert!(code.html.contains(&format!("data-d=\"{elem_id}\"")));
         assert!(!code.css.is_empty());
+    }
+
+    #[test]
+    fn animation_spec_delay_loop_and_preview_css_round_trip() {
+        let mut css = String::new();
+        css = ensure_animation_keyframes(&css, "bounce");
+        let decl = animation_declaration_full("bounce", 1.5, 0.25, false);
+        let mut patch = BTreeMap::new();
+        patch.insert("animation".into(), decl);
+        css = patch_managed_css(&css, "cta", None, &patch);
+
+        assert_eq!(read_animation_spec(&css, "cta"), ("bounce", 1.5, 0.25, false));
+
+        let preview =
+            animation_preview_css(&["cta".into()], "float", 2.0, 0.0, true).expect("preview css");
+        assert!(preview.contains("@keyframes desegnos-float"));
+        assert!(preview.contains("[data-d=\"cta\"],[data-desegnos-id=\"cta\"]"));
+        assert!(preview.contains("desegnos-float 2s ease-in-out infinite !important"));
+    }
+
+    #[test]
+    fn hover_effect_patches_and_clears_without_disturbing_custom_css() {
+        let base = ".hero { color: #111; }\n";
+        let lifted = patch_hover_effect(base, "btn", "lift");
+        assert_eq!(read_hover_effect(&lifted, "btn"), "lift");
+        assert!(lifted.contains(".hero { color: #111; }"));
+        assert!(lifted.contains("[data-d=\"btn\"]:hover"));
+        assert!(
+            read_managed_css(&lifted, "btn", None)
+                .get("transition")
+                .is_some()
+        );
+
+        let scaled = patch_hover_effect(&lifted, "btn", "scale");
+        assert_eq!(read_hover_effect(&scaled, "btn"), "scale");
+        assert!(!scaled.contains("translateY(-4px)"));
+
+        let cleared = patch_hover_effect(&scaled, "btn", "none");
+        assert_eq!(read_hover_effect(&cleared, "btn"), "none");
+        assert!(!cleared.contains(":hover"));
+        assert!(cleared.contains(".hero { color: #111; }"));
     }
 }

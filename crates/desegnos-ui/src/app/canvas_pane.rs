@@ -16,6 +16,7 @@ struct DocumentKey {
     project: Uuid,
     page: Uuid,
     revision: u64,
+    preview: u64,
 }
 
 struct DocumentReply {
@@ -593,7 +594,7 @@ impl AppView {
         if !browser::supports_embedded(window) {
             return None;
         }
-        let project = self.session.project();
+        let project = self.canvas_project();
         let target = self
             .boundary
             .or_else(|| self.selected.map(|(page, _, size)| (page, size)));
@@ -613,6 +614,11 @@ impl AppView {
             project: project.id,
             page: page.id,
             revision: project.revision,
+            preview: if self.display_project.is_some() {
+                self.preview_generation
+            } else {
+                0
+            },
         };
         let size_id = size.id;
         let [x, y, zoom] = self.camera;
@@ -843,7 +849,7 @@ mod tests {
             cx.open_window(
                 WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), ..Default::default() },
                 move |window, cx| {
-                    let key = DocumentKey { project: Uuid::new_v4(), page: Uuid::new_v4(), revision: 0 };
+                    let key = DocumentKey { project: Uuid::new_v4(), page: Uuid::new_v4(), revision: 0, preview: 0 };
                     let fixture = move |revision, css: &str, id: &str| DocumentReply {
                         key: DocumentKey { revision, ..key },
                         path: "index.html".into(),

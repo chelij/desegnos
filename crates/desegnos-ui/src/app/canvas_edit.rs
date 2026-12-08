@@ -206,7 +206,9 @@ impl AppView {
         for key in closed_popover {
             self.cache.remove(&key);
         }
-        if self.cache.remove("property-hover-preview").is_some() {
+        if self.cache.remove("property-hover-preview").is_some()
+            || self.web_preview_css.take().is_some()
+        {
             self.refresh();
         }
         if !middle && self.released_geometry_preview.is_some() {
