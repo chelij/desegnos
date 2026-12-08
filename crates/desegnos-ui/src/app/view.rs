@@ -2,6 +2,13 @@ use super::*;
 
 const MINIMAP_WIDTH: f64 = 180.;
 const MINIMAP_HEIGHT: f64 = 120.;
+#[cfg(target_os = "linux")]
+pub(super) fn minimap_clip(right: i32, bottom: i32) -> [i32; 4] {
+    // Keep the native map and its shadow above the canvas.
+    [right - 20 - MINIMAP_WIDTH as i32, bottom - 20 - MINIMAP_HEIGHT as i32,
+     MINIMAP_WIDTH as i32 + 16, MINIMAP_HEIGHT as i32 + 16]
+}
+
 const MINIMAP_PADDING: f64 = 8.;
 /// Content this close to the viewport edge still counts as fitting.
 const MINIMAP_FIT_TOLERANCE: f64 = 1.;

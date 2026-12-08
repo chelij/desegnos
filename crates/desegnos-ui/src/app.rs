@@ -251,6 +251,8 @@ pub struct AppView {
     /// The Home page's keyboard focus handles, by control, so Tab keeps its place.
     start_focus: BTreeMap<String, FocusHandle>,
     web: Option<browser::BrowserView>,
+    #[cfg(target_os = "linux")]
+    canvas_web: canvas_pane::CanvasState,
     import_web: Option<browser::BrowserView>,
     import_html: Option<String>,
     messages: Rc<RefCell<Vec<Value>>>,
@@ -429,6 +431,8 @@ impl AppView {
             first_page_focus: cx.focus_handle().tab_stop(true),
             start_focus: BTreeMap::new(),
             web: None,
+            #[cfg(target_os = "linux")]
+            canvas_web: Default::default(),
             import_web: None,
             import_html: None,
             messages: Rc::default(),
@@ -537,18 +541,24 @@ impl AppView {
                         return false;
                     }
                     app.web = None;
+                    #[cfg(target_os = "linux")]
+                    {
+                        app.canvas_web = Default::default();
+                    }
                     app.import_web = None;
                     crate::platform::sync_browser();
                     true
                 })
                 .unwrap_or(true)
         });
-        cx.spawn(async move |entity, cx| {
+        cx.spawn_in(window, async move |entity, cx| {
             loop {
                 Timer::after(Duration::from_millis(8)).await;
                 crate::platform::pump_browser();
                 if entity
-                    .update(cx, |app, cx| {
+                    .update_in(cx, |app, _window, cx| {
+                        #[cfg(target_os = "linux")]
+                        app.handle_canvas_browser(_window, cx);
                         let rows = app.messages.borrow_mut().drain(..).collect::<Vec<_>>();
                         for row in rows {
                             app.browser_message(row, cx);
@@ -1364,6 +1374,23 @@ impl AppView {
             _ => CursorStyle::Arrow,
         }
     }
+
+    fn scroll_canvas(&mut self, e: &ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let d = e.delta.pixel_delta(px(20.));
+        if e.modifiers.control {
+            let before = self.camera[2];
+            let after = (before * (f64::from(d.y) * 0.002).exp()).clamp(0.001, 4.);
+            self.camera[0] = f64::from(e.position.x)
+                - (f64::from(e.position.x) - self.camera[0]) * after / before;
+            self.camera[1] = f64::from(e.position.y)
+                - (f64::from(e.position.y) - self.camera[1]) * after / before;
+            self.camera[2] = after;
+        } else {
+            self.camera[0] += f64::from(d.x);
+            self.camera[1] += f64::from(d.y);
+        }
+        cx.notify();
+    }
 }
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1421,11 +1448,15 @@ impl Render for AppView {
             self.needs_fit = false;
         }
         if self.presenting() {
+            #[cfg(target_os = "linux")]
+            self.canvas_web.hide();
             return self.render_presentation(window, cx).into_any_element();
         }
         self.open_preview(window, cx);
         self.open_import_browser(window, cx);
         if self.home {
+            #[cfg(target_os = "linux")]
+            self.canvas_web.hide();
             return self.render_home(window, cx).into_any_element();
         }
         if let Some(web) = &self.web {
@@ -1497,22 +1528,7 @@ impl Render for AppView {
             .on_mouse_up(MouseButton::Middle, cx.listener(Self::up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::up))
             .on_mouse_up_out(MouseButton::Middle, cx.listener(Self::up))
-            .on_scroll_wheel(cx.listener(|s, e: &ScrollWheelEvent, _, cx| {
-                let d = e.delta.pixel_delta(px(20.));
-                if e.modifiers.control {
-                    let before = s.camera[2];
-                    let after = (before * (f64::from(d.y) * 0.002).exp()).clamp(0.001, 4.);
-                    s.camera[0] = f64::from(e.position.x)
-                        - (f64::from(e.position.x) - s.camera[0]) * after / before;
-                    s.camera[1] = f64::from(e.position.y)
-                        - (f64::from(e.position.y) - s.camera[1]) * after / before;
-                    s.camera[2] = after;
-                } else {
-                    s.camera[0] += f64::from(d.x);
-                    s.camera[1] += f64::from(d.y);
-                }
-                cx.notify();
-            }));
+            .on_scroll_wheel(cx.listener(Self::scroll_canvas));
         // The dot bed sits under every boundary and layer, as the reference app's canvas
         // background does; painted last it dotted the layers themselves.
         canvas = canvas.child(self.render_grid());
@@ -1615,7 +1631,11 @@ impl Render for AppView {
                     );
             }
         }
-        for (image, rect) in self.visible_tiles(width, height, window) {
+        #[cfg(target_os = "linux")]
+        let web_artwork = self.sync_canvas_pane(window, cx);
+        #[cfg(not(target_os = "linux"))]
+        let web_artwork = None;
+        for (image, rect) in self.visible_tiles(width, height, window, web_artwork) {
             canvas = canvas.child(
                 img(image)
                     .absolute()
@@ -2065,6 +2085,10 @@ mod boundary_layout;
 mod browser;
 mod canvas_edit;
 mod canvas_items;
+#[cfg(target_os = "linux")]
+mod canvas_document;
+#[cfg(target_os = "linux")]
+mod canvas_pane;
 mod canvas_tiles;
 mod chrome;
 mod clipboard;

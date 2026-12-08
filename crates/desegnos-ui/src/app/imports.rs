@@ -351,9 +351,7 @@ addEventListener('DOMContentLoaded',async()=>{{let captures=[],warnings=[];for(l
         let built = if host.is_gtk() {
             host.build(builder)
         } else {
-            builder
-                .build_as_child(window)
-                .map(browser::BrowserView::embedded)
+            browser::BrowserView::build_embedded(window, builder)
         };
         match built {
             Ok(web) => {

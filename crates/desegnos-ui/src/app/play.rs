@@ -395,6 +395,7 @@ impl AppView {
                 height: h,
             },
             window,
+            None,
         ) {
             root = root.child(
                 img(image)

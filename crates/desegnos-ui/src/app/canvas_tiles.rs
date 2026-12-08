@@ -9,6 +9,7 @@ impl AppView {
         width: f64,
         height: f64,
         window: &mut Window,
+        web_artwork: Option<(Uuid, Uuid)>,
     ) -> Vec<(Arc<RenderImage>, Rect)> {
         self.visible_tiles_in(
             Rect {
@@ -18,12 +19,14 @@ impl AppView {
                 height: (height - TOP - 24.).max(1.),
             },
             window,
+            web_artwork,
         )
     }
     pub(super) fn visible_tiles_in(
         &mut self,
         viewport: Rect,
         window: &mut Window,
+        web_artwork: Option<(Uuid, Uuid)>,
     ) -> Vec<(Arc<RenderImage>, Rect)> {
         let [x, y, zoom] = self.camera;
         let level = zoom.log2().ceil() as i32;
@@ -33,6 +36,9 @@ impl AppView {
         let mut visible = BTreeSet::new();
         let mut result = vec![];
         for surface in &self.surfaces {
+            if web_artwork == Some((surface.page, surface.size)) {
+                continue;
+            }
             if self.presenting()
                 && self
                     .play
