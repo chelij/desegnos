@@ -239,6 +239,14 @@ canvas{{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}}
     }
 
     fn show(&mut self, layout: Layout) {
+        if !self.visible {
+            // Allocate after mapping: X11 can leave a newly shown WebView unpainted.
+            if self.browser.set_visible(true).is_err() {
+                return;
+            }
+            self.visible = true;
+            self.layout = None;
+        }
         if self.layout != Some(layout) {
             let [left, top, ..] = layout.viewport;
             self.origin.set((left, top));
@@ -252,9 +260,6 @@ canvas{{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}}
                 return;
             }
             self.layout = Some(layout);
-        }
-        if !self.visible {
-            self.visible = self.browser.set_visible(true).is_ok();
         }
     }
 
