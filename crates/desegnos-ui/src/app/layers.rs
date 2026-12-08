@@ -1192,28 +1192,53 @@ impl AppView {
         let panel = self.cache.get("layers-toolbar-panel").and_then(Value::as_str);
         let adding = panel == Some("new");
         let searching = panel == Some("search");
-        let button = |id, label| {
-            crate::ui::dock_action(id, label, cx)
-                .flex_grow()
-                .px(px(2.))
-                .text_size(px(crate::theme::TEXT_XS))
+        let button = |id, label, glyph: AnyElement| {
+            crate::ui::dock_action(id, "", cx)
+                .flex_1()
+                .px(px(0.))
+                .gap_0()
+                .child(glyph)
+                .tooltip(crate::ui::tip(label))
         };
-        let new = button("layers-new", "New")
+        let symbol = |name| icon(name, crate::theme::ICON_MD, t.text).into_any_element();
+        let new = button("layers-new", "New", symbol("plus"))
             .when(adding, |button| button.border_color(t.accent))
             .on_click(cx.listener(|s, _, window, cx| s.toggle_layers_toolbar("new", window, cx)));
-        let delete = button("layers-delete", "Delete");
+        let delete = button("layers-delete", "Delete", symbol("trash"));
         let delete = if self.menu_action_enabled("delete") || self.boundary.is_some() {
             delete.on_click(cx.listener(|s, _, _, cx| s.delete_selection(cx)))
         } else {
             crate::ui::disabled(delete)
         };
-        let duplicate = button("layers-duplicate", "Duplicate");
+        let duplicate = button("layers-duplicate", "Duplicate", symbol("copy"));
         let duplicate = if self.menu_action_enabled("duplicate") {
             duplicate.on_click(cx.listener(|s, _, window, cx| s.paste(true, window, cx)))
         } else {
             crate::ui::disabled(duplicate)
         };
-        let search = button("layers-search-toggle", "Search")
+        let magnifier = gpui::canvas(
+            |_, _, _| {},
+            move |bounds, _, window, _| {
+                let lens = Bounds::new(
+                    bounds.origin + point(px(2.), px(2.)),
+                    size(px(10.), px(10.)),
+                );
+                let mut ring = outline(lens, t.text, BorderStyle::default());
+                ring.corner_radii = 5.0.into();
+                ring.border_widths = 1.5.into();
+                window.paint_quad(ring);
+
+                let mut handle = PathBuilder::stroke(px(1.5));
+                handle.move_to(bounds.origin + point(px(10.), px(10.)));
+                handle.line_to(bounds.origin + point(px(14.), px(14.)));
+                if let Ok(path) = handle.build() {
+                    window.paint_path(path, t.text);
+                }
+            },
+        )
+        .size(px(crate::theme::ICON_MD))
+        .flex_none();
+        let search = button("layers-search-toggle", "Search", magnifier.into_any_element())
             .when(searching, |button| button.border_color(t.accent))
             .on_click(cx.listener(|s, _, window, cx| {
                 s.toggle_layers_toolbar("search", window, cx);
