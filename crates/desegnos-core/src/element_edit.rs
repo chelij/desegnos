@@ -1389,6 +1389,7 @@ pub fn empty_element(kind: ElementKind, rect: Rect) -> Element {
         visible: true,
         locked: false,
         style: ElementStyle {
+            artwork_transform: None,
             flip_x: false,
             flip_y: false,
             sizing: ElementSizing::default(),

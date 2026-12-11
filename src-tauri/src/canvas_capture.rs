@@ -73,6 +73,25 @@ pub(super) fn render(
     (files, warnings)
 }
 
+pub(super) async fn preview(
+    app: AppHandle,
+    project: Project,
+    page_id: uuid::Uuid,
+    size_id: uuid::Uuid,
+) -> Result<Vec<u8>, String> {
+    tokio::task::spawn_blocking(move || {
+        let page = project.page(page_id).map_err(|error| error.to_string())?;
+        let size = page.sizes.iter().find(|size| size.id == size_id)
+            .ok_or("The requested canvas size is unavailable.")?;
+        png(
+            &app,
+            CanvasDocument::for_editor_page(&project, page_id).map_err(|error| error.to_string())?,
+            desegnos_core::page_file(page).to_lowercase(),
+            (size.width, size.height),
+        )
+    }).await.map_err(|error| format!("The browser capture stopped: {error}"))?
+}
+
 fn png(
     app: &AppHandle,
     document: CanvasDocument,

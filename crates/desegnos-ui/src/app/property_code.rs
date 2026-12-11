@@ -73,6 +73,7 @@ impl AppView {
                     commit,
                     preview: None,
                     enter_commits: false,
+                    wheel_commit: None,
                     rule: None,
                 },
             );

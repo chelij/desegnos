@@ -756,6 +756,10 @@ fn declarations(element: &Element, parent: &ElementLayout, fonts: &mut Fonts) ->
                 if style.flip_y { -1 } else { 1 }
             ));
         }
+        if let Some(crate::LayerAffine([a, b, c, d, x, y])) = style.artwork_transform {
+            transform.push_str(&format!(" matrix({a:.8},{b:.8},{c:.8},{d:.8},{x:.5},{y:.5})"));
+            css.set("transform-origin", "center");
+        }
         css.set("transform", transform);
     } else {
         css.reset("transform", "none");
@@ -1078,6 +1082,60 @@ fn collect_fonts(element: &Element, fonts: &mut Fonts) {
     }
 }
 
+pub(super) fn authored_artwork_css(project: &Project, page: &crate::Page) -> String {
+    fn has_transform(elements: &[Element]) -> bool {
+        elements.iter().any(|e| {
+            e.style.artwork_transform.is_some()
+                || e.overrides.values().any(|over| over.style.as_ref().is_some_and(|s| s.artwork_transform.is_some()))
+                || has_transform(&e.children)
+        })
+    }
+    if !has_transform(&page.elements)
+        && !project.linked.values().any(|link| has_transform(std::slice::from_ref(&link.master)))
+    {
+        return String::new();
+    }
+    fn declarations(elements: &[Element], css: &mut String) {
+        use std::fmt::Write;
+        for element in elements {
+            if element.style.artwork_transform.is_some() {
+                let id = element.id;
+                let [a, b, c, d, x, y] = element.artwork_transform().0;
+                writeln!(css, "[data-d=\"{id}\"],[data-desegnos-id=\"{id}\"]{{transform:matrix({a:.8},{b:.8},{c:.8},{d:.8},{x:.5},{y:.5})!important;transform-origin:center!important;}}")
+                    .expect("writing to string");
+            }
+            declarations(&element.children, css);
+        }
+    }
+    let mut sizes: Vec<_> = page.sizes.iter().collect();
+    sizes.sort_by_key(|size| (size.width, size.id));
+    sizes.dedup_by_key(|size| size.width);
+    let mut rules = Vec::with_capacity(sizes.len());
+    for size in &sizes {
+        let mut css = String::new();
+        declarations(&crate::resolve_for_size(project, page, size.id), &mut css);
+        rules.push(css);
+    }
+    let mut css = String::new();
+    let mut prev = 0;
+    for end in 1..=rules.len() {
+        if end < rules.len() && rules[prev] == rules[end] {
+            continue;
+        }
+        if !rules[prev].is_empty() {
+            let mut query = Vec::new();
+            if prev > 0 { query.push(format!("(min-width:{}px)", sizes[prev].width)); }
+            if end < sizes.len() { query.push(format!("(width < {}px)", sizes[end].width)); }
+            css.push('\n');
+            if !query.is_empty() { css.push_str(&format!("@media {}{{\n", query.join(" and "))); }
+            css.push_str(&rules[prev]);
+            if !query.is_empty() { css.push_str("}\n"); }
+        }
+        prev = end;
+    }
+    css
+}
+
 pub(super) fn render(
     project: &Project,
     plan: &ExportPlan,
@@ -1142,6 +1200,9 @@ pub(super) fn render(
             sizes.last().map_or(1, |size| size.width)
         );
         css.push_str("[data-desegnos-id][hidden]{display:none!important;}\n");
+        if plan.assets.iter().any(|asset| asset.path.ends_with(".svg")) {
+            css.push_str("img[data-desegnos-id][src$=\".svg\"]{object-fit:contain;}\n");
+        }
         css.push_str(&fonts.css());
         css.push_str(&format!(":root{{color-scheme:{scheme};"));
         for colour in &project.styles.colours {
@@ -1294,6 +1355,31 @@ mod tests {
     fn exported_css(project: &Project) -> String {
         let bundle = direct_export_bundle(project, &[]).unwrap();
         String::from_utf8(bundle.files["index.css"].clone()).unwrap()
+    }
+
+    #[test]
+    fn authored_artwork_is_projected_only_at_its_responsive_size() {
+        let mut project = project();
+        let phone = add_size(&mut project, "Phone", 390, 844, BoundaryKind::Screen, 1200., 0.);
+        let mut layer = element(ElementKind::Box);
+        let id = layer.id;
+        let mut style = layer.style.clone();
+        style.artwork_transform = Some(crate::LayerAffine([1., 0., 0.5, 1., 7., 4.]));
+        layer.overrides.insert(phone, ElementOverride {style:Some(style), ..Default::default()});
+        let page = &mut project.pages[0];
+        page.elements.push(layer);
+        let css = "main{display:grid}";
+        page.code = Some(crate::PageCode {
+            html: format!("<main><div data-d=\"{id}\"></div></main>"),
+            css: css.to_owned(),
+            js: String::new(),
+        });
+        let output = exported_css(&project);
+        assert!(output.starts_with(css));
+        assert!(output.contains("@media (width < 800px)"));
+        assert!(output.contains("matrix(1.00000000,0.00000000,0.50000000,1.00000000,7.00000,4.00000)"));
+        lightningcss::stylesheet::StyleSheet::parse(&output, Default::default()).unwrap();
+        assert_eq!(project.pages[0].code.as_ref().unwrap().css, css);
     }
 
     #[test]

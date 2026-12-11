@@ -403,6 +403,44 @@ fn escape_html_text(text: &str) -> String {
         .replace('>', "&gt;")
 }
 
+pub fn code_button_replacement(
+    code: &PageCode,
+    output: OutputType,
+    id: &str,
+    label: Option<&str>,
+) -> Result<String> {
+    let index = index_page_code(code, output);
+    let element = index
+        .get(id)
+        .ok_or_else(|| crate::Error("This layer is not in the page HTML.".into()))?;
+    let unsupported = || crate::Error("Use a targeted HTML edit for a composite or custom control.".into());
+    let (start, end) = element.html_span;
+    let close = find_element_closing_tag(&code.html, id).ok_or_else(unsupported)?;
+    let content = code.html.get(end..close).ok_or_else(unsupported)?;
+    if !matches!(element.tag.as_str(), "div" | "span" | "p" | "button") || content.contains('<') {
+        return Err(unsupported());
+    }
+    let open = code.html.get(start + 1..end - 1).ok_or_else(unsupported)?.trim_start();
+    let attrs = open.get(element.tag.len()..).ok_or_else(unsupported)?;
+    let existing = parse_attributes(attrs);
+    let role = existing.get("role").map(String::as_str);
+    if role.is_some_and(|role| !role.eq_ignore_ascii_case("button")) {
+        return Err(unsupported());
+    }
+    if element.tag != "button" && existing.contains_key("type") {
+        return Err(unsupported());
+    }
+    let kind = if existing.contains_key("type") { "" } else { " type=\"button\"" };
+    let tag_end = find_tag_end(code.html.as_bytes(), close + 2);
+    if tag_end == code.html.len() || !code.html[..end].ends_with('>') {
+        return Err(unsupported());
+    }
+    let label = label.map(escape_html_text);
+    let mut html = code.html.clone();
+    html.replace_range(start..=tag_end, &format!("<button{kind}{attrs}>{}</button>", label.as_deref().unwrap_or(content)));
+    Ok(html)
+}
+
 /// Inserts a new element with `data-d="<element_id>"` into `code.html` and patches `code.css`
 /// with the output-dependent default layout rules (`Flow` for `Webpage`, `Freeform` for `Slide`/`Image`).
 pub fn insert_code_element(
@@ -486,6 +524,10 @@ fn find_element_closing_tag(html: &str, target_id: &str) -> Option<usize> {
             .find(|c: char| c.is_ascii_whitespace())
             .unwrap_or(clean.len());
         let tag = clean[..name_end].to_ascii_lowercase();
+        if matches!(tag.as_str(), "script" | "style") && !self_closing {
+            i = find_closing_raw_tag(html, i, &tag);
+            continue;
+        }
         if let Some((ref tracked_tag, ref mut depth)) = tracking {
             if !self_closing && !is_void_tag(&tag) && *tracked_tag == tag {
                 *depth += 1;

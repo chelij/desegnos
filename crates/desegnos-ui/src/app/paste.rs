@@ -316,7 +316,7 @@ impl AppView {
                 .child(label),
             );
         }
-        row.child(
+        self.occlude_canvas(row.child(
             div()
                 .id("paste-choice-default")
                 .flex()
@@ -343,7 +343,7 @@ impl AppView {
                 .text_color(t.accent_on)
                 .on_click(cx.listener(|s, _, w, cx| s.confirm_paste_choice(w, cx)))
                 .child("Paste"),
-        )
+        ))
         .into_any_element()
     }
 }
@@ -362,34 +362,25 @@ impl AppView {
                 .ok()
                 .is_some_and(|page| page.size(size).is_some())
         };
-        let selected = self.hits.iter().find(|hit| {
-            self.selected == Some((hit.page, hit.element.id, hit.size))
-                || self
-                    .additional
-                    .contains(&(hit.page, hit.element.id, hit.size))
+        let selected = self.hits.iter().filter(|hit| {
+            let target = (hit.page, hit.element.id, hit.size);
+            self.selected == Some(target) || self.additional.contains(&target)
         });
         if let Some(hit) = selected
-            && hit.element.kind == ElementKind::Box
-            && desegnos_core::link_location(project, hit.element.id)
-                .is_none_or(|location| location.path.is_empty())
+            .clone()
+            .find(|hit| self.selected == Some((hit.page, hit.element.id, hit.size)))
+            .or_else(|| selected.clone().next())
         {
-            let (x, y) = project
-                .page(hit.page)
-                .ok()
-                .and_then(|page| page.size(hit.size))
-                .map_or((0., 0.), |size| (size.x, size.y));
-            return Some(PasteTarget {
-                page: hit.page,
-                size: hit.size,
-                parent: Some(hit.element.id),
-                origin: (hit.rect.x - x, hit.rect.y - y),
+            let parent = hit.parent.filter(|parent| {
+                selected.clone().all(|other| {
+                    other.page == hit.page && other.size == hit.size && other.parent == Some(*parent)
+                })
             });
+            if let Some(target) = self.paste_sibling_target(hit, parent) {
+                return Some(target);
+            }
         }
-        let boundary = selected
-            .map(|hit| (hit.page, hit.size))
-            .filter(|&(page, size)| has(page, size))
-            .or_else(|| self.boundary.filter(|&(page, size)| has(page, size)));
-        if let Some((page, size)) = boundary {
+        if let Some((page, size)) = self.boundary.filter(|&(page, size)| has(page, size)) {
             return Some(PasteTarget {
                 page,
                 size,
@@ -437,8 +428,13 @@ impl AppView {
                 })
             })
             .or_else(|| matches.into_iter().next())?;
+        self.paste_sibling_target(hit, hit.parent)
+    }
+
+    fn paste_sibling_target(&self, hit: &Hit, parent: Option<Uuid>) -> Option<PasteTarget> {
+        let project = self.session.project();
         let size = project.page(hit.page).ok()?.size(hit.size)?;
-        let parent = hit.parent.filter(|parent| {
+        let parent = parent.filter(|parent| {
             desegnos_core::link_location(project, *parent)
                 .is_none_or(|location| location.path.is_empty())
         });

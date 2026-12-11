@@ -25,8 +25,26 @@ struct GuardedSource<'a> {
     cache: Option<&'a OnceCell<Option<InteriorTrees>>>,
 }
 
+fn canvas_svg_scheme(svg: &str) -> Option<(&str, &str)> {
+    let (scheme, artwork) = svg.strip_prefix("<!--desegnos-appearance:")?.split_once("-->")?;
+    matches!(scheme, "light" | "dark").then_some((scheme, artwork))
+}
+
 fn parse_tile_artwork(svg: &str) -> Option<resvg::usvg::Tree> {
-    resvg::usvg::Tree::from_str(svg, &resvg::usvg::Options::default()).ok()
+    use resvg::usvg::{ImageHrefResolver, Options, Tree};
+    let mut options = Options::default();
+    if let Some((scheme, _)) = canvas_svg_scheme(svg) {
+        let default = ImageHrefResolver::default_data_resolver();
+        options.image_href_resolver.resolve_data = Box::new(move |mime, bytes, options| {
+            let bytes = if mime == "image/svg+xml" {
+                desegnos_core::svg_for_scheme(&bytes, scheme).map(Arc::new).unwrap_or(bytes)
+            } else {
+                bytes
+            };
+            default(mime, bytes, options)
+        });
+    }
+    Tree::from_str(svg, &options).ok()
 }
 
 fn cached_tile_artwork<'a>(
@@ -1082,6 +1100,7 @@ fn raster_parsed_tiles(
 }
 
 fn interior_parts(svg: &str, tree: &resvg::usvg::Tree) -> Option<(String, String)> {
+    let svg = canvas_svg_scheme(svg).map_or(svg, |(_, artwork)| artwork);
     let size = tree.size();
     let close = svg.find('>')? + 1;
     let prefix = &svg[..close];

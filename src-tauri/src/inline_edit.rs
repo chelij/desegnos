@@ -1,8 +1,12 @@
+#[path = "inline_merge.rs"]
+pub(super) mod merge;
+
 use crate::{
     ai_settings::AiSettingsStore,
     native_error::{NativeErrorKind, NativeFailure},
     native_files::{LockExt, NativeResult},
     native_rpc::notify_inline_edit,
+    request_log::{self, RequestDetail},
     workspace::Workspace,
 };
 use desegnos_ai::{
@@ -42,6 +46,7 @@ pub struct InlineEditView {
     pub run_id: Uuid,
     pub project_id: Uuid,
     pub status: String,
+    pub created_at: String,
     pub step: String,
     pub summary: Option<String>,
     pub error: Option<String>,
@@ -49,11 +54,14 @@ pub struct InlineEditView {
     pub size_id: Option<Uuid>,
     pub element_ids: Vec<Uuid>,
     pub changed: bool,
+    pub applied_revision: Option<u64>,
+    pub(crate) conflicts: std::sync::Arc<[merge::Conflict]>,
     pub history: Vec<InlineTurn>,
 }
 
 struct ActiveInlineEdit {
     view: InlineEditView,
+    targets: Vec<Uuid>,
     cancel: CancellationToken,
 }
 
@@ -65,6 +73,10 @@ pub struct InlineEditState {
 impl InlineEditState {
     fn view(&self, project_id: Uuid) -> Option<InlineEditView> {
         self.by_project.get(&project_id).map(|entry| entry.view.clone())
+    }
+
+    pub(crate) fn history_record(&self, project_id: Uuid) -> Option<RequestDetail> {
+        self.by_project.get(&project_id).map(|entry| RequestDetail::inline(&entry.view, &entry.targets))
     }
 }
 
@@ -86,24 +98,17 @@ pub async fn start_inline_edit(
             if prompt.is_empty() {
                 return Err("Write what you want changed first.".into());
             }
-            let (original, provider, provider_settings, key) = {
+            if prompt.chars().count() > desegnos_core::limits::MAX_PROMPT_CHARS {
+                return Err("This request is too long. Shorten it and try again.".into());
+            }
+            let (original, scope) = {
                 let ws = workspace.locked();
                 let project = ws.project()?.clone();
                 if project.id != project_id {
                     return Err("The active project changed.".into());
                 }
-                let ai = settings.locked();
-                if ai.authentication != AuthenticationMethod::ApiKey {
-                    return Err(
-                        "Inline edits currently require an API-key provider (OpenCode Go, OpenAI, OpenRouter, DeepSeek, Local, or Custom)."
-                            .into(),
-                    );
-                }
-                let key = ai
-                    .credentials
-                    .key()
-                    .map_err(|_| "Connect an AI API key in Settings → AI first.".to_owned())?;
-                (project, ai.provider, ai.settings.clone(), key)
+                let scope = ws.inline_edit_scope()?;
+                (project, scope)
             };
 
             let focus_elements = element_ids.unwrap_or_default();
@@ -120,17 +125,26 @@ pub async fn start_inline_edit(
                     .map(|p| p.base_size_id())
             });
 
-            let mut turns = history.unwrap_or_default();
-            turns.push(InlineTurn {
-                role: "user".into(),
-                text: prompt.clone(),
-            });
+            let mut turns = bounded_history(history.unwrap_or_default());
+            turns.push(InlineTurn { role: "user".into(), text: prompt });
+            let provider_access = {
+                let ai = settings.locked();
+                if ai.authentication != AuthenticationMethod::ApiKey {
+                    Err("Inline edits need an API-key provider in Settings → AI.".to_owned())
+                } else {
+                    crate::ai_settings::provider_key(ai.provider, ai.settings.local_authentication, &ai.credentials)
+                        .map(|key| (ai.provider, ai.settings.clone(), key))
+                        .map_err(|_| "Connect an AI API key in Settings → AI first.".to_owned())
+                }
+            };
+            let data = app.state::<crate::data_location::DataDirectory>();
 
             let cancel = CancellationToken::new();
-            let initial_view = InlineEditView {
+            let mut initial_view = InlineEditView {
                 run_id: Uuid::new_v4(),
                 project_id,
                 status: "working".into(),
+                created_at: crate::native_files::now(),
                 step: "Reading canvas…".into(),
                 summary: None,
                 error: None,
@@ -138,27 +152,43 @@ pub async fn start_inline_edit(
                 size_id: anchor_size,
                 element_ids: focus_elements.clone(),
                 changed: false,
+                applied_revision: None,
+                conflicts: Default::default(),
                 history: turns.clone(),
             };
             {
                 let mut guard = state.locked();
-                if let Some(prev) = guard.by_project.remove(&project_id) {
-                    prev.cancel.cancel();
+                if guard.by_project.get(&project_id).is_some_and(|entry| entry.view.status == "working") {
+                    return Err("Wait for the current request to finish, or cancel it first.".into());
                 }
+                if let Err(error) = &provider_access {
+                    initial_view.status = "failed".into();
+                    initial_view.step.clear();
+                    initial_view.error = Some(error.clone());
+                }
+                request_log::save(data.path(), &RequestDetail::inline(&initial_view, &focus_elements))?;
                 guard.by_project.insert(
                     project_id,
                     ActiveInlineEdit {
                         view: initial_view.clone(),
+                        targets: focus_elements.clone(),
                         cancel: cancel.clone(),
                     },
                 );
             }
+            let Ok((provider, provider_settings, key)) = provider_access else {
+                notify_inline_edit(project_id);
+                return Ok(initial_view);
+            };
 
             let app_clone = app.clone();
+            let run_id = initial_view.run_id;
             tauri::async_runtime::spawn(async move {
                 run_inline_agent_loop(
                     app_clone,
+                    run_id,
                     original,
+                    scope,
                     provider,
                     provider_settings,
                     key,
@@ -186,6 +216,7 @@ pub fn get_inline_edit(
 }
 
 pub fn cancel_inline_edit(
+    app: AppHandle,
     state: InlineState<'_>,
     project_id: Uuid,
 ) -> Result<Option<InlineEditView>, NativeFailure> {
@@ -196,11 +227,36 @@ pub fn cancel_inline_edit(
             if entry.view.status == "working" {
                 entry.view.status = "cancelled".into();
                 entry.view.step = "Cancelled.".into();
+                save_result(&app, entry);
+                notify_inline_edit(project_id);
             }
             return Ok(Some(entry.view.clone()));
         }
         Ok(None)
     })
+}
+
+fn save_result(app: &AppHandle, entry: &mut ActiveInlineEdit) {
+    let data = app.state::<crate::data_location::DataDirectory>();
+    if let Err(error) = request_log::save(data.path(), &RequestDetail::inline(&entry.view, &entry.targets))
+    {
+        let warning = format!("Request history could not be saved: {error}");
+        let value = entry.view.error.get_or_insert_default();
+        if !value.is_empty() { value.push(' '); }
+        value.push_str(&warning);
+    }
+}
+
+fn bounded_history(history: Vec<InlineTurn>) -> Vec<InlineTurn> {
+    let mut remaining = 64 * 1024;
+    let mut result = Vec::new();
+    for turn in history.into_iter().rev().filter(|t| matches!(t.role.as_str(), "user" | "assistant")).take(12) {
+        if turn.text.len() > remaining { break; }
+        remaining -= turn.text.len();
+        result.push(turn);
+    }
+    result.reverse();
+    result
 }
 
 fn tool_definitions() -> Vec<Value> {
@@ -209,7 +265,7 @@ fn tool_definitions() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "get_canvas",
-                "description": "Inspect the current page layers (IDs, names, kinds, rects, styles, text, image IDs) and receive a rendered visual preview of the page.",
+                "description": "Inspect current layer IDs, names, styles, geometry and content, and receive a preview of the staged page. For changes to page code, check the actual browser render before finishing.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -236,11 +292,12 @@ fn tool_definitions() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "update_layer",
-                "description": "Update an existing layer's properties, geometry, text, style, opacity, or swap its image directly using an imageId returned by search_images or an existing project picture.",
+                "description": "Update an editable layer in place. Set kind=button to turn the target into an actual Button, preserving its ID and position. On a code-backed page this also converts simple matching HTML; use a targeted HTML edit for custom markup and patch_css for its styles.",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "elementId": { "type": "string" },
+                        "kind": { "type": "string", "enum": ["button"], "description": "Change the target into a Button. Omit for text or appearance changes alone." },
                         "name": { "type": "string" },
                         "x": { "type": "number" },
                         "y": { "type": "number" },
@@ -250,6 +307,7 @@ fn tool_definitions() -> Vec<Value> {
                         "colorFilter": { "type": "string", "enum": ["none", "grayscale", "sepia", "warm", "cool", "invert"], "description": "Optional color filter." },
                         "filterStrength": { "type": "number", "description": "0.0 to 1.0 (defaults to 1.0 when setting colorFilter)." },
                         "fill": { "type": "string", "description": "Hex color like #111111, or empty string to clear." },
+                        "radius": { "type": "number", "description": "Corner radius in pixels." },
                         "text": { "type": "string" },
                         "textColor": { "type": "string" },
                         "fontSize": { "type": "number" },
@@ -264,7 +322,7 @@ fn tool_definitions() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "add_layer",
-                "description": "Add a new layer to a page boundary. Use behind=true to place it behind existing layers (e.g. for a background).",
+                "description": "Add a new editable layer. Choose its real kind, such as button, not a text or box stand-in. Use only when the user asks to add a separate layer, or there is no selected layer. Use behind=true for a new background.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -276,6 +334,7 @@ fn tool_definitions() -> Vec<Value> {
                         "width": { "type": "number" },
                         "height": { "type": "number" },
                         "fill": { "type": "string" },
+                        "radius": { "type": "number" },
                         "opacity": { "type": "number" },
                         "text": { "type": "string" },
                         "textColor": { "type": "string" },
@@ -327,7 +386,7 @@ fn tool_definitions() -> Vec<Value> {
                         "selectorId": { "type": "string", "description": "Element data-d or UUID to patch in [data-d=\"<id>\"]." },
                         "breakpointMaxWidth": { "type": "integer", "description": "Optional @media (max-width: <N>px) breakpoint." },
                         "declarations": { "type": "object", "description": "CSS property -> value map (or null to remove a property)." },
-                        "appendCss": { "type": "string", "description": "Optional raw CSS (e.g. @keyframes, :hover, custom classes) appended to styles.css." },
+                        "appendCss": { "type": "string", "description": "Optional layer-scoped CSS or @keyframes. Use the selected layer data-d selector for effects. Use declarations instead of raw CSS for an intentional fill change." },
                         "replace": {
                             "type": "object",
                             "properties": {
@@ -442,6 +501,7 @@ fn canvas_summary_json(project: &Project, page_id: Option<Uuid>) -> Value {
                 "width": base.width,
                 "height": base.height,
                 "background": p.background,
+                "hasPageCode": p.code.as_ref().is_some_and(|code| !code.html.trim().is_empty()),
                 "layers": p.elements.iter().map(summarize_element).collect::<Vec<_>>(),
             })
         })
@@ -449,11 +509,65 @@ fn canvas_summary_json(project: &Project, page_id: Option<Uuid>) -> Value {
     json!({ "pages": pages })
 }
 
-fn update_step(app: &AppHandle, project_id: Uuid, step: impl Into<String>) {
+fn inline_size(page: &desegnos_core::Page, anchor: Option<(Uuid, Uuid)>) -> Uuid {
+    anchor.filter(|(id, _)| *id == page.id).map_or_else(|| page.base_size_id(), |(_, size)| size)
+}
+
+async fn inline_preview(
+    app: &AppHandle,
+    project: &Project,
+    page_id: Uuid,
+    anchor: Option<(Uuid, Uuid)>,
+    parts: &mut Vec<Value>,
+) -> bool {
+    let Ok(page) = project.page(page_id) else { return false };
+    let size = inline_size(page, anchor);
+    let code_backed = page.code.is_some();
+    let preview = if code_backed {
+        #[cfg(target_os = "linux")]
+        {
+            crate::canvas_capture::preview(app.clone(), project.clone(), page_id, size).await.ok()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = app;
+            None
+        }
+    } else {
+        desegnos_core::boundary_png(project, page, size).ok()
+    }.and_then(|png| png_to_preview_data_uri(&png, 720));
+    let label = match (&preview, code_backed) {
+        (Some(_), true) => "Browser preview of the staged page. Editor guides and grids are excluded.",
+        (Some(_), false) => "Native layer preview. Editor guides and grids are excluded.",
+        (None, true) => "Browser preview unavailable. The rendered page code was not verified.",
+        (None, false) => return false,
+    };
+    parts.push(json!({"type": "text", "text": label}));
+    if let Some(preview) = preview {
+        parts.push(json!({"type": "image_url", "image_url": {"url": preview, "detail": "low"}}));
+        code_backed
+    } else {
+        false
+    }
+}
+
+fn unchecked_code_page(
+    staged: &Project,
+    original: &Project,
+    checked_at: &BTreeMap<Uuid, usize>,
+    edit: usize,
+) -> Option<Uuid> {
+    staged.pages.iter()
+        .find(|page| checked_at.get(&page.id) != Some(&edit)
+            && original.page(page.id).is_ok_and(|before| before.code != page.code))
+        .map(|page| page.id)
+}
+
+fn update_step(app: &AppHandle, project_id: Uuid, run_id: Uuid, step: impl Into<String>) {
     let state = app.state::<Mutex<InlineEditState>>();
     let mut guard = state.locked();
     if let Some(entry) = guard.by_project.get_mut(&project_id)
-        && entry.view.status == "working"
+        && entry.view.status == "working" && entry.view.run_id == run_id
     {
         entry.view.step = step.into();
     }
@@ -464,7 +578,9 @@ fn update_step(app: &AppHandle, project_id: Uuid, step: impl Into<String>) {
 #[allow(clippy::too_many_arguments)]
 async fn run_inline_agent_loop(
     app: AppHandle,
+    run_id: Uuid,
     original: Project,
+    scope: (Uuid, Option<String>),
     provider: ProviderId,
     settings: desegnos_ai::ProviderSettings,
     key: desegnos_ai::ApiKey,
@@ -489,15 +605,19 @@ Rules:\n\
 - Never replace an image layer with a text box or placeholder prompt.\n\
 - When search_images returns previews, inspect the actual pixels; if none fit well, call search_images again with a different, more specific query until you find a good match.\n\
 - Preserve unrelated layers (such as logos, portraits, or headlines) unless the user asks to change them.\n\
+- Return actual editable design elements matching the canvas. Use nearby elements as the style reference: match the palette, type, spacing, and existing components. Do not use loose text or a decorative box to stand in for a requested control.\n\
+- When a layer is selected, edit it first. Preserve its ID, position, size, stacking order, and fill unless asked to change them. Apply effects to that layer, not the page or a substitute. A moving background pattern should use the existing layer without copying its fill into the effect CSS.\n\
+- If the selected layer cannot support the request, replace it in place with the right editable type. Keep its ID and geometry. Convert a placeholder to a real Button with update_layer kind=button. If explicitly asked to add a separate layer, keep the original. Do not invent download URLs.\n\
+- In HTML-backed areas, keep edits selectable, preserve the target data-d or data-desegnos-id, and use real semantic elements: a button for a visual control or an anchor with a destination for a link. Match existing controls with scoped CSS. Do not replace a working control with text during visual refinement.\n\
 - Pages are backed by real HTML, CSS, and JS (`read_code`, `patch_css`, `patch_html`, `patch_js`). Use these code tools for CSS animations (`@keyframes` + `animation`), `:hover` transitions, custom styling, or interactive scripts.\n\
-- After editing, you may call get_canvas to visually verify your result.\n\
+- After editing page code, use get_canvas to inspect the staged browser render. Check that you can see the requested result, not just that a patch succeeded. Fix CSS that overrides or hides the result. A still image cannot prove motion or interactions.\n\
 - When finished, reply with one brief, plain-English sentence describing what you changed (or why you couldn't).";
 
     let mut messages: Vec<Value> = vec![json!({"role": "system", "content": system})];
 
     let canvas_json = canvas_summary_json(&staged, anchor_page);
     let context_note = format!(
-        "Current canvas state:\n{}\nFocused page: {:?}\nFocused layer IDs: {:?}",
+        "Current canvas state:\n{}\nFocused page: {:?}\nSelected edit targets (layer IDs): {:?}",
         serde_json::to_string(&canvas_json).unwrap_or_default(),
         anchor_page,
         focus_elements
@@ -511,12 +631,9 @@ Rules:\n\
         messages.push(json!({"role": turn.role, "content": turn.text}));
     }
     let mut current_user_parts = vec![json!({"type": "text", "text": context_note})];
-    if let Some((pid, sid)) = anchor_page.zip(anchor_size)
-        && let Ok(page) = staged.page(pid)
-        && let Ok(png) = desegnos_core::boundary_png(&staged, page, sid)
-        && let Some(preview) = png_to_preview_data_uri(&png, 720)
-    {
-        current_user_parts.push(json!({"type": "image_url", "image_url": {"url": preview, "detail": "low"}}));
+    let anchor = anchor_page.zip(anchor_size);
+    if let Some(pid) = anchor_page {
+        inline_preview(&app, &staged, pid, anchor, &mut current_user_parts).await;
     }
     if let Some(latest) = latest_turn {
         current_user_parts.push(json!({"type": "text", "text": format!("User request: {}", latest.text)}));
@@ -527,6 +644,8 @@ Rules:\n\
     let mut failure: Option<String> = None;
     let mut last_finish_reason: Option<String> = None;
     let mut trace_steps: Vec<Value> = Vec::new();
+    let mut edit = 0;
+    let mut checked_at = BTreeMap::new();
 
     for step_idx in 0..MAX_AGENT_STEPS {
         if cancel.is_cancelled() {
@@ -535,6 +654,7 @@ Rules:\n\
         update_step(
             &app,
             project_id,
+            run_id,
             if step_idx == 0 {
                 "Thinking…"
             } else {
@@ -562,6 +682,23 @@ Rules:\n\
         }));
 
         if turn.tool_calls.is_empty() {
+            if cfg!(target_os = "linux")
+                && let Some(page) = unchecked_code_page(&staged, &original, &checked_at, edit)
+            {
+                update_step(&app, project_id, run_id, "Checking the result in Preview…");
+                let mut previews = Vec::new();
+                if !inline_preview(&app, &staged, page, anchor, &mut previews).await {
+                    failure = Some("No changes applied. Desegnos couldn’t render the edited page to check it.".into());
+                    break;
+                }
+                checked_at.insert(page, edit);
+                if let Some(text) = turn.content {
+                    messages.push(json!({"role": "assistant", "content": text}));
+                }
+                previews.push(json!({"type": "text", "text": "Check this actual browser preview against the request. If the requested result is not visible, correct the page code and check again. Otherwise finish."}));
+                messages.push(json!({"role": "user", "content": previews}));
+                continue;
+            }
             final_summary = turn.content;
             break;
         }
@@ -591,25 +728,21 @@ Rules:\n\
             let args: Value = serde_json::from_str(&call.arguments).unwrap_or_else(|_| json!({}));
             let tool_output = match call.name.as_str() {
                 "get_canvas" => {
-                    update_step(&app, project_id, "Inspecting canvas…");
+                    update_step(&app, project_id, run_id, "Inspecting canvas…");
                     let pid = args["pageId"]
                         .as_str()
                         .and_then(|s| Uuid::parse_str(s).ok())
                         .or(anchor_page);
                     if let Some(pid) = pid
-                        && let Ok(page) = staged.page(pid)
-                        && let Ok(png) =
-                            desegnos_core::boundary_png(&staged, page, page.base_size_id())
-                        && let Some(preview) = png_to_preview_data_uri(&png, 720)
+                        && inline_preview(&app, &staged, pid, anchor, &mut follow_up_previews).await
                     {
-                        follow_up_previews.push(json!({"type": "text", "text": "Current rendered preview of the canvas:"}));
-                        follow_up_previews.push(json!({"type": "image_url", "image_url": {"url": preview, "detail": "low"}}));
+                        checked_at.insert(pid, edit);
                     }
                     serde_json::to_string(&canvas_summary_json(&staged, pid)).unwrap_or_default()
                 }
                 "search_images" => {
                     let query = args["query"].as_str().unwrap_or_default().trim().to_owned();
-                    update_step(&app, project_id, format!("Searching images: {query}…"));
+                    update_step(&app, project_id, run_id, format!("Searching images: {query}…"));
                     let catalog = LicensedImageCatalog::new();
                     let found = catalog
                         .search_terms(std::slice::from_ref(&query), &seen_image_ids, &cancel)
@@ -638,44 +771,52 @@ Rules:\n\
                     json!({"query": query, "results": rows}).to_string()
                 }
                 "update_layer" => {
-                    update_step(&app, project_id, "Updating layer…");
-                    apply_update_layer(&mut staged, &args, &found_images, &mut touched_elements)
+                    update_step(&app, project_id, run_id, "Updating layer…");
+                    match layer_tool_args(args, &focus_elements, &touched_elements) {
+                        Ok(args) => apply_update_layer(&mut staged, &args, anchor_page, &found_images, &mut touched_elements),
+                        Err(error) => json!({"error": error}).to_string(),
+                    }
                 }
                 "add_layer" => {
-                    update_step(&app, project_id, "Adding layer…");
+                    update_step(&app, project_id, run_id, "Adding layer…");
                     apply_add_layer(&mut staged, &args, anchor_page, &found_images, &mut touched_elements)
                 }
                 "remove_layer" => {
-                    update_step(&app, project_id, "Removing layer…");
-                    let id = args["elementId"]
-                        .as_str()
-                        .and_then(|s| Uuid::parse_str(s).ok());
+                    update_step(&app, project_id, run_id, "Removing layer…");
+                    let id = layer_tool_args(args, &focus_elements, &touched_elements)
+                        .and_then(|args| args["elementId"].as_str().and_then(|s| Uuid::parse_str(s).ok()).ok_or("Layer not found."));
                     match id {
-                        Some(id) if remove_element_from_project(&mut staged, id) => {
+                        Ok(id) if remove_element_from_project(&mut staged, id) => {
                             touched_elements.retain(|existing| *existing != id);
                             json!({"ok": true, "removed": id}).to_string()
                         }
+                        Err(error) => json!({"error": error}).to_string(),
                         _ => json!({"error": "Layer not found."}).to_string(),
                     }
                 }
                 "read_code" => {
-                    update_step(&app, project_id, "Reading page code…");
-                    apply_read_code(&mut staged, &args, anchor_page)
+                    update_step(&app, project_id, run_id, "Reading page code…");
+                    apply_read_code(&staged, &args, anchor_page)
                 }
                 "patch_css" => {
-                    update_step(&app, project_id, "Patching CSS…");
-                    apply_patch_css(&mut staged, &args, anchor_page)
+                    update_step(&app, project_id, run_id, "Patching CSS…");
+                    apply_patch_css(&mut staged, &args, anchor_page, &focus_elements)
                 }
                 "patch_html" => {
-                    update_step(&app, project_id, "Patching HTML…");
+                    update_step(&app, project_id, run_id, "Patching HTML…");
                     apply_patch_html(&mut staged, &args, anchor_page)
                 }
                 "patch_js" => {
-                    update_step(&app, project_id, "Patching JS…");
+                    update_step(&app, project_id, run_id, "Patching JS…");
                     apply_patch_js(&mut staged, &args, anchor_page)
                 }
                 other => json!({"error": format!("Unknown tool {other}")}).to_string(),
             };
+            if matches!(call.name.as_str(), "update_layer" | "add_layer" | "remove_layer" | "patch_css" | "patch_html" | "patch_js")
+                && serde_json::from_str::<Value>(&tool_output).is_ok_and(|value| value["ok"] == true)
+            {
+                edit += 1;
+            }
             messages.push(json!({
                 "role": "tool",
                 "tool_call_id": call.id,
@@ -691,18 +832,36 @@ Rules:\n\
         return;
     }
 
-    let changed = staged != original;
-    let commit_err = if failure.is_none() && changed {
-        let ws = app.state::<Mutex<Workspace>>();
-        let mut ws = ws.locked();
-        ws.commit_inline_edit(project_id, original.revision, staged, "AI inline edit")
-            .err()
-    } else {
-        None
+    let state = app.state::<Mutex<InlineEditState>>();
+    let mut guard = state.locked();
+    let Some(entry) = guard.by_project.get_mut(&project_id)
+        .filter(|entry| entry.view.run_id == run_id && entry.view.status == "working")
+    else {
+        return;
     };
 
-    let final_error = failure.or(commit_err).or_else(|| {
-        if !changed && final_summary.is_none() {
+    let code_changed = staged.pages.iter().any(|page| {
+        original.page(page.id).is_ok_and(|before| before.code != page.code)
+    });
+    if failure.is_none() && code_changed && cfg!(target_os = "linux")
+        && final_summary.is_none()
+    {
+        failure = Some("No changes applied. The AI ran out of steps before confirming the rendered page.".into());
+    }
+    let staged_changes = staged != original;
+    let result = if failure.is_none() && staged_changes {
+        let ws = app.state::<Mutex<Workspace>>();
+        ws.locked().commit_inline_edit(&original, &staged, &scope)
+    } else {
+        Ok(merge::Outcome { revision: None, conflicts: vec![] })
+    };
+    let (applied_revision, conflicts, commit_error) = match result {
+        Ok(outcome) => (outcome.revision, outcome.conflicts, None),
+        Err(error) => (None, vec![], Some(error)),
+    };
+    let changed = applied_revision.is_some();
+    let final_error = failure.or(commit_error).or_else(|| {
+        if !staged_changes && final_summary.is_none() {
             match last_finish_reason.as_deref() {
                 Some("length") => Some(
                     "The AI ran out of output tokens before making an edit. Try raising Max output tokens in Settings → AI or simplifying the request."
@@ -714,19 +873,35 @@ Rules:\n\
             None
         }
     });
-    let summary = final_summary.or_else(|| {
-        if changed && final_error.is_none() {
-            Some("Updated canvas.".into())
+    let summary = if !conflicts.is_empty() {
+        if changed {
+            Some("Applied changes that could merge.".into())
         } else {
-            None
+            Some("Review the conflicting changes.".into())
         }
-    });
+    } else {
+        final_summary.or_else(|| {
+            if changed {
+                Some(if code_changed {
+                    "Page code updated. Check Preview to see the result."
+                } else {
+                    "Updated canvas."
+                }.into())
+            } else if staged_changes && final_error.is_none() {
+                Some("The requested changes are already on the canvas.".into())
+            } else {
+                None
+            }
+        })
+    };
     if let Ok(dir) = app.path().app_data_dir() {
         let trace_dir = dir.join("generation").join(project_id.to_string());
         let _ = std::fs::create_dir_all(&trace_dir);
         let trace = json!({
             "model": settings.model,
             "changed": changed,
+            "stagedChanges": staged_changes,
+            "conflicts": &conflicts,
             "summary": summary,
             "error": final_error,
             "finishReason": last_finish_reason,
@@ -743,23 +918,24 @@ Rules:\n\
         });
     }
 
-    let state = app.state::<Mutex<InlineEditState>>();
-    let mut guard = state.locked();
-    if let Some(entry) = guard.by_project.get_mut(&project_id) {
-        entry.view.status = if final_error.is_some() {
-            "failed".into()
-        } else if changed {
-            "applied".into()
-        } else {
-            "message".into()
-        };
-        entry.view.step = String::new();
-        entry.view.summary = summary;
-        entry.view.error = final_error;
-        entry.view.changed = changed && entry.view.error.is_none();
-        entry.view.element_ids = touched_elements;
-        entry.view.history = turns;
-    }
+    entry.view.status = if final_error.is_some() {
+        "failed".into()
+    } else if changed {
+        "applied".into()
+    } else if !conflicts.is_empty() {
+        "review".into()
+    } else {
+        "message".into()
+    };
+    entry.view.step = String::new();
+    entry.view.summary = summary;
+    entry.view.error = final_error;
+    entry.view.changed = changed;
+    entry.view.applied_revision = applied_revision;
+    entry.view.conflicts = conflicts.into();
+    entry.view.element_ids = touched_elements;
+    entry.view.history = turns;
+    save_result(&app, entry);
     drop(guard);
     notify_inline_edit(project_id);
 }
@@ -799,15 +975,74 @@ fn remove_element_from_project(project: &mut Project, id: Uuid) -> bool {
         .any(|page| remove_element_from_list(&mut page.elements, id))
 }
 
+fn layer_tool_args(
+    mut args: Value,
+    selected: &[Uuid],
+    touched: &[Uuid],
+) -> Result<Value, &'static str> {
+    if selected.is_empty() {
+        return Ok(args);
+    }
+    let error = "Edit a selected layer by its elementId.";
+    if args.get("elementId").is_none() && let [id] = selected {
+        let Some(fields) = args.as_object_mut() else { return Err(error); };
+        fields.insert("elementId".into(), json!(id));
+    }
+    let id = args["elementId"].as_str()
+        .and_then(|text| Uuid::parse_str(text).ok()).ok_or(error)?;
+    if !selected.contains(&id) && !touched.contains(&id) {
+        return Err(error);
+    }
+    Ok(args)
+}
+
 fn apply_update_layer(
     project: &mut Project,
     args: &Value,
+    anchor_page: Option<Uuid>,
     found_images: &BTreeMap<Uuid, LicensedImageCandidate>,
     touched: &mut Vec<Uuid>,
 ) -> String {
     let Some(id) = args["elementId"].as_str().and_then(|s| Uuid::parse_str(s).ok()) else {
         return json!({"error": "Missing or invalid elementId."}).to_string();
     };
+    if let Some(kind) = args.get("kind") {
+        if kind.as_str() != Some("button") || args.get("imageId").is_some() {
+            return json!({"error": "Use kind=button without imageId to convert a layer."}).to_string();
+        }
+        let layer = project.element(id);
+        if layer.as_ref().is_some_and(|(_, el)| {
+            !matches!(el.kind, ElementKind::Box | ElementKind::Text | ElementKind::Button)
+                || el.locked || el.link.is_some() || el.url.is_some() || !el.children.is_empty()
+                || !el.layout.is_free()
+                || el.overrides.values().any(|over| {
+                    over.layout.as_ref().is_some_and(|layout| !layout.is_free())
+                })
+        }) {
+            return json!({"error": "This layer cannot be converted directly. Keep its existing content and use a targeted edit."}).to_string();
+        }
+        let page_id = layer.as_ref().map(|(page, _)| page.id).or(anchor_page);
+        let Some(page) = page_id.and_then(|page_id| project.pages.iter_mut().find(|p| p.id == page_id)) else {
+            return json!({"error": "Layer not found."}).to_string();
+        };
+        if let Some(code) = page.code.as_mut().filter(|code| !code.html.trim().is_empty()) {
+            match desegnos_core::code_button_replacement(code, page.output, &id.to_string(), args["text"].as_str()) {
+                Ok(html) => code.html = html,
+                Err(error) => return json!({"error": error.to_string()}).to_string(),
+            }
+            if find_element_mut(&mut page.elements, id).is_none() {
+                if !touched.contains(&id) { touched.push(id); }
+                return json!({"ok": true, "elementId": id, "kind": "button"}).to_string();
+            }
+        }
+        let Some(el) = find_element_mut(&mut page.elements, id) else {
+            return json!({"error": "Layer not found."}).to_string();
+        };
+        for over in el.overrides.values_mut() {
+            over.layout = None;
+        }
+        el.kind = ElementKind::Button;
+    }
     if let Some(image_str) = args["imageId"].as_str() {
         let Ok(image_id) = Uuid::parse_str(image_str) else {
             return json!({"error": "Invalid imageId UUID."}).to_string();
@@ -823,6 +1058,7 @@ fn apply_update_layer(
     else {
         return json!({"error": "Layer not found."}).to_string();
     };
+    let prior_style = args.get("kind").map(|_| el.style.clone());
     if let Some(name) = args["name"].as_str() {
         el.name = Some(name.chars().take(120).collect());
     }
@@ -855,6 +1091,9 @@ fn apply_update_layer(
     if let Some(fill) = args["fill"].as_str() {
         el.style.fill = (!fill.trim().is_empty()).then(|| fill.trim().to_owned());
     }
+    if let Some(radius) = args["radius"].as_f64() {
+        el.style.radius = radius.max(0.0);
+    }
     if let Some(text) = args["text"].as_str() {
         el.text = text.to_owned();
     }
@@ -863,6 +1102,18 @@ fn apply_update_layer(
     }
     if let Some(size) = args["fontSize"].as_f64() {
         el.style.text_style.size = size.clamp(6.0, 400.0);
+    }
+    if let Some(prior) = prior_style {
+        for style in el.overrides.values_mut().filter(|over| over.automatic).filter_map(|over| over.style.as_mut()) {
+            if style.fill == prior.fill { style.fill.clone_from(&el.style.fill); }
+            if style.radius == prior.radius { style.radius = el.style.radius; }
+            if style.text_style.color == prior.text_style.color {
+                style.text_style.color.clone_from(&el.style.text_style.color);
+            }
+            if style.text_style.size == prior.text_style.size {
+                style.text_style.size = el.style.text_style.size;
+            }
+        }
     }
     if let Some(visible) = args["visible"].as_bool() {
         el.visible = visible;
@@ -918,6 +1169,7 @@ fn apply_add_layer(
         height: args["height"].as_f64().unwrap_or(100.0).max(1.0),
     };
     let mut style = ElementStyle {
+        artwork_transform: None,
         flip_x: false,
         flip_y: false,
         sizing: ElementSizing::default(),
@@ -941,6 +1193,9 @@ fn apply_add_layer(
     };
     if let Some(fill) = args["fill"].as_str().filter(|s| !s.trim().is_empty()) {
         style.fill = Some(fill.trim().to_owned());
+    }
+    if let Some(radius) = args["radius"].as_f64() {
+        style.radius = radius.max(0.0);
     }
     if let Some(opacity) = args["opacity"].as_f64() {
         style.opacity = opacity.clamp(0.0, 1.0);
@@ -1016,7 +1271,7 @@ fn ensure_page_code_mut(project: &mut Project, page_id: Uuid) -> Result<&mut des
         .ok_or_else(|| "Page not found.".to_owned())
 }
 
-fn apply_read_code(project: &mut Project, args: &Value, anchor_page: Option<Uuid>) -> String {
+fn apply_read_code(project: &Project, args: &Value, anchor_page: Option<Uuid>) -> String {
     let Some(page_id) = resolve_target_page_id(project, args, anchor_page) else {
         return json!({"error": "No page available."}).to_string();
     };
@@ -1024,9 +1279,12 @@ fn apply_read_code(project: &mut Project, args: &Value, anchor_page: Option<Uuid
         Some(p) => p.output,
         None => return json!({"error": "Page not found."}).to_string(),
     };
-    let code = match ensure_page_code_mut(project, page_id) {
-        Ok(code) => code.clone(),
-        Err(err) => return json!({"error": err}).to_string(),
+    let code = match project.page(page_id).ok().and_then(|page| page.code.clone()) {
+        Some(code) => code,
+        None => match desegnos_core::generate_page_code(project, page_id) {
+            Ok(code) => code,
+            Err(err) => return json!({"error": err.to_string()}).to_string(),
+        },
     };
     let index = desegnos_core::index_page_code(&code, output);
     let kind = args["kind"].as_str().unwrap_or("all");
@@ -1067,17 +1325,24 @@ fn apply_text_replace(target: &mut String, replace: &Value, label: &str) -> Resu
     Ok(true)
 }
 
-fn apply_patch_css(project: &mut Project, args: &Value, anchor_page: Option<Uuid>) -> String {
+fn apply_patch_css(project: &mut Project, args: &Value, anchor_page: Option<Uuid>, selected: &[Uuid]) -> String {
     let Some(page_id) = resolve_target_page_id(project, args, anchor_page) else {
         return json!({"error": "No page available."}).to_string();
     };
-    let code = match ensure_page_code_mut(project, page_id) {
-        Ok(code) => code,
-        Err(err) => return json!({"error": err}).to_string(),
+    let Ok(page) = project.page(page_id) else {
+        return json!({"error": "Page not found."}).to_string();
     };
+    let mut code = match page.code.clone().map_or_else(
+        || desegnos_core::generate_page_code(project, page_id),
+        Ok,
+    ) {
+        Ok(code) => code,
+        Err(error) => return json!({"error": error.to_string()}).to_string(),
+    };
+    let mut css = code.css.clone();
     let mut changed = false;
     if let Some(replace) = args.get("replace") {
-        match apply_text_replace(&mut code.css, replace, "styles.css") {
+        match apply_text_replace(&mut css, replace, "styles.css") {
             Ok(did) => changed |= did,
             Err(err) => return json!({"error": err}).to_string(),
         }
@@ -1085,16 +1350,24 @@ fn apply_patch_css(project: &mut Project, args: &Value, anchor_page: Option<Uuid
     if let Some(append) = args["appendCss"].as_str()
         && !append.trim().is_empty()
     {
-        if !code.css.is_empty() && !code.css.ends_with('\n') {
-            code.css.push('\n');
+        if !css.is_empty() && !css.ends_with('\n') {
+            css.push('\n');
         }
-        code.css.push_str(append.trim());
-        code.css.push('\n');
+        css.push_str(append.trim());
+        css.push('\n');
         changed = true;
+    }
+    if css != code.css
+        && let Err(error) = desegnos_core::check_layer_css(&code.css, &css, selected)
+    {
+        return json!({"error": error.to_string()}).to_string();
     }
     if let Some(selector_id) = args["selectorId"].as_str().filter(|s| !s.is_empty())
         && let Some(map) = args["declarations"].as_object()
     {
+        if !selected.is_empty() && !selected.iter().any(|id| selector_id == id.to_string()) {
+            return json!({"error": "Use the selected layer ID as selectorId."}).to_string();
+        }
         let mut decls = BTreeMap::new();
         for (prop, val) in map {
             if val.is_null() {
@@ -1106,13 +1379,16 @@ fn apply_patch_css(project: &mut Project, args: &Value, anchor_page: Option<Uuid
             }
         }
         let bp = args["breakpointMaxWidth"].as_u64().map(|v| v as u32);
-        code.css = desegnos_core::patch_managed_css(&code.css, selector_id, bp, &decls);
+        css = desegnos_core::patch_managed_css(&css, selector_id, bp, &decls);
         changed = true;
     }
     if !changed {
         return json!({"error": "Provide selectorId+declarations, appendCss, or replace."}).to_string();
     }
-    json!({"ok": true, "pageId": page_id, "cssLength": code.css.len()}).to_string()
+    let length = css.len();
+    code.css = css;
+    project.pages.iter_mut().find(|page| page.id == page_id).expect("page was checked").code = Some(code);
+    json!({"ok": true, "pageId": page_id, "cssLength": length}).to_string()
 }
 
 fn apply_patch_html(project: &mut Project, args: &Value, anchor_page: Option<Uuid>) -> String {
@@ -1205,6 +1481,121 @@ mod code_tool_tests {
     use desegnos_core::{Appearance, ElementKind, Viewport, empty_element};
 
     #[test]
+    fn button_conversion_keeps_the_layer_identity_and_uses_a_real_control_in_both_canvases() {
+        let mut project = Project::new(
+            "Control test".into(),
+            Viewport { width: 1440, height: 900 },
+            Appearance::Dark,
+        ).unwrap();
+        let page_id = project.home_page_id;
+        let rect = Rect { x: 160., y: 180., width: 144., height: 44. };
+        let mut target = empty_element(ElementKind::Box, rect);
+        let id = target.id;
+        let size = project.pages[0].base_size_id();
+        let size_rect = Rect { width: 110., ..rect };
+        target.overrides.insert(size, desegnos_core::ElementOverride {
+            automatic: true,
+            rect: Some(size_rect),
+            layout: Some(ElementLayout::Free),
+            style: Some(target.style.clone()),
+            ..Default::default()
+        });
+        let mut sibling = empty_element(ElementKind::Text, rect);
+        sibling.text = "Unrelated heading".into();
+        project.pages[0].elements = vec![target, sibling.clone()].into();
+
+        for code_backed in [false, true] {
+            let mut updated = project.clone();
+            let css = code_backed.then(|| {
+                let code = desegnos_core::generate_page_code(&updated, page_id).unwrap();
+                let css = code.css.clone();
+                updated.pages[0].code = Some(code);
+                css
+            });
+            let original = updated.clone();
+            let rejected: Value = serde_json::from_str(&apply_update_layer(
+                &mut updated, &json!({"elementId": id, "kind": "button", "imageId": Uuid::new_v4()}),
+                Some(page_id), &BTreeMap::new(), &mut vec![],
+            )).unwrap();
+            assert!(rejected["error"].is_string());
+            assert_eq!(updated, original);
+
+            let mut touched = vec![];
+            let outcome: Value = serde_json::from_str(&apply_update_layer(
+                &mut updated, &json!({"elementId": id, "kind": "button", "text": "Download & save", "fill": "#2771c4", "radius": 8}),
+                Some(page_id), &BTreeMap::new(), &mut touched,
+            )).unwrap();
+            assert_eq!(outcome["ok"], true);
+            let layer = &updated.pages[0].elements[0];
+            assert_eq!((layer.id, &layer.kind, layer.rect), (id, &ElementKind::Button, rect));
+            assert_eq!(layer.overrides[&size].rect, Some(size_rect));
+            assert!(layer.overrides[&size].layout.is_none());
+            let style = layer.overrides[&size].style.as_ref().unwrap();
+            assert_eq!(style.fill.as_deref(), Some("#2771c4"));
+            assert_eq!(style.radius, 8.);
+            assert_eq!(updated.pages[0].elements[1..], [sibling.clone()]);
+            assert_eq!(touched, [id]);
+            let (merged, conflicts) = merge::merge(&original, &original, &updated).unwrap();
+            assert!(conflicts.is_empty());
+            let mut session = desegnos_core::Session::new(original.clone()).unwrap();
+            session.commit_external_edit(original.revision, merged, "Convert button").unwrap();
+            let doc = desegnos_core::CanvasDocument::for_editor_page(session.project(), page_id).unwrap();
+            assert!(doc.html.contains(&format!("data-desegnos-id=\"{id}\"")));
+            assert!(doc.html.contains(">Download &amp; save</button>"));
+            assert_eq!(doc.html.matches("<button").count(), 1);
+            assert!(!doc.html.contains(" download="));
+            assert!(doc.html.contains("Unrelated heading"));
+            if let Some(css) = css { assert_eq!(session.project().pages[0].code.as_ref().unwrap().css, css); }
+            session.undo().unwrap();
+            assert_eq!(session.project().pages, original.pages);
+        }
+    }
+
+    #[test]
+    fn selected_layer_edit_rejects_substitutes_and_keeps_the_editable_background() {
+        let mut project = Project::new(
+            "Scoped design edit".into(),
+            Viewport { width: 1440, height: 900 },
+            Appearance::Dark,
+        ).unwrap();
+        let page_id = project.home_page_id;
+        let mut target = empty_element(ElementKind::Box, Rect { x: 0., y: 0., width: 1440., height: 900. });
+        target.style.fill = Some("#0b0908".into());
+        let id = target.id;
+        let other = empty_element(ElementKind::Text, Rect { x: 420., y: 220., width: 140., height: 40. });
+        let other_id = other.id;
+        project.pages[0].elements = vec![target.clone(), other.clone()].into();
+
+        assert!(layer_tool_args(json!({"elementId": other_id}), &[id], &[id]).is_err());
+        assert_eq!(layer_tool_args(json!({"fill": "#654321"}), &[id], &[id]).unwrap()["elementId"], json!(id));
+        let before = project.clone();
+        let wrong_rules = [
+            "body { background: #0b0908; }".to_owned(),
+            format!(".d-{} {{ background:#0b0908; }}", id.simple()),
+            format!(r#"[data-d="{other_id}"]::before {{ content:''; }}"#),
+            format!(r#"@media (min-width: 500px) {{ [data-d="{id}"] {{ background-color:#000; }} }}"#),
+        ];
+        for rules in wrong_rules {
+            let result = apply_patch_css(&mut project, &json!({"appendCss": rules}), Some(page_id), &[id]);
+            assert!(serde_json::from_str::<Value>(&result).unwrap()["error"].is_string());
+            assert_eq!(project, before, "a rejected effect must not change even the page-code flag");
+        }
+        let result = apply_patch_css(
+            &mut project,
+            &json!({"appendCss": format!(r#"[data-d="{id}"]::before {{content:''; animation: drifts 1s linear infinite;}} @keyframes drifts {{to {{transform: translateY(-20px);}}}}"#)}),
+            Some(page_id), &[id],
+        );
+        assert_eq!(serde_json::from_str::<Value>(&result).unwrap()["ok"], true);
+        assert_eq!(project.pages[0].elements.as_ref(), [target, other]);
+        assert_eq!(project.pages[0].background, before.pages[0].background);
+        let code = &project.pages[0].code.as_ref().unwrap().css;
+        let generated = desegnos_core::generate_page_code(&before, page_id).unwrap();
+        assert!(code.starts_with(&generated.css));
+        assert!(code.contains(&format!(r#"[data-d="{id}"]::before"#)));
+        assert_eq!(code.matches("#0b0908").count(), generated.css.matches("#0b0908").count());
+    }
+
+    #[test]
     fn inline_code_tools_add_keyframes_animation_and_revert_atomically_on_undo() {
         let mut project = Project::new(
             "Inline Code Test".into(),
@@ -1242,6 +1633,7 @@ mod code_tool_tests {
                 "appendCss": "@keyframes desegnos-bounce { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(-8px); } }"
             }),
             Some(page_id),
+            &[],
         ))
         .unwrap();
         assert_eq!(css_res["ok"], json!(true));
@@ -1257,7 +1649,7 @@ mod code_tool_tests {
 
         // 3. read_code returns updated CSS, JS, and data-d index
         let read_res: Value = serde_json::from_str(&apply_read_code(
-            &mut staged,
+            &staged,
             &json!({ "kind": "all" }),
             Some(page_id),
         ))

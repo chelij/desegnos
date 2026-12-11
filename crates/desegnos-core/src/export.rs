@@ -1083,8 +1083,18 @@ fn deterministic_bundle(
             && let Some(code) = &page.code
         {
             let css_file = plan_page.companion_file.as_deref().expect("planned CSS");
-            if !code.css.trim().is_empty() {
-                files.insert(css_file.to_owned(), code.css.as_bytes().to_vec());
+            let artwork = web_codegen::authored_artwork_css(project, page);
+            if !code.css.trim().is_empty() || !artwork.is_empty() {
+                let css = if code.css.trim().is_empty() {
+                    let mut css = files.remove(css_file).unwrap_or_default();
+                    css.extend_from_slice(artwork.as_bytes());
+                    css
+                } else {
+                    let mut css = code.css.as_bytes().to_vec();
+                    css.extend_from_slice(artwork.as_bytes());
+                    css
+                };
+                files.insert(css_file.to_owned(), css);
             }
             let script = (!code.js.trim().is_empty()).then(|| {
                 let name = crate::CanvasDocument::page_script(page.id);

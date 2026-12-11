@@ -111,7 +111,7 @@ impl AppView {
     pub(super) fn colour_field(
         &mut self,
         key: &str,
-        _label: &str,
+        label: &str,
         value: Option<&str>,
         mixed: bool,
         fallback: &str,
@@ -210,6 +210,7 @@ impl AppView {
         let t = crate::theme::tokens(cx);
         let mut swatch = div()
             .id(SharedString::from(format!("{key}-swatch")))
+            .tooltip(crate::ui::tip(label.to_owned()))
             .relative()
             .flex_none()
             .w(px(crate::theme::PROPS_FIELD))
@@ -249,6 +250,7 @@ impl AppView {
         let eyedropper_key = key.to_owned();
         let eyedropper_btn = div()
             .id(SharedString::from(format!("{key}-eyedropper")))
+            .tooltip(crate::ui::tip(format!("Pick {} from the canvas", label.to_ascii_lowercase())))
             .flex_none()
             .w(px(crate::theme::PROPS_FIELD))
             .h(px(crate::theme::PROPS_FIELD))
@@ -264,7 +266,6 @@ impl AppView {
                 t.surface_raised
             })
             .cursor_pointer()
-            .tooltip(crate::ui::tip("Pick colour from canvas"))
             .hover(move |style| style.bg(t.surface_muted))
             .child(icon(
                 "eyedropper",

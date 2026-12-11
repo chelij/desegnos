@@ -2,8 +2,7 @@ use super::*;
 use super::property_fields::FieldRule;
 use desegnos_core::{
     ElementLayout, ElementPadding, ElementPatch, ElementStyle, ElementTextStyle, InputType,
-    SizingMode, StackAlign,
-    StackDirection, StackJustify, TextAlign, limits,
+    SizingMode, TextAlign, limits,
 };
 
 pub(super) fn number(text: &str) -> Option<f64> {
@@ -133,14 +132,6 @@ fn with_layout_padding(layout: &ElementLayout, value: f64) -> ElementLayout {
             gap: *gap,
             padding: value,
         },
-    }
-}
-
-fn flow_value(layout: &ElementLayout) -> &'static str {
-    match layout {
-        ElementLayout::Free => "free",
-        ElementLayout::Stack { .. } => "stack",
-        ElementLayout::Grid { .. } => "grid",
     }
 }
 
@@ -349,8 +340,9 @@ impl AppView {
         let pending = self
             .property_fields
             .inputs
-            .values()
+            .values_mut()
             .filter_map(|field| {
+                field.wheel_commit = None;
                 let text = field.state.read(cx).value().to_string();
                 (text != field.initial).then(|| (text, field.commit.clone()))
             })
@@ -1179,23 +1171,6 @@ impl AppView {
         body
     }
 
-    fn patch_layout(
-        &mut self,
-        targets: &[Hit],
-        cx: &mut Context<Self>,
-        change: impl Fn(&mut ElementLayout),
-    ) {
-        self.patch_targets(targets, true, cx, move |hit| {
-            let mut layout = hit.element.layout.clone();
-            change(&mut layout);
-            ElementPatch {
-                id: hit.element.id,
-                layout: Some(layout),
-                ..Default::default()
-            }
-        });
-    }
-
     fn layout_section(
         &mut self,
         hits: &[Hit],
@@ -1206,11 +1181,11 @@ impl AppView {
         let targets = hits.to_vec();
         let mut body = div().w_full().flex().flex_col().gap(px(crate::theme::PROPS_ROW));
         let mut grid = div().grid().grid_cols(2).gap(px(crate::theme::PROPS_ROW)).w_full();
-        for (key, prefix, axis) in [("property-x", "X", 0), ("property-y", "Y", 1)] {
+        for (key, prefix, axis) in [("property-x", "X:", 0), ("property-y", "Y:", 1)] {
             grid = grid.child(self.field_number(
                 key,
                 prefix,
-                None,
+                Some("px"),
                 shared(hits, move |element| {
                     if axis == 0 {
                         element.rect.x
@@ -1292,7 +1267,7 @@ impl AppView {
             .flex()
             .flex_col()
             .gap(px(crate::theme::PROPS_ROW));
-        for (width, prefix) in [(true, "W"), (false, "H")] {
+        for (width, prefix) in [(true, "Width:"), (false, "Height:")] {
             let value = shared(hits, |element| {
                 if width {
                     element.rect.width
@@ -1317,7 +1292,7 @@ impl AppView {
                     "property-height"
                 },
                 prefix,
-                None,
+                Some("px"),
                 value,
                 "Mixed",
                 {
@@ -1419,8 +1394,8 @@ impl AppView {
         }
         let rotation_field = self.field_number(
             "property-rotation",
-            "°",
-            None,
+            "Rotate:",
+            Some("°"),
             shared(hits, |e| normalize_angle(e.rotation)),
             "Mixed",
             {
@@ -1483,7 +1458,7 @@ impl AppView {
                     limits = limits.child(self.field_number(
                         &format!("property-limit-{key}"),
                         prefix,
-                        None,
+                        Some("px"),
                         value,
                         "",
                         {
@@ -1526,260 +1501,8 @@ impl AppView {
             }
         }
 
-        let layout = shared(hits, |e| e.layout.clone());
-        let boxes = hits.iter().all(|hit| hit.element.kind == ElementKind::Box);
-        if boxes {
-            body = body.child(self.field_choice(
-                "property-flow",
-                "Flow",
-                Some(layout.as_ref().map(flow_value).unwrap_or("free")),
-                &[("free", "Free"), ("stack", "Stack"), ("grid", "Grid")],
-                {
-                    let targets = targets.clone();
-                    move |s, value, cx| {
-                        s.patch_targets(&targets, true, cx, move |hit| {
-                            let hug = value == "stack"
-                                && hit.element.layout.is_free()
-                                && !hit.element.children.is_empty();
-                            let next = match value {
-                                "stack" => ElementLayout::Stack {
-                                    direction: StackDirection::Row,
-                                    gap: 8.,
-                                    padding: 0.,
-                                    align: StackAlign::Start,
-                                    justify: StackJustify::Start,
-                                    wrap: false,
-                                },
-                                "grid" => ElementLayout::Grid {
-                                    columns: 2,
-                                    gap: 8.,
-                                    padding: 0.,
-                                },
-                                _ => ElementLayout::Free,
-                            };
-                            let mut patch = ElementPatch {
-                                id: hit.element.id,
-                                layout: Some(next),
-                                ..Default::default()
-                            };
-                            if hug {
-                                let mut style = hit.element.style.clone();
-                                style.sizing.width = SizingMode::Fit;
-                                style.sizing.height = SizingMode::Fit;
-                                patch.style = Some(style);
-                            }
-                            patch
-                        });
-                    }
-                },
-                cx,
-            ));
-            match &layout {
-                Some(ElementLayout::Stack {
-                    direction,
-                    gap,
-                    align,
-                    justify,
-                    wrap,
-                    ..
-                }) => {
-                    body = body.child(self.field_choice(
-                        "property-direction",
-                        "Direction",
-                        Some(match direction {
-                            StackDirection::Row => "row",
-                            StackDirection::Column => "column",
-                        }),
-                        &[("row", "Row"), ("column", "Column")],
-                        {
-                            let targets = targets.clone();
-                            move |s, value, cx| {
-                                let direction = if value == "row" {
-                                    StackDirection::Row
-                                } else {
-                                    StackDirection::Column
-                                };
-                                s.patch_layout(&targets, cx, move |layout| {
-                                    if let ElementLayout::Stack {
-                                        direction: current, ..
-                                    } = layout
-                                    {
-                                        *current = direction;
-                                    }
-                                });
-                            }
-                        },
-                        cx,
-                    ));
-                    body = body.child(self.field_number(
-                        "property-gap",
-                        "G",
-                        Some("px"),
-                        Some(*gap),
-                        "",
-                        {
-                            let targets = targets.clone();
-                            move |s: &mut AppView, text: &str, cx| {
-                                let Some(value) = bounded(text, 0., f64::MAX) else {
-                                    return;
-                                };
-                                s.patch_layout(&targets, cx, move |layout| {
-                                    if let ElementLayout::Stack { gap, .. } = layout {
-                                        *gap = value;
-                                    }
-                                });
-                            }
-                        },
-                        FieldRule::number(Some(0.), None),
-                        window,
-                        cx,
-                    ));
-                    body = body.child(self.padding_fields(&targets, window, cx));
-                    body = body.child(self.field_choice(
-                        "property-align",
-                        "Align",
-                        Some(match align {
-                            StackAlign::Start => "start",
-                            StackAlign::Center => "center",
-                            StackAlign::End => "end",
-                            StackAlign::Stretch => "stretch",
-                        }),
-                        &[
-                            ("start", "Start"),
-                            ("center", "Center"),
-                            ("end", "End"),
-                            ("stretch", "Stretch"),
-                        ],
-                        {
-                            let targets = targets.clone();
-                            move |s, value, cx| {
-                                let align = match value {
-                                    "center" => StackAlign::Center,
-                                    "end" => StackAlign::End,
-                                    "stretch" => StackAlign::Stretch,
-                                    _ => StackAlign::Start,
-                                };
-                                s.patch_layout(&targets, cx, move |layout| {
-                                    if let ElementLayout::Stack { align: current, .. } = layout {
-                                        *current = align;
-                                    }
-                                });
-                            }
-                        },
-                        cx,
-                    ));
-                    body = body.child(self.field_choice(
-                        "property-justify",
-                        "Justify",
-                        Some(match justify {
-                            StackJustify::Start => "start",
-                            StackJustify::Center => "center",
-                            StackJustify::End => "end",
-                            StackJustify::SpaceBetween => "spaceBetween",
-                        }),
-                        &[
-                            ("start", "Start"),
-                            ("center", "Center"),
-                            ("end", "End"),
-                            ("spaceBetween", "Between"),
-                        ],
-                        {
-                            let targets = targets.clone();
-                            move |s, value, cx| {
-                                let justify = match value {
-                                    "center" => StackJustify::Center,
-                                    "end" => StackJustify::End,
-                                    "spaceBetween" => StackJustify::SpaceBetween,
-                                    _ => StackJustify::Start,
-                                };
-                                s.patch_layout(&targets, cx, move |layout| {
-                                    if let ElementLayout::Stack {
-                                        justify: current, ..
-                                    } = layout
-                                    {
-                                        *current = justify;
-                                    }
-                                });
-                            }
-                        },
-                        cx,
-                    ));
-                    body = body.child(self.field_check(
-                        "property-wrap",
-                        "Wrap",
-                        *wrap,
-                        {
-                            let targets = targets.clone();
-                            move |s, cx| {
-                                s.patch_layout(&targets, cx, move |layout| {
-                                    if let ElementLayout::Stack { wrap, .. } = layout {
-                                        *wrap = !*wrap;
-                                    }
-                                });
-                            }
-                        },
-                        cx,
-                    ));
-                }
-                Some(ElementLayout::Grid { columns, gap, .. }) => {
-                    let mut grid = div().grid().grid_cols(2).gap(px(crate::theme::PROPS_ROW)).w_full();
-                    grid = grid.child(self.field_number(
-                        "property-columns",
-                        "C",
-                        None,
-                        Some(f64::from(*columns)),
-                        "",
-                        {
-                            let targets = targets.clone();
-                            move |s: &mut AppView, text: &str, cx| {
-                                let Some(value) =
-                                    bounded(text, 1., f64::from(limits::MAX_GRID_COLUMNS))
-                                else {
-                                    return;
-                                };
-                                let columns = value.round() as u32;
-                                s.patch_layout(&targets, cx, move |layout| {
-                                    if let ElementLayout::Grid {
-                                        columns: current, ..
-                                    } = layout
-                                    {
-                                        *current = columns;
-                                    }
-                                });
-                            }
-                        },
-                        FieldRule::number(Some(1.), Some(f64::from(limits::MAX_GRID_COLUMNS))),
-                        window,
-                        cx,
-                    ));
-                    grid = grid.child(self.field_number(
-                        "property-grid-gap",
-                        "G",
-                        Some("px"),
-                        Some(*gap),
-                        "",
-                        {
-                            let targets = targets.clone();
-                            move |s: &mut AppView, text: &str, cx| {
-                                let Some(value) = bounded(text, 0., f64::MAX) else {
-                                    return;
-                                };
-                                s.patch_layout(&targets, cx, move |layout| {
-                                    if let ElementLayout::Grid { gap, .. } = layout {
-                                        *gap = value;
-                                    }
-                                });
-                            }
-                        },
-                        FieldRule::number(Some(0.), None),
-                        window,
-                        cx,
-                    ));
-                    body = body.child(grid);
-                    body = body.child(self.padding_fields(&targets, window, cx));
-                }
-                _ => {}
-            }
+        if hits.iter().all(|hit| hit.element.kind == ElementKind::Box && !hit.element.layout.is_free()) {
+            body = body.child(self.padding_fields(&targets, window, cx));
         }
         body
     }
@@ -1807,7 +1530,7 @@ impl AppView {
         let mut row = div().flex().items_center().gap_1().w_full();
         row = row.child(div().flex_1().min_w(px(0.)).child(self.field_number(
             "property-padding",
-            "P",
+            "Padding:",
             Some("px"),
             uniform,
             "Mixed",
@@ -1832,6 +1555,11 @@ impl AppView {
                 .border_color(t.border)
                 .bg(t.surface_raised)
                 .cursor_pointer()
+                .tooltip(crate::ui::tip(if expanded {
+                    "Hide individual padding values"
+                } else {
+                    "Show padding for each side"
+                }))
                 .hover(move |style| style.bg(t.surface_muted))
                 .child(if expanded {
                     icon("chevron-down", 12., t.muted)

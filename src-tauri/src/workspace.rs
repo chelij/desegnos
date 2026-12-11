@@ -8,8 +8,8 @@ use desegnos_core::{
     limits::{AUTOSAVE_INTERVAL_MS, MAX_NAME_CHARS},
 };
 use desegnos_storage::{
-    AutosaveProject, FileStamp, LoadedProject, ProjectDatabase, SaveFailure, SaveFailureKind,
-    remove_project_files, write_text,
+    AutosaveProject, CheckpointQueue, FileStamp, LoadedProject, ProjectDatabase, SaveFailure,
+    SaveFailureKind, remove_project_files, write_text,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -233,6 +233,8 @@ struct AutosaveMark {
 struct OpenProject {
     session: Session,
     last_autosave: Option<AutosaveMark>,
+    pending_checkpoint: Option<i64>,
+    checkpoints: Option<CheckpointQueue>,
     prepared: Option<RequirementsSnapshot>,
     pending_save: Option<PendingSaveConflict>,
     file: Option<ProjectDatabase>,
@@ -250,13 +252,102 @@ impl OpenProject {
     fn invalidate_pending_save(&mut self) {
         self.pending_save = None;
     }
+
+    fn mark_checkpoint(&mut self, before: u64, now: i64) {
+        if !self.untitled
+            && self.file.is_some()
+            && self.session.project().revision != before
+            && self.session.checkpoint_label().is_some()
+        {
+            self.pending_checkpoint = Some(now);
+        }
+    }
+
+    fn prepare_edit(&mut self) -> NativeResult<()> {
+        if self.untitled {
+            return Ok(());
+        }
+        if self.checkpoints.is_none()
+            && let Some(file) = &self.file
+        {
+            let id = self.session.project().id;
+            self.checkpoints = Some(
+                CheckpointQueue::start(file, move |status| {
+                    if !cfg!(test) {
+                        crate::native_rpc::notify_project_checkpoint(id, status.error.as_deref());
+                    }
+                })
+                .map_err(message)?,
+            );
+        }
+        self.retry_pending_checkpoint()?;
+        if let Some(checkpoints) = &self.checkpoints {
+            checkpoints
+                .wait_for_room(self.session.project())
+                .map_err(message)?;
+        }
+        Ok(())
+    }
+
+    fn retry_pending_checkpoint(&mut self) -> NativeResult<()> {
+        let Some(now) = self.pending_checkpoint else {
+            return Ok(());
+        };
+        let queue = self
+            .checkpoints
+            .as_ref()
+            .ok_or("The project history writer stopped.")?;
+        let stamp = self
+            .stamp
+            .as_ref()
+            .ok_or("Save the project before checking in an edit.")?;
+        let label = self
+            .session
+            .checkpoint_label()
+            .ok_or("This edit cannot be checkpointed.")?;
+        queue
+            .enqueue(self.session.project(), stamp, label, now)
+            .map_err(message)?;
+        self.pending_checkpoint = None;
+        Ok(())
+    }
+
+    fn flush_checkpoints(&mut self) -> NativeResult<()> {
+        self.retry_pending_checkpoint()?;
+        if let Some(checkpoints) = &self.checkpoints {
+            checkpoints.flush().map_err(message)?;
+        }
+        Ok(())
+    }
+
+    fn discard_checkpoints(&mut self) {
+        if let Some(queue) = self.checkpoints.take() {
+            queue.discard();
+        }
+        self.pending_checkpoint = None;
+    }
+}
+
+fn inline_edit_scope(open: &OpenProject) -> NativeResult<(Uuid, Option<String>)> {
+    let branch = open.file.as_ref().map(ProjectDatabase::branch).transpose().map_err(message)?;
+    Ok((open.session.history().session_id, branch))
 }
 
 fn autosave_open(open: &mut OpenProject, now: i64) -> NativeResult<()> {
+    open.retry_pending_checkpoint()?;
     let Some(file) = open.file.as_ref() else {
         return Ok(());
     };
     let revision = open.session.project().revision;
+    if let Some(queue) = &open.checkpoints {
+        let status = queue.status();
+        if let Some(error) = status.error {
+            return Err(error);
+        }
+        if status.pending || status.persisted_revision == Some(revision) {
+            return Ok(());
+        }
+    }
     let before = file.change_token().ok();
     if let Some((data_version, total_changes)) = before
         && let Some(mark) = open.last_autosave.as_mut()
@@ -313,10 +404,15 @@ impl Workspace {
         &mut self,
         change: impl FnOnce(&mut Session) -> desegnos_core::Result<T>,
     ) -> NativeResult<T> {
-        let session = self
-            .session_mut()
+        let open = self
+            .active
+            .as_mut()
             .ok_or("Create or open a project first.")?;
-        let result = change(session).map_err(message)?;
+        open.prepare_edit()?;
+        let before = open.session.project().revision;
+        let result = change(&mut open.session).map_err(message)?;
+        let now = desegnos_storage::project_db::now_millis();
+        open.mark_checkpoint(before, now);
         self.autosave_if_due();
         Ok(result)
     }
@@ -364,6 +460,7 @@ impl Workspace {
             .active
             .as_mut()
             .ok_or("Create or open a project first.")?;
+        open.flush_checkpoints()?;
         let project = open.session.project();
         let file = open
             .file
@@ -457,17 +554,44 @@ impl Workspace {
         })
     }
 
+    pub(super) fn inline_edit_scope(&self) -> NativeResult<(Uuid, Option<String>)> {
+        let open = self.active.as_ref().ok_or("Create or open a project first.")?;
+        inline_edit_scope(open)
+    }
+
     pub(super) fn commit_inline_edit(
         &mut self,
-        project_id: Uuid,
-        revision: u64,
-        next: Project,
-        label: &str,
-    ) -> NativeResult<()> {
-        if self.project()?.id != project_id {
-            return Err("The active project changed before the inline edit finished.".into());
+        original: &Project,
+        proposed: &Project,
+        scope: &(Uuid, Option<String>),
+    ) -> NativeResult<crate::inline_edit::merge::Outcome> {
+        use crate::inline_edit::merge::{self, Outcome};
+
+        let open = self.active.iter_mut().chain(self.parked.iter_mut())
+            .find(|open| open.session.project().id == original.id)
+            .ok_or("The project was closed before the request finished.")?;
+        if &inline_edit_scope(open)? != scope {
+            return Err("The project version changed before the request finished. The draft is available to retry.".into());
         }
-        self.with_session(|session| session.commit_external_edit(revision, next, label))
+        open.prepare_edit()?;
+        let current = open.session.project();
+        let (next, conflicts) = merge::merge(original, current, proposed).map_err(message)?;
+        let revision = if &next != current {
+            let before = current.revision;
+            open.session
+                .commit_external_edit(before, next, "AI inline edit")
+                .map_err(message)?;
+            let revision = open.session.project().revision;
+            let now = desegnos_storage::project_db::now_millis();
+            open.mark_checkpoint(before, now);
+            if let Err(error) = autosave_open(open, now) {
+                self.autosave_error = Some(format!("Could not keep unsaved work: {error}"));
+            }
+            Some(revision)
+        } else {
+            None
+        };
+        Ok(Outcome { revision, conflicts })
     }
 
     pub fn initialize(
@@ -757,7 +881,9 @@ impl Workspace {
         let Some(id) = self.session().map(|session| session.project().id) else {
             return Ok(());
         };
-        if let Some(file) = self.file() {
+        let open = self.active.as_mut().expect("active project");
+        open.discard_checkpoints();
+        if let Some(file) = &open.file {
             file.discard_autosave().map_err(message)?;
         }
         self.remove_pointer(id);
@@ -823,7 +949,7 @@ impl Workspace {
             .iter()
             .position(|open| open.session.project().id == target)
             .ok_or("That project is no longer open.")?;
-        let project = self.parked.remove(index);
+        let mut project = self.parked.remove(index);
         if project.dirty() {
             if !discard {
                 self.parked.insert(index, project);
@@ -831,6 +957,7 @@ impl Workspace {
                     "Save this project or explicitly discard its unsaved changes first.".into(),
                 );
             }
+            project.discard_checkpoints();
             if let Some(file) = project.file.as_ref()
                 && let Err(error) = file.discard_autosave()
             {
@@ -879,16 +1006,19 @@ impl Workspace {
             .collect()
     }
 
-    fn park_active(&mut self) {
-        if self.active.is_some() {
+    fn park_active(&mut self) -> NativeResult<()> {
+        if let Some(open) = &mut self.active {
+            open.flush_checkpoints()?;
             self.autosave_if_due();
         }
         if let Some(mut project) = self.active.take() {
+            project.checkpoints = None;
             project.prepared = None;
             project.invalidate_pending_save();
             project.last_autosave = None;
             self.parked.push(project);
         }
+        Ok(())
     }
 
     fn unpark(&mut self, project: OpenProject) {
@@ -905,8 +1035,8 @@ impl Workspace {
             .iter()
             .position(|open| open.session.project().id == project_id)
             .ok_or("That project is no longer open.")?;
+        self.park_active()?;
         let project = self.parked.remove(index);
-        self.park_active();
         self.unpark(project);
         Ok(())
     }
@@ -917,7 +1047,7 @@ impl Workspace {
     ) -> Result<T, E> {
         self.switch_guard.ensure_switch_allowed()?;
         let previous = self.session().map(|s| s.project().id);
-        self.park_active();
+        self.park_active()?;
         match open(self) {
             Ok(value) => Ok(value),
             Err(error) => {
@@ -978,8 +1108,8 @@ impl Workspace {
                 file.path() == path || canonical.as_deref() == Some(file.path())
             })
         }) {
+            self.park_active()?;
             let project = self.parked.remove(index);
-            self.park_active();
             self.unpark(project);
             return Ok(());
         }
@@ -1023,8 +1153,8 @@ impl Workspace {
             .iter()
             .position(|open| open.session.project().id == project.id)
         {
+            self.park_active()?;
             let open = self.parked.remove(index);
-            self.park_active();
             self.unpark(open);
             return Ok(());
         }
@@ -1107,6 +1237,8 @@ impl Workspace {
             saved_revision,
             untitled,
             last_autosave: None,
+            pending_checkpoint: None,
+            checkpoints: None,
             prepared: None,
             pending_save: None,
         });
@@ -1128,10 +1260,11 @@ impl Workspace {
             return;
         };
         if !open.dirty()
-            || open
-                .last_autosave
-                .as_ref()
-                .is_some_and(|mark| mark.at.elapsed() < AUTOSAVE_INTERVAL)
+            || (open.pending_checkpoint.is_none()
+                && open
+                    .last_autosave
+                    .as_ref()
+                    .is_some_and(|mark| mark.at.elapsed() < AUTOSAVE_INTERVAL))
         {
             return;
         }
@@ -1147,7 +1280,9 @@ impl Workspace {
         let now = desegnos_storage::project_db::now_millis();
         for open in self.active.iter_mut().chain(self.parked.iter_mut()) {
             if open.dirty()
-                && let Err(error) = autosave_open(open, now)
+                && let Err(error) = open
+                    .flush_checkpoints()
+                    .and_then(|()| autosave_open(open, now))
             {
                 eprintln!("Could not keep unsaved work: {error}");
             }
@@ -1212,8 +1347,10 @@ impl Workspace {
         if let Some(file) = self.file() {
             self.write_pointer(project.id, file.path(), false)?;
         }
-        self.active.as_mut().expect("active project").saved_revision = Some(project.revision);
-        self.active.as_mut().expect("active project").last_autosave = None;
+        let active = self.active.as_mut().expect("active project");
+        active.saved_revision = Some(project.revision);
+        active.last_autosave = None;
+        active.pending_checkpoint = None;
         self.remember_recent(true);
         Ok(())
     }
@@ -1229,6 +1366,17 @@ impl Workspace {
         let now = desegnos_storage::project_db::now_millis();
         match destination {
             SaveDestination::Current => {
+                let active = self.active.as_mut().expect("active project");
+                if (active.pending_checkpoint.is_some() || active.checkpoints.is_some())
+                    && let Some(file) = active.file.as_ref()
+                    && active.stamp.as_ref().is_some_and(|stamp| {
+                        file.stamp().as_ref().is_ok_and(|actual| actual == stamp)
+                    })
+                {
+                    active
+                        .flush_checkpoints()
+                        .map_err(|error| SaveFailure::new(SaveFailureKind::Io, error))?;
+                }
                 let file = self.file().ok_or_else(|| {
                     SaveFailure::new(SaveFailureKind::Io, "Choose a project file first.")
                 })?;
@@ -1236,11 +1384,21 @@ impl Workspace {
                 file.save_checked(project, stamp.as_ref(), labels, label, now)?;
             }
             SaveDestination::New(path) => {
+                let active = self.active.as_mut().expect("active project");
+                active
+                    .flush_checkpoints()
+                    .map_err(|error| SaveFailure::new(SaveFailureKind::Io, error))?;
+                active.checkpoints = None;
                 let file = ProjectDatabase::create(&path, project, now)
                     .map_err(|error| SaveFailure::new(SaveFailureKind::Io, error.to_string()))?;
                 self.active.as_mut().expect("active project").file = Some(file);
             }
             SaveDestination::Existing(path) => {
+                let active = self.active.as_mut().expect("active project");
+                active
+                    .flush_checkpoints()
+                    .map_err(|error| SaveFailure::new(SaveFailureKind::Io, error))?;
+                active.checkpoints = None;
                 let file = ProjectDatabase::open(&path).map_err(|error| {
                     SaveFailure::new(SaveFailureKind::Unreadable, error.to_string())
                 })?;
@@ -1482,6 +1640,10 @@ impl Workspace {
             .ok_or("This file cannot be replaced. Save a copy with a new name.")?;
         let now = desegnos_storage::project_db::now_millis();
         let result: NativeResult<()> = (|| {
+            self.active
+                .as_mut()
+                .expect("active project")
+                .flush_checkpoints()?;
             match &pending.destination {
                 SaveDestination::Current => {
                     let file = self.file().ok_or("Choose a project file first.")?;
@@ -1497,10 +1659,12 @@ impl Workspace {
                     .map_err(|failure| failure.message)?;
                 }
                 SaveDestination::New(path) => {
+                    self.active.as_mut().expect("active project").checkpoints = None;
                     let file = ProjectDatabase::create(path, &project, now).map_err(message)?;
                     self.active.as_mut().expect("active project").file = Some(file);
                 }
                 SaveDestination::Existing(path) => {
+                    self.active.as_mut().expect("active project").checkpoints = None;
                     let file = ProjectDatabase::open(path).map_err(message)?;
                     file.save_replacing(
                         &project,
@@ -1820,6 +1984,8 @@ impl Workspace {
         let stamp = file.stamp().map_err(message)?;
         let active = self.active.as_mut().expect("active project");
         active.session = session;
+        active.checkpoints = None;
+        active.pending_checkpoint = None;
         active.saved_revision = Some(saved_revision);
         active.stamp = Some(stamp);
         self.active.as_mut().expect("active project").last_autosave = None;
@@ -1840,12 +2006,20 @@ impl Workspace {
     }
 
     fn rename_alternative(&mut self, from: &str, to: &str) -> NativeResult<()> {
+        self.active
+            .as_mut()
+            .ok_or("Create or open a project first.")?
+            .flush_checkpoints()?;
         let file = self.file().ok_or("Create or open a project first.")?;
         file.rename_branch(from, to).map_err(message)?;
         Ok(())
     }
 
     fn delete_alternative(&mut self, name: &str) -> NativeResult<()> {
+        self.active
+            .as_mut()
+            .ok_or("Create or open a project first.")?
+            .flush_checkpoints()?;
         let file = self.file().ok_or("Create or open a project first.")?;
         let history = file.history().map_err(message)?;
         if history.branch == name {
@@ -1858,6 +2032,10 @@ impl Workspace {
     }
 
     fn restore_version(&mut self, version: i64) -> NativeResult<()> {
+        self.active
+            .as_mut()
+            .ok_or("Create or open a project first.")?
+            .flush_checkpoints()?;
         let file = self.file().ok_or("Create or open a project first.")?;
         let restored = file
             .restore(version, desegnos_storage::project_db::now_millis())
@@ -2285,10 +2463,14 @@ pub fn autosave_project(
 
 pub fn get_project_history(
     state: WorkspaceState<'_>,
+    project_id: Option<Uuid>,
 ) -> Result<Option<ProjectHistoryView>, crate::native_error::NativeFailure> {
     crate::native_error::NativeErrorKind::Command.run(
         || -> NativeResult<Option<ProjectHistoryView>> {
             let state = state.locked();
+            if project_id.is_some_and(|id| !state.project().is_ok_and(|project| project.id == id)) {
+                return Ok(None);
+            }
             match state.file() {
                 Some(file) => file
                     .history()
@@ -2374,7 +2556,12 @@ pub fn compact_history(
 ) -> Result<crate::project_history::CompactReport, crate::native_error::NativeFailure> {
     crate::native_error::NativeErrorKind::Command.run(
         || -> NativeResult<crate::project_history::CompactReport> {
-            let state = state.locked();
+            let mut state = state.locked();
+            state
+                .active
+                .as_mut()
+                .ok_or("Create or open a project first.")?
+                .flush_checkpoints()?;
             let file = state.file().ok_or("Create or open a project first.")?;
             file.compact(desegnos_storage::project_db::now_millis())
                 .map(Into::into)
@@ -2387,7 +2574,115 @@ include!(concat!(env!("OUT_DIR"), "/gpui_rpc_workspace.rs"));
 
 #[cfg(test)]
 mod tests {
-    use super::lowest_unused_name;
+    use super::{
+        Appearance, Project, ProjectDatabase, Session, Uuid, Workspace, lowest_unused_name,
+    };
+
+    #[test]
+    fn workspace_completed_edits_and_undo_are_individual_versions() {
+        let directory =
+            std::env::temp_dir().join(format!("desegnos-workspace-checkpoints-{}", Uuid::new_v4()));
+        let path = directory.join("Named.desegnos");
+        let mut project = Project::new(
+            "Named".into(),
+            desegnos_core::Viewport {
+                width: 800,
+                height: 600,
+            },
+            Appearance::Light,
+        )
+        .unwrap();
+        let mut layer = desegnos_core::empty_element(
+            desegnos_core::ElementKind::Text,
+            desegnos_core::Rect {
+                x: 8.0,
+                y: 16.0,
+                width: 96.0,
+                height: 48.0,
+            },
+        );
+        layer.text = "Before".into();
+        project.pages[0].elements.push(layer);
+        drop(ProjectDatabase::create(&path, &project, 1).unwrap());
+        let mut workspace = Workspace::from_directory(directory.join("app")).unwrap();
+        workspace.open_path(&path, false).unwrap();
+
+        for name in ["First", "Second"] {
+            let revision = workspace.project().unwrap().revision;
+            workspace
+                .with_session(|session| {
+                    session.rename_project(revision, name.into())?;
+                    session.end_history_step();
+                    Ok(())
+                })
+                .unwrap();
+        }
+        workspace.with_session(Session::undo).unwrap();
+        workspace.with_session(Session::redo).unwrap();
+        let original = workspace.project().unwrap().clone();
+        let scope = workspace.inline_edit_scope().unwrap();
+        let mut proposal = original.clone();
+        proposal.pages[0].elements[0].text = "Request edit".into();
+        workspace
+            .commit_inline_edit(&original, &proposal, &scope)
+            .unwrap();
+
+        workspace
+            .active
+            .as_mut()
+            .unwrap()
+            .flush_checkpoints()
+            .unwrap();
+        let file = workspace.file().unwrap();
+        let ids: Vec<_> = file
+            .history()
+            .unwrap()
+            .versions
+            .iter()
+            .map(|version| version.id)
+            .collect();
+        assert_eq!(ids.len(), 6);
+        assert_eq!(file.history().unwrap().versions[0].label, "AI inline edit");
+        let inline = file.version_project(ids[0]).unwrap();
+        assert_eq!(inline.pages[0].elements[0].text, "Request edit");
+        assert_eq!(file.version_project(ids[1]).unwrap(), original);
+        let names: Vec<_> = ids
+            .iter()
+            .map(|id| file.version_project(*id).unwrap().name)
+            .collect();
+        assert_eq!(
+            names,
+            ["Second", "Second", "First", "Second", "First", "Named"]
+        );
+        assert_eq!(file.load().unwrap().project, project);
+
+        let state = workspace.project().unwrap().clone();
+        drop(workspace);
+
+        let mut workspace = Workspace::from_directory(directory.join("app")).unwrap();
+        assert!(matches!(
+            workspace.open_path(&path, false),
+            Err(super::ProjectOpenError::Recovery { code: "pendingRecovery", project_id, .. })
+                if project_id == project.id
+        ));
+        workspace.recover(Some(project.id)).unwrap();
+        assert_eq!(workspace.project().unwrap(), &state);
+        workspace.save_snapshot(&state, None).unwrap();
+        drop(workspace);
+        let file = ProjectDatabase::open(&path).unwrap();
+        assert_eq!(file.load().unwrap().project, state);
+        assert_eq!(
+            file.history()
+                .unwrap()
+                .versions
+                .iter()
+                .map(|version| version.id)
+                .collect::<Vec<_>>(),
+            ids,
+        );
+        drop(file);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
 
     #[test]
     fn untitled_names_use_template_and_lowest_free_suffix() {

@@ -17,6 +17,32 @@ impl CanvasDocument {
         Self::compile(project, page, true)
     }
 
+    pub fn for_editor_page(project: &Project, page: Uuid) -> Result<Self> {
+        let mut document = Self::for_page(project, page)?;
+        let page = project.page(page)?;
+        if page.appearance.is_some() {
+            let scheme = page.color_scheme();
+            let variants = document
+                .assets
+                .iter()
+                .filter_map(|(path, bytes)| {
+                    let stem = path.strip_suffix(".svg")?;
+                    if !document.html.contains(path) && !document.css.contains(path) {
+                        return None;
+                    }
+                    let variant = crate::svg_validation::svg_for_scheme(bytes, scheme)?;
+                    Some((path.clone(), format!("{stem}-{scheme}.svg"), variant))
+                })
+                .collect::<Vec<_>>();
+            for (original, path, variant) in variants {
+                document.html = document.html.replace(&original, &path);
+                document.css = document.css.replace(&original, &path);
+                document.assets.insert(path, variant);
+            }
+        }
+        Ok(document)
+    }
+
     pub(crate) fn single_page(project: &Project, page: Uuid) -> Result<Self> {
         Self::compile(project, page, false)
     }

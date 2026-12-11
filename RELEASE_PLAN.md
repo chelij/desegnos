@@ -6,7 +6,7 @@ Updated 2026-10-28 for the `infinite-canvas` branch. Product direction is [PRODU
 
 Desegnos is a desktop visual design tool. A project is one infinite canvas. Boundaries define what ships; elements, requests, pointers and reference hold the design. AI requests produce editable elements. Export compiles website/app-screen visuals from the model and can generate missing pointer behaviour; slides and images render directly. App-screen export means web files, not native app packages.
 
-This branch replaces the earlier HTML-source editor and preview pipeline. There are no code snapshots, per-page editors, source documents or Design/Split/Code views. Code exists only in exports. Project files are SQLite databases with content-addressed versions.
+This October plan describes the move away from a source-only editor. For today’s canvas and editable page code, see the [project map](docs/PROJECT_MAP.md).
 
 ## Current state
 

@@ -84,6 +84,7 @@ pub const ICONS: &[(&str, &[u8])] = &[
     ("tool-polygon", include_bytes!("../assets/icons/tool-polygon.svg")),
     ("tool-rect", include_bytes!("../assets/icons/tool-rect.svg")),
     ("tool-request", include_bytes!("../assets/icons/tool-request.svg")),
+    ("tool-transform", include_bytes!("../assets/icons/tool-transform.svg")),
     ("tool-select", include_bytes!("../assets/icons/tool-select.svg")),
     ("tool-text", include_bytes!("../assets/icons/tool-text.svg")),
     ("trash", include_bytes!("../assets/icons/trash.svg")),

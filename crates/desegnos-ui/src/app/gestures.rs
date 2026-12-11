@@ -65,6 +65,7 @@ impl AppView {
     }
     pub(super) fn set_tool(&mut self, tool: &'static str) {
         self.tool = tool;
+        self.artwork_drag = None;
         if tool != "request" && self.request_draft.take().is_some() {
             self.fields.reset("request-draft");
         }
@@ -248,6 +249,10 @@ impl AppView {
                 self.cache.remove("request-area");
                 self.cache.remove("request-targets");
                 self.cache.remove("editing-request");
+                if let Some((page, element, size)) = picked {
+                    self.open_element_request(page, element, size, window, cx);
+                    return;
+                }
             } else {
                 self.selected = None;
                 self.additional.clear();

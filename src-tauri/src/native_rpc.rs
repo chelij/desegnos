@@ -229,6 +229,16 @@ pub(crate) fn notify_inline_edit(project_id: Uuid) {
     }
 }
 
+pub(crate) fn notify_project_checkpoint(project_id: Uuid, error: Option<&str>) {
+    if let Ok(mut bytes) = serde_json::to_vec(&json!({
+        "event": "project-checkpoint-updated",
+        "value": {"projectId": project_id, "error": error}
+    })) {
+        bytes.push(b'\n');
+        let _ = flush_reply(&bytes);
+    }
+}
+
 pub(crate) struct ReplyContext {
     id: u64,
     pictures: Option<PictureCache>,

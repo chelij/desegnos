@@ -181,3 +181,250 @@ fn failed_autosave_leaves_last_recoverable_revision_and_retry_succeeds() {
     db.autosave(&second, 4).unwrap();
     fixture.assert_full_parts(&second);
 }
+
+#[test]
+fn every_named_edit_remains_restorable_after_save_and_reopen() {
+    let fixture = Fixture::new();
+    let db = fixture.create();
+    let original = db.stamp().unwrap();
+    let mut first = fixture.project.clone();
+    first.revision += 1;
+    first.pages[0].sizes[0].x = 10.0;
+    db.checkpoint(&first, &original, "Transform", 2).unwrap();
+    let first_id = db.history().unwrap().versions[0].id;
+    let mut second = first.clone();
+    second.revision += 1;
+    second.pages[1].sizes[0].x = 20.0;
+    db.checkpoint(&second, &original, "Transform", 3).unwrap();
+    let second_id = db.history().unwrap().versions[0].id;
+    assert_ne!(first_id, second_id);
+    assert_eq!(db.load().unwrap().project, fixture.project);
+    assert_eq!(db.stamp().unwrap(), original);
+    assert_eq!(db.version_project(first_id).unwrap(), first);
+    assert_eq!(db.version_project(second_id).unwrap(), second);
+    let mut transient = second.clone();
+    transient.revision += 1;
+    transient.pages[0].name = "Recovery only".into();
+    db.autosave(&transient, 4).unwrap();
+    assert_eq!(db.autosave_work().unwrap().unwrap().project, transient);
+    assert_eq!(db.history().unwrap().versions[0].id, second_id);
+    drop(db);
+
+    assert!(fixture.project.pages.iter().any(|page| page.code.is_none()));
+    let (db, committed, backup) = ProjectDatabase::open_and_migrate(&fixture.path(), 5).unwrap();
+    assert!(
+        backup.is_none(),
+        "do not migrate before the user resolves recovery"
+    );
+    assert_eq!(committed, fixture.project);
+    assert_eq!(db.autosave_work().unwrap().unwrap().project, transient);
+    assert_eq!(db.version_project(first_id).unwrap(), first);
+    assert_eq!(db.version_project(second_id).unwrap(), second);
+    let saved = db.save(&second, &[], None, 5).unwrap();
+    assert_eq!(
+        (saved.id, saved.created_at, saved.label.as_str()),
+        (second_id, 3, "Transform")
+    );
+    assert_eq!(db.save(&second, &[], None, 6).unwrap().id, second_id);
+    assert!(db.autosave_work().unwrap().is_none());
+    drop(db);
+
+    let db = ProjectDatabase::open(&fixture.path()).unwrap();
+    assert_eq!(db.load().unwrap().project, second);
+    assert_eq!(db.restore(first_id, 7).unwrap(), first);
+    assert_eq!(db.version_project(second_id).unwrap(), second);
+    assert_eq!(db.load().unwrap().project, first);
+}
+
+#[test]
+fn discarding_unsaved_checkpoints_leaves_old_history_unchanged() {
+    let fixture = Fixture::new();
+    let db = fixture.create();
+    let before = db.stamp().unwrap();
+    let mut edited = fixture.project.clone();
+    for revision in 1..=3 {
+        edited.revision = revision;
+        edited.pages[0].sizes[0].x = revision as f64;
+        db.checkpoint(&edited, &before, "Move", revision as i64 + 1)
+            .unwrap();
+    }
+    assert_eq!(db.history().unwrap().versions.len(), 4);
+    db.discard_autosave().unwrap();
+    assert_eq!(db.stamp().unwrap(), before);
+    assert_eq!(db.history().unwrap().versions.len(), 1);
+    assert_eq!(db.load().unwrap().project, fixture.project);
+    assert!(db.autosave_work().unwrap().is_none());
+}
+
+#[test]
+fn failed_checkpoint_does_not_erase_prior_edit_and_can_retry() {
+    let fixture = Fixture::new();
+    let db = fixture.create();
+    let stamp = db.stamp().unwrap();
+    let mut first = fixture.project.clone();
+    first.revision += 1;
+    first.pages[0].sizes[0].x = 10.0;
+    db.checkpoint(&first, &stamp, "Transform", 2).unwrap();
+    let first_id = db.history().unwrap().versions[0].id;
+    let observer = fixture.observer();
+    observer
+        .execute_batch(
+            "CREATE TRIGGER fail_checkpoint BEFORE INSERT ON branches WHEN NEW.name = '__autosave'
+         BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
+        )
+        .unwrap();
+    let mut second = first.clone();
+    second.revision += 1;
+    second.pages[1].sizes[0].x = 20.0;
+    assert!(db.checkpoint(&second, &stamp, "Transform", 3).is_err());
+    assert_eq!(db.autosave_work().unwrap().unwrap().project, first);
+    assert_eq!(db.history().unwrap().versions[0].id, first_id);
+    observer
+        .execute_batch("DROP TRIGGER fail_checkpoint;")
+        .unwrap();
+    db.checkpoint(&second, &stamp, "Transform", 3).unwrap();
+    assert_eq!(db.autosave_work().unwrap().unwrap().project, second);
+    let mut wrong = stamp;
+    wrong.version += 1;
+    assert!(db.checkpoint(&second, &wrong, "Transform", 4).is_err());
+    assert_eq!(db.history().unwrap().versions.len(), 3);
+}
+
+#[test]
+fn restoring_a_pending_checkpoint_preserves_other_checkpoints_and_alternatives() {
+    let fixture = Fixture::new();
+    let db = fixture.create();
+    db.create_branch("Alternate").unwrap();
+    let stamp = db.stamp().unwrap();
+    let mut first = fixture.project.clone();
+    first.revision += 1;
+    first.pages[0].sizes[0].x = 50.0;
+    db.checkpoint(&first, &stamp, "Move", 2).unwrap();
+    let first_id = db.history().unwrap().versions[0].id;
+    let mut second = first.clone();
+    second.revision += 1;
+    second.pages[0].sizes[0].x = 90.0;
+    db.checkpoint(&second, &stamp, "Move", 3).unwrap();
+    let second_id = db.history().unwrap().versions[0].id;
+    assert!(db.switch_branch("Main").is_err());
+    assert!(db.create_branch("Third").is_err());
+    assert_eq!(db.branch().unwrap(), "Alternate");
+    assert_eq!(db.restore(first_id, 4).unwrap(), first);
+    assert_eq!(db.version_project(second_id).unwrap(), second);
+    assert!(db.autosave_work().unwrap().is_none());
+    assert_eq!(db.switch_branch("Main").unwrap().project, fixture.project);
+    assert_eq!(db.switch_branch("Alternate").unwrap().project, first);
+}
+
+#[test]
+fn checkpoint_queue_applies_backpressure_and_preserves_owned_file_order() {
+    use desegnos_storage::CheckpointQueue;
+    use std::{sync::mpsc, thread, time::Duration};
+    let fixture = Fixture::new();
+    let db = fixture.create();
+    let queue = CheckpointQueue::start(&db, |_| {}).unwrap();
+    let stamp = db.stamp().unwrap();
+    let owner = fixture.observer();
+    owner.execute_batch("BEGIN IMMEDIATE;").unwrap();
+
+    let mut edited = fixture.project.clone();
+    for i in 1..=3 {
+        edited.revision = i;
+        edited.pages[0].sizes[0].x = i as f64;
+        queue
+            .enqueue(&edited, &stamp, "Move", i as i64 + 1)
+            .unwrap();
+    }
+    assert_eq!(db.history().unwrap().versions.len(), 1);
+    edited.revision = 4;
+    edited.pages[0].sizes[0].x = 4.0;
+    thread::scope(|scope| {
+        let (tx, rx) = mpsc::channel();
+        let queue = &queue;
+        let edited = &edited;
+        let stamp = &stamp;
+        scope.spawn(move || {
+            tx.send(queue.enqueue(edited, stamp, "Move", 5)).unwrap();
+        });
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_millis(30)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+        owner.execute_batch("ROLLBACK;").unwrap();
+        rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+    });
+    queue.flush().unwrap();
+    let history = db.history().unwrap();
+    let revisions: Vec<_> = history
+        .versions
+        .iter()
+        .map(|row| db.version_project(row.id).unwrap().revision)
+        .collect();
+    assert_eq!(revisions, [4, 3, 2, 1, 0]);
+    drop(db);
+    assert!(ProjectDatabase::open(&fixture.path()).is_err());
+    drop(queue);
+    assert!(ProjectDatabase::open(&fixture.path()).is_ok());
+}
+
+#[test]
+fn checkpoint_queue_retries_failed_front_without_overtaking_or_dropping_edits() {
+    use desegnos_storage::CheckpointQueue;
+    use std::{sync::mpsc, time::Duration};
+    let fixture = Fixture::new();
+    let db = fixture.create();
+    let (tx, rx) = mpsc::channel();
+    let queue = CheckpointQueue::start(&db, move |status| {
+        let _ = tx.send(status);
+    })
+    .unwrap();
+    let stamp = db.stamp().unwrap();
+    let owner = fixture.observer();
+    owner.execute_batch("BEGIN IMMEDIATE;").unwrap();
+    let mut edited = fixture.project.clone();
+    for i in 1..=2 {
+        edited.revision = i;
+        edited.pages[0].sizes[0].x = i as f64;
+        queue
+            .enqueue(&edited, &stamp, "Move", i as i64 + 1)
+            .unwrap();
+    }
+    owner
+        .execute_batch(
+            "CREATE TRIGGER fail_checkpoint BEFORE INSERT ON branches WHEN NEW.name = '__autosave'
+         BEGIN SELECT RAISE(ABORT, 'injected queue failure'); END; COMMIT;",
+        )
+        .unwrap();
+    let failed = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(failed.error.unwrap().contains("injected queue failure"));
+    assert!(queue.flush().is_err());
+    assert_eq!(db.history().unwrap().versions.len(), 1);
+
+    owner
+        .execute_batch("DROP TRIGGER fail_checkpoint;")
+        .unwrap();
+    for revision in 1..=2 {
+        let committed = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(committed.persisted_revision, Some(revision));
+        assert!(committed.error.is_none());
+    }
+    queue.flush().unwrap();
+    assert_eq!(db.autosave_work().unwrap().unwrap().project, edited);
+    let ids: Vec<_> = db
+        .history()
+        .unwrap()
+        .versions
+        .iter()
+        .map(|row| row.id)
+        .collect();
+    db.save(&edited, &[], None, 4).unwrap();
+    assert_eq!(
+        db.history()
+            .unwrap()
+            .versions
+            .iter()
+            .map(|row| row.id)
+            .collect::<Vec<_>>(),
+        ids
+    );
+}

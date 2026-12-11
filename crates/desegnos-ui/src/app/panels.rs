@@ -1,8 +1,12 @@
 use super::*;
+#[path = "request_history_panel.rs"]
+mod request_history_panel;
 use gpui_component::input::InputEvent;
 const TOAST_LIFETIME: Duration = Duration::from_secs(4);
 const FADE_IN: Duration = Duration::from_millis(160);
 const TOAST_FADE_OUT: Duration = Duration::from_millis(200);
+const MODAL_SCRIM: u8 = 0x73;
+const FILE_SCRIM: u8 = 0x22;
 
 pub(super) fn ease_standard(delta: f32) -> f32 {
     1. - (1. - delta).powi(3)
@@ -37,7 +41,7 @@ impl AppView {
                 div()
                     .absolute()
                     .inset_0()
-                    .bg(rgba(0x00000022))
+                    .bg(rgba(u32::from(FILE_SCRIM)))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation()),
             );
@@ -328,7 +332,7 @@ impl AppView {
                             }
                         },
                     ))
-                    .child(dialog),
+                    .child(self.occlude_canvas(dialog)),
             );
         }
         root
@@ -1103,7 +1107,7 @@ impl AppView {
             close,
             cx,
         );
-        div()
+        let banner = div()
             .id("recovery-banner")
             .absolute()
             .top(px(TOP as f32))
@@ -1122,8 +1126,8 @@ impl AppView {
                     .px(px(crate::theme::SPACE_5))
                     .py(px(crate::theme::SPACE_4))
                     .child(row),
-            )
-            .into_any_element()
+            );
+        self.occlude_canvas(banner).into_any_element()
     }
     fn save_conflict_banner(&self, cx: &Context<Self>) -> AnyElement {
         let t = crate::theme::tokens(cx);
@@ -1203,7 +1207,7 @@ impl AppView {
                     .child(sentence),
             )
             .child(actions);
-        div()
+        let banner = div()
             .id("save-conflict-banner")
             .absolute()
             .top(px(TOP as f32))
@@ -1219,9 +1223,72 @@ impl AppView {
                     .px(px(crate::theme::SPACE_5))
                     .py(px(crate::theme::SPACE_4))
                     .child(row),
-            )
-            .into_any_element()
+            );
+        self.occlude_canvas(banner).into_any_element()
     }
+    fn generation_review(&self, mut content: Stateful<Div>, cx: &Context<Self>) -> Stateful<Div> {
+        let project = self.session.project();
+        let saved = project.latest_generation.as_ref();
+        let job = self.cache.get("generation").filter(|job| job["projectId"] == json!(project.id));
+        let status = job.and_then(|job| job["status"].as_str());
+        let recorded = saved.filter(|saved| {
+            job.is_none_or(|job| job["jobId"] == json!(saved.job_id))
+        });
+        let status_text = match status {
+            Some("prepared" | "generating") => "Generating…",
+            Some("applying") => "Applying…",
+            Some("ready") => "Ready to review",
+            Some("applied") => "Applied",
+            Some("blocked") => "Needs attention",
+            Some("failed") => "Failed",
+            Some("cancelled") => "Cancelled",
+            Some("discarded") => "Discarded",
+            Some("unknown") => "Outcome unknown",
+            _ => match recorded.map(|saved| saved.application_status) {
+                Some(desegnos_core::GenerationApplicationStatus::Draft) => "Draft",
+                Some(desegnos_core::GenerationApplicationStatus::Applied) => "Applied",
+                Some(desegnos_core::GenerationApplicationStatus::Undone) => "Undone",
+                None if self.pending.iter().any(|p| p.command == "get_generation") => "Loading…",
+                None => "No saved generation",
+            },
+        };
+        let t = crate::theme::tokens(cx);
+        content = content.child(div().text_xs().text_color(t.muted).child(status_text));
+        let summary = job
+            .and_then(|job| job["candidate"]["summary"].as_str())
+            .filter(|text| !text.trim().is_empty())
+            .or_else(|| recorded.map(|saved| saved.summary.as_str()));
+        if let Some(summary) = summary {
+            content = content.child(div().text_sm().child(summary.to_owned()));
+        }
+        let message = self.cache.get("get_generation-error").and_then(Value::as_str).or_else(|| {
+            job.filter(|_| matches!(status, Some("failed" | "blocked" | "unknown")))
+                .and_then(|job| job["message"].as_str())
+        });
+        if let Some(message) = message.filter(|text| !text.trim().is_empty()) {
+            content = content.child(div().text_sm().text_color(t.danger).child(message.to_owned()));
+        }
+        if let Some(job) = job
+            && matches!(status, Some("ready" | "blocked" | "failed" | "unknown"))
+        {
+            let id = job["jobId"].clone();
+            let mut actions = div().flex().gap_2();
+            if status == Some("ready") {
+                let apply_id = id.clone();
+                actions = actions.child(self.button("generation-review-apply", "Apply", move |s, _, cx| {
+                    if !s.pending.iter().any(|p| p.command == "apply_generation") {
+                        s.invoke("apply_generation", json!({"jobId": apply_id, "acceptedDecisionIndices": []}), cx);
+                    }
+                }, cx));
+            }
+            actions = actions.child(self.button("generation-review-discard", "Discard", move |s, _, cx| {
+                s.invoke("discard_generation", json!({"jobId": id}), cx);
+            }, cx));
+            content = content.child(actions);
+        }
+        content
+    }
+
     fn render_panel(
         &mut self,
         panel: &'static str,
@@ -1238,6 +1305,7 @@ impl AppView {
         let header = self.surface_header(
             match panel {
                 "style" => "Style guide",
+                "generation" => "Request history",
                 "history" => "History",
                 "export" => "Export",
                 "import" => "Import",
@@ -1267,7 +1335,11 @@ impl AppView {
             body = body.child(self.brief_tabs(cx));
         }
         let mut content = div()
-            .id("panel-scroll")
+            .id(if panel == "generation" && self.cache.contains_key("request-history-selection") {
+                "request-detail-scroll"
+            } else {
+                "panel-scroll"
+            })
             .flex_1()
             .min_h(px(0.))
             .overflow_y_scroll()
@@ -1277,6 +1349,7 @@ impl AppView {
             .gap(px(crate::theme::SPACE_6));
         match panel {
             "linked" => content = self.linked_panel(content, window, cx),
+            "generation" => content = self.request_history_panel(content, window, cx),
             "link" => content = self.link_panel(content, cx),
             "import" => content = self.import_panel(content, window, cx),
             "views" => content = self.views_panel(content, window, cx),
@@ -1611,7 +1684,7 @@ impl AppView {
                 .top(px(TOP as f32 + 12.))
                 .max_h(px(620.));
         }
-        card.into_any_element()
+        self.occlude_canvas(card).into_any_element()
     }
 
     fn surface_header(&self, title: &str, cx: &Context<Self>) -> Div {
@@ -1724,7 +1797,7 @@ impl AppView {
             .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
             .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
-                div()
+                self.occlude_canvas(div()
                     .w(px(640.))
                     .h(px(600.))
                     .max_w(px((f32::from(viewport.width) - 32.).max(0.)))
@@ -1739,7 +1812,7 @@ impl AppView {
                     .shadow(t.shadow_3())
                     .child(header)
                     .child(tabs)
-                    .child(content),
+                    .child(content)),
             )
             .into_any_element()
     }
@@ -1750,10 +1823,27 @@ fn modal_scrim() -> Div {
     div()
         .absolute()
         .inset_0()
-        .bg(rgba(0x00000073))
+        .bg(rgba(u32::from(MODAL_SCRIM)))
         .flex()
         .items_center()
         .justify_center()
+}
+
+#[cfg(target_os = "linux")]
+impl AppView {
+    pub(super) fn canvas_scrim(&self) -> u8 {
+        let mut light = 255_u16;
+        for (active, alpha) in [
+            (self.panel == Some("settings"), MODAL_SCRIM),
+            (self.choosing_file(), FILE_SCRIM),
+            (self.modal.is_some(), MODAL_SCRIM),
+        ] {
+            if active {
+                light = (light * (255 - u16::from(alpha)) + 127) / 255;
+            }
+        }
+        (255 - light) as u8
+    }
 }
 
 fn notice_actions() -> Div {

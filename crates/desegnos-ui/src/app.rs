@@ -218,6 +218,7 @@ struct Hit {
     index: usize,
     painted: bool,
     editable: bool,
+    visual: Option<Box<desegnos_core::LayerAffine>>,
 }
 
 impl Clone for Hit {
@@ -231,6 +232,7 @@ impl Clone for Hit {
             index: self.index,
             painted: self.painted,
             editable: self.editable,
+            visual: self.visual.clone(),
         }
     }
 }
@@ -576,7 +578,7 @@ pub struct AppView {
     last_window_size: Option<(f64, f64)>,
     code_drawer_open: bool,
     code_drawer_tab: &'static str,
-    code_drawer_page: Option<(Uuid, u64)>,
+    code_drawer_page: Option<(Uuid, u64, SharedString)>,
     released_geometry_preview: Option<Uuid>,
     reference_preview_position: Option<Point<Pixels>>,
     tile_generation: u64,
@@ -604,7 +606,7 @@ pub struct AppView {
     paint_format: bool,
     eyedropper: Option<EyedropperState>,
     user_guides: Vec<UserGuide>,
-    guide_drag: Option<(Uuid, bool)>,
+    guide_drag: [Option<Uuid>; 2],
     show_rulers: bool,
     play: Option<play::Play>,
     hold_pan: bool,
@@ -619,6 +621,7 @@ pub struct AppView {
     pointer: Option<Uuid>,
     pointer_start: Option<desegnos_core::PointerSource>,
     drag: Option<Drag>,
+    artwork_drag: Option<artwork_transform::ArtworkDrag>,
     focus: FocusHandle,
     first_page_focus: FocusHandle,
     start_focus: BTreeMap<String, FocusHandle>,
@@ -692,6 +695,9 @@ pub struct AppView {
     inline_text: Option<(Uuid, Uuid, Uuid)>,
     text_draft: Option<TextDraft>,
     request_draft: Option<RequestDraft>,
+    saved_request_drafts: BTreeMap<Uuid, BTreeMap<Uuid, requests::ElementRequestDraft>>,
+    request_drafts_loaded: BTreeSet<Uuid>,
+    open_element_request: Option<Uuid>,
     width_preview: Option<(Uuid, Uuid, u32)>,
     width_slider: Option<responsive::WidthSlider>,
     allow_close: bool,
@@ -781,7 +787,7 @@ impl AppView {
             paint_format: false,
             eyedropper: None,
             user_guides: vec![],
-            guide_drag: None,
+            guide_drag: [None; 2],
             show_rulers: true,
             play: None,
             hold_pan: false,
@@ -796,6 +802,7 @@ impl AppView {
             pointer: None,
             pointer_start: None,
             drag: None,
+            artwork_drag: None,
             focus: cx.focus_handle(),
             first_page_focus: cx.focus_handle().tab_stop(true),
             start_focus: BTreeMap::new(),
@@ -869,6 +876,9 @@ impl AppView {
             inline_text: None,
             text_draft: None,
             request_draft: None,
+            saved_request_drafts: BTreeMap::new(),
+            request_drafts_loaded: BTreeSet::new(),
+            open_element_request: None,
             width_preview: None,
             width_slider: None,
             allow_close: false,
@@ -931,33 +941,11 @@ impl AppView {
         });
         let undo_entity = cx.entity().downgrade();
         cx.intercept_keystrokes(move |event, _window, cx| {
-            let ks = &event.keystroke;
-            if !ks.key.eq_ignore_ascii_case("z")
-                || !(ks.modifiers.control || ks.modifiers.platform)
-                || ks.modifiers.alt
-            {
+            if !Self::is_history_shortcut(&event.keystroke) {
                 return;
             }
             let handled = undo_entity
-                .update(cx, |app, cx| {
-                    if app.home
-                        || app.modal.is_some()
-                        || app.panel == Some("settings")
-                        || app.inline_text.is_some()
-                        || app.text_draft.is_some()
-                        || app.code_drawer_open
-                    {
-                        return false;
-                    }
-                    app.flush_properties(cx);
-                    if ks.modifiers.shift {
-                        app.redo(cx);
-                    } else {
-                        app.undo(cx);
-                    }
-                    cx.notify();
-                    true
-                })
+                .update(cx, |app, cx| app.history_shortcut(event.keystroke.modifiers.shift, cx))
                 .unwrap_or(false);
             if handled {
                 cx.stop_propagation();
@@ -1354,16 +1342,21 @@ impl AppView {
             page: Uuid,
             size: Uuid,
             origin: (f64, f64),
-            ancestry: (usize, Option<Uuid>, bool, bool),
+            ancestry: (Option<Uuid>, bool, bool, desegnos_core::LayerAffine),
             out: &mut Vec<Hit>,
         ) {
             for (index, e) in elements.iter().enumerate() {
-                let painted = ancestry.2 && e.visible;
-                let editable = ancestry.3 && !e.locked && painted;
+                let painted = ancestry.1 && e.visible;
+                let editable = ancestry.2 && !e.locked && painted;
                 let rect = Rect {
                     x: origin.0 + e.rect.x,
                     y: origin.1 + e.rect.y,
                     ..e.rect
+                };
+                let visual = if e.rotation != 0. || e.style.flip_x || e.style.flip_y || e.style.artwork_transform.is_some() {
+                    ancestry.3.compose(e.artwork_transform().about(artwork_transform::center(rect)))
+                } else {
+                    ancestry.3
                 };
                 path.push(index);
                 out.push(Hit {
@@ -1371,10 +1364,11 @@ impl AppView {
                     size,
                     element: ElementHandle::shared(forest.clone(), path, e.id),
                     rect,
-                    parent: ancestry.1,
+                    parent: ancestry.0,
                     index,
                     painted,
                     editable,
+                    visual: (!visual.is_identity()).then(|| Box::new(visual)),
                 });
                 walk(
                     &e.children,
@@ -1383,7 +1377,7 @@ impl AppView {
                     page,
                     size,
                     (rect.x, rect.y),
-                    (ancestry.0 + 1, Some(e.id), painted, editable),
+                    (Some(e.id), painted, editable, visual),
                     out,
                 );
                 path.pop();
@@ -1401,7 +1395,7 @@ impl AppView {
                 page.id,
                 size.id,
                 (size.x, size.y),
-                (0, None, true, true),
+                (None, true, true, desegnos_core::LayerAffine::IDENTITY),
                 hits,
             );
             let Ok(snapshot) = desegnos_core::canvas_snapshot_for_elements_borrowed(
@@ -2053,11 +2047,14 @@ impl AppView {
                         cx.notify();
                     }),
                 )
-                .child(popup),
+                .child(self.occlude_canvas(popup)),
         )
     }
 
     fn canvas_cursor(&self) -> CursorStyle {
+        if let Some(cursor) = self.artwork_drag_cursor() {
+            return cursor;
+        }
         if self.hold_pan || self.drag.as_ref().is_some_and(|d| d.pan) {
             return CursorStyle::ClosedHand;
         }
@@ -2660,11 +2657,13 @@ impl Render for AppView {
                 .size_full(),
             );
         }
-        canvas = canvas
-            .child(self.render_canvas_items(window, cx))
-            .child(self.render_selection_chrome(window, cx));
-        if let Some(editor) = self.request_draft_editor(window, cx) {
-            canvas = canvas.child(editor);
+        canvas = canvas.child(self.render_canvas_items(window, cx));
+        canvas = canvas.children(self.request_draft_editors(window, cx));
+        if self.tool == "transform" {
+            canvas = canvas.child(self.render_artwork_handles(cx));
+            canvas = canvas.child(self.render_selection_bar(window, cx));
+        } else {
+            canvas = canvas.child(self.render_selection_chrome(window, cx));
         }
         if let Some(bar) = self.render_inline_edit_bar(window, cx) {
             canvas = canvas.child(bar);
@@ -2851,7 +2850,7 @@ impl Render for AppView {
             );
         }
         if self.minimap_visible(window) {
-            root = root.child(self.render_minimap(window, cx));
+            root = root.child(self.occlude_canvas(self.render_minimap(window, cx)));
         }
         if let Some(pill) = self.render_play_pill(window, cx) {
             root = root.child(pill);
@@ -2869,10 +2868,47 @@ impl Render for AppView {
             self.panel = None;
         }
         let root = self.render_overlay(div().size_full().child(root), window, cx);
+        #[cfg(target_os = "linux")]
+        let root = root.child(self.canvas_mask_layer(cx));
         if dock_panel.is_some() {
             self.panel = dock_panel;
         }
+        let root = if let Some(cursor) = self.artwork_drag_cursor() {
+            root.child(gpui::canvas(
+                |_, _, _| (),
+                move |_, _, window, _| window.set_window_cursor_style(cursor),
+            ).absolute().size_0())
+        } else {
+            root
+        };
         root.into_any_element()
+    }
+}
+
+impl AppView {
+    fn occlude_canvas<E: ParentElement>(&self, element: E) -> E {
+        #[cfg(target_os = "linux")]
+        {
+            if self.home {
+                return element;
+            }
+            let occluders = self.canvas_web.occluders.clone();
+            element.child(
+                gpui::canvas(
+                    move |bounds, window, _| {
+                        let clip = window.content_mask().bounds;
+                        if bounds.intersects(&clip) {
+                            occluders.borrow_mut().push(bounds.intersect(&clip));
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            )
+        }
+        #[cfg(not(target_os = "linux"))]
+        element
     }
 }
 
@@ -2949,6 +2985,7 @@ mod state;
 mod style_guide;
 mod styles;
 mod transform;
+mod artwork_transform;
 mod usage;
 mod view;
 

@@ -410,6 +410,7 @@ impl AppView {
                     ),
             )
             .child(list);
+        let card = self.occlude_canvas(card);
         let card = if crate::platform::prefers_reduced_motion() {
             card.into_any_element()
         } else {
@@ -461,7 +462,6 @@ impl AppView {
             ("back", "Send to back"),
             ("group", "Group"),
             ("ungroup", "Ungroup"),
-            ("stack", "Stack"),
             ("link", "Link selected layers"),
             ("unlink", "Unlink"),
             ("alignLeft", "Align left"),

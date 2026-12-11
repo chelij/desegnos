@@ -29,7 +29,7 @@ One infinite canvas per project. Everything on it is visual: you place elements 
 ## Elements and layers
 
 - An element is any visual item that can have children: box, text, ellipse, line, image, button, input and other controls, video, embed, and code blocks carried into the export. Boxes hold children and lay them out freely, in a stack (row or column, gap, padding) or in a grid.
-- Elements carry visual properties only: position, size, fill, stroke, radius, shadow, opacity, text style, image, layout. No HTML, CSS or JavaScript lives on the canvas.
+- Place and style elements on the canvas. Web pages can also store editable HTML, CSS and JavaScript.
 - A layer or boundary can carry a **behaviour**: what it does by itself, in plain words, such as "rotates to point at the mouse" or "text scrolls left forever". It is a change pointer from the layer to itself, drawn as a badge. A request can set it when the canvas cannot show what was asked (motion, timers, hover, data, games). Requests are its only input. Generate writes and caches its JavaScript in the background within the spending limit; Preview and Export build anything still missing. Properties shows its text and state read-only. It may change anything on its page.
 - A layer is one element or a collection of elements (a group). Each layer carries its AI request history and context (attachments, reference items, pointers touching it), shown in Properties under the layer's own settings.
 - Users add elements by hand; the AI request box is the fallback for anything they would rather describe. Common elements sit in the tool strip; Insert lists every kind.
@@ -94,7 +94,7 @@ For websites and app screens, export compiles the resolved element tree and link
 
 ## Rendering, Play and Preview export
 
-- The canvas draws elements directly. There are no snapshots of code and no per-page editor; everything is edited on the canvas.
+- The canvas is the design surface. A web page’s stored code is editable in the Code drawer and is used in browser preview.
 - **Play** (Shift+Space on a boundary): the boundary becomes clickable and simple pointers run visually. A web boundary with behaviours or other change pointers opens Preview instead, since only exported code runs them. In slide decks, Play presents one slide at a time, starting from the selected slide or the first; arrows, Space and Page Up/Down navigate. Escape stops.
 - **Preview export**: exports the focused webpage/app-screen boundary in the background. When AI is connected and behaviours are missing, it starts the code job within the spending limit and otherwise waits for Send; without AI it names the unbuilt behaviours. It runs the real result in place over the boundary, in a sandbox. It shows the last preview until the design changes; Escape returns to the design.
 - Web exports set CSS `color-scheme` on `:root` and a matching meta tag. AI behaviour requests judge light/dark suitability from the boundary background and content colours; direct exports and invalid AI values use background luminance.

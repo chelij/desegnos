@@ -19,6 +19,7 @@ pub const FORMAT_VERSION: u32 = 1;
 pub const FORMAT: &str = "desegnos";
 pub const DEFAULT_BRANCH: &str = "Main";
 pub const AUTOSAVE_BRANCH: &str = "__autosave";
+const RECOVERY_LABEL: &str = "Unsaved changes";
 pub const AMEND_WINDOW_MS: i64 = 5_000;
 const MAX_LABEL_CHARS: usize = 120;
 pub const MAX_BRANCH_CHARS: usize = 60;
@@ -167,7 +168,7 @@ type AutosaveCache = BTreeMap<Uuid, CachedBoundary>;
 
 pub struct ProjectDatabase {
     path: PathBuf,
-    _lock: File,
+    _lock: Arc<File>,
     connection: Connection,
     autosave_cache: RefCell<AutosaveCache>,
 }
@@ -192,6 +193,9 @@ impl ProjectDatabase {
     }
 
     pub fn migrate_legacy_to_code(&self, now: i64) -> Result<Option<PathBuf>> {
+        if branch_head(&self.connection, AUTOSAVE_BRANCH)?.is_some() {
+            return Ok(None);
+        }
         let mut project = self.load()?.project;
         if project.pages.iter().all(|page| page.code.is_some()) {
             return Ok(None);
@@ -253,7 +257,7 @@ impl ProjectDatabase {
         let connection = open_connection(&path, false)?;
         Ok(Self {
             path,
-            _lock: lock,
+            _lock: Arc::new(lock),
             connection,
             autosave_cache: RefCell::default(),
         })
@@ -316,6 +320,19 @@ impl ProjectDatabase {
     pub fn record_export(&self, record: &ExportRecord) -> Result<()> {
         let (branch, _) = current_head(&self.connection)?;
         record_export_meta(&self.connection, &branch, record)
+    }
+
+    pub(crate) fn checkpoint_writer(&self) -> Result<Self> {
+        let connection = open_connection(&self.path, false)?;
+        connection
+            .busy_timeout(std::time::Duration::from_millis(500))
+            .map_err(io)?;
+        Ok(Self {
+            path: self.path.clone(),
+            _lock: Arc::clone(&self._lock),
+            connection,
+            autosave_cache: RefCell::new(AutosaveCache::new()),
+        })
     }
 
     pub fn load(&self) -> Result<LoadedProject> {
@@ -408,35 +425,67 @@ impl ProjectDatabase {
     }
 
     pub fn autosave(&self, project: &Project, now: i64) -> Result<()> {
+        self.write_recovery(project, None, now)
+    }
+
+    pub fn checkpoint(
+        &self,
+        project: &Project,
+        stamp: &FileStamp,
+        label: &str,
+        now: i64,
+    ) -> Result<()> {
+        ensure(
+            label != RECOVERY_LABEL && !label.is_empty(),
+            "Invalid edit label.",
+        )?;
+        self.write_recovery(project, Some((stamp, label)), now)
+    }
+
+    fn write_recovery(
+        &self,
+        project: &Project,
+        checkpoint: Option<(&FileStamp, &str)>,
+        now: i64,
+    ) -> Result<()> {
         project.validate()?;
-        let transaction = self.connection.unchecked_transaction().map_err(io)?;
-        let (_, head) = current_head(&transaction)?;
-        let head_manifest = version_row(&transaction, head)?
-            .map(|row| row.manifest)
+        let transaction = rusqlite::Transaction::new_unchecked(
+            &self.connection,
+            rusqlite::TransactionBehavior::Immediate,
+        )
+        .map_err(io)?;
+        let (_, saved_head) = current_head(&transaction)?;
+        if let Some((stamp, _)) = checkpoint {
+            ensure(
+                stamp.project_id == project.id && stamp == &self.stamp()?,
+                "This file changed before the edit could be checkpointed. Save a copy to keep your work.",
+            )?;
+        }
+        let edit_head = pending_edit_head(&transaction, saved_head)?;
+        let parent = edit_head.unwrap_or(saved_head);
+        let previous = version_row(&transaction, parent)?
             .ok_or_else(|| Error("This project's current version is missing.".into()))?;
-        let stored_pictures = stored_picture_parts(&head_manifest);
+        let stored_pictures = stored_picture_parts(&previous.manifest);
         let (manifest, next_cache) = write_autosave_parts(
             &transaction,
             project,
             &stored_pictures,
             &self.autosave_cache.borrow(),
         )?;
-        clear_autosave(&transaction)?;
-        if manifest != head_manifest {
+        discard_recovery_tail(&transaction)?;
+        if checkpoint.is_some() || manifest != previous.manifest {
+            let label = checkpoint.map_or(RECOVERY_LABEL, |(_, label)| label);
             let id = insert_version(
                 &transaction,
-                Some(head),
+                Some(parent),
                 AUTOSAVE_BRANCH,
                 now,
-                "Unsaved changes",
+                label,
                 &manifest,
             )?;
-            transaction
-                .execute(
-                    "INSERT INTO branches(name, head) VALUES (?1, ?2)",
-                    params![AUTOSAVE_BRANCH, id],
-                )
-                .map_err(io)?;
+            set_recovery_head(&transaction, id)?;
+        } else if let Some(edit_head) = edit_head {
+            set_recovery_head(&transaction, edit_head)?;
         }
         transaction.commit().map_err(io)?;
         self.autosave_cache.replace(next_cache);
@@ -455,7 +504,8 @@ impl ProjectDatabase {
     }
 
     pub fn history(&self) -> Result<ProjectHistoryView> {
-        let (branch, head) = current_head(&self.connection)?;
+        let (branch, saved_head) = current_head(&self.connection)?;
+        let head = pending_edit_head(&self.connection, saved_head)?.unwrap_or(saved_head);
         let mut versions = Vec::new();
         let mut cursor = Some(head);
         let mut seen = BTreeSet::new();
@@ -558,6 +608,11 @@ impl ProjectDatabase {
             name != AUTOSAVE_BRANCH,
             "That branch is not an alternative.".to_string(),
         )?;
+        let (current, saved_head) = current_head(&self.connection)?;
+        ensure(
+            current == name || pending_edit_head(&self.connection, saved_head)?.is_none(),
+            "Save these edits before switching alternatives.",
+        )?;
         let head = branch_head(&self.connection, name)?
             .ok_or_else(|| Error("That alternative is no longer in this project.".into()))?;
         let transaction = self.connection.unchecked_transaction().map_err(io)?;
@@ -578,6 +633,10 @@ impl ProjectDatabase {
     pub fn create_branch(&self, name: &str) -> Result<String> {
         let name = valid_branch_name(name)?;
         let (current, head) = current_head(&self.connection)?;
+        ensure(
+            pending_edit_head(&self.connection, head)?.is_none(),
+            "Save these edits before creating an alternative.",
+        )?;
         ensure(
             branch_head(&self.connection, &name)?.is_none(),
             "An alternative with that name already exists.".to_string(),
@@ -1443,28 +1502,60 @@ fn save_in(
         stored_id == project.id,
         "This file is a different project. Save a copy with a new name.".to_string(),
     )?;
-    let (branch, head) = current_head(connection)?;
+    let (branch, saved_head) = current_head(connection)?;
+    let pending_edit = pending_edit_head(connection, saved_head)?;
+    let head = pending_edit.unwrap_or(saved_head);
     let previous = version_row(connection, head)?;
     let stored_pictures = previous
         .as_ref()
         .map(|row| stored_picture_parts(&row.manifest))
         .unwrap_or_default();
     let manifest = write_parts(connection, project, &stored_pictures)?;
-    let label = match label.map(str::trim) {
-        Some(label) if !label.is_empty() => clean_label(label),
-        _ => describe_labels(labels),
+    let explicit_label = label.map(str::trim).filter(|label| !label.is_empty());
+    let label = if let Some(label) = explicit_label {
+        clean_label(label)
+    } else if pending_edit.is_some() && allow_amend {
+        "Saved".into()
+    } else {
+        describe_labels(labels)
     };
+    let checkpoint_history =
+        pending_edit.is_some() || meta(connection, "edit_checkpoints")?.is_some();
+    if pending_edit.is_some() {
+        set_meta(connection, "edit_checkpoints", "true")?;
+        discard_recovery_tail(connection)?;
+        connection
+            .execute(
+                "UPDATE versions SET branch = ?1 WHERE branch = ?2",
+                params![branch, AUTOSAVE_BRANCH],
+            )
+            .map_err(io)?;
+        set_head(connection, &branch, head)?;
+    }
     let has_children = has_children(connection, head)?;
     let amend = previous
         .as_ref()
         .filter(|previous| {
-            allow_amend && {
+            allow_amend && !checkpoint_history && {
                 previous.branch == branch
                     && now.saturating_sub(previous.created_at) <= AMEND_WINDOW_MS
             }
         })
         .filter(|_| !has_children);
-    let (id, parent, saved_label) = if let Some(previous) = amend {
+    let already_checkpointed = previous.as_ref().filter(|previous| {
+        checkpoint_history
+            && allow_amend
+            && explicit_label.is_none()
+            && previous.manifest == manifest
+    });
+    let (id, parent, saved_label, created_at) = if let Some(previous) = already_checkpointed {
+        (
+            head,
+            previous.parent,
+            previous.label.clone(),
+            previous.created_at,
+        )
+    } else if let Some(previous) = amend {
         let merged = merge_labels(&previous.label, &label);
         connection
             .execute(
@@ -1472,11 +1563,11 @@ fn save_in(
                 params![manifest, now, merged, head],
             )
             .map_err(io)?;
-        (head, previous.parent, merged)
+        (head, previous.parent, merged, now)
     } else {
         let id = insert_version(connection, Some(head), &branch, now, &label, &manifest)?;
         set_head(connection, &branch, id)?;
-        (id, Some(head), label.clone())
+        (id, Some(head), label, now)
     };
     clear_autosave(connection)?;
     connection
@@ -1491,9 +1582,69 @@ fn save_in(
         id,
         parent,
         label: saved_label,
-        created_at: now,
+        created_at,
         head: true,
     })
+}
+
+fn pending_edit_head(connection: &Connection, saved_head: i64) -> Result<Option<i64>> {
+    let mut checkpoints = connection
+        .prepare_cached(
+            "SELECT id, parent FROM versions WHERE branch = ?1 AND label <> ?2 ORDER BY id LIMIT 1",
+        )
+        .map_err(io)?;
+    let root: Option<(i64, Option<i64>)> = checkpoints
+        .query_row(params![AUTOSAVE_BRANCH, RECOVERY_LABEL], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .optional()
+        .map_err(io)?;
+    let Some((root_id, parent)) = root else {
+        return Ok(None);
+    };
+    ensure(
+        parent == Some(saved_head),
+        "The saved project changed after these edits. Open the recovery or save a copy before overwriting it.",
+    )?;
+    let latest: i64 = connection
+        .query_row(
+            "SELECT id FROM versions WHERE branch = ?1 AND label <> ?2 ORDER BY id DESC LIMIT 1",
+            params![AUTOSAVE_BRANCH, RECOVERY_LABEL],
+            |row| row.get(0),
+        )
+        .map_err(io)?;
+    ensure(
+        latest >= root_id,
+        "The project has a damaged recovery history.",
+    )?;
+    Ok(Some(latest))
+}
+
+fn discard_recovery_tail(connection: &Connection) -> Result<()> {
+    connection
+        .execute(
+            "DELETE FROM versions WHERE id = (SELECT head FROM branches WHERE name = ?1)
+             AND branch = ?1 AND label = ?2",
+            params![AUTOSAVE_BRANCH, RECOVERY_LABEL],
+        )
+        .map_err(io)?;
+    connection
+        .execute(
+            "DELETE FROM branches WHERE name = ?1",
+            params![AUTOSAVE_BRANCH],
+        )
+        .map_err(io)?;
+    Ok(())
+}
+
+fn set_recovery_head(connection: &Connection, id: i64) -> Result<()> {
+    connection
+        .execute(
+            "INSERT INTO branches(name, head) VALUES (?1, ?2)",
+            params![AUTOSAVE_BRANCH, id],
+        )
+        .map_err(io)?;
+    Ok(())
 }
 
 fn clear_autosave(connection: &Connection) -> Result<()> {

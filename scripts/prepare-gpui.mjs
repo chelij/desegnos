@@ -212,3 +212,25 @@ await patchBladeFile('blade_renderer.rs', [
         self.last_sync_point = Some(sync_point);`,
   ],
 ]);
+
+const windowSourcePath = join(destination,'src/window.rs');
+const windowSource = await readFile(windowSourcePath,'utf8');
+const occlusionAnchor = '    /// Creates a new painting layer for the specified bounds.';
+const occlusionMethod = `    /// Returns the input-blocking bounds of deferred popovers during paint.
+    #[cfg(target_os = "linux")]
+    pub fn deferred_occlusion_bounds(&self) -> impl Iterator<Item = Bounds<Pixels>> + '_ {
+        self.invalidator.debug_assert_paint();
+        self.next_frame.deferred_draws.iter().flat_map(|draw| {
+            let range = draw.prepaint_range.start.hitboxes_index..draw.prepaint_range.end.hitboxes_index;
+            self.next_frame.hitboxes[range].iter().filter_map(|hitbox| {
+                matches!(hitbox.behavior, HitboxBehavior::BlockMouse)
+                    .then(|| hitbox.bounds.intersect(&hitbox.content_mask.bounds))
+            })
+        })
+    }
+
+`;
+if (!windowSource.includes(occlusionMethod)) {
+  if (windowSource.split(occlusionAnchor).length !== 2) throw Error('GPUI source changed: missing popover bounds hook');
+  await writeFile(windowSourcePath,windowSource.replace(occlusionAnchor,occlusionMethod+occlusionAnchor));
+}

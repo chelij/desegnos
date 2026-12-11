@@ -85,6 +85,25 @@ impl AppView {
             return;
         }
         let items = self.top_level_edit_items();
+        if items.iter().all(|item| matches!(item, EditItem::Element(_))) {
+            let moves: Vec<_> = items.iter().filter_map(|item| {
+                let EditItem::Element(hit) = item else { return None };
+                hit.editable.then_some(ElementMove {
+                    id: hit.element.id,
+                    to_page_id: hit.page,
+                    to_parent_id: hit.parent,
+                    index: hit.index,
+                    rect: hit.element.rect,
+                    size_id: Some(hit.size),
+                    all_sizes: false,
+                })
+            }).collect();
+            if !moves.is_empty() {
+                // Apply each keypress relative to the latest native geometry.
+                self.execute_edit_commands(vec![Command::NudgeElements { moves, dx, dy }], cx);
+            }
+            return;
+        }
         let mut pages = BTreeMap::new();
         let mut reference = vec![];
         let mut requests = vec![];
@@ -209,21 +228,8 @@ impl AppView {
             return;
         };
         match operation {
-            "group" | "stack" if selection.iter().all(|h| h.page == first.page) => {
-                self.execute(
-                    if operation == "group" {
-                        Command::GroupElements {
-                            page_id: first.page,
-                            ids,
-                        }
-                    } else {
-                        Command::StackElements {
-                            page_id: first.page,
-                            ids,
-                        }
-                    },
-                    cx,
-                );
+            "group" if selection.iter().all(|h| h.page == first.page) => {
+                self.execute(Command::GroupElements { page_id: first.page, ids }, cx);
             }
             "ungroup" => self.ungroup_selection(cx),
             "link" => self.show_panel("link", cx),
