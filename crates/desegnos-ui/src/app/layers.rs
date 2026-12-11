@@ -289,6 +289,14 @@ fn drop_position(can_contain: bool, offset: f32) -> DropAt {
     }
 }
 
+fn drop_marker_row(rows: &[LayerRow<'_>], target: usize, at: DropAt) -> usize {
+    if at != DropAt::After {
+        return target;
+    }
+    let depth = rows[target].depth;
+    target + rows[target + 1..].iter().take_while(|row| row.depth > depth).count()
+}
+
 fn drop_target_at(
     id: Uuid,
     parent: Option<Uuid>,
@@ -923,6 +931,12 @@ impl AppView {
             return;
         }
         let key = normalized(event.keystroke.key.as_str());
+        if matches!(key.as_str(), "down" | "up" | "left" | "right")
+            && (self.selected.is_some() || !self.additional.is_empty())
+        {
+            // Let the editor's nudge shortcuts handle the selected layers.
+            return;
+        }
         if !matches!(key.as_str(), "down" | "up" | "home" | "end" | "left" | "right") {
             return;
         }
@@ -976,7 +990,7 @@ impl AppView {
         self.select_element(page_id, size_id, id, modifiers.shift, window, cx);
         cx.stop_propagation();
     }
-    fn select_element(
+    pub(super) fn select_element(
         &mut self,
         page: Uuid,
         size: Uuid,
@@ -1149,6 +1163,9 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> Div {
         self.layers_reveal_bounds.set(None);
+        if !cx.has_active_drag() {
+            self.cache.remove("layer-drop");
+        }
         let focus = self.reveal_target();
         if focus != self.layers_selection {
             self.layers_selection = focus;
@@ -1964,7 +1981,17 @@ impl AppView {
                 .pt(px(crate::theme::SPACE_2));
             group = group.child(head);
             if open {
-                for row in &rows {
+                let marker = self
+                    .cache
+                    .get("layer-drop")
+                    .filter(|hint| hint["size"] == json!(size.id))
+                    .and_then(|hint| {
+                        let id = hint["element"].as_str().and_then(|id| Uuid::parse_str(id).ok())?;
+                        let at = DropAt::parse(hint["at"].as_str()?);
+                        let target = rows.iter().position(|row| row.element.id == id)?;
+                        Some((drop_marker_row(&rows, target, at), at, rows[target].depth))
+                    });
+                for (index, row) in rows.iter().enumerate() {
                     let support = support
                         .get_or_insert_with(|| LayerSupport::new(&project))
                         .row(&project, page_id, row.element.id);
@@ -1973,6 +2000,9 @@ impl AppView {
                         size.id,
                         row,
                         support,
+                        marker
+                            .filter(|(anchor, _, _)| *anchor == index)
+                            .map(|(_, at, depth)| (at, depth)),
                         window,
                         cx,
                     ));
@@ -1993,6 +2023,7 @@ impl AppView {
         size: Uuid,
         row: &LayerRow<'_>,
         support: LayerRowSupport<'_>,
+        marker: Option<(DropAt, usize)>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -2013,17 +2044,6 @@ impl AppView {
         }
         let target = (page, id, size);
         let picked = self.layer_picked(id);
-        let hint = self
-            .cache
-            .get("layer-drop")
-            .filter(|hint| {
-                hint["element"]
-                    .as_str()
-                    .and_then(|value| Uuid::parse_str(value).ok())
-                    == Some(id)
-            })
-            .and_then(|hint| hint["at"].as_str())
-            .map(DropAt::parse);
         let renaming = self
             .cache
             .get("layer-rename")
@@ -2053,17 +2073,8 @@ impl AppView {
                 .hover(move |d| d.bg(t.surface_muted))
                 .active(move |d| d.bg(t.surface_sunken));
         }
-        match hint {
-            Some(DropAt::Before) => {
-                line = line.border_t_2().border_color(t.accent);
-            }
-            Some(DropAt::After) => {
-                line = line.border_b_2().border_color(t.accent);
-            }
-            Some(DropAt::Into) => {
-                line = line.border_1().border_color(t.accent);
-            }
-            None => {}
+        if matches!(marker, Some((DropAt::Into, _))) {
+            line = line.border_1().border_color(t.accent);
         }
         line = line.on_mouse_down(
             MouseButton::Left,
@@ -2281,7 +2292,7 @@ impl AppView {
         };
         let can_contain = row.element.kind.holds_children();
         let (parent, index, child_count) = (row.parent, row.index, row.element.children.len());
-        let mut row_box = div().pl(px((row.depth * 12) as f32)).w_full();
+        let mut row_box = div().relative().pl(px((row.depth * 12) as f32)).w_full();
         if let Some(overlay) = self.reveal_overlay(LayerReveal::Element(id)) {
             row_box = row_box.relative().child(overlay);
         }
@@ -2292,7 +2303,23 @@ impl AppView {
                     cx.new(|_| payload.clone())
                 })
                 .on_drag_move::<LayerDrag>(cx.listener(move |s, e: &DragMoveEvent<LayerDrag>, _, cx| {
-                    let offset = f32::from(e.event.position.y - e.bounds.top())
+                    let position = e.event.position;
+                    let drag = e.drag(cx);
+                    if drag.project != s.session.project().id
+                        || !e.bounds.contains(&position)
+                        || !s.layers_scroll.bounds().contains(&position)
+                        || !drag.targets.iter().any(|&(p, source, sz)| p == page && sz == size && source != id)
+                    {
+                        if s.cache.get("layer-drop").is_some_and(|hint| {
+                            hint["element"].as_str().and_then(|value| Uuid::parse_str(value).ok()) == Some(id)
+                                && hint["size"].as_str().and_then(|value| Uuid::parse_str(value).ok()) == Some(size)
+                        }) {
+                            s.cache.remove("layer-drop");
+                            cx.notify();
+                        }
+                        return;
+                    }
+                    let offset = f32::from(position.y - e.bounds.top())
                         / f32::from(e.bounds.size.height).max(1.);
                     let at = drop_position(can_contain, offset);
                     let (to_parent, to_index) = drop_target_at(id, parent, index, child_count, at);
@@ -2313,7 +2340,7 @@ impl AppView {
                     let Some(target) = s.cache.get("layer-drop").cloned() else {
                         return;
                     };
-                    if target["element"] != json!(id) {
+                    if target["element"] != json!(id) || target["size"] != json!(size) {
                         return;
                     }
                     s.cache.remove("layer-drop");
@@ -2321,7 +2348,21 @@ impl AppView {
                     cx.stop_propagation();
                 }));
         }
-        row_box.child(line)
+        let mut row_box = row_box.child(line);
+        if let Some((at, depth)) = marker.filter(|(at, _)| *at != DropAt::Into) {
+            let divider = div()
+                .absolute()
+                .left(px((depth * 12) as f32))
+                .right_0()
+                .h(px(2.))
+                .bg(t.accent);
+            row_box = row_box.child(if at == DropAt::Before {
+                divider.top_0()
+            } else {
+                divider.bottom_0()
+            });
+        }
+        row_box
     }
     fn reference_section(&mut self, query: &str, cx: &mut Context<Self>) -> Div {
         let Some(items) = reference_rows(
@@ -2653,7 +2694,7 @@ impl AppView {
                     cx.notify();
                 }),
             ))
-            .child(panel)
+            .child(self.occlude_canvas(panel))
     }
     fn menu_action_enabled(&self, action: &str) -> bool {
         let selection = self.selection();
@@ -2896,8 +2937,9 @@ impl Endpoint for PointerTarget {
 #[cfg(test)]
 mod tests {
     use super::{
-        DropAt, LayerRow, LayerSearch, boundary_rows, drop_position, drop_target_at, first_run_blank,
-        flatten_layers, matching_ids, resolve_drop, suggested_page_path,
+        DropAt, LayerRow, LayerSearch, boundary_rows, drop_marker_row, drop_position,
+        drop_target_at, first_run_blank, flatten_layers, matching_ids, resolve_drop,
+        suggested_page_path,
     };
     use desegnos_core::{
         Appearance, CanvasTemplate, Command, Element, ElementKind, ElementPatch, PendingRequest,
@@ -2953,6 +2995,10 @@ mod tests {
         };
         assert_eq!(target(top, DropAt::Before), (None, 2));
         assert_eq!(target(top, DropAt::After), (None, 1));
+        assert_eq!(drop_marker_row(&rows, 0, DropAt::After), 2);
+        assert_eq!(drop_marker_row(&rows, 0, DropAt::Before), 0);
+        let collapsed = flatten_layers(&roots, &BTreeSet::from([top.element.id]), None);
+        assert_eq!(drop_marker_row(&collapsed, 0, DropAt::After), 0);
         assert_eq!(target(top, DropAt::Into), (Some(top.element.id), 2));
         assert_eq!(target(child_top, DropAt::Before), (Some(top.element.id), 2));
         assert_eq!(target(child_bottom, DropAt::After), (Some(top.element.id), 0));

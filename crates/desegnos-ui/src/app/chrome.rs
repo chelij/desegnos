@@ -39,7 +39,7 @@ impl AppView {
         }
         self.panel = Some(panel);
         match panel {
-            "history" => self.invoke("get_project_history", json!({}), cx),
+            "history" => self.refresh_version_history(cx),
             "generation" => {
                 self.invoke(
                     "get_generation",
@@ -128,14 +128,6 @@ impl AppView {
         self.cache
             .get("ai")
             .is_some_and(|ai| ai["credential"]["configured"] == true)
-    }
-
-    fn preview_available(&self) -> bool {
-        self.session
-            .project()
-            .pages
-            .iter()
-            .any(|page| page.output == desegnos_core::OutputType::Webpage)
     }
 
     pub(super) fn generation_job(&self) -> Value {
@@ -435,40 +427,26 @@ impl AppView {
                 .child(history.on_click(
                     cx.listener(|s, _, _, cx| s.toggle_panel("history", cx)),
                 ));
-            let playing = self.play.is_some() || self.cache.contains_key("playing-preview");
-            let play = ui::labeled_icon(
-                "bar-play",
-                if playing { "stop" } else { "play" },
-                if playing { "Stop" } else { "Play" },
-                compact,
-                cx,
-            )
-            .tooltip(ui::tip(format!(
-                "{} · {}",
-                if playing { "Stop Play" } else { "Play" },
-                super::actions::shortcut_label("play")
-            )));
-            let play = if playing {
-                ui::active(play, cx)
-            } else {
-                play
+            let preview_open = self.preview_open();
+            let playing = self.play.is_some();
+            let project = self.session.project();
+            let browser_page = self.boundary_target(|project| {
+                project.page(project.home_page_id).ok().or_else(|| project.pages.first())
+            }).and_then(|(page, _)| project.page(page).ok())
+                .is_some_and(|page| page.output == desegnos_core::OutputType::Webpage);
+            let browser = preview_open || (!playing && browser_page);
+            let (icon, label, action) = match (browser, playing || preview_open) {
+                (true, true) => ("stop", "Close Preview", "preview"),
+                (true, false) => ("monitor", "Preview", "preview"),
+                (false, true) => ("stop", "Stop", "play"),
+                (false, false) => ("play", "Play", "play"),
             };
-            actions = actions
-                .child(play.on_click(cx.listener(|s, _, w, cx| s.toggle_play(w, cx))));
-        }
-        if !on_start && project_open && self.preview_available() {
-            let preview = ui::labeled_icon("bar-preview", "monitor", "Preview", compact, cx)
-                .tooltip(ui::tip(format!(
-                    "Preview export · {}",
-                    super::actions::shortcut_label("preview")
-                )));
-            let preview = if self.preview_open() {
-                ui::active(preview, cx)
-            } else {
-                preview
-            };
-            actions = actions
-                .child(preview.on_click(cx.listener(|s, _, w, cx| s.preview(w, cx))));
+            let present = ui::labeled_icon("bar-present", icon, label, compact, cx)
+                .tooltip(ui::tip(format!("{} · {}", label, super::actions::shortcut_label(action))));
+            let present = if playing || preview_open { ui::active(present, cx) } else { present };
+            actions = actions.child(present.on_click(cx.listener(move |s, _, w, cx| {
+                if browser { s.preview(w, cx); } else { s.toggle_play(w, cx); }
+            })));
         }
         if !on_start && project_open {
             let export = ui::labeled_icon("bar-export", "download", "Export", compact, cx)
@@ -627,6 +605,7 @@ impl AppView {
             ));
         }
         items.push(separator("ai-divider"));
+        items.push(menu_item("request-history", "Request history", MenuAction::RequestHistory, !can_edit));
         let mode = self.session.project().generation_mode;
         let mut style = menu_item("ai-style", "AI style", MenuAction::Home, !can_edit || working);
         style.action = None;
@@ -739,6 +718,10 @@ impl AppView {
             MenuAction::StyleGuide => self.show_panel("style", cx),
             MenuAction::ImportContext => self.show_panel("import", cx),
             MenuAction::ProjectBrief => self.show_panel("project", cx),
+            MenuAction::RequestHistory => {
+                self.clear_request_history_selection();
+                self.show_panel("generation", cx);
+            }
             MenuAction::CheckUpdates => {
                 self.invoke("check_for_updates", json!({}), cx);
                 self.show_panel("updates", cx);
@@ -1032,7 +1015,7 @@ impl AppView {
             }
             panel = panel.child(row);
         }
-        panel
+        self.occlude_canvas(panel)
     }
 
     fn menu_row(
@@ -1144,6 +1127,7 @@ pub(super) enum MenuAction {
     StyleGuide,
     ImportContext,
     ProjectBrief,
+    RequestHistory,
     CheckUpdates,
     Help,
 }

@@ -261,6 +261,53 @@ pub fn set_editor_layout(
     })
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ElementRequestDraft {
+    text: String,
+    size: Uuid,
+    offset: Option<[f64; 2]>,
+}
+
+type ElementRequestDrafts = BTreeMap<Uuid, ElementRequestDraft>;
+
+fn read_request_drafts(path: &Path) -> Result<ElementRequestDrafts, String> {
+    if !path.exists() {
+        return Ok(BTreeMap::new());
+    }
+    read_json(path, SMALL_RECORD_BYTES, "request drafts file")
+}
+
+pub fn get_element_request_drafts(
+    state: State<'_, Mutex<crate::workspace::Workspace>>,
+    project_id: Uuid,
+) -> Result<ElementRequestDrafts, crate::native_error::NativeFailure> {
+    crate::native_error::NativeErrorKind::Command.run(|| {
+        let path = state.locked().directory().join(format!("request-drafts-{project_id}.json"));
+        read_request_drafts(&path)
+    })
+}
+
+pub fn set_element_request_draft(
+    state: State<'_, Mutex<crate::workspace::Workspace>>,
+    project_id: Uuid,
+    element_id: Uuid,
+    value: ElementRequestDraft,
+) -> Result<(), crate::native_error::NativeFailure> {
+    crate::native_error::NativeErrorKind::Command.run(|| {
+        let directory = state.locked().directory().to_owned();
+        let path = directory.join(format!("request-drafts-{project_id}.json"));
+        let _lock = lock_for_update(&path.with_extension("lock"), "request drafts")?;
+        let mut drafts = read_request_drafts(&path)?;
+        if value.text.is_empty() && value.offset.is_none() {
+            drafts.remove(&element_id);
+        } else {
+            drafts.insert(element_id, value);
+        }
+        crate::native_files::write_json(&path, &drafts, SMALL_RECORD_BYTES, "request drafts file")
+    })
+}
+
 pub fn set_recent_commands(
     state: State<'_, Mutex<crate::workspace::Workspace>>,
     value: Vec<String>,

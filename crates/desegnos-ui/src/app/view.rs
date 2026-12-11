@@ -1,14 +1,9 @@
 use super::*;
 
+pub(super) const RULER: f32 = 20.;
+
 const MINIMAP_WIDTH: f64 = 180.;
 const MINIMAP_HEIGHT: f64 = 120.;
-#[cfg(target_os = "linux")]
-pub(super) fn minimap_clip(right: i32, bottom: i32) -> [i32; 4] {
-    // Keep the native map and its shadow above the canvas.
-    [right - 20 - MINIMAP_WIDTH as i32, bottom - 20 - MINIMAP_HEIGHT as i32,
-     MINIMAP_WIDTH as i32 + 16, MINIMAP_HEIGHT as i32 + 16]
-}
-
 const MINIMAP_PADDING: f64 = 8.;
 const MINIMAP_FIT_TOLERANCE: f64 = 1.;
 const MIN_ZOOM: f64 = 0.001;
@@ -943,7 +938,6 @@ impl AppView {
         canvas_height: f64,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
-        const RULER: f32 = 20.;
         let [cam_x, cam_y, zoom] = self.camera;
         let t = crate::theme::tokens(cx);
         let step = if zoom >= 2.0 {
@@ -957,68 +951,85 @@ impl AppView {
         };
         let guide_color = rgba(0x0ea5e9cc);
 
-        // Existing user guides on the canvas
+        let (origin_x, origin_y) = self
+            .canvas_project()
+            .pages
+            .first()
+            .map(|p| {
+                let s = p.base_size();
+                (s.x, s.y)
+            })
+            .unwrap_or((0., 0.));
+
         for guide in &self.user_guides {
             let id = guide.id;
             let horizontal = guide.horizontal;
-            if horizontal {
-                let screen_y = cam_y - TOP + guide.position * zoom;
-                if screen_y >= f64::from(RULER) && screen_y <= canvas_height {
-                    canvas = canvas.child(
-                        div()
-                            .id(SharedString::from(format!("guide-h-{id}")))
-                            .absolute()
-                            .left(px(RULER))
-                            .right_0()
-                            .top(px(screen_y as f32 - 3.))
-                            .h(px(7.))
-                            .flex()
-                            .items_center()
-                            .cursor_row_resize()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |s, e: &MouseDownEvent, _, cx| {
-                                    if e.click_count >= 2 {
-                                        s.user_guides.retain(|g| g.id != id);
-                                    } else {
-                                        s.guide_drag = Some((id, true));
-                                    }
-                                    cx.stop_propagation();
-                                    cx.notify();
-                                }),
-                            )
-                            .child(div().w_full().h(px(1.)).bg(guide_color)),
-                    );
-                }
+            let (camera, origin, extent) = if horizontal {
+                (cam_y - TOP, origin_y, canvas_height)
             } else {
-                let screen_x = cam_x - LEFT + guide.position * zoom;
-                if screen_x >= f64::from(RULER) && screen_x <= canvas_width {
-                    canvas = canvas.child(
-                        div()
-                            .id(SharedString::from(format!("guide-v-{id}")))
-                            .absolute()
-                            .top(px(RULER))
-                            .bottom_0()
-                            .left(px(screen_x as f32 - 3.))
-                            .w(px(7.))
-                            .flex()
-                            .justify_center()
-                            .cursor_col_resize()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |s, e: &MouseDownEvent, _, cx| {
-                                    if e.click_count >= 2 {
-                                        s.user_guides.retain(|g| g.id != id);
-                                    } else {
-                                        s.guide_drag = Some((id, false));
-                                    }
-                                    cx.stop_propagation();
-                                    cx.notify();
-                                }),
-                            )
-                            .child(div().h_full().w(px(1.)).bg(guide_color)),
-                    );
-                }
+                (cam_x - LEFT, origin_x, canvas_width)
+            };
+            let screen = camera + guide.position * zoom;
+            if screen < f64::from(RULER) || screen > extent {
+                continue;
+            }
+            let screen = screen as f32;
+            let hit = div()
+                .id(SharedString::from(format!("guide-{id}")))
+                .absolute()
+                .flex()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |s, e: &MouseDownEvent, _, cx| {
+                        s.grab_guide(id, horizontal, e.click_count);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
+                );
+            let line = div().bg(guide_color);
+            canvas = canvas.child(if horizontal {
+                hit.left(px(RULER))
+                    .right_0()
+                    .top(px(screen - 3.))
+                    .h(px(7.))
+                    .items_center()
+                    .cursor_row_resize()
+                    .child(line.w_full().h(px(1.)))
+            } else {
+                hit.top(px(RULER))
+                    .bottom_0()
+                    .left(px(screen - 3.))
+                    .w(px(7.))
+                    .justify_center()
+                    .cursor_col_resize()
+                    .child(line.h_full().w(px(1.)))
+            });
+            if self.guide_drag[usize::from(horizontal)] == Some(id) {
+                let coordinate = (guide.position - origin).round() as i64;
+                let label = div()
+                    .absolute()
+                    .px(px(4.))
+                    .h(px(16.))
+                    .flex()
+                    .items_center()
+                    .bg(t.surface)
+                    .text_color(t.text)
+                    .text_size(px(11.))
+                    .child(format!("{coordinate} px"));
+                canvas = canvas.child(if horizontal {
+                    label.right(px(8.)).top(px(if screen >= RULER + 16. {
+                        screen - 16.
+                    } else {
+                        screen + 1.
+                    }))
+                } else {
+                    let label = label.top(px(RULER + 8.));
+                    if screen + 100. < canvas_width as f32 {
+                        label.left(px(screen + 1.))
+                    } else {
+                        label.right(px(canvas_width as f32 - screen))
+                    }
+                });
             }
         }
 
@@ -1038,28 +1049,12 @@ impl AppView {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|s, e: &MouseDownEvent, _, cx| {
-                    let world = transform::camera_world(s.camera, e.position);
-                    let id = Uuid::new_v4();
-                    s.user_guides.push(super::UserGuide {
-                        id,
-                        horizontal: true,
-                        position: world.1.round(),
-                    });
-                    s.guide_drag = Some((id, true));
+                    s.start_guide(e.position, true);
                     cx.stop_propagation();
                     cx.notify();
                 }),
             )
             .on_scroll_wheel(|_, _, cx| cx.stop_propagation());
-        let (origin_x, origin_y) = self
-            .canvas_project()
-            .pages
-            .first()
-            .map(|p| {
-                let s = p.base_size();
-                (s.x, s.y)
-            })
-            .unwrap_or((0., 0.));
         let rel_x0 = (f64::from(RULER) - (cam_x - LEFT)) / zoom - origin_x;
         let rel_x1 = (canvas_width - (cam_x - LEFT)) / zoom - origin_x;
         let mut rx = (rel_x0 / step).floor() * step;
@@ -1106,14 +1101,7 @@ impl AppView {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|s, e: &MouseDownEvent, _, cx| {
-                    let world = transform::camera_world(s.camera, e.position);
-                    let id = Uuid::new_v4();
-                    s.user_guides.push(super::UserGuide {
-                        id,
-                        horizontal: false,
-                        position: world.0.round(),
-                    });
-                    s.guide_drag = Some((id, false));
+                    s.start_guide(e.position, false);
                     cx.stop_propagation();
                     cx.notify();
                 }),
@@ -1150,7 +1138,6 @@ impl AppView {
             vticks += 1;
         }
 
-        // Ruler corner box (click to clear guides if any)
         let has_guides = !self.user_guides.is_empty();
         let corner = div()
             .id("ruler-corner")
@@ -1166,20 +1153,34 @@ impl AppView {
             .flex()
             .items_center()
             .justify_center()
+            .cursor_crosshair()
+            .child(crate::icons::icon("plus", 12., t.muted))
+            .tooltip(crate::ui::tip(if has_guides {
+                "Drag to add both guides. Right-click to clear guides."
+            } else {
+                "Drag to add both guides."
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|s, e: &MouseDownEvent, _, cx| {
+                    s.start_guide(e.position, false);
+                    s.start_guide(e.position, true);
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
             .when(has_guides, |c| {
-                c.cursor_pointer()
-                    .tooltip(crate::ui::tip("Clear all guides"))
-                    .child(div().w(px(5.)).h(px(5.)).rounded_full().bg(guide_color))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|s, _, _, cx| {
-                            s.user_guides.clear();
-                            s.guide_drag = None;
-                            cx.stop_propagation();
-                            cx.notify();
-                        }),
-                    )
-            });
+                c.on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|s, _, _, cx| {
+                        s.user_guides.clear();
+                        s.guide_drag = [None; 2];
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
+                )
+            })
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation());
 
         canvas.child(top_ruler).child(left_ruler).child(corner)
     }

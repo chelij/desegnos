@@ -445,6 +445,7 @@ fn text_style(styles: &WebStyles, colours: &Colours) -> ElementTextStyle {
 fn element_style(styles: &WebStyles, text: bool, colours: &Colours) -> ElementStyle {
     let radius = styles.radius.clamp(0.0, MAX_RADIUS);
     ElementStyle {
+        artwork_transform: None,
         flip_x: false,
         flip_y: false,
         sizing: Default::default(),

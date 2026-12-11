@@ -30,6 +30,7 @@ desegnos-storage = { path = "../crates/desegnos-storage" }
 desegnos-ai = { path = "../crates/desegnos-ai" }
 serde.workspace = true
 serde_json.workspace = true
+diffy = "=0.5.2"
 uuid.workspace = true
 base64 = { version = "=0.23.1", default-features = false, features = ["std"] }
 tauri = { version = "2", features = [] }

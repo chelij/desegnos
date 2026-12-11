@@ -67,7 +67,7 @@
                         ctx.strokeRect(r.x + inset + .5, r.y + inset + .5,
                             Math.max(0, r.width - 2 * inset - 1), Math.max(0, r.height - 2 * inset - 1));
                     };
-                    stroke(state.boundary, "#0d99ff", 1);
+                    stroke(state.drop_target, "#0d99ff", 1);
                     stroke(state.hover, "#0d99ff8c");
                     stroke(state.selection, "#0d99ff");
                     if (state.selection) {
@@ -79,6 +79,15 @@
                             ctx.strokeStyle = "#0d99ff";
                             ctx.strokeRect(left + .5, top + .5, 7, 7);
                         }
+                    }
+                    if (state.artwork) {
+                        const [first, ...corners] = state.artwork;
+                        ctx.strokeStyle = "#0d99ff";
+                        ctx.beginPath();
+                        ctx.moveTo(...first);
+                        for (const point of corners) ctx.lineTo(...point);
+                        ctx.closePath();
+                        ctx.stroke();
                     }
                     if (state.marquee) {
                         const r = state.marquee;
@@ -93,6 +102,10 @@
                     };
                     for (const [axis, at] of state.guides) line(axis, at, "#0d99ff");
                     state.snap.forEach((at, axis) => { if (at !== null) line(axis, at, "#f04a88"); });
+                    if (state.scrim) {
+                        ctx.fillStyle = `rgba(0,0,0,${state.scrim / 255})`;
+                        ctx.fillRect(0, 0, w, h);
+                    }
 
                     const ruler = state.ruler;
                     if (ruler === 0) return;
@@ -128,8 +141,8 @@
             window.placeCanvas = (x, y, width, height, zoom) => {
                 view = [x, y, width, height, zoom];
                 Object.assign(frame.style, {
-                    left: x + "px", top: y + "px", width: width + "px", height: height + "px",
-                    transform: "scale(" + zoom + ")"
+                    width: width + "px", height: height + "px",
+                    transform: `translate(${x}px, ${y}px) scale(${zoom})`
                 });
                 repaint();
             };
@@ -137,8 +150,10 @@
             window.patchCanvas = (css, html, js, clearDraft, scriptChanged) =>
                 send({css, html, js, clearDraft, scriptChanged});
             window.overlayCanvas = next => {
+                if (next.draft.length || state?.draft.length || next.preview_css !== state?.preview_css) {
+                    send({draft: next.draft, previewCss: next.preview_css ?? null});
+                }
                 state = next;
-                send({draft: next.draft, previewCss: next.preview_css ?? null});
                 repaint();
             };
             window.pickCanvas = (request, x, y) => send({
@@ -248,8 +263,9 @@
             document.head.append(draftStyle);
         }
         if (!draftStyle) return;
-        draftStyle.textContent = draft.map(({id, dx, dy, width, height, order}) => {
+        draftStyle.textContent = draft.map(({id, dx, dy, width, height, order, matrix}) => {
             const selector = `[data-d="${id}"],[data-desegnos-id="${id}"]`;
+            if (matrix) return `${selector}{transform:matrix(${matrix.join(",")})!important;transform-origin:center!important;}`;
             if (order !== null) return `${selector}{order:${order}!important;}`;
             return `${selector}{translate:${dx}px ${dy}px!important;`
                 + (width === null ? "" : `width:${width}px!important;height:${height}px!important;`)

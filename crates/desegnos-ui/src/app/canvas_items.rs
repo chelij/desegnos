@@ -145,7 +145,7 @@ impl AppView {
             .hits
             .iter()
             .rev()
-            .find(|h| h.painted && super::canvas_edit::world_contains(h.rect, x, y))
+            .find(|h| h.painted && h.contains_world((x, y)))
             .cloned();
         let boundary = self.boundary_at(x, y);
         let reference = self

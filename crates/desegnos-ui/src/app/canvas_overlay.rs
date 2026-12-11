@@ -1,8 +1,6 @@
 use super::*;
 use serde::Serialize;
 
-pub(super) const RULER: i32 = 18;
-
 #[derive(Default)]
 pub(super) struct Guides {
     by_project: BTreeMap<Uuid, Vec<(usize, f64)>>,
@@ -69,6 +67,7 @@ pub(super) struct Draft {
     width: Option<f64>,
     height: Option<f64>,
     order: Option<usize>,
+    matrix: Option<[f64; 6]>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -84,12 +83,14 @@ pub(super) struct OverlayGrid {
 #[derive(Clone, PartialEq, Serialize)]
 pub(super) struct Overlay {
     pub(super) selection: Option<Rect>,
+    artwork: Option<[(f64, f64); 4]>,
     hover: Option<Rect>,
-    boundary: Option<Rect>,
+    drop_target: Option<Rect>,
     marquee: Option<Rect>,
     snap: [Option<f64>; 2],
     guides: Vec<(usize, f64)>,
     grid: Option<OverlayGrid>,
+    scrim: u8,
     ruler: i32,
     ruler_background: &'static str,
     ruler_ink: &'static str,
@@ -101,7 +102,7 @@ impl AppView {
     pub(super) fn web_overlay(
         &self,
         target: (Uuid, Uuid),
-        [left, top, _width, _height]: [i32; 4],
+        [left, top]: [f64; 2],
         artwork: Rect,
         scale: f64,
         cx: &Context<Self>,
@@ -109,9 +110,9 @@ impl AppView {
         let [x, y, zoom] = self.camera;
         let coordinate = |axis, at| {
             let local = if axis == 0 {
-                x - f64::from(left) + at * zoom
+                x - left + at * zoom
             } else {
-                y - f64::from(top) + at * zoom
+                y - top + at * zoom
             };
             local * scale
         };
@@ -133,14 +134,19 @@ impl AppView {
         let drag = self.drag.as_ref();
         let moving = drag
             .filter(|d| !d.pan && !d.marquee && d.item.is_none() && d.dx.abs() + d.dy.abs() > 2.);
-        let draft = moving.map_or_else(Vec::new, |drag| self.web_draft(target, drag));
-        let selection = transform::bounds_rects(
-            self.selection()
-                .iter()
-                .filter(|hit| belongs(hit) && hit.editable)
-                .map(|hit| hit.rect),
-        )
-        .map(local);
+        let (draft, selection, artwork_outline) = if self.tool == "transform" {
+            let draft = self.artwork_web_draft(target).into_iter().map(|(id, matrix)| Draft {
+                id, dx:0., dy:0., width:None, height:None, order:None, matrix:Some(matrix),
+            }).collect();
+            let artwork = self.artwork_outline(target)
+                .map(|corners| corners.map(|(x, y)| (coordinate(0, x), coordinate(1, y))));
+            (draft, None, artwork)
+        } else {
+            let draft = moving.map_or_else(Vec::new, |drag| self.web_draft(target, drag));
+            let selection = transform::bounds_rects(self.selection().iter()
+                .filter(|hit| belongs(hit) && hit.editable).map(|hit| hit.rect)).map(local);
+            (draft, selection, None)
+        };
         let snap = moving.map_or([None, None], |d| {
             let guides = self.drag_guides(d);
             [
@@ -149,17 +155,17 @@ impl AppView {
             ]
         });
         let marquee = drag.filter(|d| d.marquee || d.zoom).map(|d| Rect {
-            x: (f64::from(d.start.x) - f64::from(left) + d.dx.min(0.)) * scale,
-            y: (f64::from(d.start.y) - f64::from(top) + d.dy.min(0.)) * scale,
+            x: (f64::from(d.start.x) - left + d.dx.min(0.)) * scale,
+            y: (f64::from(d.start.y) - top + d.dy.min(0.)) * scale,
             width: d.dx.abs() * scale,
             height: d.dy.abs() * scale,
         });
         let dark = gpui_component::Theme::global(cx).mode == gpui_component::ThemeMode::Dark;
-        let owner = moving
+        // GPUI draws the selected boundary outside the embedded artwork.
+        let drop_target = moving
             .filter(|drag| drag.resize.is_none())
             .and_then(|drag| self.drag_target(drag))
-            .map(|(page, size)| (page, size.id))
-            .or(self.boundary);
+            .map(|(page, size)| (page, size.id));
         let grid_settings = &self.session.project().grid_settings;
         let grid = if self.session.project().show_grid {
             let (gx, gy, ox, oy) = self.grid_axes(Some(target.1));
@@ -195,10 +201,11 @@ impl AppView {
         }
         Overlay {
             selection,
-            hover: if drag.is_some() { None } else { hover },
-            boundary: (owner == Some(target)).then_some(Rect {
-                x: (artwork.x - f64::from(left)) * scale,
-                y: (artwork.y - f64::from(top)) * scale,
+            artwork: artwork_outline,
+            hover: if drag.is_some() || self.tool == "transform" { None } else { hover },
+            drop_target: (drop_target == Some(target)).then_some(Rect {
+                x: (artwork.x - left) * scale,
+                y: (artwork.y - top) * scale,
                 width: artwork.width * scale,
                 height: artwork.height * scale,
             }),
@@ -206,6 +213,7 @@ impl AppView {
             snap,
             guides,
             grid,
+            scrim: self.canvas_scrim(),
             ruler: 0,
             ruler_background: if dark { "#272727" } else { "#f1f1f1" },
             ruler_ink: if dark { "#ddd" } else { "#444" },
@@ -252,6 +260,7 @@ impl AppView {
                             width: drag.resize.map(|_| rect.width),
                             height: drag.resize.map(|_| rect.height),
                             order: None,
+                            matrix: None,
                         })
                     })
                     .collect()
@@ -285,6 +294,7 @@ impl AppView {
                         width: None,
                         height: None,
                         order: Some(index),
+                        matrix: None,
                     })
                     .collect()
             }

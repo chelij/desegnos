@@ -559,7 +559,8 @@ pub struct GenerationService {
 pub struct GenerationJobSummary {
     job_id: Uuid,
     created_at: Option<String>,
-    status: JobStatus,
+    status: String,
+    source: crate::request_log::RequestSource,
     usage: Option<TokenUsage>,
     summary: String,
     first_request: String,
@@ -1878,16 +1879,171 @@ pub fn get_generation(
 }
 
 pub fn list_generations(
+    app: AppHandle,
     workspace: WorkspaceState<'_>,
     state: GenerationState<'_>,
+    inline: State<'_, Mutex<crate::inline_edit::InlineEditState>>,
     project_id: Uuid,
 ) -> Result<GenerationHistory, crate::native_error::NativeFailure> {
     crate::native_error::NativeErrorKind::Command.run(|| -> NativeResult<GenerationHistory> {
         if workspace.locked().project()?.id != project_id {
             return Err("The active project changed.".into());
         }
-        state.locked().store.past_jobs(project_id)
+        let mut history = state.locked().store.past_jobs(project_id)?;
+        let data = app.state::<crate::data_location::DataDirectory>();
+        let live = inline.locked().history_record(project_id);
+        let active = live.as_ref().map(|entry| entry.request_id);
+        let mut push = |mut record: crate::request_log::RequestDetail| {
+            record.reconcile(active);
+            let first_request = record.history.iter().rev().find(|turn| turn.role == "user")
+                .map_or_else(String::new, |turn| turn.text.chars().take(160).collect());
+            history.jobs.push(GenerationJobSummary {
+                job_id: record.request_id,
+                created_at: record.created_at,
+                status: record.status,
+                source: record.source,
+                usage: None,
+                first_request,
+                summary: record.error.or(record.summary).unwrap_or_default().chars().take(300).collect(),
+            });
+        };
+        let missing = crate::request_log::for_each(data.path(), project_id, |record| {
+            if Some(record.request_id) != active { push(record); }
+        })?;
+        if let Some(record) = live { push(record); }
+        history.skipped += missing;
+        history.jobs.sort_unstable_by_key(|entry| {
+            let time = entry.created_at.as_deref()
+                .and_then(|date| time::OffsetDateTime::parse(date, &time::format_description::well_known::Rfc3339).ok());
+            std::cmp::Reverse((time, entry.job_id))
+        });
+        Ok(history)
     })
+}
+
+type InlineHistoryState<'a> = State<'a, Mutex<crate::inline_edit::InlineEditState>>;
+
+pub fn get_request_history_entry(
+    app: AppHandle,
+    workspace: WorkspaceState<'_>,
+    state: GenerationState<'_>,
+    inline: InlineHistoryState<'_>,
+    project_id: Uuid,
+    request_id: Uuid,
+    source: crate::request_log::RequestSource,
+) -> Result<crate::request_log::RequestDetail, crate::native_error::NativeFailure> {
+    use crate::{inline_edit::InlineTurn, request_log::{RequestDetail, RequestSource}};
+    crate::native_error::NativeErrorKind::Command.run(|| -> NativeResult<RequestDetail> {
+        if workspace.locked().project()?.id != project_id {
+            return Err("The active project changed.".into());
+        }
+        match source {
+            RequestSource::Inline => {
+                if let Some(record) = inline.locked().history_record(project_id).filter(|r| r.request_id == request_id) {
+                    return Ok(record);
+                }
+                let data = app.state::<crate::data_location::DataDirectory>();
+                let mut record = crate::request_log::get(data.path(), project_id, request_id)?;
+                record.reconcile(None);
+                Ok(record)
+            }
+            RequestSource::Generation => {
+                let view = state.locked().store.saved_job(project_id, request_id)?
+                    .ok_or("This saved generation record is no longer available.")?;
+                let requirements = view.request_requirements();
+                let frozen = crate::request_log::frozen_requests(&requirements.markdown);
+                let mut history: Vec<_> = if frozen.is_empty() {
+                    requirements.layer_requests.iter().map(|r| r.request.clone()).collect::<Vec<_>>()
+                } else {
+                    frozen.iter().map(|r| r.text.clone()).collect::<Vec<_>>()
+                }.into_iter().filter(|text: &String| !text.trim().is_empty())
+                    .map(|text| InlineTurn { role: "user".into(), text }).collect();
+                if history.is_empty() {
+                    let prompt = requirements.first_request_text();
+                    if !prompt.trim().is_empty() {
+                        history.push(InlineTurn { role: "user".into(), text: prompt });
+                    }
+                }
+                let summary = view.candidate.as_ref().map(|candidate| candidate.summary.clone());
+                if let Some(text) = &summary {
+                    history.push(InlineTurn { role: "assistant".into(), text: text.clone() });
+                }
+                let (page_id, size_id) = frozen.iter().flat_map(|r| r.targets.iter())
+                    .find_map(|target| target.page_id.map(|id| (id, target.size_id)))
+                    .or_else(|| frozen.iter().filter_map(|r| r.area.as_ref())
+                        .find_map(|area| area.page.map(|id| (id, area.size))))
+                    .or_else(|| view.areas.first().map(|target| (target.page_id, None)))
+                    .or_else(|| requirements.layer_requests.first().map(|target| (target.page_id, None)))
+                    .map_or((None, None), |(page, size)| (Some(page), size));
+                let mut element_ids: Vec<_> = frozen.iter().flat_map(|r| r.targets.iter())
+                    .filter_map(|target| target.element_id)
+                    .chain(view.areas.iter().map(|t| t.element_id))
+                    .chain(requirements.layer_requests.iter().map(|t| t.element_id)).collect();
+                element_ids.sort_unstable();
+                element_ids.dedup();
+                let error = matches!(view.status, JobStatus::Failed | JobStatus::Unknown | JobStatus::Blocked)
+                    .then_some(view.message);
+                Ok(RequestDetail {
+                    project_id, request_id, source,
+                    created_at: view.created_at,
+                    status: history_status(view.status),
+                    summary, error, page_id, size_id, element_ids, history,
+                })
+            }
+        }
+    })
+}
+
+pub async fn reply_to_request_history_entry(
+    app: AppHandle,
+    workspace: WorkspaceState<'_>,
+    state: GenerationState<'_>,
+    inline: InlineHistoryState<'_>,
+    settings: State<'_, Mutex<crate::ai_settings::AiSettingsStore>>,
+    project_id: Uuid,
+    request_id: Uuid,
+    source: crate::request_log::RequestSource,
+    prompt: String,
+) -> Result<crate::inline_edit::InlineEditView, crate::native_error::NativeFailure> {
+    use crate::{inline_edit::InlineTurn, native_error::NativeErrorKind};
+    let mut record = get_request_history_entry(
+        app.clone(), workspace.clone(), state, inline.clone(), project_id, request_id, source,
+    )?;
+    NativeErrorKind::Command.run(|| -> NativeResult<()> {
+        let ws = workspace.locked();
+        let project = ws.project()?;
+        if matches!(record.status.as_str(), "working" | "prepared" | "generating" | "applying")
+            || !record.history.iter().any(|turn| turn.role == "user") {
+            return Err("This request is still running or has no saved prompt to reply to.".into());
+        }
+        if project.id != project_id {
+            return Err("The active project changed.".into());
+        }
+        let page = record.page_id.map(|id| {
+            project.page(id).map_err(|_| "The original page was deleted. Start a new request on a current page.")
+        }).transpose()?;
+        if page.is_none() && matches!(record.source, crate::request_log::RequestSource::Generation) {
+            return Err("This older request has no saved page target. Start a new request on the current canvas.".into());
+        }
+        if record.element_ids.iter().any(|id| project.element(*id).is_none())
+            || record.size_id.is_some_and(|id| page.and_then(|page| page.size(id)).is_none())
+        {
+            return Err("The original target was deleted. Start a new request on the current canvas.".into());
+        }
+        Ok(())
+    })?;
+    if let Some(error) = record.error {
+        record.history.push(InlineTurn { role: "assistant".into(), text: error });
+    }
+    crate::inline_edit::start_inline_edit(
+        app, workspace, settings, inline, project_id, record.page_id, record.size_id,
+        Some(record.element_ids), prompt, Some(record.history),
+    ).await
+}
+
+fn history_status(status: JobStatus) -> String {
+    serde_json::to_value(status).ok().and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_else(|| "unknown".into())
 }
 
 pub fn get_past_generation(

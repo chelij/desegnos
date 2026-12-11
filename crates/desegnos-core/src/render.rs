@@ -30,6 +30,12 @@ pub(crate) struct Picture {
     pub uri: std::sync::Arc<str>,
 }
 
+impl Picture {
+    fn fits_inside(&self) -> bool {
+        self.uri.starts_with("data:image/svg+xml;base64,")
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Clip {
     pub rect: Rect,
@@ -38,6 +44,7 @@ pub(crate) struct Clip {
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct LayerTransform {
+    pub extra: Option<crate::LayerAffine>,
     pub sx: f64,
     pub sy: f64,
     pub degrees: f64,
@@ -153,7 +160,7 @@ fn canvas(
 ) -> CanvasSnapshot {
     let scene = build_scene_elements(project, page, width, height, elements, true);
     CanvasSnapshot {
-        svg: scene_svg(&scene),
+        svg: scene_svg_with_appearance(&scene, page.appearance),
         bounds: scene.bounds,
     }
 }
@@ -433,6 +440,7 @@ fn paint_element(
     }
     let degrees = element.rotation % 360.0;
     let transform = crate::element_style::transformed(element).then_some(LayerTransform {
+        extra: element.style.artwork_transform,
         sx: if element.style.flip_x { -1.0 } else { 1.0 },
         sy: if element.style.flip_y { -1.0 } else { 1.0 },
         degrees,
@@ -516,6 +524,7 @@ fn paint_embedded_page(
     out.push(Item::Group(Group {
         clip: None,
         transform: Some(LayerTransform {
+            extra: None,
             sx: scale,
             sy: scale,
             degrees: 0.0,
@@ -1023,11 +1032,19 @@ struct SvgIds {
 }
 
 fn scene_svg(scene: &Scene) -> String {
+    scene_svg_with_appearance(scene, None)
+}
+
+fn scene_svg_with_appearance(scene: &Scene, appearance: Option<crate::Appearance>) -> String {
     let mut clips = Vec::new();
     let mut blurs = Vec::new();
     let mut color_filters = Vec::new();
     collect_defs(&scene.items, &mut clips, &mut blurs, &mut color_filters);
-    let mut svg = String::new();
+    let mut svg = match appearance {
+        Some(crate::Appearance::Dark) => "<!--desegnos-appearance:dark-->".to_owned(),
+        Some(crate::Appearance::Light) => "<!--desegnos-appearance:light-->".to_owned(),
+        None => String::new(),
+    };
     svg.push_str(&format!(
         "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{:.0}\" height=\"{:.0}\" viewBox=\"0 0 {:.0} {:.0}\">",
         scene.width, scene.height, scene.width, scene.height
@@ -1177,8 +1194,9 @@ fn write_items(svg: &mut String, scene: &Scene, items: &[Item], ids: &mut SvgIds
                 svg.push_str(&format!("<path d=\"{data}\"{attributes}/>"));
             }
             Item::Picture(picture) => {
+                let fit = if picture.fits_inside() { "meet" } else { "slice" };
                 svg.push_str(&format!(
-                    "<image x=\"{:.3}\" y=\"{:.3}\" width=\"{:.3}\" height=\"{:.3}\" preserveAspectRatio=\"xMidYMid slice\" href=\"{}\"/>",
+                    "<image x=\"{:.3}\" y=\"{:.3}\" width=\"{:.3}\" height=\"{:.3}\" preserveAspectRatio=\"xMidYMid {fit}\" href=\"{}\"/>",
                     picture.x,
                     picture.y,
                     picture.width,
@@ -1200,28 +1218,38 @@ fn write_items(svg: &mut String, scene: &Scene, items: &[Item], ids: &mut SvgIds
                     attributes.push_str(&format!(" opacity=\"{:.3}\"", group.alpha));
                 }
                 if let Some(transform) = group.transform {
-                    let reflection = if transform.sx == 1.0 && transform.sy == 1.0 {
-                        String::new()
+                    if let Some(extra) = transform.extra {
+                        use crate::LayerAffine as Affine;
+                        let [a, b, c, d, e, f] = Affine::translate(transform.tx, transform.ty)
+                            .compose(Affine::rotate(transform.degrees).compose(Affine::scale(transform.sx, transform.sy))
+                                .compose(extra).about((transform.cx, transform.cy))).0;
+                        attributes.push_str(&format!(
+                            " transform=\"matrix({a:.8} {b:.8} {c:.8} {d:.8} {e:.5} {f:.5})\""
+                        ));
                     } else {
-                        format!(
-                            " translate({:.3} {:.3}) scale({} {}) translate({:.3} {:.3})",
-                            transform.cx,
-                            transform.cy,
-                            transform.sx,
-                            transform.sy,
-                            -transform.cx,
-                            -transform.cy
-                        )
-                    };
-                    let shift = if transform.tx == 0.0 && transform.ty == 0.0 {
-                        String::new()
-                    } else {
-                        format!("translate({:.3} {:.3}) ", transform.tx, transform.ty)
-                    };
-                    attributes.push_str(&format!(
-                        " transform=\"{shift}rotate({:.4} {:.3} {:.3}){}\"",
-                        transform.degrees, transform.cx, transform.cy, reflection
-                    ));
+                        let reflection = if transform.sx == 1.0 && transform.sy == 1.0 {
+                            String::new()
+                        } else {
+                            format!(
+                                " translate({:.3} {:.3}) scale({} {}) translate({:.3} {:.3})",
+                                transform.cx,
+                                transform.cy,
+                                transform.sx,
+                                transform.sy,
+                                -transform.cx,
+                                -transform.cy
+                            )
+                        };
+                        let shift = if transform.tx == 0.0 && transform.ty == 0.0 {
+                            String::new()
+                        } else {
+                            format!("translate({:.3} {:.3}) ", transform.tx, transform.ty)
+                        };
+                        attributes.push_str(&format!(
+                            " transform=\"{shift}rotate({:.4} {:.3} {:.3}){}\"",
+                            transform.degrees, transform.cx, transform.cy, reflection
+                        ));
+                    }
                 }
                 if group.clip.is_some() {
                     attributes.push_str(&format!(" clip-path=\"url(#clip{})\"", ids.clip));
@@ -1269,6 +1297,62 @@ mod tests {
         let pdf = slide_pdf(&project, &[rendered]).unwrap();
         let pdf = String::from_utf8_lossy(&pdf);
         assert!(pdf.contains("0.071 0.204 0.337 rg 0 0 12.000 12.000 re f"));
+    }
+
+    #[test]
+    fn svg_picture_keeps_its_edges_in_a_mismatched_frame() {
+        let mut project = Project::new(
+            "Picture fit".into(),
+            crate::model::Viewport {
+                width: 150,
+                height: 160,
+            },
+            crate::model::Appearance::Light,
+        )
+        .unwrap();
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="20">
+            <rect width="100" height="20" fill="#0000ff"/>
+            <rect width="10" height="20" fill="#ff0000"/>
+            <rect x="90" width="10" height="20" fill="#00ff00"/>
+        </svg>"##;
+        let mut png = std::io::Cursor::new(Vec::new());
+        let raster = image::RgbImage::from_fn(100, 20, |x, _| {
+            image::Rgb(if x < 10 {
+                [255, 0, 0]
+            } else if x >= 90 {
+                [0, 255, 0]
+            } else {
+                [0, 0, 255]
+            })
+        });
+        raster.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        for (mime, bytes, y) in [
+            ("image/svg+xml", svg.as_slice(), 10.0),
+            ("image/png", png.get_ref().as_slice(), 85.0),
+        ] {
+            let uri = crate::limits::image_data_uri(mime, bytes);
+            let (id, uri) = Project::prepare_picture(&uri, 100).unwrap();
+            project.pictures.insert(id, uri.into());
+            let mut image = crate::element_edit::empty_element(
+                ElementKind::Image,
+                rect(10.0, y, 100.0, 60.0),
+            );
+            image.image = Some(id);
+            project.pages[0].elements.push(image);
+        }
+        let page = &project.pages[0];
+        let png = boundary_png(&project, page, page.base_size_id()).unwrap();
+        let pixels = image::load_from_memory(&png).unwrap().to_rgb8();
+        assert_eq!(pixels.get_pixel(15, 40).0, [255, 0, 0]);
+        assert_eq!(pixels.get_pixel(105, 40).0, [0, 255, 0]);
+        assert_eq!(pixels.get_pixel(15, 20).0, [255, 255, 255]);
+        assert_eq!(pixels.get_pixel(15, 95).0, [0, 0, 255]);
+
+        let render = RenderPage::new(&project, page, page.base_size_id()).unwrap();
+        let pdf = slide_pdf(&project, &[render]).unwrap();
+        let pdf = String::from_utf8_lossy(&pdf);
+        assert!(pdf.contains("75.000 0 0 15.000 7.500 82.500 cm\n/Im0 Do"));
+        assert!(pdf.contains("225.000 0 0 45.000 -67.500 11.250 cm\n/Im1 Do"));
     }
 
     #[test]
@@ -1481,6 +1565,7 @@ mod tests {
         let child = boxed(&mut turned, rect(10.0, 10.0, 20.0, 20.0));
         turned.items.push(group(
             Some(LayerTransform {
+                extra: None,
                 sx: 1.0,
                 sy: 1.0,
                 degrees: 45.0,
@@ -1506,6 +1591,7 @@ mod tests {
         let child = boxed(&mut reflected, rect(10.0, 10.0, 20.0, 20.0));
         reflected.items.push(group(
             Some(LayerTransform {
+                extra: None,
                 sx: -1.0,
                 sy: 1.0,
                 degrees: 0.0,
@@ -1525,6 +1611,23 @@ mod tests {
         assert_eq!(
             rasterize(&svg, reflected.width, reflected.height).unwrap(),
             rasterize(&scene_svg(&expected), expected.width, expected.height).unwrap()
+        );
+    }
+
+    #[test]
+    fn artwork_scale_and_offset_are_identical_to_explicit_svg_geometry() {
+        let mut actual = scene();
+        let item = boxed(&mut actual, rect(10., 20., 20., 10.));
+        actual.items.push(group(Some(LayerTransform {
+            extra: Some(crate::LayerAffine([2., 0., 0., 1., 7., 4.])),
+            sx: 1., sy: 1., degrees: 0., cx: 10., cy: 20., tx: 0., ty: 0.,
+        }), 1., vec![item]));
+        let mut expected = scene();
+        let item = boxed(&mut expected, rect(17., 24., 40., 10.));
+        expected.items.push(item);
+        assert_eq!(
+            rasterize(&scene_svg(&actual), actual.width, actual.height).unwrap(),
+            rasterize(&scene_svg(&expected), expected.width, expected.height).unwrap(),
         );
     }
 
@@ -1576,6 +1679,7 @@ mod tests {
                 radius: 8.0,
             }),
             transform: Some(LayerTransform {
+                extra: None,
                 sx: 1.0,
                 sy: 1.0,
                 degrees: 30.0,

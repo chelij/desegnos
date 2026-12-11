@@ -1,0 +1,36 @@
+name: Checks
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  repo-policy:
+    name: Architecture and behavior
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: Swatinem/rust-cache@v2
+      - run: rustup toolchain install
+      - run: python3 -B tests/repo-policy.test.py
+      - run: node scripts/prepare-gpui.mjs
+      - name: Check all-platform dependency boundaries and editor build settings
+        run: cargo metadata --locked --all-features --format-version=1 | python3 scripts/check-repo-policy.py metadata
+      - name: Require exact-byte storage, recovery, and editor transition regressions
+        run: |
+          cargo test --locked --color never -p desegnos-core -p desegnos-storage \
+            | tee "$RUNNER_TEMP/desegnos-test-results.txt"
+          python3 scripts/check-repo-policy.py test-results < "$RUNNER_TEMP/desegnos-test-results.txt"

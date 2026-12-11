@@ -36,6 +36,7 @@ mod requirements;
 mod schema_conformance;
 mod session;
 mod svg_validation;
+pub use svg_validation::svg_for_scheme;
 mod text_layout;
 mod validation;
 mod web_codegen;
@@ -44,12 +45,13 @@ mod website_import;
 
 pub use attachments::{AttachmentKind, RequestAttachment};
 pub use code_index::{
-    CodeLayoutMode, IndexedCodeElement, PageCodeIndex, default_element_css, default_layout_mode,
-    index_page_code, infer_layout_mode, insert_code_element, layout_mode_switch_patch,
+    CodeLayoutMode, IndexedCodeElement, PageCodeIndex, code_button_replacement, default_element_css,
+    default_layout_mode, index_page_code, infer_layout_mode, insert_code_element,
+    layout_mode_switch_patch,
 };
 pub use commands::{CanvasInsertion, Command};
 pub use page_code::{
-    PageCode, animation_declaration, animation_declaration_full, animation_preview_css,
+    PageCode, check_layer_css, animation_declaration, animation_declaration_full, animation_preview_css,
     ensure_animation_keyframes, generate_page_code, migrate_project_to_code, patch_hover_effect,
     patch_managed_css, read_animation_preset, read_animation_spec, read_hover_effect,
     read_managed_css,
@@ -147,3 +149,6 @@ pub use picture_scaling::{scaled_to_width, thumbnail_bytes, thumbnail_data_uri};
 pub use validation::{digest, stable_uuid};
 
 pub use render::{canvas_snapshot, canvas_snapshot_for_elements, canvas_snapshot_for_elements_borrowed, reference_canvas_snapshot, CanvasSnapshot};
+
+mod layer_affine;
+pub use layer_affine::LayerAffine;

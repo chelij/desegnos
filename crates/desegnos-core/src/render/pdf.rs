@@ -226,7 +226,13 @@ impl Page<'_> {
         };
         let (intrinsic_width, intrinsic_height) =
             dimensions.unwrap_or((picture.width, picture.height));
-        let scale = (picture.width / intrinsic_width).max(picture.height / intrinsic_height);
+        let scale_x = picture.width / intrinsic_width;
+        let scale_y = picture.height / intrinsic_height;
+        let scale = if picture.fits_inside() {
+            scale_x.min(scale_y)
+        } else {
+            scale_x.max(scale_y)
+        };
         let width = intrinsic_width * scale;
         let height = intrinsic_height * scale;
         let x = picture.x - (width - picture.width) / 2.0;
@@ -460,15 +466,15 @@ fn set_stroke(stream: &mut String, colour: Rgba) {
 }
 
 fn write_transform(stream: &mut String, scene: &Scene, transform: &LayerTransform) {
-    let (sin, cos) = transform.degrees.to_radians().sin_cos();
+    use crate::LayerAffine as Affine;
+    let [a, b, c, d, x, y] = Affine::rotate(transform.degrees)
+        .compose(Affine::scale(transform.sx, transform.sy))
+        .compose(transform.extra.unwrap_or(Affine::IDENTITY)).0;
+    let (b, c) = (-b, -c);
     let cx = transform.cx * SCALE;
     let cy = pdf_y(scene, transform.cy);
-    let a = cos * transform.sx;
-    let b = -sin * transform.sx;
-    let c = sin * transform.sy;
-    let d = cos * transform.sy;
-    let e = cx - a * cx - c * cy + transform.tx * SCALE;
-    let f = cy - b * cx - d * cy - transform.ty * SCALE;
+    let e = cx - a * cx - c * cy + (x + transform.tx) * SCALE;
+    let f = cy - b * cx - d * cy - (y + transform.ty) * SCALE;
     writeln!(stream, "{a:.6} {b:.6} {c:.6} {d:.6} {e:.6} {f:.6} cm")
         .expect("writing to an in-memory buffer");
 }
@@ -870,6 +876,7 @@ mod tests {
             &mut stream,
             &page,
             &LayerTransform {
+                extra: None,
                 sx: -1.0,
                 sy: 1.0,
                 degrees: 0.0,
@@ -885,6 +892,21 @@ mod tests {
             .map(|value| value.parse().unwrap())
             .collect();
         assert_eq!(matrix, vec![-1.0, 0.0, 0.0, 1.0, 200.0 * SCALE, 0.0]);
+    }
+
+    #[test]
+    fn artwork_shear_and_offset_preserve_svg_coordinates_in_pdf() {
+        let page = scene(vec![]);
+        let mut stream = String::new();
+        write_transform(&mut stream, &page, &LayerTransform {
+            extra: Some(crate::LayerAffine([1., 0., 0.5, 1., 7., 4.])),
+            sx: 1., sy: 1., degrees: 0., cx: 10., cy: 20., tx: 0., ty: 0.,
+        });
+        let [a, b, c, d, e, f]: [f64; 6] = stream.split_whitespace().take(6)
+            .map(|s| s.parse().unwrap()).collect::<Vec<_>>().try_into().unwrap();
+        let (x,y) = (10. * SCALE, pdf_y(&page, 30.));
+        assert!((a*x+c*y+e - 22.*SCALE).abs() < 1e-6);
+        assert!((b*x+d*y+f - pdf_y(&page, 34.)).abs() < 1e-6);
     }
 
     #[test]
@@ -904,6 +926,7 @@ mod tests {
             Item::Group(Group {
                 clip: None,
                 transform: Some(LayerTransform {
+                    extra: None,
                     sx: 1.0,
                     sy: 1.0,
                     degrees: 30.0,

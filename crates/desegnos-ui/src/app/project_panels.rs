@@ -36,6 +36,28 @@ fn edited_ago(created_at: i64, now: i64) -> String {
         .unwrap_or_else(|| "just now".into())
 }
 
+fn compact_version_label(label: &str) -> String {
+    let label = label.trim();
+    if label.split_once(", ").is_some() {
+        return "Multiple edits".into();
+    }
+    match label {
+        "" => "Saved",
+        "Created the project" => "Created",
+        "Renamed the project" => "Renamed",
+        "Changed the grid" => "Grid",
+        "Edited page code" => "Code edit",
+        "AI inline edit" | "AI edit" => "Request",
+        "Transformed items" => "Transform",
+        "Undid a change" => "Undo",
+        "Redid a change" => "Redo",
+        "Imported a website" => "Website import",
+        "Exported the project" => "Exported",
+        _ => return label.split_whitespace().take(2).collect::<Vec<_>>().join(" "),
+    }
+    .into()
+}
+
 fn export_summary(id: &'static str, title: &'static str, open: bool, cx: &App) -> Stateful<Div> {
     let t = crate::theme::tokens(cx);
     div()
@@ -452,11 +474,12 @@ impl AppView {
                 .w_full();
             for version in versions {
                 let head = version["head"] == true;
-                let label = version["label"]
+                let full_label = version["label"]
                     .as_str()
-                    .filter(|label| !label.is_empty())
-                    .unwrap_or("Saved")
-                    .to_owned();
+                    .filter(|label| !label.trim().is_empty())
+                    .unwrap_or("Saved");
+                let label = compact_version_label(full_label);
+                let details = (label != full_label).then(|| SharedString::from(full_label.to_owned()));
                 let time = format!(
                     "{}{}",
                     edited_ago(version["createdAt"].as_i64().unwrap_or_default(), now),
@@ -485,6 +508,20 @@ impl AppView {
                                     .text_size(px(crate::theme::TEXT_SM))
                                     .font_weight(crate::theme::WEIGHT_MEDIUM)
                                     .text_color(t.text)
+                                    .truncate()
+                                    .id(SharedString::from(format!("history-label-{}", version["id"])))
+                                    .when_some(details, |caption, details| {
+                                        caption.tooltip(move |window, cx| {
+                                            let details = details.clone();
+                                            gpui_component::tooltip::Tooltip::element(move |_, _| {
+                                                div()
+                                                    .max_w(px(160.))
+                                                    .whitespace_normal()
+                                                    .child(details.clone())
+                                            })
+                                            .build(window, cx)
+                                        })
+                                    })
                                     .child(label),
                             )
                             .child(
@@ -1736,17 +1773,14 @@ impl AppView {
                     }
                     overview = overview.child(section);
                 }
-                if project.latest_generation.is_some() {
-                    overview = overview.child(
-                        crate::ui::button(
-                            "review-latest-generation",
-                            "Latest generation",
-                            cx,
-                        )
+                overview = overview.child(
+                    crate::ui::button("review-latest-generation", "Request history", cx)
                         .child(crate::icons::icon("chevron-right", 14., muted))
-                        .on_click(cx.listener(|s, _, _, cx| s.show_panel("generation", cx))),
-                    );
-                }
+                        .on_click(cx.listener(|s, _, _, cx| {
+                            s.clear_request_history_selection();
+                            s.show_panel("generation", cx);
+                        })),
+                );
                 if project.latest_generation.is_none()
                     && project.imported_identity.is_none()
                     && project.brief.purpose.trim().is_empty()
@@ -2258,9 +2292,29 @@ fn needs_ai_settings(kind: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{decode_scope, encode_scope, is_folder_path};
+    use super::{compact_version_label, decode_scope, encode_scope, is_folder_path};
     use desegnos_core::Scope;
     use uuid::Uuid;
+
+    #[test]
+    fn version_history_captions_compact_combined_and_legacy_labels() {
+        let cases = [
+            (
+                "Transformed items, Undid a change, Changed elements, Moved elements",
+                "Multiple edits",
+            ),
+            ("AI inline edit", "Request"),
+            ("AI edit", "Request"),
+            ("   Undid a change   ", "Undo"),
+            ("Unsaved changes", "Unsaved changes"),
+            ("Client review with longer title", "Client review"),
+            ("Révision　finale très longue", "Révision finale"),
+            (" ", "Saved"),
+        ];
+        for (stored, visible) in cases {
+            assert_eq!(compact_version_label(stored), visible);
+        }
+    }
 
     #[test]
     fn folder_paths_must_be_absolute() {

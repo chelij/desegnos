@@ -105,6 +105,7 @@ impl AppView {
             style.references = Default::default();
         }
         for hit in self.selection() {
+            style.artwork_transform = hit.element.style.artwork_transform;
             self.execute(
                 Command::UpdateElements {
                     page_id: hit.page,
@@ -459,7 +460,7 @@ mod tests {
                     let rect = Rect { x: origin + node.rect.x, ..node.rect };
                     out.push(Hit {
                         page, size, element: ElementHandle::shared(forest.clone(), path, node.id),
-                        rect, parent, index, painted: node.visible, editable: !node.locked,
+                        rect, parent, index, painted: node.visible, editable: !node.locked, visual: None,
                     });
                     walk(page, size, forest, &node.children, path, rect.x, Some(node.id), out);
                     path.pop();

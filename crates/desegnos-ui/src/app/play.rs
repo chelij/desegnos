@@ -267,7 +267,7 @@ impl AppView {
             h.page == page
                 && h.size == size
                 && h.painted
-                && super::canvas_edit::world_contains(h.rect, x, y)
+                && h.contains_world((x, y))
         }) else {
             return;
         };

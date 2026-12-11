@@ -19,6 +19,7 @@ mod fonts;
 mod generation;
 mod identity;
 mod inline_edit;
+mod request_log;
 #[cfg(target_os = "linux")]
 mod linux_startup;
 mod local_site;

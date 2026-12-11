@@ -62,6 +62,32 @@ impl AppView {
         let current = rows.iter().position(|&index| current(index)).unwrap_or(0);
         Some((rows, current))
     }
+    pub(super) fn is_history_shortcut(keystroke: &Keystroke) -> bool {
+        keystroke.key.eq_ignore_ascii_case("z")
+            && (keystroke.modifiers.control || keystroke.modifiers.platform)
+            && !keystroke.modifiers.alt
+    }
+
+    pub(super) fn history_shortcut(&mut self, redo: bool, cx: &mut Context<Self>) -> bool {
+        if self.home
+            || self.modal.is_some()
+            || self.panel == Some("settings")
+            || self.inline_text.is_some()
+            || self.text_draft.is_some()
+            || self.code_drawer_open
+        {
+            return false;
+        }
+        self.flush_properties(cx);
+        if redo {
+            self.redo(cx);
+        } else {
+            self.undo(cx);
+        }
+        cx.notify();
+        true
+    }
+
     pub(super) fn key(
         &mut self,
         event: &KeyDownEvent,
@@ -138,6 +164,15 @@ impl AppView {
             self.finish_polygon(cx);
             return;
         }
+        if key == "escape" && self.artwork_drag.take().is_some() {
+            cx.notify();
+            return;
+        }
+        if key == "escape" && self.tool == "transform" && self.panel.is_none() && self.modal.is_none() {
+            self.set_tool("select");
+            cx.notify();
+            return;
+        }
         if key == "escape" {
             if self.cache.contains_key("layer-menu") {
                 self.close_layer_menu(window);
@@ -182,22 +217,23 @@ impl AppView {
                 cx.notify();
                 return;
             }
+            if self.open_element_request.take().is_some() {
+                window.focus(&self.focus);
+                cx.notify();
+                return;
+            }
             if self.request_draft.take().is_some() {
                 self.fields.reset("request-draft");
                 window.focus(&self.focus);
                 cx.notify();
                 return;
             }
-            if let Some(inline) = self.cache.get("inline-edit").cloned()
+            if let Some(inline) = self.cache.get("inline-edit")
                 && inline["projectId"] == json!(self.session.project().id)
+                && inline["status"] != "working"
             {
-                if inline["status"] == "working" {
-                    self.invoke(
-                        "cancel_inline_edit",
-                        json!({"projectId": self.session.project().id}),
-                        cx,
-                    );
-                }
+                let dismissed = format!("inline-dismissed:{}", self.session.project().id);
+                self.cache.insert(dismissed, inline["runId"].clone());
                 self.cache.remove("inline-edit");
                 self.cache.remove("inline-bar-focused");
                 self.cache.remove("inline-history-open");
@@ -402,7 +438,7 @@ impl AppView {
             "redo" => self.workspace["canRedo"] == true && !self.native_busy,
             "recoverUnsaved" => !self.recoveries().is_empty(),
             "checkUpdates" => !self.pending.iter().any(|p| p.command == "check_for_updates"),
-            "group" | "stack" => self.selection().len() >= 2,
+            "group" => self.selection().len() >= 2,
             "ungroup" => self.ungroup_target().is_some(),
             "distributeHorizontal" | "distributeVertical" => self.selection().len() >= 3,
             "bold" | "italic" => self
@@ -435,7 +471,6 @@ impl AppView {
             "checkUpdates" => "An update check is already running.".into(),
             "recoverUnsaved" => "No recovered projects are available.".into(),
             "group" => "Select at least two layers in the same boundary.".into(),
-            "stack" => "Select layers in the same boundary.".into(),
             "ungroup" => "Select one group.".into(),
             "requestFromShape" => "Select one layer.".into(),
             "distributeHorizontal" | "distributeVertical" => {
@@ -500,6 +535,10 @@ impl AppView {
             "export" => self.show_panel("export", cx),
             "styleGuide" => self.show_panel("style", cx),
             "askAI" => {
+                if let [hit] = self.selection().as_slice() {
+                    self.open_element_request(hit.page, hit.element.id, hit.size, window, cx);
+                    return true;
+                }
                 let active_inline = self.cache.get("inline-edit").is_some_and(|v| {
                     v["projectId"] == json!(self.session.project().id)
                         && !matches!(
@@ -525,6 +564,7 @@ impl AppView {
             "imageTool" => self.pick_image(cx),
             "insert" => self.show_panel("insert", cx),
             "selectTool" => self.set_tool("select"),
+            "transformTool" => self.activate_artwork_tool(),
             "panTool" => self.set_tool("pan"),
             "rectTool" => self.set_tool("rectangle"),
             "textTool" => self.set_tool("text"),
@@ -605,7 +645,6 @@ impl AppView {
             "forward" | "backward" | "front" | "back" => self.reorder_selection(action, cx),
             "group"
             | "ungroup"
-            | "stack"
             | "link"
             | "unlink"
             | "toggleHidden"

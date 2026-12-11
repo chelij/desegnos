@@ -607,18 +607,6 @@
     "display": "Alt+Shift+V"
   },
   {
-    "action": "stack",
-    "label": "Add Stack",
-    "group": "Arrange",
-    "keys": [
-      {
-        "key": "a",
-        "shift": true
-      }
-    ],
-    "display": "Shift+A"
-  },
-  {
     "action": "toggleHidden",
     "label": "Hide or show selection",
     "group": "Arrange",
@@ -826,6 +814,14 @@
       }
     ],
     "display": "Shift+Arrow keys"
+  },
+  {
+    "action": "transformTool",
+    "label": "Transform artwork",
+    "group": "Tools",
+    "repeat": false,
+    "keys": [{"key": "q", "shift": false}],
+    "display": "Q"
   },
   {
     "action": "selectTool",

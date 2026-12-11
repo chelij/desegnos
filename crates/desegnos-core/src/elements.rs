@@ -468,6 +468,8 @@ impl ColorFilter {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ElementStyle {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artwork_transform: Option<crate::LayerAffine>,
     #[serde(default)]
     pub flip_x: bool,
     #[serde(default)]
@@ -726,6 +728,20 @@ pub struct Element {
 }
 
 impl Element {
+    pub fn artwork_base_transform(&self) -> crate::LayerAffine {
+        use crate::LayerAffine as Affine;
+        Affine::rotate(self.rotation).compose(Affine::scale(
+            if self.style.flip_x { -1. } else { 1. },
+            if self.style.flip_y { -1. } else { 1. },
+        ))
+    }
+
+    pub fn artwork_transform(&self) -> crate::LayerAffine {
+        use crate::LayerAffine as Affine;
+        self.artwork_base_transform()
+            .compose(self.style.artwork_transform.unwrap_or(Affine::IDENTITY))
+    }
+
     pub fn validate(&self, project: &Project) -> Result<()> {
         ensure(!self.id.is_nil(), "An element needs a nonempty identifier.")?;
         validate_element_rect(&self.rect)?;
@@ -874,6 +890,10 @@ impl Element {
 
 impl ElementStyle {
     pub(crate) fn validate(&self) -> Result<()> {
+        ensure(
+            self.artwork_transform.is_none_or(crate::LayerAffine::is_valid),
+            "A layer transform must be finite, invertible, and within its size limits.",
+        )?;
         self.sizing.validate()?;
         if let Some(padding) = &self.padding {
             padding.validate()?;

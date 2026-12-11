@@ -1,3 +1,4 @@
+mod checkpoint_queue;
 pub mod identity_source;
 pub mod project_db;
 pub mod project_folder;
@@ -7,6 +8,7 @@ mod source_files;
 pub mod system_tools;
 pub mod website_export;
 pub mod website_snapshot;
+pub use checkpoint_queue::{CheckpointQueue, CheckpointStatus};
 use desegnos_core::{Error, Result};
 pub use identity_source::{
     IdentitySource, IdentitySourceAsset, IdentitySourceFile, SkipReason, SkippedFile,

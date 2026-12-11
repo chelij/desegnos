@@ -111,7 +111,7 @@ pub(crate) fn line_width(width: f64) -> f64 {
     if width > 0.0 { width } else { 1.0 }
 }
 pub(crate) fn transformed(element: &Element) -> bool {
-    (element.rotation % 360.0).abs() > 0.000_001 || element.style.flip_x || element.style.flip_y
+    (element.rotation % 360.0).abs() > 0.000_001 || element.style.flip_x || element.style.flip_y || element.style.artwork_transform.is_some()
 }
 pub(crate) fn input_type_name(kind: &crate::elements::InputType) -> &'static str {
     use crate::elements::InputType::*;

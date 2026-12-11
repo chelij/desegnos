@@ -58,6 +58,7 @@ pub struct Session {
     history_version: u64,
     burst: Option<(crate::commands::HistoryBurst, std::time::Instant)>,
     version_labels: Vec<String>,
+    checkpoint: Option<(u64, String)>,
     last_work: ExecutionWork,
 }
 
@@ -101,6 +102,7 @@ impl Session {
             history_version: user_revision_floor,
             burst: None,
             version_labels: vec![],
+            checkpoint: None,
             last_work: ExecutionWork::default(),
         })
     }
@@ -237,6 +239,17 @@ impl Session {
         Ok(())
     }
 
+    pub fn checkpoint_label(&self) -> Option<&str> {
+        self.checkpoint
+            .as_ref()
+            .filter(|(revision, _)| *revision == self.project.revision)
+            .map(|(_, label)| label.as_str())
+    }
+
+    fn record_checkpoint(&mut self, label: &str) {
+        self.checkpoint = Some((self.project.revision, label.into()));
+    }
+
     pub fn take_version_labels(&mut self) -> Vec<String> {
         std::mem::take(&mut self.version_labels)
     }
@@ -317,7 +330,11 @@ impl Session {
         next.revision = next_revision(revision)?;
         next.prune_picture_store()?;
         next.validate()?;
+        // A user command can be in flight while an external edit commits.
+        let user_revision_floor = self.user_revision_floor;
         self.commit(next, label);
+        self.user_revision_floor = user_revision_floor;
+        self.burst = None;
         Ok(())
     }
 
@@ -356,6 +373,7 @@ impl Session {
         if continues {
             self.set_user_floor(candidate.revision);
             self.project = candidate;
+            self.record_checkpoint(label);
             self.redo.clear();
         } else {
             self.commit(candidate, label);
@@ -447,6 +465,7 @@ impl Session {
             std::mem::replace(&mut self.project, candidate),
             dense_page,
         ));
+        self.record_checkpoint(label);
         self.trim_history();
         self.redo.clear();
     }
@@ -454,6 +473,7 @@ impl Session {
     fn commit_step(&mut self, step: HistoryStep, label: &str) {
         self.record_history_step(label);
         self.set_user_floor(self.project.revision);
+        self.record_checkpoint(label);
         self.undo.push(step);
         self.trim_history();
         self.redo.clear();
@@ -466,14 +486,13 @@ impl Session {
 
     fn finish_history_move(&mut self, undo: bool, revision: u64) {
         self.burst = None;
-        self.version_labels.push(
-            if undo {
-                "Undid a change"
-            } else {
-                "Redid a change"
-            }
-            .into(),
-        );
+        let label = if undo {
+            "Undid a change"
+        } else {
+            "Redid a change"
+        };
+        self.version_labels.push(label.into());
+        self.checkpoint = Some((revision, label.into()));
         self.user_revision_floor = revision;
     }
 
@@ -659,6 +678,20 @@ mod tests {
     }
 
     #[test]
+    fn an_external_edit_preserves_a_user_command_already_in_flight() {
+        let mut session = session();
+        let revision = session.project().revision;
+        let mut merged = session.project().clone();
+        merged.show_grid = !merged.show_grid;
+        let grid = merged.show_grid;
+        session.commit_external_edit(revision, merged, "AI inline edit").unwrap();
+
+        session.execute(revision, Command::RenameProject { name: "My edit".into() }).unwrap();
+        assert!(session.project().show_grid == grid);
+        assert_eq!(session.project().name, "My edit");
+    }
+
+    #[test]
     fn history_labels_follow_native_steps_and_survive_save_undo_and_redo() {
         let mut session = session();
         session
@@ -679,13 +712,16 @@ mod tests {
             "a burst has one authoritative label"
         );
         let first_label = session.history_entries()[1].label.clone();
+        assert_eq!(session.checkpoint_label(), Some(first_label.as_str()));
         assert!(!first_label.is_empty());
         session.take_version_labels();
         session.undo().unwrap();
         assert_eq!(session.history().position, 0);
+        assert_eq!(session.checkpoint_label(), Some("Undid a change"));
         assert_eq!(session.history_entries()[1].label, first_label);
         session.redo().unwrap();
         assert_eq!(session.history().position, 1);
+        assert_eq!(session.checkpoint_label(), Some("Redid a change"));
         assert_eq!(session.history_entries()[1].label, first_label);
         session.undo().unwrap();
         session

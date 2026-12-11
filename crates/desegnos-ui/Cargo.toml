@@ -11,6 +11,12 @@ path = "src/main.rs"
 
 [dependencies]
 desegnos-core = { path = "../desegnos-core" }
+markup_fmt = "=0.28.0"
+malva = "=0.16.2"
+swc_common = { version = "=26.0.0", default-features = false }
+swc_ecma_ast = { version = "=29.0.2", default-features = false }
+swc_ecma_parser = { version = "=46.1.1", default-features = false, features = ["stacker"] }
+swc_ecma_codegen = "=32.0.5"
 arboard = { version = "3.7", default-features = false, features = ["wayland-data-control"] }
 serde.workspace = true
 serde_json.workspace = true
@@ -26,7 +32,9 @@ dirs = "7"
 wry = "=0.57.0"
 
 [target.'cfg(target_os = "linux")'.dependencies]
+gdkx11 = "0.18"
 gtk = "0.18"
+x11rb = { version = "0.13", features = ["shape"] }
 
 [lints]
 workspace = true

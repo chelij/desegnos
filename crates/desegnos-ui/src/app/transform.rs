@@ -619,6 +619,7 @@ mod tests {
             index: 0,
             painted: true,
             editable: true,
+            visual: None,
         };
         let copy = copied_hits(std::slice::from_ref(&hit)).pop().unwrap();
         assert_ne!(copy.element.id, group_id);
@@ -680,6 +681,7 @@ mod tests {
             index: 0,
             painted: true,
             editable: true,
+            visual: None,
         };
         let wider = Rect {
             width: 240.,

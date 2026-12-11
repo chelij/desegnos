@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import {spawn,execFile} from 'node:child_process';
+import {randomUUID} from 'node:crypto';
 import {promisify} from 'node:util';
 import {createWriteStream} from 'node:fs';
+import {createInterface} from 'node:readline';
 import {mkdir,mkdtemp,writeFile,readdir,readFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
@@ -9,6 +11,71 @@ import {setTimeout as delay} from 'node:timers/promises';
 import {createPrivateXdg,desktopState,checkDesktop,stopGroup,exit as childExit} from '../../scripts/native-guard.mjs';
 import {resolveXvfbRun,resolveDbusRunSession,xvfbEnvironment} from '../../scripts/xvfb.mjs';
 const exec=promisify(execFile),root=fileURLToPath(new URL('../../',import.meta.url));
+
+async function seedProject(path, name, code, secondPage = false, appearanceFixture) {
+  const native = spawn(join(root,'target/debug/desegnos'), ['--gpui-backend'],
+    {stdio:['pipe','pipe','inherit']});
+  const lines = createInterface({input:native.stdout});
+  const replies = lines[Symbol.asyncIterator]();
+  let id = 0;
+  const call = async (command, args) => {
+    native.stdin.write(JSON.stringify({id:++id,command,args})+'\n');
+    for (;;) {
+      const row = await Promise.race([
+        replies.next(),
+        delay(10000, null, {ref:false}).then(() => { throw Error(`Timed out waiting for ${command}`); }),
+      ]);
+      assert.ok(!row.done, 'Native host closed before returning the fixture');
+      const reply = JSON.parse(row.value);
+      if (reply.id !== id) continue;
+      assert.equal(reply.error, undefined);
+      return reply.value;
+    }
+  };
+  try {
+    let {project} = await call('new_untitled_project', {template:'website',appearance:'light'});
+    const edit = async command => {
+      ({project} = await call('edit_project', {revision:project.revision,command}));
+    };
+    if (code) await edit({type:'set_page_code',page_id:project.pages[0].id,code});
+    if (appearanceFixture) {
+      const {mode,svg} = appearanceFixture;
+      const page = project.pages[0];
+      await edit({type:'set_page_appearance',page_id:page.id,appearance:mode});
+      await edit({type:'insert_elements',page_id:page.id,parent_id:null,index:0,
+        picture_data_uri:`data:image/svg+xml;base64,${svg}`,
+        elements:[{
+          id:randomUUID(),kind:'image',name:'Appearance SVG',
+          rect:{x:0,y:0,width:576,height:360},rotation:0,visible:true,locked:false,
+          style:{
+            fill:null,stroke:{color:null,width:0},radius:0,opacity:1,
+            shadow:{x:0,y:0,blur:0,color:null},
+            textStyle:{fontFamily:'system-ui',size:16,weight:400,italic:false,
+              lineHeight:1.4,letterSpacing:0,color:'#000000',align:'left'},
+          },
+          text:'',image:null,url:null,layout:{kind:'free'},children:[],meta:{requests:[],context:[]},
+        }],
+      });
+    }
+    if (secondPage) {
+      const base = project.pages[0].sizes[0];
+      await edit({type:'add_canvas_page',name:'Second page',path:'/second',size:{
+        ...base,id:randomUUID(),x:base.x-base.width-120,
+      }});
+      await edit({type:'set_page_code',page_id:project.pages[1].id,code:{
+        ...code,css:'html,body{margin:0;background:#25d181}main{height:900px}',
+      }});
+    }
+    const saved = await call('save_untitled_project', {name,path});
+    assert.equal(saved.status, 'saved');
+    native.stdin.end(JSON.stringify({id:++id,command:'__quit'})+'\n');
+    assert.equal(await childExit(native), 0);
+  } finally {
+    lines.close();
+    if (native.exitCode === null && native.signalCode === null) native.kill('SIGTERM');
+  }
+}
+
 if(!process.argv.includes('--isolated')){
  const evidence=await mkdtemp(join(root,'test-results/gpui-editor-')),scratch=join(evidence,'session');await mkdir(scratch);const before=await desktopState();const env=xvfbEnvironment({...process.env,...(process.argv.includes('--entry')?{GPUI_EDITOR_BINARY:join(root,'target/debug/desegnos'),GPUI_EDITOR_WRAPPER:'1'}:{}),...(process.argv.includes('--dark')?{GPUI_EDITOR_THEME:'dark'}:{}),...(process.argv.includes('--menu-only')?{GPUI_EDITOR_MENU_ONLY:'1'}:{}),GPUI_EDITOR_EVIDENCE:evidence,DESEGNOS_DESKTOP_DISPLAY:process.env.DISPLAY??'',WEBKIT_DISABLE_DMABUF_RENDERER:'1',LIBGL_ALWAYS_SOFTWARE:'1',GALLIUM_DRIVER:'llvmpipe'});await createPrivateXdg(scratch,env);env.DESEGNOS_DATA_DIR=join(scratch,"app-data");await mkdir(env.DESEGNOS_DATA_DIR);await mkdir(join(evidence,"projects"));await writeFile(join(env.DESEGNOS_DATA_DIR,"project-settings.json"),JSON.stringify({defaultProjectLocation:join(evidence,"projects"),editorTheme:env.GPUI_EDITOR_THEME??'light'}));
  if (env.GPUI_EDITOR_MENU_ONLY==='1') {
@@ -16,12 +83,49 @@ if(!process.argv.includes('--isolated')){
    {path:join(evidence,'projects','recent-fixture.desegnos'), name:'Menu test project'},
   ]));
  }
- const child=spawn(resolveXvfbRun(),['-d','-e',join(evidence,'xvfb.log'),'-s','-screen 0 1600x1100x24',resolveDbusRunSession(),'--','node',fileURLToPath(import.meta.url),'--isolated'],{cwd:root,env,stdio:'inherit',detached:true});
+ if (process.argv.includes('--selected-undo')) env.GPUI_EDITOR_SELECTED_UNDO='1';
+ if (process.argv.includes('--guides')) env.GPUI_EDITOR_GUIDES='1';
+ if (process.argv.includes('--nudge') || process.argv.includes('--property-wheel')) env.GPUI_EDITOR_NUDGE='1';
+ if (process.argv.includes('--property-wheel')) env.GPUI_EDITOR_PROPERTY_WHEEL='1';
+ if (process.argv.includes('--reopen-appearance')) env.GPUI_EDITOR_REOPEN_APPEARANCE='1';
+ if (process.argv.includes('--pan-appearance')) env.GPUI_EDITOR_PAN_APPEARANCE='1';
+ if (process.argv.includes('--boundary-outline')) env.GPUI_EDITOR_BOUNDARY_OUTLINE='1';
+ if (process.argv.includes('--canvas-context')) env.GPUI_EDITOR_CANVAS_CONTEXT='1';
+ if (process.argv.includes('--live-menus')) env.GPUI_EDITOR_LIVE_MENUS='1';
+ if (process.argv.includes('--live-zoom')) env.GPUI_EDITOR_LIVE_ZOOM='1';
+ const screen = env.GPUI_EDITOR_PAN_APPEARANCE === '1' && Number(env.GPUI_X11_SCALE_FACTOR) > 1
+   ? '2048x1440x24' : '1600x1100x24';
+ const child=spawn(resolveXvfbRun(),['-d','-e',join(evidence,'xvfb.log'),'-s',`-screen 0 ${screen}`,resolveDbusRunSession(),'--','node',fileURLToPath(import.meta.url),'--isolated'],{cwd:root,env,stdio:'inherit',detached:true});
  try{process.exitCode=await childExit(child);}finally{await stopGroup(child.pid);await writeFile(join(evidence,'desktop-check.json'),JSON.stringify(await checkDesktop(before),null,2));}
  console.log(`Editor evidence: ${evidence}`);
 }else{
  assert.match(process.env.DISPLAY,/^:(9\d|[1-9]\d{2,})(\.\d+)?$/);assert.notEqual(process.env.DISPLAY,process.env.DESEGNOS_DESKTOP_DISPLAY);
  const folder=process.env.GPUI_EDITOR_EVIDENCE,log=createWriteStream(join(folder,'editor.log'));
+ const panAppearance = process.env.GPUI_EDITOR_PAN_APPEARANCE === '1';
+ const reopenAppearance = process.env.GPUI_EDITOR_REOPEN_APPEARANCE === '1';
+ const nudge = process.env.GPUI_EDITOR_NUDGE === '1';
+ const boundaryOutline = process.env.GPUI_EDITOR_BOUNDARY_OUTLINE === '1';
+ const canvasContext = process.env.GPUI_EDITOR_CANVAS_CONTEXT === '1';
+ const liveMenus = process.env.GPUI_EDITOR_LIVE_MENUS === '1';
+ const liveZoom = process.env.GPUI_EDITOR_LIVE_ZOOM === '1';
+ const styledCanvas = panAppearance || canvasContext || liveMenus || liveZoom;
+ const nudgePath = join(folder,'projects','nudge.desegnos');
+ if (nudge) await seedProject(nudgePath, 'Nudge fixture');
+ if (reopenAppearance) {
+   const svg = Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="900">
+     <style>rect{fill:#f59e0b}@media(prefers-color-scheme:dark){rect{fill:#25d181}}</style>
+     <rect width="1440" height="900"/>
+   </svg>`).toString('base64');
+   for (const mode of ['light','dark']) {
+     await seedProject(join(folder,'projects',mode+'.desegnos'), `Saved ${mode} page`, null, false, {mode,svg});
+   }
+ }
+ if (styledCanvas) await seedProject(join(folder,'projects','theme.desegnos'), 'Styled canvas fixture', {
+   html:'<!doctype html><html><body><main></main></body></html>',
+   css:'html,body{margin:0;background:#e03d31}main{height:900px}@media(prefers-color-scheme:dark){body{background:#305f95}}'
+     + (panAppearance ? 'main:after{content:"";position:absolute;left:0;right:0;top:760px;height:24px;background:#2efa79}'
+       + 'main:before{content:"";position:absolute;left:48%;width:24px;top:0;height:720px;background:#f9da31}' : ''),
+ }, liveZoom);
  const child=spawn(process.env.GPUI_EDITOR_BINARY??join(root,'target/debug/desegnos-gpui'),[],{cwd:root,env:process.env,stdio:['ignore','pipe','pipe']});child.stdout.pipe(log);child.stderr.pipe(log);
  let editorPid=child.pid;
  const input=async request=>new Promise((resolve,reject)=>{const p=spawn('python3',[join(root,'tests/native/x11-input.py')],{env:process.env,stdio:['pipe','pipe','pipe']});let out='',err='';p.stdout.on('data',v=>out+=v);p.stderr.on('data',v=>err+=v);p.on('error',reject);p.on('close',code=>code?reject(Error(err)):resolve(JSON.parse(out)));p.stdin.end(JSON.stringify({pid:editorPid,...request}));});
@@ -30,7 +134,432 @@ if(!process.argv.includes('--isolated')){
   let state;const deadline=Date.now()+30000;while(!state&&Date.now()<deadline){assert.equal(child.exitCode,null,'Editor exited during startup');try{if(process.env.GPUI_EDITOR_WRAPPER==='1'){const children=(await readFile(`/proc/${child.pid}/task/${child.pid}/children`,'utf8')).trim().split(/\s+/).filter(Boolean);if(!children.length)throw Error('Waiting for editor child');editorPid=Number(children[0]);}state=await input({action:'inspect'});}catch{await delay(200);}}
   assert.ok(state,'Editor did not open a native window');await delay(1500);await shot('home-before-input');
   const {x,y,width,height}=state.window;const click=(dx,dy)=>input({action:'click',point:{x:x+dx,y:y+dy}});const key=(key,modifiers=[])=>input({action:'key',key:key.length===1?key.toUpperCase():key,modifiers});
-  await click(567,190);await delay(1200);await shot('website-editor');
+  const panScale = panAppearance ? Number(process.env.GPUI_X11_SCALE_FACTOR) || 1 : 1;
+  await (styledCanvas || nudge || reopenAppearance ? click(300*panScale,392*panScale) : click(567,190));await delay(1200);await shot('website-editor');
+  const canvasPixel = async point => JSON.parse((await exec('python3', ['-c',
+    'import json, os, sys; from PIL import ImageGrab; print(json.dumps(ImageGrab.grab(xdisplay=os.environ["DISPLAY"]).getpixel(tuple(map(int, sys.argv[1:])))))',
+    String(point.x), String(point.y)])).stdout);
+  const waitForCanvasPixel = async (point, expected, message, timeout = 2500, tolerance = 0) => {
+    const deadline = Date.now() + timeout;
+    let pixel;
+    do {
+      pixel = await canvasPixel(point);
+      if (pixel.every((channel, i) => Math.abs(channel - expected[i]) <= tolerance)) return;
+      await delay(80);
+    } while (Date.now() < deadline);
+    assert.deepEqual(pixel, expected, message);
+  };
+  if (reopenAppearance) {
+    const verify = async mode => {
+      let state;
+      const expected = new RegExp(`Saved ${mode} page`);
+      const deadline = Date.now()+6000;
+      do {
+        state = await input({action:'inspect'});
+        if (expected.test(state.window.title) && state.children.length) break;
+        await delay(100);
+      } while (Date.now()<deadline);
+      assert.match(state.window.title,expected);
+      const [page] = state.children;
+      assert.ok(page,'The saved page must render in its browser surface');
+      const at = fraction => ({x:page.x+Math.round(page.width*fraction),y:page.y+Math.round(page.height*0.2)});
+      const color = mode==='dark'?[37,209,129]:[245,158,11];
+      await waitForCanvasPixel(at(0.20), color,
+        `The reopened SVG must use the saved ${mode} page appearance`);
+      await waitForCanvasPixel(at(1.18), color,
+        `The cached tablet view must use the saved ${mode} page appearance`);
+    };
+    await verify('dark');
+    for (const mode of ['light','dark']) {
+      await input({action:'move',point:{x:x+width-120,y:y+200}});
+      await key('n',['Control']);
+      await delay(400);
+      assert.equal((await input({action:'inspect'})).window.title,'Desegnos');
+      await shot(`home-before-${mode}`);
+      await click(300,mode==='dark'?392:438);
+      await delay(1200);
+      await verify(mode);
+    }
+    console.log('Saved dark and light appearance survived reopening, including embedded SVGs');
+  } else if (process.env.GPUI_EDITOR_GUIDES === '1') {
+    const at = (dx,dy) => ({x:x+dx,y:y+dy});
+    const corner = at(10,54), target = at(425,345);
+    const guideAxes = async (point) => JSON.parse((await exec('python3',['-c',`
+import json, os, sys
+from PIL import ImageGrab
+x, y = map(int, sys.argv[1:])
+image = ImageGrab.grab(xdisplay=os.environ['DISPLAY']).convert('RGB')
+def blue(px, py):
+    r, g, b = image.getpixel((px, py))
+    return b - r > 55 and g - r > 40
+print(json.dumps([
+    any(all(blue(x+d, y+n) for n in range(30, 50)) for d in range(-2, 3)),
+    any(all(blue(x+n, y+d) for n in range(30, 50)) for d in range(-2, 3)),
+]))
+`,String(point.x),String(point.y)])).stdout);
+    assert.deepEqual(await guideAxes(target), [false,false]);
+    const drag = input({action:'drag',from:corner,to:target,hold:1750});
+    try {
+      await delay(500);
+      assert.deepEqual(await guideAxes(target), [true,true], 'Both guides must follow the corner drag');
+      await shot('guides-dragging');
+    } finally {
+      await drag;
+    }
+    await delay(300);
+    assert.deepEqual(await guideAxes(target), [true,true], 'Both guides must remain at the drop point');
+    await shot('guides-released');
+    const labelChanges = JSON.parse((await exec('python3',['-c',`
+import json, sys
+from PIL import Image, ImageChops
+dragging, released = [Image.open(path).convert('RGB') for path in sys.argv[1:3]]
+x, y, right, top = map(int, sys.argv[3:])
+changed = ImageChops.difference(dragging, released)
+regions = [(x + 2, top + 68, x + 100, top + 92), (right - 390, y - 18, right - 264, y - 2)]
+print(json.dumps([sum(pixel != (0, 0, 0) for pixel in changed.crop(region).getdata()) for region in regions]))
+`,join(folder,'guides-dragging.png'),join(folder,'guides-released.png'),
+      String(target.x),String(target.y),String(x+width),String(y)])).stdout);
+    assert.ok(labelChanges.every(changed => changed > 12), 'Both guide labels must disappear on release');
+
+    await input({action:'click',point:corner,button:3});
+    await delay(250);
+    assert.deepEqual(await guideAxes(target), [false,false], 'Right-clicking the corner must clear the guides');
+
+    for (const [from, expected] of [[at(425,54),[false,true]], [at(10,345),[true,false]]]) {
+      await input({action:'drag',from,to:target});
+      await delay(250);
+      assert.deepEqual(await guideAxes(target), expected, 'Each ruler must still create a single guide');
+      await input({action:'drag',from:target,to:from});
+      await delay(250);
+      assert.deepEqual(await guideAxes(target), [false,false], 'Returning a guide to its ruler must remove it');
+    }
+    console.log('Corner and single-axis guide drags passed');
+  } else if (liveZoom) {
+    const {children:[page]} = await input({action:'inspect'});
+    assert.ok(page, 'The styled page must open in an embedded canvas');
+    const at = (dx,dy) => ({x:page.x+Math.round(page.width*dx),y:page.y+Math.round(page.height*dy)});
+    const from = at(0.24,0.25), to = at(0.76,0.66), sample = at(0.16,0.4);
+    const cached = at(-0.55,0.4);
+    const cachedColor = await canvasPixel(cached);
+    assert.deepEqual(cachedColor,[255,255,255],'The inactive page must use its cached artwork');
+    const color = process.env.GPUI_EDITOR_THEME === 'dark' ? [48,95,149] : [224,61,49];
+    await waitForCanvasPixel(sample,color,'The active page must show its CSS before zoom');
+    await input({action:'move',point:from});
+    const gesture = input({action:'drag',from,to,hold:850,holdZoom:true});
+    try {
+      await delay(365);
+      const {children} = await input({action:'inspect'});
+      assert.deepEqual(children.map(child=>child.id),[page.id],
+        'Box zoom must keep the same active page mapped throughout the drag');
+      await waitForCanvasPixel(sample,color,'Box zoom must preserve the active page’s CSS',500);
+      assert.deepEqual(await canvasPixel(cached),cachedColor,'The inactive page must stay cached during box zoom');
+    } finally {
+      await gesture;
+    }
+    await delay(300);
+    const {children:[zoomed]} = await input({action:'inspect'});
+    assert.equal(zoomed.id,page.id);
+    assert.ok(zoomed.width>page.width,'Releasing the box must zoom in');
+    const rulerDigest = async () => (await exec('python3',['-c',`
+import hashlib, os, sys
+from PIL import ImageGrab
+x,y = map(int,sys.argv[1:])
+image = ImageGrab.grab(bbox=(x+120,y+44,x+540,y+62), xdisplay=os.environ['DISPLAY'])
+print(hashlib.sha256(image.tobytes()).hexdigest())
+`,String(x),String(y)])).stdout;
+    const ruler = await rulerDigest();
+    await input({action:'drag',from,to});
+    await delay(250);
+    assert.equal(await rulerDigest(),ruler,'A drag after releasing Z must leave the camera still');
+    await click(width-341,height-12);
+    await delay(350);
+    const {children:[fitted]} = await input({action:'inspect'});
+    const secondLeft = fitted.x - Math.round(fitted.width*(1+120/1440));
+    await input({action:'click',point:{x:secondLeft+12,y:fitted.y-12}});
+    const sampleY = fitted.y+Math.round(fitted.height*0.4);
+    await waitForCanvasPixel({x:secondLeft+Math.round(fitted.width/2),y:sampleY},[37,209,129],
+      'Selecting the second page must make it live');
+    await waitForCanvasPixel({x:fitted.x+Math.round(fitted.width/2),y:sampleY},[255,255,255],
+      'The previously active page must return to cached artwork');
+    assert.equal((await input({action:'inspect'})).children.length,1,'Only the active page may stay live');
+    console.log('Box zoom preserved the active page CSS, kept the other page cached, and released the Z tool');
+  } else if (liveMenus) {
+    assert.match((await input({action:'inspect'})).window.title, /Styled canvas fixture/);
+    const at = (dx,dy) => ({x:x+dx,y:y+dy});
+    const color = process.env.GPUI_EDITOR_THEME === 'dark' ? [48,95,149] : [224,61,49];
+    await click(49,396);
+    await input({action:'drag',from:at(350,350),to:at(890,350)});
+    const page = at(710,425), menu = at(875,306), flyout = at(1085,396);
+    await waitForCanvasPixel(page,color,'The styled page must move under the top Menu');
+    await waitForCanvasPixel(flyout,color,'The page must also intersect the flyout area');
+    await click(860,22);
+    await delay(400);
+    await shot('top-menu-open');
+    await waitForCanvasPixel(page,color,'Opening the top Menu must preserve the page');
+    assert.notDeepEqual(await canvasPixel(menu),color,'The top Menu must paint over the page');
+    await input({action:'move',point:at(875,396)});
+    await delay(350);
+    await shot('top-menu-flyout');
+    assert.notDeepEqual(await canvasPixel(flyout),color,'The flyout must paint over the page');
+    await waitForCanvasPixel(page,color,'Showing a flyout must preserve the rest of the page');
+    await input({action:'click',point:page});
+    await waitForCanvasPixel(menu,color,'Clicking the page must dismiss the Menu without moving the canvas');
+    await click(width-49,22);
+    const dimmed = color.map(channel => Math.round(channel * (255-115) / 255));
+    const settingsBackdrop = at(1060,440);
+    await waitForCanvasPixel(settingsBackdrop,dimmed,'Settings must dim the live page behind its dialog',2500,1);
+    await input({action:'move',point:settingsBackdrop});
+    await input({action:'key',key:'Escape',preserveFocus:true});
+    await waitForCanvasPixel(settingsBackdrop,color,'Closing Settings must restore the original page color');
+    await input({action:'move',point:at(860,22)});
+    await key('slash',['Control']);
+    await delay(400);
+    await waitForCanvasPixel(settingsBackdrop,color,'The command palette must keep the page visible beside it');
+    assert.notDeepEqual(await canvasPixel(page),color,'The command palette must paint over the page');
+    await key('Escape');
+    await waitForCanvasPixel(page,color,'Closing the palette must reveal the live page');
+
+    const {children:[artboard]} = await input({action:'inspect'});
+    await input({action:'click',point:{x:artboard.x+12,y:artboard.y-12}});
+    const picker = at(1150,408);
+    const inspector = await canvasPixel(picker);
+    await click(width-238,324);
+    await delay(450);
+    await shot('color-picker-open');
+    assert.notDeepEqual(await canvasPixel(picker),inspector,'The color picker must paint over the inspector');
+    await waitForCanvasPixel(page,color,'Opening a color picker must preserve the rest of the page');
+    await input({action:'click',point:page});
+    await waitForCanvasPixel(picker,inspector,'Clicking the canvas must dismiss the color picker');
+
+    await click(860,22);
+    await key('r');
+    await key('Return');
+    await delay(500);
+    const besidePanel = at(670,425);
+    await waitForCanvasPixel(besidePanel,color,'A side panel must preserve the page alongside it');
+    await input({action:'move',point:besidePanel});
+    await input({action:'key',key:'A',modifiers:['Control'],preserveFocus:true});
+    await input({action:'text',text:'Renamed live canvas fixture'});
+    await input({action:'key',key:'Return',preserveFocus:true});
+    await delay(600);
+    assert.match((await input({action:'inspect'})).window.title, /Renamed live canvas fixture/,
+      'The focused side-panel field must receive keys while the pointer is over the live page');
+    console.log('Top Menu, flyout, Settings, palette, color picker, and side panel preserved the live canvas');
+  } else if (canvasContext) {
+    assert.match((await input({action:'inspect'})).window.title, /Styled canvas fixture/);
+    const {children:[canvas]} = await input({action:'inspect'});
+    assert.ok(canvas, 'The embedded canvas must be visible');
+    const at = (dx, dy) => ({x:canvas.x+dx,y:canvas.y+dy});
+    const anchor = at(100,30), outside = at(40,100), paste = at(210,104);
+    const color = process.env.GPUI_EDITOR_THEME === 'dark' ? [48,95,149] : [224,61,49];
+    await waitForCanvasPixel(outside, color, 'The page CSS must be visible before right-click');
+    await input({action:'click',point:anchor,button:3});
+    await delay(400);
+    await waitForCanvasPixel(outside, color, 'Opening the menu must preserve artwork outside the menu');
+    assert.notDeepEqual(await canvasPixel(paste),color,'The menu must paint over the page');
+    await input({action:'click',point:paste});
+    await waitForCanvasPixel(paste, color, 'Clicking the Paste row must close the menu');
+    await input({action:'click',point:anchor,button:3});
+    await delay(300);
+    assert.notDeepEqual(await canvasPixel(paste),color,'Right-click must reopen the menu');
+    await input({action:'move',point:outside});
+    await input({action:'key',key:'Escape',preserveFocus:true});
+    await waitForCanvasPixel(paste, color, 'Escape must close the menu while the pointer is over the page');
+    console.log('Canvas context menu preserved the page and accepted mouse and keyboard input');
+  } else if (boundaryOutline) {
+    const {children:[canvas]} = await input({action:'inspect'});
+    assert.ok(canvas, 'The embedded canvas must be visible');
+    await input({action:'click',point:{x:canvas.x+12,y:canvas.y-12}});
+    const countOutlines = async name => {
+      await shot(name);
+      return JSON.parse((await exec('python3',['-c',`import json, sys
+from PIL import Image
+rgb = Image.open(sys.argv[1]).convert('RGB')
+x, y = map(int, sys.argv[2:])
+bands = []
+for dx in range(-8, 9):
+    r, g, b = rgb.getpixel((x + dx, y))
+    if b > r + 30 and b > g + 15:
+        if not bands or bands[-1][-1] != dx - 1:
+            bands.append([])
+        bands[-1].append(dx)
+print(json.dumps(bands))`, join(folder,name+'.png'), String(canvas.x), String(canvas.y+100)])).stdout);
+    };
+    await delay(400);
+    const outlines = await countOutlines('boundary-selected');
+    assert.equal(outlines.length, 1, `Selected boundary painted ${outlines.length} blue outlines at ${JSON.stringify(outlines)}`);
+    assert.ok(outlines[0].every(offset => offset < 0), 'The selection outline must sit outside the artboard');
+    await input({action:'move',point:{x:canvas.x + canvas.width + 14,y:canvas.y + 80}});
+    await key('r');
+    await delay(350);
+    assert.equal((await input({action:'inspect'})).children.length, 0, 'The rectangle tool must reveal the native canvas');
+    assert.deepEqual(await countOutlines('boundary-selected-native'), outlines, 'The selection outline must stay in place when the canvas switches renderers');
+    console.log('Single boundary selection outline passed');
+  } else if (nudge) {
+    assert.match((await input({action:'inspect'})).window.title, /Nudge fixture/);
+    const moveOffCanvas = () => input({action:'move',point:{x:x+850,y:y+175}});
+    await moveOffCanvas();
+    await key('r');
+    await click(300,330);
+    await delay(700);
+    const point = {x:x+320,y:y+345};
+    await waitForCanvasPixel(point, [217,217,217], 'The rectangle must be visible');
+    const saveElements = async ({overCanvas = false} = {}) => {
+      if (!overCanvas) await moveOffCanvas();
+      await input({action:'key',key:'S',modifiers:['Control'],preserveFocus:overCanvas});
+      await delay(700);
+      return JSON.parse((await exec('python3',['-c',`import json, sqlite3, sys
+c = sqlite3.connect('file:' + sys.argv[1] + '?mode=ro', uri=True)
+manifest = json.loads(c.execute("select v.manifest from versions v join branches b on b.head=v.id where b.name='Main'").fetchone()[0])
+digest = next(value for key, value in manifest.items() if key.startswith('boundary/'))
+page = json.loads(c.execute('select bytes from blobs where hash=?', (digest,)).fetchone()[0])
+print(json.dumps(page['elements']))`, nudgePath])).stdout);
+    };
+    const saveRect = async options => (await saveElements(options))[0].rect;
+    const original = await saveRect();
+    await input({action:'click',point});
+    await delay(300);
+    const {children} = await input({action:'inspect'});
+    assert.ok(children.some(child => point.x >= child.x && point.x < child.x + child.width
+      && point.y >= child.y && point.y < child.y + child.height), 'Pointer must be inside the embedded canvas');
+    await input({action:'key',key:'Right',preserveFocus:true});
+    await input({action:'key',key:'Down',modifiers:['Shift'],preserveFocus:true});
+    await input({action:'key',key:'Up',count:3,preserveFocus:true});
+    const nudged = {...original,x:original.x+1,y:original.y+7};
+    assert.deepEqual(await saveRect({overCanvas:true}), nudged,
+      'Ctrl+S over the embedded canvas must save every arrow-key nudge');
+    if (process.env.GPUI_EDITOR_PROPERTY_WHEEL === '1') {
+      const field = {x:x+width-205,y:y+299};
+      await input({action:'click',point:field});
+      await input({action:'wheel',point:field,direction:'up',count:20});
+      await delay(400);
+      const wheeled = {...nudged,x:nudged.x+20};
+      await input({action:'move',point});
+      assert.deepEqual(await saveRect({overCanvas:true}), wheeled,
+        'Ctrl+S over the embedded canvas must save every wheel step in the focused X field');
+      await key('z',['Control']);
+      assert.deepEqual(await saveRect(), nudged, 'Undo must revert the wheel burst');
+      await key('z',['Control','Shift']);
+      assert.deepEqual(await saveRect(), wheeled, 'Redo must restore the wheel burst');
+      console.log('Repeated wheel steps and undo/redo in Properties passed');
+    } else {
+      await click(width-205,654);
+      await input({action:'key',key:'Right',preserveFocus:true});
+      await input({action:'key',key:'Down',modifiers:['Shift'],preserveFocus:true});
+      assert.deepEqual(await saveRect(), {...nudged,x:nudged.x+1,y:nudged.y+10},
+        'Arrow keys must nudge the element after clicking its Layers row');
+      await input({action:'click',point});
+      await delay(250);
+      await input({action:'key',key:'C',modifiers:['Control'],preserveFocus:true});
+      await input({action:'key',key:'V',modifiers:['Control'],preserveFocus:true});
+      const elements = await saveElements({overCanvas:true});
+      assert.equal(elements.length, 2, 'Pasting with the source box selected must create a sibling');
+      assert.notEqual(elements[0].id, elements[1].id, 'The pasted layer must have a new identity');
+      assert.deepEqual(elements[1].rect, {...elements[0].rect,x:elements[0].rect.x+16,y:elements[0].rect.y+16},
+        'Paste must place the copied rectangle at the standard offset');
+      console.log('Live canvas copy and paste, Layers nudging, and saving passed');
+    }
+  } else if (panAppearance) {
+    assert.match((await input({action:'inspect'})).window.title, /Styled canvas fixture/);
+    const at = (dx,dy) => ({x:x+Math.round(dx*panScale),y:y+Math.round(dy*panScale)});
+    await input({action:'click',point:at(49,396)});
+    const from = at(320,345), to = at(405,405);
+    const color = process.env.GPUI_EDITOR_THEME === 'dark' ? [48,95,149] : [224,61,49];
+    await waitForCanvasPixel(from, color, 'Canvas must show the page’s theme before panning');
+    const {children:[before]} = await input({action:'inspect'});
+    assert.ok(before, 'The page must start in the embedded canvas');
+    const drag = input({action:'drag',from,to,hold:1700});
+    let during;
+    try {
+      await delay(550);
+      await waitForCanvasPixel(to, color, 'Panning must preserve the page’s theme', 650);
+      const {children} = await input({action:'inspect'});
+      during = children[0];
+      assert.ok(during, 'The embedded page must remain visible while dragging');
+      assert.ok(Math.abs(during.x - before.x - (to.x - from.x)) <= 2, 'Pan must follow horizontal pointer motion');
+      assert.ok(Math.abs(during.y - before.y - (to.y - from.y)) <= 2, 'Pan must follow vertical pointer motion');
+    } finally {
+      await drag;
+    }
+    await waitForCanvasPixel(to, color, 'Releasing the drag must preserve the page’s theme');
+    await input({action:'move',point:at(450,440)});
+    await delay(150);
+    const {children:[released]} = await input({action:'inspect'});
+    assert.deepEqual([released.x,released.y], [during.x,during.y], 'Panning must stop when the button is released');
+    const ruler = at(400,51), belowRuler = at(400,73), up = at(405,85);
+    const rulerColor = await canvasPixel(ruler);
+    assert.notDeepEqual(rulerColor,color,'The ruler must be visible before panning the page over it');
+    const band = async () => JSON.parse((await exec('python3',['-c',`
+import json, os, sys
+from PIL import ImageGrab
+x = int(sys.argv[1])
+im = ImageGrab.grab(xdisplay=os.environ["DISPLAY"]).convert("RGB")
+print(json.dumps([y for y in range(im.height) if im.getpixel((x,y)) == (46,250,121)]))
+`,String(at(400,0).x)])).stdout);
+    const bandBefore = await band();
+    assert.ok(bandBefore.length >= 4, 'The test stripe must be visible before clipping');
+    const panUp = input({action:'drag',from:to,to:up,hold:1700});
+    try {
+      await delay(550);
+      const {children:[clipped]} = await input({action:'inspect'});
+      assert.equal(clipped?.y, at(0,64).y,'The live page must stop at the bottom of the top ruler');
+      assert.deepEqual(clipped.hostBounds.slice(2), released.hostBounds.slice(2),
+        'Crossing the ruler must clip the page without resizing the browser surface');
+      const bandAfter = await band();
+      assert.ok(Math.abs(bandAfter.length - bandBefore.length) <= 1,
+        'The visible stripe must keep the same height while the page is clipped');
+      assert.ok(Math.abs(bandAfter[0] - bandBefore[0] - (up.y-to.y)) <= 1,
+        'The visible stripe must move by the pointer displacement');
+      await waitForCanvasPixel(ruler,rulerColor,'The ruler must remain visible during the drag',650);
+      await waitForCanvasPixel(belowRuler,color,'The live page must remain visible below the ruler',650);
+    } finally {
+      await panUp;
+    }
+    await waitForCanvasPixel(ruler,rulerColor,'Releasing the drag must leave the ruler visible');
+    await input({action:'drag',from:up,to});
+    await delay(350);
+    const {children:[returned]} = await input({action:'inspect'});
+    assert.deepEqual([returned.x,returned.y], [released.x,released.y], 'Reversing the pan must restore the original position');
+    const start = {x:returned.x+Math.round(returned.width*0.36),y:returned.y+Math.round(returned.height*0.4)};
+    const path = Array.from({length:57}, (_, i) => ({
+      x:start.x+Math.round(Math.sin(i/3)*110*panScale),
+      y:start.y,
+    }));
+    const {panSamples} = await input({action:'drag',from:start,to:path.at(-1),path,
+      panProbe:{canvasId:returned.id,y:start.y,color:0xf9da31}});
+    assert.ok(new Set(panSamples.map(([edge])=>edge)).size>=6,
+      `The rapid-pan check must sample several distinct positions: ${JSON.stringify(panSamples)}`);
+    const anchor = panSamples[0][1]-panSamples[0][0];
+    assert.ok(panSamples.every(([edge,marker])=>marker !== null && Math.abs(marker-edge-anchor)<=2),
+      `The live page marker must move with its edge during every captured reversal: ${JSON.stringify(panSamples)}`);
+    console.log('Canvas appearance and ruler clipping while panning passed');
+  } else if (process.env.GPUI_EDITOR_SELECTED_UNDO === '1') {
+    const point = {x:x+320,y:y+345};
+    const blank = [255,255,255], rectangle = [217,217,217];
+    await waitForCanvasPixel(point, blank, 'The blank artboard must be visible');
+    await key('r');
+    await click(300,330);
+    await delay(700);
+    await click(320,345);
+    await delay(400);
+    const {children} = await input({action:'inspect'});
+    assert.ok(children.some(child => point.x >= child.x && point.x < child.x + child.width
+      && point.y >= child.y && point.y < child.y + child.height), 'Pointer must be inside the embedded canvas');
+    await waitForCanvasPixel(point, rectangle, 'Inserted rectangle must fill the sample point');
+    await input({action:'key',key:'Z',modifiers:['Control'],preserveFocus:true});
+    await waitForCanvasPixel(point, blank, 'Ctrl+Z must remove the selected rectangle');
+    await input({action:'key',key:'Z',modifiers:['Control','Shift'],preserveFocus:true});
+    await waitForCanvasPixel(point, rectangle, 'Ctrl+Shift+Z must restore the rectangle');
+    for (const key of ['Delete','BackSpace']) {
+      await input({action:'click',point});
+      await delay(300);
+      await input({action:'key',key,preserveFocus:true});
+      await waitForCanvasPixel(point, blank, `${key} must remove the selected rectangle`);
+      await input({action:'key',key:'Z',modifiers:['Control'],preserveFocus:true});
+      await waitForCanvasPixel(point, rectangle, 'Ctrl+Z must restore the deleted rectangle');
+    }
+    console.log('Selected canvas element undo, redo, and deletion passed');
+  } else {
   const move = (dx, dy) => input({action:'move', point:{x:x+dx, y:y+dy}});
   const menuPixels = async (name, points) => {
     await delay(300);
@@ -273,8 +802,9 @@ print(json.dumps([width(sys.argv[1]),width(sys.argv[2])]))`,join(folder,'respons
   await input({action:'close'});assert.equal(await Promise.race([childExit(child),delay(5000).then(()=>{throw Error('Saved editor did not close cleanly')})]),0);
   await writeFile(join(folder,'result.json'),JSON.stringify({completed:true,window:state.window,checks:['native startup without input','home','website template','layer insertion','undo/redo input','save dialog','native text input','home navigation','saved project name','saved layer name','full-width menu highlight, hover flyouts, and mouse/keyboard activation','rename project dialog','clean native window close','saved layer resize','native resize Undo/Redo saves exact geometry','opacity slider preview, one-step commit and undo','proportional multi-selection resize','Alt drag copy and undo','Shift drag axis lock','in-canvas text commit and cancel','project picture gallery','mixed layer and note deletion and undo','mixed clipboard and undo','mixed resizing and one-step undo','responsive preview preserves saved sizes','idle autosave of latest edit','dock width persistence','dock collapse and restore','website preview screenshot','return from website preview'],verification:'Saved SQLite project content, opacity and one-step undo, and a clean native close asserted; screenshots retained for visual review.'},null,2));
   }
+  }
  }finally{
-  if (process.env.GPUI_EDITOR_MENU_ONLY==='1' && editorPid!==child.pid) {
+  if ((boundaryOutline || nudge || styledCanvas || process.env.GPUI_EDITOR_MENU_ONLY==='1' || process.env.GPUI_EDITOR_SELECTED_UNDO==='1') && editorPid!==child.pid) {
    try { process.kill(editorPid, 'SIGKILL'); } catch (error) { if (error.code!=='ESRCH') throw error; }
   }
   if(child.exitCode===null){child.kill('SIGTERM');await childExit(child);}log.end();

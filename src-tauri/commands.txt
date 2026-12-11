@@ -32,6 +32,8 @@ fonts::load_canvas_font
 generation::prepare_generation
 generation::get_generation
 generation::list_generations
+generation::get_request_history_entry
+generation::reply_to_request_history_entry
 generation::get_past_generation
 generation::start_generation
 generation::retry_generation
@@ -51,6 +53,8 @@ project_location::set_show_start_page
 project_location::set_editor_theme
 project_location::set_editor_ui_scale
 project_location::set_editor_layout
+project_location::get_element_request_drafts
+project_location::set_element_request_draft
 project_location::set_recent_commands
 project_location::set_paste_mode
 project_location::set_export_folders

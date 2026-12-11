@@ -132,6 +132,7 @@ pub(super) struct PropertyInput {
     pub(super) commit: Commit,
     pub(super) preview: Option<TextPreview>,
     pub(super) enter_commits: bool,
+    pub(super) wheel_commit: Option<Task<()>>,
     pub(super) rule: Option<FieldRule>,
 }
 
@@ -184,6 +185,44 @@ pub(super) fn shown_number(value: f64) -> String {
     } else {
         rounded.to_string()
     }
+}
+
+fn property_hover_name(key: &str) -> Option<&'static str> {
+    Some(match key {
+        "property-width" => "Width",
+        "property-height" => "Height",
+        "property-x" => "X position",
+        "property-y" => "Y position",
+        "property-rotation" => "Rotation",
+        "property-sizing-width" => "Width sizing: Fixed, Hug content, or Fill available space",
+        "property-sizing-height" => "Height sizing: Fixed, Hug content, or Fill available space",
+        "property-limit-minWidth" => "Minimum width",
+        "property-limit-maxWidth" => "Maximum width",
+        "property-limit-minHeight" => "Minimum height",
+        "property-limit-maxHeight" => "Maximum height",
+        "property-padding" => "Padding inside the container",
+        "property-padding-top" => "Top padding",
+        "property-padding-right" => "Right padding",
+        "property-padding-bottom" => "Bottom padding",
+        "property-padding-left" => "Left padding",
+        "property-text-size" => "Font size",
+        "property-text-weight" => "Font weight",
+        "property-text-line-height" => "Line height",
+        "property-text-letter-spacing" => "Letter spacing",
+        "property-stroke-width" => "Stroke width",
+        "property-radius" => "Corner radius",
+        "property-opacity" | "property-opacity-slider" => "Opacity",
+        "property-color-filter" => "Colour filter",
+        "property-filter-strength" | "property-filter-slider" => "Filter strength",
+        "property-shadow-x" => "Horizontal shadow offset",
+        "property-shadow-y" => "Vertical shadow offset",
+        "property-shadow-blur" => "Shadow blur",
+        "property-css-animation" => "Animation",
+        "property-css-animation-dur" => "Animation duration",
+        "property-css-animation-delay" => "Animation delay",
+        "property-css-hover" => "Hover effect",
+        _ => return None,
+    })
 }
 
 pub(super) enum NumberFieldPrefix<'a> {
@@ -293,6 +332,9 @@ impl AppView {
             if !commit_now {
                 return;
             }
+            if let Some(field) = s.property_fields.inputs.get_mut(&owned) {
+                field.wheel_commit = None;
+            }
             let Some((text, initial, commit, rule)) =
                 s.property_fields.inputs.get(&owned).map(|field| {
                     (
@@ -352,6 +394,7 @@ impl AppView {
                 commit,
                 preview: None,
                 enter_commits,
+                wheel_commit: None,
                 rule,
             },
         );
@@ -592,6 +635,35 @@ impl AppView {
         )
     }
 
+    fn queue_property_wheel_commit(&mut self, key: String, value: String, cx: &mut Context<Self>) {
+        let Some(field) = self.property_fields.inputs.get_mut(&key) else {
+            return;
+        };
+        field.wheel_commit = Some(cx.spawn(async move |view, cx| {
+            loop {
+                // Accumulate a wheel burst and wait for any earlier edit to settle.
+                Timer::after(Duration::from_millis(75)).await;
+                let done = view.update(cx, |s, cx| {
+                    if s.properties_busy() {
+                        return false;
+                    }
+                    if let Some(field) = s.property_fields.inputs.get(&key)
+                        && field.initial != value
+                        && field.state.read(cx).value().as_str() == value
+                    {
+                        let commit = field.commit.clone();
+                        commit(s, &value, cx);
+                        cx.notify();
+                    }
+                    true
+                });
+                if done.unwrap_or(true) {
+                    break;
+                }
+            }
+        }));
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn number_field_frame(
         &mut self,
@@ -628,13 +700,13 @@ impl AppView {
         let nudge_commit = commit_rc.clone();
         let scroll_state = state.clone();
         let scroll_rule = rule;
-        let scroll_commit = commit_rc;
+        let scroll_key = key.to_owned();
         let frame = div()
             .relative()
             .w_full()
             .when(busy, |field| field.opacity(0.4).cursor_default())
             .on_scroll_wheel(cx.listener(move |s, e: &ScrollWheelEvent, window, cx| {
-                if busy || !scroll_state.read(cx).focus_handle(cx).is_focused(window) {
+                if !scroll_state.read(cx).focus_handle(cx).is_focused(window) {
                     return;
                 }
                 let dy = f64::from(e.delta.pixel_delta(px(16.)).y);
@@ -644,22 +716,22 @@ impl AppView {
                 cx.stop_propagation();
                 let dir = if dy > 0.0 { 1.0 } else { -1.0 };
                 let step = if e.modifiers.shift { 10.0 } else { 1.0 };
-                let current = number(&scroll_state.read(cx).value()).unwrap_or(0.0);
-                let mut next = (current + dir * step).round();
-                if let Some(min) = scroll_rule.min {
-                    next = next.max(min);
-                }
-                if let Some(max) = scroll_rule.max {
-                    next = next.min(max);
-                }
+                let text = scroll_state.read(cx).value();
+                let current = number(&text).unwrap_or(0.0);
+                let mut next = clamp_number(
+                    (current + dir * step).round(), scroll_rule.min, scroll_rule.max,
+                );
                 if let Some(normalise) = &scroll_rule.normalise {
                     next = normalise(next);
                 }
                 let formatted = shown_number(next);
+                if text.as_str() == formatted {
+                    return;
+                }
                 scroll_state.update(cx, |input, cx| {
                     input.set_value(formatted.clone(), window, cx)
                 });
-                scroll_commit(s, &formatted, cx);
+                s.queue_property_wheel_commit(scroll_key.clone(), formatted, cx);
                 cx.notify();
             }))
             .when(!busy, |field| {
@@ -743,6 +815,7 @@ impl AppView {
                 cx,
             ),
         };
+        let field = field.when_some(property_hover_name(key), |field, name| field.tooltip(crate::ui::tip(name)));
         frame.child(field).children(hint)
     }
 
@@ -849,7 +922,7 @@ impl AppView {
         preview: impl Fn(&AppView, f64) -> Option<(Project, Option<Uuid>)> + 'static,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Div {
+    ) -> Stateful<Div> {
         let busy = self.properties_busy();
         let settle: SliderCommit = Rc::new(commit);
         self.property_fields.slider_commit = Some(settle);
@@ -890,7 +963,9 @@ impl AppView {
             state.update(cx, |state, cx| state.set_value(shown as f32, window, cx));
         }
         let t = crate::theme::tokens(cx);
-        div().w_full().when(busy, |el| el.opacity(0.4)).child(
+        div().id(SharedString::from(format!("{key}-hover")))
+            .when_some(property_hover_name(key), |field, name| field.tooltip(crate::ui::tip(name)))
+            .w_full().when(busy, |el| el.opacity(0.4)).child(
             Slider::new(&state)
                 .horizontal()
                 .w_full()
@@ -1128,7 +1203,7 @@ impl AppView {
         choose: impl Fn(&mut AppView, &str, &mut Context<AppView>) + 'static,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Div {
+    ) -> Stateful<Div> {
         let busy = self.properties_busy();
         let (state, fresh) = self.fields.labelled_choice(
             key,
@@ -1156,6 +1231,8 @@ impl AppView {
             .detach();
         }
         div()
+            .id(SharedString::from(format!("{key}-hover")))
+            .when_some(property_hover_name(key), |field, name| field.tooltip(crate::ui::tip(name)))
             .flex_none()
             .when(busy, |row| row.opacity(0.4).cursor_default())
             .child(crate::ui::props_caret(&state, width.unwrap_or(px(32.)), cx).disabled(busy))

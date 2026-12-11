@@ -1,5 +1,28 @@
 use super::*;
 impl AppView {
+    pub(super) fn refresh_version_history(&mut self, cx: &mut Context<Self>) {
+        let project = json!(self.session.project().id);
+        if self.cache.get("version-history-project") != Some(&project)
+            || self.workspace["project"].is_null()
+        {
+            self.cache.remove("get_project_history");
+            self.cache.remove("history-mode");
+        }
+        self.cache
+            .insert("version-history-project".into(), project.clone());
+        self.cache.remove("version-history-query");
+        if self.workspace["project"].is_object() {
+            let query = json!(Uuid::new_v4());
+            self.cache
+                .insert("version-history-query".into(), query.clone());
+            self.invoke(
+                "get_project_history",
+                json!({"projectId": project, "query": query}),
+                cx,
+            );
+        }
+    }
+
     pub(super) fn invoke(&mut self, command: &str, args: Value, cx: &mut Context<Self>) {
         if !self.grouping && Self::mutates_history(command) {
             self.history_group = 0;
@@ -24,6 +47,12 @@ impl AppView {
         {
             return;
         }
+        if command == "set_element_request_draft" {
+            self.native_queue.retain(|(queued, value, _)| {
+                queued != command || value["projectId"] != args["projectId"]
+                    || value["elementId"] != args["elementId"]
+            });
+        }
         if Self::ordered(command) {
             let project = if !matches!(
                 command,
@@ -35,6 +64,7 @@ impl AppView {
                     | "close_project"
                     | "__close_project"
                     | "recover_project"
+                    | "set_element_request_draft"
             ) {
                 Some(self.session.project().id)
             } else {
@@ -78,6 +108,7 @@ impl AppView {
                 | "__close_project"
                 | "get_workspace"
                 | "edit_project"
+                | "set_element_request_draft"
                 | "rename_project"
                 | "undo_project"
                 | "redo_project"
@@ -228,6 +259,7 @@ impl AppView {
             }
             if matches!(command.as_str(), "undo_project" | "redo_project")
                 && self.workspace["project"].is_object()
+                && args.get("revision").is_none()
             {
                 let project = self.session.project();
                 args["projectId"] = json!(project.id);
@@ -241,6 +273,7 @@ impl AppView {
     pub(super) fn poll(&mut self, cx: &mut Context<Self>) {
         let mut generation_notice = None;
         let mut inline_edit_notice = false;
+        let mut checkpoint_notice = None;
         while let Ok((name, value)) = self.backend.events.try_recv() {
             if name == "update-progress" {
                 self.cache.insert(name, value);
@@ -257,6 +290,10 @@ impl AppView {
                 && value["projectId"].as_str() == Some(&self.session.project().id.to_string())
             {
                 inline_edit_notice = true;
+            } else if name == "project-checkpoint-updated"
+                && value["projectId"] == json!(self.session.project().id)
+            {
+                checkpoint_notice = Some(value);
             }
         }
         let mut complete = vec![];
@@ -289,7 +326,10 @@ impl AppView {
             }
         }
         for (name, args, project, started, preview, result) in complete {
-            if project.is_some_and(|id| id != self.session.project().id) {
+            if project.is_some_and(|id| id != self.session.project().id)
+                || (name == "get_project_history"
+                    && args.get("query") != self.cache.get("version-history-query"))
+            {
                 continue;
             }
             if preview.is_some_and(|epoch| epoch != self.preview_epoch) {
@@ -343,6 +383,14 @@ impl AppView {
                 Err(error) => {
                     if let Some(page) = release {
                         self.refresh_geometry_page(page);
+                    }
+                    if name == "set_element_request_draft" {
+                        self.cache.remove("exit-after-request-drafts");
+                    }
+                    if name == "get_element_request_drafts"
+                        && let Ok(project) = serde_json::from_value::<Uuid>(args["projectId"].clone())
+                    {
+                        self.request_drafts_loaded.insert(project);
                     }
                     if matches!(name.as_str(), "get_web_search_settings" | "set_web_search_settings" | "remove_web_search_key") {
                         self.cache.insert("web-search-settings-error".into(), json!(
@@ -448,6 +496,13 @@ impl AppView {
                         cx.notify();
                         continue;
                     }
+                    if matches!(name.as_str(), "get_request_history_entry" | "reply_to_request_history_entry") {
+                        if self.request_history_matches(&args) {
+                            self.cache.insert(format!("{name}-error"), json!(message));
+                        }
+                        cx.notify();
+                        continue;
+                    }
                     let export_failure = matches!(
                         name.as_str(),
                         "prepare_export"
@@ -528,6 +583,10 @@ impl AppView {
                 self.next_native(cx);
             }
         }
+        if !self.saving_element_requests() && self.cache.remove("exit-after-request-drafts").is_some() {
+            self.finish_exit_or_update(cx);
+            return;
+        }
         if inline_edit_notice
             && !self.pending.iter().any(|p| p.command == "get_inline_edit")
         {
@@ -545,6 +604,33 @@ impl AppView {
             })
         {
             self.poll_generation(cx);
+        }
+        if let Some(value) = checkpoint_notice
+            && value["projectId"] == json!(self.session.project().id)
+        {
+            if self.panel == Some("history") && !self.panels_hidden && value["error"].is_null() {
+                self.refresh_version_history(cx);
+            }
+            let mut error_changed = false;
+            if let Some(workspace) = self.workspace.as_object_mut() {
+                if let Some(error) = value["error"].as_str() {
+                    workspace.insert(
+                        "recoveryError".into(),
+                        json!(format!("Could not checkpoint the edit: {error}")),
+                    );
+                    error_changed = true;
+                } else if workspace
+                    .get("recoveryError")
+                    .and_then(Value::as_str)
+                    .is_some_and(|error| error.starts_with("Could not checkpoint the edit:"))
+                {
+                    workspace.insert("recoveryError".into(), Value::Null);
+                    error_changed = true;
+                }
+            }
+            if error_changed {
+                cx.notify();
+            }
         }
         if self
             .preview_wait
@@ -594,6 +680,13 @@ impl AppView {
                     json!({"projectId": self.session.project().id}),
                     cx,
                 );
+            }
+            let draft_run = format!("sent-element-requests:{}", self.session.project().id);
+            if self.cache.contains_key(&draft_run)
+                && !self.cache.contains_key("inline-edit")
+                && !self.pending.iter().any(|p| p.command == "get_inline_edit")
+            {
+                self.invoke("get_inline_edit", json!({"projectId":self.session.project().id}), cx);
             }
             let generating = self.cache.get("generation").is_some_and(|v| {
                 matches!(v["status"].as_str(), Some("generating" | "applying"))
@@ -703,6 +796,14 @@ impl AppView {
                 workspace.picture_ids,
             ),
         };
+        if name == "get_element_request_drafts" {
+            self.receive_element_request_drafts(&args, value);
+            cx.notify();
+            return;
+        }
+        if name == "set_element_request_draft" {
+            return;
+        }
         if matches!(name, "get_web_search_settings" | "set_web_search_settings" | "remove_web_search_key") {
             self.cache.remove("web-search-settings-error");
             self.cache.remove("web-search-provider-draft");
@@ -767,6 +868,17 @@ impl AppView {
         {
             return;
         }
+        if matches!(name, "list_generations" | "get_request_history_entry" | "reply_to_request_history_entry")
+            && (self.workspace["project"].is_null() || args["projectId"] != json!(previous_project))
+        {
+            return;
+        }
+        if name == "get_request_history_entry" && !self.request_history_matches(&args) {
+            return;
+        }
+        if name == "get_request_history_entry" {
+            self.cache.remove("get_request_history_entry-error");
+        }
         if matches!(name, "edit_project" | "undo_project" | "redo_project")
             && value.get("geometryDelta").is_some()
         {
@@ -800,6 +912,10 @@ impl AppView {
         if previous_project != self.session.project().id && self.workspace["project"].is_object() {
             let id = self.session.project().id;
             self.invoke("get_export_job", json!({"projectId":id}), cx);
+            self.invoke("get_inline_edit", json!({"projectId":id}), cx);
+            if self.panel == Some("generation") {
+                self.show_panel("generation", cx);
+            }
         }
         if matches!(name, "get_workspace" | "get_app_settings")
             && !self.cache.contains_key("startup-restored")
@@ -845,13 +961,36 @@ impl AppView {
         if name == "apply_generation" {
             self.cache.remove("generation-apply-error");
             self.invoke("get_generation", json!({"projectId":self.session.project().id}), cx);
+            self.refresh_request_history("generation", &args["jobId"], cx);
         }
         if matches!(
             name,
-            "start_inline_edit" | "get_inline_edit" | "cancel_inline_edit"
+            "start_inline_edit" | "get_inline_edit" | "cancel_inline_edit" | "reply_to_request_history_entry"
         ) && !value.is_null()
         {
+            self.settle_element_requests(name, &args, &value, cx);
             if value["projectId"] == json!(self.session.project().id) {
+                let changed = self.cache.get("inline-edit").is_none_or(|run| {
+                    run["runId"] != value["runId"] || run["status"] != value["status"]
+                });
+                if name == "reply_to_request_history_entry" && self.request_history_matches(&args) {
+                    if value["status"] == "failed" {
+                        self.cache.insert("reply_to_request_history_entry-error".into(), value["error"].clone());
+                    } else {
+                        self.fields.reset(&format!("request-history-reply:{}", args["requestId"].as_str().unwrap_or_default()));
+                        self.select_request_history(json!({
+                            "projectId":value["projectId"],"requestId":value["runId"],"source":"inline"
+                        }), cx);
+                    }
+                }
+                if changed {
+                    self.refresh_request_history("inline", &value["runId"], cx);
+                }
+            }
+            let dismissed = format!("inline-dismissed:{}", self.session.project().id);
+            if value["projectId"] == json!(self.session.project().id)
+                && self.cache.get(&dismissed) != Some(&value["runId"])
+            {
                 self.cache.insert("inline-edit".into(), value.clone());
                 if let Some(turns) = value["history"].as_array()
                     && !turns.is_empty()
@@ -930,6 +1069,9 @@ impl AppView {
         if generation_reply && !value.is_null() {
             let previous = self.cache.get("generation").cloned().unwrap_or_default();
             self.cache.insert("generation".into(), value.clone());
+            if previous["jobId"] != value["jobId"] || previous["status"] != value["status"] {
+                self.refresh_request_history("generation", &value["jobId"], cx);
+            }
             if name != "get_generation" {
                 self.cache.remove("generation-apply-error");
             }
@@ -1073,16 +1215,22 @@ impl AppView {
         if matches!(name, "set_recent_project_pin" | "forget_recent_project") {
             self.invoke("get_recent_projects", json!({}), cx);
         }
-        if matches!(
-            name,
-            "restore_version"
-                | "switch_alternative"
-                | "create_alternative"
-                | "rename_alternative"
-                | "delete_alternative"
-                | "compact_history"
-        ) {
-            self.invoke("get_project_history", json!({}), cx);
+        if self.panel == Some("history")
+            && !self.panels_hidden
+            && (previous_project != self.session.project().id
+                || value["status"] == "saved"
+                || matches!(
+                    name,
+                    "close_project"
+                        | "restore_version"
+                        | "switch_alternative"
+                        | "create_alternative"
+                        | "rename_alternative"
+                        | "delete_alternative"
+                        | "compact_history"
+                ))
+        {
+            self.refresh_version_history(cx);
         }
         if name == "autosave_project"
             && let Some(workspace) = self.workspace.as_object_mut()
@@ -1431,6 +1579,9 @@ impl AppView {
                 self.inline_text = None;
                 self.text_draft = None;
                 self.request_draft = None;
+                self.open_element_request = None;
+                self.fields.reset_prefix("request-element:");
+                self.fields.reset("request-draft");
                 self.width_preview = None;
                 self.width_slider = None;
                 self.fields.reset("asset-search");
@@ -1454,6 +1605,8 @@ impl AppView {
                 self.fields.reset_prefix("rule-input-");
                 self.fields.reset_prefix("style-edit-");
                 self.fields.reset_prefix("property");
+                self.clear_request_history_selection();
+                self.cache.remove("request-history-limit");
                 self.fields.reset("export-folder");
                 self.cache.remove("export-folder-watch");
                 self.cache.remove("export-error");
@@ -1520,6 +1673,12 @@ impl AppView {
                 self.home = false;
             }
         } else {
+            if self.panel == Some("generation") {
+                self.panel = None;
+            }
+            self.clear_request_history_selection();
+            self.cache.remove("list_generations");
+            self.fields.reset_prefix("request-history-reply:");
             self.play = None;
             self.home = true;
             self.web = None;
@@ -1618,6 +1777,10 @@ impl AppView {
         }
     }
     pub(super) fn finish_exit_or_update(&mut self, cx: &mut Context<Self>) {
+        if self.saving_element_requests() {
+            self.cache.insert("exit-after-request-drafts".into(), json!(true));
+            return;
+        }
         self.web = None;
         self.import_web = None;
         if let Some(version) = self.cache.get("update-version").cloned() {
@@ -1722,6 +1885,8 @@ fn advertises_picture_cache(command: &str) -> bool {
         "get_workspace"
             | "get_generation"
             | "list_generations"
+            | "get_request_history_entry"
+            | "reply_to_request_history_entry"
             | "get_export_job"
             | "get_identity_analysis"
             | "get_app_settings"

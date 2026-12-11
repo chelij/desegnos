@@ -1,6 +1,9 @@
 use super::*;
 use gpui_component::input::Input;
 
+#[path = "code_drawer_format.rs"]
+mod formatting;
+
 pub(super) const CODE_DRAWER_HEIGHT: f32 = 240.;
 
 impl AppView {
@@ -59,30 +62,24 @@ impl AppView {
         let revision = self.session.project().revision;
         let tab = self.code_drawer_tab;
         let field_key = "code-drawer-editor";
-        let code = self.active_page_code(page_id);
-        let source_text = Self::code_tab_text(&code, tab).to_owned();
-
-        let needs_sync = self.code_drawer_page != Some((page_id, revision))
-            || !self.fields.contains(field_key);
-        let input = self.fields.state(
-            field_key,
-            source_text.clone(),
-            FieldMode::Multiline,
-            window,
-            cx,
-        );
+        let needs_sync = self.code_drawer_page.as_ref().is_none_or(|(page, rev, _)| {
+            (*page, *rev) != (page_id, revision)
+        }) || !self.fields.contains(field_key);
+        let input = self.fields.state(field_key, "", FieldMode::Multiline, window, cx);
         if needs_sync {
-            let text_for_sync = source_text.clone();
+            let code = self.active_page_code(page_id);
+            let source = Self::code_tab_text(&code, tab);
+            let formatted = SharedString::from(formatting::display_source(tab, source).into_owned());
             input.update(cx, |state, cx| {
-                if state.value().as_ref() != text_for_sync.as_str() {
-                    state.set_value(text_for_sync, window, cx);
+                if state.value() != formatted {
+                    state.set_value(formatted.clone(), window, cx);
                 }
             });
-            self.code_drawer_page = Some((page_id, revision));
+            self.code_drawer_page = Some((page_id, revision, formatted));
         }
 
-        let current_text = input.read(cx).value().to_string();
-        let dirty = current_text != source_text;
+        let baseline = self.code_drawer_page.as_ref()?.2.clone();
+        let dirty = input.read(cx).value().as_ref() != baseline.as_ref();
         let t = crate::theme::tokens(cx);
         let width = (f64::from(window.viewport_size().width) - LEFT - self.right_inset()).max(240.);
 
@@ -204,7 +201,9 @@ impl AppView {
                         && (e.keystroke.modifiers.control || e.keystroke.modifiers.platform)
                     {
                         let text = key_input.read(cx).value().to_string();
-                        s.commit_code_drawer(page_id, tab, text, cx);
+                        if text.as_str() != baseline.as_ref() {
+                            s.commit_code_drawer(page_id, tab, text, cx);
+                        }
                         cx.stop_propagation();
                     }
                 }))

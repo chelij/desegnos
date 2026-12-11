@@ -27,6 +27,8 @@ struct CopyInsertion {
     elements: Vec<Element>,
 }
 
+const CONTEXT_ROW_HEIGHT: f32 = 28.;
+
 fn popup_surface<D: Styled>(frame: D, radius: f32, cx: &App) -> D {
     let theme = crate::theme::tokens(cx);
     frame
@@ -271,7 +273,7 @@ impl AppView {
                 h.editable
                     && super::properties::is_text_kind(&h.element.kind)
                     && browser_hit.map_or_else(
-                        || world_contains(h.rect, wx, wy),
+                        || h.contains_world((wx, wy)),
                         |hit| hit == Some((h.page, h.element.id, h.size)),
                     )
             })
@@ -284,7 +286,10 @@ impl AppView {
             cx.notify();
             return;
         }
-        let resize = if pan {
+        if !pan && self.tool == "transform" && self.begin_artwork_drag(e.position, cx) {
+            return;
+        }
+        let resize = if pan || self.tool == "transform" {
             None
         } else {
             self.selection_bounds().and_then(|rect| {
@@ -307,7 +312,7 @@ impl AppView {
                 self.hits
                     .iter()
                     .rev()
-                    .find(|h| h.editable && world_contains(h.rect, wx, wy))
+                    .find(|h| h.editable && h.contains_world((wx, wy)))
                     .map(|h| (h.page, h.element.id, h.size))
             });
             if e.modifiers.shift || e.modifiers.control || e.modifiers.platform {
@@ -936,13 +941,44 @@ impl AppView {
                 .iter()
                 .rev()
                 .find(|h| {
-                    h.parent.is_none() && h.painted && world_contains(h.rect, wx, wy)
+                    h.parent.is_none() && h.painted && h.contains_world((wx, wy))
                 })
                 .map(|h| (h.page, h.element.id, h.size))
         };
         if hovered != self.hovered_layer {
             self.hovered_layer = hovered;
             cx.notify();
+        }
+    }
+
+    pub(super) fn start_guide(&mut self, position: Point<Pixels>, horizontal: bool) {
+        let (x, y) = transform::camera_world(self.camera, position);
+        let id = Uuid::new_v4();
+        self.user_guides.push(UserGuide {
+            id,
+            horizontal,
+            position: (if horizontal { y } else { x }).round(),
+        });
+        self.guide_drag[usize::from(horizontal)] = Some(id);
+    }
+
+    pub(super) fn grab_guide(&mut self, id: Uuid, horizontal: bool, click_count: usize) {
+        if click_count >= 2 {
+            self.user_guides.retain(|guide| guide.id != id);
+            self.guide_drag[usize::from(horizontal)] = None;
+        } else {
+            self.guide_drag[usize::from(horizontal)] = Some(id);
+        }
+    }
+
+    fn move_guides(&mut self, position: Point<Pixels>, snap: bool) {
+        let (x, y) = transform::camera_world(self.camera, position);
+        let step = if snap { 10. } else { 1. };
+        for guide in &mut self.user_guides {
+            let axis = usize::from(guide.horizontal);
+            if self.guide_drag[axis] == Some(guide.id) {
+                guide.position = ([x, y][axis] / step).round() * step;
+            }
         }
     }
 
@@ -958,17 +994,11 @@ impl AppView {
         {
             return;
         }
-        if let Some((guide_id, horizontal)) = self.guide_drag {
-            let world = transform::camera_world(self.camera, e.position);
-            let pos = if horizontal { world.1 } else { world.0 };
-            let pos = if e.modifiers.shift {
-                (pos / 10.0).round() * 10.0
-            } else {
-                pos.round()
-            };
-            if let Some(guide) = self.user_guides.iter_mut().find(|g| g.id == guide_id) {
-                guide.position = pos;
-            }
+        if self.move_artwork_drag(e.position, e.modifiers.shift, cx) {
+            return;
+        }
+        if self.guide_drag.iter().any(Option::is_some) {
+            self.move_guides(e.position, e.modifiers.shift);
             cx.notify();
             return;
         }
@@ -1283,19 +1313,21 @@ impl AppView {
         {
             return;
         }
-        if let Some((guide_id, horizontal)) = self.guide_drag.take() {
-            let in_ruler = if horizontal {
-                f64::from(e.position.y) - TOP < 20.0
-            } else {
-                f64::from(e.position.x) - LEFT < 20.0
-            };
-            if in_ruler {
-                self.user_guides.retain(|g| g.id != guide_id);
-            }
+        if e.button == MouseButton::Left && self.finish_artwork_drag(e.position, e.modifiers.shift, cx) {
+            return;
+        }
+        if e.button == MouseButton::Left && self.guide_drag.iter().any(Option::is_some) {
+            let [vertical, horizontal] = std::mem::take(&mut self.guide_drag);
+            let ruler = f64::from(view::RULER);
+            self.user_guides.retain(|guide| {
+                (Some(guide.id) != vertical || f64::from(e.position.x) >= LEFT + ruler)
+                    && (Some(guide.id) != horizontal || f64::from(e.position.y) >= TOP + ruler)
+            });
             cx.notify();
             return;
         }
-        if self.cache.remove("ai-card-drag").is_some() {
+        if let Some(drag) = self.cache.remove("ai-card-drag") {
+            self.finish_request_draft_drag(&drag, cx);
             cx.notify();
             return;
         }
@@ -2181,7 +2213,11 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        if self.tool != "select"
+        let transforming = self.tool == "transform";
+        if (self.tool != "select" && !transforming)
+            || self.artwork_drag.is_some()
+            || self.open_element_request.is_some()
+            || self.request_draft.is_some()
             || self.drag.is_some()
             || self.play.is_some()
             || self.inline_text.is_some()
@@ -2195,7 +2231,7 @@ impl AppView {
             return div().into_any_element();
         };
         let [x, y, zoom] = self.camera;
-        let (view_width, _) = self.canvas_view(window);
+        let (view_width, view_height) = self.canvas_view(window);
         let screen = Rect {
             x: x - LEFT + bounds.x * zoom,
             y: y - TOP + bounds.y * zoom,
@@ -2211,6 +2247,7 @@ impl AppView {
             + 5.
             + 52.
             + 27. * 4.
+            + 77.
             + if wide { 9. } else { 8. }
             + 4.
             + 2.;
@@ -2219,10 +2256,11 @@ impl AppView {
             .max(half)
             .min((view_width - half).max(half));
         let left = centre - width / 2.;
-        let above = screen.y - 8. - SELECTION_BAR_HEIGHT;
-        let below = screen.y < 52. || self.selection_bar_hits_label(left, above, width);
+        let above = screen.y - if transforming { 37. } else { 8. } - SELECTION_BAR_HEIGHT;
+        let below = (transforming && screen.y + screen.height + 12. + SELECTION_BAR_HEIGHT <= view_height)
+            || screen.y < 52. || self.selection_bar_hits_label(left, above, width);
         let top = if below {
-            screen.y + screen.height + 8.
+            screen.y + screen.height + if transforming { 12. } else { 8. }
         } else {
             above
         };
@@ -2425,6 +2463,15 @@ impl AppView {
             )
             .tooltip(bar_tooltip(Self::label_of("askAI"))),
         );
+        let tokens = crate::theme::tokens(cx);
+        let button = self.bar_button(
+            "selection-transform".into(), Some(76.), true,
+            div().flex().items_center().gap_1()
+                .child(icon("tool-transform", 14., tokens.text)).child("Transform"),
+            |s, _, cx| { s.toggle_artwork_tool(); cx.notify(); },
+            cx,
+        ).tooltip(bar_tooltip("Transform · Q".into()));
+        bar = bar.child(if transforming { crate::ui::active(button, cx) } else { button });
         let hyperlink = self.selection_hyperlink();
         let link_target = self
             .selection()
@@ -2771,7 +2818,7 @@ impl AppView {
         self.hits
             .iter()
             .rev()
-            .find(|h| h.painted && world_contains(h.rect, x, y))
+            .find(|h| h.painted && h.contains_world((x, y)))
             .map(|h| (h.page, h.element.id, h.size))
     }
     pub(super) fn context_click(
@@ -2943,27 +2990,32 @@ impl AppView {
         }
     }
 
+    pub(super) fn context_menu_bounds(&self, window: &Window) -> Option<Bounds<Pixels>> {
+        let position = self.context_menu?;
+        let viewport = window.viewport_size();
+        let width = px(220.);
+        let rows = self.context_handles.len() as f32;
+        let height = px(rows * CONTEXT_ROW_HEIGHT + (rows - 1.) + 10.);
+        let margin = px(8.);
+        let left = position.x.min(viewport.width - width - margin).max(margin);
+        let top = position.y.min(viewport.height - height - margin).max(margin);
+        Some(Bounds::new(point(left, top), size(width, height)))
+    }
+
     pub(super) fn render_context_menu(
         &self,
         window: &Window,
         cx: &Context<Self>,
     ) -> Option<AnyElement> {
-        let position = self.context_menu?;
+        let bounds = self.context_menu_bounds(window)?;
         let items = self.context_entries();
-        let row_height = 28.;
-        let width = 220.;
-        let height = items.len() as f64 * row_height + 10.;
-        let margin = 8.;
-        let left =
-            f64::from(position.x).min(f64::from(window.viewport_size().width) - width - margin);
-        let top =
-            f64::from(position.y).min(f64::from(window.viewport_size().height) - height - margin);
         let frame = div()
             .id("canvas-context-menu")
             .absolute()
-            .left(px(left.max(margin) as f32))
-            .top(px(top.max(margin) as f32))
-            .min_w(px(width as f32))
+            .left(bounds.origin.x)
+            .top(bounds.origin.y)
+            .w(bounds.size.width)
+            .h(bounds.size.height)
             .flex()
             .flex_col()
             .gap(px(1.))
@@ -2979,7 +3031,7 @@ impl AppView {
             let name = action.to_owned();
             let mut row = div()
                 .id(SharedString::from(format!("context-menu-{action}")))
-                .h(px(row_height as f32))
+                .h(px(CONTEXT_ROW_HEIGHT))
                 .w_full()
                 .flex()
                 .items_center()
@@ -3021,6 +3073,6 @@ impl AppView {
             }
             menu = menu.child(row);
         }
-        Some(menu.into_any_element())
+        Some(self.occlude_canvas(menu).into_any_element())
     }
 }

@@ -111,9 +111,177 @@ fn validate_svg_paint(value: &str) -> Result<()> {
     Ok(())
 }
 
+/// Resolve saved page appearance for SVG pictures in the editor's browser bundle.
+pub fn svg_for_scheme(bytes: &[u8], scheme: &str) -> Option<Vec<u8>> {
+    let source = std::str::from_utf8(bytes).ok()?;
+    const FEATURE: &[u8] = b"prefers-color-scheme";
+    if !bytes.windows(FEATURE.len()).any(|word| word.eq_ignore_ascii_case(FEATURE)) {
+        return None;
+    }
+
+    let mut reader = Reader::from_str(source);
+    let mut output = String::new();
+    let mut copied = 0;
+    loop {
+        match reader.read_event().ok()? {
+            Event::Start(style) if style.name().as_ref() == "style" => {
+                let start = reader.buffer_position() as usize;
+                let text = reader.read_text(style.name()).ok()?;
+                let raw = text.as_ref();
+                let css = match raw
+                    .trim()
+                    .strip_prefix("<![CDATA[")
+                    .and_then(|css| css.strip_suffix("]]>"))
+                {
+                    Some(css) => std::borrow::Cow::Borrowed(css),
+                    None => quick_xml::escape::unescape(raw).ok()?,
+                };
+                if let Some(replacement) = stylesheet_for_scheme(&css, scheme) {
+                    output.push_str(&source[copied..start]);
+                    output.push_str(&quick_xml::escape::escape(replacement));
+                    copied = start + raw.len();
+                }
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    if copied == 0 {
+        return None;
+    }
+    output.push_str(&source[copied..]);
+    Some(output.into_bytes())
+}
+
+fn stylesheet_for_scheme(css: &str, scheme: &str) -> Option<String> {
+    use lightningcss::stylesheet::{ParserOptions, PrinterOptions, StyleSheet};
+    let mut sheet = StyleSheet::parse(css, ParserOptions::default()).ok()?;
+    if !apply_scheme_to_rules(&mut sheet.rules, scheme) {
+        return None;
+    }
+    sheet
+        .to_css(PrinterOptions::default())
+        .ok()
+        .map(|printed| printed.code)
+}
+
+fn apply_scheme_to_rules(rules: &mut lightningcss::rules::CssRuleList<'_>, scheme: &str) -> bool {
+    use lightningcss::{media_query::MediaType, rules::CssRule};
+    let mut changed = false;
+    for mut rule in std::mem::take(&mut rules.0) {
+        let nested = match &mut rule {
+            CssRule::Media(media) => {
+                if let [query] = media.query.media_queries.as_slice()
+                    && query.qualifier.is_none()
+                    && query.media_type == MediaType::All
+                    && let Some(matches) = query.condition.as_ref().and_then(|condition| {
+                        scheme_condition(condition, scheme)
+                    })
+                {
+                    if matches {
+                        apply_scheme_to_rules(&mut media.rules, scheme);
+                        rules.0.extend(std::mem::take(&mut media.rules.0));
+                    }
+                    changed = true;
+                    continue;
+                }
+                for query in &mut media.query.media_queries {
+                    if let Some(condition) = &mut query.condition {
+                        changed |= apply_scheme_to_condition(condition, scheme);
+                    }
+                }
+                &mut media.rules
+            }
+            CssRule::Supports(rule) => &mut rule.rules,
+            CssRule::LayerBlock(rule) => &mut rule.rules,
+            CssRule::Container(rule) => &mut rule.rules,
+            CssRule::Scope(rule) => &mut rule.rules,
+            CssRule::StartingStyle(rule) => &mut rule.rules,
+            CssRule::Style(rule) => &mut rule.rules,
+            CssRule::Nesting(rule) => &mut rule.style.rules,
+            _ => {
+                rules.0.push(rule);
+                continue;
+            }
+        };
+        changed |= apply_scheme_to_rules(nested, scheme);
+        rules.0.push(rule);
+    }
+    changed
+}
+
+fn scheme_condition(
+    condition: &lightningcss::media_query::MediaCondition<'_>,
+    scheme: &str,
+) -> Option<bool> {
+    use lightningcss::media_query::{MediaCondition, MediaFeature, MediaFeatureId, MediaFeatureName, MediaFeatureValue};
+    match condition {
+        MediaCondition::Feature(MediaFeature::Plain {
+            name: MediaFeatureName::Standard(MediaFeatureId::PrefersColorScheme),
+            value: MediaFeatureValue::Ident(value),
+        }) if value.0.eq_ignore_ascii_case("light") || value.0.eq_ignore_ascii_case("dark") => {
+            Some(value.0.eq_ignore_ascii_case(scheme))
+        }
+        MediaCondition::Feature(MediaFeature::Boolean {
+            name: MediaFeatureName::Standard(MediaFeatureId::PrefersColorScheme),
+        }) => Some(true),
+        MediaCondition::Not(inner) => scheme_condition(inner, scheme).map(|matches| !matches),
+        _ => None,
+    }
+}
+
+fn apply_scheme_to_condition(
+    condition: &mut lightningcss::media_query::MediaCondition<'_>,
+    scheme: &str,
+) -> bool {
+    use lightningcss::media_query::{
+        MediaCondition, MediaFeature, MediaFeatureComparison, MediaFeatureId, MediaFeatureName,
+        MediaFeatureValue,
+    };
+    let Some(matches) = scheme_condition(condition, scheme) else {
+        return match condition {
+            MediaCondition::Not(inner) => apply_scheme_to_condition(inner, scheme),
+            MediaCondition::Operation { conditions, .. } => {
+                conditions.iter_mut().fold(false, |changed, condition| {
+                    apply_scheme_to_condition(condition, scheme) || changed
+                })
+            }
+            _ => false,
+        };
+    };
+    // A viewport width cannot be negative. Leave other terms of compound queries intact.
+    *condition = MediaCondition::Feature(MediaFeature::Range {
+        name: MediaFeatureName::Standard(MediaFeatureId::Width),
+        operator: if matches {
+            MediaFeatureComparison::GreaterThanEqual
+        } else {
+            MediaFeatureComparison::LessThan
+        },
+        value: MediaFeatureValue::Length(lightningcss::values::length::Length::px(0.0)),
+    });
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::validate_svg;
+
+    #[test]
+    fn svg_scheme_resolution_preserves_other_media_conditions() {
+        let source = br#"<svg xmlns="http://www.w3.org/2000/svg"><style><![CDATA[
+            @media (prefers-color-scheme: dark) and (min-width: 40px) { rect { fill: red } }
+            @media (prefers-color-scheme: light) { rect { fill: blue } }
+        ]]></style><rect width="100" height="20"/></svg>"#;
+        for scheme in ["dark", "light"] {
+            let resolved = super::svg_for_scheme(source, scheme).unwrap();
+            super::validate_svg(&resolved).unwrap();
+            let svg = std::str::from_utf8(&resolved).unwrap();
+            assert!(!svg.contains("prefers-color-scheme"));
+            assert!(svg.contains("40px"));
+            assert!(svg.contains(r#"<rect width="100" height="20"/>"#));
+        }
+        assert_ne!(super::svg_for_scheme(source, "dark"), super::svg_for_scheme(source, "light"));
+    }
 
     #[test]
     fn colour_scheme_styles_pass_and_imports_and_external_urls_fail() {

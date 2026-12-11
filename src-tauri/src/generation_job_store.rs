@@ -447,7 +447,10 @@ impl GenerationJobStore {
             }
             match self.saved_job(project_id, id) {
                 Ok(Some(view)) => {
-                    let first_request = view.requirements.first_request_text();
+                    let first_request = view.requirements.layer_requests.first().map(|r| r.request.clone())
+                        .or_else(|| crate::request_log::frozen_requests(&view.requirements.markdown)
+                            .into_iter().next().map(|r| r.text))
+                        .unwrap_or_else(|| view.requirements.first_request_text());
                     let created_at = view
                         .created_at
                         .or_else(|| {
@@ -465,25 +468,18 @@ impl GenerationJobStore {
                     jobs.push(GenerationJobSummary {
                         job_id: id,
                         created_at,
-                        status: view.status,
+                        status: super::history_status(view.status),
+                        source: crate::request_log::RequestSource::Generation,
                         usage: view.usage,
-                        first_request,
-                        summary: view
-                            .candidate
-                            .map_or(view.message, |candidate| candidate.summary),
+                        first_request: first_request.chars().take(160).collect(),
+                        summary: view.candidate.map_or(view.message, |candidate| candidate.summary)
+                            .chars().take(300).collect(),
                     });
                 }
-                Ok(None) => {}
-                Err(_) => skipped += 1,
+                Ok(None) | Err(_) => skipped += 1,
             }
         }
-        jobs.sort_by(|a, b| {
-            b.created_at
-                .cmp(&a.created_at)
-                .then_with(|| b.job_id.cmp(&a.job_id))
-        });
-        let truncated = count > 4096 || jobs.len() > 100;
-        jobs.truncate(100);
+        let truncated = count > 4096;
         Ok(GenerationHistory {
             jobs,
             skipped,

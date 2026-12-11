@@ -44,6 +44,8 @@ struct DocumentReply {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Layout {
+    // Keep the browser backing surface fixed as the artwork crosses a canvas edge.
+    host: [i32; 4],
     viewport: [i32; 4],
     artwork: Rect,
     zoom: f64,
@@ -52,46 +54,61 @@ struct Layout {
 
 impl Layout {
     fn bounds(self) -> wry::Rect {
-        let [left, top, width, height] = self.viewport;
-        let s = self.scale;
+        let [left, top, width, height] = self.host;
         wry::Rect {
-            position: wry::dpi::LogicalPosition::new(
-                (f64::from(left) * s).round() as i32,
-                (f64::from(top) * s).round() as i32,
-            )
-            .into(),
-            size: wry::dpi::LogicalSize::new(
-                (f64::from(width) * s).round().max(1.) as i32,
-                (f64::from(height) * s).round().max(1.) as i32,
-            )
-            .into(),
+            position: wry::dpi::LogicalPosition::new(left, top).into(),
+            size: wry::dpi::LogicalSize::new(width, height).into(),
         }
     }
 
-    fn placement(self) -> String {
-        let [left, top, ..] = self.viewport;
-        let Rect {
-            x,
-            y,
-            width,
-            height,
-        } = self.artwork;
-        let s = self.scale;
-        let zoom = self.zoom;
-        let x = (x - f64::from(left)) * s;
-        let y = (y - f64::from(top)) * s;
-        let width = (width / zoom).round();
-        let height = (height / zoom).round();
-        let scaled_zoom = zoom * s;
-        format!("[{x},{y},{width},{height},{scaled_zoom}]")
+    fn origin(self) -> [f64; 2] {
+        [f64::from(self.host[0]) / self.scale, f64::from(self.host[1]) / self.scale]
+    }
+
+    fn placement(self) -> [f64; 5] {
+        let [left, top, ..] = self.host;
+        let Rect { x, y, width, height } = self.artwork;
+        [
+            (x * self.scale).round() - f64::from(left),
+            (y * self.scale).round() - f64::from(top),
+            (width / self.zoom).round(),
+            (height / self.zoom).round(),
+            self.zoom * self.scale,
+        ]
+    }
+
+    fn cutout(self, bounds: &[Bounds<Pixels>], native_input: bool) -> browser::CanvasCutout {
+        let [origin_x, origin_y, ..] = self.host;
+        let [x, y, width, height] = self.viewport;
+        let scale = self.scale;
+        let l = (f64::from(x) * scale).round() as i32 - origin_x;
+        let t = (f64::from(y) * scale).round() as i32 - origin_y;
+        let r = (f64::from(x + width) * scale).round() as i32 - origin_x;
+        let b = (f64::from(y + height) * scale).round() as i32 - origin_y;
+        let rects = bounds.iter().filter_map(|rect| {
+            let left = ((f64::from(rect.left()) * scale).floor() as i32 - origin_x).max(l);
+            let top = ((f64::from(rect.top()) * scale).floor() as i32 - origin_y).max(t);
+            let right = ((f64::from(rect.right()) * scale).ceil() as i32 - origin_x).min(r);
+            let bottom = ((f64::from(rect.bottom()) * scale).ceil() as i32 - origin_y).min(b);
+            (right > left && bottom > top).then_some([left, top, right - left, bottom - top])
+        }).collect();
+        browser::CanvasCutout {
+            position: [origin_x, origin_y],
+            clip: [l, t, r - l, b - t],
+            rects,
+            native_input,
+        }
     }
 
     fn local_point(self, position: Point<Pixels>) -> Option<(f64, f64)> {
         let [left, top, width, height] = self.viewport;
         let x = f64::from(position.x) - f64::from(left);
         let y = f64::from(position.y) - f64::from(top);
-        (x >= 0. && x < f64::from(width) && y >= 0. && y < f64::from(height))
-            .then_some((x * self.scale, y * self.scale))
+        let [host_left, host_top] = self.origin();
+        (x >= 0. && x < f64::from(width) && y >= 0. && y < f64::from(height)).then_some((
+            (f64::from(position.x) - host_left) * self.scale,
+            (f64::from(position.y) - host_top) * self.scale,
+        ))
     }
 
     fn ruler_at(self, _position: Point<Pixels>) -> Option<usize> {
@@ -103,29 +120,33 @@ impl Layout {
         artwork: Rect,
         zoom: f64,
         scale: f64,
-        minimap: Option<[i32; 4]>,
     ) -> Option<Self> {
+        let screen_px = |value: f64| (value * scale).round() as i32;
+        let pin = |edge: i32, span: i32, start: i32, length: i32| {
+            if length <= span || start >= edge {
+                start
+            } else if start + length <= edge + span {
+                start + length - span
+            } else {
+                edge
+            }
+        };
+        let width = screen_px(f64::from(right - left)).max(1);
+        let height = screen_px(f64::from(bottom - top)).max(1);
+        // Follow a visible page edge with the native window. Across the middle
+        // of an oversized page, the window stays inside the editor viewport.
+        let host = [
+            pin(screen_px(f64::from(left)), width, screen_px(artwork.x), screen_px(artwork.width)),
+            pin(screen_px(f64::from(top)), height, screen_px(artwork.y), screen_px(artwork.height)),
+            width,
+            height,
+        ];
         let x = left.max(artwork.x.ceil() as i32);
         let y = top.max(artwork.y.ceil() as i32);
         let right = right.min((artwork.x + artwork.width).floor() as i32);
         let bottom = bottom.min((artwork.y + artwork.height).floor() as i32);
-        let (right, bottom) = match minimap {
-            Some([map_x, map_y, map_w, map_h])
-                if right > map_x && bottom > map_y && x < map_x + map_w && y < map_y + map_h =>
-            {
-                // A child window stacks above GPUI. Keep the largest rectangular portion
-                // beside the overview map and let GPUI paint the rest of the artboard.
-                let above = (right - x) * (map_y - y).max(0);
-                let beside = (map_x - x).max(0) * (bottom - y);
-                if above >= beside {
-                    (right, map_y)
-                } else {
-                    (map_x, bottom)
-                }
-            }
-            _ => (right, bottom),
-        };
         (right > x && bottom > y).then_some(Self {
+            host,
             viewport: [x, y, right - x, bottom - y],
             artwork,
             zoom,
@@ -141,7 +162,9 @@ pub(super) struct CanvasPane {
     ready: Rc<Cell<bool>>,
     visible: bool,
     layout: Option<Layout>,
-    origin: Rc<Cell<(i32, i32, f64)>>,
+    origin: Rc<Cell<(f64, f64, f64)>>,
+    context_menu_open: Rc<Cell<bool>>,
+    cutout: Option<browser::CanvasCutout>,
     artboard: Option<(Uuid, Uuid)>,
     overlay: Option<Overlay>,
     held_revision: Option<u64>,
@@ -171,13 +194,13 @@ impl CanvasPane {
         let host_url = format!("{ORIGIN}{HOST}");
         let page = json!(page_url);
         let secret = json!(token);
-        let place = layout.placement();
+        let place = json!(layout.placement());
         let bg_hex = reply_bg.unwrap_or("#1e1e1e");
         let host = format!(
             r#"<!doctype html><meta charset="utf-8"><title>Canvas</title>
 <style>
 html,body{{margin:0;overflow:hidden;background:{bg_hex}}}
-iframe{{position:absolute;border:0;transform-origin:top left;background:{bg_hex}}}
+iframe{{position:absolute;left:0;top:0;border:0;transform-origin:top left;background:{bg_hex}}}
 canvas{{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}}
 </style>
 <iframe sandbox="allow-scripts" title="Canvas page"></iframe><canvas aria-hidden="true"></canvas>
@@ -217,8 +240,9 @@ canvas{{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}}
             });
         let browser = browser::BrowserView::build_embedded(window, builder)?;
         browser.ensure_opaque_backing(dark);
-        let origin = Rc::new(Cell::new((0, 0, layout.scale)));
-        browser.connect_canvas_input(origin.clone(), input);
+        let origin = Rc::new(Cell::new((0., 0., layout.scale)));
+        let context_menu_open = Rc::new(Cell::new(false));
+        browser.connect_canvas_input(origin.clone(), input, context_menu_open.clone());
         Ok(Self {
             browser,
             current: key,
@@ -227,6 +251,8 @@ canvas{{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}}
             visible: false,
             layout: None,
             origin,
+            context_menu_open,
+            cutout: None,
             artboard: None,
             overlay: None,
             held_revision: None,
@@ -268,32 +294,48 @@ canvas{{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}}
 
     fn show(&mut self, layout: Layout) {
         if !self.visible {
-            let [left, top, ..] = layout.viewport;
+            let [left, top] = layout.origin();
             self.origin.set((left, top, layout.scale));
             let _ = self.browser.set_bounds(layout.bounds());
             let _ = self
                 .browser
-                .evaluate(&format!("window.placeCanvas(...{})", layout.placement()));
-            if self.browser.set_visible(true).is_err() {
+                .evaluate(&format!("window.placeCanvas(...{})", json!(layout.placement())));
+            if !self.apply_cutout(layout.cutout(&[], false)) || self.browser.set_visible(true).is_err() {
                 return;
             }
             self.visible = true;
             self.layout = None;
         }
         if self.layout != Some(layout) {
-            let [left, top, ..] = layout.viewport;
+            let [left, top] = layout.origin();
             self.origin.set((left, top, layout.scale));
-            if self.browser.set_bounds(layout.bounds()).is_err()
-                || self
-                    .browser
-                    .evaluate(&format!("window.placeCanvas(...{})", layout.placement()))
-                    .is_err()
+            let bounds = layout.bounds();
+            let bounds_changed = self.layout.is_none_or(|previous| previous.bounds().size != bounds.size);
+            if (bounds_changed && self.browser.set_bounds(bounds).is_err())
+                || (self.layout.is_none_or(|previous| previous.placement() != layout.placement())
+                    && self.browser
+                        .evaluate(&format!("window.placeCanvas(...{})", json!(layout.placement())))
+                        .is_err())
             {
                 self.hide();
                 return;
             }
             self.layout = Some(layout);
         }
+    }
+
+    fn apply_cutout(&mut self, cutout: browser::CanvasCutout) -> bool {
+        if self.cutout.as_ref() == Some(&cutout) {
+            return true;
+        }
+        if self.browser.set_canvas_cutout(Some(&cutout), self.cutout.as_ref()).is_err() {
+            self.hide();
+            let _ = self.browser.set_canvas_cutout(None, Some(&cutout));
+            self.cutout = None;
+            return false;
+        }
+        self.cutout = Some(cutout);
+        true
     }
 
     fn pick(&self, request: u64, position: Point<Pixels>) -> bool {
@@ -397,6 +439,7 @@ struct Pick {
 
 #[derive(Default)]
 pub(super) struct CanvasState {
+    pub(super) occluders: Rc<RefCell<Vec<Bounds<Pixels>>>>,
     pane: Option<CanvasPane>,
     requested: Option<DocumentKey>,
     compiling: bool,
@@ -419,7 +462,6 @@ impl CanvasState {
 
     pub(super) fn can_preview(&self, drag: &Drag) -> bool {
         if drag.item.is_some()
-            || drag.flow.is_some()
             || drag.modifiers.alt
             || drag.origins.is_empty()
             || !drag.references.is_empty()
@@ -454,6 +496,47 @@ impl CanvasState {
 }
 
 impl AppView {
+    pub(super) fn canvas_mask_layer(&self, cx: &Context<Self>) -> impl IntoElement {
+        let occluders = self.canvas_web.occluders.clone();
+        let entity = cx.entity().downgrade();
+        let native_input = self.panel.is_some()
+            || self.artwork_drag.is_some()
+            || self.request_draft.is_some()
+            || self.open_element_request.is_some()
+            || self.modal.is_some()
+            || self.palette_open
+            || self.cache.contains_key("layer-menu")
+            || self.tool_menu.is_some()
+            || self.paste_choice.is_some()
+            || self.choosing_file()
+            || self.pending_recovery.is_some()
+            || self.save_conflict.is_some();
+        gpui::canvas(
+            |_, _, _| {},
+            move |_, _, window, cx| {
+                // Deferred flyouts have also been laid out by the paint phase.
+                let mut bounds = std::mem::take(&mut *occluders.borrow_mut());
+                let marked = bounds.len();
+                bounds.extend(window.deferred_occlusion_bounds());
+                let native_input = native_input || bounds.len() > marked;
+                let entity = entity.clone();
+                window.defer(cx, move |_, cx| {
+                    let _ = entity.update(cx, |app, _| {
+                        let Some(pane) = app.canvas_web.pane.as_mut().filter(|pane| pane.visible) else {
+                            return;
+                        };
+                        let Some(layout) = pane.layout else { return };
+                        if !pane.apply_cutout(layout.cutout(&bounds, native_input)) {
+                            pane.hide();
+                        }
+                    });
+                });
+            },
+        )
+        .absolute()
+        .inset_0()
+    }
+
     pub(super) fn handle_canvas_browser(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.canvas_web.wake.replace(false) {
             cx.notify();
@@ -503,17 +586,41 @@ impl AppView {
             {
                 event = self.canvas_web.queued.pop_front().unwrap();
             }
+            if self.guide_drag.iter().any(Option::is_some) {
+                self.canvas_input(event, None, window, cx);
+                continue;
+            }
+            if let PlatformInput::MouseDown(e) = &event
+                && e.button == MouseButton::Left
+                && self.show_rulers
+                && !self.presenting()
+                && !self.hold_pan
+                && !self.hold_zoom
+            {
+                let (x, y) = transform::camera_world(self.camera, e.position);
+                let tolerance = 3. / self.camera[2];
+                if let Some(guide) = self.user_guides.iter().rev().find(|guide| {
+                    let coordinate = if guide.horizontal { y } else { x };
+                    (guide.position - coordinate).abs() <= tolerance
+                }) {
+                    self.grab_guide(guide.id, guide.horizontal, e.click_count);
+                    window.focus(&self.focus);
+                    cx.notify();
+                    continue;
+                }
+            }
             if self.guide_input(&event, window, cx) {
                 continue;
             }
             let position = match &event {
-                PlatformInput::MouseDown(e) if e.button == MouseButton::Left => Some(e.position),
+                PlatformInput::MouseDown(e)
+                    if e.button == MouseButton::Left && !self.hold_zoom => Some(e.position),
                 PlatformInput::MouseUp(e)
-                    if e.button == MouseButton::Left && self.drag.is_some() =>
+                    if e.button == MouseButton::Left && self.drag.as_ref().is_some_and(|drag| !drag.zoom) =>
                 {
                     Some(e.position)
                 }
-                PlatformInput::MouseMove(e) if self.drag.is_none() => Some(e.position),
+                PlatformInput::MouseMove(e) if self.drag.is_none() && self.artwork_drag.is_none() => Some(e.position),
                 _ => None,
             };
             if let Some(position) = position
@@ -559,6 +666,18 @@ impl AppView {
                 }
             }
             PlatformInput::ScrollWheel(e) => self.scroll_canvas(&e, window, cx),
+            PlatformInput::KeyDown(e)
+                if matches!(e.keystroke.key.as_str(), "z" | "q")
+                    && e.keystroke.modifiers == Modifiers::default() =>
+            {
+                self.key(&e, window, cx);
+            }
+            PlatformInput::KeyUp(e) => self.key_up(&e, window, cx),
+            PlatformInput::KeyDown(e) => {
+                window.defer(cx, move |window, cx| {
+                    window.dispatch_keystroke(e.keystroke, cx);
+                });
+            }
             _ => {}
         }
     }
@@ -680,7 +799,7 @@ impl AppView {
             self.canvas_web.reply = None;
             let task = cx.background_executor().spawn(async move {
                 let path = desegnos_core::page_file(project.page(key.page)?).to_lowercase();
-                let document = CanvasDocument::for_page(&project, key.page)?;
+                let document = CanvasDocument::for_editor_page(&project, key.page)?;
                 Ok::<_, anyhow::Error>(DocumentReply {
                     key,
                     path,
@@ -697,39 +816,20 @@ impl AppView {
             })
             .detach();
         }
-        let blocked = self.modal.is_some()
-            || window.has_active_dialog(cx)
+        let blocked = window.has_active_dialog(cx)
             || window.has_active_sheet(cx)
-            || self.property_fields.pickers.values().any(|picker| {
-                picker
-                    .read(cx)
-                    .focus_handle(cx)
-                    .contains_focused(window, cx)
-            })
-            || self
-                .panel
-                .is_some_and(|panel| !matches!(panel, "history" | "export"))
-            || self.palette_open
-            || self.context_menu.is_some()
-            || self.cache.contains_key("layer-menu")
-            || self.tool_menu.is_some()
-            || self.paste_choice.is_some()
-            || self.choosing_file()
             || self.preview_open()
-            || self.pending_recovery.is_some()
-            || self.save_conflict.is_some()
             || self.inline_text.is_some()
             || self.text_draft.is_some()
-            || self.request_draft.is_some()
             || self.width_preview.is_some()
             || self.play.is_some()
             || self.layer_field.is_some()
             || self.eyedropper.is_some()
-            || self.guide_drag.is_some()
+            || self.guide_drag.iter().any(Option::is_some)
             || !self.polygon_points.is_empty()
-            || !matches!(self.tool, "select" | "pan")
+            || !matches!(self.tool, "select" | "pan" | "transform")
             || self.drag.as_ref().is_some_and(|d| {
-                d.pan || d.zoom || matches!(d.item, Some(DragItem::Draw(_)))
+                matches!(d.item, Some(DragItem::Draw(_)))
             })
             || !self.selected_items.is_empty();
 
@@ -749,7 +849,9 @@ impl AppView {
         } else {
             EMPTY_CAMERA_X + 2.
         }) as i32;
-        let top = TOP.ceil() as i32;
+        // The native ruler occupies the first row below the app bar.
+        let ruler = if self.show_rulers { f64::from(view::RULER) } else { 0. };
+        let top = (TOP + ruler).ceil() as i32;
         if blocked || right <= left || bottom <= top {
             self.canvas_web.hide();
             return None;
@@ -767,14 +869,12 @@ impl AppView {
             artwork,
             zoom,
             scale,
-            self.minimap_visible(window)
-                .then(|| view::minimap_clip(right, bottom)),
         ) else {
             self.canvas_web.hide();
             return None;
         };
         let overlay =
-            self.web_overlay((key.page, size_id), layout.viewport, artwork, layout.scale, cx);
+            self.web_overlay((key.page, size_id), layout.origin(), artwork, layout.scale, cx);
         let committing = self.pending.iter().any(|p| p.command == "edit_project")
             || self
                 .native_queue
@@ -798,16 +898,13 @@ impl AppView {
                     web.pane = None;
                     return None;
                 }
+                pane.context_menu_open.set(self.context_menu.is_some());
                 pane.show(layout);
                 pane.artboard = Some((key.page, size_id));
                 pane.draw_overlay(overlay, key.revision, committing);
                 // The tile is still needed through a cutout, or in the uncovered part of
                 // the artwork under the floating tool strip.
-                if pane.visible
-                    && artwork.x >= f64::from(left)
-                    && Layout::clipped([left, top, right, bottom], artwork, zoom, scale, None)
-                        == Some(layout)
-                {
+                if pane.visible && artwork.x >= f64::from(left) {
                     return Some((key.page, size_id));
                 }
             }
@@ -833,7 +930,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     #[test]
-    fn child_window_stays_inside_the_artboard_and_clear_of_the_minimap() {
+    fn artboard_clip_changes_without_resizing_the_browser() {
         let artwork = Rect {
             x: 20.,
             y: 16.,
@@ -845,32 +942,34 @@ mod tests {
             artwork,
             1.,
             1.,
-            Some([300, 225, 140, 100]),
         )
         .unwrap();
-        assert_eq!(layout.viewport, [60, 40, 400, 185]);
+        assert_eq!(layout.viewport, [60, 40, 400, 300]);
         let small = Rect {
             x: 100.5,
             y: 80.1,
             width: 50.,
             height: 100.,
         };
-        let layout = Layout::clipped([60, 40, 460, 340], small, 1., 1., None).unwrap();
+        let layout = Layout::clipped([60, 40, 460, 340], small, 1., 1.).unwrap();
         assert_eq!(layout.viewport, [101, 81, 49, 99]);
+        assert_eq!(layout.cutout(&[], false).clip, [0, 1, 49, 99]);
+        let shifted = Layout::clipped([60, 40, 460, 340], Rect { y: 20., ..small }, 1., 1.).unwrap();
+        assert_eq!(shifted.bounds().size, layout.bounds().size);
+        assert_eq!(shifted.placement(), layout.placement());
+        assert_eq!(shifted.cutout(&[], false).clip, [0, 20, 49, 80]);
 
-        let hidpi = Layout::clipped([60, 40, 460, 340], small, 0.5, 1.25, None).unwrap();
+        let hidpi = Layout::clipped([60, 40, 460, 340], small, 0.5, 1.25).unwrap();
         assert_eq!(
             hidpi.bounds().position.to_logical::<i32>(1.0),
-            wry::dpi::LogicalPosition::new(126, 101)
+            wry::dpi::LogicalPosition::new(126, 100)
         );
         assert_eq!(
             hidpi.bounds().size.to_logical::<i32>(1.0),
-            wry::dpi::LogicalSize::new(61, 124)
+            wry::dpi::LogicalSize::new(500, 375)
         );
-        assert_eq!(
-            hidpi.local_point(gpui::point(gpui::px(121.), gpui::px(101.))),
-            Some((25., 25.))
-        );
+        let (x, y) = hidpi.local_point(gpui::point(gpui::px(121.), gpui::px(101.))).unwrap();
+        assert!((x - 25.25).abs() < 1e-9 && (y - 26.25).abs() < 1e-9);
     }
 
     #[test]
@@ -951,6 +1050,7 @@ mod tests {
                         },
                     };
                         let mut layout = Layout {
+                            host: [60, 44, 430, 370],
                             viewport: [60, 44, 430, 370],
                             artwork: Rect { x: 60., y: 44., width: 430., height: 370. },
                             zoom: 1.,
@@ -990,8 +1090,9 @@ mod tests {
                                         }
                                         (1, Some([23,42,117])) => {
                                             pane.patch(fixture(2, "body.ready:has(#changed) { background: rgb(113,9,38) }", "changed")).unwrap();
-                                            // Move and clip the same child, as a growing dock would.
+                                            // Clip the same browser surface as the artboard leaves the viewport.
                                             layout.viewport[2] -= 80;
+                                            assert!(pane.apply_cutout(layout.cutout(&[], false)));
                                             phase = 2;
                                         }
                                         (2, Some([113,9,38]))
