@@ -17,13 +17,26 @@ pub fn supports_interface_size() -> bool {
     }
 }
 
-pub fn pump_browser() {
+pub fn pump_browser() -> bool {
     #[cfg(target_os = "linux")]
-    for _ in 0..8 {
-        if !gtk::events_pending() {
-            break;
+    {
+        use std::time::{Duration, Instant};
+        let deadline = Instant::now() + Duration::from_millis(2);
+        // Leave a turn for GPUI even if GTK keeps receiving events.
+        for _ in 0..128 {
+            if !gtk::events_pending() {
+                return false;
+            }
+            gtk::main_iteration_do(false);
+            if Instant::now() >= deadline {
+                break;
+            }
         }
-        gtk::main_iteration_do(false);
+        gtk::events_pending()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
     }
 }
 #[cfg(target_os = "linux")]

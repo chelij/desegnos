@@ -310,9 +310,30 @@ impl BrowserHost {
 #[cfg(target_os = "linux")]
 pub(super) fn sync_gtk_color_scheme(dark: bool) {
     use gtk::prelude::GtkSettingsExt;
-    if let Some(settings) = gtk::Settings::default() {
+    if let Some(settings) = gtk::Settings::default()
+        && settings.is_gtk_application_prefer_dark_theme() != dark
+    {
         settings.set_gtk_application_prefer_dark_theme(dark);
     }
+}
+
+#[cfg(target_os = "linux")]
+fn smooth_canvas_scroll((x, y): (f64, f64)) -> Option<(f64, f64)> {
+    // XI2 valuators can deliver a large accumulated delta when the pointer
+    // crosses between the editor and the embedded window. Keep smooth input
+    // fractional, but don't let a single report fling the canvas.
+    (x.is_finite() && y.is_finite() && (x != 0. || y != 0.))
+        .then(|| (x.clamp(-4., 4.), y.clamp(-4., 4.)))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn gtk_smooth_scroll_rejects_invalid_values_and_bounds_spikes() {
+    assert_eq!(smooth_canvas_scroll((0.25, -0.75)), Some((0.25, -0.75)));
+    assert_eq!(smooth_canvas_scroll((20., -21.)), Some((4., -4.)));
+    assert_eq!(smooth_canvas_scroll((f64::NAN, 1.)), None);
+    assert_eq!(smooth_canvas_scroll((0., f64::INFINITY)), None);
+    assert_eq!(smooth_canvas_scroll((0., 0.)), None);
 }
 
 #[cfg(target_os = "linux")]
@@ -457,6 +478,7 @@ impl BrowserView {
         position: Rc<Cell<(f64, f64, f64)>>,
         input: Rc<RefCell<Vec<gpui::PlatformInput>>>,
         context_menu_open: Rc<Cell<bool>>,
+        wake: Rc<super::WakeSignal>,
     ) {
         use gpui::*;
         use gtk::gdk::{
@@ -483,12 +505,13 @@ impl BrowserView {
             window.set_focus_on_map(false);
             // X11 can deliver keys to the child under the pointer while the editor has focus.
             let press_input = input.clone();
+            let press_wake = wake.clone();
             window.connect_key_press_event(move |_, event| {
                 use gtk::gdk::keys::constants::{
                     BackSpace as BACKSPACE, Delete as DELETE, Down as DOWN, Left as LEFT,
                     Escape as ESCAPE, ISO_Left_Tab as LEFT_TAB, KP_Enter as KEYPAD_ENTER,
                     Return as ENTER, Right as RIGHT, Tab as TAB, Up as UP, c as C_KEY,
-                    q as Q_KEY, s as S_KEY, v as V_KEY, z,
+                    q as Q_KEY, s as S_KEY, space as SPACE, v as V_KEY, z,
                 };
                 let modifiers = modifiers(event.state());
                 let shortcut = !modifiers.alt && (modifiers.control || modifiers.platform);
@@ -503,6 +526,7 @@ impl BrowserView {
                     ENTER | KEYPAD_ENTER if context_menu_open.get() => "enter",
                     TAB | LEFT_TAB if context_menu_open.get() => "tab",
                     Q_KEY if modifiers == Modifiers::default() => "q",
+                    SPACE if modifiers == Modifiers::default() => "space",
                     C_KEY if shortcut && !modifiers.shift => "c",
                     S_KEY if shortcut => "s",
                     V_KEY if shortcut => "v",
@@ -522,20 +546,26 @@ impl BrowserView {
                     },
                     is_held: false,
                 }));
+                press_wake.signal();
                 Propagation::Stop
             });
             let release_input = input.clone();
+            let release_wake = wake.clone();
             window.connect_key_release_event(move |_, event| {
-                if event.keyval().to_lower() != gtk::gdk::keys::constants::z {
-                    return Propagation::Proceed;
-                }
+                use gtk::gdk::keys::constants::{space as SPACE, z as Z};
+                let key = match event.keyval().to_lower() {
+                    Z => "z",
+                    SPACE => "space",
+                    _ => return Propagation::Proceed,
+                };
                 release_input.borrow_mut().push(PlatformInput::KeyUp(KeyUpEvent {
                     keystroke: Keystroke {
                         modifiers: modifiers(event.state()),
-                        key: "z".into(),
+                        key: key.into(),
                         key_char: None,
                     },
                 }));
+                release_wake.signal();
                 Propagation::Stop
             });
         }
@@ -623,7 +653,15 @@ impl BrowserView {
                     ScrollDirection::Down => (0., 1.),
                     ScrollDirection::Left => (-1., 0.),
                     ScrollDirection::Right => (1., 0.),
-                    ScrollDirection::Smooth => event.delta(),
+                    ScrollDirection::Smooth => {
+                        if event.is_stop() {
+                            return Propagation::Stop;
+                        }
+                        let Some(delta) = smooth_canvas_scroll(event.delta()) else {
+                            return Propagation::Stop;
+                        };
+                        delta
+                    }
                     _ => return Propagation::Proceed,
                 };
                 PlatformInput::ScrollWheel(ScrollWheelEvent {
@@ -636,6 +674,7 @@ impl BrowserView {
                 return Propagation::Proceed;
             };
             input.borrow_mut().push(translated);
+            wake.signal();
             Propagation::Stop
         });
     }

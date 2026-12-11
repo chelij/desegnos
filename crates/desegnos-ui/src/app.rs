@@ -548,6 +548,22 @@ pub(super) struct EyedropperState {
     pub(super) hex: Option<String>,
 }
 
+#[derive(Clone, Copy)]
+enum DetailMotion {
+    Zoom(Instant),
+    Pan(Instant),
+}
+
+impl DetailMotion {
+    const QUIET: Duration = Duration::from_millis(45);
+
+    fn deadline(self) -> Instant {
+        match self {
+            Self::Zoom(deadline) | Self::Pan(deadline) => deadline,
+        }
+    }
+}
+
 struct CanvasTile {
     generation: u64,
     draft: bool,
@@ -567,8 +583,8 @@ pub struct AppView {
     tiles: BTreeMap<TileKey, CanvasTile>,
     tile_project: Option<Uuid>,
     painted_tile_level: Option<i32>,
-    zoom_detail_deadline: Option<Instant>,
-    zoom_detail_timer: Option<Instant>,
+    detail_motion: Option<DetailMotion>,
+    detail_timer_armed: bool,
     tile_raster: canvas_tiles::TileRaster,
     drag_preview_queued: bool,
     drag_preview_page: Option<Uuid>,
@@ -748,8 +764,8 @@ impl AppView {
             tiles: BTreeMap::new(),
             tile_project: None,
             painted_tile_level: None,
-            zoom_detail_deadline: None,
-            zoom_detail_timer: None,
+            detail_motion: None,
+            detail_timer_armed: false,
             tile_generation: 0,
             tile_raster: canvas_tiles::TileRaster::default(),
             drag_preview_queued: false,
@@ -954,15 +970,23 @@ impl AppView {
         .detach();
         let wake = app.wake.clone();
         cx.spawn_in(window, async move |entity, cx| {
+            let mut browser_backlog = false;
             loop {
                 let delay = entity
                     .update(cx, |app, _| {
-                        if !app.pending.is_empty()
+                        #[cfg(target_os = "linux")]
+                        let browser_gesture = app.drag.is_some()
+                            || app.hold_pan
+                            || app.hold_zoom
+                            || app.canvas_web.needs_fast_input();
+                        #[cfg(not(target_os = "linux"))]
+                        let browser_gesture = false;
+                        if browser_gesture
+                            || !app.pending.is_empty()
                             || app.native_busy
                             || app.web.is_some()
                             || app.import_web.is_some()
                             || app.preview_wait.is_some()
-                            || app.workspace["anyDirty"].as_bool().unwrap_or(false)
                             || app.working()
                             || app.cache.get("ai").is_some_and(|v| {
                                 v["chatgpt"]["signIn"]["status"] == "awaitingBrowser"
@@ -974,8 +998,13 @@ impl AppView {
                         }
                     })
                     .unwrap_or(Duration::from_millis(8));
-                wake.wait(Timer::after(delay)).await;
-                crate::platform::pump_browser();
+                if browser_backlog {
+                    // A GTK batch hit its budget. Yield before resuming the queue.
+                    Timer::after(Duration::from_millis(1)).await;
+                } else {
+                    wake.wait(Timer::after(delay)).await;
+                }
+                browser_backlog = crate::platform::pump_browser();
                 if entity
                     .update_in(cx, |app, _window, cx| {
                         #[cfg(target_os = "linux")]
@@ -2074,39 +2103,62 @@ impl AppView {
 
     fn scroll_canvas(&mut self, e: &ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
         let d = e.delta.pixel_delta(px(20.));
+        if !f32::from(d.x).is_finite() || !f32::from(d.y).is_finite() {
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        self.canvas_web.note_wheel_input();
         if e.modifiers.control {
-            let before = self.camera[2];
-            let after = (before * (f64::from(d.y) * 0.002).exp()).clamp(0.001, 4.);
-            let x = f64::from(e.position.x);
-            let y = f64::from(e.position.y);
-            view::zoom_anchor(self.camera, &mut self.camera, x, y, after);
-            if after != before {
-                self.zoom_detail_deadline = Some(Instant::now() + Duration::from_millis(45));
+            if view::zoom_camera_for_wheel(&mut self.camera, e.position, d.y) {
+                self.detail_motion = Some(DetailMotion::Zoom(Instant::now() + DetailMotion::QUIET));
             }
         } else {
-            self.camera[0] += f64::from(d.x);
-            self.camera[1] += f64::from(d.y);
-            self.zoom_detail_deadline = None;
+            self.pan_canvas(
+                self.camera[0] + f64::from(d.x),
+                self.camera[1] + f64::from(d.y),
+            );
         }
         cx.notify();
     }
 }
 impl AppView {
-    fn arm_zoom_detail_refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.zoom_detail_timer.is_some() {
+    fn pan_canvas(&mut self, x: f64, y: f64) {
+        if self.camera[..2] == [x, y] {
             return;
         }
-        let Some(deadline) = self.zoom_detail_deadline else {
+        self.camera[..2].copy_from_slice(&[x, y]);
+        self.detail_motion = (self.camera[2] > 1.)
+            .then(|| DetailMotion::Pan(Instant::now() + DetailMotion::QUIET));
+    }
+
+    fn arm_detail_refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.detail_timer_armed {
+            return;
+        }
+        let Some(mut deadline) = self.detail_motion.map(DetailMotion::deadline) else {
             return;
         };
-        self.zoom_detail_timer = Some(deadline);
+        self.detail_timer_armed = true;
         cx.spawn_in(window, async move |app, cx| {
-            Timer::after(deadline.saturating_duration_since(Instant::now())).await;
-            let _ = app.update_in(cx, |s, window, cx| {
-                s.zoom_detail_timer = None;
-                window.refresh();
-                cx.notify();
-            });
+            loop {
+                Timer::after(deadline.saturating_duration_since(Instant::now())).await;
+                let Ok(Some(next)) = app.update_in(cx, |s, window, cx| {
+                    // Motion may have moved the deadline. Wait for quiet without a
+                    // redundant foreground frame while a drag/wheel burst continues.
+                    if let Some(next) = s.detail_motion.map(DetailMotion::deadline)
+                        && next > Instant::now()
+                    {
+                        return Some(next);
+                    }
+                    s.detail_timer_armed = false;
+                    window.refresh();
+                    cx.notify();
+                    None
+                }) else {
+                    break;
+                };
+                deadline = next;
+            }
         })
         .detach();
     }
@@ -2192,7 +2244,7 @@ impl Render for AppView {
         if self.home {
             self.last_window_size = Some((width, height));
             #[cfg(target_os = "linux")]
-            self.canvas_web.hide();
+            self.canvas_web.close();
             return self.render_home(window, cx).into_any_element();
         }
         if let Some((old_w, old_h)) = self.last_window_size

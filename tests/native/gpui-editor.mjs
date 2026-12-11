@@ -289,15 +289,15 @@ print(hashlib.sha256(image.tobytes()).hexdigest())
     const color = process.env.GPUI_EDITOR_THEME === 'dark' ? [48,95,149] : [224,61,49];
     await click(49,396);
     await input({action:'drag',from:at(350,350),to:at(890,350)});
-    const page = at(710,425), menu = at(875,306), flyout = at(1085,396);
+    const page = at(710,425), menu = at(width-436,306), flyout = at(1085,396);
     await waitForCanvasPixel(page,color,'The styled page must move under the top Menu');
     await waitForCanvasPixel(flyout,color,'The page must also intersect the flyout area');
-    await click(860,22);
+    await click(width-451,22);
     await delay(400);
     await shot('top-menu-open');
     await waitForCanvasPixel(page,color,'Opening the top Menu must preserve the page');
     assert.notDeepEqual(await canvasPixel(menu),color,'The top Menu must paint over the page');
-    await input({action:'move',point:at(875,396)});
+    await input({action:'move',point:at(width-436,396)});
     await delay(350);
     await shot('top-menu-flyout');
     assert.notDeepEqual(await canvasPixel(flyout),color,'The flyout must paint over the page');
@@ -311,7 +311,7 @@ print(hashlib.sha256(image.tobytes()).hexdigest())
     await input({action:'move',point:settingsBackdrop});
     await input({action:'key',key:'Escape',preserveFocus:true});
     await waitForCanvasPixel(settingsBackdrop,color,'Closing Settings must restore the original page color');
-    await input({action:'move',point:at(860,22)});
+    await input({action:'move',point:at(width-451,22)});
     await key('slash',['Control']);
     await delay(400);
     await waitForCanvasPixel(settingsBackdrop,color,'The command palette must keep the page visible beside it');
@@ -331,7 +331,7 @@ print(hashlib.sha256(image.tobytes()).hexdigest())
     await input({action:'click',point:page});
     await waitForCanvasPixel(picker,inspector,'Clicking the canvas must dismiss the color picker');
 
-    await click(860,22);
+    await click(width-451,22);
     await key('r');
     await key('Return');
     await delay(500);
