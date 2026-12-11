@@ -4,7 +4,7 @@ use std::sync::{Arc, RwLock};
 
 use wry::http::{Method, Response, StatusCode, Uri};
 
-use desegnos_core::CanvasDocument;
+use desegnos_core::{CanvasDocument, EditorCanvasCompiler};
 use super::canvas_overlay::Overlay;
 
 fn parse_hex_rgb(hex: &str) -> Option<(u8, u8, u8)> {
@@ -158,6 +158,7 @@ impl Layout {
 pub(super) struct CanvasPane {
     browser: browser::BrowserView,
     current: DocumentKey,
+    path: String,
     files: Arc<RwLock<CanvasDocument>>,
     ready: Rc<Cell<bool>>,
     visible: bool,
@@ -180,6 +181,7 @@ impl CanvasPane {
         window: &Window,
         wake: Rc<Cell<bool>>,
         input: Rc<RefCell<Vec<PlatformInput>>>,
+        app_wake: Rc<WakeSignal>,
     ) -> wry::Result<Self> {
         let DocumentReply {
             key,
@@ -189,6 +191,7 @@ impl CanvasPane {
         let files = Arc::new(RwLock::new(document));
         let served_files = files.clone();
         let token = Uuid::new_v4().to_string();
+        let served_path = path.clone();
         let page_path = format!("/{path}");
         let page_url = format!("{ORIGIN}{page_path}");
         let host_url = format!("{ORIGIN}{HOST}");
@@ -208,8 +211,10 @@ canvas{{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}}
         );
         let ready = Rc::new(Cell::new(false));
         let loaded = ready.clone();
+        let wake_ready = wake.clone();
         let hits = Rc::new(RefCell::new(None));
         let hit_reply = hits.clone();
+        let ipc_wake = app_wake.clone();
         let nav_host = host_url.clone();
         let (br, bg_g, bb) = parse_hex_rgb(bg_hex).unwrap_or((30, 30, 30));
         let builder = wry::WebViewBuilder::new()
@@ -220,7 +225,7 @@ canvas{{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}}
             .with_url(host_url)
             .with_initialization_script_for_main_only(include_str!("canvas_pane.js"), false)
             .with_custom_protocol(SCHEME.into(), move |_, request| {
-                serve(request.method(), request.uri(), &path, &host, &served_files)
+                serve(request.method(), request.uri(), &served_path, &host, &served_files)
             })
             .with_navigation_handler(move |url| {
                 url == nav_host || url == "about:blank" || url.starts_with(&format!("{ORIGIN}/"))
@@ -229,23 +234,26 @@ canvas{{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}}
             .with_ipc_handler(move |request| {
                 if request.body() == &token {
                     if !loaded.replace(true) {
-                        wake.set(true);
+                        wake_ready.set(true);
+                        ipc_wake.signal();
                     }
                 } else if request.body().len() <= 2048
                     && let Ok(reply) = serde_json::from_str::<HitReply>(request.body())
                     && reply.token == token
                 {
                     *hit_reply.borrow_mut() = Some(reply);
+                    ipc_wake.signal();
                 }
             });
         let browser = browser::BrowserView::build_embedded(window, builder)?;
         browser.ensure_opaque_backing(dark);
         let origin = Rc::new(Cell::new((0., 0., layout.scale)));
         let context_menu_open = Rc::new(Cell::new(false));
-        browser.connect_canvas_input(origin.clone(), input, context_menu_open.clone());
+        browser.connect_canvas_input(origin.clone(), input, context_menu_open.clone(), app_wake.clone());
         Ok(Self {
             browser,
             current: key,
+            path,
             files,
             ready,
             visible: false,
@@ -443,15 +451,41 @@ pub(super) struct CanvasState {
     pane: Option<CanvasPane>,
     requested: Option<DocumentKey>,
     compiling: bool,
+    compiler: EditorCanvasCompiler,
     reply: Option<DocumentReply>,
     wake: Rc<Cell<bool>>,
     input: Rc<RefCell<Vec<PlatformInput>>>,
     queued: VecDeque<PlatformInput>,
+    wheel_until: Option<Instant>,
     pick: Option<Pick>,
     request: u64,
 }
 
 impl CanvasState {
+    pub(super) fn close(&mut self) {
+        self.pane = None;
+        self.requested = None;
+        self.reply = None;
+        self.compiler = EditorCanvasCompiler::default();
+        self.wake.set(false);
+        self.input.borrow_mut().clear();
+        self.queued.clear();
+        self.pick = None;
+        self.wheel_until = None;
+    }
+
+    pub(super) fn note_wheel_input(&mut self) {
+        self.wheel_until = Some(Instant::now() + Duration::from_millis(72));
+    }
+
+    fn wheel_active(&self) -> bool {
+        self.wheel_until.is_some_and(|until| until > Instant::now())
+    }
+
+    pub(super) fn needs_fast_input(&self) -> bool {
+        self.pick.is_some() || self.wheel_active()
+    }
+
     pub(super) fn visible_bounds(&self) -> Option<[i32; 4]> {
         self.pane
             .as_ref()
@@ -495,11 +529,54 @@ impl CanvasState {
     }
 }
 
+fn next_canvas_event(queued: &mut VecDeque<PlatformInput>) -> Option<PlatformInput> {
+    let mut event = queued.pop_front()?;
+    loop {
+        match (&mut event, queued.front()) {
+            (PlatformInput::MouseMove(old), Some(PlatformInput::MouseMove(new)))
+                if old.pressed_button == new.pressed_button && old.modifiers == new.modifiers =>
+            {
+                event = queued.pop_front().unwrap();
+            }
+            (PlatformInput::ScrollWheel(old), Some(PlatformInput::ScrollWheel(new)))
+                if !old.modifiers.control
+                    && old.modifiers == new.modifiers
+                    && matches!(old.touch_phase, TouchPhase::Moved)
+                    && matches!(new.touch_phase, TouchPhase::Moved) =>
+            {
+                // Reverse movement cancels the matching part of the previous delta.
+                // GPUI's general coalesce intentionally discards earlier reversals.
+                old.delta = ScrollDelta::Pixels(
+                    old.delta.pixel_delta(px(20.)) + new.delta.pixel_delta(px(20.)),
+                );
+                old.position = new.position;
+                queued.pop_front();
+            }
+            _ => return Some(event),
+        }
+    }
+}
+
 impl AppView {
+    fn camera_input_mode(&self) -> bool {
+        self.tool == "pan" || self.hold_pan || self.hold_zoom
+            || self.drag.as_ref().is_some_and(|drag| drag.pan || drag.zoom)
+    }
+
     pub(super) fn canvas_mask_layer(&self, cx: &Context<Self>) -> impl IntoElement {
         let occluders = self.canvas_web.occluders.clone();
         let entity = cx.entity().downgrade();
-        let native_input = self.panel.is_some()
+        // Camera-only tools don't need a DOM hit. Route their input straight
+        // to GPUI's X11 window without an extra GTK polling round-trip.
+        // Do not change the recipient midway through a drag.
+        let camera_native_input = match &self.drag {
+            Some(drag) if drag.pan || drag.zoom => self.canvas_web.pane.as_ref()
+                .and_then(|pane| pane.cutout.as_ref())
+                .is_some_and(|cutout| cutout.native_input),
+            Some(_) => false,
+            None => self.camera_input_mode(),
+        };
+        let native_input = camera_native_input || self.panel.is_some()
             || self.artwork_drag.is_some()
             || self.request_draft.is_some()
             || self.open_element_request.is_some()
@@ -544,7 +621,14 @@ impl AppView {
         self.canvas_web
             .queued
             .extend(std::mem::take(&mut *self.canvas_web.input.borrow_mut()));
-        if let Some(pick) = self.canvas_web.pick.take() {
+        let bypass_hover = self.camera_input_mode()
+            || self.canvas_web.wheel_active()
+            || self.canvas_web.queued.iter().any(|event| matches!(event, PlatformInput::ScrollWheel(_)));
+        if let Some(pick) = self.canvas_web.pick.take().filter(|pick| {
+            !matches!(&pick.event, PlatformInput::MouseMove(_))
+                || (!bypass_hover && self.canvas_web.queued.iter()
+                    .all(|event| matches!(event, PlatformInput::MouseMove(_))))
+        }) {
             let reply = self.canvas_web.pane.as_ref().and_then(|pane| {
                 pane.hits
                     .borrow_mut()
@@ -575,17 +659,7 @@ impl AppView {
             });
             self.canvas_input(pick.event, target, window, cx);
         }
-        while let Some(mut event) = self.canvas_web.queued.pop_front() {
-            // Keep the latest motion before a button transition. The release retains its own
-            // position, even when the browser drops an intermediate frame.
-            while matches!(event, PlatformInput::MouseMove(_))
-                && matches!(
-                    self.canvas_web.queued.front(),
-                    Some(PlatformInput::MouseMove(_))
-                )
-            {
-                event = self.canvas_web.queued.pop_front().unwrap();
-            }
+        while let Some(event) = next_canvas_event(&mut self.canvas_web.queued) {
             if self.guide_drag.iter().any(Option::is_some) {
                 self.canvas_input(event, None, window, cx);
                 continue;
@@ -614,13 +688,15 @@ impl AppView {
             }
             let position = match &event {
                 PlatformInput::MouseDown(e)
-                    if e.button == MouseButton::Left && !self.hold_zoom => Some(e.position),
+                    if e.button == MouseButton::Left && !self.camera_input_mode() => Some(e.position),
                 PlatformInput::MouseUp(e)
-                    if e.button == MouseButton::Left && self.drag.as_ref().is_some_and(|drag| !drag.zoom) =>
+                    if e.button == MouseButton::Left && self.drag.as_ref().is_some_and(|drag| !drag.pan && !drag.zoom) =>
                 {
                     Some(e.position)
                 }
-                PlatformInput::MouseMove(e) if self.drag.is_none() && self.artwork_drag.is_none() => Some(e.position),
+                PlatformInput::MouseMove(e)
+                    if !bypass_hover && !self.camera_input_mode()
+                        && self.drag.is_none() && self.artwork_drag.is_none() => Some(e.position),
                 _ => None,
             };
             if let Some(position) = position
@@ -667,7 +743,7 @@ impl AppView {
             }
             PlatformInput::ScrollWheel(e) => self.scroll_canvas(&e, window, cx),
             PlatformInput::KeyDown(e)
-                if matches!(e.keystroke.key.as_str(), "z" | "q")
+                if matches!(e.keystroke.key.as_str(), "z" | "q" | "space")
                     && e.keystroke.modifiers == Modifiers::default() =>
             {
                 self.key(&e, window, cx);
@@ -792,25 +868,42 @@ impl AppView {
             height: f64::from(size.height) * zoom,
         };
 
-        if self.canvas_web.requested != Some(key) && !self.canvas_web.compiling {
-            let project = project.clone();
+        let project_switch = self
+            .canvas_web
+            .requested
+            .is_some_and(|old| old.project != key.project);
+        let compile = (self.canvas_web.requested != Some(key) && !self.canvas_web.compiling)
+            .then(|| project.clone());
+        if project_switch {
+            self.canvas_web.close();
+        }
+        if let Some(project) = compile {
+            let mut compiler = std::mem::take(&mut self.canvas_web.compiler);
             self.canvas_web.requested = Some(key);
             self.canvas_web.compiling = true;
             self.canvas_web.reply = None;
             let task = cx.background_executor().spawn(async move {
-                let path = desegnos_core::page_file(project.page(key.page)?).to_lowercase();
-                let document = CanvasDocument::for_editor_page(&project, key.page)?;
-                Ok::<_, anyhow::Error>(DocumentReply {
-                    key,
-                    path,
-                    document,
-                })
+                let path = project
+                    .page(key.page)
+                    .ok()
+                    .map(|page| desegnos_core::page_file(page).to_lowercase());
+                let reply = path.and_then(|path| {
+                    compiler
+                        .compile(project, key.page)
+                        .ok()
+                        .map(|document| DocumentReply { key, path, document })
+                });
+                (compiler, reply)
             });
             cx.spawn(async move |entity, cx| {
-                let reply = task.await.ok();
+                let (compiler, reply) = task.await;
                 let _ = entity.update(cx, |app, cx| {
-                    app.canvas_web.compiling = false;
-                    app.canvas_web.reply = reply;
+                    let web = &mut app.canvas_web;
+                    web.compiling = false;
+                    if web.requested == Some(key) {
+                        web.compiler = compiler;
+                        web.reply = reply;
+                    }
                     cx.notify();
                 });
             })
@@ -864,12 +957,7 @@ impl AppView {
                 pane.browser.gtk_scale_factor()
             });
         let scale = f64::from(window.scale_factor()) / f64::from(gtk_scale.max(1));
-        let Some(layout) = Layout::clipped(
-            [left, top, right, bottom],
-            artwork,
-            zoom,
-            scale,
-        ) else {
+        let Some(layout) = Layout::clipped([left, top, right, bottom], artwork, zoom, scale) else {
             self.canvas_web.hide();
             return None;
         };
@@ -886,6 +974,7 @@ impl AppView {
         }
         if web.pane.as_ref().is_some_and(|pane| {
             pane.current.project != key.project || pane.current.page != key.page
+                || web.reply.as_ref().is_some_and(|reply| reply.path != pane.path)
         }) {
             web.pane = None;
         }
@@ -902,8 +991,7 @@ impl AppView {
                 pane.show(layout);
                 pane.artboard = Some((key.page, size_id));
                 pane.draw_overlay(overlay, key.revision, committing);
-                // The tile is still needed through a cutout, or in the uncovered part of
-                // the artwork under the floating tool strip.
+                // Keep native tiles for artwork the child doesn't fully cover.
                 if pane.visible && artwork.x >= f64::from(left) {
                     return Some((key.page, size_id));
                 }
@@ -917,6 +1005,7 @@ impl AppView {
                 window,
                 web.wake.clone(),
                 web.input.clone(),
+                self.wake.clone(),
             )
             .ok();
         }
@@ -926,6 +1015,41 @@ impl AppView {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn scroll_pan_coalesces_reversals_without_swallowing_zoom_or_buttons() {
+        use super::next_canvas_event;
+        use gpui::*;
+        use std::collections::VecDeque;
+
+        let wheel = |dx, x, control| {
+            PlatformInput::ScrollWheel(ScrollWheelEvent {
+                position: point(px(x), px(20.)),
+                delta: ScrollDelta::Lines(point(dx, 0.)),
+                modifiers: Modifiers { control, ..Modifiers::default() },
+                touch_phase: TouchPhase::Moved,
+            })
+        };
+        let mut input = VecDeque::from([
+            wheel(4., 10., false),
+            wheel(-1., 12., false),
+            PlatformInput::MouseMove(MouseMoveEvent::default()),
+            wheel(7., 16., false),
+            wheel(1., 17., true),
+            wheel(2., 18., true),
+        ]);
+        let Some(PlatformInput::ScrollWheel(pan)) = next_canvas_event(&mut input) else {
+            panic!("first motion must remain a scroll pan");
+        };
+        assert_eq!(pan.delta.pixel_delta(px(20.)).x, px(60.));
+        assert_eq!(pan.position.x, px(12.));
+        assert!(matches!(next_canvas_event(&mut input), Some(PlatformInput::MouseMove(_))));
+        assert!(matches!(next_canvas_event(&mut input), Some(PlatformInput::ScrollWheel(event)) if !event.modifiers.control));
+        for x in [17., 18.] {
+            assert!(matches!(next_canvas_event(&mut input), Some(PlatformInput::ScrollWheel(event)) if event.modifiers.control && event.position.x == px(x)));
+        }
+        assert!(input.is_empty());
+    }
+
     use super::{CanvasDocument, Layout, Method, Rect, RwLock, serve};
     use std::collections::BTreeMap;
 
@@ -978,7 +1102,7 @@ mod tests {
             html: "<html></html>".into(),
             css: "body {}".into(),
             js: String::new(),
-            assets: BTreeMap::from([("assets/font.woff2".into(), vec![1, 2, 3])]),
+            assets: BTreeMap::from([("assets/font.woff2".into(), vec![1, 2, 3].into())]),
         });
         let request =
             |url: &str| serve(&Method::GET, &url.parse().unwrap(), "index.html", "", &doc);
@@ -1062,6 +1186,7 @@ mod tests {
                         Some("#ffffff"),
                         false,
                         window, Rc::new(Cell::new(false)), Rc::new(RefCell::new(Vec::new())),
+                        Rc::new(super::super::WakeSignal::new()),
                     ).unwrap();
                     let handle = window.window_handle();
                     cx.spawn(async move |cx| {

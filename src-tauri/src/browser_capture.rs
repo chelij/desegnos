@@ -1,12 +1,13 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 
 pub struct CaptureInput<'a> {
     pub html: &'a str,
     pub css: &'a str,
     pub js: &'a str,
-    pub assets: &'a BTreeMap<String, Vec<u8>>,
+    pub assets: &'a BTreeMap<String, Arc<Vec<u8>>>,
     pub width: u32,
     pub height: u32,
     pub scale: f32,
@@ -79,7 +80,7 @@ fn stage_document(dir: &Path, input: &CaptureInput<'_>, for_pdf: bool) -> Result
         if let Some(parent) = dest.parent() {
             std::fs::create_dir_all(parent).map_err(|e| format!("Failed creating asset dir: {e}"))?;
         }
-        std::fs::write(&dest, bytes).map_err(|e| format!("Failed writing asset {rel}: {e}"))?;
+        std::fs::write(&dest, bytes.as_slice()).map_err(|e| format!("Failed writing asset {rel}: {e}"))?;
     }
     let css_body = if for_pdf {
         format!(
@@ -357,6 +358,31 @@ pub fn render_static(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stages_shared_asset_bytes_without_rewriting_them() {
+        let bytes = Arc::new(vec![0, 7, 255, 4]);
+        let assets = BTreeMap::from([("assets/picture.bin".to_owned(), bytes.clone())]);
+        let dir = CaptureDir::new().expect("capture directory");
+        stage_document(
+            dir.path(),
+            &CaptureInput {
+                html: "<html><head></head><body></body></html>",
+                css: "",
+                js: "",
+                assets: &assets,
+                width: 128,
+                height: 128,
+                scale: 1.0,
+            },
+            false,
+        )
+        .expect("stage document");
+        assert_eq!(
+            std::fs::read(dir.path().join("assets/picture.bin")).expect("shared asset"),
+            bytes.as_slice()
+        );
+    }
 
     #[test]
     fn headless_browser_captures_valid_png_and_pdf_from_html_css() {

@@ -8,7 +8,7 @@ mod element_style;
 mod elements;
 mod export;
 mod canvas_document;
-pub use canvas_document::CanvasDocument;
+pub use canvas_document::{CanvasDocument, EditorCanvasCompiler};
 mod generation;
 mod generation_apply;
 mod generation_schema;

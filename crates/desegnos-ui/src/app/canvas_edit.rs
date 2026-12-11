@@ -1078,8 +1078,9 @@ impl AppView {
         }
         if drag.zoom {
         } else if drag.pan {
-            self.camera[0] = drag.camera[0] + drag.dx;
-            self.camera[1] = drag.camera[1] + drag.dy;
+            let x = drag.camera[0] + drag.dx;
+            let y = drag.camera[1] + drag.dy;
+            self.pan_canvas(x, y);
         } else if !drag.marquee
             && !matches!(drag.item, Some(DragItem::Draw(_)))
             && drag.dx.abs() + drag.dy.abs() > 2.

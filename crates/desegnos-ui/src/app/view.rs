@@ -29,6 +29,22 @@ pub(super) fn zoom_anchor(camera: [f64; 3], target: &mut [f64; 3], x: f64, y: f6
     target[2] = after;
 }
 
+pub(super) fn zoom_camera_for_wheel(camera: &mut [f64; 3], anchor: Point<Pixels>, dy: Pixels) -> bool {
+    let (x, y, dy) = (f64::from(anchor.x), f64::from(anchor.y), f64::from(dy));
+    if !x.is_finite() || !y.is_finite() || !dy.is_finite() {
+        return false;
+    }
+    // One ordinary wheel notch is three lines at 20 logical pixels per line.
+    const MAX_STEP: f64 = 60.;
+    let before = camera[2];
+    let after = (before * (dy.clamp(-MAX_STEP, MAX_STEP) * 0.002).exp()).clamp(MIN_ZOOM, MAX_ZOOM);
+    if after == before {
+        return false;
+    }
+    zoom_anchor(*camera, camera, x, y, after);
+    true
+}
+
 fn zoom_from_slider(value: f64) -> f64 {
     let fraction = (value / 1000.).clamp(0., 1.);
     (MIN_ZOOM * (MAX_ZOOM / MIN_ZOOM).powf(fraction) * 1e6).round() / 1e6
@@ -1193,6 +1209,44 @@ mod tests {
         zoom_from_slider,
     };
     use desegnos_core::{Appearance, CanvasTemplate, Project, Rect};
+
+    #[test]
+    fn wheel_zoom_keeps_its_anchor_and_caps_each_direction_at_a_notch() {
+        use super::{point, px, zoom_camera_for_wheel};
+
+        let original = [45., -12., 1.5];
+        let anchor = point(px(315.), px(226.));
+        let mut single = original;
+        assert!(zoom_camera_for_wheel(&mut single, anchor, px(60.)));
+        assert!((single[2] / original[2] - 0.12_f64.exp()).abs() < 1e-12);
+        let mut spike = original;
+        assert!(zoom_camera_for_wheel(&mut spike, anchor, px(1200.)));
+        assert_eq!(spike, single);
+        assert!(zoom_camera_for_wheel(&mut spike, anchor, px(-1200.)));
+        for (restored, before) in spike.into_iter().zip(original) {
+            assert!((restored - before).abs() < 1e-10);
+        }
+        let mut fractional = original;
+        assert!(zoom_camera_for_wheel(&mut fractional, anchor, px(15.)));
+        assert!((fractional[2] / original[2] - 0.03_f64.exp()).abs() < 1e-12);
+        let anchor_x = 315.;
+        assert!(((anchor_x - single[0]) / single[2] - (anchor_x - original[0]) / original[2]).abs() < 1e-10);
+    }
+
+    #[test]
+    fn bad_wheel_values_and_zoom_limit_cannot_move_the_camera() {
+        use super::{point, px, zoom_camera_for_wheel};
+
+        let original = [0.625, -0.125, 4.];
+        let mut camera = original;
+        let focus = point(px(311.25), px(188.5));
+        assert!(!zoom_camera_for_wheel(&mut camera, focus, px(1200.)));
+        assert!(!zoom_camera_for_wheel(&mut camera, focus, px(0.)));
+        assert!(!zoom_camera_for_wheel(&mut camera, focus, px(f32::NAN)));
+        assert!(!zoom_camera_for_wheel(&mut camera, focus, px(f32::NEG_INFINITY)));
+        assert!(!zoom_camera_for_wheel(&mut camera, point(px(f32::INFINITY), focus.y), px(-60.)));
+        assert_eq!(camera, original);
+    }
 
     #[test]
     fn preview_geometry_never_reuses_the_committed_cache() {

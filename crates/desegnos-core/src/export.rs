@@ -1077,40 +1077,7 @@ fn deterministic_bundle(
             warnings.push(format!("The picture {} could not be added.", asset.name));
         }
     }
-    web_codegen::render(project, plan, &behaviours, schemes, &mut files)?;
-    for plan_page in plan.pages.iter().filter(|page| page.output.needs_ai()) {
-        if let Ok(page) = project.page(plan_page.page_id)
-            && let Some(code) = &page.code
-        {
-            let css_file = plan_page.companion_file.as_deref().expect("planned CSS");
-            let artwork = web_codegen::authored_artwork_css(project, page);
-            if !code.css.trim().is_empty() || !artwork.is_empty() {
-                let css = if code.css.trim().is_empty() {
-                    let mut css = files.remove(css_file).unwrap_or_default();
-                    css.extend_from_slice(artwork.as_bytes());
-                    css
-                } else {
-                    let mut css = code.css.as_bytes().to_vec();
-                    css.extend_from_slice(artwork.as_bytes());
-                    css
-                };
-                files.insert(css_file.to_owned(), css);
-            }
-            let script = (!code.js.trim().is_empty()).then(|| {
-                let name = crate::CanvasDocument::page_script(page.id);
-                files.insert(name.clone(), code.js.as_bytes().to_vec());
-                name
-            });
-            let html = if code.html.trim().is_empty() {
-                let Some(bytes) = files.get(&plan_page.file) else { continue };
-                String::from_utf8_lossy(bytes).into_owned()
-            } else {
-                code.html.clone()
-            };
-            let html = link_page_code(html, css_file, script.as_deref(), !behaviours.is_empty());
-            files.insert(plan_page.file.clone(), html.into_bytes());
-        }
-    }
+    render_web_files(project, plan, &behaviours, schemes, &mut files, None)?;
     if plan.pages.iter().any(|page| page.output.needs_ai()) {
         let mut js = String::new();
         for (id, code) in &behaviours {
@@ -1168,7 +1135,7 @@ fn deterministic_bundle(
             output: page.output,
         })
         .collect();
-    check_bundle(&files)?;
+    check_bundle(&files, Vec::len)?;
     Ok(ExportBundle {
         files,
         pages,
@@ -1176,6 +1143,53 @@ fn deterministic_bundle(
         warnings,
         behaviours,
     })
+}
+
+pub(crate) fn render_web_files(
+    project: &Project,
+    plan: &ExportPlan,
+    behaviours: &BTreeMap<Uuid, ExportBehaviour>,
+    schemes: &[ExportReplyPage],
+    files: &mut BTreeMap<String, Vec<u8>>,
+    only: Option<Uuid>,
+) -> Result<()> {
+    web_codegen::render(project, plan, behaviours, schemes, files, only)?;
+    for plan_page in plan.pages.iter()
+        .filter(|page| page.output.needs_ai() && only.is_none_or(|id| page.page_id == id))
+    {
+        if let Ok(page) = project.page(plan_page.page_id)
+            && let Some(code) = &page.code
+        {
+            let css_file = plan_page.companion_file.as_deref().expect("planned CSS");
+            let artwork = web_codegen::authored_artwork_css(project, page);
+            if !code.css.trim().is_empty() || !artwork.is_empty() {
+                let css = if code.css.trim().is_empty() {
+                    let mut css = files.remove(css_file).unwrap_or_default();
+                    css.extend_from_slice(artwork.as_bytes());
+                    css
+                } else {
+                    let mut css = code.css.as_bytes().to_vec();
+                    css.extend_from_slice(artwork.as_bytes());
+                    css
+                };
+                files.insert(css_file.to_owned(), css);
+            }
+            let script = (!code.js.trim().is_empty()).then(|| {
+                let name = crate::CanvasDocument::page_script(page.id);
+                files.insert(name.clone(), code.js.as_bytes().to_vec());
+                name
+            });
+            let html = if code.html.trim().is_empty() {
+                let Some(bytes) = files.get(&plan_page.file) else { continue };
+                String::from_utf8_lossy(bytes).into_owned()
+            } else {
+                code.html.clone()
+            };
+            let html = link_page_code(html, css_file, script.as_deref(), !behaviours.is_empty());
+            files.insert(plan_page.file.clone(), html.into_bytes());
+        }
+    }
+    Ok(())
 }
 
 fn link_page_code(mut html: String, css_file: &str, script: Option<&str>, behaviours: bool) -> String {
@@ -1265,14 +1279,14 @@ fn add_direct_outputs(
     Ok(())
 }
 
-fn check_bundle(files: &BTreeMap<String, Vec<u8>>) -> Result<()> {
+pub(crate) fn check_bundle<T>(files: &BTreeMap<String, T>, len: fn(&T) -> usize) -> Result<()> {
     ensure(!files.is_empty(), "The export produced no files to write.")?;
     ensure(
         files.len() <= MAX_EXPORT_FILES,
         "The export has too many files.",
     )?;
     ensure(
-        files.values().map(Vec::len).sum::<usize>() <= MAX_EXPORT_BYTES,
+        files.values().map(len).sum::<usize>() <= MAX_EXPORT_BYTES,
         "The export is too large to write.",
     )?;
     for (path, bytes) in files {
@@ -1286,7 +1300,7 @@ fn check_bundle(files: &BTreeMap<String, Vec<u8>>) -> Result<()> {
             "The export contains an unsafe file path.",
         )?;
         ensure(
-            bytes.len() <= MAX_EXPORT_BYTES,
+            len(bytes) <= MAX_EXPORT_BYTES,
             "An exported file is too large.",
         )?;
     }
@@ -1541,7 +1555,9 @@ fn collect_pictures(
     assets: &mut BTreeMap<Uuid, ExportAssetPlan>,
 ) {
     for element in elements {
-        if let Some(picture) = element.image {
+        if let Some(picture) = element.image
+            && let std::collections::btree_map::Entry::Vacant(entry) = assets.entry(picture)
+        {
             let extension = project
                 .picture_bytes(picture)
                 .map(|(mime, _)| match mime.as_str() {
@@ -1554,7 +1570,7 @@ fn collect_pictures(
                 })
                 .unwrap_or("bin");
             let path = format!("assets/{}.{}", picture.simple(), extension);
-            assets.entry(picture).or_insert(ExportAssetPlan {
+            entry.insert(ExportAssetPlan {
                 picture_id: picture,
                 path,
                 name: element.label(),

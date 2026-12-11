@@ -201,11 +201,11 @@ fn should_paint_overview(
 
 fn should_defer_detail(
     now: Instant,
-    deadline: Option<Instant>,
+    motion: Option<DetailMotion>,
     overview_allowed: bool,
     overview_ready: bool,
 ) -> bool {
-    deadline.is_some_and(|deadline| now < deadline) && overview_allowed && overview_ready
+    motion.is_some_and(|motion| now < motion.deadline()) && overview_allowed && overview_ready
 }
 
 fn tile_supersedes(previous: Option<&CanvasTile>, tile: &CanvasTile, overview: bool) -> bool {
@@ -488,9 +488,8 @@ impl AppView {
         let pointer = window.mouse_position();
         let (mx, my) = (f64::from(pointer.x), f64::from(pointer.y));
         let focus_allowed = level >= 1
-            && self.zoom_detail_deadline.is_some_and(|deadline| {
-                Instant::now().saturating_duration_since(deadline) <= Duration::from_millis(90)
-            })
+            && matches!(self.detail_motion, Some(DetailMotion::Zoom(deadline))
+                if Instant::now().saturating_duration_since(deadline) <= Duration::from_millis(90))
             && contains_point(viewport, mx, my);
         let active_focus = self
             .tile_raster
@@ -519,7 +518,7 @@ impl AppView {
             let overview_ready = has_current_overview(self.tiles.get(&overview_key), revision);
             let defer_detail = should_defer_detail(
                 Instant::now(),
-                self.zoom_detail_deadline,
+                self.detail_motion,
                 can_use_overview,
                 overview_ready,
             );
@@ -685,7 +684,7 @@ impl AppView {
             }
         }
         if deferred_detail {
-            self.arm_zoom_detail_refresh(window, cx);
+            self.arm_detail_refresh(window, cx);
         }
         if !using_fallback {
             self.painted_tile_level = Some(level);
@@ -1582,11 +1581,16 @@ mod tests {
         use std::time::{Duration, Instant};
 
         let now = Instant::now();
-        let live = Some(now + Duration::from_millis(45));
-        let expired = Some(now - Duration::from_millis(1));
-        assert!(super::should_defer_detail(now, live, true, true));
-        assert!(!super::should_defer_detail(now, live, false, true));
-        assert!(!super::should_defer_detail(now, live, true, false));
+        use super::DetailMotion;
+
+        let deadline = now + DetailMotion::QUIET;
+        let expired = Some(DetailMotion::Pan(now - Duration::from_millis(1)));
+        for motion in [DetailMotion::Zoom(deadline), DetailMotion::Pan(deadline)] {
+            let live = Some(motion);
+            assert!(super::should_defer_detail(now, live, true, true));
+            assert!(!super::should_defer_detail(now, live, false, true));
+            assert!(!super::should_defer_detail(now, live, true, false));
+        }
         assert!(!super::should_defer_detail(now, expired, true, true));
         assert!(!super::should_defer_detail(now, None, true, true));
     }

@@ -5,7 +5,7 @@ use desegnos_core::{
     PointerKind, PointerSource, PointerTarget, ReferenceKind,
 };
 use gpui_component::input::{Input, InputEvent};
-use std::collections::HashMap;
+use std::{collections::HashMap, ops::Range};
 
 pub(super) fn layer_deletion(
     elements: Vec<(Uuid, Uuid)>,
@@ -48,6 +48,120 @@ fn layer_fold_control(id: SharedString) -> Stateful<Div> {
 }
 
 const ROW_HEIGHT: f32 = 28.;
+const LAYER_ROW_GAP: f32 = 1.;
+const LAYER_ROW_PITCH: f32 = ROW_HEIGHT + LAYER_ROW_GAP;
+const LAYER_VIRTUAL_THRESHOLD: usize = 32;
+
+fn visible_layer_rows(count: usize, clip_top: f32, clip_bottom: f32) -> Range<usize> {
+    if count == 0
+        || clip_bottom <= 0.
+        || clip_top >= count as f32 * LAYER_ROW_PITCH
+        || clip_bottom <= clip_top
+    {
+        return 0..0;
+    }
+    let start = ((clip_top / LAYER_ROW_PITCH).floor() as usize).saturating_sub(1);
+    let end = ((clip_bottom / LAYER_ROW_PITCH).ceil() as usize)
+        .saturating_add(1)
+        .min(count);
+    start..end
+}
+
+type LayerRangeRenderer = Box<dyn Fn(Range<usize>, &mut Window, &mut App) -> Vec<AnyElement>>;
+
+struct LayerRowsViewport {
+    count: usize,
+    reveal: Option<(usize, Rc<Cell<Option<Bounds<Pixels>>>>)>,
+    render: LayerRangeRenderer,
+}
+impl IntoElement for LayerRowsViewport {
+    type Element = Self;
+    fn into_element(self) -> Self {
+        self
+    }
+}
+impl gpui::Element for LayerRowsViewport {
+    type RequestLayoutState = Vec<AnyElement>;
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        // Reserve the existing row heights and gaps in the outer Layers scroller.
+        // An inner scroll view would split scrolling and keyboard reveal across two lists.
+        let height = (self.count as f32 * LAYER_ROW_PITCH - LAYER_ROW_GAP).max(0.);
+        let layout = div()
+            .w_full()
+            .h(px(height))
+            .flex_shrink_0()
+            .into_any_element()
+            .request_layout(window, cx);
+        (layout, Vec::new())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        items: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let clip = window.content_mask().bounds;
+        let rows = visible_layer_rows(
+            self.count,
+            f32::from(clip.top() - bounds.top()),
+            f32::from(clip.bottom() - bounds.top()),
+        );
+        let origin = |i| bounds.origin + point(px(0.), px(i as f32 * LAYER_ROW_PITCH));
+        if let Some((index, reveal)) = &self.reveal {
+            reveal.set(Some(Bounds::new(
+                origin(*index),
+                size(bounds.size.width, px(ROW_HEIGHT)),
+            )));
+        }
+        if rows.is_empty() {
+            return;
+        }
+        let available = size(
+            AvailableSpace::Definite(bounds.size.width),
+            AvailableSpace::Definite(px(ROW_HEIGHT)),
+        );
+        let start = rows.start;
+        *items = (self.render)(rows, window, cx);
+        for (index, item) in items.iter_mut().enumerate() {
+            item.prepaint_as_root(origin(start + index), available, window, cx);
+        }
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        items: &mut Self::RequestLayoutState,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        for item in items {
+            item.paint(window, cx);
+        }
+    }
+}
+
 const MENU_WIDTH: f32 = 200.;
 const LAYER_MENU_ACTIONS: [&str; 11] = [
     "cut",
@@ -1821,9 +1935,10 @@ impl AppView {
     }
     fn boundary_sections(&mut self, query: &str, window: &mut Window, cx: &mut Context<Self>) -> Div {
         self.layer_search.prepare(&self.session, query);
-        let project = self.session.project().clone();
-        let collapsed = self.collapsed_layers.clone();
+        let project = Rc::new(self.session.project().clone());
+        let collapsed = Rc::new(self.collapsed_layers.clone());
         let mut support = None;
+        let keep_all_rows = self.cache.contains_key("layer-rename") || cx.has_active_drag();
         let mut boundaries = vec![];
         for page in &project.pages {
             for size in &page.sizes {
@@ -1940,7 +2055,7 @@ impl AppView {
                             .map(|sz| sz.rect())
                             .unwrap_or(fallback_rect);
                         s.camera = s.fit_camera(w, rect);
-                        s.zoom_detail_deadline = None;
+                        s.detail_motion = None;
                     }
                     w.focus(&s.focus);
                     cx.notify();
@@ -1974,7 +2089,7 @@ impl AppView {
                 .id(SharedString::from(format!("boundary-group-{}", size.id)))
                 .flex()
                 .flex_col()
-                .gap(px(1.))
+                .gap(px(LAYER_ROW_GAP))
                 .w_full()
                 .border_t_1()
                 .border_color(crate::theme::tokens(cx).border_soft)
@@ -1991,21 +2106,64 @@ impl AppView {
                         let target = rows.iter().position(|row| row.element.id == id)?;
                         Some((drop_marker_row(&rows, target, at), at, rows[target].depth))
                     });
-                for (index, row) in rows.iter().enumerate() {
+                let row_count = rows.len();
+                let marker_at = move |index| {
+                    marker
+                        .filter(|(anchor, _, _)| *anchor == index)
+                        .map(|(_, at, depth)| (at, depth))
+                };
+                if row_count > LAYER_VIRTUAL_THRESHOLD && !keep_all_rows {
+                    let reveal = rows
+                        .iter()
+                        .position(|row| self.layers_reveal == Some(LayerReveal::Element(row.element.id)))
+                        .map(|index| (index, self.layers_reveal_bounds.clone()));
+                    let owner = cx.entity().downgrade();
+                    let project = project.clone();
+                    let collapsed = collapsed.clone();
                     let support = support
-                        .get_or_insert_with(|| LayerSupport::new(&project))
-                        .row(&project, page_id, row.element.id);
-                    group = group.child(self.element_row(
-                        page_id,
-                        size.id,
-                        row,
-                        support,
-                        marker
-                            .filter(|(anchor, _, _)| *anchor == index)
-                            .map(|(_, at, depth)| (at, depth)),
-                        window,
-                        cx,
-                    ));
+                        .get_or_insert_with(|| Rc::new(LayerSupport::new(&project)))
+                        .clone();
+                    group = group.child(LayerRowsViewport {
+                        count: row_count,
+                        reveal,
+                        render: Box::new(move |range, window, cx| {
+                            owner
+                                .update(cx, |app, cx| {
+                                    let rows = boundary_rows(&elements, &collapsed, keep.as_ref(), true);
+                                    range
+                                        .map(|index| {
+                                            let row = &rows[index];
+                                            app.element_row(
+                                                page_id,
+                                                size_id,
+                                                row,
+                                                support.row(&project, page_id, row.element.id),
+                                                marker_at(index),
+                                                window,
+                                                cx,
+                                            )
+                                            .into_any_element()
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default()
+                        }),
+                    });
+                } else {
+                    for (index, row) in rows.iter().enumerate() {
+                        let support = support
+                            .get_or_insert_with(|| Rc::new(LayerSupport::new(&project)))
+                            .row(&project, page_id, row.element.id);
+                        group = group.child(self.element_row(
+                            page_id,
+                            size_id,
+                            row,
+                            support,
+                            marker_at(index),
+                            window,
+                            cx,
+                        ));
+                    }
                 }
             }
             groups = groups.child(group);
@@ -2936,6 +3094,16 @@ impl Endpoint for PointerTarget {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn virtual_layer_rows_cover_partial_rows_and_respect_scroll_edges() {
+        use super::{visible_layer_rows, LAYER_ROW_PITCH};
+        assert_eq!(visible_layer_rows(480, -290., -1.), 0..0);
+        assert_eq!(visible_layer_rows(480, 480. * LAYER_ROW_PITCH, 99999.), 0..0);
+        assert_eq!(visible_layer_rows(480, -3., 58.), 0..3);
+        assert_eq!(visible_layer_rows(480, 290.5, 349.), 9..14);
+        assert_eq!(visible_layer_rows(480, 479. * LAYER_ROW_PITCH, 99999.), 478..480);
+    }
+
     use super::{
         DropAt, LayerRow, LayerSearch, boundary_rows, drop_marker_row, drop_position,
         drop_target_at, first_run_blank, flatten_layers, matching_ids, resolve_drop,

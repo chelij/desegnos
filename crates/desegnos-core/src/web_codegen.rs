@@ -1142,6 +1142,7 @@ pub(super) fn render(
     behaviours: &BTreeMap<Uuid, ExportBehaviour>,
     schemes: &[ExportReplyPage],
     files: &mut BTreeMap<String, Vec<u8>>,
+    only: Option<Uuid>,
 ) -> Result<()> {
     let mut markers: BTreeMap<Uuid, Vec<Uuid>> = BTreeMap::new();
     for id in behaviours.keys() {
@@ -1154,7 +1155,9 @@ pub(super) fn render(
             }
         }
     }
-    for planned in plan.pages.iter().filter(|page| page.output.needs_ai()) {
+    for planned in plan.pages.iter()
+        .filter(|page| page.output.needs_ai() && only.is_none_or(|id| page.page_id == id))
+    {
         let page = project
             .pages
             .iter()
