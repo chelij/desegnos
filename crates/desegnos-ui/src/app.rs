@@ -574,6 +574,7 @@ pub struct AppView {
     hovered_layer: Option<(Uuid, Uuid, Uuid)>,
     canvas_bounds: Cell<(f64, f64, f64, f64)>,
     surfaces: Vec<Surface>,
+    canvas_evicted: bool,
     tiles: BTreeMap<TileKey, CanvasTile>,
     tile_project: Option<Uuid>,
     painted_tile_level: Option<i32>,
@@ -750,6 +751,7 @@ impl AppView {
             hovered_layer: None,
             canvas_bounds: Cell::default(),
             surfaces: vec![],
+            canvas_evicted: true,
             tiles: BTreeMap::new(),
             tile_project: None,
             painted_tile_level: None,
@@ -1164,6 +1166,10 @@ impl AppView {
             .unwrap_or_else(|| self.session.project())
     }
     fn refresh(&mut self) {
+        if self.home {
+            return;
+        }
+        self.canvas_evicted = false;
         self.display_project = None;
         self.web_preview_css = None;
         self.drag_preview_page = None;
@@ -1298,6 +1304,9 @@ impl AppView {
     }
 
     fn show_preview(&mut self, preview: Project, page: Option<Uuid>) {
+        if self.home {
+            return;
+        }
         let in_place = page.is_some_and(|page| {
             (self.display_project.is_none() || self.drag_preview_page == Some(page))
                 && self.refresh_page_in_place(&preview, page)
@@ -2234,6 +2243,9 @@ impl Render for AppView {
         if window.window_title() != title {
             window.set_window_title(&title);
         }
+        if !self.home && self.canvas_evicted {
+            self.refresh();
+        }
         if self.needs_fit {
             self.fit(window);
             self.needs_fit = false;
@@ -2251,7 +2263,9 @@ impl Render for AppView {
             };
             self.refresh_canvas(&project);
         }
-        self.scale_canvas_pictures(cx);
+        if !self.home {
+            self.scale_canvas_pictures(cx);
+        }
         if self.presenting() {
             self.cef_canvas.hide();
             return self.render_presentation(window, cx).into_any_element();
@@ -2267,7 +2281,23 @@ impl Render for AppView {
         let height = f64::from(window.viewport_size().height);
         if self.home {
             self.last_window_size = Some((width, height));
-            if self.cef_canvas.close(window) {
+            let had_canvas = !std::mem::replace(&mut self.canvas_evicted, true);
+            if self.cef_canvas.close(window) || had_canvas {
+                self.hits = Vec::new();
+                self.surfaces = Vec::new();
+                self.clear_drag_sprite(Some(window));
+                if let Some(grid) = self.grid_image.borrow_mut().take() {
+                    grid.retire(window);
+                }
+                self.display_project = None;
+                self.drag_preview_page = None;
+                self.drag_dirty_rect = None;
+                self.minimap_geometry.borrow_mut().take();
+                self.canvas_picture_jobs.reset();
+                self.canvas_pictures.clear();
+                self.canvas_picture_scale = None;
+                self.tile_project = None;
+                self.detail_motion = None;
                 self.tile_raster.discard();
                 for (_, tile) in std::mem::take(&mut self.tiles) {
                     let _ = window.drop_image(tile.image);

@@ -104,7 +104,7 @@ async function seedProject(path, name, code, secondPage = false, appearanceFixtu
 }
 
 if(!process.argv.includes('--isolated')){
- const evidence=await mkdtemp(join(root,'test-results/gpui-editor-')),scratch=join(evidence,'session');await mkdir(scratch);const before=await desktopState();const env=xvfbEnvironment({...process.env,...(process.argv.includes('--entry')?{GPUI_EDITOR_BINARY:join(root,'target/debug/desegnos'),GPUI_EDITOR_WRAPPER:'1'}:{}),...(process.argv.includes('--dark')?{GPUI_EDITOR_THEME:'dark'}:{}),...(process.argv.includes('--menu-only')?{GPUI_EDITOR_MENU_ONLY:'1'}:{}),GPUI_EDITOR_EVIDENCE:evidence,DESEGNOS_DESKTOP_DISPLAY:process.env.DISPLAY??'',WEBKIT_DISABLE_DMABUF_RENDERER:'1',LIBGL_ALWAYS_SOFTWARE:'1',GALLIUM_DRIVER:'llvmpipe'}, !process.argv.includes('--hardware'));await createPrivateXdg(scratch,env);env.DESEGNOS_DATA_DIR=join(scratch,"app-data");await mkdir(env.DESEGNOS_DATA_DIR);await mkdir(join(evidence,"projects"));await writeFile(join(env.DESEGNOS_DATA_DIR,"project-settings.json"),JSON.stringify({defaultProjectLocation:join(evidence,"projects"),editorTheme:env.GPUI_EDITOR_THEME??'light'}));
+ const evidence=await mkdtemp(join(root,'test-results/gpui-editor-')),scratch=join(evidence,'session');await mkdir(scratch);const before=await desktopState();const env=xvfbEnvironment({...process.env,...(process.argv.includes('--entry')?{GPUI_EDITOR_BINARY:process.env.GPUI_EDITOR_BINARY ?? join(root,'target/debug/desegnos'),GPUI_EDITOR_WRAPPER:'1'}:{}),...(process.argv.includes('--dark')?{GPUI_EDITOR_THEME:'dark'}:{}),...(process.argv.includes('--menu-only')?{GPUI_EDITOR_MENU_ONLY:'1'}:{}),GPUI_EDITOR_EVIDENCE:evidence,DESEGNOS_DESKTOP_DISPLAY:process.env.DISPLAY??'',WEBKIT_DISABLE_DMABUF_RENDERER:'1',LIBGL_ALWAYS_SOFTWARE:'1',GALLIUM_DRIVER:'llvmpipe'}, !process.argv.includes('--hardware'));await createPrivateXdg(scratch,env);env.DESEGNOS_DATA_DIR=join(scratch,"app-data");await mkdir(env.DESEGNOS_DATA_DIR);await mkdir(join(evidence,"projects"));await writeFile(join(env.DESEGNOS_DATA_DIR,"project-settings.json"),JSON.stringify({defaultProjectLocation:join(evidence,"projects"),editorTheme:env.GPUI_EDITOR_THEME??'light'}));
  if (process.argv.includes('--hardware')) {
   delete env.LIBGL_ALWAYS_SOFTWARE;
   delete env.GALLIUM_DRIVER;
@@ -199,7 +199,7 @@ if(!process.argv.includes('--isolated')){
  if (cropFixture) {
    const stripes = Array.from({length:96},(_,i)=>`<rect x="${2*i}" width="1" height="24" fill="#fff"/>`).join('');
    await seedProject(join(folder,'projects','crop.desegnos'), 'Native-density crop fixture', {
-     html:`<!doctype html><html><body><main><div id="crop-target" data-d="${cropFixture.id}"></div><div id="live-marker"></div><svg id="pattern" viewBox="0 0 192 24" shape-rendering="crispEdges">${stripes}</svg></main></body></html>`,
+     html:`<!doctype html><html><body><main><div id="crop-target" data-d="${cropFixture.id}"></div><div id="live-marker"></div><svg id="pattern" viewBox="0 0 192 24" shape-rendering="crispEdges">${stripes}</svg><span id="glyph-check">HHHHHHHHHH</span></main></body></html>`,
      // Exercise an IPC arrival after the old 40 ms budget and the actual
      // mouse release. The selection must come from CEF, not model fallback.
      js:`const hitTest = document.elementsFromPoint.bind(document);
@@ -212,7 +212,8 @@ if(!process.argv.includes('--isolated')){
        + '#crop-target{position:absolute;left:350px;top:1100px;width:38px;height:32px;background:#f46932}'
        + '#crop-target:hover{background:#1fd0ef}'
        + '#live-marker{position:absolute;left:405px;top:1108px;width:10px;height:22px;background:#11dd88;animation:ink .64s steps(1) infinite}@keyframes ink{50%{background:#aa11ff}}'
-       + '#pattern{position:absolute;left:344px;top:1082px;width:32px;height:4px;background:#101010}',
+       + '#pattern{position:absolute;left:344px;top:1082px;width:32px;height:4px;background:#101010}'
+       + '#glyph-check{position:absolute;left:344px;top:1072px;width:32px;height:7px;background:#080808;color:white;font:700 3.7px/6px monospace;white-space:nowrap}',
    }, false, undefined, cropFixture);
  } else if (floatingPanel) {
    const project = await seedProject(join(folder,'projects','floating-panel.desegnos'), 'Floating panel fixture', floatingPanelCode, false, undefined, floatingPanelTarget);
@@ -498,18 +499,33 @@ while left:
 rect=min(groups) if groups else None
 live=[bool(hits({color})) for color in [(17,221,136),(170,17,255)]] if ax else []
 transitions=0
+glyph_edges=0
 blue=[False,False]
 if density and rect:
     l,t,r,b=rect
     pattern=[im.getpixel((x,round(t-16*density))) for x in range(round(l-6*density)+3,round(l+26*density)-3)]
     transitions=sum((u==(255,255,255) and v==(16,16,16)) or (u==(16,16,16) and v==(255,255,255)) for u,v in zip(pattern,pattern[1:]))
+    # Probe true font glyphs at a tiny CSS size. At a full 6 physical
+    # pixels/CSS px they have distinct bright stems and dark separators;
+    # magnifying the full-artboard overview cannot supply that detail.
+    for y in range(round(t-27*density),round(t-22*density)):
+        previous=None
+        edges=0
+        for x in range(round(l-6*density)+1,round(l+25*density)):
+            channel=im.getpixel((x,y))[0]
+            ink=channel>=245 if channel>=245 or channel<=12 else None
+            if ink is not None:
+                if previous and previous[0]!=ink and x-previous[1]<=3:
+                    edges+=1
+                previous=(ink,x)
+        glyph_edges=max(glyph_edges,edges)
     sky=(13,153,255)
     l,t,r,b=reference or rect
     blue=[
       any(im.getpixel((x,round(t+(b-t)/4)))==sky for x in range(l-5,l+3)),
       any(im.getpixel((round(l+(r-l)/4),y))==sky for y in range(t-5,t+3)),
     ]
-print(json.dumps(dict(rect=rect, live=live, transitions=transitions, outline=blue)))
+print(json.dumps(dict(rect=rect, live=live, transitions=transitions, glyphEdges=glyph_edges, outline=blue)))
 `,join(folder,name+'.png'),String(around?.x??0),String(around?.y??0),String(z??0),JSON.stringify(beforePick??null)])).stdout);
     };
     let first;
@@ -581,7 +597,8 @@ print(json.dumps(dict(rect=rect, live=live, transitions=transitions, outline=blu
       assert.ok(picked.outline.every(Boolean),`Pick outline must align with artwork: ${JSON.stringify(picked)}`);
       if(target===4) {
         assert.ok(at.transitions>=130,`The vector pattern must resolve alternating physical pixels: ${at.transitions}`);
-        console.log(`${at.transitions} clean one-pixel vector edges at 4×`);
+        assert.ok(at.glyphEdges>=24,`The tiny text must resolve individual glyph stems: ${at.glyphEdges}`);
+        console.log(`${at.transitions} clean one-pixel vector edges and ${at.glyphEdges} resolved glyph-stem edges at 4×`);
       }
       const animated=[];
       for(let n=0;n<5;n++){
@@ -1102,8 +1119,20 @@ print(json.dumps(page['sizes'][0].get('elements', [])))`, nudgePath])).stdout);
     assert.deepEqual(child, parent, name + ': first submenu row not aligned with its parent');
   };
 
+  // The launcher can return from X11 click delivery before GPUI paints the
+  // popup. Never calibrate the highlight from the underlying artwork.
+  const beforeMenu = await menuPixels('menu-before-open', samples);
+  const samePixel = (first, second) => first.every((channel,i) => channel === second[i]);
   await click(928,22);
-  const closedFlyout = await menuPixels('menu-initial', samples);
+  const menuDeadline = Date.now()+3500;
+  let closedFlyout, menuPainted;
+  do {
+    closedFlyout = await menuPixels('menu-initial', samples);
+    menuPainted = !samePixel(closedFlyout[0], beforeMenu[0])
+      && samePixel(closedFlyout[0], closedFlyout[1])
+      && !samePixel(closedFlyout[0], closedFlyout[2]);
+  } while (!menuPainted && Date.now()<menuDeadline);
+  assert.ok(menuPainted, 'The Menu did not paint its initial highlighted row');
   const selectedColor = closedFlyout[0], surfaceColor = closedFlyout[2];
   assert.notDeepEqual(selectedColor, surfaceColor, 'Initial selection was not painted');
   assert.deepEqual(closedFlyout[1], selectedColor, 'Initial selection did not span the row');
@@ -1191,7 +1220,9 @@ print(json.dumps(page['sizes'][0].get('elements', [])))`, nudgePath])).stdout);
   } else {
   await key('r');await click(350,300);await delay(700);await shot('inserted-layer');
   await key('z',['Control']);await delay(400);await key('z',['Control','Shift']);await delay(500);
-  await click(370,320);await key('F2');await delay(600);await key('a',['Control']);await input({action:'text',text:'Hero block'});await key('Return');await delay(1000);await shot('renamed-layer');await click(200,700);await delay(1000);
+  // Canvas selection can arrive asynchronously from CEF after mouse-up.
+  // Exercise renaming a selected layer, not F2 racing the hit-test reply.
+  await click(370,320);await delay(180);await key('F2');await delay(600);await key('a',['Control']);await input({action:'text',text:'Hero block'});await key('Return');await delay(1000);await shot('renamed-layer');await click(200,700);await delay(1000);
   await key('s',['Control']);await delay(500);await shot('save-dialog');
   await click(width/2,height/2-36);await key('a',['Control']);await input({action:'text',text:'Native GPUI project'});await delay(2500);await shot('save-name');
   await click(width/2+76,height/2+86);await delay(2500);await shot('saved-editor');

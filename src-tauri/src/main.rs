@@ -55,6 +55,20 @@ fn main() {
         command.args(std::env::args_os().skip(1));
         #[cfg(target_os = "linux")]
         {
+            // Apply before exec, when glibc reads allocator settings. Keep a
+            // small number of arenas, and map large transient pixel buffers
+            // independently so Home can release them. Never override a
+            // caller's allocator configuration or edit the user's environment.
+            #[cfg(target_env = "gnu")]
+            if ["GLIBC_TUNABLES", "MALLOC_ARENA_MAX", "MALLOC_MMAP_THRESHOLD_"]
+                .iter()
+                .all(|key| std::env::var_os(key).is_none())
+            {
+                command.env(
+                    "GLIBC_TUNABLES",
+                    "glibc.malloc.arena_max=2:glibc.malloc.mmap_threshold=131072",
+                );
+            }
             command.env("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
             if std::env::var_os("DESEGNOS_HARDWARE_RENDERING").is_none() {
                 command.env("LIBGL_ALWAYS_SOFTWARE", "1").env("GALLIUM_DRIVER", "llvmpipe");

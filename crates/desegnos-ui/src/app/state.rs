@@ -1662,9 +1662,6 @@ impl AppView {
                 self.web = None;
                 self.preview_url = None;
             }
-            if before != self.session.project().id || revision != self.session.project().revision {
-                self.refresh();
-            }
             if matches!(
                 name,
                 "new_untitled_project"
@@ -1674,6 +1671,9 @@ impl AppView {
                     | "recover_project"
             ) {
                 self.home = false;
+            }
+            if before != self.session.project().id || revision != self.session.project().revision {
+                self.refresh();
             }
         } else {
             if self.panel == Some("generation") {

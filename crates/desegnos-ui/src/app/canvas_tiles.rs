@@ -126,6 +126,10 @@ impl TileRaster {
         Some((epoch, self.epoch.clone()))
     }
 
+    fn is_active(&self, epoch: u64) -> bool {
+        self.active.as_ref().is_some_and(|(active, _)| *active == epoch)
+    }
+
     fn finish(&mut self, epoch: u64) -> bool {
         let active_epoch = match self.active.as_ref() {
             Some((active_epoch, _)) if *active_epoch == epoch => *active_epoch,
@@ -955,9 +959,11 @@ impl AppView {
             }
             let (tiles, artwork) = task.await;
             let _ = app.update_in(cx, |s, window, cx| {
-                if s.session.project().id == request.project
-                    && s.tile_raster.active.as_ref().is_some_and(|(active, _)| *active == epoch)
-                {
+                // An abandoned Home raster must not consume reopened work.
+                if !s.tile_raster.is_active(epoch) {
+                    return;
+                }
+                if s.session.project().id == request.project {
                     s.tile_raster.artwork = artwork.filter(|entry| {
                         entry.source.upgrade().is_some_and(|source| {
                             s.surfaces.iter().any(|surface| Arc::ptr_eq(&surface.svg, &source))
@@ -1960,6 +1966,14 @@ mod tests {
         assert!(new_epoch > a_epoch);
         assert!(!raster.finish(a_epoch));
         assert!(raster.finish(new_epoch));
+
+        let (closing_epoch, _) = raster.start(request(1)).unwrap();
+        raster.discard();
+        let (reopened_epoch, _) = raster.start(request(1)).unwrap();
+        assert!(raster.start(request(2)).is_none());
+        assert!(!raster.is_active(closing_epoch));
+        assert!(raster.is_active(reopened_epoch));
+        assert_eq!(raster.take_queued(), Some(request(2)));
 
         let detail_3 = (page, size, 3, 0, 0);
         let detail_1 = (page, size, 1, 0, 0);

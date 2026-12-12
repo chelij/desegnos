@@ -67,6 +67,11 @@ jobs:
 
       - run: npm ci
 
+      - name: Provision pinned CEF SDK
+        env:
+          CARGO_BUILD_TARGET: ${{ matrix.target }}
+        run: npm run prepare:cef -- --fetch
+
       - name: Build native GPUI frontend
         env:
           CARGO_BUILD_TARGET: ${{ matrix.target }}

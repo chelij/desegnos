@@ -48,6 +48,8 @@ try{
   const suffix=(target ? target.includes('windows') : process.platform==='win32')?'.exe':'';
   const binary=join(directory,`desegnos-gpui${suffix}`);
   const native=join(directory,`desegnos${suffix}`);
+  const linuxEntry=process.platform==='linux' && (!target || target.includes('linux'));
+  const entry=linuxEntry?native:binary;
   const environment=target=>{
     const base=toolchainEnvironment();
     const wayland=process.platform==='linux' && base.DESEGNOS_NATIVE_WAYLAND==='1'
@@ -63,16 +65,20 @@ try{
     env.WEBKIT_DISABLE_DMABUF_RENDERER='1';
     env.DESEGNOS_NATIVE_BINARY=native;
     if(target){env.LIBGL_ALWAYS_SOFTWARE='1';env.GALLIUM_DRIVER='llvmpipe';}
+    if(linuxEntry){
+      if(target)delete env.DESEGNOS_HARDWARE_RENDERING;
+      else env.DESEGNOS_HARDWARE_RENDERING='1';
+    }
     return env;
   };
   let result;
   if(software){
-    result=await launch(binary,environment(true));
+    result=await launch(entry,environment(true));
   }else{
-    result=await launch(binary,environment(false));
+    result=await launch(entry,environment(false));
     if(result.code!==0&&result.gpu){
       console.error('Desegnos could not create a GPU context. Retrying with software rendering; run `npm run desktop -- --software` to skip this next time.');
-      result=await launch(binary,environment(true));
+      result=await launch(entry,environment(true));
     }
   }
   process.exitCode=result.code;

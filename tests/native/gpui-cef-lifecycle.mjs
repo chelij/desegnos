@@ -1,7 +1,7 @@
 // Run through the real launcher: node tests/native/gpui-editor.mjs --entry --cef-lifecycle [--dark] [--hardware]
 import assert from 'node:assert/strict';
 import {execFile} from 'node:child_process';
-import {readFileSync, readdirSync} from 'node:fs';
+import {readFileSync, readlinkSync, readdirSync} from 'node:fs';
 import {readdir, writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {promisify} from 'node:util';
@@ -25,6 +25,8 @@ function processRow(pid) {
       nsPids:(status.match(/^NSpid:\s+([^\n]+)/m)?.[1] ?? String(pid)).trim().split(/\s+/).map(Number),
       rssKiB:kib('VmRSS'), anonKiB:kib('RssAnon'), fileKiB:kib('RssFile'), shmemKiB:kib('RssShmem'),
       backend:argv.includes('--gpui-backend'),
+      seccomp:kib('Seccomp'), noNewPrivileges:kib('NoNewPrivs'),
+      disabledSandbox:argv.split('\0').some(arg=>arg==='--no-sandbox'||arg==='--disable-seccomp-filter-sandbox'),
       state:fields[0], exitStatus:fields[49] === undefined ? null : Number(fields[49]),
       comm, runTemp:argv.match(/--user-data-dir=([^\s\0]+)/)?.[1],
       utility:argv.match(/--utility-sub-type=([^\s\0]+)/)?.[1], role:comm.startsWith('desegnos-cef') ?
@@ -100,6 +102,7 @@ export async function verifyCefLifecycle({folder,child,editorPid,input,shot,key,
   const theme = process.env.GPUI_EDITOR_THEME ?? 'light';
   const renderer = process.env.DESEGNOS_HARDWARE_RENDERING==='1' ? 'hardware' : 'software';
   const memory = {}, maps = {};
+  let sandbox = null;
   const stages = [];
   const mark = name => {
     stages.push({name,offset:stderr().length});
@@ -298,6 +301,16 @@ print(json.dumps([{'x':(a[0]+a[2])//2,'y':(a[1]+a[3])//2,'width':a[2]-a[0]}
     await open('home-launch');
     mark('Selecting initial page');
     await selectPage('page-one',/^Desktop$/,first);
+    sandbox = await waitFor(()=>{
+      const rows = workerRows();
+      assert.ok(rows.every(row=>!row.disabledSandbox),'CEF was launched with sandbox-disabling flags');
+      const browser = rows.find(row=>row.role==='browser'&&row.ppid===editorPid);
+      const renderer = rows.find(row=>row.role==='renderer'&&row.nsPids.length>1
+        &&row.seccomp===2&&row.noNewPrivileges===1);
+      if (!browser || !renderer) return false;
+      return {browser:readlinkSync(`/proc/${browser.pid}/exe`),
+        renderer:{pid:renderer.pid,nsPids:renderer.nsPids,seccomp:renderer.seccomp,noNewPrivileges:renderer.noNewPrivileges}};
+    },'Live CEF renderer did not enter a sandboxed PID namespace');
     await sampleMemory('openProject');
     mark('Pan and zoom');
     await click({x:x+49,y:y+396}); // Hand tool.
@@ -363,7 +376,7 @@ print(json.dumps([{'x':(a[0]+a[2])//2,'y':(a[1]+a[3])//2,'width':a[2]-a[0]}
     clearInterval(monitor);
     const remaining = workerRows(), directories = await roots();
     await writeFile(join(folder,'cef-lifecycle.json'),JSON.stringify({
-      passed,theme,renderer,memory,maps,exit:result,observedCef:[...seen.values()],abnormal:[...abnormal.values()],
+      passed,theme,renderer,memory,maps,sandbox,exit:result,observedCef:[...seen.values()],abnormal:[...abnormal.values()],
       remaining,directories,waits:waits(),signals:signals(),...assessExit(),strayWorkers:strayWorkers(),stderrWarnings:stderr().match(fatalStderr) ?? [],
     },null,2));
   }
