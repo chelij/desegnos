@@ -1,4 +1,5 @@
 use super::*;
+use super::panel_text::selectable_text;
 const EXTRACTOR: &str = include_str!("../../assets/website-extractor.js");
 fn script_json(value: &Value) -> String {
     value.to_string().replace('<', "\\u003c")
@@ -229,11 +230,14 @@ impl AppView {
             .cloned()
             .unwrap_or_default();
         if !analysis.is_null() {
-            content = content.child(analysis["message"].as_str().unwrap_or_default().to_owned());
+            if let Some(message) = analysis["message"].as_str().filter(|text| !text.is_empty()) {
+                content = content.child(selectable_text("import-ai-message", message, window, cx));
+            }
             if analysis["candidate"].is_object() {
                 let candidate = &analysis["candidate"];
-                content =
-                    content.child(candidate["summary"].as_str().unwrap_or_default().to_owned());
+                if let Some(summary) = candidate["summary"].as_str().filter(|text| !text.is_empty()) {
+                    content = content.child(selectable_text("import-ai-summary", summary, window, cx));
+                }
                 for (index, finding) in candidate["findings"]
                     .as_array()
                     .cloned()

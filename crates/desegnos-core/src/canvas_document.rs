@@ -1,6 +1,6 @@
 use crate::export::{
-    BEHAVIOURS_FILE, ExportPlan, check_bundle, direct_export_bundle_from_plan, plan_export,
-    render_web_files,
+    BEHAVIOURS_FILE, ExportPlan, WebTarget, canvas_export_bundle_from_plan, check_bundle,
+    plan_export, render_web_files,
 };
 use crate::{Element, Error, OutputType, Page, Project, Result, page_file};
 use std::{
@@ -19,11 +19,15 @@ pub struct CanvasDocument {
 
 impl CanvasDocument {
     pub fn for_page(project: &Project, page: Uuid) -> Result<Self> {
-        Self::compile(project, page, true)
+        Self::compile(project, page, None, true)
     }
 
     pub fn for_editor_page(project: &Project, page: Uuid) -> Result<Self> {
         Self::for_page(project, page)?.for_appearance(project.page(page)?)
+    }
+
+    pub fn for_editor_layout(project: &Project, page: Uuid, size: Uuid) -> Result<Self> {
+        Self::compile(project, page, Some(size), true)?.for_appearance(project.page(page)?)
     }
 
     fn for_appearance(mut self, page: &Page) -> Result<Self> {
@@ -51,13 +55,17 @@ impl CanvasDocument {
     }
 
     pub(crate) fn single_page(project: &Project, page: Uuid) -> Result<Self> {
-        Self::compile(project, page, false)
+        Self::compile(project, page, None, false)
     }
 
-    fn compile(project: &Project, page: Uuid, linked_pages: bool) -> Result<Self> {
+    pub(crate) fn single_layout(project: &Project, page: Uuid, size: Uuid) -> Result<Self> {
+        Self::compile(project, page, Some(size), false)
+    }
+
+    fn compile(project: &Project, page: Uuid, size: Option<Uuid>, linked_pages: bool) -> Result<Self> {
         // Static boundaries are compiled as Webpages, without changing the caller.
         let mut project = project.clone();
-        let (_, files) = export_canvas(&mut project, page, linked_pages)?;
+        let (_, files) = export_canvas(&mut project, page, size, linked_pages)?;
         Self::from_files(&page_file(project.page(page)?).to_lowercase(), files)
     }
 
@@ -148,6 +156,7 @@ impl CanvasDocument {
 fn export_canvas(
     project: &mut Project,
     page: Uuid,
+    size: Option<Uuid>,
     linked: bool,
 ) -> Result<(ExportPlan, BTreeMap<String, Vec<u8>>)> {
     let output = project.page(page)?.output;
@@ -164,7 +173,7 @@ fn export_canvas(
             );
         }
         let plan = plan_export(project, &pages, Uuid::new_v4())?;
-        let files = direct_export_bundle_from_plan(project, &plan)?.files;
+        let files = canvas_export_bundle_from_plan(project, &plan, WebTarget::Canvas { page, size })?.files;
         Ok((plan, files))
     })();
     project.page_mut(page)?.output = output;
@@ -179,7 +188,7 @@ struct PageAssets {
     fonts: BTreeSet<(String, u16, bool)>,
 }
 impl PageAssets {
-    fn collect(project: &Project, page: &Page) -> Self {
+    fn collect(project: &Project, page: &Page, layout: Option<Uuid>) -> Self {
         fn visit(elements: &[Element], assets: &mut PageAssets) {
             for elem in elements {
                 if let Some(id) = elem.image {
@@ -194,10 +203,9 @@ impl PageAssets {
         }
         let mut assets = Self::default();
         for size in &page.sizes {
-            visit(
-                &crate::resolve_for_size(project, page, size.id),
-                &mut assets,
-            );
+            if layout.is_none_or(|id| size.id == id) {
+                visit(&crate::resolve_for_size(project, page, size.id), &mut assets);
+            }
         }
         assets
     }
@@ -205,8 +213,9 @@ impl PageAssets {
 
 struct EditorSnapshot {
     active: Uuid,
+    layout: Option<Uuid>,
     active_elements: Weak<Vec<Element>>,
-    active_sizes: Vec<crate::PageSize>,
+    active_sizes: Vec<Uuid>,
     project: Uuid,
     pages: Vec<Page>,
     styles: crate::ProjectStyles,
@@ -218,8 +227,9 @@ struct EditorSnapshot {
 }
 
 impl EditorSnapshot {
-    fn matches(&self, project: &Project, active: &Page) -> bool {
+    fn matches(&self, project: &Project, active: &Page, layout: Option<Uuid>) -> bool {
         self.active == active.id
+            && self.layout == layout
             && self.project == project.id
             && self.styles == project.styles
             && self.linked == project.linked
@@ -247,8 +257,34 @@ pub struct EditorCanvasCompiler {
 }
 
 impl EditorCanvasCompiler {
-    pub fn compile(&mut self, mut project: Project, id: Uuid) -> Result<CanvasDocument> {
+    pub fn compile(&mut self, project: Project, id: Uuid) -> Result<CanvasDocument> {
+        self.compile_inner(project, id, None)
+    }
+
+    pub fn compile_layout(&mut self, project: Project, id: Uuid, size: Uuid) -> Result<CanvasDocument> {
+        self.compile_inner(project, id, Some(size))
+    }
+
+    fn compile_inner(
+        &mut self,
+        mut project: Project,
+        id: Uuid,
+        size: Option<Uuid>,
+    ) -> Result<CanvasDocument> {
         let page = project.page(id)?;
+        let independent = project.schema_version != crate::layout_migration::LEGACY_LAYOUT_SCHEMA_VERSION;
+        let layout = size.or_else(|| independent.then(|| page.base_size_id()));
+        let layout_size = layout.map(|id| page.size(id).ok_or_else(|| Error("The rendered layout no longer exists.".into()))).transpose()?;
+        let active_roots = if independent {
+            &layout_size.expect("independent page layout").elements
+        } else {
+            &page.elements
+        };
+        let active_sizes: Vec<_> = page.sizes.iter()
+            .filter(|size| layout.is_none_or(|id| size.id == id))
+            .map(|size| size.id)
+            .collect();
+        let target = WebTarget::Canvas { page: id, size: layout };
         let path = page_file(page).to_lowercase();
         let cacheable = project.imported_identity.is_none()
             && project
@@ -257,10 +293,10 @@ impl EditorCanvasCompiler {
                 .is_none_or(|export| export.behaviours.is_empty());
         if let Some(previous) = self.previous.as_mut()
             && cacheable
-            && previous.matches(&project, page)
-            && ((previous.active_sizes == page.sizes
-                && page.elements.matches_witness(&previous.active_elements))
-                || PageAssets::collect(&project, page) == previous.page_assets)
+            && previous.matches(&project, page, layout)
+            && ((previous.active_sizes == active_sizes
+                && active_roots.matches_witness(&previous.active_elements))
+                || PageAssets::collect(&project, page, layout) == previous.page_assets)
         {
             let mut files = BTreeMap::new();
             render_web_files(
@@ -269,6 +305,7 @@ impl EditorCanvasCompiler {
                 &BTreeMap::new(),
                 &[],
                 &mut files,
+                target,
                 Some(id),
             )?;
             let script = CanvasDocument::page_script(id);
@@ -282,14 +319,14 @@ impl EditorCanvasCompiler {
             check_bundle(&assets, |bytes| bytes.len())?;
             let mut document = CanvasDocument::take_files(&path, &mut assets)?;
             previous.assets = assets.clone();
-            previous.active_elements = page.elements.witness();
-            previous.active_sizes.clone_from(&page.sizes);
+            previous.active_elements = active_roots.witness();
+            previous.active_sizes = active_sizes;
             document.assets = assets;
             return document.for_appearance(page);
         }
 
         self.previous = None;
-        let (mut plan, files) = export_canvas(&mut project, id, true)?;
+        let (mut plan, files) = export_canvas(&mut project, id, layout, true)?;
         let mut document = CanvasDocument::from_files(&path, files)?;
         let page = project.page(id)?;
         if !cacheable {
@@ -298,18 +335,24 @@ impl EditorCanvasCompiler {
 
         // Retain the linked pages, not an extra version of the active page's
         // potentially large source or element tree.
-        let page_assets = PageAssets::collect(&project, page);
-        let active_elements = page.elements.witness();
-        let active_sizes = page.sizes.clone();
+        let page_assets = PageAssets::collect(&project, page, layout);
+        let active_elements = if independent {
+            page.size(layout.expect("independent page layout"))
+                .expect("validated layout").elements.witness()
+        } else {
+            page.elements.witness()
+        };
         let assets = document.assets.clone();
         document = document.for_appearance(page)?;
         let active_page = project.page_mut(id)?;
         active_page.elements = Default::default();
         active_page.code = None;
+        active_page.sizes.clear();
         plan.markdown = String::new();
         plan.schema = serde_json::Value::Null;
         self.previous = Some(EditorSnapshot {
             active: id,
+            layout,
             active_elements,
             active_sizes,
             project: project.id,
@@ -342,6 +385,8 @@ mod tests {
             CanvasTemplate::Website,
         )
         .unwrap();
+        // The old linked/override behavior is still the schema-v14 comparison oracle.
+        project.schema_version = crate::layout_migration::LEGACY_LAYOUT_SCHEMA_VERSION;
         let active = project.home_page_id;
         let linked = Uuid::new_v4();
         let picture = Uuid::new_v4();
@@ -391,6 +436,53 @@ mod tests {
         let candidate = compiler.compile(project.clone(), active).unwrap();
         assert_eq!(candidate, expected);
         candidate
+    }
+
+    #[test]
+    fn switching_layouts_rekeys_the_editor_compiler_without_emitting_a_public_shell() {
+        let mut project = Project::new(
+            "Independent canvas".into(),
+            crate::Viewport { width: 1440, height: 900 },
+            Appearance::Light,
+        ).unwrap();
+        let page_id = project.home_page_id;
+        let page = &mut project.pages[0];
+        let desktop = page.base_size_id();
+        let mut mobile = page.base_size().clone();
+        mobile.id = Uuid::new_v4();
+        mobile.width = 390;
+        mobile.code = Some(crate::PageCode {
+            html: "<body>Mobile only</body>".into(),
+            css: "body{background:purple}".into(),
+            js: "document.body.dataset.mobile = 'yes'".into(),
+        });
+        let mobile_id = mobile.id;
+        page.sizes.push(mobile);
+        page.sizes[0].code = Some(crate::PageCode {
+            html: "<body>Desktop only</body>".into(),
+            css: "body{background:green}".into(),
+            js: "document.body.dataset.desktop = 'yes'".into(),
+        });
+
+        let mut compiler = EditorCanvasCompiler::default();
+        for (id, label, script) in [
+            (desktop, "Desktop only", "dataset.desktop"),
+            (mobile_id, "Mobile only", "dataset.mobile"),
+            (desktop, "Desktop only", "dataset.desktop"),
+        ] {
+            let expected = CanvasDocument::for_editor_layout(&project, page_id, id).unwrap();
+            let actual = compiler.compile_layout(project.clone(), page_id, id).unwrap();
+            assert_eq!(actual, expected);
+            assert!(actual.html.contains(label));
+            assert!(!actual.html.contains("desegnos-layout-"));
+            assert!(actual.patch_script(page_id).contains(script));
+        }
+
+        project.pages[0].sizes[0].code.as_mut().unwrap().js.clear();
+        let edited = compiler.compile_layout(project.clone(), page_id, desktop).unwrap();
+        assert_eq!(edited, CanvasDocument::for_editor_layout(&project, page_id, desktop).unwrap());
+        assert!(!edited.assets.contains_key(&CanvasDocument::page_script(page_id)));
+        assert!(compiler.previous.as_ref().unwrap().pages[0].sizes.is_empty());
     }
 
     #[test]

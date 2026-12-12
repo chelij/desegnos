@@ -1,4 +1,5 @@
 use super::*;
+use super::panel_text::selectable_text;
 use super::property_font::{field_column, field_input, field_label};
 use crate::widgets::ChoiceOption;
 use desegnos_core::Scope;
@@ -557,7 +558,8 @@ impl AppView {
     pub(super) fn general_settings_panel(
         &self,
         mut content: Stateful<Div>,
-        cx: &Context<Self>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let location = self
             .cache
@@ -580,9 +582,16 @@ impl AppView {
                 cx,
             )))
             .child(div().mt_3().font_weight(FontWeight::BOLD).child("Default projects folder"))
-            .child(div().text_sm().text_color(t.muted).child(
-                location["path"].as_str().unwrap_or("Loading project location…").to_owned(),
-            ))
+            .child(
+                selectable_text(
+                    "settings-project-folder",
+                    location["path"].as_str().unwrap_or("Loading project location…"),
+                    window,
+                    cx,
+                )
+                .text_sm()
+                .text_color(t.muted),
+            )
             .child(div().flex().flex_wrap().gap_2()
                 .child(self.button(
                     "pick-project-location",
@@ -623,13 +632,15 @@ impl AppView {
                         .font_weight(FontWeight::BOLD)
                         .child("Previous crash"),
                 )
-                .child(
-                    crash["summary"]
-                        .as_str()
-                        .unwrap_or("A previous session closed unexpectedly.")
-                        .to_owned(),
-                )
-                .child(crash["body"].as_str().unwrap_or_default().to_owned())
+                .child(selectable_text(
+                    "settings-crash-summary",
+                    crash["summary"].as_str().unwrap_or("A previous session closed unexpectedly."),
+                    window,
+                    cx,
+                ))
+                .when_some(crash["body"].as_str().filter(|text| !text.is_empty()), |content, text| {
+                    content.child(selectable_text("settings-crash-details", text, window, cx))
+                })
                 .child(self.button(
                     "report-crash",
                     "Review report on GitHub",
@@ -690,7 +701,11 @@ impl AppView {
             "Used when you click Search web on a request. The search provider gets only the phrase you enter.",
         ));
         if let Some(error) = self.cache.get("web-search-settings-error").and_then(Value::as_str) {
-            content = content.child(div().text_sm().text_color(t.danger).child(error.to_owned()));
+            content = content.child(
+                selectable_text("settings-search-error", error, window, cx)
+                    .text_sm()
+                    .text_color(t.danger),
+            );
         }
         let Some(view) = self.cache.get("web-search-settings-view").cloned() else {
             return if busy {
@@ -738,7 +753,11 @@ impl AppView {
         if selected == "firecrawl" {
             let saved_key = view["keySaved"] == true;
             if let Some(error) = view["vaultError"].as_str() {
-                content = content.child(div().text_sm().text_color(t.danger).child(error.to_owned()));
+                content = content.child(
+                    selectable_text("settings-search-vault-error", error, window, cx)
+                        .text_sm()
+                        .text_color(t.danger),
+                );
             }
             if saved_key || view["environmentFirecrawlKey"] == true {
                 content = content.child(if saved_key {
@@ -1083,11 +1102,9 @@ impl AppView {
             && !job["providerError"].is_object()
         {
             content = content.child(
-                div()
-                    .w_full()
+                selectable_text("export-error-text", error, window, cx)
                     .text_size(px(crate::theme::TEXT_SM))
-                    .text_color(t.text)
-                    .child(error.to_owned()),
+                    .text_color(t.text),
             );
         }
         if !job.is_null() {
@@ -1114,11 +1131,9 @@ impl AppView {
                 .rounded(px(crate::theme::RADIUS_SM))
                 .text_size(px(crate::theme::TEXT_SM))
                 .child(headline);
-            if !writing {
+            if !writing && let Some(message) = job["message"].as_str().filter(|text| !text.is_empty()) {
                 card = card.child(
-                    div()
-                        .text_color(t.muted)
-                        .child(job["message"].as_str().unwrap_or_default().to_owned()),
+                    selectable_text("export-status-text", message, window, cx).text_color(t.muted),
                 );
             }
             if job["kind"] == "code" {
@@ -1149,7 +1164,9 @@ impl AppView {
                     }),
                 ));
                 if open {
-                    card = card.child(div().text_color(t.muted).child(summary.to_owned()));
+                    card = card.child(
+                        selectable_text("export-ai-notes-text", summary, window, cx).text_color(t.muted),
+                    );
                 }
             }
             if job["usage"].is_object() {
@@ -1174,28 +1191,31 @@ impl AppView {
                 ));
                 if open {
                     let mut files = div().flex().flex_col().gap_1();
-                    for page in pages {
+                    for (index, page) in pages.into_iter().enumerate() {
                         let name = page["name"].as_str().unwrap_or("Boundary");
                         let file = page["file"]
                             .as_str()
                             .filter(|file| !file.is_empty())
                             .unwrap_or_else(|| page["output"].as_str().unwrap_or_default());
                         files = files.child(
-                            div()
-                                .text_color(t.muted)
-                                .child(format!("{name} → {file}")),
+                            selectable_text(
+                                ("export-file-text", index),
+                                &format!("{name} → {file}"),
+                                window,
+                                cx,
+                            )
+                            .text_color(t.muted),
                         );
                     }
                     card = card.child(files);
                 }
             }
-            for warning in job["warnings"].as_array().cloned().unwrap_or_default() {
-                if let Some(text) = warning.as_str() {
+            for (index, warning) in job["warnings"].as_array().into_iter().flatten().enumerate() {
+                if let Some(text) = warning.as_str().filter(|text| !text.is_empty()) {
                     card = card.child(
-                        div()
+                        selectable_text(("export-warning-text", index), text, window, cx)
                             .text_size(px(crate::theme::TEXT_XS))
-                            .text_color(t.warning)
-                            .child(text.to_owned()),
+                            .text_color(t.warning),
                     );
                 }
             }
@@ -1715,9 +1735,13 @@ impl AppView {
                                         .child(label),
                                 )
                                 .child(
-                                    div()
-                                        .text_size(px(crate::theme::TEXT_SM))
-                                        .child(value),
+                                    selectable_text(
+                                        SharedString::from(format!("project-brief-text:{label}")),
+                                        &value,
+                                        window,
+                                        cx,
+                                    )
+                                    .text_size(px(crate::theme::TEXT_SM)),
                                 ),
                         );
                     }
@@ -1729,13 +1753,17 @@ impl AppView {
                         .flex_col()
                         .gap(px(crate::theme::SPACE_1))
                         .child(crate::ui::section_label("Imported brand", cx))
-                        .child(div().child(identity.summary.clone()))
+                        .child(selectable_text("project-brand-summary", &identity.summary, window, cx))
                         .child(
-                            div()
-                                .text_size(px(crate::theme::TEXT_SM))
-                                .line_height(px(17.))
-                                .text_color(muted)
-                                .child(format!("From {}", identity.source_name)),
+                            selectable_text(
+                                "project-brand-source",
+                                &format!("From {}", identity.source_name),
+                                window,
+                                cx,
+                            )
+                            .text_size(px(crate::theme::TEXT_SM))
+                            .line_height(px(17.))
+                            .text_color(muted),
                         );
                     if !identity.assets.is_empty() {
                         let mut logos = div().flex().flex_wrap().gap(px(crate::theme::SPACE_5));
@@ -1865,11 +1893,14 @@ impl AppView {
                 label: format!("Boundary: {}", page.name),
                 value: format!("page:{}", page.id),
             });
-            for element in &page.elements {
-                items.push(ChoiceOption {
-                    label: format!("{} · {}", page.name, element.label()),
-                    value: format!("element:{}", element.id),
-                });
+            for layout in &page.sizes {
+                let label = super::layers::boundary_label(page, layout);
+                for element in &layout.elements {
+                    items.push(ChoiceOption {
+                        label: format!("{label} · {}", element.label()),
+                        value: format!("element:{}", element.id),
+                    });
+                }
             }
         }
         items
@@ -2202,8 +2233,10 @@ fn scope_label(project: &Project, scope: &Scope) -> String {
             .unwrap_or_else(|_| "Missing boundary".into()),
         Scope::Element(id) => {
             for page in &project.pages {
-                if let Some(element) = find_element(&page.elements, *id) {
-                    return format!("{} · {}", page.name, element.label());
+                for layout in &page.sizes {
+                    if let Some(element) = find_element(&layout.elements, *id) {
+                        return format!("{} · {}", super::layers::boundary_label(page, layout), element.label());
+                    }
                 }
             }
             "Missing layer".into()

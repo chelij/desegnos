@@ -89,11 +89,13 @@ pub async fn run_tool_turn(
     let mut body = json!({
         "model": settings.model,
         "messages": messages,
-        "tools": tools,
-        "tool_choice": "auto",
         "stream": false,
         "max_tokens": settings.max_output_tokens.max(4096),
     });
+    if !tools.is_empty() {
+        body["tools"] = json!(tools);
+        body["tool_choice"] = json!("auto");
+    }
     if settings.reasoning_effort.as_str() != "none" {
         body["reasoning_effort"] = json!(settings.reasoning_effort.as_str());
     }

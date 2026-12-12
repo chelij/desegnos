@@ -129,8 +129,9 @@ impl AppView {
             .session
             .project()
             .page(draft.page)
-            .map(|p| p.elements.len())
-            .unwrap_or(0);
+            .ok()
+            .and_then(|p| p.size(draft.size))
+            .map_or(0, |layout| layout.elements.len());
         self.execute(
             Command::InsertElements {
                 page_id: draft.page,

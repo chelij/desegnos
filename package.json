@@ -7,6 +7,7 @@
     "dev": "node scripts/gpui.mjs",
     "build": "node scripts/gpui.mjs build --release",
     "desktop": "node scripts/gpui.mjs",
+    "prepare:cef": "node scripts/prepare-cef.mjs",
     "release:local": "node scripts/build-release.mjs",
     "test": "node scripts/run.mjs cargo test --workspace",
     "check:rust": "node scripts/run.mjs cargo clippy --workspace --all-targets -- -D warnings",

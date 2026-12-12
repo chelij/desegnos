@@ -108,25 +108,49 @@ impl AppView {
             .find(|(_, s)| {
                 x >= s.x && y >= s.y && x <= s.x + s.width as f64 && y <= s.y + s.height as f64
             })
-            .map(|(p, s)| (p, s.clone()))
+            .map(|(p, s)| (p, super::boundary_layout::geometry(s)))
     }
     pub(super) fn boundary_target(
         &self,
         fallback: impl FnOnce(&Project) -> Option<&desegnos_core::Page>,
     ) -> Option<(Uuid, Uuid)> {
-        self.boundary
-            .or_else(|| self.selected.map(|(page, _, size)| (page, size)))
+        let project = self.session.project();
+        self.selected_layout_in(project)
+            .map(|(page, limited)| (page.id, limited.id))
             .or_else(|| {
-                let page = fallback(self.session.project())?;
+                let page = fallback(project)?;
                 page.sizes.first().map(|size| (page.id, size.id))
             })
     }
-    pub(super) fn insertion_index(&self, page: Uuid) -> usize {
-        self.session
-            .project()
-            .page(page)
-            .map(|p| p.elements.len())
-            .unwrap_or(0)
+
+    fn selected_layout_in<'a>(
+        &self,
+        project: &'a Project,
+    ) -> Option<(&'a desegnos_core::Page, &'a PageSize)> {
+        self.selected
+            .map(|(page, _, size)| (page, size))
+            .into_iter()
+            .chain(self.boundary)
+            .find_map(|(page, size)| {
+                let page = project.page(page).ok()?;
+                Some((page, page.size(size)?))
+            })
+    }
+
+    pub(super) fn active_layout_in<'a>(
+        &self,
+        project: &'a Project,
+    ) -> Option<(&'a desegnos_core::Page, &'a PageSize)> {
+        self.selected_layout_in(project).or_else(|| {
+            let page = project.page(project.home_page_id).ok().or_else(|| project.pages.first())?;
+            Some((page, page.sizes.first()?))
+        })
+    }
+
+    pub(super) fn insertion_index(&self, page: Uuid, size: Uuid) -> usize {
+        self.session.project().page(page).ok()
+            .and_then(|p| p.size(size))
+            .map_or(0, |layout| layout.elements.len())
     }
     pub(super) fn item_tool(
         &mut self,
@@ -639,7 +663,7 @@ impl AppView {
         let Ok(page) = self.session.project().page(page_id) else {
             return;
         };
-        let Some(last) = page.sizes.last().cloned() else {
+        let Some(last) = page.sizes.last() else {
             return;
         };
         let existing = if preset {
@@ -663,6 +687,8 @@ impl AppView {
             kind: last.kind,
             x: last.x + last.width as f64 + desegnos_core::TEMPLATE_GAP as f64,
             y: last.y,
+            elements: Default::default(),
+            code: None,
         };
         let (size, moves) =
             super::boundary_layout::place_added(self.session.project(), page_id, &size);
@@ -676,6 +702,34 @@ impl AppView {
             cx,
         );
         self.select_boundary_size(page_id, size.id, cx);
+    }
+
+    fn duplicate_page_size(&mut self, page_id: Uuid, source_size_id: Uuid, cx: &mut Context<Self>) {
+        self.flush_properties(cx);
+        let project = self.session.project();
+        let Ok(page) = project.page(page_id) else { return };
+        let Some(source) = page.size(source_size_id) else { return };
+        let Some(last) = page.sizes.last() else { return };
+        let id = Uuid::new_v4();
+        let size = PageSize {
+            id,
+            label: format!("{} copy", source.label.chars().take(55).collect::<String>()),
+            x: last.x + f64::from(last.width) + f64::from(desegnos_core::TEMPLATE_GAP),
+            y: last.y,
+            ..super::boundary_layout::geometry(source)
+        };
+        let (size, moves) = super::boundary_layout::place_added(project, page_id, &size);
+        self.execute(
+            Command::DuplicatePageSize {
+                page_id,
+                source_size_id,
+                size,
+                moves,
+                reference: vec![],
+            },
+            cx,
+        );
+        self.select_boundary_size(page_id, id, cx);
     }
 
     pub(super) fn select_boundary_size(
@@ -743,7 +797,7 @@ impl AppView {
         let Ok(page) = self.session.project().page(page_id) else {
             return;
         };
-        let Some(mut resized) = page.size(size_id).cloned() else {
+        let Some(mut resized) = page.size(size_id).map(super::boundary_layout::geometry) else {
             return;
         };
         let unchanged = label.as_ref().is_none_or(|label| &resized.label == label)
@@ -795,8 +849,8 @@ impl AppView {
         let Ok(page) = self.session.project().page(page_id) else {
             return body;
         };
-        let page = page.clone();
-        let Some(size) = page.size(size_id).cloned() else {
+        let page = super::boundary_layout::page_geometry(page);
+        let Some(size) = page.size(size_id).map(super::boundary_layout::geometry) else {
             return body;
         };
         let t = crate::theme::tokens(cx);
@@ -1007,7 +1061,6 @@ impl AppView {
         ));
 
         let base_id = page.base_size_id();
-        let base_width = page.sizes.first().map_or(size.width, |first| first.width);
         let web_presets = [
             desegnos_core::SizePreset::Phone,
             desegnos_core::SizePreset::Tablet,
@@ -1047,28 +1100,14 @@ impl AppView {
             } else {
                 linked.label.clone()
             };
-            let label = if is_base {
-                (page.sizes.len() > 1).then(|| "Base".to_owned())
-            } else {
-                Some(size_name)
-            };
-            let mut label_row = div()
+            let label = size_name;
+            let label_row = div()
                 .flex_1()
                 .min_w(px(0.))
                 .truncate()
                 .text_size(px(crate::theme::TEXT_XS))
-                .text_color(if is_base { t.muted } else { t.text });
-            if let Some(label) = &label {
-                label_row = if is_base {
-                    label_row.child(crate::theme::tracked(
-                        label.to_uppercase(),
-                        crate::theme::TEXT_XS,
-                        crate::theme::TRACKING_LABEL,
-                    ))
-                } else {
-                    label_row.child(label.clone())
-                };
-            }
+                .text_color(t.text)
+                .child(label.clone());
             let mut head = div()
                 .w_full()
                 .flex()
@@ -1095,8 +1134,8 @@ impl AppView {
                     cx,
                 ));
             }
-            if !is_base {
-                let name = label.clone().unwrap_or_else(|| linked.label.clone());
+            if page.sizes.len() > 1 && (self.session.project().independent_layouts() || !is_base) {
+                let name = label;
                 head = head.child(
                     crate::ui::icon_button_sm(
                         SharedString::from(format!("boundary-remove-size-{linked_id}")),
@@ -1196,19 +1235,30 @@ impl AppView {
                     .child(pair),
             );
         }
-        if size.width < base_width {
+        if size_id != base_id {
             sizes = sizes.child(div().w_full().flex().child(
-                crate::ui::dock_action("boundary-adapt-size", "Adapt layout", cx).on_click(
-                    cx.listener(move |s, _, _, cx| {
-                        s.execute(Command::AdaptSize { page_id, size_id }, cx);
-                    }),
-                ),
+                crate::ui::dock_action(
+                    "boundary-adapt-size",
+                    format!("Replace from {}", page.base_size().label),
+                    cx,
+                )
+                .tooltip(crate::ui::tip("Replace this layout's layers and code"))
+                .on_click(cx.listener(move |s, _, _, cx| {
+                    s.execute(Command::AdaptLayout { page_id, source_size_id: base_id, size_id }, cx);
+                })),
+            ));
+        }
+        if page.sizes.len() < desegnos_core::limits::MAX_PAGE_SIZES {
+            sizes = sizes.child(div().w_full().flex().child(
+                crate::ui::dock_action("boundary-duplicate-size", "Duplicate layout", cx)
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        s.duplicate_page_size(page_id, size_id, cx);
+                    })),
             ));
         }
         let selected_label = size.label.to_ascii_lowercase();
         let selected_width = size.width;
         let selected_height = size.height;
-        let base = page.sizes.first().map(|size| size.id);
         let mut presets = div()
             .w_full()
             .flex()
@@ -1230,7 +1280,7 @@ impl AppView {
                 |button| crate::ui::active(button, cx),
             );
             let existing = if fixed_presets {
-                base
+                Some(size_id)
             } else {
                 page.sizes
                     .iter()
@@ -1241,9 +1291,9 @@ impl AppView {
             };
             presets = presets.child(button.on_click(cx.listener(move |s, _, _, cx| {
                 match (fixed_presets, existing) {
-                    (true, Some(base)) => s.update_page_size(
+                    (true, Some(active)) => s.update_page_size(
                         page_id,
-                        base,
+                        active,
                         Some(label.clone()),
                         Some(width),
                         Some(height),
@@ -1366,7 +1416,7 @@ impl AppView {
                 label: if fixed_presets {
                     "Add custom size"
                 } else {
-                    "Add a linked size"
+                    "Add a layout"
                 },
                 expanded: adding,
                 action: Self::toggle_size_add,
@@ -1378,7 +1428,11 @@ impl AppView {
         body = body.child(div().w_full().flex().child(
             crate::ui::dock_action(
                 "boundary-delete",
-                format!("Delete {}", kind_word.to_lowercase()),
+                if page.sizes.len() > 1 && self.session.project().independent_layouts() {
+                    "Delete layout".to_owned()
+                } else {
+                    format!("Delete {}", kind_word.to_lowercase())
+                },
                 cx,
             )
             .text_color(t.danger)
@@ -1484,7 +1538,7 @@ impl AppView {
             page_ref.map(|page| page.background.as_str()),
         );
         let id = element.id;
-        let index = self.insertion_index(page);
+        let index = self.insertion_index(page, size);
         self.execute(
             Command::InsertElements {
                 page_id: page,

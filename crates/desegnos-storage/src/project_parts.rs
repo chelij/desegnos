@@ -1,8 +1,8 @@
 use crate::ensure;
 use base64::{Engine, engine::general_purpose::STANDARD};
-use desegnos_core::{Error, Page, PageCode, Project, Result};
+use desegnos_core::{Error, LEGACY_LAYOUT_SCHEMA_VERSION, Page, PageCode, Project, Result};
 use serde_json::{Map, Value};
-use std::{collections::BTreeMap, sync::Arc};
+use std::{borrow::Cow, collections::BTreeMap, sync::Arc};
 use uuid::Uuid;
 
 pub const SETTINGS: &str = "settings";
@@ -103,20 +103,65 @@ pub fn split_project(project: &Project) -> Result<BTreeMap<String, PartData>> {
             .ok_or_else(|| Error("A boundary in the project has no valid id.".into()))?;
         if let Value::Object(map) = &mut page {
             map.remove("code");
+            if let Some(Value::Array(sizes)) = map.get_mut("sizes") {
+                for size in sizes {
+                    if let Value::Object(size) = size {
+                        size.remove("code");
+                    }
+                }
+            }
         }
         parts.insert(
             boundary_part(index, id),
             PartData::Json(canonical_json_owned(page)),
         );
-        if let Some(code) = project.pages.get(index).and_then(|p| p.code.as_ref()) {
-            parts.insert(code_html_part(id), PartData::Code(code.html.as_bytes().to_vec()));
-            parts.insert(code_css_part(id), PartData::Code(code.css.as_bytes().to_vec()));
-            parts.insert(code_js_part(id), PartData::Code(code.js.as_bytes().to_vec()));
-        }
     }
 
+    add_code_parts(project, &mut parts);
     split_header(project, root, &mut parts)?;
     Ok(parts)
+}
+
+pub(crate) fn add_code_parts(project: &Project, parts: &mut BTreeMap<String, PartData>) {
+    let mut add = |id, code: &PageCode| {
+        parts.insert(
+            code_html_part(id),
+            PartData::Code(code.html.as_bytes().to_vec()),
+        );
+        parts.insert(
+            code_css_part(id),
+            PartData::Code(code.css.as_bytes().to_vec()),
+        );
+        parts.insert(
+            code_js_part(id),
+            PartData::Code(code.js.as_bytes().to_vec()),
+        );
+    };
+    for page in &project.pages {
+        if project.schema_version == LEGACY_LAYOUT_SCHEMA_VERSION {
+            if let Some(code) = &page.code {
+                add(page.id, code);
+            }
+        } else {
+            for size in &page.sizes {
+                if let Some(code) = &size.code {
+                    add(size.id, code);
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn boundary_without_code(page: &Page) -> Cow<'_, Page> {
+    if page.code.is_none() && page.sizes.iter().all(|size| size.code.is_none()) {
+        return Cow::Borrowed(page);
+    }
+    let mut boundary = page.clone();
+    boundary.code = None;
+    for size in &mut boundary.sizes {
+        size.code = None;
+    }
+    Cow::Owned(boundary)
 }
 
 pub(crate) fn split_project_header(project: &Project) -> Result<BTreeMap<String, PartData>> {
@@ -161,6 +206,12 @@ fn split_header(
 }
 
 pub fn join_project(parts: &BTreeMap<String, PartData>) -> Result<Project> {
+    join_project_with_schema(parts).map(|(project, _)| project)
+}
+
+pub(crate) fn join_project_with_schema(
+    parts: &BTreeMap<String, PartData>,
+) -> Result<(Project, u32)> {
     let mut root = match read(parts, SETTINGS)? {
         Value::Object(map) => map,
         _ => return Err(Error("The project settings part is not an object.".into())),
@@ -210,15 +261,32 @@ pub fn join_project(parts: &BTreeMap<String, PartData>) -> Result<Project> {
             "The saved project is missing a boundary.".to_string(),
         )?;
     }
+    let legacy = root.get("schemaVersion").and_then(Value::as_u64)
+        == Some(u64::from(LEGACY_LAYOUT_SCHEMA_VERSION));
+    let mut take_code = |id| {
+        code_parts.remove(&id).map(|(html, css, js)| PageCode {
+            html: html.unwrap_or_default(),
+            css: css.unwrap_or_default(),
+            js: js.unwrap_or_default(),
+        })
+    };
     for (_, page) in &mut pages {
-        if let Some((html, css, js)) = code_parts.remove(&page.id) {
-            page.code = Some(PageCode {
-                html: html.unwrap_or_default(),
-                css: css.unwrap_or_default(),
-                js: js.unwrap_or_default(),
-            });
+        if legacy {
+            if let Some(code) = take_code(page.id) {
+                page.code = Some(code);
+            }
+        } else {
+            for size in &mut page.sizes {
+                if let Some(code) = take_code(size.id) {
+                    size.code = Some(code);
+                }
+            }
         }
     }
+    ensure(
+        code_parts.is_empty(),
+        "A stored code part does not belong to a project boundary.",
+    )?;
     root.insert("pages".into(), Value::Array(vec![]));
     root.insert("reference".into(), list(read(parts, REFERENCE)?)?);
     root.insert("pointers".into(), list(read(parts, POINTERS)?)?);
@@ -237,8 +305,13 @@ pub fn join_project(parts: &BTreeMap<String, PartData>) -> Result<Project> {
     if !pictures.is_empty() {
         project.pictures = pictures;
     }
-    project.validate()?;
-    Ok(project)
+    let source_schema = project.schema_version;
+    if source_schema == LEGACY_LAYOUT_SCHEMA_VERSION {
+        project = desegnos_core::migrate_v14_layouts(&project)?;
+    } else {
+        project.validate()?;
+    }
+    Ok((project, source_schema))
 }
 
 fn list(value: Value) -> Result<Value> {

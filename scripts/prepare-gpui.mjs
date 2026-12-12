@@ -111,8 +111,8 @@ if(!bladeShader.includes(clampedPolySample)) {
   await writeFile(bladeShaderPath,bladeShader.replace(originalPolySample,clampedPolySample));
 }
 
-async function patchBladeFile(name, changes) {
-  const path=join(destination,'src/platform/blade',name);
+async function patchGpuiFile(name, changes) {
+  const path=join(destination,'src',name);
   const original=await readFile(path,'utf8');
   let updated=original;
   for(const [before,after] of changes) {
@@ -123,7 +123,7 @@ async function patchBladeFile(name, changes) {
   if(updated!==original)await writeFile(path,updated);
 }
 
-await patchBladeFile('blade_atlas.rs', [
+await patchGpuiFile('platform/blade/blade_atlas.rs', [
   [
     '    uploads: Vec<PendingUpload>,',
     `    uploads: Vec<PendingUpload>,
@@ -203,7 +203,7 @@ await patchBladeFile('blade_atlas.rs', [
   ],
 ]);
 
-await patchBladeFile('blade_renderer.rs', [
+await patchGpuiFile('platform/blade/blade_renderer.rs', [
   [
     `        self.wait_for_gpu();
         self.last_sync_point = Some(sync_point);`,
@@ -212,6 +212,56 @@ await patchBladeFile('blade_renderer.rs', [
         self.last_sync_point = Some(sync_point);`,
   ],
 ]);
+
+await patchGpuiFile('platform.rs', [[
+  `    fn remove(&self, key: &AtlasKey);
+}`,
+  `    fn remove(&self, key: &AtlasKey);
+    fn request_upload_trim(&self) {}
+}`,
+]]);
+await patchGpuiFile('window.rs', [[
+  '    /// Removes an image from the sprite atlas.',
+  `    /// Release idle image upload buffers without removing live images.
+    pub fn request_atlas_upload_trim(&self) {
+        self.sprite_atlas.request_upload_trim();
+    }
+
+    /// Removes an image from the sprite atlas.`,
+]]);
+await patchGpuiFile('platform/blade/blade_atlas.rs', [
+  ['    retired_submitted: Vec<AtlasTextureId>,', `    retired_submitted: Vec<AtlasTextureId>,
+    upload_trim_requested: bool,
+    copied_uploads_this_frame: bool,`],
+  ['            retired_submitted: Vec::new(),', `            retired_submitted: Vec::new(),
+            upload_trim_requested: false,
+            copied_uploads_this_frame: false,`],
+  ['        lock.flush(gpu_encoder);', `        lock.copied_uploads_this_frame = !lock.uploads.is_empty();
+        lock.flush(gpu_encoder);`],
+  ['    fn remove(&self, key: &AtlasKey) {', `    fn request_upload_trim(&self) {
+        self.0.lock().upload_trim_requested = true;
+    }
+
+    fn remove(&self, key: &AtlasKey) {`],
+  ['    pub(crate) fn destroy(&self) {',
+   `    // The preceding submission has completed. Do not release memory
+    // referenced by either the current submission or the next one.
+    pub fn reclaim_upload_belt(&self) {
+        let mut lock = self.0.lock();
+        if lock.upload_trim_requested && !lock.copied_uploads_this_frame && lock.uploads.is_empty() {
+            lock.upload_trim_requested = false;
+            let state = &mut *lock;
+            state.upload_belt.destroy(&state.gpu);
+        }
+    }
+
+    pub(crate) fn destroy(&self) {`],
+]);
+await patchGpuiFile('platform/blade/blade_renderer.rs', [[
+  '        self.last_sync_point = Some(sync_point);',
+  `        self.last_sync_point = Some(sync_point);
+        self.atlas.reclaim_upload_belt();`,
+]]);
 
 const windowSourcePath = join(destination,'src/window.rs');
 const windowSource = await readFile(windowSourcePath,'utf8');

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import {existsSync} from 'node:fs';
 import {spawn,execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 import {randomUUID} from 'node:crypto';
@@ -32,9 +33,11 @@ if(!process.argv.includes('--isolated')){
 }else{
   assert.match(process.env.DISPLAY,/^:(9\d|[1-9]\d{2,})(\.\d+)?$/);
   assert.notEqual(process.env.DISPLAY,process.env.DESEGNOS_DESKTOP_DISPLAY);
+  process.env.DBUS_SESSION_BUS_ADDRESS = 'unix:path=' + join(process.env.EVIDENCE, 'unused-session-bus');
   const folder=process.env.EVIDENCE;
   const path=join(folder,'artwork.desegnos');
   const layer=randomUUID();
+  let layout;
   async function host(run){
     const child=spawn(join(root,'target/debug/desegnos'),['--gpui-backend'],{stdio:['pipe','pipe','inherit']});
     const lines=createInterface({input:child.stdout});
@@ -64,11 +67,12 @@ if(!process.argv.includes('--isolated')){
   await host(async call=>{
     let {project}=await call('new_untitled_project',{template:website?'website':'socialImage',appearance:'light'});
     const page=project.pages[0].id;
+    layout=project.pages[0].sizes[0].id;
     async function edit(command){
       ({project}=await call('edit_project',{revision:project.revision,command}));
     }
     const rect={x:230,y:200,width:230,height:143};
-    await edit({type:'insert_elements',page_id:page,parent_id:null,index:0,elements:[{
+    await edit({type:'insert_elements',page_id:page,size_id:layout,parent_id:null,index:0,elements:[{
       id:layer,kind:'box',name:'Crimson artwork',rect,rotation:0,visible:true,locked:false,
       style:{fill:'#d72052',stroke:{color:null,width:0},radius:0,opacity:1,
         shadow:{x:0,y:0,blur:0,color:null},
@@ -76,7 +80,7 @@ if(!process.argv.includes('--isolated')){
       text:'',image:null,url:null,layout:{kind:'free'},children:[],meta:{requests:[],context:[]},
     }]});
     if(website){
-      await edit({type:'set_page_code',page_id:page,code:{
+      await edit({type:'set_layout_code',page_id:page,size_id:layout,code:{
         html:`<!doctype html><html><body><main><div data-d="${layer}"></div></main></body></html>`,
         css:`body{margin:0;background:#fff}main{position:relative}main>div{position:absolute;left:${rect.x}px;top:${rect.y}px;width:${rect.width}px;height:${rect.height}px;background:#d72052}`,js:'',
       }});
@@ -84,7 +88,8 @@ if(!process.argv.includes('--isolated')){
     assert.equal((await call('save_untitled_project',{name:'Artwork Fixture',path})).status,'saved');
   });
 
-  const editor=spawn('npm',['run','desktop','--','--no-build'],{cwd:root,env:process.env,stdio:['ignore','pipe','pipe']});
+  const editor=spawn('npm',['run','desktop','--','--no-build'],{cwd:root,
+    env:website?{...process.env,WAYLAND_DISPLAY:'unused-test-wayland',DESEGNOS_NATIVE_WAYLAND:'0'}:process.env,stdio:['ignore','pipe','pipe']});
   let log='';editor.stderr.on('data',b=>log+=b);
   let pid;
   const descendants=async p=>{
@@ -131,7 +136,7 @@ while mask:
     x,y=stack.pop();g.append((x,y))
     for n in [(x-1,y),(x+1,y),(x,y-1),(x,y+1)]:
       if n in mask:mask.remove(n);stack.append(n)
-  if len(g)>100:
+  if len(g)>512: # Ignore the toolbar fill swatch.
     xs,ys=zip(*g)
     groups.append((min(xs),min(ys),max(xs)+1,max(ys)+1,len(g)))
 print(*min(groups,key=lambda b:b[0]) if groups else ())
@@ -141,12 +146,12 @@ print(*min(groups,key=lambda b:b[0]) if groups else ())
     const [x,y,r,b,pixels]=values;
     return {x,y,r,b,pixels,width:r-x,height:b-y,cx:(x+r)/2,cy:(y+b)/2};
   }
-  async function word(name, token, within=()=>true){
+  async function word(name, token, within=()=>true, crop){
     const screenshot=join(folder,name+'.png');
-    await exec('python3',['-c','from PIL import ImageGrab,Image; import os,sys; im=ImageGrab.grab(xdisplay=os.environ["DISPLAY"]); im.resize((im.width*2,im.height*2),Image.Resampling.LANCZOS).save(sys.argv[1])',screenshot]);
+    await exec('python3',['-c','from PIL import ImageGrab,Image; import os,sys; im=ImageGrab.grab(xdisplay=os.environ["DISPLAY"]); im=im.crop(tuple(map(int,sys.argv[2:]))) if len(sys.argv)>2 else im; im.resize((im.width*2,im.height*2),Image.Resampling.LANCZOS).save(sys.argv[1])',screenshot,...(crop??[]).map(String)]);
     const {stdout}=await exec('tesseract',[screenshot,'stdout','--psm','11','tsv']);
     return stdout.split('\n').map(row=>row.split('\t')).filter(c=>+c[0]===5&&(c[11]?.toLowerCase()===token.toLowerCase() || token==="Transform"&&/^transfor?m$/i.test(c[11]??"")))
-      .map(c=>({x:(+c[6]+(+c[8])/2)/2,y:(+c[7]+(+c[9])/2)/2})).find(within);
+      .map(c=>({x:(+c[6]+(+c[8])/2)/2+(crop?.[0]??0),y:(+c[7]+(+c[9])/2)/2+(crop?.[1]??0)})).find(within);
   }
   try{
     await until(async()=>{
@@ -160,7 +165,10 @@ print(*min(groups,key=lambda b:b[0]) if groups else ())
     await click(recent.x,recent.y);
     const before=await until(()=>capture('before'),'The seeded artwork was not painted');
     await click(before.cx,before.cy);
-    const tool=await until(()=>word('selection-toolbar','Transform'),
+    await until(()=>word('selection-toolbar','Transform',()=>true,[
+      Math.max(0,Math.round(before.cx)-110), Math.max(0,before.y-70),
+      Math.round(before.cx)+430, before.b+95,
+    ]),
       'Transform is missing from the selected-element toolbar');
     const move = async(x,y) => (await input({action:'move',point:{x,y},cursorProbe:true})).hoverCursor;
     const unselectedCursor = await move(before.cx,before.y-23);
@@ -168,9 +176,11 @@ print(*min(groups,key=lambda b:b[0]) if groups else ())
       const view = await input({action:'inspect'});
       const embedded = view.children.find(c=>c.x<=before.cx&&c.y<=before.cy
         &&c.x+c.width>=before.cx&&c.y+c.height>=before.cy);
-      assert.ok(embedded,'The website requires its real embedded browser window');
+      const osr = process.env.DESEGNOS_CANVAS_BACKEND !== 'webkit'
+        && (process.env.DESEGNOS_CEF_WORKER || existsSync(join(root,'target/debug/cef/desegnos-cef-worker')));
+      assert.equal(Boolean(embedded), !osr, 'The expected canvas backend must own input');
       await move(before.cx,before.cy);
-      await input({action:'key',key:'Q',focusChild:embedded.id});
+      await input({action:'key',key:'Q',...(embedded ? {focusChild:embedded.id} : {})});
     } else {
       const layerRow=await until(()=>word('layers','Crimson',p=>p.x>1225&&p.y>645),'Layer row missing');
       await click(layerRow.x,layerRow.y);
@@ -224,7 +234,7 @@ print(*min(groups,key=lambda b:b[0]) if groups else ())
     await host(async call=>{
       const workspace=await call('open_recent_project',{path});
       const page=workspace.project.pages[0];
-      const element=page.elements.find(e=>e.id===layer);
+      const element=page.sizes.find(size=>size.id===layout)?.elements?.find(e=>e.id===layer);
       assert.ok(element?.style.artworkTransform?.length===6,'The affine change was not saved');
       assert.deepEqual(element.rect,{x:230,y:200,width:230,height:143},'Artwork transforms must not rewrite layout');
       const {versions}=await call('get_project_history',{projectId:workspace.project.id});
@@ -234,7 +244,7 @@ print(*min(groups,key=lambda b:b[0]) if groups else ())
       ]);
       assert.equal(new Set(versions.map(version=>version.id)).size,6);
       const restore=await call('restore_version',{version:versions[4].id});
-      const affine=restore.project.pages[0].elements.find(item=>item.id===layer).style.artworkTransform;
+      const affine=restore.project.pages[0].sizes.find(size=>size.id===layout)?.elements?.find(item=>item.id===layer)?.style.artworkTransform;
       assert.ok(affine?.[0]>1&&Math.abs(affine[1])<0.0001,'Restore scale without later rotation or shear');
       assert.equal((await call('get_project_history',{projectId:workspace.project.id})).versions.length,7,
         'Restoring an older version should keep the later versions');

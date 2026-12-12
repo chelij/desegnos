@@ -210,7 +210,14 @@ fn every_named_edit_remains_restorable_after_save_and_reopen() {
     assert_eq!(db.history().unwrap().versions[0].id, second_id);
     drop(db);
 
-    assert!(fixture.project.pages.iter().any(|page| page.code.is_none()));
+    assert!(
+        fixture
+            .project
+            .pages
+            .iter()
+            .flat_map(|page| &page.sizes)
+            .any(|size| size.code.is_none())
+    );
     let (db, committed, backup) = ProjectDatabase::open_and_migrate(&fixture.path(), 5).unwrap();
     assert!(
         backup.is_none(),

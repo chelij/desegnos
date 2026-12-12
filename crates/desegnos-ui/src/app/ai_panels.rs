@@ -1,4 +1,5 @@
 use super::ai_models::{ai_catalogue_model, pricing_fields};
+use super::panel_text::selectable_text;
 use super::*;
 use crate::widgets::ChoiceOption;
 use gpui_component::select::SelectEvent;
@@ -166,9 +167,8 @@ impl AppView {
         }
         if let Some(error) = ai["configurationError"].as_str() {
             content = content.child(
-                div()
-                    .text_color(crate::theme::tokens(cx).danger)
-                    .child(error.to_owned()),
+                selectable_text("ai-config-error", error, window, cx)
+                    .text_color(crate::theme::tokens(cx).danger),
             );
         }
         content = self.ai_connection(
@@ -497,9 +497,8 @@ impl AppView {
             let storage_error = ai["chatgpt"]["storageError"].as_str();
             if let Some(error) = storage_error {
                 content = content.child(
-                    div()
-                        .text_color(crate::theme::tokens(cx).danger)
-                        .child(error.to_owned()),
+                    selectable_text("ai-chatgpt-storage-error", error, window, cx)
+                        .text_color(crate::theme::tokens(cx).danger),
                 );
             }
             let message = ai["chatgpt"]["message"].as_str().unwrap_or_default();
@@ -513,9 +512,8 @@ impl AppView {
                 )
             {
                 content = content.child(
-                    div()
-                        .text_color(crate::theme::tokens(cx).danger)
-                        .child(message.to_owned()),
+                    selectable_text("ai-chatgpt-error", message, window, cx)
+                        .text_color(crate::theme::tokens(cx).danger),
                 );
             }
             if account["connected"] == true && account["planEnabled"] != true {
@@ -549,9 +547,8 @@ impl AppView {
                 ));
                 if let Some(message) = ai["chatgpt"]["signIn"]["message"].as_str() {
                     content = content.child(
-                        div()
-                            .text_color(chrome_color(0x666666, cx))
-                            .child(message.to_owned()),
+                        selectable_text("ai-chatgpt-sign-in-message", message, window, cx)
+                            .text_color(chrome_color(0x666666, cx)),
                     );
                 }
             } else if account["connected"] != true {
@@ -596,9 +593,8 @@ impl AppView {
         } else {
             if let Some(error) = credential["vaultError"].as_str() {
                 content = content.child(
-                    div()
-                        .text_color(crate::theme::tokens(cx).danger)
-                        .child(error.to_owned()),
+                    selectable_text("ai-credential-error", error, window, cx)
+                        .text_color(crate::theme::tokens(cx).danger),
                 );
             }
             let replacing = self.cache.get("ai-replacing-key") == Some(&json!(true));
@@ -802,16 +798,22 @@ impl AppView {
             if let Some(error) = ai["imageKey"]["vaultError"].as_str()
                 && (uses_chatgpt || ai["credential"]["vaultError"].as_str() != Some(error))
             {
-                features = features.child(div().text_color(t.danger).child(error.to_owned()));
+                features = features.child(
+                    selectable_text("ai-image-key-error", error, window, cx).text_color(t.danger),
+                );
             }
             let needs_verification = [&ai["imageKeyAccess"], &ai["mainImageAccess"]]
                 .iter()
                 .any(|access| access["organizationVerification"] == true);
             if ai["imageAccess"]["available"] != "yes" && needs_verification {
                 features = features.child(
-                    div()
-                        .text_color(t.danger)
-                        .child("Verify your OpenAI account to create pictures."),
+                    selectable_text(
+                        "ai-image-verification",
+                        "Verify your OpenAI account to create pictures.",
+                        window,
+                        cx,
+                    )
+                    .text_color(t.danger),
                 );
             }
         }

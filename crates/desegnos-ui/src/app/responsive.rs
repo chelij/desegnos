@@ -17,13 +17,34 @@ pub(super) fn preview(
     let page = project.page(page_id).ok()?;
     page.size(size_id)?;
     let mut sizes = page.sizes.iter().collect::<Vec<_>>();
-    sizes.sort_by_key(|s| (s.width, s.id));
+    if project.independent_layouts() {
+        // Stable sort: later layouts with the same width win, as in web export.
+        sizes.sort_by_key(|s| s.width);
+    } else {
+        sizes.sort_by_key(|s| (s.width, s.id));
+    }
     let source = sizes
         .iter()
         .rev()
         .find(|s| s.width <= width)
         .copied()
-        .or_else(|| sizes.first().copied())?;
+        .or_else(|| {
+            let first = sizes.first()?;
+            if project.independent_layouts() {
+                sizes.iter().rev().find(|s| s.width == first.width).copied()
+            } else {
+                Some(*first)
+            }
+        })?;
+    if project.independent_layouts() {
+        let mut result = project.clone();
+        let target = result.pages.iter_mut().find(|p| p.id == page_id)?.size_mut(size_id)?;
+        if source.id != size_id {
+            *target = desegnos_core::copy_into_layout(project, page_id, source.id, size_id).ok()?;
+        }
+        target.width = width;
+        return Some(result);
+    }
     let desired = desegnos_core::resolve_for_size(project, page, source.id);
     fn collect(elements: &[Element], map: &mut BTreeMap<Uuid, Element>) {
         for element in elements {
@@ -173,6 +194,7 @@ mod tests {
             CanvasTemplate::Website,
         )
         .unwrap();
+        project.schema_version = desegnos_core::LEGACY_LAYOUT_SCHEMA_VERSION;
         project.pages[0].sizes.sort_by_key(|s| s.width);
         let page = &mut project.pages[0];
         let (small, large) = (
@@ -227,5 +249,37 @@ mod tests {
             desegnos_core::resolve_for_size(&full, &full.pages[0], large.id)[0].rect,
             project.pages[0].elements[0].rect
         );
+    }
+
+    #[test]
+    fn independent_width_preview_reads_mobile_without_replacing_desktop_artwork() {
+        let mut project = Project::untitled(
+            "Width preview".into(),
+            Appearance::Light,
+            CanvasTemplate::Website,
+        ).unwrap();
+        let page = &mut project.pages[0];
+        let page_id = page.id;
+        let desktop = page.sizes[0].id;
+        let mobile = page.sizes.iter().min_by_key(|size| size.width).unwrap().id;
+        let desktop_node = empty_element(ElementKind::Box, Rect {
+            x: 63., y: 12., width: 200., height: 50.,
+        });
+        let mobile_node = empty_element(ElementKind::Text, Rect {
+            x: 7., y: 9., width: 90., height: 40.,
+        });
+        page.size_mut(desktop).unwrap().elements.push(desktop_node.clone());
+        page.size_mut(mobile).unwrap().elements.push(mobile_node.clone());
+        let original = project.clone();
+        let shown = preview(&project, page_id, desktop, 390).unwrap();
+        let page = shown.page(page_id).unwrap();
+        let crop = page.size(desktop).unwrap();
+        assert_eq!(crop.width, 390);
+        assert_eq!(crop.elements[0].rect, mobile_node.rect);
+        assert_eq!(crop.elements[0].kind, mobile_node.kind);
+        assert_ne!(crop.elements[0].id, mobile_node.id);
+        assert_eq!(page.size(mobile), original.page(page_id).unwrap().size(mobile));
+        assert_eq!(project, original);
+        assert_eq!(project.page(page_id).unwrap().size(desktop).unwrap().elements[0], desktop_node);
     }
 }

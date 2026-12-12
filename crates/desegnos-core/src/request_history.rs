@@ -210,8 +210,8 @@ impl RequirementsSnapshot {
         let ids = self.target_ids()?;
         let mut targets = Vec::new();
         for (page_id, element_id) in &ids {
-            if let Ok(page) = project.page(*page_id)
-                && let Some(element) = crate::elements::find_element(&page.elements, *element_id)
+            if let Some((page, element)) = project.element(*element_id)
+                && page.id == *page_id
             {
                 targets.push((page, element));
             }

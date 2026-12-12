@@ -175,6 +175,18 @@ pub fn canvas_snapshot_for_elements_borrowed(project:&Project,page_id:uuid::Uuid
     Ok(canvas(project,page,size.width as f64,size.height as f64,elements))
 }
 
+/// The same page-local layout rectangles used for editor hit regions,
+/// without serializing a second SVG just to obtain the rectangles.
+pub fn canvas_layout_bounds(
+    project: &Project,
+    page: &Page,
+    size: &crate::PageSize,
+    elements: &[Element],
+) -> std::collections::BTreeMap<uuid::Uuid, Rect> {
+    build_scene_elements(project, page, f64::from(size.width), f64::from(size.height), elements, true)
+        .bounds
+}
+
 pub fn reference_canvas_snapshot(project:&Project,item_id:uuid::Uuid)->Result<CanvasSnapshot>{
     let item=project.reference.iter().find(|r|r.id==item_id).ok_or_else(||Error("This reference no longer exists.".into()))?;
     let crate::ReferenceKind::Element{element,size}=&item.kind else{return Err(Error("This reference is not a design tree.".into()))};
@@ -1338,7 +1350,7 @@ mod tests {
                 rect(10.0, y, 100.0, 60.0),
             );
             image.image = Some(id);
-            project.pages[0].elements.push(image);
+            project.pages[0].sizes[0].elements.push(image);
         }
         let page = &project.pages[0];
         let png = boundary_png(&project, page, page.base_size_id()).unwrap();
@@ -1373,6 +1385,8 @@ mod tests {
                     name: "About".into(),
                     path: "/about".into(),
                     size: crate::model::PageSize {
+                        elements: Default::default(),
+                        code: None,
                         id: uuid::Uuid::new_v4(),
                         label: "Desktop".into(),
                         width: 800,
@@ -1389,17 +1403,17 @@ mod tests {
         let mut framed =
             crate::element_edit::empty_element(ElementKind::Text, rect(20.0, 20.0, 200.0, 40.0));
         framed.text = "Framed".into();
-        project.pages[1].elements = vec![framed].into();
+        project.pages[1].sizes[0].elements = vec![framed].into();
         let mut embed =
             crate::element_edit::empty_element(ElementKind::Embed, rect(10.0, 10.0, 200.0, 100.0));
         embed.url = Some("/about".into());
-        project.pages[0].elements = vec![embed.clone()].into();
+        project.pages[0].sizes[0].elements = vec![embed.clone()].into();
         let page = &project.pages[0];
         let svg = boundary_svg(&project, page, page.base_size_id()).unwrap();
         assert!(svg.matches("<path").count() > 1, "{svg}");
         assert!(svg.contains("scale(0.25 0.25)"), "{svg}");
         embed.url = Some(project.pages[0].path.clone());
-        project.pages[0].elements = vec![embed].into();
+        project.pages[0].sizes[0].elements = vec![embed].into();
         let page = &project.pages[0];
         let svg = boundary_svg(&project, page, page.base_size_id()).unwrap();
         assert!(!svg.contains("scale("), "{svg}");
@@ -1457,7 +1471,7 @@ mod tests {
             element.style.stroke.color = None;
         }
         elements[3].url = Some("https://example.com/embed".into());
-        project.pages[0].elements = elements.clone().into();
+        project.pages[0].sizes[0].elements = elements.clone().into();
         let page = &project.pages[0];
         let canvas = canvas_snapshot_for_elements(
             &project,
@@ -1490,7 +1504,7 @@ mod tests {
             crate::element_edit::empty_element(ElementKind::Line, rect(5.0, 20.0, 30.0, 0.0));
         line.style.stroke.width = 6.0;
         line.style.stroke.color = Some("#000000".into());
-        project.pages[0].elements.push(line);
+        project.pages[0].sizes[0].elements.push(line);
         let page = &project.pages[0];
         let png = boundary_png(&project, page, page.base_size_id()).unwrap();
         let pixels = image::load_from_memory(&png).unwrap().to_rgba8();
@@ -1943,9 +1957,9 @@ mod tests {
         heading.style.text_style.size = 48.0;
         heading.style.sizing.width = crate::elements::SizingMode::Fit;
         heading.style.sizing.height = crate::elements::SizingMode::Fit;
-        project.pages[0].elements = vec![heading].into();
+        project.pages[0].sizes[0].elements = vec![heading].into();
         assert!(sync_fit_rects(&mut project));
-        let heading = &project.pages[0].elements[0];
+        let heading = &project.pages[0].sizes[0].elements[0];
         assert_eq!(heading.rect.width, 286.0);
         let mut fonts = FontSet::new();
         let lines = wrap_text(
@@ -1969,24 +1983,24 @@ mod tests {
         let page = &project.pages[0];
         let svg = boundary_svg(&project, page, page.base_size_id()).unwrap();
         let mut fixed_project = project.clone();
-        fixed_project.pages[0].elements[0].style.sizing.width = crate::elements::SizingMode::Fixed;
-        fixed_project.pages[0].elements[0].style.sizing.height = crate::elements::SizingMode::Fixed;
+        fixed_project.pages[0].sizes[0].elements[0].style.sizing.width = crate::elements::SizingMode::Fixed;
+        fixed_project.pages[0].sizes[0].elements[0].style.sizing.height = crate::elements::SizingMode::Fixed;
         let page = &fixed_project.pages[0];
         assert_eq!(
             svg,
             boundary_svg(&fixed_project, page, page.base_size_id()).unwrap()
         );
-        let before = project.pages[0].elements[0].rect;
+        let before = project.pages[0].sizes[0].elements[0].rect;
         sync_fit_rects(&mut project);
-        assert_eq!(project.pages[0].elements[0].rect, before);
+        assert_eq!(project.pages[0].sizes[0].elements[0].rect, before);
 
         let mut parent =
             crate::element_edit::empty_element(ElementKind::Box, rect(0.0, 0.0, 240.0, 600.0));
-        parent.children = project.pages[0].elements.to_vec();
-        project.pages[0].elements = vec![parent].into();
+        parent.children = project.pages[0].sizes[0].elements.to_vec();
+        project.pages[0].sizes[0].elements = vec![parent].into();
         sync_fit_rects(&mut project);
-        assert_eq!(project.pages[0].elements[0].children[0].rect.width, 136.0);
-        project.pages[0].elements[0].layout = ElementLayout::Stack {
+        assert_eq!(project.pages[0].sizes[0].elements[0].children[0].rect.width, 136.0);
+        project.pages[0].sizes[0].elements[0].layout = ElementLayout::Stack {
             direction: crate::elements::StackDirection::Column,
             gap: 0.0,
             padding: 20.0,
@@ -1995,13 +2009,13 @@ mod tests {
             wrap: false,
         };
         sync_fit_rects(&mut project);
-        assert_eq!(project.pages[0].elements[0].children[0].rect.width, 200.0);
+        assert_eq!(project.pages[0].sizes[0].elements[0].children[0].rect.width, 200.0);
 
-        project.pages[0].elements[0].style.sizing.width = crate::elements::SizingMode::Fit;
-        project.pages[0].elements[0].style.sizing.height = crate::elements::SizingMode::Fit;
-        project.pages[0].elements[0].style.sizing.max_width = Some(160.0);
+        project.pages[0].sizes[0].elements[0].style.sizing.width = crate::elements::SizingMode::Fit;
+        project.pages[0].sizes[0].elements[0].style.sizing.height = crate::elements::SizingMode::Fit;
+        project.pages[0].sizes[0].elements[0].style.sizing.max_width = Some(160.0);
         sync_fit_rects(&mut project);
-        let parent = &project.pages[0].elements[0];
+        let parent = &project.pages[0].sizes[0].elements[0];
         assert_eq!(parent.rect.width, 160.0);
         assert_eq!(parent.children[0].rect.width, 120.0);
         assert_eq!(parent.rect.height, parent.children[0].rect.height + 40.0);
@@ -2013,7 +2027,7 @@ mod tests {
                 input_type: crate::elements::InputType::Text,
             },
         ] {
-            let mut control = project.pages[0].elements[0].children[0].clone();
+            let mut control = project.pages[0].sizes[0].elements[0].children[0].clone();
             control.kind = kind;
             let measured = sized_in(&mut fonts, &control, rect(0.0, 0.0, 390.0, 844.0));
             assert_eq!(measured.width, 286.0);
@@ -2022,7 +2036,7 @@ mod tests {
                 line_height(&control.style.text_style).ceil() + 1.0
             );
         }
-        let mut fixed = project.pages[0].elements[0].children[0].clone();
+        let mut fixed = project.pages[0].sizes[0].elements[0].children[0].clone();
         fixed.style.sizing.width = crate::elements::SizingMode::Fixed;
         fixed.rect.width = 800.0;
         assert_eq!(
@@ -2182,7 +2196,7 @@ mod tests {
             kind: crate::elements::ColorFilterKind::Grayscale,
             strength: 1.0,
         });
-        project.pages[0].elements = vec![swatch].into();
+        project.pages[0].sizes[0].elements = vec![swatch].into();
         let page = &project.pages[0];
         let png = boundary_png(&project, page, page.base_size_id()).unwrap();
         let img = image::load_from_memory(&png).unwrap().to_rgba8();

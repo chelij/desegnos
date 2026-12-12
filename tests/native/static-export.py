@@ -46,12 +46,12 @@ with subprocess.Popen([str(backend), "--gpui-backend"], stdin=subprocess.PIPE, s
         return result.get("value")
 
     def create(view, name, output, width, height, x, path, code=None):
-        page = dict(id=str(uuid.uuid4()), name=name, path=path, included=True, output=output,
-                    sizes=[dict(id=str(uuid.uuid4()), label="Base", kind="page", x=x, y=0,
-                                width=width, height=height)],
-                    background="#ffffff", elements=[])
+        layout = dict(id=str(uuid.uuid4()), label="Base", kind="page", x=x, y=0,
+                      width=width, height=height, elements=[])
         if code is not None:
-            page["code"] = code
+            layout["code"] = code
+        page = dict(id=str(uuid.uuid4()), name=name, path=path, included=True, output=output,
+                    sizes=[layout], background="#ffffff")
         return call("edit_project", revision=view["project"]["revision"],
                     command=dict(type="create_boundary", page=page, moves=[], reference=[]))
 

@@ -4,6 +4,7 @@ import {join} from 'node:path';
 import {toolchainEnvironment} from './toolchain.mjs';
 import {runCommand} from './run.mjs';
 import {xvfbEnvironment} from './xvfb.mjs';
+import {prepareCef} from './prepare-cef.mjs';
 
 const root=fileURLToPath(new URL('../',import.meta.url));
 const args=process.argv.slice(2);
@@ -35,13 +36,30 @@ function launch(binary,environment){
 }
 try{
   await import('./prepare-gpui.mjs');
-  if(!options.has('--no-build'))await runCommand('cargo',['build','-p','desegnos-ui','-p','desegnos-desktop',...(release?['--release','--features','custom-protocol']:[])],{cwd:root});
+  const env=toolchainEnvironment();
+  const target=env.CARGO_BUILD_TARGET;
+  const metadata=JSON.parse(await runCommand('cargo',['metadata','--offline','--no-deps','--format-version','1'],{cwd:root,env,capture:true}));
+  const directory=join(metadata.target_directory,...(target?[target]:[]),release?'release':'debug');
+  if(!options.has('--no-build')){
+    await prepareCef({destination:join(directory,'cef'), env});
+    await runCommand('cargo',['build','-p','desegnos-ui','-p','desegnos-desktop',...(release?['--release','--features','custom-protocol']:[])],{cwd:root,env});
+  }
   if(command==='build')process.exit(0);
-  const suffix=process.platform==='win32'?'.exe':'';
-  const binary=join(root,'target',release?'release':'debug',`desegnos-gpui${suffix}`);
-  const native=join(root,'target',release?'release':'debug',`desegnos${suffix}`);
+  const suffix=(target ? target.includes('windows') : process.platform==='win32')?'.exe':'';
+  const binary=join(directory,`desegnos-gpui${suffix}`);
+  const native=join(directory,`desegnos${suffix}`);
   const environment=target=>{
-    const env=xvfbEnvironment(toolchainEnvironment(),target);
+    const base=toolchainEnvironment();
+    const wayland=process.platform==='linux' && base.DESEGNOS_NATIVE_WAYLAND==='1'
+      && (base.WAYLAND_DISPLAY || base.WAYLAND_SOCKET);
+    const env=xvfbEnvironment(base,target);
+    if(wayland) {
+      for(const name of ['WAYLAND_DISPLAY','WAYLAND_SOCKET','QT_QPA_PLATFORM']) {
+        if(base[name]) env[name]=base[name]; else delete env[name];
+      }
+      env.GDK_BACKEND='wayland';
+      env.XDG_SESSION_TYPE='wayland';
+    }
     env.WEBKIT_DISABLE_DMABUF_RENDERER='1';
     env.DESEGNOS_NATIVE_BINARY=native;
     if(target){env.LIBGL_ALWAYS_SOFTWARE='1';env.GALLIUM_DRIVER='llvmpipe';}

@@ -234,6 +234,16 @@ pub(crate) fn resolve_auto_size(
 }
 
 pub(crate) fn sync_fit_rects(project: &mut Project) -> bool {
+    sync_fit_rects_impl(None, project)
+}
+
+/// Re-measure changed layout roots only. A change made on one layout must not
+/// normalize older, unchanged stored rectangles on another layout.
+pub(crate) fn sync_layout_fit_rects(before: &Project, project: &mut Project) -> bool {
+    sync_fit_rects_impl(Some(before), project)
+}
+
+fn sync_fit_rects_impl(before: Option<&Project>, project: &mut Project) -> bool {
     fn has_fit(elements: &[Element]) -> bool {
         elements.iter().any(|element| {
             let fits = |style: &crate::elements::ElementStyle| {
@@ -249,7 +259,14 @@ pub(crate) fn sync_fit_rects(project: &mut Project) -> bool {
         })
     }
 
-    if !project.pages.iter().any(|page| has_fit(&page.elements))
+    let independent = project.independent_layouts();
+    if !project.pages.iter().any(|page| {
+        if independent {
+            page.sizes.iter().any(|size| has_fit(&size.elements))
+        } else {
+            has_fit(&page.elements)
+        }
+    })
         && !project
             .linked
             .values()
@@ -318,6 +335,12 @@ pub(crate) fn sync_fit_rects(project: &mut Project) -> bool {
         let definitions: Vec<_> = project
             .linked
             .iter()
+            .filter(|(id, definition)| {
+                !independent
+                    || before.is_none_or(|before| {
+                        before.styles != project.styles || before.linked.get(*id) != Some(*definition)
+                    })
+            })
             .map(|(id, definition)| {
                 let mut elements = crate::elements::resolve_elements(
                     project,
@@ -346,6 +369,55 @@ pub(crate) fn sync_fit_rects(project: &mut Project) -> bool {
                     None,
                 );
             }
+        }
+        if independent {
+            for page_index in 0..project.pages.len() {
+                for size_index in 0..project.pages[page_index].sizes.len() {
+                    let page = &project.pages[page_index];
+                    let size = &page.sizes[size_index];
+                    let unchanged = before
+                        .and_then(|before| {
+                            Some((before, before.page(page.id).ok()?.size(size.id)?))
+                        })
+                        .is_some_and(|(before, old)| {
+                            fn changed_link(before: &Project, after: &Project, roots: &[Element]) -> bool {
+                                roots.iter().any(|element| {
+                                    element.link.is_some_and(|id| before.linked.get(&id) != after.linked.get(&id))
+                                        || changed_link(before, after, &element.children)
+                                })
+                            }
+                            old.width == size.width
+                                && old.height == size.height
+                                && old.elements.ptr_eq(&size.elements)
+                                && before.styles == project.styles
+                                && !changed_link(before, project, &size.elements)
+                        });
+                    if unchanged {
+                        continue;
+                    }
+                    let mut resolved = crate::elements::resolve_for_size(project, page, size.id);
+                    if !has_fit(&resolved) {
+                        continue;
+                    }
+                    measure_tree(
+                        fonts,
+                        &mut resolved,
+                        Rect {
+                            x: 0.,
+                            y: 0.,
+                            width: f64::from(size.width),
+                            height: f64::from(size.height),
+                        },
+                        false,
+                    );
+                    write_tree(
+                        &mut project.pages[page_index].sizes[size_index].elements,
+                        &resolved,
+                        None,
+                    );
+                }
+            }
+            return;
         }
         for index in 0..project.pages.len() {
             let page = &project.pages[index];

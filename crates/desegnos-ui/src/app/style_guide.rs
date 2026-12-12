@@ -442,7 +442,9 @@ fn site_styles(project: &Project) -> SiteStyles {
         }
     }
     for page in &project.pages {
-        walk(&page.elements, &mut colours, &mut fonts);
+        for layout in &page.sizes {
+            walk(&layout.elements, &mut colours, &mut fonts);
+        }
     }
     SiteStyles {
         colours: top(colours, 10),

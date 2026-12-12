@@ -3,148 +3,13 @@
     if (window === top) {
         window.startCanvasHost = (token, url, placement) => {
             const frame = document.querySelector("iframe");
-            const overlay = document.querySelector("canvas");
-            const ctx = overlay.getContext("2d");
-            let view = placement;
             let state;
-            let scheduled = false;
-
-            function repaint() {
-                if (scheduled) return;
-                scheduled = true;
-                requestAnimationFrame(() => {
-                    scheduled = false;
-                    if (!state) return;
-                    const w = overlay.clientWidth, h = overlay.clientHeight;
-                    const dpr = devicePixelRatio;
-                    if (overlay.width !== Math.round(w * dpr) || overlay.height !== Math.round(h * dpr)) {
-                        overlay.width = Math.round(w * dpr);
-                        overlay.height = Math.round(h * dpr);
-                    }
-                    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-                    ctx.clearRect(0, 0, w, h);
-                    if (state.grid) {
-                        const g = state.grid;
-                        const sx = g.step_x, sy = g.step_y;
-                        const startX = g.origin_x + Math.floor((0 - g.origin_x) / sx) * sx;
-                        const startY = g.origin_y + Math.floor((0 - g.origin_y) / sy) * sy;
-                        ctx.fillStyle = g.color;
-                        ctx.strokeStyle = g.color;
-                        if (g.kind === "lines") {
-                            ctx.beginPath();
-                            for (let gx = startX; gx <= w; gx += sx) {
-                                const px = Math.round(gx) + .5;
-                                ctx.moveTo(px, 0); ctx.lineTo(px, h);
-                            }
-                            for (let gy = startY; gy <= h; gy += sy) {
-                                const py = Math.round(gy) + .5;
-                                ctx.moveTo(0, py); ctx.lineTo(w, py);
-                            }
-                            ctx.stroke();
-                        } else if (g.kind === "crosses") {
-                            ctx.beginPath();
-                            for (let gx = startX; gx <= w; gx += sx) {
-                                const px = Math.round(gx) + .5;
-                                for (let gy = startY; gy <= h; gy += sy) {
-                                    const py = Math.round(gy) + .5;
-                                    ctx.moveTo(px - 2.5, py); ctx.lineTo(px + 2.5, py);
-                                    ctx.moveTo(px, py - 2.5); ctx.lineTo(px, py + 2.5);
-                                }
-                            }
-                            ctx.stroke();
-                        } else {
-                            for (let gx = startX; gx <= w; gx += sx) {
-                                const px = Math.round(gx);
-                                for (let gy = startY; gy <= h; gy += sy) {
-                                    ctx.fillRect(px, Math.round(gy), 1.5, 1.5);
-                                }
-                            }
-                        }
-                    }
-                    const stroke = (r, color, inset = 0) => {
-                        if (!r) return;
-                        ctx.strokeStyle = color;
-                        ctx.strokeRect(r.x + inset + .5, r.y + inset + .5,
-                            Math.max(0, r.width - 2 * inset - 1), Math.max(0, r.height - 2 * inset - 1));
-                    };
-                    stroke(state.drop_target, "#0d99ff", 1);
-                    stroke(state.hover, "#0d99ff8c");
-                    stroke(state.selection, "#0d99ff");
-                    if (state.selection) {
-                        const {x, y, width, height} = state.selection;
-                        for (const [hx, hy] of [[0,0],[.5,0],[1,0],[1,.5],[1,1],[.5,1],[0,1],[0,.5]]) {
-                            const left = Math.round(x + hx * width) - 4, top = Math.round(y + hy * height) - 4;
-                            ctx.fillStyle = "#fff";
-                            ctx.fillRect(left, top, 8, 8);
-                            ctx.strokeStyle = "#0d99ff";
-                            ctx.strokeRect(left + .5, top + .5, 7, 7);
-                        }
-                    }
-                    if (state.artwork) {
-                        const [first, ...corners] = state.artwork;
-                        ctx.strokeStyle = "#0d99ff";
-                        ctx.beginPath();
-                        ctx.moveTo(...first);
-                        for (const point of corners) ctx.lineTo(...point);
-                        ctx.closePath();
-                        ctx.stroke();
-                    }
-                    if (state.marquee) {
-                        const r = state.marquee;
-                        ctx.fillStyle = "#0d99ff18";
-                        ctx.fillRect(r.x, r.y, r.width, r.height);
-                        stroke(r, "#0d99ff");
-                    }
-                    const line = (axis, at, color) => {
-                        ctx.fillStyle = color;
-                        if (axis === 0) ctx.fillRect(Math.round(at), 0, 1, h);
-                        else ctx.fillRect(0, Math.round(at), w, 1);
-                    };
-                    for (const [axis, at] of state.guides) line(axis, at, "#0d99ff");
-                    state.snap.forEach((at, axis) => { if (at !== null) line(axis, at, "#f04a88"); });
-                    if (state.scrim) {
-                        ctx.fillStyle = `rgba(0,0,0,${state.scrim / 255})`;
-                        ctx.fillRect(0, 0, w, h);
-                    }
-
-                    const ruler = state.ruler;
-                    if (ruler === 0) return;
-                    ctx.fillStyle = state.ruler_background;
-                    ctx.fillRect(0, 0, w, ruler);
-                    ctx.fillRect(0, 0, ruler, h);
-                    ctx.fillStyle = state.ruler_ink;
-                    ctx.font = "10px sans-serif";
-                    const zoom = view[4];
-                    const unit = 10 ** Math.floor(Math.log10(64 / zoom));
-                    const step = [1, 2, 5, 10].map(n => n * unit).find(n => n * zoom >= 52);
-                    for (const axis of [0, 1]) {
-                        const origin = view[axis], limit = axis === 0 ? w : h;
-                        const first = Math.ceil((ruler - origin) / (step * zoom));
-                        for (let index = first; origin + index * step * zoom < limit; index++) {
-                            const at = Math.round(origin + index * step * zoom);
-                            if (axis === 0) {
-                                ctx.fillRect(at, ruler - 5, 1, 5);
-                                ctx.fillText(String(index * step), at + 3, 11);
-                            } else {
-                                ctx.fillRect(ruler - 5, at, 5, 1);
-                                ctx.save();
-                                ctx.translate(11, at + 3);
-                                ctx.rotate(Math.PI / 2);
-                                ctx.fillText(String(index * step), 0, 0);
-                                ctx.restore();
-                            }
-                        }
-                    }
-                });
-            }
 
             window.placeCanvas = (x, y, width, height, zoom) => {
-                view = [x, y, width, height, zoom];
                 Object.assign(frame.style, {
                     width: width + "px", height: height + "px",
                     transform: `translate(${x}px, ${y}px) scale(${zoom})`
                 });
-                repaint();
             };
             const send = data => frame.contentWindow.postMessage(data, "*");
             window.patchCanvas = (css, html, js, clearDraft, scriptChanged) =>
@@ -154,23 +19,21 @@
                     send({draft: next.draft, previewCss: next.preview_css ?? null});
                 }
                 state = next;
-                repaint();
             };
-            window.pickCanvas = (request, x, y) => send({
-                request, x: (x - view[0]) / view[4], y: (y - view[1]) / view[4]
-            });
+            window.pickCanvas = (request, x, y) => send({request, x, y});
+            window.highlightSelector = (highlight, selectors) => send({highlight, selectors});
             addEventListener("message", event => {
                 if (event.source !== frame.contentWindow) return;
                 if (event.data === "canvas-ready") ipc.postMessage(token);
+                const highlight = event.data?.highlight;
+                if (highlight && Number.isSafeInteger(highlight.request) && Array.isArray(highlight.rects)) {
+                    ipc.postMessage(JSON.stringify({token, highlight: highlight.request, rects: highlight.rects.slice(0, 256)}));
+                }
                 const hit = event.data?.hit;
                 if (hit && Number.isSafeInteger(hit.request) && Array.isArray(hit.ids)) {
                     ipc.postMessage(JSON.stringify({token, request: hit.request, ids: hit.ids.slice(0, 24)}));
                 }
             });
-            addEventListener("resize", repaint);
-            if (typeof ResizeObserver === "function") {
-                new ResizeObserver(repaint).observe(overlay);
-            }
             window.placeCanvas(...placement);
             frame.src = url;
         };
@@ -180,6 +43,9 @@
 
     const reply = parent.postMessage.bind(parent);
     addEventListener("load", () => reply("canvas-ready", editor), {once: true});
+    const stylesheetLink = 'link[rel~="stylesheet"][href]';
+    let canvasStyle;
+    let canvasStylesheet;
     let draftStyle;
     let previewStyle;
     let draft = [];
@@ -199,14 +65,69 @@
     }
 
     function patch_css(css) {
-        let style = document.getElementById("desegnos-canvas-style");
-        if (!style) {
-            style = document.createElement("style");
-            style.id = "desegnos-canvas-style";
-            document.head.append(style);
-            document.querySelector('link[rel="stylesheet"]')?.remove();
+        if (!canvasStyle) {
+            const companion = new URL(location.href);
+            companion.pathname = companion.pathname.replace(/\.html$/, ".css");
+            const link = [...document.head.querySelectorAll(stylesheetLink)]
+                .find(node => node.href === companion.href);
+            canvasStyle = document.createElement("style");
+            canvasStyle.id = "desegnos-canvas-style";
+            if (link) {
+                canvasStylesheet = link.href;
+                link.replaceWith(canvasStyle);
+            } else {
+                document.head.insertBefore(canvasStyle, overlayStyle());
+            }
         }
-        style.textContent = css;
+        canvasStyle.textContent = css;
+    }
+
+    function overlayStyle() {
+        return [...document.head.children].find(node => node === draftStyle || node === previewStyle) ?? null;
+    }
+
+    function patch_head_styles(next) {
+        const head = document.head;
+        const links = new Map([...head.querySelectorAll(stylesheetLink)].map(node => [node.href, node]));
+        if (canvasStylesheet) links.set(canvasStylesheet, canvasStyle);
+        const resolveLink = node => {
+            if (node === canvasStyle && canvasStylesheet) return node;
+            if (!node.matches(stylesheetLink)) return null;
+            try { return links.get(new URL(node.getAttribute("href"), document.URL).href); } catch { return null; }
+        };
+        // Reconcile author styles in groups before each existing stylesheet. This preserves
+        // the authored cascade and leaves scripts, stylesheet links and editor overlays alone.
+        const collect = source => {
+            const groups = new Map();
+            let anchor = null;
+            for (const node of [...source.children].reverse()) {
+                const link = resolveLink(node);
+                if (link) anchor = link;
+                else if (node.localName === "style" && node !== draftStyle && node !== canvasStyle
+                    && node !== previewStyle && node.id !== "desegnos-canvas-style" && node.id !== "desegnos-preview-style") {
+                    if (!groups.has(anchor)) groups.set(anchor, []);
+                    groups.get(anchor).push(node);
+                }
+            }
+            return groups;
+        };
+        const current = collect(head), incoming = collect(next);
+        for (const anchor of new Set([...current.keys(), ...incoming.keys()])) {
+            const before = current.get(anchor) ?? [], after = incoming.get(anchor) ?? [];
+            let at = anchor ?? (!canvasStylesheet && canvasStyle || overlayStyle());
+            for (let i = 0; i < Math.max(before.length, after.length); i++) {
+                const old = before[i], style = after[i];
+                if (!style) old.remove();
+                else if (!old) {
+                    head.insertBefore(style, at);
+                    at = style;
+                } else if (old.isEqualNode(style)) at = old;
+                else {
+                    old.replaceWith(style);
+                    at = style;
+                }
+            }
+        }
     }
 
     // A flow edit changes sibling order in the generated markup. Reuse those elements so
@@ -246,6 +167,7 @@
     function patch_html(html) {
         const next = new DOMParser().parseFromString(html, "text/html");
         document.title = next.title;
+        patch_head_styles(next.head);
         if (reorder_html(document.body, next.body)) return true;
         document.body.replaceChildren(...next.body.childNodes);
         for (const oldScript of document.body.querySelectorAll("script:not([src])")) {
@@ -276,6 +198,32 @@
     addEventListener("message", event => {
         if (event.source !== parent || event.origin !== editor) return;
         const data = event.data;
+        if (Number.isSafeInteger(data.highlight) && Array.isArray(data.selectors)) {
+            const nodes = new Set();
+            for (const selector of data.selectors) {
+                // An unsaved selector can be incomplete. Others should still resolve.
+                try { for (const node of document.querySelectorAll(selector)) nodes.add(node); } catch {}
+            }
+            let rects = [];
+            let count = 0;
+            nodesLoop: for (const node of nodes) {
+                if (getComputedStyle(node).visibility !== "visible") continue;
+                for (const rect of node.getClientRects()) {
+                    const x = Math.max(rect.x, 0), y = Math.max(rect.y, 0);
+                    const w = Math.min(rect.right, innerWidth) - x;
+                    const h = Math.min(rect.bottom, innerHeight) - y;
+                    if (!(w > 0 && h > 0)) continue;
+                    if (count++ === 8192) break nodesLoop;
+                    rects.push([x, y, w, h]);
+                    if (rects.length === 256) {
+                        reply({highlight: {request: data.highlight, rects}}, editor);
+                        rects = [];
+                    }
+                }
+            }
+            if (rects.length) reply({highlight: {request: data.highlight, rects}}, editor);
+            return;
+        }
         if (Object.hasOwn(data, "request")) {
             const ids = new Set();
             for (const element of document.elementsFromPoint(data.x, data.y)) {

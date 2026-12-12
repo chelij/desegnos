@@ -64,6 +64,7 @@ impl Project {
         color: Option<String>,
     ) -> Result<()> {
         let has_content = text.is_some() || url.is_some() || title.is_some() || color.is_some();
+        let independent = self.independent_layouts();
         let item = self.reference_mut(item_id)?;
         if let Some(rect) = rect {
             if (rect.width != item.rect.width || rect.height != item.rect.height)
@@ -74,13 +75,13 @@ impl Project {
                     height: rect.height,
                     ..element.rect
                 };
-                if let Some(size) = size {
+                if let Some(size) = size.filter(|_| !independent) {
                     let original = element
                         .overrides
-                        .get(size)
+                        .get(&size)
                         .and_then(|over| over.rect)
                         .unwrap_or(element.rect);
-                    element.overrides.entry(*size).or_default().rect = Some(Rect {
+                    element.overrides.entry(size).or_default().rect = Some(Rect {
                         width: rect.width,
                         height: rect.height,
                         ..original
@@ -148,13 +149,16 @@ impl Project {
             rect.width >= 0.0 && rect.height >= 0.0,
             "Layer dimensions cannot be negative.",
         )?;
-        let page = self.page_mut(page_id)?;
-        ensure(
-            size_id.is_none_or(|id| page.sizes.iter().any(|size| size.id == id)),
-            "This boundary size no longer exists.",
-        )?;
-        let size_id = size_id.filter(|id| *id != page.base_size_id());
-        let element = crate::elements::remove_element(&mut page.elements, element_id)
+        let independent = self.independent_layouts();
+        let source = size_id;
+        let reference_size = if independent {
+            None // A stored v15 reference is already sized artwork, not an override.
+        } else {
+            let base = self.page(page_id)?.base_size_id();
+            size_id.filter(|id| *id != base)
+        };
+        let roots = self.edit_roots_mut(page_id, source, [element_id])?;
+        let element = crate::elements::remove_element(roots, element_id)
             .ok_or_else(|| Error("This layer no longer exists.".into()))?;
         let item_id = Uuid::new_v4();
         fn contains(element: &crate::elements::Element, id: Uuid) -> bool {
@@ -177,7 +181,7 @@ impl Project {
             },
             kind: ReferenceKind::Element {
                 element: Box::new(element),
-                size: size_id,
+                size: reference_size,
             },
         });
         Ok(())
@@ -326,9 +330,13 @@ impl Project {
             };
         let mut request: Option<(String, Vec<crate::attachments::RequestAttachment>)> = None;
         let restored = matches!(&item.kind, ReferenceKind::Element { .. });
+        let independent = self.independent_layouts();
         let mut element = match item.kind {
             ReferenceKind::Element { element, size } => {
                 let mut element = *element;
+                if independent && let Some(size) = size {
+                    crate::elements::apply_size_overrides(std::slice::from_mut(&mut element), size);
+                }
                 let page = self.page(page_id)?;
                 fn rebase(
                     element: &mut crate::elements::Element,
@@ -415,7 +423,7 @@ impl Project {
             "This boundary size no longer exists.",
         )?;
         if restored {
-            if let Some(size) = size_id.filter(|id| *id != page.base_size_id()) {
+            if let Some(size) = size_id.filter(|id| !independent && *id != page.base_size_id()) {
                 let original = element
                     .overrides
                     .get(&size)
@@ -433,9 +441,20 @@ impl Project {
         } else {
             element.rect = rect;
         }
-        let page = self.page_mut(page_id)?;
-        page.elements.push(element.clone());
-        let target_size = size_id.or(Some(page.base_size_id()));
+        let target_size = if independent {
+            // Already-sized v15 artwork must never regain a legacy override.
+            fn clear_overrides(element: &mut crate::Element) {
+                element.overrides.clear();
+                for child in &mut element.children {
+                    clear_overrides(child);
+                }
+            }
+            clear_overrides(&mut element);
+            Some(self.edit_layout_id(page_id, size_id, [])?)
+        } else {
+            size_id.or(Some(page.base_size_id()))
+        };
+        self.edit_roots_mut(page_id, target_size, [])?.push(element.clone());
         for request in &mut self.requests {
             for target in &mut request.targets {
                 if matches!(target, RequestTarget::Reference { id } if *id == item_id) {

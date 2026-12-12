@@ -32,6 +32,7 @@ fn fixture_project() -> Project {
         CanvasTemplate::Website,
     )
     .unwrap();
+    project.schema_version = 14;
     let page = &mut project.pages[0];
     page.id = id(0x100);
     project.home_page_id = id(0x100);

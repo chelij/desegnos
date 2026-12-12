@@ -130,6 +130,9 @@ fn referenced_ids(
     }
     for page in pages {
         collect_element_pictures(&page.elements, &mut ids);
+        for size in &page.sizes {
+            collect_element_pictures(&size.elements, &mut ids);
+        }
     }
     ids
 }

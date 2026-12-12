@@ -59,15 +59,31 @@ fn main() {
             if std::env::var_os("DESEGNOS_HARDWARE_RENDERING").is_none() {
                 command.env("LIBGL_ALWAYS_SOFTWARE", "1").env("GALLIUM_DRIVER", "llvmpipe");
             }
-            if std::env::var_os("DISPLAY").is_some() {
+            let wayland = std::env::var_os("DESEGNOS_NATIVE_WAYLAND").is_some_and(|value| value == "1")
+                && (std::env::var_os("WAYLAND_DISPLAY").is_some()
+                    || std::env::var_os("WAYLAND_SOCKET").is_some());
+            if wayland {
+                command.env("GDK_BACKEND", "wayland").env("XDG_SESSION_TYPE", "wayland");
+            } else {
                 command.env_remove("WAYLAND_DISPLAY").env_remove("WAYLAND_SOCKET")
                     .env("GDK_BACKEND", "x11").env("XDG_SESSION_TYPE", "x11");
             }
         }
-        match command.status() {
+        // The editor starts a separate backend when needed. On Linux the entry
+        // point can become the editor, rather than keeping a second copy of the
+        // desktop host and its libraries resident just to wait for its exit.
+        #[cfg(target_os = "linux")]
+        let error = {
+            use std::os::unix::process::CommandExt;
+            command.exec()
+        };
+        #[cfg(not(target_os = "linux"))]
+        let error = match command.status() {
             Ok(status) => std::process::exit(status.code().unwrap_or(1)),
-            Err(error) => { eprintln!("Desegnos could not start its GPUI editor ({}): {error}. Build both desktop packages with npm run build.", executable.display()); std::process::exit(1); }
-        }
+            Err(error) => error,
+        };
+        eprintln!("Desegnos could not start its GPUI editor ({}): {error}. Build both desktop packages with npm run build.", executable.display());
+        std::process::exit(1);
     }
     crash_report::install_hook();
     #[cfg(target_os = "linux")]

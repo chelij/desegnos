@@ -9,6 +9,8 @@ import {checkDesktop, createPrivateXdg, desktopState, exit, stopGroup} from '../
 import {spawnXvfbSession} from '../../scripts/xvfb.mjs';
 
 const script = fileURLToPath(import.meta.url);
+import {words} from './gpui-floating-panel.mjs';
+
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const exec = promisify(execFile);
 if (!process.argv.includes('--isolated')) {
@@ -35,6 +37,8 @@ if (!process.argv.includes('--isolated')) {
   assert.match(process.env.DISPLAY,/^:(9\d|[1-9]\d{2,})(\.\d+)?$/);
   assert.notEqual(process.env.DISPLAY,process.env.DESEGNOS_DESKTOP_DISPLAY);
   const evidence = process.env.DESEGNOS_TEXT_TEST_EVIDENCE;
+  // The fixture uses no system file dialogs or stored credentials.
+  process.env.DBUS_SESSION_BUS_ADDRESS='unix:path='+join(evidence,'unused-session-bus');
   const editor = spawn(process.env.GPUI_EDITOR_BINARY ?? join(root,'target/debug/desegnos-gpui'),[],
     {cwd:root,env:process.env,stdio:['ignore','inherit','inherit']});
   const input = request => new Promise((resolve,reject) => {
@@ -77,9 +81,16 @@ if (!process.argv.includes('--isolated')) {
 
     await click(220,484);await delay(450);
     await shot('text-selected');
-    await click(width-217,286);await key('A',['Control']);await type('monospace');await key('Return');
+    const fields = await words(join(evidence,'text-selected.png'),{
+      left:x+width-258,top:y+216,right:x+width-8,bottom:y+316,
+    });
+    const fontField = fields.find(({text})=>/^system.ui$/i.test(text));
+    const sizeField = fields.find(({text,left})=>text==='20' && left<x+width-135);
+    assert.ok(fontField && sizeField,'The text Font and Size fields must be visible in Properties');
+    const clickField = item=>click(Math.round(item.left+item.width/2-x),Math.round(item.top+item.height/2-y));
+    await clickField(fontField);await key('A',['Control']);await type('monospace');await key('Return');
     await delay(500);
-    await click(width-212,320);await key('A',['Control']);await type('54');await key('Return');
+    await clickField(sizeField);await key('A',['Control']);await type('54');await key('Return');
     await delay(500);
     await click(220,540);
     await shot('text-canvas-after');
@@ -90,13 +101,12 @@ manifest=json.loads(db.execute('select v.manifest from versions v join branches 
 def part(hash):
     return json.loads(db.execute('select bytes from blobs where hash=?',(hash,)).fetchone()[0])
 boundary=next(part(value) for key,value in manifest.items() if key.startswith('boundary/'))
-layer=next(layer for layer in boundary['elements'] if layer['kind']=='text')
-print(json.dumps({'style':layer['style'],'overrides':layer.get('overrides',{}),'sizeId':boundary['sizes'][0]['id']}))`,
+layout=boundary['sizes'][0]
+layer=next(layer for layer in layout['elements'] if layer['kind']=='text')
+assert not layer.get('overrides'), 'v15 text must not write legacy overrides'
+print(json.dumps(layer['style']['textStyle']))`,
       join(projects,file)])).stdout);
-    const typography = async () => {
-      const {style,overrides,sizeId} = await readStyles();
-      return (overrides[sizeId]?.style ?? style).textStyle;
-    };
+    const typography = readStyles;
     const styled = await typography();
     assert.deepEqual([styled.fontFamily,styled.size],['monospace',54],
       'Changing a font or its size in Properties did not survive saving');
@@ -118,9 +128,14 @@ print((rows[-1]-rows[0]+1) if rows else 0)`,
       'One Undo should revert only the size, leaving the preceding font change');
 
     await click(220,484);await delay(350);
-    await click(width-24,287);await delay(500);
+    await click(width-24,Math.round(fontField.top+fontField.height/2-y));await delay(500);
     await shot('font-picker');
-    await click(width-217,317); 
+    const listed = await words(join(evidence,'font-picker.png'),{
+      left:x+width-390,top:y+230,right:x+width-8,bottom:y+height-35,
+    });
+    const archivo = listed.find(({text})=>text==='Archivo');
+    assert.ok(archivo,'The system font picker must list Archivo');
+    await clickField(archivo);
     await delay(600);
     await click(220,540);
     await key('S',['Control']);await delay(650);

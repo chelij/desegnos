@@ -278,12 +278,7 @@ impl AppView {
                 element.image = Some(id);
                 element.name = Some(name);
                 let selected = element.id;
-                let index = s
-                    .session
-                    .project()
-                    .page(page_id)
-                    .map(|p| p.elements.len())
-                    .unwrap_or_default();
+                let index = s.insertion_index(page_id, size_id);
                 s.execute(
                     Command::InsertElements {
                         page_id,

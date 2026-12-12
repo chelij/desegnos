@@ -395,24 +395,6 @@ pub fn section_add_button(
         .child(icon("plus", 12., if expanded { t.text } else { t.muted }))
 }
 
-pub fn dock_icon_button(
-    id: impl Into<SharedString>,
-    name: &str,
-    cx: &App,
-) -> Stateful<Div> {
-    let t = tokens(cx);
-    control(id, cx)
-        .w(px(CONTROL_SM))
-        .h(px(CONTROL_SM))
-        .min_h(px(CONTROL_SM))
-        .flex_none()
-        .px(px(0.))
-        .text_color(t.muted)
-        .hover(move |d| d.bg(t.surface_muted).text_color(t.text))
-        .active(move |d| d.bg(t.surface_sunken))
-        .child(icon(name, ICON_MD, t.muted))
-}
-
 pub fn dock_action(
     id: impl Into<SharedString>,
     label: impl Into<SharedString>,

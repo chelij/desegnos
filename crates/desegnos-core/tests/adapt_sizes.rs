@@ -19,6 +19,7 @@ fn project() -> (Project, Uuid) {
         Appearance::Light,
     )
     .unwrap();
+    p.schema_version = 14;
     let id = Uuid::new_v4();
     let mut size = p.pages[0].base_size().clone();
     size.id = id;

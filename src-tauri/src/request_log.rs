@@ -33,6 +33,8 @@ pub struct RequestDetail {
     pub(crate) error: Option<String>,
     pub(crate) page_id: Option<Uuid>,
     pub(crate) size_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) area_rect: Option<desegnos_core::Rect>,
     pub(crate) element_ids: Vec<Uuid>,
     pub(crate) history: Vec<InlineTurn>,
 }
@@ -49,6 +51,7 @@ impl RequestDetail {
             error: view.error.clone(),
             page_id: view.page_id,
             size_id: view.size_id,
+            area_rect: view.area_rect,
             element_ids: targets.to_vec(),
             history: view.history.clone(),
         }

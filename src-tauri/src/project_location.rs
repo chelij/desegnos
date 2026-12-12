@@ -53,6 +53,8 @@ pub enum PasteMode {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct EditorLayout {
     dock_width: f64,
+    #[serde(default = "default_code_width")]
+    code_width: f64,
     properties_height: f64,
     properties_collapsed: bool,
     layers_collapsed: bool,
@@ -61,10 +63,15 @@ pub struct EditorLayout {
     #[serde(default)]
     collapsed_panels: Vec<String>,
 }
+fn default_code_width() -> f64 {
+    480.
+}
+
 impl Default for EditorLayout {
     fn default() -> Self {
         Self {
             dock_width: 264.,
+            code_width: default_code_width(),
             properties_height: 504.,
             properties_collapsed: false,
             layers_collapsed: false,
@@ -239,6 +246,7 @@ pub fn set_editor_layout(
     crate::native_error::NativeErrorKind::Command.run(|| -> Result<AppSettingsView, String> {
         if !value.dock_width.is_finite()
             || !(200.0..=600.0).contains(&value.dock_width)
+            || !(260.0..=840.0).contains(&value.code_width)
             || !value.properties_height.is_finite()
             || !(100.0..=800.0).contains(&value.properties_height)
         {
@@ -412,6 +420,7 @@ mod tests {
             r#"{"dockWidth":340,"propertiesHeight":400,"propertiesCollapsed":true,"layersCollapsed":false}"#,
         )
         .unwrap();
+        assert_eq!(layout.code_width, default_code_width());
         assert!(layout.panel_weights.is_empty());
         assert!(layout.collapsed_panels.is_empty());
     }

@@ -252,7 +252,9 @@ impl AppView {
                 }
             }
             for page in &self.session.project().pages {
-                collect_fonts(&page.elements, &mut project_fonts);
+                for layout in &page.sizes {
+                    collect_fonts(&layout.elements, &mut project_fonts);
+                }
             }
             let mut fonts =
                 canvas_fonts(self.cache.get("list_canvas_fonts").unwrap_or(&Value::Null));

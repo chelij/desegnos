@@ -1,4 +1,5 @@
 use super::*;
+use crate::app::panel_text::selectable_text;
 
 const SELECTION: &str = "request-history-selection";
 const DETAIL: &str = "get_request_history_entry";
@@ -109,20 +110,38 @@ impl AppView {
                     .cache
                     .get("get_request_history_entry-error")
                     .and_then(Value::as_str);
-                return content.child(
-                    div()
+                return content.child(match status {
+                    Some(error) => selectable_text("request-detail-load-error", error, window, cx)
                         .text_sm()
-                        .text_color(if status.is_some() { t.danger } else { t.muted })
-                        .child(status.unwrap_or("Loading request…").to_owned()),
-                );
+                        .text_color(t.danger),
+                    None => div()
+                        .text_sm()
+                        .text_color(t.muted)
+                        .child("Loading request…"),
+                });
             };
             let status = entry["status"].as_str().unwrap_or_default();
             let label = time(&entry).map_or_else(
                 || request_status(status).to_owned(),
                 |time| format!("{} · {time}", request_status(status)),
             );
-            content = content.child(div().text_xs().text_color(t.muted).child(label));
-            for turn in entry["history"].as_array().into_iter().flatten() {
+            let request_id = args["requestId"].as_str().unwrap_or_default();
+            content = content.child(
+                selectable_text(
+                    SharedString::from(format!("request-detail-status:{request_id}")),
+                    &label,
+                    window,
+                    cx,
+                )
+                .text_xs()
+                .text_color(t.muted),
+            );
+            for (index, turn) in entry["history"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .enumerate()
+            {
                 if let Some(text) = turn["text"].as_str() {
                     let label = if turn["role"] == "user" { "You" } else { "AI" };
                     content = content.child(
@@ -131,19 +150,32 @@ impl AppView {
                             .flex_col()
                             .gap_1()
                             .child(div().text_xs().text_color(t.muted).child(label))
-                            .child(div().text_sm().child(text.to_owned())),
+                            .child(
+                                selectable_text(
+                                    SharedString::from(format!(
+                                        "request-detail-turn:{request_id}:{index}"
+                                    )),
+                                    text,
+                                    window,
+                                    cx,
+                                )
+                                .text_sm(),
+                            ),
                     );
                 }
             }
             if let Some(error) = entry["error"].as_str().filter(|s| !s.is_empty()) {
-                content =
-                    content.child(div().text_sm().text_color(t.danger).child(error.to_owned()));
+                content = content.child(
+                    selectable_text("request-detail-error", error, window, cx)
+                        .text_sm()
+                        .text_color(t.danger),
+                );
             }
             if args["source"] == "generation"
                 && self.generation_job()["jobId"] == args["requestId"]
                 && matches!(status, "ready" | "blocked" | "unknown")
             {
-                content = self.generation_review(content, cx);
+                content = self.generation_review(content, window, cx);
             }
             if matches!(status, "working" | "prepared" | "generating" | "applying") {
                 return content;
@@ -165,8 +197,11 @@ impl AppView {
                 .get("reply_to_request_history_entry-error")
                 .and_then(Value::as_str)
             {
-                content =
-                    content.child(div().text_sm().text_color(t.danger).child(error.to_owned()));
+                content = content.child(
+                    selectable_text("request-reply-error", error, window, cx)
+                        .text_sm()
+                        .text_color(t.danger),
+                );
             }
             let field = format!(
                 "request-history-reply:{}",
@@ -213,7 +248,11 @@ impl AppView {
             .get("list_generations-error")
             .and_then(Value::as_str)
         {
-            content = content.child(div().text_sm().text_color(t.danger).child(error.to_owned()));
+            content = content.child(
+                selectable_text("request-history-list-error", error, window, cx)
+                    .text_sm()
+                    .text_color(t.danger),
+            );
         }
         let Some(jobs) = listing.and_then(|v| v["jobs"].as_array()) else {
             return if self.pending.iter().any(|p| p.command == "list_generations") {
@@ -224,12 +263,12 @@ impl AppView {
                         .child("Loading requests…"),
                 )
             } else {
-                self.generation_review(content, cx)
+                self.generation_review(content, window, cx)
             };
         };
         if jobs.is_empty() {
             return if self.session.project().latest_generation.is_some() {
-                self.generation_review(content, cx)
+                self.generation_review(content, window, cx)
             } else {
                 content.child(
                     div()

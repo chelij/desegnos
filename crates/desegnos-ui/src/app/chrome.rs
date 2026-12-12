@@ -166,9 +166,6 @@ impl AppView {
             self.panel = None;
             cx.notify();
         } else {
-            if matches!(panel, "history" | "export") {
-                self.panels_hidden = false;
-            }
             self.show_panel(panel, cx);
         }
     }
@@ -1015,7 +1012,7 @@ impl AppView {
             }
             panel = panel.child(row);
         }
-        self.occlude_canvas(panel)
+        panel
     }
 
     fn menu_row(

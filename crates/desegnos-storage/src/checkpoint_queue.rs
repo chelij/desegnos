@@ -241,15 +241,22 @@ fn run(writer: ProjectDatabase, shared: &Shared, notify: impl Fn(CheckpointStatu
 }
 
 fn estimated_snapshot_bytes(project: &Project) -> usize {
+    let content = |roots: &desegnos_core::RootElements, code: &Option<desegnos_core::PageCode>| {
+        roots.len().saturating_mul(2048)
+            + code
+                .as_ref()
+                .map_or(0, |code| code.html.len() + code.css.len() + code.js.len())
+    };
     let boundaries = project
         .pages
         .iter()
         .map(|page| {
-            page.elements.len().saturating_mul(2048)
+            content(&page.elements, &page.code)
                 + page
-                    .code
-                    .as_ref()
-                    .map_or(0, |code| code.html.len() + code.css.len() + code.js.len())
+                    .sizes
+                    .iter()
+                    .map(|size| content(&size.elements, &size.code))
+                    .sum::<usize>()
         })
         .sum::<usize>();
     let pictures = project

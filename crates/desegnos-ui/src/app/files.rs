@@ -87,7 +87,7 @@ impl AppView {
             let element = Self::for_background(element, self.session.project().page(page).ok());
             let element = self.with_picked_colours(element, None);
             let id = element.id;
-            let index = self.insertion_index(page);
+            let index = self.insertion_index(page, size.id);
             self.execute(
                 Command::InsertElements {
                     page_id: page,

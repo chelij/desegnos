@@ -71,7 +71,9 @@ impl AppView {
         let mut project_colours = Vec::new();
         for page in &self.session.project().pages {
             project_colours.push(page.background.clone());
-            collect_element_colours(&page.elements, &mut project_colours);
+            for layout in &page.sizes {
+                collect_element_colours(&layout.elements, &mut project_colours);
+            }
         }
         for raw in project_colours {
             push_hex(&raw);

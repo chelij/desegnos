@@ -39,6 +39,9 @@ impl Project {
         }
         for page in &mut self.pages {
             detach(&self.styles, &mut page.elements, id);
+            for size in &mut page.sizes {
+                detach(&self.styles, &mut size.elements, id);
+            }
         }
         for item in &mut self.reference {
             if let ReferenceKind::Element { element, .. } = &mut item.kind {

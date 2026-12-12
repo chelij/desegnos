@@ -14,6 +14,7 @@ fn canvas_edits_preserve_fixed_geometry_and_synchronize_hug() {
         Appearance::Light,
     )
     .unwrap();
+    project.schema_version = 14;
     project.pages[0].sizes[0].kind = BoundaryKind::Screen;
     let page_id = project.pages[0].id;
     project.pages[0].elements = (0..640)

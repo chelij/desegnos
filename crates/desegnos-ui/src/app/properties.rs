@@ -224,7 +224,10 @@ impl AppView {
         let mut groups: BTreeMap<Uuid, Vec<ElementPatch>> = BTreeMap::new();
         for hit in targets {
             let mut patch = patch(hit);
-            if sized {
+            if self.session.project().schema_version >= 15 {
+                patch.size_id = Some(hit.size);
+                patch.all_sizes = false;
+            } else if sized {
                 if all_sizes {
                     patch.size_id = None;
                     patch.all_sizes = true;
@@ -503,7 +506,7 @@ impl AppView {
                     .child(kind_label(&hit.element)),
             );
         }
-        if page_sizes > 1 {
+        if page_sizes > 1 && self.session.project().schema_version < 15 {
             title = title.child(self.field_segmented(
                 "property-scope",
                 Some(if self.edit_all_sizes { "all" } else { "this" }),
@@ -2009,13 +2012,20 @@ impl AppView {
         }
         if let Some(first) = hits.first() {
             let page_id = first.page;
+            let size_id = first.size;
+            let targets: Vec<_> = targets
+                .iter()
+                .filter(|hit| (hit.page, hit.size) == (page_id, size_id))
+                .cloned()
+                .collect();
             let elem_id = first.element.id.to_string();
             let current_css = self
                 .session
                 .project()
                 .page(page_id)
                 .ok()
-                .and_then(|p| p.code.as_ref())
+                .and_then(|p| p.size(size_id))
+                .and_then(|layout| layout.code.as_ref())
                 .map(|c| c.css.as_str())
                 .unwrap_or("");
             let (anim_preset, anim_dur, anim_delay, anim_loop) =
@@ -2034,13 +2044,7 @@ impl AppView {
                       loop_forever: bool,
                       cx: &mut Context<AppView>| {
                     s.web_preview_css = None;
-                    let project = s.session.project();
-                    let mut code = project
-                        .page(page_id)
-                        .ok()
-                        .and_then(|p| p.code.clone())
-                        .or_else(|| desegnos_core::generate_page_code(project, page_id).ok())
-                        .unwrap_or_default();
+                    let mut code = s.code_for_layout(page_id, size_id);
                     if preset != "none" {
                         code.css = desegnos_core::ensure_animation_keyframes(&code.css, preset);
                     }
@@ -2056,7 +2060,7 @@ impl AppView {
                             &decls,
                         );
                     }
-                    s.execute(Command::SetPageCode { page_id, code }, cx);
+                    s.execute(Command::SetLayoutCode { page_id, size_id, code }, cx);
                 }
             };
             let anim_select = self.field_select(
@@ -2096,9 +2100,12 @@ impl AppView {
                                 anim_dur,
                                 0.0,
                                 anim_loop,
-                            );
+                            ).map(|css| ((page_id, size_id), css));
                             cx.notify();
-                        } else if !*hovered && s.web_preview_css.take().is_some() {
+                        } else if !*hovered
+                            && s.web_preview_css.as_ref().is_some_and(|(layout, _)| *layout == (page_id, size_id))
+                        {
+                            s.web_preview_css = None;
                             cx.notify();
                         }
                     })
@@ -2186,13 +2193,7 @@ impl AppView {
                     let targets = targets.clone();
                     move |s, value, cx| {
                         s.web_preview_css = None;
-                        let project = s.session.project();
-                        let mut code = project
-                            .page(page_id)
-                            .ok()
-                            .and_then(|p| p.code.clone())
-                            .or_else(|| desegnos_core::generate_page_code(project, page_id).ok())
-                            .unwrap_or_default();
+                        let mut code = s.code_for_layout(page_id, size_id);
                         for target in &targets {
                             code.css = desegnos_core::patch_hover_effect(
                                 &code.css,
@@ -2200,7 +2201,7 @@ impl AppView {
                                 value,
                             );
                         }
-                        s.execute(Command::SetPageCode { page_id, code }, cx);
+                        s.execute(Command::SetLayoutCode { page_id, size_id, code }, cx);
                     }
                 },
                 window,
@@ -2773,6 +2774,8 @@ mod tests {
                         kind: BoundaryKind::Page,
                         x: 0.,
                         y: 1000.,
+                        elements: Default::default(),
+                        code: None,
                     },
                     moves: vec![],
                     reference: vec![],
@@ -2831,13 +2834,13 @@ mod tests {
         assert_eq!(session.project().revision, revision + 1);
         assert_eq!(session.history().position, position + 1);
         for (page, (id, _)) in &original {
-            let element = &session.project().page(*page).unwrap().elements[0];
+            let element = &session.project().page(*page).unwrap().base_size().elements[0];
             assert_eq!(element.id, *id);
             assert_eq!(element.text, format!("Edited {page}\nWörld"));
         }
         session.undo().unwrap();
         for (page, (id, text)) in &original {
-            let element = &session.project().page(*page).unwrap().elements[0];
+            let element = &session.project().page(*page).unwrap().base_size().elements[0];
             assert_eq!(element.id, *id);
             assert_eq!(&element.text, text);
         }

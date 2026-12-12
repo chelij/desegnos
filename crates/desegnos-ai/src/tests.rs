@@ -4284,6 +4284,8 @@ fn large_export_page(layers: usize) -> (desegnos_core::Project, Vec<Uuid>) {
                 Command::AddPageSize {
                     page_id: page,
                     size: PageSize {
+                        elements: Default::default(),
+                        code: None,
                         id: Uuid::new_v4(),
                         label: label.into(),
                         width,
@@ -4349,7 +4351,7 @@ fn large_export_page(layers: usize) -> (desegnos_core::Project, Vec<Uuid>) {
                 index: 0,
                 elements: top,
                 picture_data_uri: None,
-                size_id: None,
+                size_id: Some(project.pages[0].base_size_id()),
             },
         )
         .unwrap();
@@ -4404,7 +4406,9 @@ fn large_export_page(layers: usize) -> (desegnos_core::Project, Vec<Uuid>) {
 
 #[test]
 fn large_export_behaviour_request_fits_a_million_token_context_window() {
-    let (project, page_ids) = large_export_page(450);
+    // Layout-local packets repeat less responsive metadata. Use enough real
+    // layers to keep exercising the output clamp against the same window.
+    let (project, page_ids) = large_export_page(936);
     let plan = desegnos_core::plan_export(&project, &page_ids, Uuid::new_v4()).unwrap();
     assert_eq!(plan.pointers.len(), 9, "every section keeps its behaviour");
     let snapshot = desegnos_core::plan_snapshot(&project, &plan);

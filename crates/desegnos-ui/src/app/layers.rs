@@ -500,7 +500,9 @@ impl LayerSupport {
             let mut links = Vec::new();
             let mut path = Vec::new();
             for page in &project.pages {
-                actual(&page.elements, &mut identities, &mut links);
+                for layout in &page.sizes {
+                    actual(&layout.elements, &mut identities, &mut links);
+                }
                 for (root, definition) in links.drain(..) {
                     if let Some(definition) = project.linked.get(&definition) {
                         nested(root, &definition.master, &mut path, &mut identities);
@@ -1164,6 +1166,8 @@ impl AppView {
             kind,
             x,
             y,
+            elements: Default::default(),
+            code: None,
         };
         if let Some(window) = window {
             self.camera = self.fit_camera(
@@ -1183,7 +1187,11 @@ impl AppView {
         let Some(found) = self.session.project().page(page).ok().cloned() else {
             return;
         };
-        let remove_size = found.sizes.first().map(|first| first.id) != Some(size);
+        let remove_size = if self.session.project().independent_layouts() {
+            found.sizes.len() > 1
+        } else {
+            found.sizes.first().map(|first| first.id) != Some(size)
+        };
         let (page_ids, size_ids) = if remove_size {
             (vec![], vec![(page, size)])
         } else {
@@ -1942,7 +1950,7 @@ impl AppView {
         let mut boundaries = vec![];
         for page in &project.pages {
             for size in &page.sizes {
-                boundaries.push((page.id, size.clone()));
+                boundaries.push((page.id, size));
             }
         }
         boundaries.sort_by(|first, second| {
@@ -1986,11 +1994,11 @@ impl AppView {
             let count = if open {
                 elements.len()
             } else {
-                page.elements.len()
+                size.elements.len()
             };
-            let selected = self.boundary.is_some_and(|(focused, _)| focused == page_id)
-                && !self.selected.is_some_and(|(page, _, _)| page == page_id)
-                && !self.additional.iter().any(|&(page, _, _)| page == page_id);
+            let selected = self.boundary == Some((page_id, size.id))
+                && !self.selected.is_some_and(|(page, _, layout)| (page, layout) == (page_id, size.id))
+                && !self.additional.iter().any(|&(page, _, layout)| (page, layout) == (page_id, size.id));
             let theme = crate::theme::tokens(cx);
             let mut head = div()
                 .id(SharedString::from(format!("boundary-{}", size.id)))
@@ -2064,21 +2072,21 @@ impl AppView {
                 format!("delete-boundary-{}", size.id),
                 "trash", 13.,
                 false,
-                move |s, cx| s.delete_boundary(page_id, size.id, cx),
+                move |s, cx| s.delete_boundary(page_id, size_id, cx),
                 cx,
             )
             .tooltip(crate::ui::tip("Delete boundary")));
             head = head.on_drop(cx.listener(move |s, drag: &LayerDrag, _, cx| {
                 s.drop_layer(
                     drag,
-                    json!({"page": page_id, "size": size.id, "parent": null, "index": count}),
+                    json!({"page": page_id, "size": size_id, "parent": null, "index": count}),
                     cx,
                 );
             }));
             head = head.on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |s, e: &MouseDownEvent, window, cx| {
-                    s.select_layer_boundary(page_id, size.id, cx);
+                    s.select_layer_boundary(page_id, size_id, cx);
                     s.open_layer_menu(e, window, cx);
                 }),
             );
@@ -2807,7 +2815,15 @@ impl AppView {
             .shadow_lg()
             .track_focus(&self.layer_menu_focus)
             .on_key_down(cx.listener(Self::layer_menu_key))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+            .on_mouse_down_out(cx.listener(|s, _, window, cx| {
+                if s.cache.contains_key("layer-menu") {
+                    s.close_layer_menu(window);
+                    cx.notify();
+                }
+            }))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
         for (index, action) in LAYER_MENU_ACTIONS.iter().enumerate() {
             let enabled = self.menu_action_enabled(action);
             let (label, shortcut) = Self::action_binding(action).unwrap_or_else(|| (action.to_string(), String::new()));
@@ -2842,17 +2858,7 @@ impl AppView {
             }
             panel = panel.child(row);
         }
-        div()
-            .absolute()
-            .inset_0()
-            .child(div().absolute().inset_0().on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|s, _, w, cx| {
-                    s.close_layer_menu(w);
-                    cx.notify();
-                }),
-            ))
-            .child(self.occlude_canvas(panel))
+        panel
     }
     fn menu_action_enabled(&self, action: &str) -> bool {
         let selection = self.selection();
@@ -2934,23 +2940,31 @@ impl AppView {
                 cx,
             ));
         }
+        let placed_instances = instances.clone();
         content = content
             .child(format!("{} copies", instances.len()))
             .child(self.button(
                 "place-linked",
                 "Place a copy",
                 move |s, _, cx| {
-                    let target = s
-                        .boundary
-                        .or_else(|| s.selected.map(|(p, _, z)| (p, z)))
-                        .or_else(|| {
-                            s.session
-                                .project()
-                                .pages
-                                .first()
-                                .and_then(|p| p.sizes.first().map(|z| (p.id, z.id)))
-                        });
-                    let Some((page, size)) = target else { return };
+                    let project = s.session.project();
+                    let Some((page, size)) = s
+                        .active_layout_in(project)
+                        .map(|(page, layout)| (page.id, layout.id))
+                    else {
+                        return;
+                    };
+                    if project.independent_layouts() && !placed_instances.is_empty()
+                        && !placed_instances.iter().all(|id| {
+                            project.element_with_size(*id).is_some_and(|(p, layout, _)| {
+                                (p.id, layout.id) == (page, size)
+                            })
+                        })
+                    {
+                        s.error = Some("Linked copies must stay in the same layout.".into());
+                        cx.notify();
+                        return;
+                    }
                     let mut element = empty_element(
                         ElementKind::Box,
                         Rect {
@@ -2965,8 +2979,9 @@ impl AppView {
                         .session
                         .project()
                         .page(page)
-                        .map(|p| p.elements.len())
-                        .unwrap_or(0);
+                        .ok()
+                        .and_then(|p| p.size(size))
+                        .map_or(0, |layout| layout.elements.len());
                     s.execute(
                         Command::InsertElements {
                             page_id: page,
@@ -3001,6 +3016,12 @@ impl AppView {
     ) -> Stateful<Div> {
         let selection = self.selection();
         let ids = selection.iter().map(|h| h.element.id).collect::<Vec<_>>();
+        if let Some(first) = selection.first()
+            && self.session.project().independent_layouts()
+            && selection.iter().any(|hit| (first.page, first.size) != (hit.page, hit.size))
+        {
+            return content.child("Linked copies must stay in the same layout.");
+        }
         content = content.child("Choose the content every linked copy will share.");
         for hit in selection {
             let source_id = hit.element.id;
@@ -3232,12 +3253,13 @@ mod tests {
         });
         let mut instance = element(id, vec![]);
         instance.link = Some(definition);
-        project.pages[0].elements = vec![instance.clone()].into();
+        project.pages[0].sizes[0].elements = vec![instance.clone()].into();
         let mut later = project.pages[0].clone();
         later.id = Uuid::new_v4();
         let mut shadowing = element(shadow, vec![]);
         shadowing.link = Some(definition);
-        later.elements = vec![shadowing].into();
+        later.sizes[0].id = Uuid::new_v4();
+        later.sizes[0].elements = vec![shadowing].into();
         project.pages.push(later);
 
         for expected in [None, Some(name)] {
@@ -3255,7 +3277,7 @@ mod tests {
                     assert!(!row.has_behaviour);
                 }
             }
-            let page = project.pages.iter().find(|page| page.elements[0].id == id).unwrap().id;
+            let page = project.pages.iter().find(|page| page.base_size().elements[0].id == id).unwrap().id;
             assert!(support.row(&project, page, id).movable);
             assert!(!support.row(&project, page, shadow).movable);
             assert!(!support.row(&project, page, deep).movable);
@@ -3275,7 +3297,7 @@ mod tests {
         let page = project.pages[0].id;
         let id = Uuid::new_v4();
         let pointer_id = Uuid::new_v4();
-        project.pages[0].elements = vec![element(id, vec![])].into();
+        project.pages[0].sizes[0].elements = vec![element(id, vec![])].into();
         let mut session = Session::adopt(project).unwrap();
         let has = |project: &Project| {
             let support = LayerSupport::new(project);
@@ -3313,41 +3335,37 @@ mod tests {
     }
 
     #[test]
-    fn collapsed_boundary_root_count_matches_responsive_linked_resolution() {
-        use desegnos_core::{ElementOverride, LinkedDefinition, Viewport, resolve_for_size};
-
+    fn collapsed_boundary_counts_and_search_follow_their_layout() {
         let mut project = Project::new(
-            "Layers".into(),
-            Viewport { width: 800, height: 600 },
-            Appearance::Light,
+            "Layers".into(), Viewport { width: 800, height: 600 }, Appearance::Light,
         ).unwrap();
-        let base = project.pages[0].base_size_id();
-        let mut alternate = project.pages[0].sizes[0].clone();
-        alternate.id = Uuid::new_v4();
-        alternate.width = 360;
-        let narrow = alternate.id;
-        project.pages[0].sizes.push(alternate);
-        let definition = Uuid::new_v4();
-        let master = element(Uuid::new_v4(), vec![element(Uuid::new_v4(), vec![])]);
-        project.linked.insert(definition, LinkedDefinition {
-            id: definition,
-            name: "Linked group".into(),
-            master,
-        });
-        let mut instance = element(Uuid::new_v4(), vec![]);
-        instance.link = Some(definition);
-        instance.overrides.insert(narrow, ElementOverride {
-            hidden: true,
-            ..ElementOverride::default()
-        });
-        project.pages[0].elements = vec![instance, element(Uuid::new_v4(), vec![])].into();
+        let page = &mut project.pages[0];
+        let desktop = page.base_size_id();
+        let mut heading = element(Uuid::new_v4(), vec![]);
+        heading.name = Some("Desktop heading".into());
+        page.sizes[0].elements = vec![heading.clone(), element(Uuid::new_v4(), vec![])].into();
+        let mut mobile = super::super::boundary_layout::geometry(&page.sizes[0]);
+        mobile.id = Uuid::new_v4();
+        mobile.width = 360;
+        let mobile_id = mobile.id;
+        let mut action = element(Uuid::new_v4(), vec![]);
+        action.name = Some("Mobile action".into());
+        mobile.elements.push(action.clone());
+        page.sizes.push(mobile);
+        let session = Session::adopt(project).unwrap();
+        let project = session.project();
         let page = &project.pages[0];
-        for size in [base, narrow] {
-            let resolved = resolve_for_size(&project, page, size);
-            assert_eq!(page.elements.len(), resolved.len());
-            assert_eq!(resolved[0].visible, size == base);
-            assert_eq!(resolved[0].children.len(), 1);
-        }
+        let mut search = LayerSearch::default();
+        search.prepare(&session, "mobile");
+        let (desktop_rows, desktop_matches) = search.elements(project, page, desktop, true);
+        assert_eq!(desktop_rows.len(), 2);
+        assert!(desktop_matches.unwrap().is_empty());
+        let (mobile_rows, mobile_matches) = search.elements(project, page, mobile_id, true);
+        assert_eq!(mobile_rows.len(), 1);
+        assert_eq!(mobile_matches.unwrap(), BTreeSet::from([action.id]));
+        search.prepare(&session, "desktop");
+        assert_eq!(search.elements(project, page, desktop, true).1.unwrap(), BTreeSet::from([heading.id]));
+        assert!(search.elements(project, page, mobile_id, true).1.unwrap().is_empty());
     }
 
     #[test]
@@ -3393,7 +3411,7 @@ mod tests {
         let page_id = project.pages[0].id;
         let mut original = element(Uuid::new_v4(), vec![]);
         original.name = Some("München".into());
-        project.pages[0].elements = vec![original.clone()].into();
+        project.pages[0].sizes[0].elements = vec![original.clone()].into();
         let mut session = Session::adopt(project).unwrap();
         let mut search = LayerSearch::default();
         assert_eq!(search_in_session(&mut search, &session, "münchen"), BTreeSet::from([original.id]));
@@ -3436,7 +3454,7 @@ mod tests {
         let mut replaced = session.project().clone();
         original.kind = ElementKind::Ellipse;
         original.name = None;
-        replaced.pages[0].elements = vec![original.clone()].into();
+        replaced.pages[0].sizes[0].elements = vec![original.clone()].into();
         let replacement = Session::adopt(replaced).unwrap();
         assert_eq!(replacement.project().id, session.project().id);
         assert_eq!(replacement.project().revision, session.project().revision);
@@ -3507,7 +3525,7 @@ mod tests {
         child.name = Some("Nested target".into());
         let parent = element(Uuid::new_v4(), vec![child.clone()]);
         let bottom = element(Uuid::new_v4(), vec![]);
-        project.pages[0].elements = vec![bottom.clone(), parent.clone()].into();
+        project.pages[0].sizes[0].elements = vec![bottom.clone(), parent.clone()].into();
         let mut session = Session::adopt(project).unwrap();
         let mut state = LayerSearch::default();
         let mut collapsed = BTreeSet::new();

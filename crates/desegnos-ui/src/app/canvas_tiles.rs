@@ -91,6 +91,15 @@ pub(super) struct TileRaster {
 }
 
 impl TileRaster {
+    pub(super) fn discard(&mut self) {
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+        self.active = None;
+        self.queued = None;
+        self.focus = None;
+        self.artwork = None;
+        self.margin.clear();
+    }
+
     fn start(&mut self, request: RasterRequest) -> Option<(u64, Arc<AtomicU64>)> {
         if let Some((active_epoch, active)) = &self.active {
             if active == &request {
@@ -268,8 +277,24 @@ impl PictureJobs {
     }
 }
 
+pub(super) struct BrowserImage {
+    pub image: Arc<RenderImage>,
+    pub artwork: Rect,
+    pub crop: Rect,
+}
+
 pub(super) fn paint_canvas_tiles(
     tiles: Vec<(Arc<RenderImage>, Rect)>,
+    offset: [f64; 2],
+    zoom: f64,
+) -> impl IntoElement {
+    paint_canvas_layers(tiles, [None, None], None, offset, zoom)
+}
+
+pub(super) fn paint_canvas_layers(
+    tiles: Vec<(Arc<RenderImage>, Rect)>,
+    browser_images: [Option<BrowserImage>; 2],
+    foreground: Option<(Arc<RenderImage>, Rect)>,
     offset: [f64; 2],
     zoom: f64,
 ) -> impl IntoElement {
@@ -279,15 +304,39 @@ pub(super) fn paint_canvas_tiles(
             let scale = f64::from(window.scale_factor());
             let x = f64::from(bounds.origin.x) + offset[0];
             let y = f64::from(bounds.origin.y) + offset[1];
-            for (image, rect) in tiles {
+            let paint_tile = |window: &mut Window, image, rect: Rect| {
                 let Some((left, width)) = tile_axis(x, rect.x, rect.width, zoom, scale) else {
-                    continue;
+                    return;
                 };
                 let Some((top, height)) = tile_axis(y, rect.y, rect.height, zoom, scale) else {
-                    continue;
+                    return;
                 };
                 let target = Bounds::new(point(px(left), px(top)), size(px(width), px(height)));
                 let _ = window.paint_image(target, Corners::default(), image, 0, false);
+            };
+            for (image, rect) in tiles {
+                paint_tile(window, image, rect);
+            }
+            for browser in browser_images.into_iter().flatten() {
+                let rect = browser.crop;
+                let Some((left, width)) = browser_axis(x, rect.x, rect.width, zoom, scale) else {
+                    continue;
+                };
+                let Some((top, height)) = browser_axis(y, rect.y, rect.height, zoom, scale) else {
+                    continue;
+                };
+                let target = Bounds::new(point(px(left), px(top)), size(px(width), px(height)));
+                let clip = browser.artwork;
+                let clip = Bounds::new(
+                    point(px((x + clip.x * zoom) as f32), px((y + clip.y * zoom) as f32)),
+                    size(px((clip.width * zoom) as f32), px((clip.height * zoom) as f32)),
+                );
+                window.with_content_mask(Some(gpui::ContentMask { bounds: clip }), |window| {
+                    let _ = window.paint_image(target, Corners::default(), browser.image, 0, false);
+                });
+            }
+            if let Some((image, rect)) = foreground {
+                paint_tile(window, image, rect);
             }
         },
     )
@@ -295,6 +344,16 @@ pub(super) fn paint_canvas_tiles(
     .left_0()
     .top_0()
     .size_full()
+}
+
+fn browser_axis(origin: f64, start: f64, extent: f64, zoom: f64, scale: f64) -> Option<(f32, f32)> {
+    let edge = |v: f64| ((origin + v * zoom) * scale).round();
+    let first = edge(start);
+    let last = edge(start + extent);
+    // GPUI floors the origin and ceils the size after converting back to
+    // device pixels. Tiny interior offsets only protect those two roundings.
+    (last > first).then(|| (((first + 0.125) / scale) as f32,
+                             ((last - first - 0.001) / scale) as f32))
 }
 
 fn tile_axis(origin: f64, start: f64, extent: f64, zoom: f64, scale: f64) -> Option<(f32, f32)> {
@@ -436,7 +495,7 @@ impl AppView {
             Rect {
                 x: LEFT,
                 y: TOP,
-                width: (width - LEFT - self.right_inset()).max(1.),
+                width: (width - LEFT - self.right_inset(width)).max(1.),
                 height: (height - TOP - 24.).max(1.),
             },
             window,
@@ -537,9 +596,6 @@ impl AppView {
                 ));
             }
             if covered_by_web {
-                if let Some(tile) = self.tiles.get(&overview_key) {
-                    result.push((tile.image.clone(), r));
-                }
                 continue;
             }
             let mut found_all = true;
@@ -1393,7 +1449,7 @@ pub(super) fn raster_svg_region(svg: &str, region: Rect, scale: f64) -> Option<A
 #[cfg(test)]
 mod tests {
     use super::{
-        Arc, BTreeMap, PictureJobs, Rect, Surface, Uuid, raster_surface_tiles, tile_axis,
+        AppView, Arc, BTreeMap, PictureJobs, Rect, Surface, Uuid, raster_surface_tiles, tile_axis,
         tile_supersedes,
     };
 
@@ -1506,12 +1562,12 @@ mod tests {
             layer.style.fill = Some(if i % 2 == 0 { "#f43178" } else { "#374890" }.into());
             layer.style.opacity = 0.59;
             layer.style.radius = 6.125;
-            page.elements.push(layer);
+            page.sizes[0].elements.push(layer);
         }
         for rotated in [false, true] {
             let page = &mut project.pages[0];
             if rotated {
-                page.elements[0].rotation = 19.731;
+                page.sizes[0].elements[0].rotation = 19.731;
             }
             let (page, size) = (page.id, page.sizes[0].id);
             let svg = canvas_snapshot(&project, page, size).unwrap().svg;
@@ -1695,6 +1751,50 @@ mod tests {
     }
 
     #[test]
+    fn compact_geometry_redraw_replaces_only_the_requested_layout() {
+        use desegnos_core::{Appearance, CanvasTemplate, Command, ElementKind, ElementPatch, Project, empty_element};
+
+        let mut project = Project::untitled("Layouts".into(), Appearance::Light, CanvasTemplate::Website).unwrap();
+        let page = &mut project.pages[0];
+        let page_id = page.id;
+        for (index, size) in page.sizes.iter_mut().enumerate() {
+            size.elements.push(empty_element(ElementKind::Box, Rect {
+                x: 12., y: 31. + index as f64, width: 82., height: 43.,
+            }));
+        }
+        let selected = &page.sizes[1];
+        let size_id = selected.id;
+        let id = selected.elements[0].id;
+        let (mut surfaces, mut hits) = (vec![], vec![]);
+        let empty = BTreeMap::new();
+        AppView::build_page_surfaces(&project, &project.pages[0], &empty, 1, (&mut surfaces, &mut hits), |_| {});
+        let siblings = [surfaces[0].svg.clone(), surfaces[2].svg.clone()];
+        let edited = project.apply(project.revision, Command::UpdateElements {
+            page_id,
+            patches: vec![ElementPatch {
+                id, size_id: Some(size_id),
+                rect: Some(Rect { x: 149., ..project.pages[0].sizes[1].elements[0].rect }),
+                ..Default::default()
+            }],
+        }).unwrap();
+        let (surface_range, replacements, hit_range, updated_hits) =
+            AppView::rebuild_layouts(&edited, page_id, Some(size_id), &surfaces, &hits, 2).unwrap();
+        assert_eq!(surface_range, 1..2);
+        assert_eq!(hit_range, 1..2);
+        assert_eq!(updated_hits[0].element.id, id);
+        let (mut full_surfaces, mut full_hits) = (vec![], vec![]);
+        AppView::build_page_surfaces(
+            &edited, &edited.pages[0], &empty, 2, (&mut full_surfaces, &mut full_hits), |_| {},
+        );
+        surfaces.splice(surface_range, replacements);
+        hits.splice(hit_range, updated_hits);
+        assert!(Arc::ptr_eq(&surfaces[0].svg, &siblings[0]));
+        assert!(Arc::ptr_eq(&surfaces[2].svg, &siblings[1]));
+        assert_eq!(surfaces[1].svg, full_surfaces[1].svg);
+        assert_eq!(hits[1].rect, full_hits[1].rect);
+    }
+
+    #[test]
     fn rebuilding_a_page_matches_full_surfaces_and_hit_order() {
         use super::{AppView, page_run};
         use desegnos_core::{Appearance, CanvasTemplate, Command, ElementKind, ElementPatch, Project, empty_element};
@@ -1708,6 +1808,7 @@ mod tests {
         project.pages.push(second);
         let page_ids: Vec<_> = project.pages.iter().map(|p| p.id).collect();
         for page_id in &page_ids {
+            let size_id = project.page(*page_id).unwrap().base_size_id();
             project = project.apply(project.revision, Command::InsertElements {
                 page_id: *page_id,
                 parent_id: None,
@@ -1716,7 +1817,7 @@ mod tests {
                     x: 10., y: 20., width: 33., height: 42.,
                 })],
                 picture_data_uri: None,
-                size_id: None,
+                size_id: Some(size_id),
             }).unwrap();
         }
         let changed_page = page_ids[0];
@@ -1726,7 +1827,7 @@ mod tests {
             AppView::build_page_surfaces(&project, page, &empty, 1, (&mut before.0, &mut before.1), |_| {});
         }
         let original_other = before.0.iter().find(|s| s.page == page_ids[1]).unwrap().svg.clone();
-        let element = &project.pages[0].elements[0];
+        let element = &project.pages[0].sizes[0].elements[0];
         let edit = project.apply(project.revision, Command::UpdateElements {
             page_id: changed_page,
             patches: vec![ElementPatch {
@@ -1736,21 +1837,25 @@ mod tests {
             }],
         }).unwrap();
         assert!(!super::page_canvas_has_dependants(&project, &project.pages[0]));
-        let mut with_embed = project.clone();
-        let mut embed = empty_element(ElementKind::Embed, Rect {
-            x: 0., y: 0., width: 200., height: 100.,
-        });
-        embed.url = Some(project.pages[0].path.clone());
-        with_embed.pages[1].elements.push(embed);
-        assert!(super::page_canvas_has_dependants(&with_embed, &with_embed.pages[0]));
-        let embedded_before = desegnos_core::canvas_snapshot(
-            &with_embed, page_ids[1], with_embed.pages[1].base_size_id(),
-        ).unwrap();
-        with_embed.pages[0] = edit.pages[0].clone();
-        let embedded_after = desegnos_core::canvas_snapshot(
-            &with_embed, page_ids[1], with_embed.pages[1].base_size_id(),
-        ).unwrap();
-        assert_ne!(embedded_before.svg, embedded_after.svg);
+        // A linked page is a dependency only on the artwork at the embed width.
+        // Wide embeds pick Desktop, while narrow embeds keep using independent Phone artwork.
+        for (width, changes) in [(1440., true), (200., false)] {
+            let mut with_embed = project.clone();
+            let mut embed = empty_element(ElementKind::Embed, Rect {
+                x: 0., y: 0., width, height: 450.,
+            });
+            embed.url = Some(project.pages[0].path.clone());
+            with_embed.pages[1].sizes[0].elements.push(embed);
+            assert!(super::page_canvas_has_dependants(&with_embed, &with_embed.pages[0]));
+            let embedded_before = desegnos_core::canvas_snapshot(
+                &with_embed, page_ids[1], with_embed.pages[1].base_size_id(),
+            ).unwrap();
+            with_embed.pages[0] = edit.pages[0].clone();
+            let embedded_after = desegnos_core::canvas_snapshot(
+                &with_embed, page_ids[1], with_embed.pages[1].base_size_id(),
+            ).unwrap();
+            assert_eq!(embedded_before.svg != embedded_after.svg, changes, "embed width {width}");
+        }
         assert_eq!(edit.pages[1], project.pages[1]);
         let surface_range = page_run(&before.0, |s| s.page == changed_page).unwrap();
         let hit_range = page_run(&before.1, |h| h.page == changed_page).unwrap();

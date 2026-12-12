@@ -413,10 +413,14 @@ impl AppView {
             .collect()
     }
 
-    pub(super) fn artwork_outline(&self, target: Target) -> Option<[Pt; 4]> {
+    pub(super) fn transformed_selection_bounds(&self) -> Option<Rect> {
         let (frame, delta) = self.artwork_preview_frame()?;
-        (frame.target == target)
-            .then(|| corners(frame.rect).map(|p| delta.compose(frame.axes).point(p)))
+        let points = corners(frame.rect).map(|p| delta.compose(frame.axes).point(p));
+        let min_x = points.iter().map(|&(x, _)| x).fold(f64::INFINITY, f64::min);
+        let min_y = points.iter().map(|&(_, y)| y).fold(f64::INFINITY, f64::min);
+        let max_x = points.iter().map(|&(x, _)| x).fold(f64::NEG_INFINITY, f64::max);
+        let max_y = points.iter().map(|&(_, y)| y).fold(f64::NEG_INFINITY, f64::max);
+        Some(Rect { x: min_x, y: min_y, width: max_x - min_x, height: max_y - min_y })
     }
 
     pub(super) fn render_artwork_handles(&self, cx: &mut Context<Self>) -> Div {
@@ -464,8 +468,7 @@ impl AppView {
                 .artwork_drag_cursor()
                 .unwrap_or_else(|| frame.cursor(handle));
             chrome = chrome.child(
-                self.occlude_canvas(
-                    div()
+                div()
                         .id(("artwork-handle", i))
                         .absolute()
                         .left(px(x as f32 - 7.))
@@ -486,7 +489,6 @@ impl AppView {
                                 .border_1()
                                 .border_color(accent),
                         ),
-                ),
             );
         }
         chrome

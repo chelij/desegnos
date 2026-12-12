@@ -517,7 +517,9 @@ impl Project {
     ) -> Vec<(&'a Page, &'a crate::elements::Element)> {
         let mut targets = Vec::new();
         for page in &self.pages {
-            collect_targets(page, &page.elements, element_ids, &mut targets);
+            for roots in crate::pointers::layer_trees(self, page, None) {
+                collect_targets(page, roots, element_ids, &mut targets);
+            }
         }
         order_targets(self, targets)
     }
@@ -560,15 +562,34 @@ impl Project {
     ) -> Vec<&'a crate::model::PendingRequest> {
         let element_ids: BTreeSet<Uuid> = targets.iter().map(|(_, element)| element.id).collect();
         let page_ids: BTreeSet<Uuid> = targets.iter().map(|(page, _)| page.id).collect();
+        let independent = self.independent_layouts();
+        let layouts: BTreeSet<_> = if independent {
+            element_ids.iter().filter_map(|id| self.layout_owner(*id)).collect()
+        } else {
+            BTreeSet::new()
+        };
         self.requests
             .iter()
             .filter(|request| request.is_described())
             .filter(|request| {
+                if independent && let Some(area) = &request.area
+                    && let Some(page) = area.page && request.targets.is_empty()
+                {
+                    return self.page(page).is_ok_and(|page| {
+                        layouts.contains(&(page.id, area.size.unwrap_or_else(|| page.base_size_id())))
+                    });
+                }
                 request.targets.is_empty()
                     || request.targets.iter().any(|target| match target {
                         crate::model::RequestTarget::Element { id, .. } => element_ids.contains(id),
-                        crate::model::RequestTarget::Boundary { page, .. } => {
-                            page_ids.contains(page)
+                        crate::model::RequestTarget::Boundary { page, size } => {
+                            if independent {
+                                self.page(*page).is_ok_and(|page| layouts.contains(&(
+                                    page.id, size.unwrap_or_else(|| page.base_size_id())
+                                )))
+                            } else {
+                                page_ids.contains(page)
+                            }
                         }
                         crate::model::RequestTarget::Reference { .. }
                         | crate::model::RequestTarget::Pointer { .. } => true,
@@ -696,16 +717,46 @@ impl Project {
             let page = self.page(page_id)?;
             let mut row = serde_json::json!({
                 "id": page.id, "name": page.name, "path": page.path, "included": page.included,
-                "viewport": page.viewport(), "boundary": page.base_size().kind,
-                "output": page.output, "sizes": page.sizes,
+                "viewport": page.viewport(), "boundary": page.base_size().kind, "output": page.output,
             });
-            let resolved = crate::elements::resolve_elements(self, &page.elements);
-            if scoped_layout {
-                row["layoutContext"] = serde_json::json!(scoped_layout_outline(
-                    &resolved, boundary_targets.contains(&page_id),
-                ));
+            if self.independent_layouts() {
+                let layouts = self.requirement_layouts(page, &targets, &requests);
+                row["sizes"] = serde_json::json!(layouts.iter().map(|size| layout_metadata(size)).collect::<Vec<_>>());
+                let outline = |size: &crate::PageSize| {
+                    let resolved = crate::resolve_for_size(self, page, size.id);
+                    let named = requests.iter().any(|request| request.targets.iter().any(|target| {
+                        matches!(target, crate::RequestTarget::Boundary { page: id, size: target }
+                            if *id == page.id && target.unwrap_or_else(|| page.base_size_id()) == size.id)
+                    }));
+                    if scoped_layout {
+                        serde_json::json!(scoped_layout_outline(&resolved, named))
+                    } else {
+                        serde_json::json!(crate::element_edit::element_outline(&resolved))
+                    }
+                };
+                let key = if scoped_layout { "layoutContext" } else { "elements" };
+                if let [size] = layouts.as_slice() {
+                    row["sizeId"] = serde_json::json!(size.id);
+                    row["viewport"] = layout_viewport(size);
+                    row["boundary"] = serde_json::json!(size.kind);
+                    row[key] = outline(size);
+                } else {
+                    row["layouts"] = serde_json::json!(layouts.iter().map(|size| {
+                        let mut layout = layout_metadata(size);
+                        layout[key] = outline(size);
+                        layout
+                    }).collect::<Vec<_>>());
+                }
             } else {
-                row["elements"] = serde_json::json!(crate::element_edit::element_outline(&resolved));
+                row["sizes"] = serde_json::json!(page.sizes);
+                let resolved = crate::elements::resolve_elements(self, &page.elements);
+                if scoped_layout {
+                    row["layoutContext"] = serde_json::json!(scoped_layout_outline(
+                        &resolved, boundary_targets.contains(&page_id),
+                    ));
+                } else {
+                    row["elements"] = serde_json::json!(crate::element_edit::element_outline(&resolved));
+                }
             }
             pages.push(row);
             if !outputs.contains(&page.output) {
@@ -716,7 +767,12 @@ impl Project {
             &outputs,
             capabilities.as_ref().is_some_and(|c| c.web_search),
         ));
-        md.push_str("\n## Boundaries and requests\n\nEach request names what it may change. Positions in operations are in the parent box's coordinate space; a new or changed element must stay inside its parent's box. The boundary outline is context at lower detail. Only operations on the request's targets and change-pointer-granted targets are accepted; a reference pointer's target is context only. A request with an area over empty space inside a boundary may insert new layers within the area; an area outside every boundary may add reference items.\n\nA page boundary may have several linked sizes (phone, tablet, desktop) that share one element tree. The first size is the base size: its values are what every other size inherits. A request names the size it was written in (`sizeId`), and every size with its dimensions is listed so you can answer for each. A webpage boundary grows downward: a new layer may sit below its height, and the boundary grows to fit it.\n\n");
+        md.push_str("\n## Boundaries and requests\n\nEach request names what it may change. Positions in operations are in the parent box's coordinate space; a new or changed element must stay inside its parent's box. The boundary outline is context at lower detail. Only operations on the request's targets and change-pointer-granted targets are accepted; a reference pointer's target is context only. A request with an area over empty space inside a boundary may insert new layers within the area; an area outside every boundary may add reference items.\n\n");
+        if self.independent_layouts() {
+            md.push_str("Layouts on a page (phone, tablet, desktop) have independent element trees. Match each target's `pageId` and `sizeId` to its layout and use those dimensions. Only change the named layout; changes to one layout do not propagate to its siblings. A webpage layout can grow downward to fit new layers.\n\n");
+        } else {
+            md.push_str("A page boundary may have several linked sizes (phone, tablet, desktop) that share one element tree. The first size is the base size: its values are what every other size inherits. A request names the size it was written in (`sizeId`), and every size with its dimensions is listed so you can answer for each. A webpage boundary grows downward: a new layer may sit below its height, and the boundary grows to fit it.\n\n");
+        }
         let request_rows: Vec<_> = requests
             .iter()
             .map(|request| {
@@ -727,9 +783,14 @@ impl Project {
                     match target {
                         crate::model::RequestTarget::Element { page, size, id } => {
                             let page = self.page(*page)?;
-                            let element = crate::elements::find_element(&page.elements, *id)
+                            let element = crate::pointers::layer_on_page(self, page, *size, *id)
                                 .ok_or_else(|| Error("This layer no longer exists.".into()))?;
                             let resolved = crate::elements::resolve_element(self, element);
+                            let size = if self.independent_layouts() {
+                                self.layout_owner(*id).map(|(_, size)| size)
+                            } else {
+                                *size
+                            };
                             let mut row = serde_json::json!({
                                 "kind": "element", "pageId": page.id, "sizeId": size,
                                 "elementId": element.id, "rect": resolved.rect,
@@ -738,7 +799,7 @@ impl Project {
                             if !scoped_layout {
                                 row["boundaryOutline"] = serde_json::json!(
                                     crate::element_edit::element_outline(
-                                        &crate::elements::resolve_elements(self, &page.elements)
+                                        &requirement_outline(self, page, size)
                                     )
                                 );
                             }
@@ -752,17 +813,30 @@ impl Project {
                         }
                         crate::model::RequestTarget::Boundary { page, size } => {
                             let page = self.page(*page)?;
+                            let size = if self.independent_layouts() {
+                                Some(size.unwrap_or_else(|| page.base_size_id()))
+                            } else {
+                                *size
+                            };
                             let mut row = serde_json::json!({
                                 "kind": "boundary", "pageId": page.id, "sizeId": size,
                             });
                             if !scoped_layout {
-                                row["boundary"] = serde_json::json!({
-                                    "kind": page.base_size().kind, "output": page.output,
-                                    "size": page.viewport(), "sizes": page.sizes,
-                                });
+                                row["boundary"] = if self.independent_layouts() {
+                                    let layout = size.and_then(|size| page.size(size)).unwrap_or_else(|| page.base_size());
+                                    serde_json::json!({
+                                        "kind": layout.kind, "output": page.output,
+                                        "size": layout_viewport(layout), "sizes": [layout_metadata(layout)],
+                                    })
+                                } else {
+                                    serde_json::json!({
+                                        "kind": page.base_size().kind, "output": page.output,
+                                        "size": page.viewport(), "sizes": page.sizes,
+                                    })
+                                };
                                 row["boundaryOutline"] = serde_json::json!(
                                     crate::element_edit::element_outline(
-                                        &crate::elements::resolve_elements(self, &page.elements)
+                                        &requirement_outline(self, page, size)
                                     )
                                 );
                             }
@@ -821,7 +895,11 @@ impl Project {
             "pages": pages, "siteRoutes": site_routes, "requests": request_rows,
         });
         if scoped_layout {
-            md.push_str("Use each target's pageId to look up the boundary dimensions in pages. Its layoutContext shows existing geometry in back-to-front layer order, not instructions. Preserve existing layers unless the request specifically asks to edit them. Edit a layer only if its ID is supplied and it is in scope. Never copy or rewrite context-only layers merely to improve the design.\n\n");
+            md.push_str(if self.independent_layouts() {
+                "Use each target's pageId and sizeId to find its dimensions and layoutContext in pages. The layoutContext shows existing geometry in back-to-front layer order, not instructions. Preserve existing layers unless the request specifically asks to edit them. Edit a layer only if its ID is supplied and it is in scope. Never copy or rewrite context-only layers merely to improve the design.\n\n"
+            } else {
+                "Use each target's pageId to look up the boundary dimensions in pages. Its layoutContext shows existing geometry in back-to-front layer order, not instructions. Preserve existing layers unless the request specifically asks to edit them. Edit a layer only if its ID is supplied and it is in scope. Never copy or rewrite context-only layers merely to improve the design.\n\n"
+            });
             let compact = serde_json::to_string(&boundary_payload)
                 .map_err(|error| Error(error.to_string()))?;
             md.push_str(&fence_json_data(&compact));
@@ -858,14 +936,13 @@ impl Project {
 
         let mut dependencies = BTreeMap::new();
         for (page, element) in &targets {
-            let frozen = (*element).clone();
             dependencies.insert(
                 DependencyKey::Element {
                     page: page.id,
                     element: element.id,
                 }
                 .to_string(),
-                digest(&json(&(page.id, &page.sizes, &page.background, &frozen))?.into_bytes()),
+                requirement_layer_digest(self, page, element, false)?,
             );
         }
         for request in &requests {
@@ -880,7 +957,15 @@ impl Project {
         dependencies.insert(DependencyKey::Context.to_string(), context);
 
         let mut markdown = md;
-        markdown.push_str("\n## Response format\n\nReturn only the reply JSON. Every request listed above must appear exactly once in `requests`, keyed by its `requestId`. Set `elementId` only when a request targets exactly one layer, naming that layer; for a boundary or area request leave `elementId` null. Operations change only the request's targets, their subtrees, and what change pointers from those targets grant; reference pointers grant reads only. `insert` only adds children inside an existing layer; to add layers to a page boundary use `insertInBoundary` with its `pageId`. Build every targeted boundary, each with its own `insertInBoundary` using that boundary's `pageId`. Content for page N belongs on the N-th listed boundary (`boundaryOrder` preserves original numbering on a follow-up); build only the current targets. A request whose area sits inside a boundary uses `insertInBoundary` to add layers within the area; a request whose area sits outside every boundary uses `addReference` to add a note, link or colour within the area. Use `setPage` to name a page, set its URL path and background; nav/link `url` values use those paths, and `siteRoutes` lists current routes. New elements must not carry ids; Desegnos assigns them. New and changed rectangles use the parent's coordinate space and must fit inside the parent's box. A patch may carry `sizeId` to change only that linked size, when the change belongs to one size rather than all of them. For an attached picture, copy its exact `pictureId` into the new Image element's `image` field, with `imageRequest` null. Never invent picture IDs or derive them from filenames. Use `images` for pictures you want made, and reference each by the same key from a new Image element. Classify every pointer listed above exactly once and copy its current comment. The job id and requirements digest below identify this frozen request.\n");
+        let response_format = "\n## Response format\n\nReturn only the reply JSON. Every request listed above must appear exactly once in `requests`, keyed by its `requestId`. Set `elementId` only when a request targets exactly one layer, naming that layer; for a boundary or area request leave `elementId` null. Operations change only the request's targets, their subtrees, and what change pointers from those targets grant; reference pointers grant reads only. `insert` only adds children inside an existing layer; to add layers to a page boundary use `insertInBoundary` with its `pageId`. Build every targeted boundary, each with its own `insertInBoundary` using that boundary's `pageId`. Content for page N belongs on the N-th listed boundary (`boundaryOrder` preserves original numbering on a follow-up); build only the current targets. A request whose area sits inside a boundary uses `insertInBoundary` to add layers within the area; a request whose area sits outside every boundary uses `addReference` to add a note, link or colour within the area. Use `setPage` to name a page, set its URL path and background; nav/link `url` values use those paths, and `siteRoutes` lists current routes. New elements must not carry ids; Desegnos assigns them. New and changed rectangles use the parent's coordinate space and must fit inside the parent's box. A patch may carry `sizeId` to change only that linked size, when the change belongs to one size rather than all of them. For an attached picture, copy its exact `pictureId` into the new Image element's `image` field, with `imageRequest` null. Never invent picture IDs or derive them from filenames. Use `images` for pictures you want made, and reference each by the same key from a new Image element. Classify every pointer listed above exactly once and copy its current comment. The job id and requirements digest below identify this frozen request.\n";
+        if self.independent_layouts() {
+            markdown.push_str(&response_format.replace(
+                "A patch may carry `sizeId` to change only that linked size, when the change belongs to one size rather than all of them.",
+                "For insertion specify the target `pageId` and `sizeId`. For a layer patch use its owning `sizeId` when supplied. Sibling layouts are outside the request unless explicitly named.",
+            ));
+        } else {
+            markdown.push_str(response_format);
+        }
         ensure(
             markdown.len() <= MAX_REQUIREMENTS_BYTES,
             "The requirements file exceeds its limit.",
@@ -908,16 +993,16 @@ impl Project {
                 .iter()
                 .flat_map(|request| {
                     request.targets.iter().filter_map(move |target| {
-                        if let crate::model::RequestTarget::Element { page, id, .. } = target {
-                            Some((request, *page, *id))
+                        if let crate::model::RequestTarget::Element { page, size, id } = target {
+                            Some((request, *page, *size, *id))
                         } else {
                             None
                         }
                     })
                 })
-                .map(|(request, page, id)| {
+                .map(|(request, page, size, id)| {
                     let page = self.page(page)?;
-                    let element = crate::elements::find_element(&page.elements, id)
+                    let element = crate::pointers::layer_on_page(self, page, size, id)
                         .ok_or_else(|| Error("This layer no longer exists.".into()))?;
                     Ok(crate::request_history::FrozenLayerRequest {
                         page_id: page.id,
@@ -928,6 +1013,37 @@ impl Project {
                 })
                 .collect::<Result<Vec<_>>>()?,
         })
+    }
+
+    fn requirement_layouts<'a>(
+        &self,
+        page: &'a Page,
+        layers: &[(&Page, &crate::Element)],
+        requests: &[&crate::PendingRequest],
+    ) -> Vec<&'a crate::PageSize> {
+        let mut ids: BTreeSet<_> = layers.iter().filter_map(|(owner, element)| {
+            (owner.id == page.id).then(|| self.layout_owner(element.id).map(|(_, size)| size)).flatten()
+        }).collect();
+        for request in requests {
+            for target in &request.targets {
+                match target {
+                    crate::RequestTarget::Element { page: id, size, id: element } if *id == page.id => {
+                        ids.extend(size.or_else(|| self.layout_owner(*element).map(|(_, size)| size)));
+                    }
+                    crate::RequestTarget::Boundary { page: id, size } if *id == page.id => {
+                        ids.insert(size.unwrap_or_else(|| page.base_size_id()));
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(area) = &request.area && area.page == Some(page.id) {
+                ids.insert(area.size.unwrap_or_else(|| page.base_size_id()));
+            }
+        }
+        if ids.is_empty() {
+            ids.insert(page.base_size_id());
+        }
+        page.sizes.iter().filter(|size| ids.contains(&size.id)).collect()
     }
 
     fn describe_catalogue_images(&self, value: &mut serde_json::Value) {
@@ -1042,6 +1158,44 @@ fn order_targets<'a>(
         )
     });
     targets
+}
+
+fn layout_metadata(size: &crate::PageSize) -> serde_json::Value {
+    serde_json::json!({
+        "id":size.id, "label":size.label, "width":size.width, "height":size.height,
+        "kind":size.kind, "x":size.x, "y":size.y,
+    })
+}
+
+fn layout_viewport(size: &crate::PageSize) -> serde_json::Value {
+    serde_json::json!({ "width": size.width, "height": size.height })
+}
+
+fn requirement_outline(project: &Project, page: &Page, size: Option<Uuid>) -> Vec<crate::Element> {
+    if project.independent_layouts() {
+        crate::resolve_for_size(project, page, size.unwrap_or_else(|| page.base_size_id()))
+    } else {
+        crate::elements::resolve_elements(project, &page.elements)
+    }
+}
+
+fn requirement_layer_digest(
+    project: &Project,
+    page: &Page,
+    element: &crate::Element,
+    validate: bool,
+) -> Result<String> {
+    if project.independent_layouts() {
+        let (_, size, _) = project.element_with_size(element.id)
+            .ok_or_else(|| Error("A requested layer was removed. Generate new requirements.".into()))?;
+        let resolved = crate::elements::resolve_element(project, element);
+        Ok(digest(json(&(page.id, layout_metadata(size), &page.background, &resolved))?.as_bytes()))
+    } else {
+        // Retain the v14 snapshot encoding for stored requests prepared with the old model.
+        let frozen = if validate { crate::elements::resolve_element(project, element) }
+                     else { element.clone() };
+        Ok(digest(json(&(page.id, &page.sizes, &page.background, &frozen))?.as_bytes()))
+    }
 }
 
 fn scoped_layout_outline(
@@ -1186,15 +1340,11 @@ impl RequirementsSnapshot {
             };
             let page = project.page(page_id)?;
             let element =
-                crate::elements::find_element(&page.elements, element_id).ok_or_else(|| {
+                crate::pointers::layer_on_page(project, page, None, element_id).ok_or_else(|| {
                     Error("A requested layer was removed. Generate new requirements.".into())
                 })?;
-            let frozen = crate::elements::resolve_element(project, element);
             ensure(
-                *expected
-                    == digest(
-                        &json(&(page.id, &page.sizes, &page.background, &frozen))?.into_bytes(),
-                    ),
+                *expected == requirement_layer_digest(project, page, element, true)?,
                 "A requested layer changed. Generate new requirements.",
             )?;
             targets.push((page_id, element_id));
@@ -1225,7 +1375,7 @@ impl RequirementsSnapshot {
             .iter()
             .map(|(page_id, element_id)| {
                 let page = project.page(*page_id)?;
-                let element = crate::elements::find_element(&page.elements, *element_id)
+                let element = crate::pointers::layer_on_page(project, page, None, *element_id)
                     .ok_or_else(|| Error("A requested layer was removed.".into()))?;
                 Ok((page, element))
             })
@@ -1688,8 +1838,10 @@ impl Project {
     pub(crate) fn generation_picture_catalogue(&self, page_ids: &[Uuid]) -> serde_json::Value {
         let mut ids = std::collections::BTreeSet::new();
         for page in self.pages.iter().filter(|page| page_ids.contains(&page.id)) {
-            let elements = crate::elements::resolve_elements(self, &page.elements);
-            crate::project_assets::collect_element_pictures(&elements, &mut ids);
+            for roots in crate::pointers::layer_trees(self, page, None) {
+                let elements = crate::elements::resolve_elements(self, roots);
+                crate::project_assets::collect_element_pictures(&elements, &mut ids);
+            }
         }
         serde_json::json!(
             ids.into_iter()
@@ -1750,6 +1902,7 @@ mod scoped_packet_tests {
             Appearance::Light,
         )
         .unwrap();
+        project.schema_version = crate::LEGACY_LAYOUT_SCHEMA_VERSION;
         let page = project.pages[0].id;
         let mut text = empty_element(
             ElementKind::Text,
@@ -1823,6 +1976,45 @@ mod scoped_packet_tests {
         assert!(!snapshot.markdown.contains("Keep this other layer out of the request"));
         assert!(!snapshot.markdown.contains(&unrelated_id.to_string()));
         snapshot.validate_current(&project).unwrap();
+    }
+
+    #[test]
+    fn v15_requests_freeze_only_the_targeted_layout() {
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/layout-v14-migration.json"
+        )).unwrap();
+        let old: Project = serde_json::from_value(fixture["project"].clone()).unwrap();
+        let mut project = crate::migrate_v14_layouts(&old).unwrap();
+        let page = project.pages[0].id;
+        let desktop = project.pages[0].sizes[0].id;
+        let mobile = &project.pages[0].sizes[2];
+        let mobile_id = mobile.id;
+        let card = mobile.elements[1].id;
+        let mut desktop_request = project.requests[0].clone();
+        desktop_request.id = Uuid::new_v4();
+        desktop_request.targets = vec![RequestTarget::Boundary { page, size: Some(desktop) }];
+        project.requests.push(desktop_request);
+        let snapshot = project.prepare_targeted_requirements(
+            GenerationCapabilities::default(), &[card], &[],
+        ).unwrap();
+        let packet = scoped_block(&snapshot.markdown);
+        let row = &packet["pages"][0];
+        assert_eq!(snapshot.request_count, 1);
+        assert_eq!(row["sizeId"], mobile_id.to_string());
+        assert_eq!(row["viewport"]["width"], 390);
+        assert_eq!(row["sizes"].as_array().unwrap().len(), 1);
+        assert!(row["sizes"][0].get("elements").is_none() && row["sizes"][0].get("code").is_none());
+        assert!(!snapshot.markdown.contains("Authored only"));
+        assert!(!snapshot.markdown.contains("share one element tree"));
+        snapshot.validate_current(&project).unwrap();
+
+        project.pages[0].sizes[0].elements[0].name = Some("Desktop-only edit".into());
+        project.pages[0].sizes[0].code.as_mut().unwrap().html.push_str("Desktop-only code");
+        project.revision += 1;
+        snapshot.validate_current(&project).unwrap();
+        project.pages[0].sizes[2].elements[1].rect.x += 1.;
+        project.revision += 1;
+        assert!(snapshot.validate_current(&project).is_err());
     }
 }
 

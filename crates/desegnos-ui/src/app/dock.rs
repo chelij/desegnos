@@ -1,5 +1,7 @@
 use super::*;
 
+pub(super) const COLLAPSED_DOCK_WIDTH: f64 = 46.;
+
 #[derive(Clone)]
 pub(super) struct Split {
     above: String,
@@ -15,6 +17,8 @@ pub(super) struct Split {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct Layout {
     pub dock_width: f64,
+    #[serde(default = "default_code_width")]
+    pub code_width: f64,
     pub properties_height: f64,
     pub properties_collapsed: bool,
     pub layers_collapsed: bool,
@@ -25,10 +29,13 @@ pub(super) struct Layout {
     #[serde(skip)]
     pub split: Option<Split>,
 }
+fn default_code_width() -> f64 { code_drawer::DEFAULT_WIDTH }
+
 impl Default for Layout {
     fn default() -> Self {
         Self {
             dock_width: RIGHT,
+            code_width: default_code_width(),
             properties_height: 504.,
             properties_collapsed: false,
             layers_collapsed: false,
@@ -71,6 +78,7 @@ impl Layout {
 #[derive(Clone, Copy)]
 pub(super) enum Resize {
     Width,
+    Code { offset: f64 },
     Panel,
 }
 impl AppView {
@@ -96,6 +104,9 @@ impl AppView {
                 self.dock_layout.dock_width =
                     (f64::from(window.viewport_size().width - event.position.x)).clamp(200., 600.)
             }
+            Resize::Code { offset } => self.resize_code_pane(
+                f64::from(window.viewport_size().width), f64::from(event.position.x), offset,
+            ),
             Resize::Panel => {
                 let Some(split) = self.dock_layout.split.clone() else {
                     return false;
@@ -127,23 +138,10 @@ impl AppView {
             self.save_dock(cx);
         }
     }
-    fn dock_panels(&self) -> Vec<(&'static str, &'static str, bool)> {
-        let mut panels = vec![];
-        if self.panel == Some("history") {
-            panels.push(("history", "History", true));
-        }
-        if self.panel == Some("export") {
-            panels.push(("export", "Export", true));
-        }
-        panels.push(("properties", "Properties", false));
-        panels.push(("layers", "Layers", false));
-        panels
-    }
     fn dock_header(
         &self,
         key: &'static str,
         name: &'static str,
-        closable: bool,
         cx: &Context<Self>,
     ) -> Div {
         let t = crate::theme::tokens(cx);
@@ -195,24 +193,7 @@ impl AppView {
                 s.dock_layout.set_open(key, !open);
                 s.save_dock(cx);
             }));
-        let mut actions = div().flex().items_center().gap(px(crate::theme::SPACE_1)).child(collapse);
-        if closable {
-            actions = actions.child(
-                crate::ui::dock_icon_button(
-                    SharedString::from(format!("dock-close-{key}")),
-                    "close",
-                    cx,
-                )
-                .tooltip(crate::ui::tip(format!("Close {name}")))
-                .on_click(cx.listener(move |s, _, _, cx| {
-                    if s.panel == Some(key) {
-                        s.panel = None;
-                    }
-                    cx.notify();
-                })),
-            );
-        }
-        header.child(actions)
+        header.child(collapse)
     }
     pub(super) fn render_dock(
         &mut self,
@@ -240,41 +221,15 @@ impl AppView {
                 self.dock_layout.properties_collapsed = false;
             }
         }
-        if matches!(self.panel, Some("history" | "export"))
-            && self.dock_layout.properties_collapsed
-            && self.dock_layout.layers_collapsed
-        {
-            self.dock_layout.layers_collapsed = false;
-        }
-        let panels = self.dock_panels();
-        let open = panels
-            .iter()
-            .filter(|(key, _, _)| self.dock_layout.open(key))
-            .map(|(key, _, _)| *key)
-            .collect::<Vec<_>>();
-        let export_height = 300f32;
-        let export_open = open.contains(&"export");
-        let weighted = open
-            .iter()
-            .filter(|key| **key != "export")
-            .collect::<Vec<_>>();
-        let total = weighted
-            .iter()
-            .map(|key| self.dock_layout.weight(key))
-            .sum::<f32>()
-            .max(0.1);
+        let panels = [("properties", "Properties"), ("layers", "Layers")];
+        let open = panels.iter().filter_map(|&(key, _)| self.dock_layout.open(key).then_some(key)).collect::<Vec<_>>();
+        let total = open.iter().map(|key| self.dock_layout.weight(key)).sum::<f32>().max(0.1);
         let space = (available
             - crate::theme::CONTROL_LG * (panels.len() - open.len()) as f32
             - 7. * open.len().saturating_sub(1) as f32)
             .max(160.);
-        let shared = (space - if export_open { export_height } else { 0. }).max(160.);
-        let mut heights = weighted
-            .iter()
-            .map(|key| (**key, (self.dock_layout.weight(key) / total * shared).max(160.)))
+        let heights = open.iter().map(|&key| (key, (self.dock_layout.weight(key) / total * space).max(160.)))
             .collect::<BTreeMap<_, _>>();
-        if export_open {
-            heights.insert("export", export_height);
-        }
         if let Some(height) = heights.get("properties") {
             self.dock_layout.properties_height =
                 (f64::from(*height) - f64::from(crate::theme::CONTROL_LG)).clamp(100., 800.);
@@ -288,9 +243,9 @@ impl AppView {
             .top(px(TOP as f32))
             .bottom(px(24.))
             .w(px(if narrow {
-                46.
+                COLLAPSED_DOCK_WIDTH as f32
             } else {
-                self.dock_width() as f32
+                self.dock_width(f64::from(window.viewport_size().width)) as f32
             }))
             .overflow_hidden()
             .when(narrow, |d| {
@@ -304,10 +259,8 @@ impl AppView {
             .flex()
             .flex_col();
         if narrow {
-            for (key, name, _) in panels {
+            for (key, name) in panels {
                 let icon_name = match key {
-                    "history" => "history",
-                    "export" => "external",
                     "layers" => "layers",
                     _ => "properties",
                 };
@@ -343,13 +296,13 @@ impl AppView {
             .flex()
             .flex_col();
         let mut previous: Option<(&'static str, f32)> = None;
-        for (key, name, closable) in panels {
+        for (key, name) in panels {
             if !self.dock_layout.open(key) {
                 let mut collapsed = div()
                     .flex_shrink_0()
                     .flex()
                     .flex_col()
-                    .child(self.dock_header(key, name, closable, cx));
+                    .child(self.dock_header(key, name, cx));
                 if key != "layers" {
                     collapsed = collapsed.border_b_1().border_color(t.border_soft);
                 }
@@ -375,7 +328,7 @@ impl AppView {
                 .flex()
                 .flex_col()
                 .overflow_hidden()
-                .child(self.dock_header(key, name, closable, cx));
+                .child(self.dock_header(key, name, cx));
             if key != "layers" {
                 section = section.border_b_1().border_color(t.border_soft);
             }
@@ -390,30 +343,6 @@ impl AppView {
                 }
                 "layers" => {
                     section = section.child(self.render_layers(window, cx));
-                }
-                "history" => {
-                    let body = div()
-                        .id("history-body")
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .p(px(crate::theme::SPACE_5))
-                        .flex()
-                        .flex_col()
-                        .gap(px(crate::theme::SPACE_4));
-                    section = section.child(self.history_panel(body, window, cx));
-                }
-                "export" => {
-                    let body = div()
-                        .id("export-body")
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .p(px(crate::theme::SPACE_5))
-                        .flex()
-                        .flex_col()
-                        .gap(px(crate::theme::SPACE_2));
-                    section = section.child(self.export_panel(body, window, cx));
                 }
                 _ => {}
             }

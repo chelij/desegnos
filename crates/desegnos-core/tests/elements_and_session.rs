@@ -16,7 +16,7 @@ fn rect(x: f64, y: f64, width: f64, height: f64) -> Rect {
 }
 
 fn project() -> Project {
-    Project::new(
+    let mut project = Project::new(
         "Test".into(),
         Viewport {
             width: 800,
@@ -24,7 +24,9 @@ fn project() -> Project {
         },
         Appearance::Light,
     )
-    .unwrap()
+    .unwrap();
+    project.schema_version = 14;
+    project
 }
 
 fn apply(project: &Project, command: Command) -> desegnos_core::Result<Project> {
@@ -484,6 +486,8 @@ fn project_with_phone() -> (Project, Uuid, Uuid, Uuid) {
         Command::AddPageSize {
             page_id: page,
             size: PageSize {
+                elements: Default::default(),
+                code: None,
                 id: phone,
                 label: "Phone".into(),
                 width: 390,
@@ -519,6 +523,8 @@ fn add_page(project: &mut Project, path: &str, sizes: Vec<PageSize>) -> Uuid {
 
 fn page_size(id: Uuid, label: &str, width: u32, height: u32, x: f64) -> PageSize {
     PageSize {
+        elements: Default::default(),
+        code: None,
         id,
         label: label.into(),
         width,
