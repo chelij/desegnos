@@ -555,6 +555,100 @@ fn merge_code(
     Ok(())
 }
 
+/// Resolve a staged request against the live workspace after the provider
+/// finishes. A structural proposal cannot be safely merged layer-by-layer:
+/// any concurrent write in that layout asks the user to review instead.
+pub(crate) fn merge_for_target(
+    original: &Project,
+    current: &Project,
+    proposed: &Project,
+    target: &super::target::EditTarget,
+) -> desegnos_core::Result<(Project, Vec<Conflict>)> {
+    let (page_id, size_id) = target.write;
+    let forbidden = || desegnos_core::Error("A draft attempted to change a layout outside the request.".into());
+    if original.pages.len() != proposed.pages.len() {
+        return Err(forbidden());
+    }
+    for before_page in &original.pages {
+        let after_page = proposed.page(before_page.id)?;
+        for before in &before_page.sizes {
+            if (before_page.id, before.id) != target.write && after_page.size(before.id) != Some(before) {
+                return Err(forbidden());
+            }
+        }
+        for added in after_page.sizes.iter().filter(|size| before_page.size(size.id).is_none()) {
+            if (after_page.id, added.id) != target.write
+                || target.adaptation.as_ref().and_then(|plan| plan.new_layout.as_ref())
+                    .is_none_or(|planned| planned.id != added.id)
+            {
+                return Err(forbidden());
+            }
+        }
+    }
+    let original_layout = original.page(page_id)?.size(size_id);
+    let proposed_layout = proposed.page(page_id)?.size(size_id)
+        .ok_or_else(|| desegnos_core::Error("The request's target layout was removed.".into()))?;
+    let live_layout = current.page(page_id).ok().and_then(|page| page.size(size_id));
+    let mut conflicts = Vec::new();
+    let target_label = &proposed_layout.label;
+    if let Some(adaptation) = &target.adaptation {
+        let (source_page, source_size) = adaptation.source;
+        if current.page(source_page).ok().and_then(|page| page.size(source_size))
+            != original.page(source_page)?.size(source_size)
+        {
+            conflict(&mut conflicts, target_label, "The source layout changed; retry to use the latest version", None, None);
+            return Ok((current.clone(), conflicts));
+        }
+    }
+    if current == original {
+        return Ok((proposed.clone(), conflicts));
+    }
+    let topology = |layout: &desegnos_core::PageSize| {
+        fn collect(elements: &[Element], out: &mut Vec<(Uuid, usize)>) {
+            for element in elements {
+                out.push((element.id, element.children.len()));
+                collect(&element.children, out);
+            }
+        }
+        let mut shape = Vec::new();
+        collect(&layout.elements, &mut shape);
+        shape
+    };
+    let shared_changes = original.linked != proposed.linked;
+    let structural = target.adaptation.is_some()
+        || original_layout.is_none_or(|base| topology(base) != topology(proposed_layout))
+        || shared_changes;
+    if !structural {
+        return merge(original, current, proposed);
+    }
+    if original_layout != live_layout || current.page(page_id).is_err()
+        || shared_changes && current.linked != original.linked
+    {
+        conflict(&mut conflicts, target_label, "The destination layout changed; retry to avoid overwriting your edits", None, None);
+        return Ok((current.clone(), conflicts));
+    }
+    let mut next = current.clone();
+    if shared_changes {
+        next.linked.clone_from(&proposed.linked);
+    }
+    for (id, picture) in &proposed.pictures {
+        if !original.pictures.contains_key(id) {
+            next.pictures.entry(*id).or_insert_with(|| picture.clone());
+        }
+    }
+    let command = if original_layout.is_some() {
+        Command::ReplaceLayoutArtwork {
+            page_id, size_id, elements: proposed_layout.elements.clone(), code: proposed_layout.code.clone(),
+        }
+    } else if target.adaptation.as_ref().is_some_and(|adaptation| adaptation.new_layout.is_some()) {
+        Command::AddPageSize { page_id, size: proposed_layout.clone(), moves: vec![], reference: vec![] }
+    } else {
+        return Err(desegnos_core::Error("The draft attempted to create an unrequested layout.".into()));
+    };
+    super::apply_draft_command(&mut next, command).map_err(desegnos_core::Error)?;
+    Ok((next, conflicts))
+}
+
 pub(crate) fn merge(
     original: &Project,
     current: &Project,

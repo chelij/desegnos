@@ -336,63 +336,6 @@ fn parse_declarations(body: &str) -> Vec<(String, String)> {
     out
 }
 
-pub fn check_layer_css(before: &str, after: &str, ids: &[Uuid]) -> Result<()> {
-    fn visit(before: &str, after: &str, selectors: &[String], depth: usize) -> Result<()> {
-        crate::validation::ensure(depth < 16, "Keep layer CSS to fewer nested rules.")?;
-        let mut old: BTreeMap<String, Vec<&str>> = BTreeMap::new();
-        for rule in scan_blocks(before) {
-            old.entry(normalized_header(before, &rule))
-                .or_default()
-                .push(&before[rule.body_start..rule.body_end]);
-        }
-        for rule in scan_blocks(after) {
-            let header = normalized_header(after, &rule);
-            let body = &after[rule.body_start..rule.body_end];
-            let prior = old.entry(header.clone()).or_default();
-            if let Some(existing) = prior.iter().position(|text| *text == body) {
-                prior.remove(existing);
-                continue;
-            }
-            if header.starts_with("@media") || header.starts_with("@supports") {
-                visit(prior.pop().unwrap_or_default(), body, selectors, depth + 1)?;
-                continue;
-            }
-            if header.starts_with("@keyframes ") || header.starts_with("@-webkit-keyframes ") {
-                continue;
-            }
-            for selector in header.split(',').map(str::trim) {
-                let suffix = selectors.iter().find_map(|prefix| selector.strip_prefix(prefix));
-                crate::validation::ensure(
-                    suffix.is_some_and(|suffix| matches!(suffix, "" | ":hover" | ":focus" |
-                        ":focus-visible" | ":active" | "::before" | "::after" |
-                        ":hover::before" | ":hover::after")),
-                    "Apply CSS to the selected layer using its data-d selector. Do not style the page or another layer.",
-                )?;
-                if suffix == Some("") {
-                    crate::validation::ensure(
-                        !parse_declarations(body).iter().any(|(property, _)| {
-                            property.eq_ignore_ascii_case("background")
-                                || property.eq_ignore_ascii_case("background-color")
-                        }),
-                        "Leave the existing layer fill alone. If the user asks to change the fill, use patch_css with selectorId and declarations, or update_layer on a native canvas.",
-                    )?;
-                }
-            }
-        }
-        Ok(())
-    }
-    if ids.is_empty() {
-        return Ok(());
-    }
-    let selectors = ids.iter().flat_map(|id| [
-        format!(r#"[data-d="{id}"]"#),
-        format!("[data-d='{id}']"),
-        format!(r#"[data-desegnos-id="{id}"]"#),
-        format!(".d-{}", id.simple()),
-    ]).collect::<Vec<_>>();
-    visit(before, after, &selectors, 0)
-}
-
 fn apply_declaration_patch(
     existing: Vec<(String, String)>,
     patch: &BTreeMap<String, Option<String>>,

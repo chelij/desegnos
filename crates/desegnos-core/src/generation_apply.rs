@@ -349,7 +349,7 @@ pub(crate) fn apply_operations_with_sources(
                     if !scope.allowed.contains(&patch.element_id) {
                         return Err(out_of_scope(Some(patch.element_id), "The generation result changed a layer outside its request."));
                     }
-                    let (_, layout, current) = project
+                    let (page, layout, current) = project
                         .element_with_size(patch.element_id)
                         .ok_or_else(|| Error("This layer no longer exists.".into()))?;
                     ensure(
@@ -371,10 +371,10 @@ pub(crate) fn apply_operations_with_sources(
                             ),
                         ));
                     }
-                    let element = project
-                        .editable_element_mut(patch.element_id)
-                        .ok_or_else(|| Error("This layer no longer exists.".into()))?;
-                    patch.clone().patch().apply(element)?;
+                    let (page_id, layout_id) = (page.id, layout.id);
+                    let mut edit = patch.clone().patch();
+                    edit.size_id = Some(layout_id);
+                    project.update_elements(page_id, vec![edit])?;
                     touched.insert(patch.element_id);
                 }
             }
@@ -496,13 +496,14 @@ pub(crate) fn apply_operations_with_sources(
                     ));
                 }
                 crate::elements::collect_ids(std::slice::from_ref(&built), &mut touched);
-                let page = project.page_mut(*page_id)?;
-                let elements = &mut page.size_mut(layout_id).expect("the layout exists").elements;
-                if *behind == Some(true) {
-                    elements.insert(0, built);
-                } else {
-                    elements.push(built);
-                }
+                project.insert_elements(
+                    *page_id,
+                    None,
+                    if *behind == Some(true) { 0 } else { usize::MAX },
+                    vec![built],
+                    None,
+                    Some(layout_id),
+                )?;
             }
             ElementOperation::AddReference { item } => {
                 let area = scope

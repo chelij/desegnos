@@ -72,6 +72,19 @@ pub enum Command {
         page_id: Uuid,
         appearance: Option<crate::Appearance>,
     },
+    ConvertLayoutLayer {
+        page_id: Uuid,
+        size_id: Uuid,
+        id: Uuid,
+        kind: crate::ElementKind,
+        image: Option<Uuid>,
+    },
+    ReplaceLayoutArtwork {
+        page_id: Uuid,
+        size_id: Uuid,
+        elements: crate::RootElements,
+        code: Option<crate::PageCode>,
+    },
     SetLayoutCode {
         page_id: Uuid,
         size_id: Uuid,
@@ -590,6 +603,8 @@ impl Command {
             Self::SetGridSettings { .. } => "Changed the grid",
             Self::SetGenerationMode { .. } => "Changed the AI style",
             Self::UpdatePage { .. } => "Changed a boundary",
+            Self::ConvertLayoutLayer { .. } => "Converted layer",
+            Self::ReplaceLayoutArtwork { .. } => "Edited layout artwork",
             Self::SetLayoutCode { .. } => "Edited page code",
             Self::PatchLayoutCss { .. } => "Styled element",
             Self::InsertLayoutCodeElement { .. } => "Added element",
@@ -703,6 +718,31 @@ impl Project {
                 )?;
                 p.background = normalized_swatch(&background);
                 p.included = included;
+            }
+            Command::ConvertLayoutLayer { page_id, size_id, id, kind, image } => {
+                next.edit_layout_id(page_id, Some(size_id), [id])?;
+                let layer = next.element_mut(id).ok_or_else(|| missing("layer"))?;
+                ensure(
+                    !layer.locked && layer.link.is_none() && layer.children.is_empty()
+                        && layer.layout.is_free() && layer.url.is_none(),
+                    "This layer cannot be converted directly.",
+                )?;
+                let allowed = match &kind {
+                    crate::ElementKind::Button => image.is_none()
+                        && matches!(layer.kind, crate::ElementKind::Box | crate::ElementKind::Text | crate::ElementKind::Button),
+                    crate::ElementKind::Image => image.is_some()
+                        && matches!(layer.kind, crate::ElementKind::Box | crate::ElementKind::Image),
+                    _ => false,
+                };
+                ensure(allowed, "This layer cannot be converted to that kind.")?;
+                layer.kind = kind;
+                layer.image = image;
+            }
+            Command::ReplaceLayoutArtwork { page_id, size_id, elements, code } => {
+                let target = next.page_mut(page_id)?.size_mut(size_id).ok_or_else(|| missing("size"))?;
+                target.elements = elements;
+                target.code = code;
+                next.prune_requests();
             }
             Command::SetLayoutCode {
                 page_id,

@@ -55,10 +55,6 @@ if (!process.argv.includes('--isolated')) {
     if (fail) return res.writeHead(400).end(JSON.stringify({error:{message:'Fixture rejected this request'}}));
     if (select?.length) {
       const step = select.shift();
-      if (step.error) {
-        const last = requests.at(-1).filter(message => message.role === 'tool').at(-1);
-        select.responses.push(JSON.parse(last?.content ?? '{}').error ?? '');
-      }
       if (step.check) step.check(body);
       if (step.name) {
         const tool_calls = [{id:randomUUID(), type:'function', function:{
@@ -217,26 +213,128 @@ if (!process.argv.includes('--isolated')) {
     console.log('The original generation job is visible with its prompt and target.');
     await writeFile(join(evidence, 'fixture.json'), JSON.stringify({path,otherPath,projectId:a.id,otherId:b.id}));
     console.log('Success and provider failure saved; project isolation and reopened multiline follow-up passed.');
-    const names = ['Background','Foreground heading'];
-    const ids = [randomUUID(),randomUUID()];
+    const names = ['Background','Foreground heading','Continue'];
+    const ids = names.map(() => randomUUID());
+    const [id,other,buttonId] = ids;
+    const mobileId = a.pages[0].sizes.find(size => size.width === 390).id;
+    const mobileSentinel = randomUUID();
+    const mobileLayout = project => project.pages.find(page=>page.id===pageId).sizes.find(size=>size.id===mobileId);
     const fill = '#0b0908';
-    const project = (await native.call('get_workspace')).project;
-    const rects = [{x:18,y:32,width:1200,height:740},{x:80,y:40,width:220,height:55}];
-    const command = {type:'insert_elements',page_id:pageId,size_id:sizeId,parent_id:null,index:0,
-      elements:ids.map((id,i)=>({
-        id, kind:i===0?'box':'text', name:names[i], rect:rects[i], rotation:0,
-        visible:true, locked:false, text:i===0?'':names[i], image:null, url:null,
-        layout:{kind:'free'}, children:[], meta:{requests:[],context:[]},
-        style:{fill:i===0?fill:null,stroke:{color:null,width:0},radius:0,opacity:1,
-          shadow:{x:0,y:0,blur:0,color:null},textStyle:{fontFamily:'system-ui',
-            size:18,weight:400,italic:false,lineHeight:1.4,letterSpacing:0,color:'#ffffff',align:'left'}},
-      }))};
-    const seeded = (await native.call('edit_project',{revision:project.revision,command})).project;
-    const design = editedLayout(seeded);
-    const [id,other] = ids;
+    const rects = [
+      {x:18,y:32,width:1200,height:740}, {x:80,y:40,width:220,height:55},
+      {x:80,y:120,width:180,height:44},
+    ];
+    const layer = (id,kind,name,rect,color) => ({
+      id,kind,name,rect,rotation:0,visible:true,locked:false,
+      text:kind==='box'?'':name,image:null,url:null,
+      layout:{kind:'free'},children:[],meta:{requests:[],context:[]},
+      style:{fill:color,stroke:{color:null,width:0},radius:0,opacity:1,
+        shadow:{x:0,y:0,blur:0,color:null},textStyle:{fontFamily:'system-ui',
+          size:18,weight:400,italic:false,lineHeight:1.4,letterSpacing:0,color:'#ffffff',align:'left'}},
+    });
+    const seed = async (size,elements) => {
+      const {project} = await native.call('get_workspace');
+      return native.call('edit_project',{revision:project.revision,command:{
+        type:'insert_elements',page_id:pageId,size_id:size,parent_id:null,index:0,elements,
+      }});
+    };
+    await seed(sizeId,ids.map((id,i)=>layer(id,['box','text','button'][i],names[i],rects[i],[fill,null,'#3559a0'][i])));
+    await seed(mobileId,[layer(mobileSentinel,'box','Original Phone art',
+      {x:16,y:24,width:310,height:90},'#fa7711')]);
+    const getVersions = async () => (await native.call('get_project_history',{projectId:a.id})).versions;
+    const beginAtomic = async () => {
+      // Saving drains earlier setup checkpoints before taking the baseline.
+      const saved = await native.call('save_project_checked',{saveAs:false});
+      assert.equal(saved.status,'saved');
+      return {workspace:saved.workspace,versions:await getVersions()};
+    };
+    const assertAtomic = async (before, run) => {
+      assert.equal(run.status,'applied',JSON.stringify(run));
+      assert.equal(run.changed,true);
+      const after = await native.call('get_workspace');
+      assert.equal(after.project.revision,before.workspace.project.revision+1);
+      assert.equal(after.history.position,before.workspace.history.position+1,'One editor Undo step');
+      const previousIDs = new Set(before.versions.map(version=>version.id));
+      const deadline = Date.now()+5000;
+      let added;
+      do {
+        added = (await getVersions()).filter(version=>!previousIDs.has(version.id));
+        if (!added.length) await wait(50);
+      } while (!added.length && Date.now()<deadline);
+      assert.equal(added.length,1,'One durable checkpoint for the entire request');
+      assert.equal(added[0].label,'AI inline edit');
+      assert.equal(added[0].parent,before.versions[0].id);
+      return after.project;
+    };
+    const lastTool = body => {
+      const last = body.messages.filter(message => message.role === 'tool').at(-1);
+      return JSON.parse(last?.content ?? '{}');
+    };
+    const okTool = body => {
+      const result = lastTool(body);
+      assert.equal(result.ok,true,JSON.stringify(result));
+      return result;
+    };
+    const onePreview = (projectLayout = sizeId) => ({name:'get_canvas',args:{pageId,sizeId:projectLayout}});
+
+    const beforeButton = await beginAtomic();
+    select = [
+      {name:'update_layer',args:{fill:'#cc2020'}},
+      {name:'update_layer',args:{elementId:mobileSentinel,fill:'#ff0000'},check(body) {
+        assert.equal(okTool(body).elementId,buttonId,'One selected layer is the default target');
+        assert.ok(!body.tools.some(tool=>tool.function.name==='adapt_layout'),
+          'Only an explicit adaptation makes another layout writable');
+      }},
+      {name:'patch_code',args:{pageId,sizeId:mobileId,css:'body{background:red}'},check(body) {
+        assert.match(lastTool(body).error,/another layout/i);
+      }},
+      {...onePreview(),check(body) {
+        assert.match(lastTool(body).error,/only its assigned layout/i);
+      }},
+      {},
+    ];
+    const buttonRun = await complete(await native.call('start_inline_edit',{
+      ...base,elementIds:[buttonId],prompt:'Make this button red.',
+    }));
+    const afterButton = await assertAtomic(beforeButton,buttonRun);
+    const selectedButton = editedLayout(afterButton).elements.find(element=>element.id===buttonId);
+    const beforeButtonLayout = editedLayout(beforeButton.workspace.project);
+    const originalButton = beforeButtonLayout.elements.find(element=>element.id===buttonId);
+    assert.deepEqual(selectedButton,{...originalButton,style:{...originalButton.style,fill:'#cc2020'}});
+    assert.deepEqual(editedLayout(afterButton).elements.filter(element=>element.id!==buttonId),
+      beforeButtonLayout.elements.filter(element=>element.id!==buttonId));
+    assert.deepEqual(mobileLayout(afterButton),mobileLayout(beforeButton.workspace.project));
+    console.log('A selected semantic button was recolored in place; two unrequested Mobile writes were rejected.');
+
+    // Test a structural request on model-backed artwork so the layer order is authoritative.
+    const beforeRedesign = await beginAtomic();
+    select = [
+      {name:'update_layer',args:{elementId:other,text:'Redesigned heading'},check(body) {
+        assert.match(body.messages[0].content,/Selection is context, not a write lock/);
+      }},
+      {name:'reorder_layer',args:{elementId:other,index:0},check(body) {
+        assert.equal(okTool(body).elementId,other,'A redesign may edit an unselected layer in the same layout');
+      }},
+      {...onePreview(),check(body) { assert.equal(okTool(body).changed,true); }},
+      {},
+    ];
+    const redesignedRun = await complete(await native.call('start_inline_edit',{
+      ...base,elementIds:[buttonId],prompt:'Redesign this page. Rename the heading and place it behind the existing artwork.',
+    }));
+    const redesigned = await assertAtomic(beforeRedesign,redesignedRun);
+    assert.deepEqual(editedLayout(redesigned).elements.map(element=>element.id),[other,id,buttonId]);
+    assert.equal(editedLayout(redesigned).elements[0].text,'Redesigned heading');
+    assert.deepEqual(mobileLayout(redesigned),mobileLayout(beforeRedesign.workspace.project));
+    const undone = await native.call('undo_project');
+    assert.equal(undone.history.position,beforeRedesign.workspace.history.position);
+    assert.deepEqual(undone.project.pages,beforeRedesign.workspace.project.pages,
+      'One Undo restores both text and layer stacking, with no Mobile changes');
+    console.log('A selected-layer redesign changed another layer and reordered it; one Undo reverted both changes.');
+
+    const design = editedLayout(undone.project);
     const css = `[data-d="${id}"]::before{content:"";position:absolute;inset:0;background-image:linear-gradient(transparent,#ffffff);animation:griddrift 1s infinite linear}@keyframes griddrift{to{transform:translateY(-20px)}}`;
     select = [
-      {name:'update_layer',args:{elementId:other,text:'Should not change'},check(body) {
+      {name:'patch_css',args:{pageId,appendCss:css},check(body) {
         const parts = body.messages.at(-1).content;
         const context = parts.find(part => part.type==='text'
           && part.text.includes('Selected target bounds (page-local px):'));
@@ -245,77 +343,71 @@ if (!process.argv.includes('--isolated')) {
         assert.deepEqual(selected,[{id,pageId,sizeId,name:names[0],kind:'box',...rects[0]}]);
         assert.ok(turnZeroHasArea(body.messages),'Area and selection bounds can coexist');
       }},
-      {error:true,name:'patch_css',args:{pageId,appendCss:`.d-${id.replaceAll('-','')}{background:${fill}}`}},
-      {error:true,name:'patch_css',args:{pageId,appendCss:css}},
-      {name:'get_canvas',args:{pageId}},
+      onePreview(),
       {},
     ];
     const normalRequestCount = requests.length;
-    const responses = select.responses = [];
     const edited = await complete(await native.call('start_inline_edit',{
       ...base,areaRect,elementIds:[id],prompt:'Animate a grid on the selected background, keeping its fill.',
     }));
     assert.equal(edited.changed,true,JSON.stringify(edited));
-    assert.equal(requests.length-normalRequestCount,5,'An ordinary approved edit adds no extra AI turn');
-    assert.deepEqual(responses.map(s=>s.split('.')[0]),[
-      'Edit a selected layer by its elementId','Leave the existing layer fill alone',
-    ]);
+    assert.equal(requests.length-normalRequestCount,3,'One patch, one preview, one finish');
     const afterProject = (await native.call('get_workspace')).project;
     const after = editedLayout(afterProject);
     assert.deepEqual(after.elements,design.elements);
-    assert.equal(afterProject.pages[0].background,seeded.pages[0].background);
+    assert.equal(afterProject.pages[0].background,undone.project.pages[0].background);
     assert.ok(after.code.css.includes(css),'The original layer receives the effect');
     assert.match(after.code.html,new RegExp(`data-d="${id}"`));
-    assert.doesNotMatch(after.code.css,new RegExp(`\\.d-${id.replaceAll('-','')}\\{background:`));
-    console.log('Selected layer enforced by the backend: wrong layer and duplicated fill rejected, scoped animation applied.');
 
-    // Model the real tool order: a selected-layer request adds a new layer,
-    // styles its returned UUID, then inserts its markup on a code-backed page.
+    // Add a separate layer behind the selected card. Its returned ID goes through both
+    // code patch tools, including explicit HTML insertion on the authored canvas.
     let markerId;
-    const markerRect = {x:230,y:90,width:128,height:42};
-    const okTool = body => {
-      const last = body.messages.filter(message => message.role === 'tool').at(-1);
-      const result = JSON.parse(last?.content ?? '{}');
-      assert.equal(result.ok,true,JSON.stringify(result));
-      return result;
-    };
+    const markerRect = {x:64,y:110,width:218,height:65};
+    const beforeAdd = await beginAtomic();
     select = [
-      {name:'add_layer',args:{pageId,kind:'text',name:'Animated marker',text:'New marker',...markerRect}},
+      {name:'add_layer',args:{pageId,kind:'box',name:'Animated card backdrop',behind:true,...markerRect}},
       {name:'patch_css',check(body) {
-        markerId = okTool(body).elementId;
+        const result = okTool(body);
+        markerId = result.elementId;
         assert.ok(markerId && !ids.includes(markerId),'The fixture receives a newly created ID');
+        assert.equal(result.requiresHtml,true);
         this.args = {pageId,selectorId:markerId,
-          declarations:{animation:'new-marker-drift 1s infinite'},
-          appendCss:'@keyframes new-marker-drift{to{transform:translateY(-12px)}}'};
+          declarations:{animation:'card-backdrop-drift 1s infinite'},
+          appendCss:'@keyframes card-backdrop-drift{to{transform:translateY(-12px)}}'};
       }},
       {name:'patch_code',check(body) {
         assert.equal(okTool(body).changed,true);
         this.args = {pageId,
-          html:{insertElement:{elementId:markerId,tag:'span',text:'New marker',...markerRect}},
-          css:{selectorId:markerId,declarations:{color:'#c0008d'}}};
+          html:{insertElement:{elementId:markerId,tag:'div',...markerRect}},
+          css:{selectorId:markerId,declarations:{'background-color':'#c0008d','z-index':'1'},
+            appendCss:`[data-d="${buttonId}"]{z-index:2}`}};
       }},
       {name:'get_canvas',args:{pageId},check(body) {
         assert.equal(okTool(body).changed,true);
       }},
       {check(body) {
         assert.ok(body.messages.at(-1).content.some(part=>part.type==='image_url'),
-          'The new layer and its styles reach the browser preview');
+          'The separate backdrop and styles reach the browser preview');
       }},
     ];
     const newLayerRun = await complete(await native.call('start_inline_edit',{
-      ...base,elementIds:[id],prompt:'Add a separate animated marker alongside the selected background.',
+      ...base,areaRect:markerRect,elementIds:[buttonId],prompt:'Add a separate animated background behind this card.',
     }));
-    assert.equal(newLayerRun.status,'applied',JSON.stringify(newLayerRun));
-    assert.deepEqual(newLayerRun.elementIds,[id,markerId]);
-    const newLayer = editedLayout((await native.call('get_workspace')).project);
-    assert.deepEqual(newLayer.elements.slice(0,2),after.elements);
-    assert.equal(newLayer.elements.find(layer=>layer.id===markerId)?.text,'New marker');
-    assert.ok(newLayer.code.html.includes(`data-d="${markerId}">New marker</span>`));
-    assert.ok(newLayer.code.css.includes('@keyframes new-marker-drift'));
+    const addProject = await assertAtomic(beforeAdd,newLayerRun);
+    assert.deepEqual(newLayerRun.elementIds,[buttonId,markerId]);
+    const newLayer = editedLayout(addProject);
+    assert.deepEqual(newLayer.elements.slice(1),after.elements);
+    assert.equal(newLayer.elements[0].id,markerId);
+    assert.deepEqual(newLayer.elements[0].rect,markerRect);
+    assert.match(newLayer.code.html,new RegExp(`data-d="${markerId}"`));
+    assert.ok(newLayer.code.css.includes('@keyframes card-backdrop-drift'));
     const markerRule = newLayer.code.css.split(`[data-d="${markerId}"] {`).at(-1).split('}')[0];
-    assert.match(markerRule,/animation:\s*new-marker-drift 1s infinite/);
-    assert.match(markerRule,/color:\s*#c0008d/);
-    console.log('A scoped request styled its newly added layer through both code tools.');
+    assert.match(markerRule,/animation:\s*card-backdrop-drift 1s infinite/);
+    assert.match(markerRule,/background-color:\s*#c0008d/);
+    assert.match(markerRule,/z-index:\s*1/);
+    assert.ok(newLayer.code.css.includes(`[data-d="${buttonId}"]{z-index:2}`));
+    assert.deepEqual(mobileLayout(addProject),mobileLayout(beforeAdd.workspace.project));
+    console.log('A selected-card request added a separate backdrop with HTML and animation in one checkpoint.');
 
     const batchStart = requests.length;
     const batchBefore = (await native.call('get_workspace')).project;
@@ -476,6 +568,62 @@ if (!process.argv.includes('--isolated')) {
       assert.equal((await native.call('get_workspace')).project.revision,flashAfter.revision);
     }
     console.log('Turn-0 code and canvas, one batched edit, one preview, a uniform cutoff, and stalled runs passed.');
+
+    const beforeAdapt = await beginAtomic();
+    const sourceLayout = editedLayout(beforeAdapt.workspace.project);
+    const sourceBytes = Buffer.from(JSON.stringify(sourceLayout));
+    const sourceIds = new Set(sourceLayout.elements.map(element=>element.id));
+    let adaptedButtonId;
+    select = [
+      {name:'adapt_layout',args:{},check(body) {
+        assert.ok(body.tools.some(tool=>tool.function.name==='adapt_layout'));
+        const input = body.messages.at(-1).content;
+        const layoutNote = input.find(part=>part.type==='text' && part.text.startsWith('Explicit adaptation:'));
+        assert.ok(layoutNote.text.includes(sizeId) && layoutNote.text.includes(mobileId));
+        assert.match(layoutNote.text,/read-only/);
+        const summary = input.find(part=>part.type==='text' && part.text.startsWith('Current canvas state:'));
+        const draft = JSON.parse(summary.text.split('\n')[1]).pages[0];
+        assert.equal(draft.sizeId,mobileId);
+        assert.equal(draft.width,390);
+        adaptedButtonId = draft.layers.find(element=>element.name===names[2]).id;
+        assert.ok(adaptedButtonId && !sourceIds.has(adaptedButtonId));
+      }},
+      {name:'patch_code',args:{pageId,sizeId,css:'body{background:red}'},check(body) {
+        assert.deepEqual(okTool(body),{ok:true,changed:true,pageId,sizeId:mobileId});
+      }},
+      {name:'patch_code',check(body) {
+        assert.match(lastTool(body).error,/only its assigned layout/i,'Even explicit adaptation cannot write the source');
+        this.args = {pageId,sizeId:mobileId,css:{
+          selectorId:adaptedButtonId,declarations:{left:'24px',width:'140px'},
+        }};
+      }},
+      {...onePreview(mobileId),check(body) { assert.equal(okTool(body).changed,true); }},
+      {check(body) {
+        assert.ok(body.messages.at(-1).content.some(part=>part.type==='image_url'),
+          'Verify the adapted destination in the browser');
+      }},
+    ];
+    const adaptedRun = await complete(await native.call('start_inline_edit',{
+      ...base,elementIds:[buttonId],prompt:'Adapt Desktop design to Mobile and tighten the button spacing.',
+    }));
+    const adaptedProject = await assertAtomic(beforeAdapt,adaptedRun);
+    assert.equal(adaptedRun.sizeId,mobileId);
+    assert.deepEqual(Buffer.from(JSON.stringify(editedLayout(adaptedProject))),sourceBytes,
+      'Desktop layers and code remain byte-identical after adapting Mobile');
+    const phone = mobileLayout(adaptedProject);
+    assert.equal(phone.width,390);
+    assert.equal(phone.elements.length,sourceLayout.elements.length);
+    assert.ok(phone.elements.every(element=>!sourceIds.has(element.id) && element.id!==mobileSentinel));
+    assert.ok(phone.elements.some(element=>element.id===adaptedButtonId && element.kind==='button'));
+    assert.match(phone.code.html,new RegExp(`data-d="${adaptedButtonId}"`));
+    assert.doesNotMatch(phone.code.html,new RegExp(`data-d="${buttonId}"`));
+    const phoneRule = phone.code.css.split(`[data-d="${adaptedButtonId}"] {`).at(-1).split('}')[0];
+    assert.match(phoneRule,/left:\s*24px/);
+    assert.match(phoneRule,/width:\s*140px/);
+    const adaptedUndo = await native.call('undo_project');
+    assert.deepEqual(adaptedUndo.project.pages,beforeAdapt.workspace.project.pages,
+      'One Undo restores the Mobile sentinel and leaves Desktop intact');
+    console.log('An explicit adaptation remapped Desktop HTML and layers into Mobile, left Desktop byte-identical, and was undone in one step.');
 
     await selectModel(textOnlyModel);
     select = [{check(body) {

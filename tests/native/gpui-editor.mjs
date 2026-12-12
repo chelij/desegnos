@@ -12,7 +12,7 @@ import {createPrivateXdg,desktopState,checkDesktop,stopGroup,exit as childExit} 
 import {codePaneFixture, mobileCodePaneFixture, verifyCodePane} from './gpui-code-pane.mjs';
 import {verifyCefLifecycle} from './gpui-cef-lifecycle.mjs';
 import {verifyContextDismissal} from './gpui-context-dismissal.mjs';
-import {floatingPanelCode, floatingPanelTarget, prepareFloatingPanel, verifyFloatingPanel} from './gpui-floating-panel.mjs';
+import {floatingPanelCode, floatingPanelTarget, prepareFloatingPanel, verifyFloatingPanel, words, phrase} from './gpui-floating-panel.mjs';
 import {resolveXvfbRun,resolveDbusRunSession,xvfbEnvironment} from '../../scripts/xvfb.mjs';
 const exec=promisify(execFile),root=fileURLToPath(new URL('../../',import.meta.url));
 
@@ -953,7 +953,11 @@ print(json.dumps(page['sizes'][0].get('elements', [])))`, nudgePath])).stdout);
       'Ctrl+S over the live canvas must save every arrow-key nudge');
     if (process.env.GPUI_EDITOR_PROPERTY_WHEEL === '1') {
       await shot('property-wheel-before');
-      const field = {x:x+width-205,y:y+299};
+      const positions=await words(join(folder,'property-wheel-before.png'),
+        {left:x+width-250,top:y+170,right:x+width-130,bottom:y+400});
+      const value=positions.find(word=>word.text===String(nudged.x));
+      assert.ok(value,`The Properties X field must display the nudged position ${nudged.x}`);
+      const field={x:Math.round(value.left+value.width/2),y:Math.round(value.top+value.height/2)};
       await input({action:'click',point:field});
       await input({action:'wheel',point:field,direction:'up',count:20});
       await delay(400);
@@ -968,7 +972,11 @@ print(json.dumps(page['sizes'][0].get('elements', [])))`, nudgePath])).stdout);
       console.log('Repeated wheel steps and undo/redo in Properties passed');
     } else {
       await shot('layers-nudge-before');
-      await click(width-205,654);
+      const layers=await words(join(folder,'layers-nudge-before.png'),
+        {left:x+width-255,top:y+588,right:x+width-25,bottom:y+height-28});
+      const row=phrase(layers,'Rectangle 1')??layers.find(word=>word.text==='Rectangle1');
+      assert.ok(row,'The selected rectangle must appear in the Layers tree');
+      await input({action:'click',point:{x:Math.round(row.left+row.width/2),y:Math.round(row.top+row.height/2)}});
       await input({action:'key',key:'Right',preserveFocus:true});
       await input({action:'key',key:'Down',modifiers:['Shift'],preserveFocus:true});
       assert.deepEqual(await saveRect(), {...nudged,x:nudged.x+1,y:nudged.y+10},
