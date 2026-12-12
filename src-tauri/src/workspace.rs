@@ -393,6 +393,51 @@ impl OpenProject {
         Ok(())
     }
 
+    fn open_private_history(&mut self) -> NativeResult<()> {
+        // A restored project can be explicitly saved without editing again.
+        // Do not create an empty upgrade sidecar merely to save it.
+        if let Some(legacy) = &mut self.legacy
+            && legacy.file.is_none()
+            && legacy.path.exists()
+        {
+            legacy.file = Some(ProjectDatabase::open(&legacy.path).map_err(message)?);
+        }
+        Ok(())
+    }
+
+    fn private_history(&self) -> Option<&ProjectDatabase> {
+        if self.untitled || self.legacy.is_some() {
+            return self.recovery_file();
+        }
+        None
+    }
+
+    fn commit_ai<T>(
+        &mut self,
+        edit: impl FnOnce(
+            &mut Session,
+            &dyn Fn(&Project, &str) -> desegnos_core::Result<()>,
+        ) -> desegnos_core::Result<T>,
+    ) -> NativeResult<T> {
+        self.prepare_legacy_work()?;
+        // Earlier manual edits must be ordered before this one named request.
+        self.flush_checkpoints()?;
+        let (file, stamp) = if let Some(legacy) = &self.legacy {
+            let file = legacy.file.as_ref().ok_or("The recovery file is missing.")?;
+            (file, file.stamp().map_err(message)?)
+        } else {
+            // An untitled project has a private project DB too.
+            let file = self.file.as_ref().ok_or("The project file is missing.")?;
+            let stamp = self.stamp.clone().ok_or("The saved version is missing.")?;
+            (file, stamp)
+        };
+        let now = desegnos_storage::project_db::now_millis();
+        edit(&mut self.session, &|candidate, label| {
+            file.checkpoint(candidate, &stamp, label, now)
+        })
+        .map_err(message)
+    }
+
     fn discard_checkpoints(&mut self) {
         if let Some(queue) = self.checkpoints.take() {
             queue.discard();
@@ -643,12 +688,17 @@ impl Workspace {
         accepted_decision_indices: &[usize],
         generated_pictures: &std::collections::BTreeMap<String, String>,
     ) -> NativeResult<()> {
-        self.with_session(|session| {
-            session.apply_generation(
+        let open = self
+            .active
+            .as_mut()
+            .ok_or("Create or open a project first.")?;
+        open.commit_ai(|session, checkpoint| {
+            session.apply_generation_with_checkpoint(
                 snapshot,
                 candidate,
                 accepted_decision_indices,
                 generated_pictures,
+                checkpoint,
             )
         })
     }
@@ -663,6 +713,7 @@ impl Workspace {
         original: &Project,
         proposed: &Project,
         scope: &(Uuid, Option<String>),
+        target: Option<&crate::inline_edit::target::EditTarget>,
     ) -> NativeResult<crate::inline_edit::merge::Outcome> {
         use crate::inline_edit::merge::{self, Outcome};
 
@@ -672,21 +723,22 @@ impl Workspace {
         if &inline_edit_scope(open)? != scope {
             return Err("The project version changed before the request finished. The draft is available to retry.".into());
         }
-        open.prepare_edit()?;
         let current = open.session.project();
-        let (next, conflicts) = merge::merge(original, current, proposed).map_err(message)?;
+        let (next, conflicts) = match target {
+            Some(target) => merge::merge_for_target(original, current, proposed, target),
+            None => merge::merge(original, current, proposed),
+        }.map_err(message)?;
         let revision = if &next != current {
             let before = current.revision;
-            open.session
-                .commit_external_edit(before, next, "AI inline edit")
-                .map_err(message)?;
-            let revision = open.session.project().revision;
-            let now = desegnos_storage::project_db::now_millis();
-            open.mark_checkpoint(before, now);
-            if let Err(error) = autosave_open(open, now) {
-                self.autosave_error = Some(format!("Could not keep unsaved work: {error}"));
-            }
-            Some(revision)
+            open.commit_ai(|session, checkpoint| {
+                session.commit_external_edit_with_checkpoint(
+                    before,
+                    next,
+                    "AI inline edit",
+                    checkpoint,
+                )
+            })?;
+            Some(open.session.project().revision)
         } else {
             None
         };
@@ -1602,6 +1654,11 @@ impl Workspace {
         checked: bool,
     ) -> std::result::Result<(), Box<SaveFailure>> {
         let now = desegnos_storage::project_db::now_millis();
+        self.active
+            .as_mut()
+            .expect("active project")
+            .open_private_history()
+            .map_err(|error| SaveFailure::new(SaveFailureKind::Io, error))?;
         match destination {
             SaveDestination::Current => {
                 let active = self.active.as_mut().expect("active project");
@@ -1620,19 +1677,18 @@ impl Workspace {
                 })?;
                 let stamp = self.active.as_ref().and_then(|open| open.stamp.clone());
                 if let Some(legacy) = self.active.as_ref().and_then(|open| open.legacy.as_ref()) {
-                    let source = file.load().map_err(|error| {
-                        SaveFailure::new(SaveFailureKind::Unreadable, error.to_string())
-                    })?;
-                    if source.source_manifest.as_ref() != Some(&legacy.recovery.base_manifest) {
-                        return Err(Box::new(SaveFailure {
-                            kind: SaveFailureKind::Changed,
-                            message: "The saved layout version changed since it was opened. Save a copy to keep your work.".into(),
-                            expected: stamp,
-                            actual: file.stamp().ok(),
-                        }));
-                    }
+                    file.save_checked_with_private_history(
+                        project,
+                        stamp.as_ref(),
+                        labels,
+                        label,
+                        now,
+                        legacy.file.as_ref(),
+                        Some(&legacy.recovery.base_manifest),
+                    )?;
+                } else {
+                    file.save_checked(project, stamp.as_ref(), labels, label, now)?;
                 }
-                file.save_checked(project, stamp.as_ref(), labels, label, now)?;
             }
             SaveDestination::New(path) => {
                 let active = self.active.as_mut().expect("active project");
@@ -1640,7 +1696,11 @@ impl Workspace {
                     .flush_checkpoints()
                     .map_err(|error| SaveFailure::new(SaveFailureKind::Io, error))?;
                 active.checkpoints = None;
-                let file = ProjectDatabase::create(&path, project, now)
+                let file = if let Some(source) = active.private_history() {
+                    ProjectDatabase::create_with_private_history(&path, project, now, source)
+                } else {
+                    ProjectDatabase::create(&path, project, now)
+                }
                     .map_err(|error| SaveFailure::new(SaveFailureKind::Io, error.to_string()))?;
                 self.active.as_mut().expect("active project").file = Some(file);
             }
@@ -1653,7 +1713,11 @@ impl Workspace {
                 let file = ProjectDatabase::open(&path).map_err(|error| {
                     SaveFailure::new(SaveFailureKind::Unreadable, error.to_string())
                 })?;
-                if checked {
+                if let Some(source) = active.private_history() {
+                    file.save_checked_with_private_history(
+                        project, None, labels, label, now, Some(source), None,
+                    )?;
+                } else if checked {
                     file.save_checked(project, None, labels, label, now)?;
                 } else {
                     file.save(project, labels, label, now)
@@ -1891,43 +1955,49 @@ impl Workspace {
             .ok_or("This file cannot be replaced. Save a copy with a new name.")?;
         let now = desegnos_storage::project_db::now_millis();
         let result: NativeResult<()> = (|| {
-            self.active
-                .as_mut()
-                .expect("active project")
-                .flush_checkpoints()?;
+            let active = self.active.as_mut().expect("active project");
+            active.open_private_history()?;
+            active.flush_checkpoints()?;
             match &pending.destination {
                 SaveDestination::Current => {
-                    let file = self.file().ok_or("Choose a project file first.")?;
-                    file.save_replacing(
+                    let file = active.file.as_ref().ok_or("Choose a project file first.")?;
+                    file.save_replacing_with_private_history(
                         &project,
                         &observed,
                         pending.save_as,
                         &pending.labels,
                         pending.label.as_deref(),
-                        desegnos_storage::project_db::now_millis(),
+                        now,
+                        active.legacy.as_ref().and_then(|legacy| legacy.file.as_ref()),
                     )
                     .map(|_| ())
                     .map_err(|failure| failure.message)?;
                 }
                 SaveDestination::New(path) => {
-                    self.active.as_mut().expect("active project").checkpoints = None;
-                    let file = ProjectDatabase::create(path, &project, now).map_err(message)?;
-                    self.active.as_mut().expect("active project").file = Some(file);
+                    active.checkpoints = None;
+                    let file = if let Some(source) = active.private_history() {
+                        ProjectDatabase::create_with_private_history(path, &project, now, source)
+                    } else {
+                        ProjectDatabase::create(path, &project, now)
+                    }
+                    .map_err(message)?;
+                    active.file = Some(file);
                 }
                 SaveDestination::Existing(path) => {
-                    self.active.as_mut().expect("active project").checkpoints = None;
+                    active.checkpoints = None;
                     let file = ProjectDatabase::open(path).map_err(message)?;
-                    file.save_replacing(
+                    file.save_replacing_with_private_history(
                         &project,
                         &observed,
                         true,
                         &pending.labels,
                         pending.label.as_deref(),
-                        desegnos_storage::project_db::now_millis(),
+                        now,
+                        active.private_history(),
                     )
                     .map(|_| ())
                     .map_err(|failure| failure.message)?;
-                    self.active.as_mut().expect("active project").file = Some(file);
+                    active.file = Some(file);
                 }
             }
             Ok(())
@@ -2977,6 +3047,93 @@ mod tests {
     }
 
     #[test]
+    fn ai_checkpoint_is_immediate_in_the_untitled_private_database() {
+        let directory =
+            std::env::temp_dir().join(format!("desegnos-untitled-ai-{}", Uuid::new_v4()));
+        let mut workspace = Workspace::from_directory(directory.clone()).unwrap();
+        workspace
+            .create_untitled(Appearance::Light, desegnos_core::CanvasTemplate::Website)
+            .unwrap();
+        let original = workspace.project().unwrap().clone();
+        let mut proposal = original.clone();
+        proposal.pages[0].sizes[0].elements.push(desegnos_core::empty_element(
+            desegnos_core::ElementKind::Box,
+            desegnos_core::Rect { x: 12., y: 20., width: 50., height: 50. },
+        ));
+        let scope = workspace.inline_edit_scope().unwrap();
+        let result = workspace
+            .commit_inline_edit(&original, &proposal, &scope, None)
+            .unwrap();
+        assert_eq!(result.revision, Some(original.revision + 1));
+        let file = workspace.file().unwrap();
+        let history = file.history().unwrap();
+        assert_eq!(history.versions.len(), 2);
+        assert_eq!(history.versions[0].label, "AI inline edit");
+        assert_eq!(
+            file.version_project(history.versions[0].id).unwrap(),
+            *workspace.project().unwrap()
+        );
+        assert_eq!(file.load().unwrap().project, original);
+        workspace.with_session(Session::undo).unwrap();
+        assert_eq!(workspace.project().unwrap().pages, original.pages);
+        workspace.with_session(Session::redo).unwrap();
+        let saved = workspace.project().unwrap().clone();
+        workspace.save_snapshot(&saved, Some(directory.join("Named.desegnos"))).unwrap();
+        let history = workspace.file().unwrap().history().unwrap();
+        assert_eq!(
+            history.versions.iter().filter(|version| version.label == "AI inline edit").count(),
+            1,
+        );
+        drop(workspace);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn migrated_ai_checkpoint_does_not_write_the_v14_project() {
+        let directory =
+            std::env::temp_dir().join(format!("desegnos-migrated-ai-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("Legacy.desegnos");
+        let bytes = include_bytes!("../../tests/fixtures/layout-v14-migration.sqlite");
+        std::fs::write(&path, bytes).unwrap();
+        let app_directory = directory.join("app");
+        let mut workspace = Workspace::from_directory(app_directory.clone()).unwrap();
+        workspace.open_path(&path, false).unwrap();
+        let original_version = workspace.file().unwrap().load().unwrap().version;
+        let original = workspace.project().unwrap().clone();
+        let mut proposal = original.clone();
+        proposal.pages[0].sizes[0].elements[0].text.push_str(" AI");
+        let scope = workspace.inline_edit_scope().unwrap();
+        let result = workspace
+            .commit_inline_edit(&original, &proposal, &scope, None)
+            .unwrap();
+        assert_eq!(result.revision, Some(original.revision + 1));
+        let history = workspace.active.as_ref().unwrap().recovery_file().unwrap()
+            .history().unwrap();
+        assert_eq!(history.versions.len(), 2);
+        assert_eq!(history.versions[0].label, "AI inline edit");
+        assert_eq!(&std::fs::read(&path).unwrap(), bytes);
+        let edited = workspace.project().unwrap().clone();
+        drop(workspace);
+
+        // Recover and immediately save: the private DB has not been lazily
+        // opened by a subsequent edit.
+        let mut workspace = Workspace::from_directory(app_directory).unwrap();
+        workspace.recover(Some(original.id)).unwrap();
+        assert_eq!(&std::fs::read(&path).unwrap(), bytes);
+        workspace.save_snapshot(&edited, None).unwrap();
+        let file = workspace.file().unwrap();
+        assert_eq!(file.load().unwrap().project, edited);
+        let history = file.history().unwrap();
+        assert_eq!(history.versions.len(), 2);
+        assert_eq!(history.versions[0].label, "AI inline edit");
+        assert_eq!(history.versions[0].parent, Some(original_version));
+        assert_eq!(file.version_project(original_version).unwrap(), original);
+        drop(workspace);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
     fn workspace_completed_edits_and_undo_are_individual_versions() {
         let directory =
             std::env::temp_dir().join(format!("desegnos-workspace-checkpoints-{}", Uuid::new_v4()));
@@ -3022,7 +3179,7 @@ mod tests {
         let mut proposal = original.clone();
         proposal.pages[0].sizes[0].elements[0].text = "Request edit".into();
         workspace
-            .commit_inline_edit(&original, &proposal, &scope)
+            .commit_inline_edit(&original, &proposal, &scope, None)
             .unwrap();
 
         workspace

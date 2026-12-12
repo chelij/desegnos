@@ -458,6 +458,23 @@ impl Session {
         accepted_decision_indices: &[usize],
         generated_pictures: &std::collections::BTreeMap<String, String>,
     ) -> Result<()> {
+        self.apply_generation_with_checkpoint(
+            snapshot,
+            candidate,
+            accepted_decision_indices,
+            generated_pictures,
+            |_, _| Ok(()),
+        )
+    }
+
+    pub fn apply_generation_with_checkpoint(
+        &mut self,
+        snapshot: &RequirementsSnapshot,
+        candidate: &GenerationCandidate,
+        accepted_decision_indices: &[usize],
+        generated_pictures: &std::collections::BTreeMap<String, String>,
+        checkpoint: impl FnOnce(&Project, &str) -> Result<()>,
+    ) -> Result<()> {
         let next = crate::generation_apply::apply_generation_output(
             &self.project,
             snapshot,
@@ -469,20 +486,34 @@ impl Session {
             return Ok(());
         }
 
-        self.commit(next, "AI updated layers");
+        let label = "AI updated layers";
+        checkpoint(&next, label)?;
+        self.commit(next, label);
         Ok(())
     }
 
     pub fn commit_external_edit(
         &mut self,
         revision: u64,
+        next: Project,
+        label: &str,
+    ) -> Result<()> {
+        self.commit_external_edit_with_checkpoint(revision, next, label, |_, _| Ok(()))
+    }
+
+    pub fn commit_external_edit_with_checkpoint(
+        &mut self,
+        revision: u64,
         mut next: Project,
         label: &str,
+        checkpoint: impl FnOnce(&Project, &str) -> Result<()>,
     ) -> Result<()> {
         self.assert_revision(revision)?;
         next.revision = next_revision(revision)?;
         next.prune_picture_store()?;
         next.validate()?;
+        // Do not announce a completed edit or mutate undo if checkpointing fails.
+        checkpoint(&next, label)?;
         // A user command can be in flight while an external edit commits.
         let user_revision_floor = self.user_revision_floor;
         self.commit(next, label);
@@ -815,6 +846,29 @@ mod tests {
             .unwrap();
         assert!(session.project().show_grid == grid);
         assert_eq!(session.project().name, "My edit");
+    }
+
+    #[test]
+    fn rejected_ai_checkpoint_changes_neither_project_nor_undo() {
+        let mut session = session();
+        let original = session.project().clone();
+        let mut next = original.clone();
+        next.show_grid = !next.show_grid;
+        let rejected = session.commit_external_edit_with_checkpoint(
+            original.revision,
+            next,
+            "AI inline edit",
+            |candidate, label| {
+                assert_eq!(candidate.revision, original.revision + 1);
+                assert_eq!(label, "AI inline edit");
+                Err(crate::Error("Checkpoint approval failed.".into()))
+            },
+        );
+        assert!(rejected.is_err());
+        assert_eq!(session.project(), &original);
+        assert_eq!(session.history().position, 0);
+        assert!(session.checkpoint_label().is_none());
+        assert!(session.take_version_labels().is_empty());
     }
 
     #[test]

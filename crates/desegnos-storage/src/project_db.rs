@@ -224,6 +224,43 @@ impl ProjectDatabase {
     }
 
     pub fn create(path: &Path, project: &Project, now: i64) -> Result<Self> {
+        Self::create_database(path, |database| database.initialize(project, now))
+    }
+
+    /// Persist a private first-save timeline at a new location. Do not copy
+    /// the private recovery branch itself or delete its source on failure.
+    pub fn create_with_private_history(
+        path: &Path,
+        project: &Project,
+        now: i64,
+        source: &Self,
+    ) -> Result<Self> {
+        let (base, versions) = private_timeline(&source.connection)?;
+        if versions.is_empty() {
+            return Self::create(path, project, now);
+        }
+        let base_project = project_from_manifest(&source.connection, &base.manifest)?;
+        Self::create_database(path, |database| {
+            database.connection.execute_batch(SCHEMA).map_err(io)?;
+            let transaction = database.connection.unchecked_transaction().map_err(io)?;
+            initialize_tables(&transaction, &base_project, base.created_at)?;
+            save_with_private_in(
+                &transaction,
+                project,
+                &[],
+                None,
+                now,
+                true,
+                Some(source),
+            )?;
+            transaction.commit().map_err(io)
+        })
+    }
+
+    fn create_database(
+        path: &Path,
+        initialize: impl FnOnce(&Self) -> Result<()>,
+    ) -> Result<Self> {
         ensure(
             project_extension(path),
             "Project files must use .desegnos.".to_string(),
@@ -249,7 +286,7 @@ impl ProjectDatabase {
         created.sync_all().map_err(io)?;
         drop(created);
         let database = Self::connect(path)?;
-        if let Err(error) = database.initialize(project, now) {
+        if let Err(error) = initialize(&database) {
             let path = database.path.clone();
             drop(database);
             if let Err(cleanup) = fs::remove_file(path) {
@@ -395,6 +432,54 @@ impl ProjectDatabase {
             .map_err(|error| SaveFailure::new(SaveFailureKind::Io, error.to_string()))
     }
 
+    /// Explicit Save for a v14 upgrade or a checked Save As with private
+    /// checkpoints. Check the raw legacy anchor under the same writer lock
+    /// as promotion, because a v14 client can amend the same version ID.
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_checked_with_private_history(
+        &self,
+        project: &Project,
+        expected: Option<&FileStamp>,
+        labels: &[String],
+        label: Option<&str>,
+        now: i64,
+        source: Option<&Self>,
+        legacy_manifest: Option<&str>,
+    ) -> std::result::Result<VersionSummary, Box<SaveFailure>> {
+        project.validate().map_err(|error| {
+            SaveFailure::new(SaveFailureKind::InvalidProject, error.to_string())
+        })?;
+        let transaction = rusqlite::Transaction::new_unchecked(
+            &self.connection,
+            rusqlite::TransactionBehavior::Immediate,
+        )
+        .map_err(|error| SaveFailure::new(SaveFailureKind::Io, error.to_string()))?;
+        check_stamp(self, project, expected, false)?;
+        if let Some(legacy_manifest) = legacy_manifest {
+            let actual = self.stamp().map_err(|error| {
+                SaveFailure::new(SaveFailureKind::Unreadable, error.to_string())
+            })?;
+            let previous = version_row(&transaction, actual.version)
+                .map_err(|error| SaveFailure::new(SaveFailureKind::Unreadable, error.to_string()))?
+                .ok_or_else(|| {
+                    SaveFailure::new(SaveFailureKind::Unreadable, "The saved version is missing.")
+                })?;
+            if digest(&previous.manifest) != legacy_manifest {
+                return Err(Box::new(SaveFailure {
+                    kind: SaveFailureKind::Changed,
+                    message: "The saved layout version changed since it was opened. Save a copy to keep your work.".into(),
+                    expected: expected.cloned(),
+                    actual: Some(actual),
+                }));
+            }
+        }
+        let result = save_with_private_in(&transaction, project, labels, label, now, true, source)
+            .map_err(|error| SaveFailure::new(SaveFailureKind::Io, error.to_string()))?;
+        transaction.commit()
+            .map_err(|error| SaveFailure::new(SaveFailureKind::Io, error.to_string()))?;
+        Ok(result)
+    }
+
     pub fn save_replacing(
         &self,
         project: &Project,
@@ -404,34 +489,62 @@ impl ProjectDatabase {
         label: Option<&str>,
         now: i64,
     ) -> std::result::Result<VersionSummary, Box<SaveFailure>> {
+        self.save_replacing_with_private_history(
+            project, observed, allow_different_project, labels, label, now, None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_replacing_with_private_history(
+        &self,
+        project: &Project,
+        observed: &FileStamp,
+        allow_different_project: bool,
+        labels: &[String],
+        label: Option<&str>,
+        now: i64,
+        source: Option<&Self>,
+    ) -> std::result::Result<VersionSummary, Box<SaveFailure>> {
         project.validate().map_err(|error| {
             SaveFailure::new(SaveFailureKind::InvalidProject, error.to_string())
         })?;
+        let write_error = |error: Error| SaveFailure::new(SaveFailureKind::Io, error.to_string());
+        let transaction = rusqlite::Transaction::new_unchecked(
+            &self.connection,
+            rusqlite::TransactionBehavior::Immediate,
+        )
+        .map_err(io).map_err(write_error)?;
         check_stamp(self, project, Some(observed), allow_different_project)?;
-        let actual = self
-            .stamp()
-            .map_err(|error| SaveFailure::new(SaveFailureKind::Io, error.to_string()))?;
-        if actual.project_id != project.id {
-            self.reset(project, now)
-                .map_err(|error| SaveFailure::new(SaveFailureKind::Io, error.to_string()))?;
+        let replacing_other_project = observed.project_id != project.id;
+        if replacing_other_project {
+            transaction
+                .execute_batch(
+                    "DELETE FROM head; DELETE FROM branches; DELETE FROM versions; DELETE FROM blobs; DELETE FROM meta;",
+                )
+                .map_err(io).map_err(write_error)?;
+            let base = source
+                .map(|source| private_timeline(&source.connection))
+                .transpose()
+                .map_err(write_error)?;
+            if let Some((base, versions)) = base
+                && !versions.is_empty()
+            {
+                let source = source.expect("timeline requires its source");
+                let base_project = project_from_manifest(&source.connection, &base.manifest)
+                    .map_err(write_error)?;
+                initialize_tables(&transaction, &base_project, base.created_at).map_err(write_error)?;
+            } else {
+                initialize_tables(&transaction, project, now).map_err(write_error)?;
+            }
         }
-        self.save(project, labels, label, now)
-            .map_err(|error| SaveFailure::new(SaveFailureKind::Io, error.to_string()))
-    }
-
-    fn reset(&self, project: &Project, now: i64) -> Result<()> {
-        project.validate()?;
-        let transaction = self.connection.unchecked_transaction().map_err(io)?;
-        transaction
-            .execute_batch(
-                "DELETE FROM head; DELETE FROM branches; DELETE FROM versions; DELETE FROM blobs; DELETE FROM meta;",
-            )
-            .map_err(io)?;
-        initialize_tables(&transaction, project, now)?;
-        transaction.commit().map_err(io)?;
-        self.autosave_cache.borrow_mut().clear();
-        self.saved_schema.set(None);
-        Ok(())
+        let saved = save_with_private_in(&transaction, project, labels, label, now, true, source)
+            .map_err(write_error)?;
+        transaction.commit().map_err(io).map_err(write_error)?;
+        if replacing_other_project {
+            self.autosave_cache.borrow_mut().clear();
+            self.saved_schema.set(None);
+        }
+        Ok(saved)
     }
 
     pub fn change_token(&self) -> Result<(i64, u64)> {
@@ -1563,6 +1676,18 @@ fn save_in(
     now: i64,
     allow_amend: bool,
 ) -> Result<VersionSummary> {
+    save_with_private_in(connection, project, labels, label, now, allow_amend, None)
+}
+
+fn save_with_private_in(
+    connection: &Connection,
+    project: &Project,
+    labels: &[String],
+    label: Option<&str>,
+    now: i64,
+    allow_amend: bool,
+    source: Option<&ProjectDatabase>,
+) -> Result<VersionSummary> {
     project.validate()?;
     let stored_id = meta(connection, "project_id")?
         .and_then(|value| Uuid::parse_str(&value).ok())
@@ -1582,6 +1707,10 @@ fn save_in(
         // v14 recovery entries are not promoted into the saved history.
         clear_autosave(connection)?;
     }
+    let imported = match source {
+        Some(source) => promote_private_checkpoints(connection, source, project, saved_head)?,
+        None => false,
+    };
     let pending_edit = pending_edit_head(connection, saved_head)?;
     let head = pending_edit.unwrap_or(saved_head);
     let previous = if head == saved_head {
@@ -1628,7 +1757,7 @@ fn save_in(
     let already_checkpointed = previous.as_ref().filter(|previous| {
         checkpoint_history
             && allow_amend
-            && explicit_label.is_none()
+            && (explicit_label.is_none() || imported)
             && previous.manifest == manifest
     });
     let (id, parent, saved_label, created_at) = if let Some(previous) = already_checkpointed {
@@ -1668,6 +1797,62 @@ fn save_in(
         created_at,
         head: true,
     })
+}
+
+/// The private file's root and its named versions, newest first.
+fn private_timeline(connection: &Connection) -> Result<(VersionRow, Vec<i64>)> {
+    let (_, saved) = current_head(connection)?;
+    let mut cursor = pending_edit_head(connection, saved)?.unwrap_or(saved);
+    let corrupt = || Error("The private checkpoint history is damaged.".into());
+    let mut versions = Vec::new();
+    loop {
+        let row = version_row(connection, cursor)?.ok_or_else(corrupt)?;
+        let Some(parent) = row.parent else {
+            return Ok((row, versions));
+        };
+        ensure(parent < cursor && row.label != RECOVERY_LABEL, "The private checkpoint history is damaged.")?;
+        versions.push(cursor);
+        cursor = parent;
+    }
+}
+
+/// Replay only the named checkpoints, each from its exact snapshot. The
+/// caller holds the destination save transaction and has flushed the source
+/// queue. Use one Project at a time to bound memory for long histories.
+fn promote_private_checkpoints(
+    destination: &Connection,
+    source: &ProjectDatabase,
+    project: &Project,
+    saved_head: i64,
+) -> Result<bool> {
+    let read = source.connection.unchecked_transaction().map_err(io)?;
+    ensure(
+        source.project_id()? == project.id,
+        "The private checkpoints belong to another project.",
+    )?;
+    let (_, versions) = private_timeline(&read)?;
+    if versions.is_empty() {
+        return Ok(false);
+    }
+    let corrupt = || Error("The private checkpoint history is damaged.".into());
+    let mut parent = pending_edit_head(destination, saved_head)?.unwrap_or(saved_head);
+    let mut previous_manifest = version_row(destination, parent)?.ok_or_else(corrupt)?.manifest;
+    for id in versions.into_iter().rev() {
+        let row = version_row(&read, id)?.ok_or_else(corrupt)?;
+        let (snapshot, source_schema) = project_from_manifest_with_schema(&read, &row.manifest)?;
+        ensure(
+            source_schema == project.schema_version && snapshot.id == project.id,
+            "A private checkpoint does not match this project's edit history.",
+        )?;
+        let pictures = stored_picture_parts(&previous_manifest);
+        let manifest = write_parts(destination, &snapshot, &pictures)?;
+        parent = insert_version(destination, Some(parent), AUTOSAVE_BRANCH, row.created_at, &row.label, &manifest)?;
+        previous_manifest = manifest;
+    }
+    discard_recovery_tail(destination)?;
+    set_recovery_head(destination, parent)?;
+    read.commit().map_err(io)?;
+    Ok(true)
 }
 
 fn pending_edit_head(connection: &Connection, saved_head: i64) -> Result<Option<i64>> {
@@ -2526,4 +2711,146 @@ mod tests {
                 .is_none()
         );
     }
+    #[test]
+    fn first_save_promotes_named_v14_private_checkpoints_exactly_once() {
+        let temporary = TempDir::new("promote-v14-checkpoints");
+        let path = temporary.project_path();
+        let bytes = include_bytes!("../../../tests/fixtures/layout-v14-migration.sqlite");
+        fs::write(&path, bytes).unwrap();
+        let origin = ProjectDatabase::open(&path).unwrap();
+        // Save on an alternative, preserving an untouched v14 Main branch too.
+        origin.create_branch("Alternative").unwrap();
+        let original = origin.switch_branch("Alternative").unwrap();
+        let before = fs::read(&path).unwrap();
+        let stamp = origin.stamp().unwrap();
+        let original_manifest = version_row(&origin.connection, original.version).unwrap().unwrap().manifest;
+
+        let private = ProjectDatabase::create(&path.with_file_name("private.desegnos"), &original.project, 1).unwrap();
+        let private_stamp = private.stamp().unwrap();
+        let mut first = original.project.clone();
+        first.name = "First request".into();
+        first.revision += 1;
+        private.checkpoint(&first, &private_stamp, "Request one", 2).unwrap();
+        let mut second = first.clone();
+        second.name = "Second request".into();
+        second.revision += 1;
+        private.checkpoint(&second, &private_stamp, "Request two", 3).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), before);
+        let private_before = fs::read(private.path()).unwrap();
+
+        let wrong_base = origin.save_checked_with_private_history(
+            &second, Some(&stamp), &[], None, 4, Some(&private), Some("wrong digest"),
+        ).unwrap_err();
+        assert_eq!(wrong_base.kind, SaveFailureKind::Changed);
+        assert_eq!(fs::read(&path).unwrap(), before);
+        let saved = origin.save_checked_with_private_history(
+            &second, Some(&stamp), &[], Some("Final save"), 4, Some(&private), original.source_manifest.as_deref(),
+        ).unwrap();
+        assert_eq!(saved.label, "Request two", "identical final state has one checkpoint");
+        assert_eq!(origin.load().unwrap().project, second);
+        let history = origin.history().unwrap();
+        assert_eq!(history.branch, "Alternative");
+        assert_eq!(history.versions.len(), 3);
+        assert_eq!(history.versions[0].created_at, 3);
+        assert_eq!(history.versions[1].label, "Request one");
+        assert_eq!(history.versions[1].created_at, 2);
+        assert_eq!(history.versions[1].parent, Some(original.version));
+        assert_eq!(origin.version_project(history.versions[1].id).unwrap(), first);
+        assert_eq!(version_row(&origin.connection, original.version).unwrap().unwrap().manifest, original_manifest);
+        assert_eq!(origin.switch_branch("Main").unwrap().source_schema, 14);
+        assert_eq!(fs::read(private.path()).unwrap(), private_before);
+    }
+
+    #[test]
+    fn first_save_as_copies_private_named_states_without_replacing_unapproved_files() {
+        let temporary = TempDir::new("first-save-as-history");
+        let private_path = temporary.project_path();
+        let base = project();
+        let private = ProjectDatabase::create(&private_path, &base, 1).unwrap();
+        let mut first = base.clone();
+        first.name = "A complete inline edit".into();
+        first.revision += 1;
+        private.checkpoint(&first, &private.stamp().unwrap(), "AI inline edit", 2).unwrap();
+        let mut latest = first.clone();
+        latest.name = "A later unsaved edit".into();
+        latest.revision += 1;
+        private.autosave(&latest, 3).unwrap();
+        let private_before = fs::read(&private_path).unwrap();
+
+        let path = private_path.with_file_name("Named.desegnos");
+        let created = ProjectDatabase::create_with_private_history(&path, &latest, 4, &private).unwrap();
+        let history = created.history().unwrap();
+        assert_eq!(history.versions.len(), 3);
+        assert_eq!(history.versions[0].label, "Saved");
+        assert_eq!(history.versions[1].label, "AI inline edit");
+        assert_eq!(created.version_project(history.versions[1].id).unwrap(), first);
+        assert_eq!(created.load().unwrap().project, latest);
+        assert_eq!(fs::read(&private_path).unwrap(), private_before);
+
+        let occupied_path = private_path.with_file_name("Occupied.desegnos");
+        let occupied = ProjectDatabase::create(&occupied_path, &project(), 1).unwrap();
+        let occupied_before = fs::read(&occupied_path).unwrap();
+        assert!(ProjectDatabase::create_with_private_history(&occupied_path, &latest, 4, &private).is_err());
+        let observed = occupied.stamp().unwrap();
+        let unauthorized = occupied.save_replacing_with_private_history(
+            &latest, &observed, false, &[], None, 4, Some(&private),
+        ).unwrap_err();
+        assert_eq!(unauthorized.kind, SaveFailureKind::DifferentProject);
+        assert_eq!(fs::read(&occupied_path).unwrap(), occupied_before);
+        let replaced = occupied.save_replacing_with_private_history(
+            &latest, &observed, true, &[], None, 4, Some(&private),
+        ).unwrap();
+        assert_eq!(replaced.label, "Saved");
+        assert_eq!(occupied.history().unwrap().versions[1].label, "AI inline edit");
+        assert_eq!(occupied.load().unwrap().project, latest);
+    }
+
+    #[test]
+    fn corrupted_second_private_checkpoint_rolls_back_the_entire_explicit_save() {
+        let temporary = TempDir::new("private-checkpoint-rollback");
+        let path = temporary.project_path();
+        let bytes = include_bytes!("../../../tests/fixtures/layout-v14-migration.sqlite");
+        fs::write(&path, bytes).unwrap();
+        let origin = ProjectDatabase::open(&path).unwrap();
+        let original = origin.load().unwrap();
+        let private = ProjectDatabase::create(&path.with_file_name("private.desegnos"), &original.project, 1).unwrap();
+        let private_stamp = private.stamp().unwrap();
+        let mut latest = original.project.clone();
+        for (time, label) in [(2, "Request one"), (3, "Request two")] {
+            latest.name = label.into();
+            latest.revision += 1;
+            private.checkpoint(&latest, &private_stamp, label, time).unwrap();
+        }
+        private.connection.execute("UPDATE versions SET manifest = X'7b' WHERE label = 'Request two'", []).unwrap();
+        let private_before = fs::read(private.path()).unwrap();
+        assert!(origin.save_checked_with_private_history(
+            &latest, Some(&origin.stamp().unwrap()), &[], None, 4, Some(&private), original.source_manifest.as_deref(),
+        ).is_err());
+        assert_eq!(&fs::read(&path).unwrap(), bytes);
+        assert_eq!(fs::read(private.path()).unwrap(), private_before);
+        assert_eq!(origin.history().unwrap().versions.len(), 1);
+    }
+
+    #[test]
+    fn save_as_keeps_private_checkpoints_already_committed_by_restore() {
+        let temporary = TempDir::new("save-as-private-history-restored");
+        let private_path = temporary.project_path();
+        let base = project();
+        let private = ProjectDatabase::create(&private_path, &base, 1).unwrap();
+        let mut first = base.clone();
+        first.name = "A request".into();
+        first.revision += 1;
+        private.checkpoint(&first, &private.stamp().unwrap(), "AI inline edit", 2).unwrap();
+        let version = private.history().unwrap().versions[0].id;
+        private.restore(version, 3).unwrap();
+        assert!(private.autosave_work().unwrap().is_none());
+        let target = private_path.with_file_name("Named.desegnos");
+        let saved = ProjectDatabase::create_with_private_history(&target, &first, 4, &private).unwrap();
+        let history = saved.history().unwrap();
+        assert_eq!(history.versions.len(), 3);
+        assert_eq!(history.versions[0].label, "Restored a version");
+        assert_eq!(history.versions[1].label, "AI inline edit");
+        assert_eq!(saved.load().unwrap().project, first);
+    }
+
 }

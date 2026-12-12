@@ -110,8 +110,9 @@ const LAYERS = {boundary: {x: 1200, y: 739}, top: {x: 1200, y: 768}};
 const SAVE = {name: {x: WINDOW.width / 2, y: WINDOW.height / 2 - 36}, submit: {x: WINDOW.width / 2 + 76, y: WINDOW.height / 2 + 86}};
 const RECENT_ROW = {x: 300, y: 392};
 
-const PAGE = {from: {x: 74, y: 59}, to: {x: 554, y: 483}};
-const PAGE_TWO = {from: {x: 810, y: 60}, to: {x: 1090, y: 204}};
+// Starting a drag on the horizontal ruler creates a guide, not an artboard.
+const PAGE = {from: {x: 74, y: 86}, to: {x: 554, y: 483}};
+const PAGE_TWO = {from: {x: 810, y: 86}, to: {x: 1090, y: 204}};
 const RECT = {from: {x: 114, y: 290}, to: {x: 374, y: 360}};
 const ELLIPSE = {from: {x: 404, y: 124}, to: {x: 522, y: 220}};
 const LINE = {from: {x: 404, y: 292}, to: {x: 522, y: 324}};
@@ -121,7 +122,6 @@ const MOVE = {from: {x: 170, y: 425}, to: {x: 230, y: 445}};
 const SECOND_RECT = {from: {x: 114, y: 129}, to: {x: 274, y: 209}};
 const DRAW_RECT_BUTTON = {x: 890, y: 110};
 const PASTE_INDEPENDENT = {x: 1108, y: 146};
-const REQUEST_LABEL = {x: 430, y: 102};
 
 let app = spawn(binary, [], {
   cwd: root,
@@ -196,24 +196,18 @@ const chunk = (name, path) => new Promise((resolve, reject) => {
 
 const shot = name => chunk(name, join(shots, name));
 
-async function readUntitledRequests() {
-  const script = `import sqlite3,json,sys,glob,os
-out=[]
-for path in glob.glob(os.path.join(sys.argv[1],'**','*.desegnos'),recursive=True):
-    try:
-        c=sqlite3.connect('file:'+path+'?mode=ro',uri=True)
-        row=c.execute('select manifest from versions order by id desc limit 1').fetchone()
-        if not row: continue
-        digest=json.loads(row[0]).get('settings')
-        if not digest: continue
-        blob=c.execute('select bytes from blobs where hash=?',(digest,)).fetchone()
-        if not blob: continue
-        settings=json.loads(blob[0])
-        if 'requests' in settings: out.append({'path':path,'requests':settings['requests']})
-    except Exception as error:
-        print(json.dumps({'path':path,'error':str(error)}),file=sys.stderr)
-print(json.dumps(out))`;
-  const {stdout} = await exec('python3', ['-c', script, join(process.env.DESEGNOS_DATA_DIR, 'untitled')],
+async function readInlineRequests() {
+  // The Request toolbar sends an inline request. Successful submission is
+  // durable in per-project Request History, not a pending generation item.
+  const script = `import glob,json,os,sys
+records=[]
+for path in glob.glob(os.path.join(sys.argv[1],'generation','*','inline-requests','*.json')):
+    with open(path) as handle:
+        record=json.load(handle)
+    assert record['source']=='inline'
+    records.append(record)
+print(json.dumps(records))`;
+  const {stdout} = await exec('python3', ['-c', script, process.env.DESEGNOS_DATA_DIR],
     {maxBuffer: 16 * 1024 * 1024});
   return JSON.parse(stdout || '[]');
 }
@@ -225,8 +219,9 @@ async function waitForRequest(text, predicate, label) {
   while (Date.now() < deadline) {
     assertRunning();
     try {
-      const projects = await readUntitledRequests();
-      seen = projects.flatMap(project => Array.isArray(project.requests) ? project.requests : []);
+      seen = (await readInlineRequests()).map(record => ({
+        ...record, text:record.history.find(turn=>turn.role==='user')?.text,
+      }));
       const match = seen.find(request => request.text === text && predicate(request));
       if (match) return match;
       lastError = null;
@@ -236,7 +231,9 @@ async function waitForRequest(text, predicate, label) {
     await delay(250);
   }
   throw Error(`${label}: request ${JSON.stringify(text)} was not persisted` +
-    (lastError ? ` (${lastError.message})` : ` (saw ${JSON.stringify(seen.map(request => request.text))})`));
+    (lastError ? ` (${lastError.message})` : ` (saw ${JSON.stringify(seen.map(
+      ({text, pageId, sizeId, elementIds, areaRect}) => ({text, pageId, sizeId, elementIds, areaRect}),
+    ))})`));
 }
 
 async function readProjectSettings(path) {
@@ -331,6 +328,10 @@ async function palette(query, row = 0) {
 }
 
 const goHome = async () => {
+  // Clicking a blank canvas while Request is active opens a text field that
+  // catches Ctrl+N. Dismiss overlays and switch to Select before focusing it.
+  await key('Escape');
+  await type('v');
   await clickAway();
   await delay(250);
   await key('N', ['Control']);
@@ -424,21 +425,25 @@ try {
     await delay(700);
   });
 
+  let pickedLayers;
   await step('12-Request-picks-two-layers-takes-typed-text-and-queues-a-pendi.png', async () => {
     await type('f');
     await delay(250);
-    await click(244, 324);
+    // Start with the ellipse: a draft opened at the rectangle covers the ellipse.
+    await click(460, 170, {modifiers: ['Shift']});
     await delay(400);
-    await click(MOVE.from.x, MOVE.from.y, {modifiers: ['Shift']});
+    await click(244, 324, {modifiers: ['Shift']});
     await delay(600);
     await type('Make these two layers one card');
     await delay(300);
     await key('Return');
-    await waitForRequest('Make these two layers one card',
-      request => request.targets.length >= 2, 'State 12');
+    pickedLayers = await waitForRequest('Make these two layers one card',
+      request => new Set(request.elementIds).size === 2 && request.pageId && request.sizeId
+        && request.areaRect == null, 'State 12');
   });
 
   await step('13-A-request-rectangle-drawn-over-a-layer-targets-it.png', async () => {
+    await key('Escape');
     await type('f');
     await delay(250);
     await drag(REQUEST_AREA);
@@ -446,14 +451,18 @@ try {
     await type('Turn this ellipse into a badge');
     await delay(300);
     await key('Return');
-    await waitForRequest('Turn this ellipse into a badge',
-      request => request.targets.length >= 1 && request.area?.shape?.kind === 'rect', 'State 13');
-    await delay(500);
-    await click(REQUEST_LABEL.x, REQUEST_LABEL.y);
-    await delay(700);
+    const area = await waitForRequest('Turn this ellipse into a badge',
+      request => request.elementIds.length === 1 && request.pageId && request.sizeId
+        && request.areaRect?.width > 0 && request.areaRect?.height > 0, 'State 13');
+    if (pickedLayers) {
+      assert.deepEqual([area.pageId, area.sizeId], [pickedLayers.pageId, pickedLayers.sizeId]);
+      assert.ok(pickedLayers.elementIds.includes(area.elementIds[0]),
+        'The request area targets the same ellipse assigned in the two-layer request');
+    }
   });
 
   await step('14-Select-the-text-layer-by-clicking-the-Select-button-and-move.png', async () => {
+    await key('Escape');
     await type('v');
     await delay(250);
     await click(MOVE.from.x, MOVE.from.y);

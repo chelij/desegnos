@@ -56,7 +56,7 @@ pub use layout_migration::{
 };
 pub use page_code::{
     PageCode, animation_declaration, animation_declaration_full, animation_preview_css,
-    check_layer_css, ensure_animation_keyframes, generate_layout_code, generate_page_code,
+    ensure_animation_keyframes, generate_layout_code, generate_page_code,
     migrate_project_to_code,
     patch_hover_effect, patch_managed_css, read_animation_preset, read_animation_spec,
     read_hover_effect, read_managed_css, visit_focused_css_rules,
