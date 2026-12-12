@@ -376,13 +376,13 @@ impl AppView {
                     if let Some(page) = release
                         && self.session.project().revision == prior_revision
                     {
-                        self.refresh_geometry_page(page);
+                        self.refresh_geometry_page(page, None);
                         cx.notify();
                     }
                 }
                 Err(error) => {
                     if let Some(page) = release {
-                        self.refresh_geometry_page(page);
+                        self.refresh_geometry_page(page, None);
                     }
                     if name == "set_element_request_draft" {
                         self.cache.remove("exit-after-request-drafts");
@@ -1004,9 +1004,11 @@ impl AppView {
                         .flatten()
                         .filter_map(|v| v.as_str().and_then(|s| Uuid::parse_str(s).ok()))
                         .collect();
+                    let size_id = value["sizeId"].as_str().and_then(|s| Uuid::parse_str(s).ok());
                     let key = super::requests::inline_history_key(
                         self.session.project().id,
                         page_id,
+                        size_id,
                         &element_ids,
                     );
                     let start = turns
@@ -1439,6 +1441,7 @@ impl AppView {
             return;
         };
         let page = delta.page_id;
+        let size = delta.size_id;
         let has_changes = delta.has_changes();
         if self.session.apply_geometry_delta(delta).is_err() {
             self.resync_workspace();
@@ -1455,7 +1458,7 @@ impl AppView {
         }));
         self.workspace = Value::Object(metadata);
         if has_changes {
-            self.refresh_geometry_page(page);
+            self.refresh_geometry_page(page, size);
         }
     }
 

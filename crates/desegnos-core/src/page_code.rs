@@ -1,6 +1,7 @@
 use crate::{Project, Result};
+use dom_query::{Document, Matcher, NodeRef};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -117,6 +118,174 @@ fn strip_leading_comments_and_ws(mut s: &str) -> &str {
         }
         return s;
     }
+}
+
+// A static DOM cannot enter interaction states or contain pseudo-elements.
+// Match their originating element, but leave attribute values and functional
+// pseudo-classes (such as :not([aria-hidden])) alone.
+fn selector_for_static_dom(selector: &str) -> String {
+    let bytes = selector.as_bytes();
+    let mut result = String::new();
+    let (mut start, mut i, mut nested) = (0, 0, 0usize);
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'"' | b'\'' => i = skip_string(bytes, i),
+            b'/' if bytes.get(i + 1) == Some(&b'*') => i = skip_comment(bytes, i),
+            b'[' | b'(' => {
+                nested += 1;
+                i += 1;
+            }
+            b']' | b')' => {
+                nested = nested.saturating_sub(1);
+                i += 1;
+            }
+            b':' if nested == 0 => {
+                let colon = i;
+                i += 1;
+                let is_pseudo_element = bytes.get(i) == Some(&b':');
+                i += usize::from(is_pseudo_element);
+                let name = i;
+                while bytes.get(i).is_some_and(|b| {
+                    b.is_ascii_alphanumeric() || !b.is_ascii() || matches!(b, b'-' | b'_')
+                }) {
+                    i += 1;
+                }
+                if !matches!(bytes.get(i), Some(b'(' | b'\\'))
+                    && (is_pseudo_element
+                        || matches!(
+                            selector[name..i].to_ascii_lowercase().as_str(),
+                            "hover"
+                                | "active"
+                                | "focus"
+                                | "focus-visible"
+                                | "focus-within"
+                                | "visited"
+                                | "before"
+                                | "after"
+                                | "first-letter"
+                                | "first-line"
+                        ))
+                {
+                    result.push_str(&selector[start..colon]);
+                    start = i;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    result.push_str(&selector[start..]);
+    result
+}
+
+fn visit_matching_rules(
+    css: &str,
+    nodes: &[NodeRef<'_>],
+    wrappers: &[&str],
+    max_rule_bytes: usize,
+    visit: &mut impl FnMut(String) -> bool,
+) -> bool {
+    let wrapper_bytes: usize = wrappers.iter().map(|header| header.len() + 5).sum();
+    for block in scan_blocks(css) {
+        let source = strip_leading_comments_and_ws(&css[block.header_start..block.block_end]);
+        let header =
+            strip_leading_comments_and_ws(&css[block.header_start..block.header_end]).trim();
+        if header.starts_with('@') {
+            // Do not send sibling rules from this conditional block.
+            if wrappers.len() < 16
+                && ["@media", "@supports", "@container", "@layer"]
+                    .iter()
+                    .any(|prefix| {
+                        header
+                            .get(..prefix.len())
+                            .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+                            && header[prefix.len()..]
+                                .starts_with(|c: char| c.is_whitespace() || c == '(')
+                    })
+            {
+                // The recursive call borrows both this header and the outer headers.
+                let mut nested = wrappers.to_vec();
+                nested.push(header);
+                if !visit_matching_rules(
+                    &css[block.body_start..block.body_end],
+                    nodes,
+                    &nested,
+                    max_rule_bytes,
+                    visit,
+                ) {
+                    return false;
+                }
+            }
+            continue;
+        }
+        if source.len().saturating_add(wrapper_bytes) > max_rule_bytes {
+            continue;
+        }
+        let selector = selector_for_static_dom(header);
+        if Matcher::new(&selector)
+            .is_ok_and(|selector| nodes.iter().any(|node| node.is_match(&selector)))
+        {
+            let mut rule = String::with_capacity(source.len() + wrapper_bytes);
+            for header in wrappers.iter() {
+                rule.push_str(header);
+                rule.push_str(" {\n");
+            }
+            rule.push_str(source);
+            for _ in 0..wrappers.len() {
+                rule.push_str("\n}");
+            }
+            if !visit(rule) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Visits rules that match focused elements or their children, in source order.
+/// Bounds matching to the first 256 descendants so a large selected container
+/// cannot turn context assembly into a whole-page style calculation.
+pub fn visit_focused_css_rules(
+    code: &PageCode,
+    ids: &[Uuid],
+    max_rule_bytes: usize,
+    mut visit: impl FnMut(String) -> bool,
+) {
+    if ids.is_empty() || code.css.is_empty() {
+        return;
+    }
+    let doc = Document::from(code.html.as_str());
+    let ids: HashSet<_> = ids.iter().copied().collect();
+    let elements = doc.select("[data-d], [data-desegnos-id]");
+    let roots = elements
+        .nodes()
+        .iter()
+        .filter(|node| {
+            node.attr("data-d")
+                .or_else(|| node.attr("data-desegnos-id"))
+                .as_deref()
+                .and_then(|value| Uuid::parse_str(value).ok())
+                .is_some_and(|id| ids.contains(&id))
+        })
+        .copied()
+        .collect::<Vec<_>>();
+    if roots.is_empty() {
+        return;
+    }
+    let mut seen = HashSet::new();
+    let nodes = roots
+        .iter()
+        .copied()
+        .chain(
+            roots
+                .iter()
+                .flat_map(NodeRef::descendants_it)
+                .filter(NodeRef::is_element)
+                .take(256),
+        )
+        .filter(|node| seen.insert(node.id))
+        .collect::<Vec<_>>();
+    visit_matching_rules(&code.css, &nodes, &[], max_rule_bytes, &mut visit);
 }
 
 fn normalized_header(css: &str, block: &CssBlock) -> String {
@@ -491,6 +660,27 @@ fn add_data_d_attributes(html: &str) -> String {
 }
 
 /// Generates real HTML, CSS, and JS for a single page from the current project using `web_codegen`.
+pub fn generate_layout_code(project: &Project, page_id: Uuid, size_id: Uuid) -> Result<PageCode> {
+    let page = project.page(page_id)?;
+    let size = page.size(size_id)
+        .ok_or_else(|| crate::Error("The selected layout no longer exists.".into()))?;
+    let code = if project.schema_version == crate::layout_migration::LEGACY_LAYOUT_SCHEMA_VERSION {
+        page.code.as_ref()
+    } else {
+        size.code.as_ref()
+    };
+    if let Some(code) = code {
+        return Ok(code.clone());
+    }
+    let document = crate::CanvasDocument::single_layout(project, page_id, size_id)?;
+    let js = document.patch_script(page_id);
+    Ok(PageCode {
+        html: add_data_d_attributes(&document.html),
+        css: document.css,
+        js,
+    })
+}
+
 pub fn generate_page_code(project: &Project, page_id: Uuid) -> Result<PageCode> {
     let document = crate::CanvasDocument::single_page(project, page_id)?;
     let js = document.patch_script(page_id);
@@ -501,9 +691,26 @@ pub fn generate_page_code(project: &Project, page_id: Uuid) -> Result<PageCode> 
     })
 }
 
-/// Populates `Page::code` for any page that does not yet have HTML/CSS/JS source.
-/// Returns `Ok(true)` if one or more pages were migrated, `Ok(false)` if already code-first.
+/// Populates authored source only for layouts that do not yet have HTML/CSS/JS.
 pub fn migrate_project_to_code(project: &mut Project) -> Result<bool> {
+    if project.schema_version != crate::layout_migration::LEGACY_LAYOUT_SCHEMA_VERSION {
+        let mut generated = Vec::new();
+        for page in &project.pages {
+            for size in &page.sizes {
+                if size.code.is_none() {
+                    generated.push((page.id, size.id, generate_layout_code(project, page.id, size.id)?));
+                }
+            }
+        }
+        let changed = !generated.is_empty();
+        for (page, size, code) in generated {
+            let size = project.page_mut(page)?.size_mut(size)
+                .expect("the generated layout still exists");
+            size.code = Some(code);
+        }
+        return Ok(changed);
+    }
+    // Preserve the explicit v14 source conversion for the remaining migration helpers.
     let missing: Vec<Uuid> = project
         .pages
         .iter()
@@ -788,12 +995,21 @@ mod tests {
         );
         text.text = "Hello Dreamweaver".into();
         let elem_id = text.id;
-        project.pages[0].elements.push(text);
+        project.pages[0].sizes[0].elements.push(text);
+        let mut alternate = project.pages[0].base_size().clone();
+        alternate.id = Uuid::new_v4();
+        alternate.width = 390;
+        alternate.elements.clear();
+        alternate.code = Some(PageCode { html: "<p>Already authored</p>".into(), ..PageCode::default() });
+        project.pages[0].sizes.push(alternate);
 
         assert!(migrate_project_to_code(&mut project).unwrap());
         assert!(!migrate_project_to_code(&mut project).unwrap());
 
-        let code = project.page(page_id).unwrap().code.as_ref().unwrap();
+        let page = project.page(page_id).unwrap();
+        assert!(page.code.is_none());
+        assert_eq!(page.sizes[1].code.as_ref().unwrap().html, "<p>Already authored</p>");
+        let code = page.base_size().code.as_ref().unwrap();
         assert!(code.html.contains("Hello Dreamweaver"));
         assert!(code.html.contains(&format!("data-d=\"{elem_id}\"")));
         assert!(!code.css.is_empty());

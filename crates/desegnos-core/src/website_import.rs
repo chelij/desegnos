@@ -1318,10 +1318,14 @@ pub fn import_website(
         .fold(0.0_f64, f64::min);
     right += 160.0;
     let mut imported = ImportedWebsite::default();
+    let independent = project.schema_version >= 15;
     let mut element_total = project
         .pages
         .iter()
-        .map(|page| count_elements(&page.elements))
+        .map(|page| {
+            count_elements(&page.elements)
+                + page.sizes.iter().map(|layout| count_elements(&layout.elements)).sum::<usize>()
+        })
         .sum::<usize>();
     let pointer_room = crate::limits::MAX_POINTERS.saturating_sub(project.pointers.len());
     let mut pointer_total = 0usize;
@@ -1349,12 +1353,26 @@ pub fn import_website(
         if let Some(phone) = plan.phone {
             let phone_height = phone.height.clamp(1.0, 100_000.0).round() as u32;
             let phone_converter = make_converter(Vec::new());
-            let phone_elements =
+            let mut phone_elements =
                 phone_converter.body_elements(&phone.nodes, phone.width, phone_height);
-            let mut overrides = BTreeMap::new();
-            collect_overrides(&phone_elements, &mut overrides);
-            apply_overrides(&mut base_elements, &overrides, plan.phone_size_id);
+            let roots = if independent {
+                fn assign_ids(elements: &mut [Element], layout: Uuid) {
+                    for element in elements {
+                        element.id = stable_uuid(&format!("website:layout:{layout}:{}", element.id));
+                        assign_ids(&mut element.children, layout);
+                    }
+                }
+                assign_ids(&mut phone_elements, plan.phone_size_id);
+                phone_elements.into()
+            } else {
+                let mut overrides = BTreeMap::new();
+                collect_overrides(&phone_elements, &mut overrides);
+                apply_overrides(&mut base_elements, &overrides, plan.phone_size_id);
+                Default::default()
+            };
             phone_size.push(PageSize {
+                elements: roots,
+                code: None,
                 id: plan.phone_size_id,
                 label: "Phone".into(),
                 width: 390,
@@ -1369,6 +1387,8 @@ pub fn import_website(
                 .extend(phone_converter.warnings.iter().cloned());
         }
         let mut sizes = vec![PageSize {
+            elements: Default::default(),
+            code: None,
             id: plan.size_id,
             label: "Desktop".into(),
             width: DEFAULT_PICTURE_WIDTH,
@@ -1385,7 +1405,8 @@ pub fn import_website(
         };
         right = page_x + width + 160.0;
 
-        let page_elements = count_elements(&base_elements);
+        let page_elements = count_elements(&base_elements)
+            + sizes.iter().map(|layout| count_elements(&layout.elements)).sum::<usize>();
         if element_total + page_elements > crate::limits::MAX_ELEMENTS {
             imported.warnings.push(
                 "The remaining pages were left out to stay inside the project element limit."
@@ -1443,6 +1464,12 @@ pub fn import_website(
 
         let pointers = behaviour_pointers(plan.desktop, plan);
         script_ranges.push(script_start..imported.reference.len());
+        let elements = if independent {
+            sizes[0].elements = base_elements.into();
+            Default::default()
+        } else {
+            base_elements.into()
+        };
         let page = Page {
             id: plan.page_id,
             name: plan.name.clone(),
@@ -1452,7 +1479,7 @@ pub fn import_website(
             sizes,
             background: "#ffffff".into(),
             appearance: None,
-            elements: base_elements.into(),
+            elements,
             code: None,
         };
         for pointer in pointers {
@@ -1531,7 +1558,13 @@ fn layout_sitemap(
     let mut edges = Vec::new();
     for page in &imported.pages {
         let mut targets = Vec::new();
-        links(&page.elements, &paths, &mut targets);
+        if project.schema_version >= 15 {
+            for layout in &page.sizes {
+                links(&layout.elements, &paths, &mut targets);
+            }
+        } else {
+            links(&page.elements, &paths, &mut targets);
+        }
         edges.push(targets);
     }
     let home = routes.iter().position(|route| route == "/").unwrap_or(0);

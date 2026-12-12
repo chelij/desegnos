@@ -1,7 +1,7 @@
 use super::*;
 
 impl AppView {
-    pub(super) fn render_activity(&self, cx: &Context<Self>) -> Div {
+    pub(super) fn render_activity(&self, window_width: f64, cx: &Context<Self>) -> Div {
         let Some(job) = self.cache.get("export") else {
             return div();
         };
@@ -89,7 +89,7 @@ impl AppView {
         div()
             .absolute()
             .left(px((LEFT + 12.) as f32))
-            .right(px((self.right_inset() + 12.) as f32))
+            .right(px((self.right_inset(window_width) + 12.) as f32))
             .bottom(px(40.))
             .flex()
             .justify_center()

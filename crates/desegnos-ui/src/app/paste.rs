@@ -201,20 +201,32 @@ impl AppView {
         self.paste_default == Some(PasteMode::Linked)
     }
 
-    pub(super) fn clipboard_is_live(&self, data: &Value) -> bool {
-        data["projectId"] == json!(self.session.project().id)
+    pub(super) fn clipboard_can_link(&self, data: &Value, target: PasteTarget) -> bool {
+        let project = self.session.project();
+        data["projectId"] == json!(project.id)
             && data["sources"].as_array().is_some_and(|sources| {
-                sources.iter().all(|id| {
-                    serde_json::from_value::<Uuid>(id.clone())
-                        .is_ok_and(|id| self.session.project().element(id).is_some())
-                })
+                !sources.is_empty()
+                    && sources.iter().all(|value| {
+                        let Ok(id) = serde_json::from_value::<Uuid>(value.clone()) else {
+                            return false;
+                        };
+                        project.element_with_size(id).is_some_and(|(page, layout, _)| {
+                            !project.independent_layouts()
+                                || (page.id, layout.id) == (target.page, target.size)
+                        })
+                    })
             })
     }
 
     pub(super) fn open_paste_choice(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let linked = self.pastes_linked_by_default()
+            && self.paste_target(window).is_some_and(|target| {
+                self.cache.get("clipboard")
+                    .is_some_and(|data| self.clipboard_can_link(data, target))
+            });
         self.paste_choice = Some(PasteChoice {
             at: window.mouse_position(),
-            linked: self.pastes_linked_by_default(),
+            linked,
             use_default: false,
         });
         cx.notify();
@@ -239,7 +251,7 @@ impl AppView {
             let target = self.paste_target(window);
             self.paste_linked(data, target, cx);
         } else {
-            self.paste(false, window, cx);
+            self.paste_with_link_preference(false, false, window, cx);
         }
         cx.notify();
     }
@@ -316,7 +328,7 @@ impl AppView {
                 .child(label),
             );
         }
-        self.occlude_canvas(row.child(
+        row.child(
             div()
                 .id("paste-choice-default")
                 .flex()
@@ -343,7 +355,7 @@ impl AppView {
                 .text_color(t.accent_on)
                 .on_click(cx.listener(|s, _, w, cx| s.confirm_paste_choice(w, cx)))
                 .child("Paste"),
-        ))
+        )
         .into_any_element()
     }
 }
@@ -628,12 +640,12 @@ impl AppView {
             groups
                 .into_iter()
                 .filter_map(|((page_id, size_id, parent), elements)| {
-                    let page = project.page(page_id).ok()?;
+                    let layout = project.page(page_id).ok()?.size(size_id)?;
                     let index = match parent {
-                        Some(id) => super::project_panels::find_element(&page.elements, id)
+                        Some(id) => super::project_panels::find_element(&layout.elements, id)
                             .map(|element| element.children.len())
                             .unwrap_or_default(),
-                        None => page.elements.len(),
+                        None => layout.elements.len(),
                     };
                     Some(desegnos_core::CanvasInsertion {
                         page_id,

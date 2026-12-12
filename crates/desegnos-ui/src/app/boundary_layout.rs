@@ -96,10 +96,41 @@ fn rows(project: &Project) -> Vec<(Uuid, PageSize, Rect)> {
                 next += width + gap;
                 rect
             };
-            result.push((page.id, size.clone(), rect));
+            result.push((page.id, geometry(size), rect));
         }
     }
     result
+}
+
+/// Geometry-only copy for placement and pointer motion; authored code is not
+/// needed by these consumers and can be much larger than a layout rectangle.
+pub(super) fn geometry(size: &PageSize) -> PageSize {
+    PageSize {
+        id: size.id,
+        label: size.label.clone(),
+        width: size.width,
+        height: size.height,
+        kind: size.kind,
+        x: size.x,
+        y: size.y,
+        elements: Default::default(),
+        code: None,
+    }
+}
+
+pub(super) fn page_geometry(page: &desegnos_core::Page) -> desegnos_core::Page {
+    desegnos_core::Page {
+        id: page.id,
+        name: page.name.clone(),
+        path: page.path.clone(),
+        included: page.included,
+        output: page.output,
+        sizes: page.sizes.iter().map(geometry).collect(),
+        background: page.background.clone(),
+        appearance: page.appearance,
+        elements: Default::default(),
+        code: None,
+    }
 }
 
 pub(super) fn boundary_rects(project: &Project) -> Vec<(Uuid, Rect)> {
@@ -303,7 +334,7 @@ pub(super) fn place(
     let mut items = project
         .pages
         .iter()
-        .flat_map(|p| p.sizes.iter().map(move |s| (p.id, s.clone())))
+        .flat_map(|p| p.sizes.iter().map(move |s| (p.id, geometry(s))))
         .collect::<Vec<_>>();
     if let Some((_, existing)) = items.iter_mut().find(|(_, s)| s.id == size.id) {
         *existing = size.clone();

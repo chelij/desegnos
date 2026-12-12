@@ -5,7 +5,7 @@ use desegnos_core::{
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params, types::{Value as SqlValue, ValueRef}};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet, HashMap},
     hash::{DefaultHasher, Hash, Hasher},
     fs::{self, File, OpenOptions},
@@ -103,6 +103,10 @@ impl SaveFailure {
 #[derive(Clone, Debug)]
 pub struct LoadedProject {
     pub project: Project,
+    /// The stored schema before the working project was upgraded in memory.
+    pub source_schema: u32,
+    /// The v14 saved manifest fingerprint, used to bind a private recovery.
+    pub source_manifest: Option<String>,
     pub branch: String,
     pub version: i64,
     pub created_at: i64,
@@ -162,6 +166,7 @@ struct CachedBoundary {
     metadata_json: Arc<[u8]>,
     hash: String,
     roots: std::sync::Weak<Vec<Element>>,
+    layout_roots: Vec<std::sync::Weak<Vec<Element>>>,
 }
 
 type AutosaveCache = BTreeMap<Uuid, CachedBoundary>;
@@ -171,6 +176,7 @@ pub struct ProjectDatabase {
     _lock: Arc<File>,
     connection: Connection,
     autosave_cache: RefCell<AutosaveCache>,
+    saved_schema: Cell<Option<(i64, u32)>>,
 }
 
 impl ProjectDatabase {
@@ -197,7 +203,12 @@ impl ProjectDatabase {
             return Ok(None);
         }
         let mut project = self.load()?.project;
-        if project.pages.iter().all(|page| page.code.is_some()) {
+        if project
+            .pages
+            .iter()
+            .flat_map(|page| &page.sizes)
+            .all(|size| size.code.is_some())
+        {
             return Ok(None);
         }
         let backup = legacy_backup_path(&self.path, now)?;
@@ -260,6 +271,7 @@ impl ProjectDatabase {
             _lock: Arc::new(lock),
             connection,
             autosave_cache: RefCell::default(),
+            saved_schema: Cell::default(),
         })
     }
 
@@ -332,6 +344,7 @@ impl ProjectDatabase {
             _lock: Arc::clone(&self._lock),
             connection,
             autosave_cache: RefCell::new(AutosaveCache::new()),
+            saved_schema: Cell::new(self.saved_schema.get()),
         })
     }
 
@@ -339,10 +352,15 @@ impl ProjectDatabase {
         let (branch, version) = current_head(&self.connection)?;
         let row = version_row(&self.connection, version)?
             .ok_or_else(|| Error("This project's current version is missing.".into()))?;
-        let project = project_from_manifest(&self.connection, &row.manifest)?;
+        let (project, source_schema) =
+            project_from_manifest_with_schema(&self.connection, &row.manifest)?;
         let project = overlay_export_record(&self.connection, &branch, project)?;
+        self.saved_schema.set(Some((version, source_schema)));
         Ok(LoadedProject {
             project,
+            source_schema,
+            source_manifest: (source_schema == desegnos_core::LEGACY_LAYOUT_SCHEMA_VERSION)
+                .then(|| digest(&row.manifest)),
             branch,
             version,
             created_at: row.created_at,
@@ -413,6 +431,7 @@ impl ProjectDatabase {
         initialize_tables(&transaction, project, now)?;
         transaction.commit().map_err(io)?;
         self.autosave_cache.borrow_mut().clear();
+        self.saved_schema.set(None);
         Ok(())
     }
 
@@ -465,6 +484,24 @@ impl ProjectDatabase {
         let parent = edit_head.unwrap_or(saved_head);
         let previous = version_row(&transaction, parent)?
             .ok_or_else(|| Error("This project's current version is missing.".into()))?;
+        let schema = match self.saved_schema.get() {
+            Some((version, schema)) if version == saved_head => schema,
+            _ => {
+                let schema = if parent == saved_head {
+                    stored_schema(&transaction, &previous.manifest)?
+                } else {
+                    let saved = version_row(&transaction, saved_head)?
+                        .ok_or_else(|| Error("This project's saved version is missing.".into()))?;
+                    stored_schema(&transaction, &saved.manifest)?
+                };
+                self.saved_schema.set(Some((saved_head, schema)));
+                schema
+            }
+        };
+        ensure(
+            schema == project.schema_version,
+            "Keep the layout upgrade in private recovery until the project is saved.",
+        )?;
         let stored_pictures = stored_picture_parts(&previous.manifest);
         let (manifest, next_cache) = write_autosave_parts(
             &transaction,
@@ -620,10 +657,14 @@ impl ProjectDatabase {
         transaction.commit().map_err(io)?;
         let row = version_row(&self.connection, head)?
             .ok_or_else(|| Error("That alternative's version is missing.".into()))?;
-        let project = project_from_manifest(&self.connection, &row.manifest)?;
+        let (project, source_schema) =
+            project_from_manifest_with_schema(&self.connection, &row.manifest)?;
         let project = overlay_export_record(&self.connection, name, project)?;
         Ok(LoadedProject {
             project,
+            source_schema,
+            source_manifest: (source_schema == desegnos_core::LEGACY_LAYOUT_SCHEMA_VERSION)
+                .then(|| digest(&row.manifest)),
             branch: name.to_owned(),
             version: head,
             created_at: row.created_at,
@@ -1174,22 +1215,7 @@ fn write_autosave_parts(
     previous: &AutosaveCache,
 ) -> Result<(Vec<u8>, AutosaveCache)> {
     let mut header = project_parts::split_project_header(project)?;
-    for page in &project.pages {
-        if let Some(code) = &page.code {
-            header.insert(
-                project_parts::code_html_part(page.id),
-                PartData::Code(code.html.as_bytes().to_vec()),
-            );
-            header.insert(
-                project_parts::code_css_part(page.id),
-                PartData::Code(code.css.as_bytes().to_vec()),
-            );
-            header.insert(
-                project_parts::code_js_part(page.id),
-                PartData::Code(code.js.as_bytes().to_vec()),
-            );
-        }
-    }
+    project_parts::add_code_parts(project, &mut header);
     let mut hashes = serde_json::Map::new();
     let mut next = AutosaveCache::new();
     let mut remaining = MAX_AUTOSAVE_CACHE_BYTES;
@@ -1197,7 +1223,18 @@ fn write_autosave_parts(
     let mut metadata_json = Vec::new();
     let cold = previous.is_empty()
         && project.pages.len() >= 8
-        && project.pages.iter().map(|p| p.elements.len()).sum::<usize>() >= 512;
+        && project
+            .pages
+            .iter()
+            .map(|p| {
+                p.elements.len()
+                    + p.sizes
+                        .iter()
+                        .map(|size| size.elements.len())
+                        .sum::<usize>()
+            })
+            .sum::<usize>()
+            >= 512;
     let mut prepared: std::collections::VecDeque<(Vec<u8>, Vec<u8>)> =
         std::collections::VecDeque::new();
     let mut contains = connection
@@ -1212,9 +1249,10 @@ fn write_autosave_parts(
                 pages: impl Iterator<Item = &'a Page>,
             ) -> Result<std::collections::VecDeque<(Vec<u8>, Vec<u8>)>> {
                 fn encode_page(page: &Page) -> Result<(Vec<u8>, Vec<u8>)> {
-                    let typed = serde_json::to_vec(page).map_err(io)?;
+                    let page = project_parts::boundary_without_code(page);
+                    let typed = serde_json::to_vec(page.as_ref()).map_err(io)?;
                     let canonical = project_parts::canonical_json_owned(
-                        serde_json::to_value(page).map_err(io)?,
+                        serde_json::to_value(page.as_ref()).map_err(io)?,
                     );
                     Ok((typed, canonical))
                 }
@@ -1259,28 +1297,29 @@ fn write_autosave_parts(
         if remaining == 0 {
             prepared_page = None;
         }
-        let page_without_code = if page.code.is_some() {
-            let mut stripped = page.clone();
-            stripped.code = None;
-            Some(stripped)
-        } else {
-            None
-        };
-        let boundary_page = page_without_code.as_ref().unwrap_or(page);
+        let boundary_page = project_parts::boundary_without_code(page);
         let (prepared_typed, prepared_canonical) = match prepared_page {
-            Some((typed, canonical)) if page.code.is_none() => (Some(typed), Some(canonical)),
+            Some((typed, canonical)) => (Some(typed), Some(canonical)),
             _ => (None, None),
         };
         metadata_json.clear();
         if remaining > 0 || previous.contains_key(&page.id) {
-            let metadata = Page {
+            let mut metadata = Page {
                 elements: RootElements::new(),
                 code: None,
-                ..boundary_page.clone()
+                ..boundary_page.as_ref().clone()
             };
+            for size in &mut metadata.sizes {
+                size.elements = RootElements::new();
+            }
             serde_json::to_writer(&mut metadata_json, &metadata).map_err(io)?;
         }
-        let cached = cached_boundary(&mut contains, boundary_page, &metadata_json, previous)?;
+        let cached = cached_boundary(
+            &mut contains,
+            boundary_page.as_ref(),
+            &metadata_json,
+            previous,
+        )?;
         let (hash, typed) = match cached {
             Some(old) => (old.hash.clone(), Some(Arc::clone(&old.typed_json))),
             None => {
@@ -1288,7 +1327,8 @@ fn write_autosave_parts(
                 if remaining > 0 {
                     match prepared_typed {
                         Some(typed) => typed_json = typed,
-                        None => serde_json::to_writer(&mut typed_json, boundary_page).map_err(io)?,
+                        None => serde_json::to_writer(&mut typed_json, boundary_page.as_ref())
+                            .map_err(io)?,
                     }
                 }
                 let fallback = previous.get(&page.id).filter(|old| {
@@ -1304,7 +1344,7 @@ fn write_autosave_parts(
                         let bytes = match prepared_canonical {
                             Some(canonical) => canonical,
                             None => project_parts::canonical_json_owned(
-                                serde_json::to_value(boundary_page).map_err(io)?,
+                                serde_json::to_value(boundary_page.as_ref()).map_err(io)?,
                             ),
                         };
                         let hash = digest(&bytes);
@@ -1331,6 +1371,11 @@ fn write_autosave_parts(
                         metadata_json: metadata,
                         hash: hash.clone(),
                         roots: page.elements.witness(),
+                        layout_roots: page
+                            .sizes
+                            .iter()
+                            .map(|size| size.elements.witness())
+                            .collect(),
                     },
                 );
             }
@@ -1358,6 +1403,12 @@ fn cached_boundary<'a>(
     if metadata_json.is_empty()
         || cached.metadata_json.as_ref() != metadata_json
         || !page.elements.matches_witness(&cached.roots)
+        || page.sizes.len() != cached.layout_roots.len()
+        || page
+            .sizes
+            .iter()
+            .zip(&cached.layout_roots)
+            .any(|(size, root)| !size.elements.matches_witness(root))
     {
         return Ok(None);
     }
@@ -1386,7 +1437,9 @@ fn write_manifest(
                 hashes.insert(name, serde_json::Value::String(hash));
             }
             project_parts::PartData::Code(bytes) => {
-                let hash = digest(bytes);
+                // A valid script such as `null` or `[]` can be byte-identical
+                // to a JSON part. Their stored kinds must not collide.
+                let hash = format!("code:{}", digest(bytes));
                 connection
                     .execute(
                         "INSERT OR IGNORE INTO blobs(hash, kind, bytes) VALUES (?1, ?2, ?3)",
@@ -1426,6 +1479,13 @@ thread_local! {
 }
 
 fn project_from_manifest(connection: &Connection, manifest: &[u8]) -> Result<Project> {
+    project_from_manifest_with_schema(connection, manifest).map(|(project, _)| project)
+}
+
+fn project_from_manifest_with_schema(
+    connection: &Connection,
+    manifest: &[u8],
+) -> Result<(Project, u32)> {
     let hashes: BTreeMap<String, String> = serde_json::from_slice(manifest)
         .map_err(|error| Error(format!("A version's manifest is damaged: {error}")))?;
     let mut by_hash = BTreeMap::<_, Vec<_>>::new();
@@ -1483,7 +1543,28 @@ fn project_from_manifest(connection: &Connection, manifest: &[u8]) -> Result<Pro
         by_hash.is_empty(),
         "A version refers to a stored part that is missing.",
     )?;
-    project_parts::join_project(&parts)
+    project_parts::join_project_with_schema(&parts)
+}
+
+fn stored_schema(connection: &Connection, manifest: &[u8]) -> Result<u32> {
+    let hashes: BTreeMap<String, String> = serde_json::from_slice(manifest).map_err(io)?;
+    let settings = hashes
+        .get(project_parts::SETTINGS)
+        .ok_or_else(|| Error("A stored version is missing its settings.".into()))?;
+    let bytes: Vec<u8> = connection
+        .query_row(
+            "SELECT bytes FROM blobs WHERE hash = ?1 AND kind = 'json'",
+            [settings],
+            |row| row.get(0),
+        )
+        .map_err(io)?;
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Settings {
+        schema_version: u32,
+    }
+    let settings: Settings = serde_json::from_slice(&bytes).map_err(io)?;
+    Ok(settings.schema_version)
 }
 
 fn save_in(
@@ -1503,9 +1584,23 @@ fn save_in(
         "This file is a different project. Save a copy with a new name.".to_string(),
     )?;
     let (branch, saved_head) = current_head(connection)?;
+    let saved = version_row(connection, saved_head)?;
+    let schema_changed = match &saved {
+        Some(row) => stored_schema(connection, &row.manifest)? != project.schema_version,
+        None => false,
+    };
+    if schema_changed {
+        // An explicit save writes the migrated working state. Old, unsaved
+        // v14 recovery entries are not promoted into the saved history.
+        clear_autosave(connection)?;
+    }
     let pending_edit = pending_edit_head(connection, saved_head)?;
     let head = pending_edit.unwrap_or(saved_head);
-    let previous = version_row(connection, head)?;
+    let previous = if head == saved_head {
+        saved
+    } else {
+        version_row(connection, head)?
+    };
     let stored_pictures = previous
         .as_ref()
         .map(|row| stored_picture_parts(&row.manifest))
@@ -1536,7 +1631,7 @@ fn save_in(
     let amend = previous
         .as_ref()
         .filter(|previous| {
-            allow_amend && !checkpoint_history && {
+            allow_amend && !schema_changed && !checkpoint_history && {
                 previous.branch == branch
                     && now.saturating_sub(previous.created_at) <= AMEND_WINDOW_MS
             }
@@ -2165,15 +2260,14 @@ mod tests {
         assert_eq!(database.history().unwrap().versions.len(), 3);
 
         let transaction = database.connection.unchecked_transaction().unwrap();
-        let child =
-            insert_version(&transaction, Some(next), "Child", now + 10, "Child", b"{}").unwrap();
-        set_head(&transaction, DEFAULT_BRANCH, child).unwrap();
+        let manifest = version_row(&transaction, next).unwrap().unwrap().manifest;
+        insert_version(&transaction, Some(next), "Child", now + 10, "Child", &manifest).unwrap();
         transaction.commit().unwrap();
         let mut fourth = project.clone();
         fourth.name = "Fourth".into();
-        let after_child = version_at(&database, &fourth, now + 20, "Fourth");
+        let after_child = version_at(&database, &fourth, now + 2 * AMEND_WINDOW_MS + 2, "Fourth");
         assert_ne!(
-            after_child, child,
+            after_child, next,
             "a version with children keeps its history"
         );
     }
@@ -2320,7 +2414,7 @@ mod tests {
         for (index, time) in times.iter().enumerate() {
             let mut changed = project.clone();
             changed.revision = index as u64 + 1;
-            changed.pages[0].elements[0].text = format!("Version {index}");
+            changed.pages[0].sizes[0].elements[0].text = format!("Version {index}");
             versions.push(version_at(&database, &changed, *time, &format!("V{index}")));
         }
         let before_blobs: i64 = database
@@ -2377,10 +2471,8 @@ mod tests {
         let project = project();
         let mut page = project.pages[0].clone();
         page.sizes[0].x = 0.0;
-        let metadata = Page {
-            elements: RootElements::new(),
-            ..page.clone()
-        };
+        let mut metadata = page.clone();
+        metadata.sizes[0].elements = RootElements::new();
         let metadata_json = serde_json::to_vec(&metadata).unwrap();
         let typed_json = serde_json::to_vec(&page).unwrap();
         let hash = "cached-boundary";
@@ -2402,6 +2494,11 @@ mod tests {
                 metadata_json: Arc::from(metadata_json.as_slice()),
                 hash: hash.into(),
                 roots: page.elements.witness(),
+                layout_roots: page
+                    .sizes
+                    .iter()
+                    .map(|size| size.elements.witness())
+                    .collect(),
             },
         );
         let mut contains = connection
@@ -2416,11 +2513,9 @@ mod tests {
 
         let mut signed_zero = page.clone();
         signed_zero.sizes[0].x = -0.0;
-        let signed_zero_metadata = serde_json::to_vec(&Page {
-            elements: RootElements::new(),
-            ..signed_zero.clone()
-        })
-        .unwrap();
+        let mut signed_zero_metadata = signed_zero.clone();
+        signed_zero_metadata.sizes[0].elements = RootElements::new();
+        let signed_zero_metadata = serde_json::to_vec(&signed_zero_metadata).unwrap();
         assert!(
             cached_boundary(&mut contains, &signed_zero, &signed_zero_metadata, &previous)
                 .unwrap()
@@ -2428,7 +2523,7 @@ mod tests {
         );
 
         let mut mutated = page.clone();
-        mutated.elements.clear();
+        mutated.sizes[0].elements.clear();
         assert!(
             cached_boundary(&mut contains, &mutated, &metadata_json, &previous)
                 .unwrap()

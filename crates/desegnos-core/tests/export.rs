@@ -18,7 +18,7 @@ fn rect(x: f64, y: f64, width: f64, height: f64) -> Rect {
 }
 
 fn project() -> Project {
-    Project::new(
+    let mut project = Project::new(
         "Export".into(),
         Viewport {
             width: 800,
@@ -26,7 +26,9 @@ fn project() -> Project {
         },
         Appearance::Light,
     )
-    .unwrap()
+    .unwrap();
+    project.schema_version = 14;
+    project
 }
 
 fn apply(project: &Project, command: Command) -> Project {
@@ -138,6 +140,8 @@ fn export_packet_lists_hidden_hooks_including_nested_and_size_overrides() {
     );
     project.pages[0].elements.push(parent);
     project.pages[0].sizes.push(PageSize {
+        elements: Default::default(),
+        code: None,
         id: phone,
         label: "Phone".into(),
         width: 390,
@@ -204,6 +208,8 @@ fn preview_exports_every_included_boundary_and_keeps_the_chosen_page() {
                 name: name.into(),
                 path: path.into(),
                 size: PageSize {
+                    elements: Default::default(),
+                    code: None,
                     id: Uuid::new_v4(),
                     label: "Desktop".into(),
                     width: 800,
@@ -536,6 +542,8 @@ fn direct_project() -> Project {
             name: "Image".into(),
             path: "/hero".into(),
             size: PageSize {
+                elements: Default::default(),
+                code: None,
                 id: Uuid::new_v4(),
                 label: "Desktop".into(),
                 width: 640,

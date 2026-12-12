@@ -4,13 +4,14 @@ use desegnos_core::{
 };
 use serde_json::{Value, json};
 
-fn fixture(template: CanvasTemplate, overlap: bool) -> Session {
-    let mut session = Session::adopt(
-        Project::untitled("Synthetic geometry".into(), Appearance::Light, template).unwrap(),
-    )
-    .unwrap();
+fn fixture(template: CanvasTemplate, legacy_overrides: bool) -> Session {
+    let mut project = Project::untitled("Synthetic geometry".into(), Appearance::Light, template).unwrap();
+    if legacy_overrides {
+        project.schema_version = 14;
+    }
+    let mut session = Session::adopt(project).unwrap();
     let shape_count = 20;
-    let (width, height, spacing) = if overlap {
+    let (width, height, spacing) = if legacy_overrides {
         (320., 180., 8.)
     } else {
         (8., 8., 20.)
@@ -29,6 +30,7 @@ fn fixture(template: CanvasTemplate, overlap: bool) -> Session {
         })
         .collect();
     let project = session.project();
+    let size_id = project.pages[0].base_size_id();
     session
         .execute(
             project.revision,
@@ -38,7 +40,7 @@ fn fixture(template: CanvasTemplate, overlap: bool) -> Session {
                 index: 0,
                 elements,
                 picture_data_uri: None,
-                size_id: None,
+                size_id: Some(size_id),
             },
         )
         .unwrap();
@@ -55,7 +57,7 @@ fn compact_move_matches_full_history_and_rebuilds_equivalent_bounds() {
         let mut host = fixture(CanvasTemplate::SocialImage, false);
         let start = host.project().clone();
         let page = &start.pages[0];
-        let element = &page.elements[0];
+        let element = &page.base_size().elements[0];
         let command = Command::MoveElements {
             moves: vec![ElementMove {
                 id: element.id,
@@ -112,7 +114,7 @@ fn wrong_project_or_malformed_second_change_is_atomic() {
     let page = &base.pages[0];
     let command = Command::UpdateElements {
         page_id: page.id,
-        patches: page.elements[..2]
+        patches: page.base_size().elements[..2]
             .iter()
             .map(|element| ElementPatch {
                 id: element.id,
@@ -133,6 +135,8 @@ fn wrong_project_or_malformed_second_change_is_atomic() {
     assert_eq!(reply["changes"].as_array().unwrap().len(), 2);
     for key in [
         "wrong project",
+        "wrong layout",
+        "invalid rectangle",
         "duplicate",
         "invalid index",
         "wrong element",
@@ -140,9 +144,11 @@ fn wrong_project_or_malformed_second_change_is_atomic() {
         let mut broken = reply.clone();
         match key {
             "wrong project" => broken["projectId"] = json!(uuid::Uuid::new_v4()),
+            "wrong layout" => broken["sizeId"] = json!(uuid::Uuid::new_v4()),
+            "invalid rectangle" => broken["changes"][1]["rect"]["width"] = json!(-1.0),
             "duplicate" => broken["changes"][1] = broken["changes"][0].clone(),
             "invalid index" => broken["changes"][1]["index"] = json!(99),
-            _ => broken["changes"][1]["element"]["id"] = json!(uuid::Uuid::new_v4()),
+            _ => broken["changes"][1]["id"] = json!(uuid::Uuid::new_v4()),
         }
         let mut client = Session::adopt(base.clone()).unwrap();
         let history = client.history();
@@ -150,6 +156,39 @@ fn wrong_project_or_malformed_second_change_is_atomic() {
         assert_eq!(client.project(), &base, "{key}");
         assert_eq!(client.history(), history, "{key}");
     }
+}
+
+#[test]
+fn sparse_layout_replacement_validates_full_element_before_applying_any_change() {
+    let mut host = fixture(CanvasTemplate::SocialImage, false);
+    let before = host.project().clone();
+    let page = &before.pages[0];
+    let command = Command::UpdateElements {
+        page_id: page.id,
+        patches: page.base_size().elements[..2]
+            .iter()
+            .map(|element| ElementPatch {
+                id: element.id,
+                style: Some(ElementStyle {
+                    opacity: 0.5,
+                    ..element.style.clone()
+                }),
+                ..ElementPatch::default()
+            })
+            .collect(),
+    };
+    let delta = host
+        .execute_with_geometry_delta(before.revision, command, Some(page.id))
+        .unwrap()
+        .expect("sparse layout replacement");
+    let wire = serde_json::to_value(delta).unwrap();
+    let mut invalid = wire.clone();
+    invalid["changes"][1]["element"]["style"]["opacity"] = json!(2.0);
+    let mut mirror = Session::adopt(before.clone()).unwrap();
+    assert!(mirror.apply_geometry_delta(from_wire(&invalid)).is_err());
+    assert_eq!(mirror.project(), &before);
+    mirror.apply_geometry_delta(from_wire(&wire)).unwrap();
+    assert_eq!(mirror.project(), host.project());
 }
 
 #[test]
@@ -332,7 +371,7 @@ fn signed_zero_move_keeps_bytes_equal_to_authoritative_reply() {
     let mut host = fixture(CanvasTemplate::SocialImage, false);
     let before = host.project().clone();
     let page = &before.pages[0];
-    let element = &page.elements[0];
+    let element = &page.base_size().elements[0];
     assert_eq!(element.rect.x.to_bits(), 0.0f64.to_bits());
     let command = Command::UpdateElements {
         page_id: page.id,
@@ -355,7 +394,7 @@ fn signed_zero_move_keeps_bytes_equal_to_authoritative_reply() {
     let mut mirror = Session::adopt(before).unwrap();
     mirror.apply_geometry_delta(from_wire(&wire)).unwrap();
     assert_eq!(
-        host.project().pages[0].elements[0].rect.x.to_bits(),
+        host.project().pages[0].base_size().elements[0].rect.x.to_bits(),
         (-0.0f64).to_bits()
     );
     assert_eq!(
@@ -369,7 +408,7 @@ fn compact_undo_and_redo_match_the_authoritative_revisions() {
     let mut host = fixture(CanvasTemplate::SocialImage, false);
     let start = host.project().clone();
     let page = &start.pages[0];
-    let element = &page.elements[0];
+    let element = &page.base_size().elements[0];
     let command = Command::MoveElements {
         moves: vec![ElementMove {
             id: element.id,
@@ -435,7 +474,7 @@ fn zero_geometry_change_still_gets_an_exact_empty_receipt() {
     let mut host = fixture(CanvasTemplate::SocialImage, false);
     let before = host.project().clone();
     let page = &before.pages[0];
-    let element = &page.elements[0];
+    let element = &page.base_size().elements[0];
     let command = Command::UpdateElements {
         page_id: page.id,
         patches: vec![ElementPatch {
@@ -471,7 +510,7 @@ fn snapshot_steps_keep_the_full_history_fallback_inside_mixed_history() {
     let mut host = fixture(CanvasTemplate::SocialImage, false);
     let start = host.project().clone();
     let page = &start.pages[0];
-    let element = &page.elements[0];
+    let element = &page.base_size().elements[0];
     let move_command = Command::MoveElements {
         moves: vec![ElementMove {
             id: element.id,
@@ -517,7 +556,7 @@ fn multi_page_snapshot_changes_keep_the_full_history_fallback() {
     let start = host.project().clone();
     let source = &start.pages[0];
     let target = &start.pages[1];
-    let element = &source.elements[0];
+    let element = &source.base_size().elements[0];
     let command = Command::MoveElements {
         moves: vec![ElementMove {
             id: element.id,
@@ -530,7 +569,7 @@ fn multi_page_snapshot_changes_keep_the_full_history_fallback() {
         }],
     };
     host.execute(start.revision, command).unwrap();
-    assert!(start.pages[0].elements.len() > 1 && start.pages[1].elements.is_empty());
+    assert!(start.pages[0].base_size().elements.len() > 1 && start.pages[1].base_size().elements.is_empty());
     assert!(
         host.undo_with_geometry_delta().unwrap().is_none(),
         "a change spanning two pages must publish the full project"

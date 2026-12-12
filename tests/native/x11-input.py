@@ -216,6 +216,14 @@ def main():
         if action == "inspect":
             print(json.dumps(result))
             return
+        if action == "activate":
+            active = request.get("active")
+            if type(active) is not bool:
+                raise RuntimeError("Activation must be a boolean")
+            set_focus(display, target["id"] if active else root, 2, 0)
+            sync(display, 0)
+            print(json.dumps(result))
+            return
         if action == "resize":
             width, height = request.get("width"), request.get("height")
             if not (
@@ -370,13 +378,23 @@ def main():
             time.sleep(0.15)
             result["hoverCursor"] = cursor_signature()
 
+        down_pixel = request.get("mouseDownPixel")
+        if down_pixel is not None:
+            if action != "click":
+                raise RuntimeError("Mouse-down sampling needs an owned window click")
+            down_pixel = point(down_pixel)
+            get_image = bind(x, "XGetImage", pointer,
+                [pointer, window, integer, integer, c.c_uint, c.c_uint, ulong, integer])
+            get_pixel = bind(x, "XGetPixel", ulong, [pointer, integer, integer])
+            destroy_image = bind(x, "XDestroyImage", integer, [pointer])
+
         if action in ("click", "drag"):
             count = request.get("count", 1) if action == "click" else 1
             if type(count) is not int or not 1 <= count <= 2:
                 raise RuntimeError("Only one click or a bounded double-click is allowed")
             pressed_button = request.get("button", 1)
-            if pressed_button not in (1, 3) or action == "drag" and pressed_button != 1:
-                raise RuntimeError("Only primary dragging or primary/secondary clicks are allowed")
+            if pressed_button not in (1, 2, 3) or action == "drag" and pressed_button != 1:
+                raise RuntimeError("Only primary dragging or three-button clicks are allowed")
             if type(request.get("cancelDrag", False)) is not bool:
                 raise RuntimeError("Invalid drag cancellation flag")
             for index_click in range(count):
@@ -384,7 +402,19 @@ def main():
                     raise RuntimeError("XTEST refused the pointer press")
                 pressed = True
                 sync(display, 0)
-                time.sleep(0.04)
+                press_ms = request.get("pressMs", 40)
+                if type(press_ms) is not int or not 40 <= press_ms <= 250:
+                    raise RuntimeError("Invalid pointer press duration")
+                time.sleep(press_ms / 1000)
+                if down_pixel is not None:
+                    picture = get_image(display, root, *down_pixel, 1, 1, 0xffffffff, 2)
+                    if not picture:
+                        raise RuntimeError("Could not read the owned mouse-down pixel")
+                    try:
+                        rgb = get_pixel(picture, 0, 0)
+                        result["mouseDownPixel"] = [(rgb >> shift) & 255 for shift in (16, 8, 0)]
+                    finally:
+                        destroy_image(picture)
                 if action == "drag":
                     if sample_pan is not None:
                         sample_pan()
@@ -428,7 +458,7 @@ def main():
                 time.sleep(0.02)
         if action == "key":
             name, count = request.get("key"), request.get("count", 1)
-            if name not in ("Left", "Right", "Up", "Down", "Home", "End", "Escape", "Return", "Tab", "L", "K", "A", "C", "D", "I", "T", "X", "V", "R", "Q", "Z", "Y", "S", "N", "O", "bracketleft", "bracketright", "equal", "minus", "slash", "0", "1", "2", "Page_Down", "Page_Up", "F1", "F2", "F10", "space", "Delete", "BackSpace") or type(count) is not int or not 1 <= count <= 20:
+            if name not in ("Left", "Right", "Up", "Down", "Home", "End", "Escape", "Return", "Tab", "L", "K", "A", "C", "D", "F", "I", "J", "T", "X", "V", "R", "Q", "Z", "Y", "S", "N", "O", "bracketleft", "bracketright", "equal", "minus", "slash", "0", "1", "2", "Page_Down", "Page_Up", "F1", "F2", "F10", "space", "Delete", "BackSpace") or type(count) is not int or not 1 <= count <= 20:
                 raise RuntimeError("Only bounded navigation and file-picker key sequences are allowed")
             code = keysym_to_code(display, string_to_keysym(name.encode()))
             if not code:

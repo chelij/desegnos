@@ -62,10 +62,12 @@ pub fn load_fonts(cx: &mut App) {
 }
 
 pub fn apply_fonts(cx: &mut App) {
+    let surface = tokens(cx).surface.into();
     let theme = gpui_component::Theme::global_mut(cx);
     theme.font_family = FONT_UI.into();
     theme.mono_font_family = FONT_MONO.into();
     theme.font_size = px(TEXT_SM);
+    std::sync::Arc::make_mut(&mut theme.highlight_theme).style.editor_background = Some(surface);
 }
 
 pub fn tracked(

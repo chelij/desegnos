@@ -6,6 +6,30 @@ use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use uuid::Uuid;
 
+pub(crate) fn layer_trees<'a>(
+    project: &Project,
+    page: &'a Page,
+    size_id: Option<Uuid>,
+) -> impl Iterator<Item = &'a [crate::Element]> {
+    let independent = project.independent_layouts();
+    std::iter::once(page.elements.as_slice())
+        .filter(move |_| !independent)
+        .chain(
+            page.sizes.iter()
+                .filter(move |size| independent && size_id.is_none_or(|id| id == size.id))
+                .map(|size| size.elements.as_slice()),
+        )
+}
+
+pub(crate) fn layer_on_page<'a>(
+    project: &Project,
+    page: &'a Page,
+    size_id: Option<Uuid>,
+    id: Uuid,
+) -> Option<&'a crate::Element> {
+    layer_trees(project, page, size_id).find_map(|roots| crate::elements::find_element(roots, id))
+}
+
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum PointerState {
@@ -61,12 +85,12 @@ pub fn pointer_target_description(
         PointerTarget::Element {
             page_id,
             element_id,
-            ..
+            size_id,
         } => {
             let Some(page) = project.pages.iter().find(|page| page.id == *page_id) else {
                 return "A layer on a page that no longer exists.".into();
             };
-            let Some(element) = crate::elements::find_element(&page.elements, *element_id) else {
+            let Some(element) = layer_on_page(project, page, *size_id, *element_id) else {
                 return format!(
                     "A layer on {} ({}) that no longer exists.",
                     page.name, page.path
@@ -115,8 +139,7 @@ pub fn pointer_target_value(
             size_id,
         } => {
             let page = project.pages.iter().find(|page| page.id == *page_id);
-            let element =
-                page.and_then(|page| crate::elements::find_element(&page.elements, *element_id));
+            let element = page.and_then(|page| layer_on_page(project, page, *size_id, *element_id));
             serde_json::json!({
                 "kind": "element",
                 "pageId": page_id,
@@ -204,17 +227,21 @@ impl Project {
     ) -> (BTreeSet<Uuid>, BTreeSet<Uuid>) {
         let mut elements = self.element_subtree_ids(element_id);
         let mut pages = BTreeSet::new();
+        let layout = self.independent_layouts().then(|| self.layout_owner(element_id)).flatten();
+        let within = |size: Option<Uuid>| {
+            !self.independent_layouts() || size.is_none_or(|size| layout == Some((page_id, size)))
+        };
         for pointer in &self.pointers {
             let source_matches = match &pointer.from {
                 PointerSource::Element {
                     page_id: source_page_id,
                     element_id: source_element,
-                    ..
-                } => *source_page_id == page_id && elements.contains(source_element),
+                    size_id,
+                } => *source_page_id == page_id && within(*size_id) && elements.contains(source_element),
                 PointerSource::Boundary {
                     page_id: source_page_id,
-                    ..
-                } => *source_page_id == page_id,
+                    size_id,
+                } => *source_page_id == page_id && within(*size_id),
             };
             if !source_matches || !pointer_grants_change(pointer) {
                 continue;
@@ -223,16 +250,28 @@ impl Project {
                 PointerTarget::Element {
                     page_id: target_page,
                     element_id: target_element,
-                    ..
+                    size_id,
                 } => {
+                    if self.independent_layouts()
+                        && !self.layout_owner(*target_element).is_some_and(|(owner, size)| {
+                            owner == *target_page && size_id.is_none_or(|id| id == size)
+                        })
+                    {
+                        continue;
+                    }
                     elements.extend(self.element_subtree_ids(*target_element));
                     pages.insert(*target_page);
                 }
-                PointerTarget::Boundary { page_id, .. } => {
+                PointerTarget::Boundary { page_id, size_id } => {
                     pages.insert(*page_id);
                     if let Some(page) = self.pages.iter().find(|page| page.id == *page_id) {
-                        for root in &page.elements {
-                            crate::elements::collect_ids(std::slice::from_ref(root), &mut elements);
+                        // A v14 boundary had one shared tree. For an unqualified v15 boundary
+                        // on this page, stay on the source layout; elsewhere use its base.
+                        let target = self.independent_layouts().then(|| size_id
+                            .or_else(|| layout.filter(|(source, _)| source == page_id).map(|(_, size)| size))
+                            .unwrap_or_else(|| page.base_size_id()));
+                        for roots in layer_trees(self, page, target) {
+                            crate::elements::collect_ids(roots, &mut elements);
                         }
                     }
                 }
@@ -244,6 +283,10 @@ impl Project {
 
     pub fn pointers_touching(&self, page_id: Uuid, element_id: Uuid) -> Vec<&Pointer> {
         let ids = self.element_subtree_ids(element_id);
+        let layout = self.independent_layouts().then(|| self.layout_owner(element_id)).flatten();
+        let within = |size: Option<Uuid>| {
+            !self.independent_layouts() || size.is_none_or(|size| layout == Some((page_id, size)))
+        };
         self.pointers
             .iter()
             .filter(|pointer| {
@@ -251,23 +294,23 @@ impl Project {
                     PointerSource::Element {
                         page_id: source_page,
                         element_id: source_element,
-                        ..
-                    } => *source_page == page_id && ids.contains(source_element),
+                        size_id,
+                    } => *source_page == page_id && within(*size_id) && ids.contains(source_element),
                     PointerSource::Boundary {
                         page_id: source_page,
-                        ..
-                    } => *source_page == page_id,
+                        size_id,
+                    } => *source_page == page_id && within(*size_id),
                 };
                 let to_matches = match &pointer.to {
                     PointerTarget::Element {
                         page_id: target_page,
                         element_id: target_element,
-                        ..
-                    } => *target_page == page_id && ids.contains(target_element),
+                        size_id,
+                    } => *target_page == page_id && within(*size_id) && ids.contains(target_element),
                     PointerTarget::Boundary {
                         page_id: target_page,
-                        ..
-                    } => *target_page == page_id,
+                        size_id,
+                    } => *target_page == page_id && within(*size_id),
                     PointerTarget::Reference { .. } | PointerTarget::Url { .. } => false,
                 };
                 from_matches || to_matches
@@ -321,8 +364,9 @@ impl Project {
         }
         let mut endpoints = (self.pointers.len() >= 64
             && self.pages.iter().any(|page| {
-                page.elements.len() >= 128
-                    || page.elements.iter().any(|element| !element.children.is_empty())
+                layer_trees(self, page, None).any(|roots| {
+                    roots.len() >= 128 || roots.iter().any(|element| !element.children.is_empty())
+                })
             }))
         .then(HashMap::new);
         self.pointers
@@ -347,8 +391,8 @@ impl Project {
                         && recorded.is_none_or(|recorded| recorded.comment != pointer.comment)
                 };
                 let broken = match &mut endpoints {
-                    Some(endpoints) => pointer.is_broken_with(self, |page, id| {
-                        indexed_element_missing(endpoints, page, id)
+                    Some(endpoints) => pointer.is_broken_with(self, |page, size, id| {
+                        indexed_element_missing(endpoints, self, page, size, id)
                     }),
                     None => pointer.is_broken(self),
                 };
@@ -382,11 +426,10 @@ pub fn source_description(project: &Project, source: &PointerSource) -> String {
         PointerSource::Element {
             page_id,
             element_id,
-            ..
+            size_id,
         } => {
             let page = project.pages.iter().find(|page| page.id == *page_id);
-            let element =
-                page.and_then(|page| crate::elements::find_element(&page.elements, *element_id));
+            let element = page.and_then(|page| layer_on_page(project, page, *size_id, *element_id));
             match (page, element) {
                 (Some(page), Some(element)) => format!(
                     "layer \"{}\" on page {} ({})",
@@ -412,7 +455,7 @@ fn endpoint_missing(
     page_id: Uuid,
     element_id: Option<Uuid>,
     size_id: Option<Uuid>,
-    element_missing: impl FnOnce(&Page, Uuid) -> bool,
+    element_missing: impl FnOnce(&Page, Option<Uuid>, Uuid) -> bool,
 ) -> bool {
     project
         .pages
@@ -420,7 +463,13 @@ fn endpoint_missing(
         .find(|page| page.id == page_id)
         .is_none_or(|page| {
             size_id.is_some_and(|size| page.size(size).is_none())
-                || element_id.is_some_and(|id| element_missing(page, id))
+                || element_id.is_some_and(|id| {
+                    element_missing(page, size_id, id)
+                        && !(project.independent_layouts() && !project.linked.is_empty()
+                            && project.layout_owner(id).is_some_and(|(owner, size)| {
+                                owner == page_id && size_id.is_none_or(|id| id == size)
+                            }))
+                })
         })
 }
 
@@ -432,14 +481,18 @@ struct PageEndpoints {
 }
 
 fn indexed_element_missing(
-    endpoints: &mut HashMap<Uuid, PageEndpoints>,
+    endpoints: &mut HashMap<(Uuid, Option<Uuid>), PageEndpoints>,
+    project: &Project,
     page: &Page,
+    size: Option<Uuid>,
     id: Uuid,
 ) -> bool {
-    if page.elements.iter().take(8).any(|element| element.id == id) {
+    let size = project.independent_layouts().then_some(size).flatten();
+    let roots = || layer_trees(project, page, size);
+    if roots().any(|roots| roots.iter().take(8).any(|element| element.id == id)) {
         return false;
     }
-    let cached = endpoints.entry(page.id).or_default();
+    let cached = endpoints.entry((page.id, size)).or_default();
     if cached.slow_lookups < 8 || cached.visited < 2048 {
         fn contains(elements: &[crate::Element], id: Uuid, visited: &mut usize) -> bool {
             elements.iter().any(|element| {
@@ -448,7 +501,7 @@ fn indexed_element_missing(
             })
         }
         cached.slow_lookups += 1;
-        return !contains(&page.elements, id, &mut cached.visited);
+        return !roots().any(|roots| contains(roots, id, &mut cached.visited));
     }
     let elements = cached.elements.get_or_insert_with(|| {
         fn collect(elements: &[crate::Element], ids: &mut HashSet<Uuid>) {
@@ -457,8 +510,10 @@ fn indexed_element_missing(
                 collect(&element.children, ids);
             }
         }
-        let mut ids = HashSet::with_capacity(page.elements.len());
-        collect(&page.elements, &mut ids);
+        let mut ids = HashSet::new();
+        for roots in roots() {
+            collect(roots, &mut ids);
+        }
         ids
     });
     !elements.contains(&id)
@@ -466,14 +521,14 @@ fn indexed_element_missing(
 
 impl crate::model::Pointer {
     pub fn is_broken(&self, project: &Project) -> bool {
-        self.is_broken_with(project, |page, id| {
-            crate::elements::find_element(&page.elements, id).is_none()
+        self.is_broken_with(project, |page, size_id, id| {
+            layer_on_page(project, page, size_id, id).is_none()
         })
     }
     fn is_broken_with(
         &self,
         project: &Project,
-        mut element_missing: impl FnMut(&Page, Uuid) -> bool,
+        mut element_missing: impl FnMut(&Page, Option<Uuid>, Uuid) -> bool,
     ) -> bool {
         let mut missing = |page, element, size| {
             endpoint_missing(project, page, element, size, &mut element_missing)
@@ -613,6 +668,7 @@ mod conflict_tests {
     #[test]
     fn indexed_pointer_endpoints_follow_the_current_project() {
         let mut project = project();
+        project.schema_version = crate::LEGACY_LAYOUT_SCHEMA_VERSION;
         let page = &mut project.pages[0];
         let page_id = page.id;
         let size_id = page.base_size_id();
@@ -669,5 +725,33 @@ mod conflict_tests {
         assert_eq!(check(&project), 87);
         project.pages[0].sizes.clear();
         assert_eq!(check(&project), 130);
+    }
+
+    #[test]
+    fn qualified_pointer_endpoints_do_not_resolve_to_a_sibling_layout() {
+        let mut project = Project::untitled(
+            "Independent pointer endpoints".into(),
+            Appearance::Light,
+            crate::CanvasTemplate::Website,
+        ).unwrap();
+        let page = &mut project.pages[0];
+        let (page_id, desktop, mobile) = (page.id, page.sizes[0].id, page.sizes[2].id);
+        let layer = crate::empty_element(crate::ElementKind::Box, crate::Rect {
+            x: 0., y: 0., width: 20., height: 20.,
+        });
+        let id = layer.id;
+        page.sizes[2].elements.push(layer);
+        let mut pointer = Pointer {
+            id: Uuid::new_v4(),
+            from: PointerSource::Boundary { page_id, size_id: Some(mobile) },
+            to: PointerTarget::Element { page_id, element_id: id, size_id: Some(mobile) },
+            comment: "Mobile-only target".into(), kind: Default::default(), wiring: None,
+            play: None, play_comment: String::new(),
+        };
+        assert!(!pointer.is_broken(&project));
+        assert_eq!(pointer_target_value(&project, &pointer.to, pointer.kind)["label"], "Box");
+        pointer.to = PointerTarget::Element { page_id, element_id: id, size_id: Some(desktop) };
+        assert!(pointer.is_broken(&project));
+        assert!(pointer_target_value(&project, &pointer.to, pointer.kind)["label"].is_null());
     }
 }

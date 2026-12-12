@@ -102,14 +102,46 @@ fn rectangle_edit_change_set_must_include_derived_sibling_changes() {
     use desegnos_core::{CanvasTemplate, ElementKind, Rect, empty_element};
     use serde_json::json;
 
-    for (template, linked) in [
+    for (template, legacy_overrides) in [
         (CanvasTemplate::SocialImage, false),
+        (CanvasTemplate::Website, false),
         (CanvasTemplate::Website, true),
     ] {
-        let mut session =
-            Session::new(Project::untitled("Layout".into(), Appearance::Light, template).unwrap())
-                .unwrap();
-        let page_id = session.project().home_page_id;
+        let mut project = Project::untitled("Layout".into(), Appearance::Light, template).unwrap();
+        if legacy_overrides {
+            // Only v14 uses one shared root set and packs the narrower sizes.
+            project.schema_version = 14;
+        }
+        let page_id = project.home_page_id;
+        let home = project.page(page_id).unwrap();
+        let size_id = home.base_size_id();
+        let other_layouts: Vec<_> = home.sizes[1..].iter().map(|size| size.id).collect();
+        let mut session = Session::new(project).unwrap();
+        if !legacy_overrides {
+            for &other in &other_layouts {
+                session
+                    .execute(
+                        session.project().revision,
+                        Command::InsertElements {
+                            page_id,
+                            parent_id: None,
+                            index: 0,
+                            elements: vec![empty_element(
+                                ElementKind::Box,
+                                Rect {
+                                    x: 7.0,
+                                    y: 32.0,
+                                    width: 48.0,
+                                    height: 40.0,
+                                },
+                            )],
+                            picture_data_uri: None,
+                            size_id: Some(other),
+                        },
+                    )
+                    .unwrap();
+            }
+        }
         let elements: Vec<_> = (0..10)
             .map(|i| {
                 empty_element(
@@ -134,7 +166,7 @@ fn rectangle_edit_change_set_must_include_derived_sibling_changes() {
                     index: 0,
                     elements,
                     picture_data_uri: None,
-                    size_id: None,
+                    size_id: Some(size_id),
                 },
             )
             .unwrap();
@@ -142,7 +174,10 @@ fn rectangle_edit_change_set_must_include_derived_sibling_changes() {
         for x in [8.0, 9.0, 8.0, 9.0] {
             let mut replay = session.project().clone();
             rect.x = x;
-            let patch = serde_json::from_value(json!({"id": moved_id, "rect": rect})).unwrap();
+            let patch = serde_json::from_value(json!({
+                "id": moved_id, "rect": rect, "size_id": size_id,
+            }))
+            .unwrap();
             session
                 .execute(
                     replay.revision,
@@ -155,11 +190,19 @@ fn rectangle_edit_change_set_must_include_derived_sibling_changes() {
             let authoritative = session.project();
             replay.revision = authoritative.revision;
             let mut changed = 0;
-            for (old, new) in replay.pages[0]
-                .elements
-                .iter_mut()
-                .zip(&authoritative.pages[0].elements)
-            {
+            let (before, after) = if legacy_overrides {
+                (
+                    &mut replay.pages[0].elements,
+                    &authoritative.pages[0].elements,
+                )
+            } else {
+                (
+                    &mut replay.pages[0].sizes[0].elements,
+                    &authoritative.pages[0].sizes[0].elements,
+                )
+            };
+            assert_eq!(before.len(), after.len());
+            for (old, new) in before.iter_mut().zip(after) {
                 assert_eq!(
                     old.id, new.id,
                     "rectangle edits keep the layer order and identity"
@@ -169,8 +212,13 @@ fn rectangle_edit_change_set_must_include_derived_sibling_changes() {
                     changed += 1;
                 }
             }
-            assert_eq!(&replay, authoritative);
-            if linked {
+            // The full project is the oracle, so unrelated v15 layout
+            // bytes must match without advancing their content.
+            assert_eq!(
+                serde_json::to_vec(&replay).unwrap(),
+                serde_json::to_vec(authoritative).unwrap()
+            );
+            if legacy_overrides {
                 assert!(
                     changed > 1,
                     "a one-layer echo drops derived linked-size edits"

@@ -259,7 +259,9 @@ fn page_canvas_has_dependants(project: &Project, page: &desegnos_core::Page) -> 
                 || embeds(&e.children, path)
         })
     }
-    project.pages.iter().any(|other| other.id != page.id && embeds(&other.elements, &page.path))
+    project.pages.iter().any(|other| {
+        other.id != page.id && other.sizes.iter().any(|layout| embeds(&layout.elements, &page.path))
+    })
         || project.linked.values().any(|definition| embeds(std::slice::from_ref(&definition.master), &page.path))
         || project.reference.iter().any(|item| {
             matches!(&item.kind, desegnos_core::ReferenceKind::Element { element, .. }
@@ -575,7 +577,7 @@ pub struct AppView {
     session: Session,
     display_project: Option<Project>,
     preview_generation: u64,
-    web_preview_css: Option<String>,
+    web_preview_css: Option<((Uuid, Uuid), String)>,
     hits: Vec<Hit>,
     hovered_layer: Option<(Uuid, Uuid, Uuid)>,
     canvas_bounds: Cell<(f64, f64, f64, f64)>,
@@ -592,9 +594,7 @@ pub struct AppView {
     drag_sprite: Option<canvas_tiles::DragSprite>,
     drag_sprite_epoch: u64,
     last_window_size: Option<(f64, f64)>,
-    code_drawer_open: bool,
-    code_drawer_tab: &'static str,
-    code_drawer_page: Option<(Uuid, u64, SharedString)>,
+    code: code_drawer::State,
     released_geometry_preview: Option<Uuid>,
     reference_preview_position: Option<Point<Pixels>>,
     tile_generation: u64,
@@ -642,10 +642,7 @@ pub struct AppView {
     first_page_focus: FocusHandle,
     start_focus: BTreeMap<String, FocusHandle>,
     web: Option<browser::BrowserView>,
-    #[cfg(target_os = "linux")]
-    canvas_web: canvas_pane::CanvasState,
-    #[cfg(target_os = "linux")]
-    canvas_guides: canvas_overlay::Guides,
+    cef_canvas: canvas_pane::CefCanvas,
     import_web: Option<browser::BrowserView>,
     import_html: Option<String>,
     messages: Rc<RefCell<Vec<Value>>>,
@@ -680,6 +677,7 @@ pub struct AppView {
     export_folders: BTreeMap<String, String>,
     home: bool,
     panel: Option<&'static str>,
+    floating: floating::FloatingPanels,
     settings_section: SettingsSection,
     menu_bounds: Rc<Cell<Bounds<Pixels>>>,
     menu_sub: Option<String>,
@@ -774,9 +772,7 @@ impl AppView {
             drag_sprite: None,
             drag_sprite_epoch: 0,
             last_window_size: None,
-            code_drawer_open: false,
-            code_drawer_tab: "css",
-            code_drawer_page: None,
+            code: Default::default(),
             released_geometry_preview: None,
             reference_preview_position: None,
             camera: [EMPTY_CAMERA_X, TOP, 1.],
@@ -823,10 +819,7 @@ impl AppView {
             first_page_focus: cx.focus_handle().tab_stop(true),
             start_focus: BTreeMap::new(),
             web: None,
-            #[cfg(target_os = "linux")]
-            canvas_web: Default::default(),
-            #[cfg(target_os = "linux")]
-            canvas_guides: Default::default(),
+            cef_canvas: Default::default(),
             import_web: None,
             import_html: None,
             messages: Rc::default(),
@@ -861,6 +854,7 @@ impl AppView {
             export_folders: BTreeMap::new(),
             home: true,
             panel: None,
+            floating: floating::FloatingPanels::default(),
             settings_section: SettingsSection::default(),
             menu_bounds: Rc::new(Cell::new(Bounds::default())),
             menu_sub: None,
@@ -927,6 +921,17 @@ impl AppView {
         app.usage.start(usage::now_ms());
         AppView::bind_palette_edges(cx);
         window.focus(&app.focus);
+        cx.observe_window_activation(window, |app, window, cx| {
+            app.cef_canvas.set_active(window.is_window_active());
+            app.refresh_code_focus(window, cx);
+        })
+        .detach();
+        cx.on_app_quit(|app, _| {
+            // The save/discard dialog can quit without closing the window first.
+            app.cef_canvas.shutdown();
+            std::future::ready(())
+        })
+        .detach();
         let entity = cx.entity().downgrade();
         window.on_window_should_close(cx, move |_, cx| {
             entity
@@ -945,10 +950,7 @@ impl AppView {
                         return false;
                     }
                     app.web = None;
-                    #[cfg(target_os = "linux")]
-                    {
-                        app.canvas_web = Default::default();
-                    }
+                    app.cef_canvas.shutdown();
                     app.import_web = None;
                     crate::platform::sync_browser();
                     true
@@ -956,12 +958,15 @@ impl AppView {
                 .unwrap_or(true)
         });
         let undo_entity = cx.entity().downgrade();
-        cx.intercept_keystrokes(move |event, _window, cx| {
+        cx.intercept_keystrokes(move |event, window, cx| {
             if !Self::is_history_shortcut(&event.keystroke) {
                 return;
             }
             let handled = undo_entity
-                .update(cx, |app, cx| app.history_shortcut(event.keystroke.modifiers.shift, cx))
+                .update(cx, |app, cx| {
+                    !app.code_has_focus(window, cx)
+                        && app.history_shortcut(event.keystroke.modifiers.shift, cx)
+                })
                 .unwrap_or(false);
             if handled {
                 cx.stop_propagation();
@@ -974,15 +979,7 @@ impl AppView {
             loop {
                 let delay = entity
                     .update(cx, |app, _| {
-                        #[cfg(target_os = "linux")]
-                        let browser_gesture = app.drag.is_some()
-                            || app.hold_pan
-                            || app.hold_zoom
-                            || app.canvas_web.needs_fast_input();
-                        #[cfg(not(target_os = "linux"))]
-                        let browser_gesture = false;
-                        if browser_gesture
-                            || !app.pending.is_empty()
+                        if !app.pending.is_empty()
                             || app.native_busy
                             || app.web.is_some()
                             || app.import_web.is_some()
@@ -1007,8 +1004,6 @@ impl AppView {
                 browser_backlog = crate::platform::pump_browser();
                 if entity
                     .update_in(cx, |app, _window, cx| {
-                        #[cfg(target_os = "linux")]
-                        app.handle_canvas_browser(_window, cx);
                         let rows = app.messages.borrow_mut().drain(..).collect::<Vec<_>>();
                         for row in rows {
                             app.browser_message(row, cx);
@@ -1131,6 +1126,7 @@ impl AppView {
         self.web.is_some() || self.preview_url.is_some() || self.preview_pending()
     }
     fn dismiss_preview(&mut self, cx: &mut Context<Self>) {
+        self.floating.cancel();
         self.preview_epoch += 1;
         self.preview_wait = None;
         self.preview_failed = false;
@@ -1142,31 +1138,34 @@ impl AppView {
         self.invoke("close_preview", json!({}), cx);
         cx.notify();
     }
-    fn preview_overlay(&self, window: &Window) -> (f64, f64, f64, f64) {
+    fn preview_rect(&self, window: &Window) -> Rect {
+        let viewport = window.viewport_size();
+        let width = f64::from(viewport.width);
+        let height = f64::from(viewport.height);
         let left = if self.panels_hidden {
             12.
         } else {
             f64::from(crate::theme::SPACE_4) + 44. + f64::from(crate::theme::SPACE_3) + 12.
         };
-        (
-            left,
-            TOP + 12.,
-            f64::from(window.viewport_size().width) - self.right_inset() - 12.,
-            f64::from(window.viewport_size().height)
-                - f64::from(crate::theme::STATUS_BAR_HEIGHT)
-                - 12.,
-        )
+        let top = TOP + 12.;
+        self.floating.rect("preview", Rect {
+            x: left,
+            y: top,
+            width: width - self.right_inset(width) - 12. - left,
+            height: height - f64::from(crate::theme::STATUS_BAR_HEIGHT) - 12. - top,
+        }, window)
     }
     fn preview_bounds(&self, window: &Window) -> wry::Rect {
-        const BAR: f64 = crate::theme::CONTROL_MD as f64 + 7.;
-        let (left, top, right, bottom) = self.preview_overlay(window);
+        const BAR: f64 = 36.;
+        // Leave the GPUI resize handles outside the native child surface.
+        const INSET: f64 = 8.;
+        let rect = self.preview_rect(window);
         wry::Rect {
-            position: wry::dpi::LogicalPosition::new(left + 1., top + BAR + 1.).into(),
+            position: wry::dpi::LogicalPosition::new(rect.x + INSET, rect.y + BAR + 1.).into(),
             size: wry::dpi::LogicalSize::new(
-                (right - left - 2.).max(100.),
-                (bottom - top - BAR - 2.).max(100.),
-            )
-            .into(),
+                (rect.width - 2. * INSET).max(1.),
+                (rect.height - BAR - INSET - 1.).max(1.),
+            ).into(),
         }
     }
     fn canvas_project(&self) -> &Project {
@@ -1193,7 +1192,7 @@ impl AppView {
             self.display_project = Some(project);
         }
     }
-    fn refresh_geometry_page(&mut self, page_id: Uuid) {
+    fn refresh_geometry_page(&mut self, page_id: Uuid, size_id: Option<Uuid>) {
         let project = self.session.project();
         if self.play.is_some()
             || self.width_preview.is_some()
@@ -1212,9 +1211,9 @@ impl AppView {
             return;
         }
         let generation = self.tile_generation + 1;
-        if let Some(replacement) =
-            Self::rebuild_page(project, page_id, &self.surfaces, &self.hits, generation)
-        {
+        if let Some(replacement) = Self::rebuild_layouts(
+            project, page_id, size_id, &self.surfaces, &self.hits, generation,
+        ) {
             self.apply_page_rebuild(generation, replacement);
         } else {
             self.refresh();
@@ -1233,25 +1232,50 @@ impl AppView {
         std::ops::Range<usize>,
         Vec<Hit>,
     )> {
+        Self::rebuild_layouts(project, page_id, None, current_surfaces, current_hits, generation)
+    }
+
+    fn rebuild_layouts(
+        project: &Project,
+        page_id: Uuid,
+        size_id: Option<Uuid>,
+        current_surfaces: &[Surface],
+        current_hits: &[Hit],
+        generation: u64,
+    ) -> Option<(
+        std::ops::Range<usize>,
+        Vec<Surface>,
+        std::ops::Range<usize>,
+        Vec<Hit>,
+    )> {
         let page = project.pages.iter().find(|page| page.id == page_id)?;
+        let sizes = match size_id {
+            Some(id) => std::slice::from_ref(page.size(id)?),
+            None => page.sizes.as_slice(),
+        };
         let surface_range = page_run(current_surfaces, |surface| {
-            surface.page == page_id && !surface.size.is_nil()
+            surface.page == page_id
+                && !surface.size.is_nil()
+                && size_id.is_none_or(|id| surface.size == id)
         })?;
-        let hit_range = page_run(current_hits, |hit| hit.page == page_id)?;
+        let hit_range = page_run(current_hits, |hit| {
+            hit.page == page_id && size_id.is_none_or(|id| hit.size == id)
+        })?;
         let previous: BTreeMap<(Uuid, Uuid), Surface> = current_surfaces[surface_range.clone()]
             .iter()
             .map(|surface| ((surface.page, surface.size), surface.clone()))
             .collect();
         let (mut surfaces, mut hits) = (Vec::new(), Vec::new());
-        Self::build_page_surfaces(
+        Self::build_layout_surfaces(
             project,
             page,
+            sizes,
             &previous,
             generation,
             (&mut surfaces, &mut hits),
             |_| {},
         );
-        if surfaces.len() != page.sizes.len() {
+        if surfaces.len() != sizes.len() {
             return None;
         }
         Some((surface_range, surfaces, hit_range, hits))
@@ -1361,6 +1385,18 @@ impl AppView {
         page: &desegnos_core::Page,
         previous: &BTreeMap<(Uuid, Uuid), Surface>,
         generation: u64,
+        output: (&mut Vec<Surface>, &mut Vec<Hit>),
+        play_elements: impl FnMut(&mut [Element]),
+    ) {
+        Self::build_layout_surfaces(project, page, &page.sizes, previous, generation, output, play_elements);
+    }
+
+    fn build_layout_surfaces(
+        project: &Project,
+        page: &desegnos_core::Page,
+        sizes: &[desegnos_core::PageSize],
+        previous: &BTreeMap<(Uuid, Uuid), Surface>,
+        generation: u64,
         (surfaces, hits): (&mut Vec<Surface>, &mut Vec<Hit>),
         mut play_elements: impl FnMut(&mut [Element]),
     ) {
@@ -1412,7 +1448,7 @@ impl AppView {
                 path.pop();
             }
         }
-        for size in &page.sizes {
+        for size in sizes {
             let mut elements = desegnos_core::resolve_for_size(project, page, size.id);
             play_elements(&mut elements);
             let forest = Arc::new(elements);
@@ -2076,7 +2112,7 @@ impl AppView {
                         cx.notify();
                     }),
                 )
-                .child(self.occlude_canvas(popup)),
+                .child(popup),
         )
     }
 
@@ -2106,8 +2142,7 @@ impl AppView {
         if !f32::from(d.x).is_finite() || !f32::from(d.y).is_finite() {
             return;
         }
-        #[cfg(target_os = "linux")]
-        self.canvas_web.note_wheel_input();
+        self.cef_wheel(e);
         if e.modifiers.control {
             if view::zoom_camera_for_wheel(&mut self.camera, e.position, d.y) {
                 self.detail_motion = Some(DetailMotion::Zoom(Instant::now() + DetailMotion::QUIET));
@@ -2166,6 +2201,9 @@ impl AppView {
 
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        static FRAME_TIMING: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let profile = (*FRAME_TIMING.get_or_init(|| std::env::var_os("DESEGNOS_FRAME_TIMING").is_some())
+            && self.drag.as_ref().is_some_and(|drag| drag.pan)).then(Instant::now);
         if !self.home
             && (window.focused(cx).is_none()
                 || window
@@ -2233,9 +2271,13 @@ impl Render for AppView {
         }
         self.scale_canvas_pictures(cx);
         if self.presenting() {
-            #[cfg(target_os = "linux")]
-            self.canvas_web.hide();
+            self.cef_canvas.hide();
             return self.render_presentation(window, cx).into_any_element();
+        }
+        #[cfg(target_os = "linux")]
+        if self.preview_open() || self.import_web.is_some() {
+            browser::sync_gtk_color_scheme(gpui_component::Theme::global(cx).mode
+                == gpui_component::ThemeMode::Dark);
         }
         self.open_preview(window, cx);
         self.open_import_browser(window, cx);
@@ -2243,8 +2285,20 @@ impl Render for AppView {
         let height = f64::from(window.viewport_size().height);
         if self.home {
             self.last_window_size = Some((width, height));
-            #[cfg(target_os = "linux")]
-            self.canvas_web.close();
+            if self.cef_canvas.close(window) {
+                self.tile_raster.discard();
+                for (_, tile) in std::mem::take(&mut self.tiles) {
+                    let _ = window.drop_image(tile.image);
+                }
+                window.request_atlas_upload_trim();
+                self.painted_tile_level = None;
+                // Let the renderer retire the previous scene's image textures
+                // even when Home has no further input or animation.
+                window.on_next_frame(|window, _| {
+                    window.refresh();
+                    window.on_next_frame(|window, _| window.refresh());
+                });
+            }
             return self.render_home(window, cx).into_any_element();
         }
         if let Some((old_w, old_h)) = self.last_window_size
@@ -2271,14 +2325,6 @@ impl Render for AppView {
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
             .on_key_up(cx.listener(Self::key_up))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|s, _, _, cx| {
-                    if s.context_menu.take().is_some() {
-                        cx.notify();
-                    }
-                }),
-            )
             .on_mouse_move(cx.listener(Self::movement))
             .on_mouse_up(
                 MouseButton::Left,
@@ -2299,7 +2345,7 @@ impl Render for AppView {
                 }),
             );
         let [x, y, z] = self.camera;
-        let canvas_width = (width - LEFT - self.right_inset()).max(100.);
+        let canvas_width = (width - LEFT - self.right_inset(width)).max(100.);
         let canvas_height = (height - TOP - 24.).max(100.);
         self.canvas_bounds
             .set((LEFT, TOP, LEFT + canvas_width, TOP + canvas_height));
@@ -2324,7 +2370,11 @@ impl Render for AppView {
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::up))
             .on_mouse_up_out(MouseButton::Middle, cx.listener(Self::up))
             .on_scroll_wheel(cx.listener(Self::scroll_canvas));
-        canvas = canvas.child(self.render_grid());
+        let web_artwork = self.sync_cef_canvas(window, cx);
+        self.sync_cef_code_highlights(web_artwork, window);
+        if web_artwork.is_none() {
+            canvas = canvas.child(self.render_grid());
+        }
         if self.tool == "select"
             && !self.hold_pan
             && !self.hold_zoom
@@ -2454,11 +2504,9 @@ impl Render for AppView {
                     );
             }
         }
-        #[cfg(target_os = "linux")]
-        let web_artwork = self.sync_canvas_pane(window, cx);
-        #[cfg(not(target_os = "linux"))]
-        let web_artwork = None;
-        let mut tiles = self.visible_tiles(width, height, window, cx, web_artwork);
+        let tiles = self.visible_tiles(width, height, window, cx, web_artwork);
+        let browser_images = self.cef_canvas.images();
+        let mut foreground = None;
         if let Some(sprite) = &self.drag_sprite
             && let Some(img) = &sprite.image
         {
@@ -2489,10 +2537,20 @@ impl Render for AppView {
                 None
             };
             if let Some(live_rect) = live_rect {
-                tiles.push((img.clone(), live_rect));
+                foreground = Some((img.clone(), live_rect));
             }
         }
-        canvas = canvas.child(canvas_tiles::paint_canvas_tiles(tiles, [x - LEFT, y - TOP], z));
+        canvas = canvas.child(canvas_tiles::paint_canvas_layers(
+            tiles, browser_images, foreground, [x - LEFT, y - TOP], z,
+        ));
+        if web_artwork.is_some() {
+            canvas = canvas.child(self.render_grid());
+        }
+        let drop_target = self.drag.as_ref()
+            .filter(|drag| !drag.pan && !drag.marquee && drag.item.is_none() && drag.resize.is_none()
+                && drag.dx.abs() + drag.dy.abs() > 2.)
+            .and_then(|drag| self.drag_target(drag))
+            .map(|(page, size)| (page, size.id));
         for p in &self.canvas_project().pages {
             for size in &p.sizes {
                 let selected = boundary_outline == Some((p.id, size.id));
@@ -2513,7 +2571,9 @@ impl Render for AppView {
                         .w(px(w + 2.))
                         .h(px(h + 2.))
                         .border_1()
-                        .border_color(if element_active {
+                        .border_color(if drop_target == Some((p.id, size.id)) {
+                            rgb(0x0d99ff)
+                        } else if element_active {
                             rgba(0x0d99ff8c)
                         } else {
                             chrome_color(0xe6e6e6, cx)
@@ -2571,12 +2631,21 @@ impl Render for AppView {
                 .h(px((rect.height * z) as f32))
                 .border_1()
         };
+        let accent = if gpui_component::Theme::global(cx).is_dark() {
+            rgb(0xfcc34f)
+        } else {
+            rgb(0xad6300)
+        };
+        for rect in self.code_highlight_rects(window) {
+            canvas = canvas.child(layer_outline(rect).border_color(accent).bg(Hsla::from(accent).alpha(0.15)));
+        }
         let hovered = self.hovered_layer.and_then(|(page, element, size)| {
             self.hits
                 .iter()
                 .find(|h| h.page == page && h.element.id == element && h.size == size)
         });
         if self.play.is_none()
+            && self.tool != "transform"
             && let Some(h) = hovered
         {
             canvas = canvas.child(layer_outline(h.rect).border_color(rgba(0x0d99ff8c)));
@@ -2588,7 +2657,7 @@ impl Render for AppView {
                 .iter()
                 .filter(|item| matches!(item, CanvasItem::Reference(_) | CanvasItem::Pointer(_)))
                 .count();
-        if items <= 1 {
+        if items <= 1 && self.tool != "transform" {
             for h in outlines {
                 canvas = canvas.child(layer_outline(h.rect).border_color(rgb(0x0d99ff)));
             }
@@ -2773,7 +2842,7 @@ impl Render for AppView {
         }
         if self.preview_open() {
             let t = crate::theme::tokens(cx);
-            let (left, top, right, bottom) = self.preview_overlay(window);
+            let preview_rect = self.preview_rect(window);
             let failed = self.preview_failed;
             let loading = !failed && (self.web.is_none() || self.preview_wait.is_some());
             let detached = self.web.as_ref().is_some_and(|web| web.detached());
@@ -2807,76 +2876,45 @@ impl Render for AppView {
                         )),
                 );
             }
+            let status = div()
+                .flex_1().min_w(px(0.)).truncate()
+                .text_size(px(crate::theme::TEXT_XS))
+                .font_weight(crate::theme::WEIGHT_MEDIUM)
+                .child(if self.preview_stale() { "Preview · Out of date" } else { "Preview" });
             let mut bar = div()
-                .flex_none()
-                .flex()
-                .items_center()
-                .gap(px(crate::theme::SPACE_2))
-                .px(px(crate::theme::SPACE_2))
-                .py(px(3.))
-                .border_b_1()
-                .border_color(t.border_soft)
-                .bg(t.surface)
-                .child(
-                    div()
-                        .text_size(px(crate::theme::TEXT_XS))
-                        .font_weight(crate::theme::WEIGHT_MEDIUM)
-                        .child("Preview"),
-                );
-            if self.preview_stale() {
-                bar = bar.child(
-                    div()
-                        .text_size(px(crate::theme::TEXT_XS))
-                        .text_color(t.warning)
-                        .child("Preview is out of date"),
-                );
-            }
-            bar = bar.child(div().flex_1());
+                .h(px(36.)).flex_none()
+                .flex().items_center().gap(px(crate::theme::SPACE_2))
+                .px(px(crate::theme::SPACE_4))
+                .border_b_1().border_color(t.border_soft).bg(t.surface_header)
+                .child(status);
             if self.preview_stale() {
                 bar = bar.child(self.button(
                     "refresh-preview",
                     "Refresh",
                     |s, _, cx| s.refresh_preview(cx),
                     cx,
-                ));
+                ).on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()));
             }
-            bar = bar.child(self.button(
-                "close-preview",
-                "Close (Esc)",
-                |s, _, cx| s.dismiss_preview(cx),
-                cx,
-            ));
-            let frame = if detached && !loading && !failed {
-                div()
-                    .absolute()
-                    .left(px(left as f32))
-                    .top(px(top as f32))
-                    .w(px(460.))
-                    .overflow_hidden()
-                    .rounded(px(crate::theme::RADIUS_LG))
-                    .border_1()
-                    .border_color(t.border)
-                    .bg(t.surface_raised)
-                    .shadow(t.shadow_2())
-                    .child(bar)
+            bar = bar.child(crate::ui::close_button("close-preview", cx)
+                .tooltip(crate::ui::tip("Close preview (Esc)"))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(|s, _, _, cx| s.dismiss_preview(cx))));
+            let controls = detached && !loading && !failed;
+            let (id, rect) = if controls {
+                ("preview-controls", self.floating.rect("preview-controls", Rect {
+                    width: 460., height: 36., ..preview_rect
+                }, window))
             } else {
-                div()
-                    .absolute()
-                    .left(px(left as f32))
-                    .top(px(top as f32))
-                    .right(px((width - right) as f32))
-                    .bottom(px((height - bottom) as f32))
-                    .flex()
-                    .flex_col()
-                    .overflow_hidden()
-                    .rounded(px(crate::theme::RADIUS_LG))
-                    .border_1()
-                    .border_color(t.border)
-                    .bg(t.surface_raised)
-                    .shadow(t.shadow_2())
-                    .child(bar)
-                    .child(content)
+                ("preview", preview_rect)
             };
+            let bar = self.floating_header(bar, id, rect, cx);
+            let frame = self.floating_card(
+                id,
+                rect,
+                !controls,
+                div().size_full().flex().flex_col().child(bar).when(!controls, |body| body.child(content)),
+                cx,
+            );
             root = root.child(frame);
         }
         root = root.child(self.render_header(window, cx));
@@ -2902,29 +2940,18 @@ impl Render for AppView {
             );
         }
         if self.minimap_visible(window) {
-            root = root.child(self.occlude_canvas(self.render_minimap(window, cx)));
+            root = root.child(self.render_minimap(window, cx));
         }
         if let Some(pill) = self.render_play_pill(window, cx) {
             root = root.child(pill);
         }
-        root = root.child(self.render_activity(cx));
+        root = root.child(self.render_activity(width, cx));
         let mut root = root.child(self.render_status(cx));
         if let Some(menu) = self.render_context_menu(window, cx) {
             root = root.child(menu);
         }
         root = root.child(self.render_layer_menu(window, cx));
-        let dock_panel = self
-            .panel
-            .filter(|panel| matches!(*panel, "history" | "export"));
-        if dock_panel.is_some() {
-            self.panel = None;
-        }
         let root = self.render_overlay(div().size_full().child(root), window, cx);
-        #[cfg(target_os = "linux")]
-        let root = root.child(self.canvas_mask_layer(cx));
-        if dock_panel.is_some() {
-            self.panel = dock_panel;
-        }
         let root = if let Some(cursor) = self.artwork_drag_cursor() {
             root.child(gpui::canvas(
                 |_, _, _| (),
@@ -2933,34 +2960,17 @@ impl Render for AppView {
         } else {
             root
         };
+        let root = root.children(profile.map(|start| {
+            let zoom = self.camera[2];
+            gpui::canvas(|_, _, _| (), move |_, _, _, _| {
+                static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+                let now = Instant::now();
+                eprintln!("desegnos-pan-paint {:.3} {:.3} {:.3}", zoom,
+                    now.duration_since(*EPOCH.get_or_init(|| now)).as_secs_f64() * 1000.,
+                    now.duration_since(start).as_secs_f64() * 1000.);
+            }).absolute().size_0()
+        }));
         root.into_any_element()
-    }
-}
-
-impl AppView {
-    fn occlude_canvas<E: ParentElement>(&self, element: E) -> E {
-        #[cfg(target_os = "linux")]
-        {
-            if self.home {
-                return element;
-            }
-            let occluders = self.canvas_web.occluders.clone();
-            element.child(
-                gpui::canvas(
-                    move |bounds, window, _| {
-                        let clip = window.content_mask().bounds;
-                        if bounds.intersects(&clip) {
-                            occluders.borrow_mut().push(bounds.intersect(&clip));
-                        }
-                    },
-                    |_, _, _, _| {},
-                )
-                .absolute()
-                .inset_0(),
-            )
-        }
-        #[cfg(not(target_os = "linux"))]
-        element
     }
 }
 
@@ -2995,14 +3005,14 @@ mod boundary_layout;
 mod browser;
 mod canvas_edit;
 mod canvas_items;
-#[cfg(target_os = "linux")]
 mod canvas_pane;
-#[cfg(target_os = "linux")]
+mod canvas_worker;
 mod canvas_overlay;
 mod canvas_tiles;
 mod chrome;
 mod clipboard;
-mod code_drawer;
+pub(super) mod code_drawer;
+mod code_targets;
 mod dock;
 mod files;
 mod gestures;
@@ -3014,6 +3024,8 @@ mod insert;
 mod layers;
 mod number_expression;
 mod palette;
+mod floating;
+mod panel_text;
 mod panels;
 mod paste;
 mod play;
@@ -3087,6 +3099,7 @@ mod preview_tests {
         project.pages.push(second);
         let page_ids = project.pages.iter().map(|page| page.id).collect::<Vec<_>>();
         for page_id in &page_ids {
+            let size_id = project.page(*page_id).unwrap().base_size_id();
             project = project
                 .apply(
                     project.revision,
@@ -3104,7 +3117,7 @@ mod preview_tests {
                             },
                         )],
                         picture_data_uri: None,
-                        size_id: None,
+                        size_id: Some(size_id),
                     },
                 )
                 .unwrap();
@@ -3113,7 +3126,7 @@ mod preview_tests {
     }
 
     fn move_first_box(project: &Project, page_id: Uuid) -> Command {
-        let element = &project.page(page_id).unwrap().elements[0];
+        let element = &project.page(page_id).unwrap().base_size().elements[0];
         Command::UpdateElements {
             page_id,
             patches: vec![ElementPatch {
@@ -3135,7 +3148,7 @@ mod preview_tests {
         let preview = project.apply(project.revision, first.clone()).unwrap();
         assert!(page_local_preview(&project, &preview, pages[0], false));
         let mut also_changed = preview.clone();
-        also_changed.pages[1].elements[0].rect.y += 1.;
+        also_changed.pages[1].sizes[0].elements[0].rect.y += 1.;
         assert!(!page_local_preview(&project, &also_changed, pages[0], false));
 
         assert_eq!(geometry_command_page(&[first.clone(), first]), Some(pages[0]));
@@ -3169,7 +3182,7 @@ mod preview_tests {
             },
         );
         embed.url = Some(project.page(pages[0]).unwrap().path.clone());
-        project.pages[1].elements.push(embed);
+        project.pages[1].sizes[0].elements.push(embed);
         let command = move_first_box(&project, pages[0]);
         let preview = project.apply(project.revision, command).unwrap();
         assert!(!page_local_preview(&project, &preview, pages[0], false));
@@ -3230,7 +3243,7 @@ mod preview_tests {
             },
         );
         image.image = Some(picture);
-        pictured_here.pages[0].elements.push(image);
+        pictured_here.pages[0].sizes[0].elements.push(image);
         let command = move_first_box(&pictured_here, pages[0]);
         let preview = pictured_here
             .apply(pictured_here.revision, command)
@@ -3265,7 +3278,7 @@ mod preview_tests {
             },
         );
         image.image = Some(picture);
-        embedded_picture.pages[1].elements.push(image);
+        embedded_picture.pages[1].sizes[0].elements.push(image);
         let mut embed = empty_element(
             ElementKind::Embed,
             Rect {
@@ -3276,7 +3289,7 @@ mod preview_tests {
             },
         );
         embed.url = Some(embedded_picture.page(pages[1]).unwrap().path.clone());
-        embedded_picture.pages[0].elements.push(embed);
+        embedded_picture.pages[0].sizes[0].elements.push(embed);
         let command = move_first_box(&embedded_picture, pages[0]);
         let preview = embedded_picture
             .apply(embedded_picture.revision, command)
@@ -3334,7 +3347,7 @@ mod preview_tests {
         };
         assert!(AppView::preview_project(&project, vec![missing]).is_none());
         assert_eq!(project.revision, revision);
-        assert_eq!(project.pages[0].elements[0].rect.x, 10.);
+        assert_eq!(project.pages[0].sizes[0].elements[0].rect.x, 10.);
     }
 
     #[test]
@@ -3364,6 +3377,7 @@ mod preview_tests {
     fn nested_hits_share_full_resolved_subtrees_and_reset_copies() {
         let (mut project, _) = two_page_project();
         let page_id = project.pages[0].id;
+        let size_id = project.pages[0].base_size_id();
         let group = empty_element(
             ElementKind::Group,
             Rect {
@@ -3383,7 +3397,7 @@ mod preview_tests {
                     index: 1,
                     elements: vec![group],
                     picture_data_uri: None,
-                    size_id: None,
+                    size_id: Some(size_id),
                 },
             )
             .unwrap();
@@ -3406,7 +3420,7 @@ mod preview_tests {
                     index: 0,
                     elements: vec![child],
                     picture_data_uri: None,
-                    size_id: None,
+                    size_id: Some(size_id),
                 },
             )
             .unwrap();
@@ -3429,7 +3443,7 @@ mod preview_tests {
                     index: 0,
                     elements: vec![grandchild],
                     picture_data_uri: None,
-                    size_id: None,
+                    size_id: Some(size_id),
                 },
             )
             .unwrap();

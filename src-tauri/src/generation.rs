@@ -878,12 +878,13 @@ impl GenerationService {
                 areas: {
                     let mut rows = Vec::new();
                     for page in &project.pages {
-                        collect_generation_targets(
-                            page.id,
-                            &page.elements,
-                            &requirements_targets,
-                            &mut rows,
-                        );
+                        if project.schema_version < 15 {
+                            collect_generation_targets(page.id, &page.elements, &requirements_targets, &mut rows);
+                        } else {
+                            for layout in &page.sizes {
+                                collect_generation_targets(page.id, &layout.elements, &requirements_targets, &mut rows);
+                            }
+                        }
                     }
                     rows
                 },
@@ -1987,7 +1988,7 @@ pub fn get_request_history_entry(
                     project_id, request_id, source,
                     created_at: view.created_at,
                     status: history_status(view.status),
-                    summary, error, page_id, size_id, element_ids, history,
+                    summary, error, page_id, size_id, area_rect: None, element_ids, history,
                 })
             }
         }
@@ -2037,7 +2038,7 @@ pub async fn reply_to_request_history_entry(
     }
     crate::inline_edit::start_inline_edit(
         app, workspace, settings, inline, project_id, record.page_id, record.size_id,
-        Some(record.element_ids), prompt, Some(record.history),
+        record.area_rect, Some(record.element_ids), prompt, Some(record.history),
     ).await
 }
 
@@ -2827,7 +2828,7 @@ mod unreadable_reply_retry_tests {
         );
         element.text = "Before".into();
         let element_id = element.id;
-        project.pages[0].elements.push(element);
+        project.pages[0].sizes[0].elements.push(element);
         project.requests.push(PendingRequest {
             boundary_retry_order: Vec::new(),
             id: Uuid::new_v4(),
@@ -3025,7 +3026,7 @@ mod unreadable_reply_retry_tests {
             &BTreeMap::new(),
         )
         .unwrap();
-        assert_eq!(applied.pages[0].elements[0].text, "After");
+        assert_eq!(applied.pages[0].sizes[0].elements[0].text, "After");
         fs::remove_dir_all(directory).unwrap();
     }
 

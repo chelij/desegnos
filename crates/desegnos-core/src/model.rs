@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
-pub const SCHEMA_VERSION: u32 = 14;
+pub const SCHEMA_VERSION: u32 = 15;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -227,11 +227,11 @@ impl RequestTarget {
         pages: &BTreeMap<Uuid, &Page>,
         references: &BTreeSet<Uuid>,
         pointers: &BTreeSet<Uuid>,
+        independent_layouts: bool,
     ) -> bool {
         match self {
             Self::Element { page, size, id } => pages.get(page).is_some_and(|page| {
-                size.is_none_or(|size| page.size(size).is_some())
-                    && crate::elements::find_element(&page.elements, *id).is_some()
+                page.has_size(*size) && page.has_layer(*size, *id, independent_layouts)
             }),
             Self::Boundary { page, size } => pages
                 .get(page)
@@ -431,6 +431,10 @@ pub struct PageSize {
     pub kind: BoundaryKind,
     pub x: f64,
     pub y: f64,
+    #[serde(default, skip_serializing_if = "RootElements::is_empty")]
+    pub elements: RootElements,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<crate::PageCode>,
 }
 
 impl PageSize {
@@ -509,6 +513,8 @@ impl CanvasTemplate {
             kind,
             x: f64::from(x),
             y: 0.0,
+            elements: RootElements::default(),
+            code: None,
         }
     }
 
@@ -903,24 +909,24 @@ impl Pointer {
                 PointerSource::Element {
                     page_id: a,
                     element_id: x,
-                    size_id: None,
+                    size_id: source_size,
                 },
                 PointerTarget::Element {
                     page_id: b,
                     element_id: y,
-                    size_id: None,
+                    size_id: target_size,
                 },
-            ) => a == b && x == y,
+            ) => a == b && x == y && source_size == target_size,
             (
                 PointerSource::Boundary {
                     page_id: a,
-                    size_id: None,
+                    size_id: source_size,
                 },
                 PointerTarget::Boundary {
                     page_id: b,
-                    size_id: None,
+                    size_id: target_size,
                 },
-            ) => a == b,
+            ) => a == b && source_size == target_size,
             _ => false,
         }
     }
@@ -997,6 +1003,10 @@ pub struct RootElements(std::sync::Arc<Vec<Element>>);
 impl RootElements {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
     }
 
     pub fn ptr_eq(&self, other: &Self) -> bool {
@@ -1123,6 +1133,8 @@ pub struct Page {
     pub background: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub appearance: Option<Appearance>,
+    /// Legacy shared roots. Schema v15 uses the roots owned by each size.
+    #[serde(default)]
     pub elements: RootElements,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code: Option<crate::PageCode>,
@@ -1161,6 +1173,17 @@ impl Page {
 
     fn has_size(&self, size: Option<Uuid>) -> bool {
         self.sizes.iter().any(|item| size.is_none_or(|size| size == item.id))
+    }
+
+    fn has_layer(&self, size: Option<Uuid>, id: Uuid, independent: bool) -> bool {
+        if independent {
+            self.sizes.iter().any(|item| {
+                size.is_none_or(|size| size == item.id)
+                    && crate::elements::find_element(&item.elements, id).is_some()
+            })
+        } else {
+            crate::elements::find_element(&self.elements, id).is_some()
+        }
     }
 
     pub fn base_size_id(&self) -> Uuid {
@@ -1412,12 +1435,15 @@ impl Project {
         let pages: BTreeMap<Uuid, &Page> = self.pages.iter().map(|page| (page.id, page)).collect();
         let references: BTreeSet<Uuid> = self.reference.iter().map(|item| item.id).collect();
         let pointers: BTreeSet<Uuid> = self.pointers.iter().map(|pointer| pointer.id).collect();
+        let independent = self.schema_version == SCHEMA_VERSION;
         self.requests.retain_mut(|request| {
             request
                 .targets
-                .retain(|target| target.exists_in(&pages, &references, &pointers));
+                .retain(|target| target.exists_in(&pages, &references, &pointers, independent));
             if let Some(area) = &request.area
-                && area.page.is_some_and(|page| !pages.contains_key(&page))
+                && area.page.is_some_and(|page| {
+                    pages.get(&page).is_none_or(|page| !page.has_size(area.size))
+                })
             {
                 request.area = None;
             }
@@ -1430,10 +1456,23 @@ impl Project {
     }
 
     pub fn validate(&self) -> Result<()> {
+        if self.schema_version == crate::layout_migration::LEGACY_LAYOUT_SCHEMA_VERSION {
+            self.validate_v14_layouts()
+        } else {
+            self.validate_schema(SCHEMA_VERSION)
+        }
+    }
+
+    pub(crate) fn validate_v14_layouts(&self) -> Result<()> {
+        self.validate_schema(crate::layout_migration::LEGACY_LAYOUT_SCHEMA_VERSION)
+    }
+
+    fn validate_schema(&self, schema: u32) -> Result<()> {
         ensure(
-            self.schema_version == SCHEMA_VERSION,
+            self.schema_version == schema,
             "This project uses an unsupported schema version. The original has not been changed.",
         )?;
+        let independent = schema == SCHEMA_VERSION;
         Self::validate_name(&self.name)?;
         self.grid_settings.validate()?;
         self.styles.validate()?;
@@ -1457,7 +1496,7 @@ impl Project {
                         let page = self.page(*page)?;
                         ensure(page.has_size(*size), "A request target names a size this boundary does not have.")?;
                         ensure(
-                            crate::elements::find_element(&page.elements, *id).is_some(),
+                            page.has_layer(*size, *id, independent),
                             "A request targets a layer that no longer exists.",
                         )?;
                     }
@@ -1584,6 +1623,14 @@ impl Project {
         self.validate_picture_store()?;
         let mut paths = BTreeSet::new();
         let mut element_count = 0_usize;
+        let mut layout_links = BTreeMap::new();
+        // v14 stored one tree for as many as eight layouts. Keep the largest ordinary
+        // pre-migration project valid after materializing those layouts.
+        let element_limit = if independent {
+            crate::limits::MAX_ELEMENTS * MAX_PAGE_SIZES
+        } else {
+            crate::limits::MAX_ELEMENTS
+        };
         for page in &self.pages {
             ensure(ids.insert(page.id), "Project identifiers must be unique.")?;
             validate_text(&page.name, "Page name", crate::limits::MAX_NAME_CHARS, true)?;
@@ -1611,13 +1658,44 @@ impl Project {
                 )?;
                 size.validate()?;
             }
-            crate::elements::validate_elements(
-                &page.elements,
-                self,
-                &size_ids,
-                &mut ids,
-                &mut element_count,
-            )?;
+            if independent {
+                ensure(
+                    page.elements.is_empty() && page.code.is_none(),
+                    "The elements and code of a boundary belong to its layouts.",
+                )?;
+                let no_overrides = BTreeSet::new();
+                for size in &page.sizes {
+                    crate::elements::validate_elements_with_limit(
+                        &size.elements,
+                        self,
+                        &no_overrides,
+                        &mut ids,
+                        &mut element_count,
+                        element_limit,
+                    )?;
+                    if !self.linked.is_empty() {
+                        crate::elements::validate_layout_links(
+                            self,
+                            size.id,
+                            &size.elements,
+                            &mut layout_links,
+                            &mut ids,
+                        )?;
+                    }
+                }
+            } else {
+                ensure(
+                    page.sizes.iter().all(|size| size.elements.is_empty() && size.code.is_none()),
+                    "A schema-v14 boundary cannot already contain independent layout data.",
+                )?;
+                crate::elements::validate_elements(
+                    &page.elements,
+                    self,
+                    &size_ids,
+                    &mut ids,
+                    &mut element_count,
+                )?;
+            }
         }
         for item in &self.reference {
             if let ReferenceKind::Element { element, .. } = &item.kind {
@@ -1629,12 +1707,13 @@ impl Project {
                 }
                 let mut size_ids = BTreeSet::new();
                 sizes(element, &mut size_ids);
-                crate::elements::validate_elements(
+                crate::elements::validate_elements_with_limit(
                     std::slice::from_ref(element.as_ref()),
                     self,
                     &size_ids,
                     &mut ids,
                     &mut element_count,
+                    element_limit,
                 )?;
             }
         }
@@ -1728,7 +1807,9 @@ impl Project {
             Scope::Project => Ok(()),
             Scope::Page(id) => self.page(*id).map(|_| ()),
             Scope::Element(id) => ensure(
-                self.element(*id).is_some(),
+                self.pages.iter().any(|page| {
+                    page.has_layer(None, *id, self.schema_version == SCHEMA_VERSION)
+                }),
                 "This decision's layer no longer exists.",
             ),
         }

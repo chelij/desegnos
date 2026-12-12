@@ -17,19 +17,111 @@ use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
 impl Project {
+    pub fn independent_layouts(&self) -> bool {
+        self.schema_version >= 15
+    }
+
     pub fn element(&self, id: Uuid) -> Option<(&Page, &Element)> {
-        self.pages
-            .iter()
-            .find_map(|page| find_element(&page.elements, id).map(|element| (page, element)))
+        self.pages.iter().find_map(|page| {
+            let element = if self.independent_layouts() {
+                page.sizes
+                    .iter()
+                    .find_map(|size| find_element(&size.elements, id))
+            } else {
+                find_element(&page.elements, id)
+            }?;
+            Some((page, element))
+        })
+    }
+
+    /// Finds a stored layer and its exact layout. In a v14 project the shared
+    /// layer tree is reported against the base layout.
+    pub fn element_with_size(&self, id: Uuid) -> Option<(&Page, &PageSize, &Element)> {
+        if !self.independent_layouts() {
+            return self.element(id).map(|(page, element)| (page, page.base_size(), element));
+        }
+        self.pages.iter().find_map(|page| {
+            page.sizes.iter().find_map(|size| {
+                find_element(&size.elements, id).map(|element| (page, size, element))
+            })
+        })
     }
 
     pub fn element_mut(&mut self, id: Uuid) -> Option<&mut Element> {
+        if self.independent_layouts() {
+            let (page, size) = self.stored_layout_owner(id)?;
+            return find_element_mut(&mut self.page_mut(page).ok()?.size_mut(size)?.elements, id);
+        }
         for page in &mut self.pages {
             if let Some(element) = find_element_mut(&mut page.elements, id) {
                 return Some(element);
             }
         }
         None
+    }
+
+    fn stored_layout_owner(&self, id: Uuid) -> Option<(Uuid, Uuid)> {
+        self.element_with_size(id).map(|(page, size, _)| (page.id, size.id))
+    }
+
+    pub(crate) fn layout_owner(&self, id: Uuid) -> Option<(Uuid, Uuid)> {
+        self.stored_layout_owner(id).or_else(|| {
+            self.stored_layout_owner(link_location(self, id)?.instance)
+        })
+    }
+
+    pub(crate) fn edit_layout_id(
+        &self,
+        page_id: Uuid,
+        explicit: Option<Uuid>,
+        ids: impl IntoIterator<Item = Uuid>,
+    ) -> Result<Uuid> {
+        let page = self.page(page_id)?;
+        let mut target = explicit;
+        for id in ids {
+            if target
+                .and_then(|size| page.size(size))
+                .is_some_and(|size| find_element(&size.elements, id).is_some())
+            {
+                continue;
+            }
+            let (owner_page, owner_size) = self
+                .layout_owner(id)
+                .ok_or_else(|| Error("This layer no longer exists.".into()))?;
+            ensure(
+                owner_page == page_id && target.is_none_or(|size| size == owner_size),
+                "The layer does not belong to the selected layout.",
+            )?;
+            target = Some(owner_size);
+        }
+        let target = target
+            .or_else(|| (page.sizes.len() == 1).then(|| page.base_size_id()))
+            .ok_or_else(|| Error("Choose the layout to edit.".into()))?;
+        ensure(page.size(target).is_some(), "This layout no longer exists.")?;
+        Ok(target)
+    }
+
+    pub(crate) fn edit_roots_mut(
+        &mut self,
+        page_id: Uuid,
+        explicit: Option<Uuid>,
+        ids: impl IntoIterator<Item = Uuid>,
+    ) -> Result<&mut Vec<Element>> {
+        let size = if self.independent_layouts() {
+            Some(self.edit_layout_id(page_id, explicit, ids)?)
+        } else {
+            let page = self.page(page_id)?;
+            ensure(
+                explicit.is_none_or(|size| page.size(size).is_some()),
+                "This size is not part of the boundary.",
+            )?;
+            None
+        };
+        let page = self.page_mut(page_id)?;
+        Ok(match size {
+            Some(size) => &mut page.size_mut(size).expect("validated layout").elements,
+            None => &mut page.elements,
+        })
     }
 
     pub fn element_subtree_ids(&self, element_id: Uuid) -> BTreeSet<Uuid> {
@@ -70,9 +162,17 @@ impl Project {
     }
 
     pub(crate) fn remove_editable_element(&mut self, id: Uuid) -> bool {
-        for page in &mut self.pages {
-            if remove_element(&mut page.elements, id).is_some() {
-                return true;
+        if self.independent_layouts() {
+            if let Some((page, size)) = self.stored_layout_owner(id)
+                && let Ok(roots) = self.edit_roots_mut(page, Some(size), [])
+            {
+                return remove_element(roots, id).is_some();
+            }
+        } else {
+            for page in &mut self.pages {
+                if remove_element(&mut page.elements, id).is_some() {
+                    return true;
+                }
             }
         }
         let Some(location) = link_location(self, id) else {
@@ -120,16 +220,11 @@ impl Project {
         }
         let mut used = used_default_names(self);
         assign_default_names(&mut elements, &mut used);
-        let page = self.page_mut(page_id)?;
-        let source = size_id.unwrap_or(page.base_size_id());
-        ensure(
-            page.size(source).is_some(),
-            "This size is not part of the boundary.",
-        )?;
+        let roots = self.edit_roots_mut(page_id, size_id, parent_id)?;
         let children: &mut Vec<Element> = match parent_id {
-            None => &mut page.elements,
+            None => roots,
             Some(parent_id) => {
-                let parent = find_element_mut(&mut page.elements, parent_id)
+                let parent = find_element_mut(roots, parent_id)
                     .ok_or_else(|| Error("This box no longer exists.".into()))?;
                 ensure(
                     parent.kind.holds_children(),
@@ -149,6 +244,9 @@ impl Project {
         patches: Vec<ElementPatch>,
     ) -> Result<()> {
         ensure(!patches.is_empty(), "Choose a layer to change.")?;
+        if self.independent_layouts() {
+            return self.update_layout_elements(page_id, patches);
+        }
         let page = self.page(page_id)?;
         let targets: Vec<SizeTarget> = patches
             .iter()
@@ -177,6 +275,42 @@ impl Project {
                 element.image = Some(picture);
             }
             apply_sized_patch(element, patch, target)?;
+        }
+        Ok(())
+    }
+
+    fn update_layout_elements(&mut self, page_id: Uuid, patches: Vec<ElementPatch>) -> Result<()> {
+        // Validate ownership up front. A claimed size must never redirect an ID
+        // belonging to a different layout, including within a batched edit.
+        let targets = patches
+            .iter()
+            .map(|patch| self.edit_layout_id(page_id, patch.size_id, [patch.id]))
+            .collect::<Result<Vec<_>>>()?;
+        for (mut patch, size) in patches.into_iter().zip(targets) {
+            let picture = patch
+                .picture_data_uri
+                .take()
+                .map(|uri| {
+                    let id = crate::project_assets::store_picture_uri(&uri)?;
+                    self.pictures.insert(id, std::sync::Arc::from(uri));
+                    Ok::<_, Error>(id)
+                })
+                .transpose()?;
+            if patch.visible.is_none() {
+                patch.visible = patch.dismissed.map(|dismissed| !dismissed);
+            }
+            if let Some(location) = link_location(self, patch.id) {
+                self.apply_linked_patch(location, patch, picture, SizeTarget::Base)?;
+                continue;
+            }
+            if let Some(picture) = picture {
+                patch.image = Some(Some(picture));
+            }
+            let page = self.page_mut(page_id)?;
+            let roots = &mut page.size_mut(size).expect("validated layout").elements;
+            let target = find_element_mut(roots, patch.id)
+                .ok_or_else(|| Error("This layer no longer exists.".into()))?;
+            patch.apply(target)?;
         }
         Ok(())
     }
@@ -404,6 +538,13 @@ impl Project {
 
     pub(crate) fn link_elements(&mut self, ids: Vec<Uuid>, source_id: Option<Uuid>) -> Result<()> {
         ensure(!ids.is_empty(), "Choose a layer to link.")?;
+        if self.independent_layouts() {
+            let owner = self.layout_owner(ids[0]);
+            ensure(
+                owner.is_some() && ids.iter().all(|id| self.layout_owner(*id) == owner),
+                "Linked layers must belong to the same layout.",
+            )?;
+        }
         let mut unique = BTreeSet::new();
         ensure(
             ids.iter().all(|id| unique.insert(*id)),
@@ -465,6 +606,9 @@ impl Project {
         let mut instances = Vec::new();
         for page in &self.pages {
             collect_link_instances(&page.elements, id, &mut instances);
+            for size in &page.sizes {
+                collect_link_instances(&size.elements, id, &mut instances);
+            }
         }
         for instance in instances {
             self.detach_instance(instance)?;
@@ -482,7 +626,10 @@ impl Project {
             !self
                 .pages
                 .iter()
-                .any(|page| tree_has_link(&page.elements, id)),
+                .any(|page| {
+                    tree_has_link(&page.elements, id)
+                        || page.sizes.iter().any(|size| tree_has_link(&size.elements, id))
+                }),
             "This linked element is still used on the canvas.",
         )?;
         self.linked.remove(&id);
@@ -490,6 +637,14 @@ impl Project {
     }
 
     pub(crate) fn paste_linked_instances(&mut self, items: Vec<LinkedPasteInstance>) -> Result<()> {
+        self.paste_linked_instances_in(items, None)
+    }
+
+    pub(crate) fn paste_linked_instances_in(
+        &mut self,
+        items: Vec<LinkedPasteInstance>,
+        layout: Option<(Uuid, Uuid)>,
+    ) -> Result<()> {
         ensure(!items.is_empty(), "Choose a layer to paste.")?;
         for item in items {
             ensure(!item.id.is_nil(), "A pasted layer needs an identifier.")?;
@@ -497,6 +652,21 @@ impl Project {
                 self.element(item.id).is_none(),
                 "A pasted layer already exists.",
             )?;
+            let size = if self.independent_layouts() {
+                let target = self.edit_layout_id(
+                    item.page_id,
+                    layout.filter(|(page, _)| *page == item.page_id).map(|(_, size)| size),
+                    item.parent_id,
+                )?;
+                ensure(
+                    layout.is_none_or(|pair| pair == (item.page_id, target))
+                        && self.layout_owner(item.source_id) == Some((item.page_id, target)),
+                    "Linked layers must belong to the same layout.",
+                )?;
+                Some(target)
+            } else {
+                None
+            };
             let definition = match link_location(self, item.source_id) {
                 Some(location) => location.definition,
                 None => {
@@ -527,7 +697,7 @@ impl Project {
                 item.index,
                 vec![instance],
                 None,
-                None,
+                size,
             )?;
         }
         Ok(())
@@ -547,9 +717,21 @@ impl Project {
         }
         for (page_id, moves) in pages {
             let page = self.page(page_id)?;
-            let resolved = resolve_elements(self, &page.elements);
+            let mut by_layout = BTreeMap::new();
+            if !self.independent_layouts() {
+                by_layout.insert(None, resolve_elements(self, &page.elements));
+            }
             let mut patches = Vec::with_capacity(moves.len());
             for movement in moves {
+                let size = if self.independent_layouts() {
+                    Some(self.edit_layout_id(page_id, movement.size_id, [movement.id])?)
+                } else {
+                    None
+                };
+                let resolved = by_layout.entry(size).or_insert_with(|| {
+                    let layout = page.size(size.expect("v15 layout")).expect("validated layout");
+                    resolve_elements(self, &layout.elements)
+                });
                 let element = find_element(&resolved, movement.id)
                     .ok_or_else(|| Error("This layer no longer exists.".into()))?;
                 let rect = movement
@@ -576,6 +758,9 @@ impl Project {
 
     pub(crate) fn move_elements(&mut self, moves: Vec<ElementMove>) -> Result<()> {
         ensure(!moves.is_empty(), "Choose a layer to move.")?;
+        if self.independent_layouts() {
+            return self.move_layout_elements(moves);
+        }
         let mut moving = BTreeSet::new();
         let mut nested = Vec::new();
         let mut targets = Vec::with_capacity(moves.len());
@@ -695,17 +880,155 @@ impl Project {
         Ok(())
     }
 
+    fn move_layout_elements(&mut self, moves: Vec<ElementMove>) -> Result<()> {
+        let mut moving = BTreeSet::new();
+        let mut stored = Vec::new();
+        let mut linked = Vec::new();
+        for movement in moves {
+            ensure(moving.insert(movement.id), "A layer was moved twice in one step.")?;
+            validate_element_rect(&movement.rect)?;
+            let source = self.layout_owner(movement.id)
+                .ok_or_else(|| Error("This layer no longer exists.".into()))?;
+            let page = movement.to_page_id;
+            let size = self.edit_layout_id(
+                page,
+                movement.size_id.or_else(|| (page == source.0).then_some(source.1)),
+                movement.to_parent_id,
+            )?;
+            let crosses_layout = source != (page, size);
+            ensure(
+                !crosses_layout || movement.size_id.is_some(),
+                "Choose a destination layout before moving a layer across layouts.",
+            )?;
+            if let Some(parent) = movement.to_parent_id {
+                self.edit_layout_id(page, Some(size), [parent])?;
+            }
+            if let Some((_, element)) = self.element(movement.id) {
+                if crosses_layout {
+                    fn has_link(element: &Element) -> bool {
+                        element.link.is_some() || element.children.iter().any(has_link)
+                    }
+                    ensure(!has_link(element), "Unlink this layer before moving it to another layout.")?;
+                }
+                if let Some(parent) = movement.to_parent_id {
+                    let parent_element = self
+                        .element(parent)
+                        .map(|(_, element)| element)
+                        .ok_or_else(|| Error("The destination box no longer exists.".into()))?;
+                    ensure(
+                        parent_element.kind.holds_children() && parent_element.link.is_none(),
+                        "Only an unlinked box or group can receive a moved layer.",
+                    )?;
+                    ensure(
+                        parent != element.id && find_element(&element.children, parent).is_none(),
+                        "A layer cannot be moved into itself.",
+                    )?;
+                }
+                stored.push((movement, source, size));
+            } else {
+                ensure(!crosses_layout, "Unlink this layer before moving it to another layout.")?;
+                let location = link_location(self, movement.id)
+                    .ok_or_else(|| Error("This layer no longer exists.".into()))?;
+                let (index, parent_path) = location
+                    .path
+                    .split_last()
+                    .ok_or_else(|| Error("This layer no longer exists.".into()))?;
+                ensure(movement.index == *index, "Reorder layers inside a linked element in one copy.")?;
+                if let Some(parent) = movement.to_parent_id {
+                    let parent = link_location(self, parent)
+                        .ok_or_else(|| Error("Move the box this layer sits in.".into()))?;
+                    ensure(
+                        parent.instance == location.instance && parent.path == parent_path,
+                        "A layer inside a linked element keeps its parent.",
+                    )?;
+                }
+                linked.push((location, movement.rect));
+            }
+        }
+        for (location, rect) in linked {
+            self.linked_node_mut(location.definition, &location.path)?.rect = rect;
+        }
+        let mut lifted = Vec::with_capacity(stored.len());
+        let mut moved_to = BTreeMap::new();
+        for (movement, source, size) in stored {
+            let roots = self.edit_roots_mut(source.0, Some(source.1), [])?;
+            let mut element = remove_element(roots, movement.id)
+                .ok_or_else(|| Error("This layer no longer exists.".into()))?;
+            element.rect = movement.rect;
+            let destination = (movement.to_page_id, size);
+            if source != destination {
+                let mut ids = BTreeSet::new();
+                collect_ids(std::slice::from_ref(&element), &mut ids);
+                moved_to.extend(ids.into_iter().map(|id| (id, destination)));
+            }
+            lifted.push((movement, size, element));
+        }
+        for (movement, size, element) in lifted {
+            let roots = self.edit_roots_mut(movement.to_page_id, Some(size), [])?;
+            let children = if let Some(parent) = movement.to_parent_id {
+                &mut find_element_mut(roots, parent)
+                    .ok_or_else(|| Error("The destination box no longer exists.".into()))?
+                    .children
+            } else {
+                roots
+            };
+            children.insert(movement.index.min(children.len()), element);
+        }
+        if !moved_to.is_empty() {
+            use crate::model::{PointerSource, PointerTarget, RequestTarget};
+            for request in &mut self.requests {
+                for target in &mut request.targets {
+                    if let RequestTarget::Element { page, size, id } = target
+                        && let Some((next_page, next_size)) = moved_to.get(id)
+                    {
+                        *page = *next_page;
+                        *size = Some(*next_size);
+                    }
+                }
+            }
+            for pointer in &mut self.pointers {
+                if let PointerSource::Element { page_id, size_id, element_id } = &mut pointer.from
+                    && let Some((page, size)) = moved_to.get(element_id)
+                {
+                    *page_id = *page;
+                    if size_id.is_some() {
+                        *size_id = Some(*size);
+                    }
+                }
+                if let PointerTarget::Element { page_id, size_id, element_id } = &mut pointer.to
+                    && let Some((page, size)) = moved_to.get(element_id)
+                {
+                    *page_id = *page;
+                    if size_id.is_some() {
+                        *size_id = Some(*size);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn remove_elements(&mut self, page_id: Uuid, ids: Vec<Uuid>) -> Result<()> {
         ensure(!ids.is_empty(), "Choose a layer to remove.")?;
-        let page = self.page_mut(page_id)?;
-        for id in &ids {
+        if self.independent_layouts() {
+            let size = self.edit_layout_id(page_id, None, ids.iter().copied())?;
+            let roots = self.edit_roots_mut(page_id, Some(size), [])?;
             ensure(
-                find_element(&page.elements, *id).is_some(),
-                "This layer no longer exists.",
+                ids.iter().all(|id| find_element(roots, *id).is_some()),
+                "Choose the entire linked element to remove it.",
             )?;
+            remove_selected(roots, &ids.iter().copied().collect());
+        } else {
+            let page = self.page_mut(page_id)?;
+            for id in &ids {
+                ensure(
+                    find_element(&page.elements, *id).is_some(),
+                    "This layer no longer exists.",
+                )?;
+            }
+            let present: BTreeSet<Uuid> = ids.iter().copied().collect();
+            remove_selected(&mut page.elements, &present);
         }
-        let present: BTreeSet<Uuid> = ids.iter().copied().collect();
-        remove_selected(&mut page.elements, &present);
         self.prune_requests();
         Ok(())
     }
@@ -717,7 +1040,11 @@ impl Project {
     pub(crate) fn stack_elements(&mut self, page_id: Uuid, ids: Vec<Uuid>) -> Result<()> {
         if ids.len() == 1 {
             let page = self.page(page_id)?;
-            let resolved = resolve_elements(self, &page.elements);
+            let resolved = if self.independent_layouts() {
+                self.resolve_for_size(page_id, self.edit_layout_id(page_id, None, [ids[0]])?)?
+            } else {
+                resolve_elements(self, &page.elements)
+            };
             if let Some(element) = find_element(&resolved, ids[0])
                 && element.kind == ElementKind::Box
             {
@@ -760,15 +1087,15 @@ impl Project {
                 &ElementKind::Group
             },
         );
-        let page = self.page_mut(page_id)?;
         let mut unique = BTreeSet::new();
         for id in &ids {
             ensure(unique.insert(*id), "A layer was grouped twice.")?;
         }
         let mut parent: Option<Vec<usize>> = None;
         let mut positions = Vec::with_capacity(unique.len());
+        let roots = self.edit_roots_mut(page_id, None, unique.iter().copied())?;
         for id in &unique {
-            let path = path_to_element(&page.elements, *id)
+            let path = path_to_element(roots, *id)
                 .ok_or_else(|| Error("These layers no longer exist.".into()))?;
             let (index, parent_path) = path.split_last().expect("an element path");
             match &parent {
@@ -785,7 +1112,7 @@ impl Project {
         positions.sort_unstable();
         let parent = parent.expect("selected layers have a parent");
         let top = *positions.last().expect("selected layers");
-        let children = container_mut(&mut page.elements, &parent);
+        let children = container_mut(roots, &parent);
         let union = positions
             .iter()
             .fold(None::<Rect>, |union, index| {
@@ -821,11 +1148,11 @@ impl Project {
     }
 
     pub(crate) fn ungroup_elements(&mut self, page_id: Uuid, id: Uuid) -> Result<()> {
-        let page = self.page_mut(page_id)?;
-        let path = path_to_element(&page.elements, id)
+        let roots = self.edit_roots_mut(page_id, None, [id])?;
+        let path = path_to_element(roots, id)
             .ok_or_else(|| Error("This group no longer exists.".into()))?;
         let (index, parent_path) = path.split_last().expect("an element path");
-        let children = container_mut(&mut page.elements, parent_path);
+        let children = container_mut(roots, parent_path);
         ensure(
             matches!(children[*index].kind, ElementKind::Group),
             "Only a group can be ungrouped.",
@@ -1345,7 +1672,13 @@ pub(crate) fn used_default_names(project: &Project) -> BTreeMap<String, u32> {
     }
     let mut used = BTreeMap::new();
     for page in &project.pages {
-        walk(&page.elements, &mut used);
+        if project.independent_layouts() {
+            for size in &page.sizes {
+                walk(&size.elements, &mut used);
+            }
+        } else {
+            walk(&page.elements, &mut used);
+        }
     }
     for definition in project.linked.values() {
         walk(&definition.master.children, &mut used);
@@ -1657,13 +1990,13 @@ mod tests {
                 text,
             ],
         );
-        let names: Vec<_> = project.pages[0]
+        let names: Vec<_> = project.pages[0].base_size()
             .elements
             .iter()
             .map(|element| element.name.clone().unwrap())
             .collect();
         assert_eq!(names, vec!["Rectangle 1".to_string(), "Text 1".to_string()]);
-        assert_eq!(project.pages[0].elements[1].label(), "Hello");
+        assert_eq!(project.pages[0].base_size().elements[1].label(), "Hello");
         let project = insert(
             &project,
             vec![empty_element(
@@ -1677,7 +2010,7 @@ mod tests {
             )],
         );
         assert_eq!(
-            project.pages[0].elements[0].name.as_deref(),
+            project.pages[0].base_size().elements[0].name.as_deref(),
             Some("Rectangle 2")
         );
     }
@@ -1693,6 +2026,7 @@ mod tests {
             crate::model::Appearance::Light,
         )
         .unwrap();
+        project.schema_version = 14;
         let colour = crate::model::ColourStyle {
             id: Uuid::new_v4(),
             name: "Ink".into(),

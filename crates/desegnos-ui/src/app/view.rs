@@ -122,14 +122,15 @@ pub(super) fn scale_camera_for_resize(
 
 impl AppView {
     pub(super) fn surface_box_for(&self, window_width: f64, window_height: f64) -> (f64, f64, f64, f64) {
-        let view_width = (window_width - LEFT - self.right_inset()).max(100.);
+        let view_width = (window_width - LEFT - self.right_inset(window_width)).max(100.);
         let height = (window_height - TOP - 24.).max(100.);
         let left = if self.panels_hidden { 0. } else { FIT_LEFT };
         (LEFT + left, TOP, (view_width - left).max(1.), height)
     }
     pub(super) fn canvas_view(&self, window: &Window) -> (f64, f64) {
+        let w = f64::from(window.viewport_size().width);
         (
-            (f64::from(window.viewport_size().width) - LEFT - self.right_inset()).max(100.),
+            (w - LEFT - self.right_inset(w)).max(100.),
             (f64::from(window.viewport_size().height) - TOP - 24.).max(100.),
         )
     }
@@ -234,28 +235,25 @@ impl AppView {
         let y = f64::from(drag.start.y);
         zoom_anchor(drag.camera, &mut self.camera, x, y, after);
     }
-    pub(super) fn side_panel_width(&self) -> f64 {
-        match self.panel {
-            Some(panel) if !matches!(panel, "menu" | "ai" | "history" | "export") => 400.,
-            _ => 0.,
-        }
-    }
-    pub(super) fn dock_width(&self) -> f64 {
+    pub(super) fn dock_width(&self, width: f64) -> f64 {
         if self.panels_hidden {
             0.
         } else if self.dock_layout.properties_collapsed && self.dock_layout.layers_collapsed {
-            36.
+            dock::COLLAPSED_DOCK_WIDTH
+        } else if self.code_is_docked() {
+            code_drawer::dock_width_for_split(width, self.dock_layout.dock_width)
         } else {
             self.dock_layout.dock_width
         }
     }
-    pub(super) fn panel_right(&self) -> f64 {
-        if self.home { 0. } else { self.dock_width() }
+    pub(super) fn panel_right(&self, width: f64) -> f64 {
+        if self.home { 0. } else { self.dock_width(width) }
     }
-    pub(super) fn right_inset(&self) -> f64 {
-        self.dock_width()
+    pub(super) fn right_inset(&self, width: f64) -> f64 {
+        self.dock_width(width) + self.code_split_width(width)
     }
-    pub(super) fn key_up(&mut self, event: &KeyUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn key_up(&mut self, event: &KeyUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.cef_key(&event.keystroke, true, window);
         match event.keystroke.key.as_str() {
             "space" => self.hold_pan = false,
             "z" => self.hold_zoom = false,
@@ -690,17 +688,13 @@ impl AppView {
         actions = actions.child(
             self.status_button(
                 "status-code",
-                if self.code_drawer_open { "Code ●".into() } else { "Code".into() },
+                if self.code.open { "Code ●".into() } else { "Code".into() },
                 None,
                 false,
-                |s, _, cx| {
-                    s.code_drawer_open = !s.code_drawer_open;
-                    s.code_drawer_page = None;
-                    cx.notify();
-                },
+                Self::toggle_code_pane,
                 cx,
             )
-            .tooltip(crate::ui::tip("Toggle Split View code drawer (HTML / CSS / JS)")),
+            .tooltip(crate::ui::tip("Toggle Code (HTML / CSS / JS)")),
         );
         actions = actions.child(
             self.status_button(
@@ -831,8 +825,8 @@ impl AppView {
                 (rect.height * scale) as f32,
             )
         };
-        let left =
-            f64::from(window.viewport_size().width) - self.right_inset() - 12. - MINIMAP_WIDTH;
+        let w = f64::from(window.viewport_size().width);
+        let left = w - self.right_inset(w) - 12. - MINIMAP_WIDTH;
         let top = f64::from(window.viewport_size().height) - 24. - 12. - MINIMAP_HEIGHT;
         let mut map = div()
             .id("minimap")

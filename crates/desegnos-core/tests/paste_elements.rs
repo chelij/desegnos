@@ -65,11 +65,11 @@ fn mixed_canvas_paste_validates_every_item_before_applying_and_undoes_together()
     session.execute(project.revision, command.clone()).unwrap();
     assert_eq!(session.project().reference.len(), 1);
     assert_eq!(session.project().requests.len(), 1);
-    assert_eq!(session.project().pages[0].elements.len(), 1);
+    assert_eq!(session.project().pages[0].sizes[0].elements.len(), 1);
     session.undo().unwrap();
     assert!(session.project().reference.is_empty());
     assert!(session.project().requests.is_empty());
-    assert!(session.project().pages[0].elements.is_empty());
+    assert!(session.project().pages[0].sizes[0].elements.is_empty());
     let mut invalid = command;
     if let Command::PasteCanvas { reference, .. } = &mut invalid {
         reference[0].rect.width = f64::NAN;
@@ -79,7 +79,7 @@ fn mixed_canvas_paste_validates_every_item_before_applying_and_undoes_together()
             .execute(session.project().revision, invalid)
             .is_err()
     );
-    assert!(session.project().pages[0].elements.is_empty());
+    assert!(session.project().pages[0].sizes[0].elements.is_empty());
     assert!(session.project().reference.is_empty());
     assert!(session.project().requests.is_empty());
 }
@@ -126,12 +126,12 @@ fn cross_project_picture_tree_paste_is_atomic_and_undoable() {
     let mut session = Session::new(target.clone()).unwrap();
     session.execute(target.revision, command.clone()).unwrap();
     assert_eq!(
-        session.project().pages[0].elements[0].children[0].image,
+        session.project().pages[0].sizes[0].elements[0].children[0].image,
         Some(picture)
     );
     assert!(session.project().picture_bytes(picture).is_some());
     session.undo().unwrap();
-    assert_eq!(session.project().pages[0].elements.len(), 0);
+    assert_eq!(session.project().pages[0].sizes[0].elements.len(), 0);
     assert!(session.project().pictures.is_empty());
     session.redo().unwrap();
     assert!(session.project().picture_bytes(picture).is_some());
@@ -147,5 +147,5 @@ fn cross_project_picture_tree_paste_is_atomic_and_undoable() {
         pictures.clear();
     }
     assert!(target.apply(target.revision, missing).is_err());
-    assert!(target.pages[0].elements.is_empty());
+    assert!(target.pages[0].sizes[0].elements.is_empty());
 }

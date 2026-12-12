@@ -1,6 +1,6 @@
 use desegnos_core::{
-    Appearance, BoundaryKind, CanvasTemplate, Command, ElementKind, ElementMove, OutputType, Page, PageSize,
-    Project, Rect, empty_element,
+    Appearance, BoundaryKind, CanvasTemplate, Command, ElementKind, ElementMove, OutputType, Page,
+    PageSize, Project, Rect, empty_element,
 };
 use uuid::Uuid;
 
@@ -21,6 +21,8 @@ fn page(path: &str) -> Page {
         included: true,
         output: OutputType::Webpage,
         sizes: vec![PageSize {
+            elements: Default::default(),
+            code: None,
             id: Uuid::new_v4(),
             label: "Desktop".into(),
             width: 1440,
@@ -38,14 +40,15 @@ fn page(path: &str) -> Page {
 
 #[test]
 fn moving_the_only_box_on_a_later_page_keeps_earlier_roots_shared() {
-    let mut project = Project::untitled("Sharing".into(), Appearance::Light, CanvasTemplate::Website)
-        .unwrap();
+    let mut project =
+        Project::untitled("Sharing".into(), Appearance::Light, CanvasTemplate::Website).unwrap();
 
     let first = project.home_page_id;
     let source = page("/source");
     let destination = page("/destination");
     let source_id = source.id;
     let destination_id = destination.id;
+    let destination_size = destination.base_size_id();
 
     let early_id = Uuid::new_v4();
     let box_id = Uuid::new_v4();
@@ -57,6 +60,7 @@ fn moving_the_only_box_on_a_later_page_keeps_earlier_roots_shared() {
     project.pages.push(source);
     project.pages.push(destination);
     for (page_id, element) in [(first, early), (source_id, boxed)] {
+        let size_id = project.page(page_id).unwrap().base_size_id();
         project = project
             .apply(
                 project.revision,
@@ -66,14 +70,23 @@ fn moving_the_only_box_on_a_later_page_keeps_earlier_roots_shared() {
                     index: 0,
                     elements: vec![element],
                     picture_data_uri: None,
-                    size_id: None,
+                    size_id: Some(size_id),
                 },
             )
             .unwrap();
     }
 
-    let earlier_roots = project.page(first).unwrap().elements.clone();
-    assert_eq!(project.page(source_id).unwrap().elements.len(), 1);
+    let earlier_roots: Vec<_> = project
+        .page(first)
+        .unwrap()
+        .sizes
+        .iter()
+        .map(|size| (size.id, size.elements.clone()))
+        .collect();
+    assert_eq!(
+        project.page(source_id).unwrap().base_size().elements.len(),
+        1
+    );
 
     let project = project
         .apply(
@@ -85,25 +98,44 @@ fn moving_the_only_box_on_a_later_page_keeps_earlier_roots_shared() {
                     to_parent_id: None,
                     index: 0,
                     rect: rect(20.0, 20.0, 40.0, 40.0),
-                    size_id: None,
+                    size_id: Some(destination_size),
                     all_sizes: false,
                 }],
             },
         )
         .unwrap();
 
+    for (size_id, roots) in earlier_roots {
+        assert!(
+            project
+                .page(first)
+                .unwrap()
+                .size(size_id)
+                .unwrap()
+                .elements
+                .ptr_eq(&roots),
+            "moving a layer from a later page must not detach roots of earlier layouts",
+        );
+    }
     assert!(
         project
-            .page(first)
+            .page(source_id)
             .unwrap()
+            .base_size()
             .elements
-            .ptr_eq(&earlier_roots),
-        "moving a layer from a later page must not detach the first page's roots"
+            .is_empty()
     );
-    assert!(project.page(source_id).unwrap().elements.is_empty());
-    assert_eq!(project.page(destination_id).unwrap().elements.len(), 1);
     assert_eq!(
-        project.page(destination_id).unwrap().elements[0].id,
+        project
+            .page(destination_id)
+            .unwrap()
+            .base_size()
+            .elements
+            .len(),
+        1
+    );
+    assert_eq!(
+        project.page(destination_id).unwrap().base_size().elements[0].id,
         box_id
     );
 }

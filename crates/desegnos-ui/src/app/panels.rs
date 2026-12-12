@@ -2,6 +2,7 @@ use super::*;
 #[path = "request_history_panel.rs"]
 mod request_history_panel;
 use gpui_component::input::InputEvent;
+use super::panel_text::selectable_text;
 const TOAST_LIFETIME: Duration = Duration::from_secs(4);
 const FADE_IN: Duration = Duration::from_millis(160);
 const TOAST_FADE_OUT: Duration = Duration::from_millis(200);
@@ -28,6 +29,11 @@ impl AppView {
         }
         if let Some(panel) = self.panel {
             root = root.child(self.render_panel(panel, window, cx));
+        }
+        if self.panel.is_some_and(|panel| panel != "menu") || self.preview_open() {
+            root = root.child(self.floating_input(cx));
+        } else {
+            self.floating.cancel();
         }
         root = root.child(self.render_notices(cx));
         if self.palette_open {
@@ -332,7 +338,7 @@ impl AppView {
                             }
                         },
                     ))
-                    .child(self.occlude_canvas(dialog)),
+                    .child(dialog),
             );
         }
         root
@@ -1127,7 +1133,7 @@ impl AppView {
                     .py(px(crate::theme::SPACE_4))
                     .child(row),
             );
-        self.occlude_canvas(banner).into_any_element()
+        banner.into_any_element()
     }
     fn save_conflict_banner(&self, cx: &Context<Self>) -> AnyElement {
         let t = crate::theme::tokens(cx);
@@ -1224,9 +1230,9 @@ impl AppView {
                     .py(px(crate::theme::SPACE_4))
                     .child(row),
             );
-        self.occlude_canvas(banner).into_any_element()
+        banner.into_any_element()
     }
-    fn generation_review(&self, mut content: Stateful<Div>, cx: &Context<Self>) -> Stateful<Div> {
+    fn generation_review(&self, mut content: Stateful<Div>, window: &mut Window, cx: &mut Context<Self>) -> Stateful<Div> {
         let project = self.session.project();
         let saved = project.latest_generation.as_ref();
         let job = self.cache.get("generation").filter(|job| job["projectId"] == json!(project.id));
@@ -1259,14 +1265,14 @@ impl AppView {
             .filter(|text| !text.trim().is_empty())
             .or_else(|| recorded.map(|saved| saved.summary.as_str()));
         if let Some(summary) = summary {
-            content = content.child(div().text_sm().child(summary.to_owned()));
+            content = content.child(selectable_text("generation-review-summary", summary, window, cx).text_sm());
         }
         let message = self.cache.get("get_generation-error").and_then(Value::as_str).or_else(|| {
             job.filter(|_| matches!(status, Some("failed" | "blocked" | "unknown")))
                 .and_then(|job| job["message"].as_str())
         });
         if let Some(message) = message.filter(|text| !text.trim().is_empty()) {
-            content = content.child(div().text_sm().text_color(t.danger).child(message.to_owned()));
+            content = content.child(selectable_text("generation-review-error", message, window, cx).text_sm().text_color(t.danger));
         }
         if let Some(job) = job
             && matches!(status, Some("ready" | "blocked" | "failed" | "unknown"))
@@ -1301,8 +1307,10 @@ impl AppView {
         if panel == "settings" {
             return self.render_settings(window, cx);
         }
-        let t = crate::theme::tokens(cx);
+        let rect = self.panel_rect(panel, window);
         let header = self.surface_header(
+            panel,
+            rect,
             match panel {
                 "style" => "Style guide",
                 "generation" => "Request history",
@@ -1336,13 +1344,13 @@ impl AppView {
         }
         let mut content = div()
             .id(if panel == "generation" && self.cache.contains_key("request-history-selection") {
-                "request-detail-scroll"
+                ElementId::from("request-detail-scroll")
             } else {
-                "panel-scroll"
+                ElementId::from((ElementId::from("panel-content"), panel))
             })
-            .flex_1()
-            .min_h(px(0.))
-            .overflow_y_scroll()
+            .w_full()
+            .min_w(px(0.))
+            .flex_none()
             .p(px(crate::theme::SPACE_6))
             .flex()
             .flex_col()
@@ -1541,154 +1549,85 @@ impl AppView {
                     ));
                 }
                 if let Some(notes) = update["latest"]["notes"].as_str() {
-                    content = content.child(notes.to_owned());
+                    content = content.child(selectable_text("release-notes", notes, window, cx).text_sm());
                 }
             }
             _ => {}
         }
-        body = body.child(content);
-        let is_ai_float = matches!(panel, "generation" | "request");
-        let focused = self.cache.get("ai-float-focused") == Some(&json!(true))
-            || (is_ai_float && self.selected.is_some());
-        let float_width = if is_ai_float {
-            340.0_f32
-        } else if self.side_panel_width() > 0. {
-            self.side_panel_width() as f32
-        } else {
-            360.0_f32
+        body = body.child(
+            div().id(("panel-scroll", usize::from(panel == "generation" && self.cache.contains_key("request-history-selection"))))
+                .flex_1().min_h(px(0.)).overflow_y_scroll()
+                .child(content),
+        );
+        self.floating_card(
+            panel,
+            rect,
+            true,
+            div().size_full().flex().flex_col().child(header).child(body),
+            cx,
+        ).into_any_element()
+    }
+
+    fn panel_rect(&self, panel: &'static str, window: &Window) -> Rect {
+        let viewport = window.viewport_size();
+        let vw = f64::from(viewport.width);
+        let vh = f64::from(viewport.height);
+        let (width, height) = match panel {
+            "generation" | "request" => (340., 440.),
+            "settings" => (640., 600.),
+            "rename" | "grid" | "edit" => (380., 300.),
+            "export" | "history" | "views" | "insert" => (400., 400.),
+            _ => (400., 550.),
         };
-        let mut header = header;
-        let float_coords = if is_ai_float && !self.home {
-            let anchor = self
-                .selection()
-                .first()
-                .and_then(|h| {
-                    self.request_target_rect(&desegnos_core::RequestTarget::Element {
-                        page: h.page,
-                        size: Some(h.size),
-                        id: h.element.id,
-                    })
-                })
+        let mut default = Rect {
+            x: vw - self.panel_right(vw) - width - 12.,
+            y: TOP + 12.,
+            width,
+            height,
+        };
+        if panel == "settings" {
+            default.x = (vw - width) / 2.;
+            default.y = (vh - height) / 2.;
+        }
+        if matches!(panel, "generation" | "request") && !self.home {
+            let anchor = self.selection().first()
+                .and_then(|h| self.request_target_rect(&desegnos_core::RequestTarget::Element {
+                    page: h.page, size: Some(h.size), id: h.element.id,
+                }))
                 .or_else(|| {
                     let (page, size) = self.boundary?;
                     let page = self.session.project().page(page).ok()?;
-                    let size = page.sizes.iter().find(|s| s.id == size)?;
-                    Some(size.rect())
+                    page.sizes.iter().find(|s| s.id == size).map(|size| size.rect())
                 })
-                .or_else(|| {
-                    let page = self.session.project().pages.first()?;
-                    page.sizes.first().map(|s| s.rect())
-                });
-            let [to_x, to_y, zoom] = self.camera;
-            let vw = f64::from(window.viewport_size().width);
-            let vh = f64::from(window.viewport_size().height);
+                .or_else(|| self.session.project().pages.first()?.sizes.first().map(|s| s.rect()));
+            let [x, y, z] = self.camera;
             let min_left = LEFT + 12.;
-            let max_left = (vw - self.panel_right() - f64::from(float_width) - 16.).max(min_left);
             let min_top = TOP + 12.;
-            let max_top = (vh - crate::theme::STATUS_BAR_HEIGHT as f64 - 452.).max(min_top);
-            let (left, top) = if let Some(pos) =
-                self.cache.get("ai-float-pos").and_then(Value::as_array)
-                && pos.len() == 2
-                && let (Some(px_x), Some(px_y)) = (pos[0].as_f64(), pos[1].as_f64())
-            {
-                (px_x.clamp(min_left, max_left), px_y.clamp(min_top, max_top))
-            } else if let Some(b) = anchor {
-                let elem_left = to_x + b.x * zoom;
-                let elem_right = elem_left + b.width * zoom;
-                let elem_top = to_y + b.y * zoom;
-                let elem_bottom = elem_top + b.height * zoom;
-                if elem_right + 12. <= max_left {
-                    (elem_right + 12., elem_top.clamp(min_top, max_top))
-                } else if elem_left - f64::from(float_width) - 12. >= min_left {
-                    (
-                        elem_left - f64::from(float_width) - 12.,
-                        elem_top.clamp(min_top, max_top),
-                    )
-                } else if elem_bottom + 12. <= max_top {
-                    (elem_left.clamp(min_left, max_left), elem_bottom + 12.)
-                } else if elem_top - 452. >= min_top {
-                    (elem_left.clamp(min_left, max_left), elem_top - 452.)
+            let max_left = default.x.max(min_left);
+            let max_top = (vh - f64::from(crate::theme::STATUS_BAR_HEIGHT) - height - 12.).max(min_top);
+            (default.x, default.y) = anchor.map_or((min_left, min_top), |r| {
+                let left = x + r.x * z;
+                let right = left + r.width * z;
+                let top = y + r.y * z;
+                let bottom = top + r.height * z;
+                if right + 12. <= max_left {
+                    (right + 12., top.clamp(min_top, max_top))
+                } else if left - width - 12. >= min_left {
+                    (left - width - 12., top.clamp(min_top, max_top))
+                } else if bottom + 12. <= max_top {
+                    (left.clamp(min_left, max_left), bottom + 12.)
+                } else if top - height - 12. >= min_top {
+                    (left.clamp(min_left, max_left), top - height - 12.)
                 } else {
                     (min_left, min_top)
                 }
-            } else {
-                (min_left, min_top)
-            };
-            header = header.cursor_grab().on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |s, e: &MouseDownEvent, _, cx| {
-                    s.cache.insert("ai-float-focused".into(), json!(true));
-                    s.cache.insert(
-                        "ai-card-drag".into(),
-                        json!({
-                            "key": "ai-float-pos",
-                            "startX": f64::from(e.position.x),
-                            "startY": f64::from(e.position.y),
-                            "origX": left,
-                            "origY": top,
-                            "minX": min_left,
-                            "maxX": max_left,
-                            "minY": min_top,
-                            "maxY": max_top,
-                        }),
-                    );
-                    cx.notify();
-                    cx.stop_propagation();
-                }),
-            );
-            Some((left, top))
-        } else {
-            None
-        };
-        let mut card = div()
-            .id("workspace-panel")
-            .absolute()
-            .w(px(float_width))
-            .flex()
-            .flex_col()
-            .overflow_hidden()
-            .rounded(px(crate::theme::RADIUS_MD))
-            .bg(t.surface)
-            .border_1()
-            .border_color(t.border)
-            .shadow_lg()
-            .opacity(if is_ai_float && !focused { 0.72 } else { 1.0 })
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |s, _, _, cx| {
-                    if is_ai_float {
-                        s.cache.insert("ai-float-focused".into(), json!(true));
-                        cx.notify();
-                    }
-                    cx.stop_propagation();
-                }),
-            )
-            .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
-            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|s, _, _, cx| {
-                    if s.cache.remove("ai-card-drag").is_some() {
-                        cx.notify();
-                    }
-                    cx.stop_propagation();
-                }),
-            )
-            .child(header)
-            .child(body);
-        if let Some((left, top)) = float_coords {
-            card = card.left(px(left as f32)).top(px(top as f32)).max_h(px(440.));
-        } else {
-            card = card
-                .right(px(self.panel_right() as f32 + 12.))
-                .top(px(TOP as f32 + 12.))
-                .max_h(px(620.));
+            });
         }
-        self.occlude_canvas(card).into_any_element()
+        self.floating.rect(panel, default, window)
     }
 
-    fn surface_header(&self, title: &str, cx: &Context<Self>) -> Div {
-        Self::pane_header(
+    fn surface_header(&self, panel: &'static str, rect: Rect, title: &str, cx: &Context<Self>) -> Div {
+        let header = Self::pane_header(
             div()
                 .flex_1()
                 .min_w(px(0.))
@@ -1697,16 +1636,17 @@ impl AppView {
                 .font_weight(crate::theme::WEIGHT_SEMIBOLD)
                 .text_color(crate::theme::tokens(cx).text)
                 .child(title.to_owned()),
-            crate::ui::close_button("close-panel", cx).on_click(cx.listener(
-                |s, _, _, cx| {
+            crate::ui::close_button("close-panel", cx)
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(|s, _, window, cx| {
                     s.panel = None;
-                    s.cache.remove("ai-float-pos");
-                    s.cache.remove("ai-card-drag");
+                    s.floating.cancel();
+                    window.focus(&s.focus);
                     cx.notify();
-                },
-            )),
+                })),
             cx,
-        )
+        );
+        self.floating_header(header, panel, rect, cx)
     }
 
     fn pane_header(title: Div, close: Stateful<Div>, cx: &Context<Self>) -> Div {
@@ -1730,45 +1670,39 @@ impl AppView {
     fn render_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = crate::theme::tokens(cx);
         let section = self.settings_section;
-        let viewport = window.viewport_size();
+        let rect = self.panel_rect("settings", window);
         let content = div()
-            .id(SharedString::from(format!("settings-scroll-{}", section.slug())))
-            .flex_1()
-            .min_h(px(0.))
-            .overflow_y_scroll()
+            .id(SharedString::from(format!("settings-content-{}", section.slug())))
+            .flex_none()
+            .min_w(px(0.))
             .p(px(crate::theme::SPACE_6))
             .flex()
             .flex_col()
             .gap(px(crate::theme::SPACE_5));
         let content = match section {
-            SettingsSection::General => self.general_settings_panel(content, cx),
+            SettingsSection::General => self.general_settings_panel(content, window, cx),
             SettingsSection::Appearance => self.appearance_settings_panel(content, cx),
             SettingsSection::Ai => self.ai_settings_panel(content, window, cx),
             SettingsSection::WebSearch => self.web_search_panel(content, window, cx),
         };
-        let header = div()
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(crate::theme::SPACE_4))
-            .px(px(crate::theme::SPACE_6))
-            .py(px(crate::theme::SPACE_4))
-            .child(
-                div()
-                    .text_size(px(crate::theme::TEXT_LG))
-                    .font_weight(crate::theme::WEIGHT_SEMIBOLD)
-                    .text_color(t.text)
-                    .child("Settings"),
-            )
-            .child(crate::ui::close_button("close-settings", cx).on_click(cx.listener(
-                |s, _, window, cx| {
+        let header = Self::pane_header(
+            div().flex_1().min_w(px(0.)).truncate()
+                .text_size(px(crate::theme::TEXT_LG))
+                .font_weight(crate::theme::WEIGHT_SEMIBOLD)
+                .text_color(t.text)
+                .child("Settings"),
+            crate::ui::close_button("close-settings", cx)
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(|s, _, window, cx| {
                     s.clear_settings_credentials();
                     s.panel = None;
+                    s.floating.cancel();
                     window.focus(&s.focus);
                     cx.notify();
-                },
-            )));
+                })),
+            cx,
+        );
+        let header = self.floating_header(header, "settings", rect, cx);
         let mut tabs = div()
             .flex()
             .flex_wrap()
@@ -1791,30 +1725,25 @@ impl AppView {
                 cx,
             ));
         }
+        let scroll = div()
+            .id(SharedString::from(format!("settings-scroll-{}", section.slug())))
+            .flex_1().min_h(px(0.)).overflow_y_scroll()
+            .child(content);
         modal_scrim()
+            .occlude()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
             .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
             .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(
-                self.occlude_canvas(div()
-                    .w(px(640.))
-                    .h(px(600.))
-                    .max_w(px((f32::from(viewport.width) - 32.).max(0.)))
-                    .max_h(px((f32::from(viewport.height) - 48.).max(0.)))
-                    .flex()
-                    .flex_col()
-                    .overflow_hidden()
-                    .bg(t.surface_raised)
-                    .border_1()
-                    .border_color(t.border)
-                    .rounded(px(crate::theme::RADIUS_LG))
-                    .shadow(t.shadow_3())
-                    .child(header)
-                    .child(tabs)
-                    .child(content)),
-            )
+            .child(self.floating_card(
+                "settings",
+                rect,
+                true,
+                div().size_full().flex().flex_col().child(header).child(tabs).child(scroll),
+                cx,
+            ))
             .into_any_element()
+
     }
 
 }
@@ -1827,23 +1756,6 @@ fn modal_scrim() -> Div {
         .flex()
         .items_center()
         .justify_center()
-}
-
-#[cfg(target_os = "linux")]
-impl AppView {
-    pub(super) fn canvas_scrim(&self) -> u8 {
-        let mut light = 255_u16;
-        for (active, alpha) in [
-            (self.panel == Some("settings"), MODAL_SCRIM),
-            (self.choosing_file(), FILE_SCRIM),
-            (self.modal.is_some(), MODAL_SCRIM),
-        ] {
-            if active {
-                light = (light * (255 - u16::from(alpha)) + 127) / 255;
-            }
-        }
-        (255 - light) as u8
-    }
 }
 
 fn notice_actions() -> Div {

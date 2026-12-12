@@ -3,7 +3,7 @@ use crate::{
     Rect, Result, validation::ensure,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -13,6 +13,8 @@ pub struct GeometryDelta {
     pub previous_revision: u64,
     pub revision: u64,
     pub page_id: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_id: Option<Uuid>,
     pub changes: Vec<GeometryChange>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     dense: Option<DenseGeometryPage>,
@@ -32,6 +34,8 @@ pub struct GeometryChange {
     element: Option<Element>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rect: Option<Rect>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     overrides: Vec<OverrideChange>,
 }
@@ -60,6 +64,7 @@ impl GeometryChange {
             index,
             element: Some(element),
             id: None,
+            rect: None,
             overrides: Vec::new(),
         }
     }
@@ -69,7 +74,18 @@ impl GeometryChange {
             index,
             element: None,
             id: Some(id),
+            rect: None,
             overrides,
+        }
+    }
+
+    fn layout_rect(index: usize, id: Uuid, rect: Rect) -> Self {
+        Self {
+            index,
+            element: None,
+            id: Some(id),
+            rect: Some(rect),
+            overrides: Vec::new(),
         }
     }
 }
@@ -111,6 +127,25 @@ fn rectangles(patches: &[ElementPatch]) -> bool {
 }
 
 impl GeometryDelta {
+    pub(crate) fn layout_rects(
+        project_id: Uuid,
+        previous_revision: u64,
+        revision: u64,
+        page_id: Uuid,
+        size: Uuid,
+        rects: impl IntoIterator<Item = (usize, Uuid, Rect)>,
+    ) -> Self {
+        Self {
+            project_id,
+            previous_revision,
+            revision,
+            page_id,
+            size_id: Some(size),
+            changes: rects.into_iter().map(|(index, id, rect)| GeometryChange::layout_rect(index, id, rect)).collect(),
+            dense: None,
+        }
+    }
+
     pub(crate) fn single(
         project_id: Uuid,
         previous_revision: u64,
@@ -128,6 +163,7 @@ impl GeometryDelta {
             previous_revision,
             revision,
             page_id,
+            size_id: None,
             changes,
             dense: None,
         }
@@ -145,6 +181,7 @@ impl GeometryDelta {
             previous_revision,
             revision,
             page_id,
+            size_id: None,
             changes: changes
                 .into_iter()
                 .map(|(index, element)| GeometryChange::element(index, element))
@@ -167,6 +204,9 @@ impl GeometryDelta {
             || before.pages.len() != after.pages.len()
         {
             return None;
+        }
+        if before.independent_layouts() {
+            return Self::between_layouts(page_id, before, after);
         }
         let mut changes = None;
         let mut dense = None;
@@ -251,8 +291,67 @@ impl GeometryDelta {
             previous_revision: before.revision,
             revision: after.revision,
             page_id,
+            size_id: None,
             changes: changes?,
             dense,
+        })
+    }
+
+    fn between_layouts(page_id: Uuid, before: &Project, after: &Project) -> Option<Self> {
+        let mut affected = None;
+        for (old, new) in before.pages.iter().zip(&after.pages) {
+            if old.id != new.id
+                || old.name != new.name || old.path != new.path || old.included != new.included
+                || old.output != new.output || old.background != new.background
+                || old.appearance != new.appearance || old.code != new.code
+                || old.elements != new.elements || old.sizes.len() != new.sizes.len()
+            {
+                return None;
+            }
+            for (old_size, new_size) in old.sizes.iter().zip(&new.sizes) {
+                if old_size.id != new_size.id || old_size.label != new_size.label
+                    || old_size.kind != new_size.kind || old_size.width != new_size.width
+                    || old_size.height != new_size.height || old_size.x.to_bits() != new_size.x.to_bits()
+                    || old_size.y.to_bits() != new_size.y.to_bits()
+                    || old_size.code != new_size.code
+                {
+                    return None;
+                }
+                if old_size.elements.ptr_eq(&new_size.elements) {
+                    continue;
+                }
+                if old_size.elements.len() != new_size.elements.len() {
+                    return None;
+                }
+                let limit = (old_size.elements.len() / 4).clamp(1, 64);
+                let mut changes = Vec::new();
+                for (index, (a, b)) in old_size.elements.iter().zip(&new_size.elements).enumerate() {
+                    if !same_layout_tree(a, b) {
+                        return None;
+                    }
+                    if a != b || !same_geometry(std::slice::from_ref(a), std::slice::from_ref(b)) {
+                        if changes.len() >= limit {
+                            return None;
+                        }
+                        changes.push(GeometryChange::element(index, b.clone()));
+                    }
+                }
+                if !changes.is_empty()
+                    && (old.id != page_id || affected.replace((old_size.id, changes)).is_some())
+                {
+                    return None;
+                }
+            }
+        }
+        let (size_id, changes) = affected?;
+        Some(Self {
+            project_id: after.id,
+            previous_revision: before.revision,
+            revision: after.revision,
+            page_id,
+            size_id: Some(size_id),
+            changes,
+            dense: None,
         })
     }
 
@@ -262,6 +361,7 @@ impl GeometryDelta {
             previous_revision,
             revision,
             page_id,
+            size_id,
             changes,
             dense,
         } = self;
@@ -271,6 +371,48 @@ impl GeometryDelta {
                 && project.revision.checked_add(1) == Some(revision),
             "The project changed before the geometry update could be applied.",
         )?;
+        if project.independent_layouts() {
+            let size = size_id.ok_or_else(|| crate::Error("The geometry update does not name its layout.".into()))?;
+            ensure(dense.is_none(), "A layout geometry update cannot carry shared overrides.")?;
+            let roots = &project.page(page_id)?.size(size)
+                .ok_or_else(|| crate::Error("The layout no longer exists.".into()))?.elements;
+            let mut previous_index = None;
+            let mut replacement_ids = BTreeSet::new();
+            let mut replacement_count = 0;
+            for change in &changes {
+                let compatible = roots.get(change.index).is_some_and(|old| {
+                    match (&change.element, change.id, change.rect) {
+                        (Some(new), None, None) => {
+                            same_layout_tree(old, new)
+                                && crate::elements::validate_elements(
+                                    std::slice::from_ref(new), project, &BTreeSet::new(),
+                                    &mut replacement_ids, &mut replacement_count,
+                                ).is_ok()
+                        }
+                        (None, Some(id), Some(rect)) => old.id == id
+                            && crate::elements::validate_element_rect(&rect).is_ok(),
+                        _ => false,
+                    }
+                });
+                ensure(
+                    previous_index.is_none_or(|index| index < change.index)
+                        && change.overrides.is_empty() && compatible,
+                    "The layout or layer order changed before the geometry update could be applied.",
+                )?;
+                previous_index = Some(change.index);
+            }
+            let roots = project.edit_roots_mut(page_id, Some(size), [])?;
+            for change in changes {
+                if let Some(element) = change.element {
+                    roots[change.index] = element;
+                } else {
+                    roots[change.index].rect = change.rect.expect("validated layout change");
+                }
+            }
+            project.revision = revision;
+            return Ok(());
+        }
+        ensure(size_id.is_none(), "This project does not have independent layouts.")?;
         let page = project.page_mut(page_id)?;
         if let Some(dense) = &dense {
             ensure(
@@ -285,6 +427,7 @@ impl GeometryDelta {
         }
         let mut previous_index = None;
         for change in &changes {
+            ensure(change.rect.is_none(), "A legacy geometry update cannot carry a layout rectangle.")?;
             ensure(
                 previous_index.is_none_or(|index| index < change.index),
                 "The layer order changed before the geometry update could be applied.",
@@ -377,6 +520,15 @@ impl GeometryDelta {
         project.revision = revision;
         Ok(())
     }
+}
+
+fn same_layout_tree(a: &Element, b: &Element) -> bool {
+    a.id == b.id
+        && a.link == b.link
+        && b.overrides.is_empty()
+        && crate::elements::validate_element_rect(&b.rect).is_ok()
+        && a.children.len() == b.children.len()
+        && a.children.iter().zip(&b.children).all(|(a, b)| same_layout_tree(a, b))
 }
 
 fn rect_bits(rect: Rect) -> [u64; 4] {

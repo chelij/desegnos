@@ -173,13 +173,7 @@ impl AppView {
             .hit()
             .filter(|_| parent.is_some())
             .map(|h| h.element.children.len())
-            .unwrap_or_else(|| {
-                self.session
-                    .project()
-                    .page(page)
-                    .map(|p| p.elements.len())
-                    .unwrap_or(0)
-            });
+            .unwrap_or_else(|| self.insertion_index(page, size));
         self.execute(
             Command::InsertElements {
                 page_id: page,

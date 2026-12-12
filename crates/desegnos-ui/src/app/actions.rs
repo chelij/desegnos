@@ -29,6 +29,13 @@ pub(super) fn normalized(key: &str) -> String {
     }
 }
 
+// Parent actions must not consume editing commands in an active Code input.
+fn code_allows_parent_key(key: &Keystroke) -> bool {
+    key.key.eq_ignore_ascii_case("s")
+        && (key.modifiers.control || key.modifiers.platform)
+        && !key.modifiers.alt
+}
+
 impl AppView {
     pub(super) fn action_binding(action: &str) -> Option<(String, String)> {
         keymap().iter().find(|binding| binding["action"] == action).map(|binding| {
@@ -74,7 +81,6 @@ impl AppView {
             || self.panel == Some("settings")
             || self.inline_text.is_some()
             || self.text_draft.is_some()
-            || self.code_drawer_open
         {
             return false;
         }
@@ -94,6 +100,10 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let code_input = self.code_has_focus(window, cx);
+        if code_input && !code_allows_parent_key(&event.keystroke) {
+            return;
+        }
         let key = normalized(event.keystroke.key.as_str());
         let key = key.as_str();
         if self.palette_open {
@@ -162,6 +172,11 @@ impl AppView {
         }
         if key == "enter" && !self.polygon_points.is_empty() {
             self.finish_polygon(cx);
+            return;
+        }
+        if key == "escape" && self.floating.cancel() {
+            cx.stop_propagation();
+            cx.notify();
             return;
         }
         if key == "escape" && self.artwork_drag.take().is_some() {
@@ -238,7 +253,7 @@ impl AppView {
                 self.cache.remove("inline-bar-focused");
                 self.cache.remove("inline-history-open");
                 self.cache.remove("inline-bar-pos");
-                self.cache.remove("ai-card-drag");
+                self.cache.remove("request-card-drag");
                 self.fields.reset("inline-followup");
                 window.focus(&self.focus);
                 cx.notify();
@@ -299,7 +314,7 @@ impl AppView {
         if self.panel == Some("settings") {
             return;
         }
-        let input = window.has_focused_input(cx);
+        let input = code_input || window.has_focused_input(cx);
         let modifiers = event.keystroke.modifiers;
         if self.home
             && !input
@@ -408,10 +423,11 @@ impl AppView {
                     cx,
                 ) {
                     cx.stop_propagation();
-                    break;
+                    return;
                 }
             }
         }
+        self.cef_key(&event.keystroke, false, window);
     }
 
     fn cancellable_generation(&self) -> Option<Value> {
@@ -626,8 +642,12 @@ impl AppView {
                 }
             }
             "adaptLayout" => {
-                if let Some((page_id, _, size_id)) = self.selected {
-                    self.execute(Command::AdaptSize { page_id, size_id }, cx);
+                let project = self.session.project();
+                if let Some((page, target)) = self.active_layout_in(project) {
+                    let (page_id, source_size_id, size_id) = (page.id, page.base_size_id(), target.id);
+                    if source_size_id != size_id {
+                        self.execute(Command::AdaptLayout { page_id, source_size_id, size_id }, cx);
+                    }
                 }
             }
             "delete" => self.delete_selection(cx),
@@ -682,5 +702,21 @@ impl AppView {
         }
         cx.notify();
         true
+    }
+}
+
+#[cfg(test)]
+mod code_shortcut_tests {
+    use super::code_allows_parent_key;
+    use gpui::Keystroke;
+
+    #[test]
+    fn code_keeps_history_navigation_and_editing_keys_out_of_canvas() {
+        for key in ["ctrl-z", "ctrl-shift-z", "ctrl-enter", "ctrl-f", "tab", "shift-tab", "h", "v", "r", "delete"] {
+            assert!(!code_allows_parent_key(&Keystroke::parse(key).unwrap()), "{key}");
+        }
+        for key in ["ctrl-s", "ctrl-shift-s"] {
+            assert!(code_allows_parent_key(&Keystroke::parse(key).unwrap()), "{key}");
+        }
     }
 }

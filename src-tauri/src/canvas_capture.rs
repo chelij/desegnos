@@ -85,7 +85,7 @@ pub(super) async fn preview(
             .ok_or("The requested canvas size is unavailable.")?;
         png(
             &app,
-            CanvasDocument::for_editor_page(&project, page_id).map_err(|error| error.to_string())?,
+            CanvasDocument::for_editor_layout(&project, page_id, size_id).map_err(|error| error.to_string())?,
             desegnos_core::page_file(page).to_lowercase(),
             (size.width, size.height),
         )

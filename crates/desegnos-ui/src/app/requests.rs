@@ -1,4 +1,5 @@
 use super::*;
+use super::panel_text::selectable_text;
 use desegnos_core::RequestTarget;
 use gpui_component::input::{Input, InputEvent};
 
@@ -10,6 +11,7 @@ pub(super) const MAX_INLINE_HISTORY_TURNS: usize = 12;
 pub(super) fn inline_history_key(
     project_id: Uuid,
     page_id: Option<Uuid>,
+    size_id: Option<Uuid>,
     element_ids: &[Uuid],
 ) -> String {
     if !element_ids.is_empty() {
@@ -18,7 +20,10 @@ pub(super) fn inline_history_key(
         sorted.dedup();
         format!("inline-history:{project_id}:el:{}", sorted.join(","))
     } else if let Some(page_id) = page_id {
-        format!("inline-history:{project_id}:page:{page_id}")
+        match size_id {
+            Some(size) => format!("inline-history:{project_id}:page:{page_id}:layout:{size}"),
+            None => format!("inline-history:{project_id}:page:{page_id}"),
+        }
     } else {
         format!("inline-history:{project_id}:project")
     }
@@ -36,7 +41,43 @@ fn element_draft_field(id: Uuid) -> String {
     format!("request-element:{id}")
 }
 
+fn inline_area_rect(
+    draft: &RequestDraft,
+    project: &Project,
+    page_id: Option<Uuid>,
+    size_id: Option<Uuid>,
+) -> Option<Rect> {
+    let bounds = draft.area.as_ref()?.shape.bounds();
+    let page = project.page(page_id?).ok()?;
+    let size = match size_id {
+        Some(id) => page.size(id)?,
+        None => page.base_size(),
+    };
+    // The shape is stored in canvas-world coordinates; the agent sees the artboard's origin.
+    Some(Rect {
+        x: bounds.x - size.x,
+        y: bounds.y - size.y,
+        ..bounds
+    })
+}
+
 impl AppView {
+    fn request_scope(
+        &self,
+        page_id: Option<Uuid>,
+        size_id: Option<Uuid>,
+    ) -> (Option<Uuid>, Option<Uuid>) {
+        let project = self.session.project();
+        let active = self.active_layout_in(project);
+        let Some(page) = page_id else {
+            return active.map_or((None, None), |(page, layout)| (Some(page.id), Some(layout.id)));
+        };
+        let size = size_id
+            .or_else(|| active.filter(|(p, _)| p.id == page).map(|(_, layout)| layout.id))
+            .or_else(|| project.page(page).ok().map(|p| p.base_size_id()));
+        (Some(page), size)
+    }
+
     pub(super) fn open_element_request(
         &mut self,
         page: Uuid,
@@ -79,12 +120,13 @@ impl AppView {
         id: Uuid,
         draft: &ElementRequestDraft,
     ) -> Option<RequestTarget> {
-        let (page, _) = self.session.project().element(id)?;
-        let size = page
-            .sizes
-            .iter()
-            .find(|size| size.id == draft.size)
-            .map_or_else(|| page.base_size_id(), |size| size.id);
+        let project = self.session.project();
+        let (page, owner, _) = project.element_with_size(id)?;
+        let size = if project.independent_layouts() {
+            owner.id
+        } else {
+            page.size(draft.size).map_or_else(|| owner.id, |size| size.id)
+        };
         Some(RequestTarget::Element {
             page: page.id,
             size: Some(size),
@@ -228,7 +270,7 @@ impl AppView {
         }
         let history = if requests.len() == 1 {
             self.cache
-                .get(&inline_history_key(project, Some(*page), &[*first]))
+                .get(&inline_history_key(project, Some(*page), *size, &[*first]))
                 .cloned()
         } else {
             None
@@ -552,16 +594,9 @@ impl AppView {
                 _ => {}
             }
         }
-        if page_id.is_none() {
-            if let Some((page, size)) = self.boundary {
-                page_id = Some(page);
-                size_id.get_or_insert(size);
-            } else if let Some(page) = project.pages.first() {
-                page_id = Some(page.id);
-                size_id.get_or_insert(page.base_size_id());
-            }
-        }
-        let history_key = inline_history_key(project.id, page_id, &element_ids);
+        let (page_id, size_id) = self.request_scope(page_id, size_id);
+        let area_rect = inline_area_rect(&draft, project, page_id, size_id);
+        let history_key = inline_history_key(project.id, page_id, size_id, &element_ids);
         let prior_history = self
             .cache
             .get(&history_key)
@@ -578,6 +613,7 @@ impl AppView {
                 "pageId": page_id,
                 "sizeId": size_id,
                 "elementIds": element_ids,
+                "areaRect": area_rect,
                 "prompt": text.trim(),
                 "history": prior_history,
             }),
@@ -592,6 +628,7 @@ impl AppView {
         open_key: String,
         open: bool,
         height: f32,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
         let t = crate::theme::tokens(cx);
@@ -610,7 +647,7 @@ impl AppView {
         let mut copy = String::new();
         let mut list = div().id("inline-conflicts-list").max_h(px(height)).overflow_y_scroll()
             .flex().flex_col().gap_2();
-        for conflict in conflicts {
+        for (index, conflict) in conflicts.iter().enumerate() {
             let target = conflict["target"].as_str().unwrap_or_default();
             let property = match conflict["property"].as_str().unwrap_or_default() {
                 "text" => "Text",
@@ -640,9 +677,18 @@ impl AppView {
                 .flex().flex_col().gap_1()
                 .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(heading))
                 .child(div().text_xs().text_color(t.muted).child("Your version"))
-                .child(div().text_sm().text_color(t.text).child(excerpt(&current)))
+                .child(
+                    selectable_text(("inline-conflict-current", index), &excerpt(&current), window, cx)
+                        .text_sm()
+                        .text_color(t.text),
+                )
                 .child(div().text_xs().text_color(t.muted).child("Request proposal"))
-                .child(div().text_sm().text_color(t.text).child(excerpt(&proposal))));
+                .child(
+                    selectable_text(("inline-conflict-proposal", index), &excerpt(&proposal), window, cx)
+                        .text_sm()
+                        .text_color(t.text),
+                ));
+
         }
         header = header.child(self.button("inline-conflicts-copy", "Copy changes", move |_, _, cx| {
             cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
@@ -712,11 +758,12 @@ impl AppView {
             });
         let [to_x, to_y, zoom] = self.camera;
         let view_width =
-            (f64::from(window.viewport_size().width) - LEFT - self.right_inset()).max(200.);
+            (f64::from(window.viewport_size().width) - LEFT - self.right_inset(f64::from(window.viewport_size().width))).max(200.);
         let view_height = (f64::from(window.viewport_size().height) - TOP - 24.).max(160.);
         let card_width = 400.0_f64.min((view_width - 16.).max(220.));
         let conflicts = state["conflicts"].as_array().map(Vec::as_slice).unwrap_or_default();
-        let conflict_key = format!("inline-conflicts-open:{}", state["runId"].as_str().unwrap_or_default());
+        let run_id = state["runId"].as_str().unwrap_or_default();
+        let conflict_key = format!("inline-conflicts-open:{run_id}");
         let conflicts_open = !conflicts.is_empty() && self.cache.get(&conflict_key) != Some(&json!(false));
         let conflict_height = (view_height - 200.).clamp(72., 220.);
         let history_open = self.cache.get("inline-history-open") == Some(&json!(true));
@@ -776,7 +823,7 @@ impl AppView {
                 cx.listener(move |s, e: &MouseDownEvent, _, cx| {
                     s.cache.insert("inline-bar-focused".into(), json!(true));
                     s.cache.insert(
-                        "ai-card-drag".into(),
+                        "request-card-drag".into(),
                         json!({
                             "key": "inline-bar-pos",
                             "startX": f64::from(e.position.x),
@@ -813,7 +860,7 @@ impl AppView {
                             s.invoke("cancel_inline_edit", json!({"projectId": project_id}), cx);
                             s.cache.remove("inline-edit");
                             s.cache.remove("inline-bar-pos");
-                            s.cache.remove("ai-card-drag");
+                            s.cache.remove("request-card-drag");
                             cx.notify();
                         },
                         cx,
@@ -823,18 +870,25 @@ impl AppView {
             let text = state["error"]
                 .as_str()
                 .or_else(|| state["summary"].as_str())
-                .unwrap_or("Done.")
-                .to_owned();
+                .unwrap_or("Done.");
             let is_error = status == "failed";
             card = card.child(
-                div()
-                    .text_sm()
-                    .text_color(if is_error { t.danger } else { t.text })
-                    .child(text),
+                selectable_text(
+                    SharedString::from(format!("inline-result-text:{run_id}")),
+                    text,
+                    window,
+                    cx,
+                )
+                .text_sm()
+                .text_color(if is_error { t.danger } else { t.text })
+                .on_mouse_down(MouseButton::Left, cx.listener(|s, _, _, cx| {
+                    s.cache.insert("inline-bar-focused".into(), json!(true));
+                    cx.notify();
+                })),
             );
             if !conflicts.is_empty() {
                 card = card.child(self.render_inline_conflicts(
-                    conflicts, conflict_key, conflicts_open, conflict_height as f32, cx,
+                    conflicts, conflict_key, conflicts_open, conflict_height as f32, window, cx,
                 ));
             }
             let history_turns = state["history"].as_array().cloned().unwrap_or_default();
@@ -849,7 +903,7 @@ impl AppView {
                     .pt_2()
                     .border_t_1()
                     .border_color(t.border);
-                for turn in &history_turns {
+                for (index, turn) in history_turns.iter().enumerate() {
                     let role = if turn["role"].as_str() == Some("user") {
                         "You"
                     } else {
@@ -857,10 +911,14 @@ impl AppView {
                     };
                     let body = turn["text"].as_str().unwrap_or_default().to_owned();
                     list = list.child(
-                        div()
-                            .text_xs()
-                            .text_color(if role == "You" { t.muted } else { t.text })
-                            .child(format!("{role}: {body}")),
+                        selectable_text(
+                            SharedString::from(format!("inline-history-turn:{run_id}:{index}")),
+                            &format!("{role}: {body}"),
+                            window,
+                            cx,
+                        )
+                        .text_xs()
+                        .text_color(if role == "You" { t.muted } else { t.text }),
                     );
                 }
                 card = card.child(list);
@@ -878,7 +936,7 @@ impl AppView {
                     s.cache.remove("inline-bar-focused");
                     s.cache.remove("inline-history-open");
                     s.cache.remove("inline-bar-pos");
-                    s.cache.remove("ai-card-drag");
+                    s.cache.remove("request-card-drag");
                     s.fields.reset("inline-followup");
                     cx.notify();
                 },
@@ -887,8 +945,10 @@ impl AppView {
             let item_page_id = state["pageId"]
                 .as_str()
                 .and_then(|s| Uuid::parse_str(s).ok());
-            let item_history_key =
-                inline_history_key(self.session.project().id, item_page_id, &target_element_ids);
+            let item_size_id = state["sizeId"].as_str().and_then(|s| Uuid::parse_str(s).ok());
+            let item_history_key = inline_history_key(
+                self.session.project().id, item_page_id, item_size_id, &target_element_ids,
+            );
             if let Some(revision) = state["appliedRevision"].as_u64()
                 && revision == self.session.project().revision && self.workspace["canUndo"] == true
             {
@@ -901,7 +961,7 @@ impl AppView {
                         s.cache.remove("inline-bar-focused");
                         s.cache.remove("inline-history-open");
                         s.cache.remove("inline-bar-pos");
-                        s.cache.remove("ai-card-drag");
+                        s.cache.remove("request-card-drag");
                         if let Some(turns) = s
                             .cache
                             .get_mut(&reject_history_key)
@@ -1000,13 +1060,11 @@ impl AppView {
             card = card.child(actions).child(followup);
         }
 
-        Some(self.occlude_canvas(
-            div()
+        Some(div()
                 .absolute()
                 .left(px(left as f32))
                 .top(px(top as f32))
-                .child(card),
-        ))
+                .child(card))
     }
 
     fn send_inline_followup(&mut self, prompt: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -1026,6 +1084,7 @@ impl AppView {
                 "pageId": state["pageId"],
                 "sizeId": state["sizeId"],
                 "elementIds": state["elementIds"],
+                "areaRect": state["areaRect"],
                 "prompt": prompt,
                 "history": state["history"],
             }),
@@ -1132,7 +1191,7 @@ impl AppView {
         }
         let [to_x, to_y, zoom] = self.camera;
         let view_width =
-            (f64::from(window.viewport_size().width) - LEFT - self.right_inset()).max(0.);
+            (f64::from(window.viewport_size().width) - LEFT - self.right_inset(f64::from(window.viewport_size().width))).max(0.);
         let view_height = (f64::from(window.viewport_size().height) - TOP - 24.).max(0.);
         let width = REQUEST_EDITOR_WIDTH.min((view_width - 16.).max(180.));
         let max_left = (view_width - width - 8.).max(8.);
@@ -1185,22 +1244,21 @@ impl AppView {
                 _ => None,
             })
             .collect();
-        let draft_page_id = draft
-            .area
-            .as_ref()
-            .and_then(|a| a.page)
-            .or_else(|| {
-                draft.targets.iter().find_map(|t| match t {
-                    RequestTarget::Element { page, .. } | RequestTarget::Boundary { page, .. } => {
-                        Some(*page)
-                    }
-                    _ => None,
-                })
-            })
-            .or_else(|| self.boundary.map(|(p, _)| p))
-            .or_else(|| self.session.project().pages.first().map(|p| p.id));
-        let draft_history_key =
-            inline_history_key(self.session.project().id, draft_page_id, &draft_element_ids);
+        let first_target = draft.targets.iter().find_map(|target| match target {
+            RequestTarget::Element { page, size, .. } | RequestTarget::Boundary { page, size } => {
+                Some((*page, *size))
+            }
+            _ => None,
+        });
+        let (draft_page_id, draft_size_id) = self.request_scope(
+            draft.area.as_ref().and_then(|area| area.page)
+                .or(first_target.map(|(page, _)| page)),
+            draft.area.as_ref().and_then(|area| area.size)
+                .or(first_target.and_then(|(_, size)| size)),
+        );
+        let draft_history_key = inline_history_key(
+            self.session.project().id, draft_page_id, draft_size_id, &draft_element_ids,
+        );
         let prior_count = self
             .cache
             .get(&draft_history_key)
@@ -1294,7 +1352,7 @@ impl AppView {
                 cx.listener(move |s, e: &MouseDownEvent, window, cx| {
                     activate(s, window, cx);
                     drag_input.update(cx, |input, cx| input.focus(window, cx));
-                    s.cache.insert("ai-card-drag".into(), json!({
+                    s.cache.insert("request-card-drag".into(), json!({
                         "key": position_key,
                         "requestElement": id,
                         "anchorX": target.x,
@@ -1373,7 +1431,7 @@ impl AppView {
             .h(px(REQUEST_EDITOR_HEIGHT as f32))
             .child(card.id(SharedString::from(key)));
         Some(div().absolute().size_full().children(connector)
-            .child(self.occlude_canvas(positioned)))
+            .child(positioned))
     }
 }
 
@@ -1459,12 +1517,92 @@ fn should_dim_filled_request_draft(
 #[cfg(test)]
 mod tests {
     use super::{
-        request_draft_connector, should_dim_filled_request_draft, should_dismiss_empty_request_draft,
+        inline_area_rect, inline_history_key, request_draft_connector, should_dim_filled_request_draft,
+        should_dismiss_empty_request_draft,
     };
     use crate::app::RequestDraft;
-    use desegnos_core::{Rect, RequestTarget};
+    use desegnos_core::{
+        Appearance, Project, Rect, RequestArea, RequestPoint, RequestShape, RequestTarget, Viewport,
+    };
     use std::collections::BTreeSet;
     use uuid::Uuid;
+
+    #[test]
+    fn area_followups_do_not_reuse_sibling_layout_history() {
+        let project = Uuid::from_u128(1);
+        let page = Some(Uuid::from_u128(2));
+        let desktop = Some(Uuid::from_u128(3));
+        let mobile = Some(Uuid::from_u128(4));
+        assert_ne!(
+            inline_history_key(project, page, desktop, &[]),
+            inline_history_key(project, page, mobile, &[]),
+        );
+        // Element UUIDs are already project-global and keep history after a deliberate move.
+        let layer = [Uuid::from_u128(5)];
+        assert_eq!(
+            inline_history_key(project, page, desktop, &layer),
+            inline_history_key(project, page, mobile, &layer),
+        );
+    }
+
+    #[test]
+    fn drawn_request_bounds_use_the_submitted_artboard_origin() {
+        let mut project = Project::new(
+            "Area request".into(),
+            Viewport {
+                width: 800,
+                height: 600,
+            },
+            Appearance::Light,
+        )
+        .unwrap();
+        let page = &mut project.pages[0];
+        let page_id = page.id;
+        let mut alternate = page.base_size().clone();
+        alternate.id = Uuid::new_v4();
+        alternate.x = -480.;
+        alternate.y = 675.;
+        let size_id = alternate.id;
+        page.sizes.push(alternate);
+
+        let world = Rect {
+            x: -439.,
+            y: 724.,
+            width: 125.,
+            height: 85.,
+        };
+        let points = vec![
+            RequestPoint { x: -314., y: 747. },
+            RequestPoint { x: -389., y: 724. },
+            RequestPoint { x: -439., y: 809. },
+        ];
+        for shape in [
+            RequestShape::Rect { rect: world },
+            RequestShape::Ellipse { rect: world },
+            RequestShape::Polygon {
+                points: points.clone(),
+            },
+            RequestShape::Freehand { points },
+        ] {
+            let draft = RequestDraft {
+                targets: vec![],
+                area: Some(RequestArea {
+                    page: Some(page_id),
+                    size: Some(size_id),
+                    shape,
+                }),
+            };
+            assert_eq!(
+                inline_area_rect(&draft, &project, Some(page_id), Some(size_id)),
+                Some(Rect {
+                    x: 41.,
+                    y: 49.,
+                    width: 125.,
+                    height: 85.,
+                })
+            );
+        }
+    }
 
     #[test]
     fn request_connector_spans_only_the_gap_to_its_target() {

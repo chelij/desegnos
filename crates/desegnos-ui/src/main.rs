@@ -26,6 +26,7 @@ fn main() -> anyhow::Result<()> {
         .with_assets(assets::Assets)
         .run(move |cx| {
             gpui_component::init(cx);
+            app::code_drawer::bind_keys(cx);
             theme::load_fonts(cx);
             cx.on_window_closed(|cx| {
                 if cx.windows().is_empty() {

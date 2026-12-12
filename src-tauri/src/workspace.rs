@@ -81,6 +81,53 @@ struct SessionPointer {
     project_path: PathBuf,
     #[serde(default)]
     untitled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    legacy: Option<LegacyRecovery>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct LegacyRecovery {
+    base_manifest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    discarded: Option<(u64, i64)>,
+}
+
+struct LegacyWork {
+    recovery: LegacyRecovery,
+    path: PathBuf,
+    file: Option<ProjectDatabase>,
+}
+
+impl LegacyWork {
+    fn prepare(&mut self, origin: &ProjectDatabase) -> NativeResult<()> {
+        if self.file.is_some() {
+            return Ok(());
+        }
+        let saved = origin.load().map_err(message)?;
+        if saved.source_manifest.as_ref() != Some(&self.recovery.base_manifest) {
+            return Err("This project's saved version changed. Reopen it before editing.".into());
+        }
+        let file = if self.path.exists() {
+            let file = ProjectDatabase::open(&self.path).map_err(message)?;
+            if file.load().map_err(message)?.project != saved.project {
+                return Err("The recovered edits belong to a different saved version. The original remains on disk.".into());
+            }
+            file
+        } else {
+            if let Some(parent) = self.path.parent() {
+                fs::create_dir_all(parent).map_err(message)?;
+            }
+            ProjectDatabase::create(
+                &self.path,
+                &saved.project,
+                desegnos_storage::project_db::now_millis(),
+            )
+            .map_err(message)?
+        };
+        self.file = Some(file);
+        Ok(())
+    }
 }
 
 #[derive(Clone, Serialize)]
@@ -238,6 +285,7 @@ struct OpenProject {
     prepared: Option<RequirementsSnapshot>,
     pending_save: Option<PendingSaveConflict>,
     file: Option<ProjectDatabase>,
+    legacy: Option<LegacyWork>,
     stamp: Option<FileStamp>,
     ownership: Option<File>,
     saved_revision: Option<u64>,
@@ -267,8 +315,9 @@ impl OpenProject {
         if self.untitled {
             return Ok(());
         }
+        self.prepare_legacy_work()?;
         if self.checkpoints.is_none()
-            && let Some(file) = &self.file
+            && let Some(file) = self.recovery_file()
         {
             let id = self.session.project().id;
             self.checkpoints = Some(
@@ -289,6 +338,20 @@ impl OpenProject {
         Ok(())
     }
 
+    fn prepare_legacy_work(&mut self) -> NativeResult<()> {
+        if let Some(legacy) = &mut self.legacy {
+            legacy.prepare(self.file.as_ref().ok_or("The project file is missing.")?)?;
+        }
+        Ok(())
+    }
+
+    fn recovery_file(&self) -> Option<&ProjectDatabase> {
+        match &self.legacy {
+            Some(legacy) => legacy.file.as_ref(),
+            None => self.file.as_ref(),
+        }
+    }
+
     fn retry_pending_checkpoint(&mut self) -> NativeResult<()> {
         let Some(now) = self.pending_checkpoint else {
             return Ok(());
@@ -297,10 +360,20 @@ impl OpenProject {
             .checkpoints
             .as_ref()
             .ok_or("The project history writer stopped.")?;
-        let stamp = self
-            .stamp
-            .as_ref()
-            .ok_or("Save the project before checking in an edit.")?;
+        let recovery_stamp;
+        let stamp = if let Some(legacy) = &self.legacy {
+            recovery_stamp = legacy
+                .file
+                .as_ref()
+                .ok_or("The project history writer stopped.")?
+                .stamp()
+                .map_err(message)?;
+            &recovery_stamp
+        } else {
+            self.stamp
+                .as_ref()
+                .ok_or("Save the project before checking in an edit.")?
+        };
         let label = self
             .session
             .checkpoint_label()
@@ -326,6 +399,25 @@ impl OpenProject {
         }
         self.pending_checkpoint = None;
     }
+
+    fn discard_recovery(&mut self) -> NativeResult<()> {
+        self.discard_checkpoints();
+        if let Some(legacy) = &mut self.legacy {
+            // The legacy file can contain recovery saved by a previous version.
+            // Record the dismissal privately until Save can replace its head.
+            if let Some(file) = &self.file
+                && let Some(work) = file.autosave_work().map_err(message)?
+            {
+                legacy.recovery.discarded = Some((work.project.revision, work.created_at));
+            }
+            legacy.file = None;
+            remove_project_files(&legacy.path).map_err(message)?;
+        } else if let Some(file) = &self.file {
+            file.discard_autosave().map_err(message)?;
+        }
+        self.last_autosave = None;
+        Ok(())
+    }
 }
 
 fn inline_edit_scope(open: &OpenProject) -> NativeResult<(Uuid, Option<String>)> {
@@ -334,8 +426,13 @@ fn inline_edit_scope(open: &OpenProject) -> NativeResult<(Uuid, Option<String>)>
 }
 
 fn autosave_open(open: &mut OpenProject, now: i64) -> NativeResult<()> {
+    open.prepare_legacy_work()?;
     open.retry_pending_checkpoint()?;
-    let Some(file) = open.file.as_ref() else {
+    let file = match &open.legacy {
+        Some(legacy) => legacy.file.as_ref(),
+        None => open.file.as_ref(),
+    };
+    let Some(file) = file else {
         return Ok(());
     };
     let revision = open.session.project().revision;
@@ -477,9 +574,11 @@ impl Workspace {
             );
         }
         let clean = !open.dirty();
-        file.record_export(&record).map_err(message)?;
+        if open.legacy.is_none() {
+            file.record_export(&record).map_err(message)?;
+        }
         open.session.record_export(record).map_err(message)?;
-        if clean {
+        if clean && open.legacy.is_none() {
             open.saved_revision = Some(open.session.project().revision);
         }
         Ok(())
@@ -647,15 +746,40 @@ impl Workspace {
     }
 
     fn write_pointer(&self, project_id: Uuid, path: &Path, untitled: bool) -> NativeResult<()> {
+        self.write_pointer_with_legacy(project_id, path, untitled, None)
+    }
+
+    fn write_pointer_with_legacy(
+        &self,
+        project_id: Uuid,
+        path: &Path,
+        untitled: bool,
+        legacy: Option<LegacyRecovery>,
+    ) -> NativeResult<()> {
         let pointer = SessionPointer {
             project_path: path.to_owned(),
             untitled,
+            legacy,
         };
         write_text(
             &self.pointer_path(project_id),
             &serde_json::to_string(&pointer).map_err(message)?,
         )
         .map_err(message)
+    }
+
+    fn legacy_work_path(&self, project_id: Uuid) -> PathBuf {
+        self.directory
+            .join("pending-layout-upgrades")
+            .join(format!("{project_id}.desegnos"))
+    }
+
+    fn legacy_recovery_work(&self, project_id: Uuid) -> NativeResult<Option<AutosaveProject>> {
+        let path = self.legacy_work_path(project_id);
+        if !path.exists() {
+            return Ok(None);
+        }
+        desegnos_storage::read_autosave(&path).map_err(message)
     }
 
     fn untitled_path(&self, project_id: Uuid) -> PathBuf {
@@ -679,6 +803,17 @@ impl Workspace {
         project_id: Uuid,
     ) -> NativeResult<Option<(AutosaveProject, PathBuf, bool)>> {
         let pointer = self.read_pointer(project_id)?;
+        if pointer.legacy.is_some()
+            && let Some(work) = self.legacy_recovery_work(project_id)?
+        {
+            if work.project.id != project_id {
+                return Err(
+                    "The recovered edits belong to another project. The originals remain on disk."
+                        .into(),
+                );
+            }
+            return Ok(Some((work, pointer.project_path, false)));
+        }
         if !pointer.project_path.exists() {
             self.remove_pointer(project_id);
             return Ok(None);
@@ -687,6 +822,11 @@ impl Workspace {
         else {
             return Ok(None);
         };
+        if pointer.legacy.as_ref().and_then(|legacy| legacy.discarded)
+            == Some((work.project.revision, work.created_at))
+        {
+            return Ok(None);
+        }
         if work.project.id != project_id {
             return Err(
                 "The session record and project identity disagree. The originals remain on disk."
@@ -789,7 +929,7 @@ impl Workspace {
                     && project
                         .pages
                         .first()
-                        .is_some_and(|page| page.elements.is_empty())
+                        .is_some_and(|page| page.sizes.iter().all(|size| size.elements.is_empty()))
                     && !project
                         .requests
                         .iter()
@@ -882,12 +1022,15 @@ impl Workspace {
             return Ok(());
         };
         let open = self.active.as_mut().expect("active project");
-        open.discard_checkpoints();
-        if let Some(file) = &open.file {
-            file.discard_autosave().map_err(message)?;
+        open.discard_recovery()?;
+        if let Some(legacy) = &open.legacy
+            && let Some(file) = &open.file
+        {
+            let (path, recovery) = (file.path().to_path_buf(), legacy.recovery.clone());
+            self.write_pointer_with_legacy(id, &path, false, Some(recovery))?;
+        } else {
+            self.remove_pointer(id);
         }
-        self.remove_pointer(id);
-        self.active.as_mut().expect("active project").last_autosave = None;
         Ok(())
     }
 
@@ -957,14 +1100,25 @@ impl Workspace {
                     "Save this project or explicitly discard its unsaved changes first.".into(),
                 );
             }
-            project.discard_checkpoints();
-            if let Some(file) = project.file.as_ref()
-                && let Err(error) = file.discard_autosave()
-            {
+            if let Err(error) = project.discard_recovery() {
                 self.parked.insert(index, project);
-                return Err(message(error));
+                return Err(error);
             }
-            self.remove_pointer(target);
+            if let Some(legacy) = &project.legacy
+                && let Some(file) = &project.file
+            {
+                if let Err(error) = self.write_pointer_with_legacy(
+                    target,
+                    file.path(),
+                    false,
+                    Some(legacy.recovery.clone()),
+                ) {
+                    self.parked.insert(index, project);
+                    return Err(error);
+                }
+            } else {
+                self.remove_pointer(target);
+            }
         }
         let untitled = project.untitled;
         drop(project);
@@ -1079,6 +1233,7 @@ impl Workspace {
             Some(revision),
             discard_recovery,
             false,
+            loaded.source_manifest,
         )?;
         self.remember_recent(false);
         Ok(())
@@ -1147,6 +1302,7 @@ impl Workspace {
         saved_revision: Option<u64>,
         discard_recovery: bool,
         untitled: bool,
+        migration: Option<String>,
     ) -> OpenResult<()> {
         if let Some(index) = self
             .parked
@@ -1162,7 +1318,17 @@ impl Workspace {
             .session()
             .is_some_and(|session| session.project().id == project.id);
         let mut discarded = false;
+        let mut legacy = migration.map(|base_manifest| LegacyRecovery {
+            base_manifest,
+            discarded: None,
+        });
         let mut ownership = if same_project {
+            if let Some(previous) = self.active.as_ref().and_then(|open| open.legacy.as_ref())
+                && let Some(current) = &mut legacy
+                && current.base_manifest == previous.recovery.base_manifest
+            {
+                current.discarded = previous.recovery.discarded;
+            }
             None
         } else {
             let ownership = self
@@ -1172,8 +1338,23 @@ impl Workspace {
                 .as_ref()
                 .or_else(|| self.file().filter(|_| same_project));
             if let Some(file) = checked {
-                match file.autosave_work() {
-                    Ok(Some(work)) if work.project != project => {
+                if let Some(current) = &mut legacy {
+                    let pointer = self.read_pointer(project.id).ok();
+                    let sidecar = self.legacy_recovery_work(project.id)?;
+                    if let Some(pointer) = pointer.as_ref()
+                        && let Some(previous) = &pointer.legacy
+                        && pointer.project_path == file.path()
+                        && current.base_manifest == previous.base_manifest
+                    {
+                        current.discarded = previous.discarded;
+                    } else if sidecar.is_some() {
+                        return Err("A recovery exists for another saved version of this project. The original and recovery remain on disk.".into());
+                    } else {
+                        // The old private file was initialized but has no edits.
+                        remove_project_files(&self.legacy_work_path(project.id))
+                            .map_err(message)?;
+                    }
+                    if sidecar.is_some() {
                         if !discard_recovery {
                             return Err(ProjectOpenError::Recovery {
                                 code: "pendingRecovery",
@@ -1181,8 +1362,44 @@ impl Workspace {
                                 path: file.path().to_path_buf(),
                             });
                         }
-                        file.discard_autosave().map_err(message)?;
-                        self.remove_pointer(project.id);
+                        remove_project_files(&self.legacy_work_path(project.id))
+                            .map_err(message)?;
+                        discarded = true;
+                    }
+                } else if let Some(work) = self.legacy_recovery_work(project.id)? {
+                    if work.project == project
+                        && self
+                            .read_pointer(project.id)
+                            .is_ok_and(|pointer| pointer.project_path == file.path())
+                    {
+                        // A previous Save completed before it could remove the sidecar.
+                        remove_project_files(&self.legacy_work_path(project.id))
+                            .map_err(message)?;
+                    } else {
+                        return Err("A recovery exists for another saved version of this project. The original and recovery remain on disk.".into());
+                    }
+                }
+                match file.autosave_work() {
+                    Ok(Some(work))
+                        if work.project != project
+                            && !legacy.as_ref().is_some_and(|current| {
+                                current.discarded == Some((work.project.revision, work.created_at))
+                            }) =>
+                    {
+                        let work_mark = (work.project.revision, work.created_at);
+                        if !discard_recovery {
+                            return Err(ProjectOpenError::Recovery {
+                                code: "pendingRecovery",
+                                project_id: project.id,
+                                path: file.path().to_path_buf(),
+                            });
+                        }
+                        if let Some(current) = &mut legacy {
+                            current.discarded = Some(work_mark);
+                        } else {
+                            file.discard_autosave().map_err(message)?;
+                            self.remove_pointer(project.id);
+                        }
                         discarded = true;
                     }
                     Ok(_) => {}
@@ -1196,7 +1413,14 @@ impl Workspace {
             }
             Some(ownership)
         };
-        let result = self.activate(project, file, saved_revision, &mut ownership, untitled);
+        let result = self.activate(
+            project,
+            file,
+            saved_revision,
+            &mut ownership,
+            untitled,
+            legacy,
+        );
         if discarded && result.is_err() {
             self.refresh_recoveries();
         }
@@ -1210,6 +1434,7 @@ impl Workspace {
         saved_revision: Option<u64>,
         ownership: &mut Option<File>,
         untitled: bool,
+        legacy: Option<LegacyRecovery>,
     ) -> NativeResult<()> {
         self.switch_guard.ensure_switch_allowed()?;
         let session = Session::new(project).map_err(message)?;
@@ -1218,8 +1443,8 @@ impl Workspace {
             Some(file) => Some(file.stamp().map_err(message)?),
             None => None,
         };
-        if let Some(file) = file.as_ref() {
-            self.write_pointer(id, file.path(), untitled)?;
+        if let Some(file) = file.as_ref().or_else(|| self.file()) {
+            self.write_pointer_with_legacy(id, file.path(), untitled, legacy.clone())?;
         }
         if !self.order.contains(&id) {
             self.order.push(id);
@@ -1232,6 +1457,11 @@ impl Workspace {
         self.active = Some(OpenProject {
             session,
             file: file.or(previous_file),
+            legacy: legacy.map(|recovery| LegacyWork {
+                recovery,
+                path: self.legacy_work_path(id),
+                file: None,
+            }),
             stamp: if has_file { stamp } else { previous_stamp },
             ownership: ownership.take().or(previous_ownership),
             saved_revision,
@@ -1348,6 +1578,14 @@ impl Workspace {
             self.write_pointer(project.id, file.path(), false)?;
         }
         let active = self.active.as_mut().expect("active project");
+        if let Some(legacy) = active.legacy.take() {
+            active.checkpoints = None;
+            let path = legacy.path.clone();
+            drop(legacy);
+            if let Err(error) = remove_project_files(&path) {
+                eprintln!("Could not clean up the completed layout upgrade: {error}");
+            }
+        }
         active.saved_revision = Some(project.revision);
         active.last_autosave = None;
         active.pending_checkpoint = None;
@@ -1381,6 +1619,19 @@ impl Workspace {
                     SaveFailure::new(SaveFailureKind::Io, "Choose a project file first.")
                 })?;
                 let stamp = self.active.as_ref().and_then(|open| open.stamp.clone());
+                if let Some(legacy) = self.active.as_ref().and_then(|open| open.legacy.as_ref()) {
+                    let source = file.load().map_err(|error| {
+                        SaveFailure::new(SaveFailureKind::Unreadable, error.to_string())
+                    })?;
+                    if source.source_manifest.as_ref() != Some(&legacy.recovery.base_manifest) {
+                        return Err(Box::new(SaveFailure {
+                            kind: SaveFailureKind::Changed,
+                            message: "The saved layout version changed since it was opened. Save a copy to keep your work.".into(),
+                            expected: stamp,
+                            actual: file.stamp().ok(),
+                        }));
+                    }
+                }
                 file.save_checked(project, stamp.as_ref(), labels, label, now)?;
             }
             SaveDestination::New(path) => {
@@ -1452,7 +1703,7 @@ impl Workspace {
         let revision = project.revision;
         self.open_tab(|state| {
             state
-                .start_with_recovery(project, Some(file), Some(revision), false, true)
+                .start_with_recovery(project, Some(file), Some(revision), false, true, None)
                 .map_err(String::from)
         })
     }
@@ -1722,11 +1973,31 @@ impl Workspace {
         let (_, path, untitled) = self
             .read_recovery(project_id)?
             .ok_or("There are no unsaved changes to recover for this project.")?;
-        ProjectDatabase::open(&path)
-            .map_err(message)?
-            .discard_autosave()
-            .map_err(message)?;
-        self.remove_pointer(project_id);
+        let file = ProjectDatabase::open(&path).map_err(message)?;
+        if let Some(base_manifest) = file.load().map_err(message)?.source_manifest {
+            let discarded = file
+                .autosave_work()
+                .map_err(message)?
+                .map(|work| (work.project.revision, work.created_at));
+            remove_project_files(&self.legacy_work_path(project_id)).map_err(message)?;
+            self.write_pointer_with_legacy(
+                project_id,
+                &path,
+                false,
+                Some(LegacyRecovery {
+                    base_manifest,
+                    discarded,
+                }),
+            )?;
+        } else if self.read_pointer(project_id)?.legacy.is_some() {
+            // The original has been changed since the legacy recovery was made.
+            // The explicit dismissal only removes the private recovery.
+            remove_project_files(&self.legacy_work_path(project_id)).map_err(message)?;
+            self.remove_pointer(project_id);
+        } else {
+            file.discard_autosave().map_err(message)?;
+            self.remove_pointer(project_id);
+        }
         if untitled {
             self.remove_untitled_database(project_id);
         }
@@ -1781,13 +2052,21 @@ impl Workspace {
             }
         };
         let file = ProjectDatabase::open(&path).map_err(message)?;
-        let saved_revision = Some(file.load().map_err(message)?.project.revision);
+        let loaded = file.load().map_err(message)?;
+        let saved_revision = Some(loaded.project.revision);
+        let legacy = match (self.read_pointer(project_id)?.legacy, loaded.source_manifest) {
+            (Some(old), Some(current)) if old.base_manifest == current => Some(old),
+            (Some(_), _) => return Err("The project was saved in another session after these edits. The recovery and original both remain on disk.".into()),
+            (None, Some(base_manifest)) => Some(LegacyRecovery { base_manifest, discarded: None }),
+            (None, None) => None,
+        };
         self.activate(
             work.project,
             Some(file),
             saved_revision,
             &mut Some(ownership),
             untitled,
+            legacy,
         )?;
         Ok(())
     }
@@ -1963,7 +2242,19 @@ pub fn import_context(
 }
 
 impl Workspace {
+    fn require_saved_layout_upgrade(&self) -> NativeResult<()> {
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|open| open.legacy.is_some())
+        {
+            return Err("Save the layout upgrade before changing saved version history.".into());
+        }
+        Ok(())
+    }
+
     fn save_before_switch(&mut self) -> NativeResult<()> {
+        self.require_saved_layout_upgrade()?;
         if !self.active_dirty() {
             return Ok(());
         }
@@ -1979,11 +2270,24 @@ impl Workspace {
         self.save_before_switch()?;
         let file = self.file().ok_or("Save this project first.")?;
         let loaded = file.switch_branch(name).map_err(message)?;
+        let source = file.path().to_owned();
         let saved_revision = loaded.project.revision;
+        let id = loaded.project.id;
+        let legacy = loaded.source_manifest.map(|base_manifest| LegacyRecovery {
+            base_manifest,
+            discarded: None,
+        });
+        let legacy_path = self.legacy_work_path(id);
+        self.write_pointer_with_legacy(id, &source, false, legacy.clone())?;
         let session = Session::new(loaded.project).map_err(message)?;
         let stamp = file.stamp().map_err(message)?;
         let active = self.active.as_mut().expect("active project");
         active.session = session;
+        active.legacy = legacy.map(|recovery| LegacyWork {
+            recovery,
+            path: legacy_path,
+            file: None,
+        });
         active.checkpoints = None;
         active.pending_checkpoint = None;
         active.saved_revision = Some(saved_revision);
@@ -2006,6 +2310,7 @@ impl Workspace {
     }
 
     fn rename_alternative(&mut self, from: &str, to: &str) -> NativeResult<()> {
+        self.require_saved_layout_upgrade()?;
         self.active
             .as_mut()
             .ok_or("Create or open a project first.")?
@@ -2016,6 +2321,7 @@ impl Workspace {
     }
 
     fn delete_alternative(&mut self, name: &str) -> NativeResult<()> {
+        self.require_saved_layout_upgrade()?;
         self.active
             .as_mut()
             .ok_or("Create or open a project first.")?
@@ -2032,6 +2338,7 @@ impl Workspace {
     }
 
     fn restore_version(&mut self, version: i64) -> NativeResult<()> {
+        self.require_saved_layout_upgrade()?;
         self.active
             .as_mut()
             .ok_or("Create or open a project first.")?
@@ -2557,6 +2864,7 @@ pub fn compact_history(
     crate::native_error::NativeErrorKind::Command.run(
         || -> NativeResult<crate::project_history::CompactReport> {
             let mut state = state.locked();
+            state.require_saved_layout_upgrade()?;
             state
                 .active
                 .as_mut()
@@ -2577,6 +2885,103 @@ mod tests {
     use super::{
         Appearance, Project, ProjectDatabase, Session, Uuid, Workspace, lowest_unused_name,
     };
+
+    #[test]
+    fn legacy_layout_edits_recover_without_writing_the_original_until_save() {
+        let directory =
+            std::env::temp_dir().join(format!("desegnos-layout-recovery-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("Legacy.desegnos");
+        let app_data = directory.join("app");
+        let original = include_bytes!("../../tests/fixtures/layout-v14-migration.sqlite");
+        std::fs::write(&path, original).unwrap();
+        let mut workspace = Workspace::from_directory(app_data.clone()).unwrap();
+        workspace.open_path(&path, false).unwrap();
+        let id = workspace.project().unwrap().id;
+        let saved = workspace.file().unwrap().load().unwrap();
+        assert_eq!(workspace.project().unwrap().schema_version, 15);
+        assert_eq!(&std::fs::read(&path).unwrap(), original);
+        assert!(!workspace.legacy_work_path(id).exists());
+
+        let revision = workspace.project().unwrap().revision;
+        workspace
+            .with_session(|session| session.rename_project(revision, "Recovered layout".into()))
+            .unwrap();
+        workspace.flush_recovery();
+        assert_eq!(&std::fs::read(&path).unwrap(), original);
+        assert!(workspace.legacy_work_path(id).exists());
+        let edited = workspace.project().unwrap().clone();
+        drop(workspace);
+
+        let mut workspace = Workspace::from_directory(app_data).unwrap();
+        assert!(matches!(
+            workspace.open_path(&path, false),
+            Err(super::ProjectOpenError::Recovery {
+                code: "pendingRecovery",
+                ..
+            })
+        ));
+        workspace.recover(Some(id)).unwrap();
+        assert_eq!(workspace.project().unwrap(), &edited);
+        assert_eq!(&std::fs::read(&path).unwrap(), original);
+        workspace.save_snapshot(&edited, None).unwrap();
+        assert!(!workspace.legacy_work_path(id).exists());
+        let file = workspace.file().unwrap();
+        assert_eq!(file.load().unwrap().source_schema, 15);
+        assert_eq!(file.load().unwrap().project, edited);
+        assert_eq!(file.version_project(saved.version).unwrap(), saved.project);
+        assert_eq!(
+            file.history().unwrap().versions[0].parent,
+            Some(saved.version)
+        );
+        drop(workspace);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn dismissing_v14_recovery_does_not_write_the_unupgraded_project() {
+        let directory =
+            std::env::temp_dir().join(format!("desegnos-layout-dismiss-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("Legacy.desegnos");
+        let app_data = directory.join("app");
+        let bytes = include_bytes!("../../tests/fixtures/layout-v14-migration.sqlite");
+        std::fs::write(&path, bytes).unwrap();
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/layout-v14-migration.json"
+        ))
+        .unwrap();
+        let mut old_work: Project = serde_json::from_value(fixture["project"].clone()).unwrap();
+        old_work.revision += 1;
+        old_work.name = "Abandoned v14 edits".into();
+        let db = ProjectDatabase::open(&path).unwrap();
+        db.autosave(&old_work, 24).unwrap();
+        let unchanged = std::fs::read(&path).unwrap();
+        drop(db);
+
+        let mut workspace = Workspace::from_directory(app_data.clone()).unwrap();
+        assert!(matches!(
+            workspace.open_path(&path, false),
+            Err(super::ProjectOpenError::Recovery {
+                code: "pendingRecovery",
+                ..
+            })
+        ));
+        workspace.open_path(&path, true).unwrap();
+        assert_ne!(workspace.project().unwrap().name, old_work.name);
+        drop(workspace);
+        assert_eq!(std::fs::read(&path).unwrap(), unchanged);
+
+        let mut workspace = Workspace::from_directory(app_data).unwrap();
+        workspace.open_path(&path, false).unwrap();
+        let saved = workspace.project().unwrap().clone();
+        workspace.save_snapshot(&saved, None).unwrap();
+        let db = workspace.file().unwrap();
+        assert!(db.autosave_work().unwrap().is_none());
+        assert_eq!(db.load().unwrap().project, saved);
+        drop(workspace);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
 
     #[test]
     fn workspace_completed_edits_and_undo_are_individual_versions() {
@@ -2602,7 +3007,7 @@ mod tests {
             },
         );
         layer.text = "Before".into();
-        project.pages[0].elements.push(layer);
+        project.pages[0].sizes[0].elements.push(layer);
         drop(ProjectDatabase::create(&path, &project, 1).unwrap());
         let mut workspace = Workspace::from_directory(directory.join("app")).unwrap();
         workspace.open_path(&path, false).unwrap();
@@ -2622,7 +3027,7 @@ mod tests {
         let original = workspace.project().unwrap().clone();
         let scope = workspace.inline_edit_scope().unwrap();
         let mut proposal = original.clone();
-        proposal.pages[0].elements[0].text = "Request edit".into();
+        proposal.pages[0].sizes[0].elements[0].text = "Request edit".into();
         workspace
             .commit_inline_edit(&original, &proposal, &scope)
             .unwrap();
@@ -2644,7 +3049,7 @@ mod tests {
         assert_eq!(ids.len(), 6);
         assert_eq!(file.history().unwrap().versions[0].label, "AI inline edit");
         let inline = file.version_project(ids[0]).unwrap();
-        assert_eq!(inline.pages[0].elements[0].text, "Request edit");
+        assert_eq!(inline.pages[0].sizes[0].elements[0].text, "Request edit");
         assert_eq!(file.version_project(ids[1]).unwrap(), original);
         let names: Vec<_> = ids
             .iter()

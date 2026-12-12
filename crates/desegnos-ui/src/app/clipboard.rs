@@ -136,6 +136,11 @@ impl AppView {
         let Some(target) = target else {
             return;
         };
+        if !self.clipboard_can_link(&data, target) {
+            self.error = Some("Linked copies must stay in the same layout. Choose Unlinked to paste here.".into());
+            cx.notify();
+            return;
+        }
         let (page, size_id) = (target.page, target.size);
         let Some(size) = self
             .session
@@ -154,20 +159,10 @@ impl AppView {
             (0., 0.)
         };
         let index = match parent {
-            Some(id) => self
-                .session
-                .project()
-                .page(page)
-                .ok()
-                .and_then(|page| super::project_panels::find_element(&page.elements, id))
+            Some(id) => super::project_panels::find_element(&size.elements, id)
                 .map(|element| element.children.len())
                 .unwrap_or_default(),
-            None => self
-                .session
-                .project()
-                .page(page)
-                .map(|p| p.elements.len())
-                .unwrap_or_default(),
+            None => size.elements.len(),
         };
         let step = self.paste_offset();
         let origins = super::paste::clipboard_origins(&data);
@@ -205,7 +200,10 @@ impl AppView {
             });
         }
         if !items.is_empty() {
-            self.execute(Command::PasteLinkedInstances { items }, cx);
+            self.execute(
+                Command::PasteLayoutLinkedInstances { page_id: page, size_id, items },
+                cx,
+            );
         }
         self.panel = None;
     }
@@ -342,6 +340,16 @@ impl AppView {
         }
     }
     pub(super) fn paste(&mut self, duplicate: bool, window: &Window, cx: &mut Context<Self>) {
+        self.paste_with_link_preference(duplicate, self.pastes_linked_by_default(), window, cx);
+    }
+
+    pub(super) fn paste_with_link_preference(
+        &mut self,
+        duplicate: bool,
+        prefer_linked: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         if duplicate {
             self.copy_selection(false, cx);
         }
@@ -381,7 +389,10 @@ impl AppView {
         }
         if let Some(data) = data {
             let target = self.paste_target(window);
-            if !duplicate && self.pastes_linked_by_default() && self.clipboard_is_live(&data) {
+            if !duplicate
+                && prefer_linked
+                && target.is_some_and(|target| self.clipboard_can_link(&data, target))
+            {
                 self.paste_linked(data, target, cx);
             } else {
                 self.paste_canvas_data(data, duplicate, target, cx);
@@ -498,7 +509,7 @@ mod tests {
         let nodes = std::iter::once(instance)
             .chain((0..70).map(|i| element(ElementKind::Box, f64::from(i))))
             .collect::<Vec<_>>();
-        project.pages[0].elements = nodes.into();
+        project.pages[0].sizes[0].elements = nodes.into();
         let page = &project.pages[0];
         let size = page.base_size_id();
         let mut resolved = desegnos_core::resolve_for_size(&project, page, size);

@@ -253,8 +253,12 @@ fn find_closing_raw_tag(html: &str, from: usize, tag: &str) -> usize {
 /// Builds a live index of all `data-d` (or `data-desegnos-id`) elements and their
 /// base + `@media` breakpoint CSS rules from a `PageCode`.
 pub fn index_page_code(code: &PageCode, output: OutputType) -> PageCodeIndex {
+    index_page_code_sources(&code.html, &code.css, output)
+}
+
+fn index_page_code_sources(html: &str, css: &str, output: OutputType) -> PageCodeIndex {
     let (all_base_css, all_bp_css, breakpoints) =
-        crate::page_code::index_managed_css_all(&code.css);
+        crate::page_code::index_managed_css_all(css);
     let mut index = PageCodeIndex {
         roots: Vec::new(),
         elements: BTreeMap::new(),
@@ -263,7 +267,6 @@ pub fn index_page_code(code: &PageCode, output: OutputType) -> PageCodeIndex {
 
     // Stack of (tag_name, optional_data_d_id)
     let mut stack: Vec<(String, Option<String>)> = Vec::new();
-    let html = &code.html;
     let bytes = html.as_bytes();
     let mut i = 0;
 
@@ -397,6 +400,38 @@ pub fn index_page_code(code: &PageCode, output: OutputType) -> PageCodeIndex {
     index
 }
 
+/// Exact source for a focused element. Keep the opening tag separate so callers can
+/// show the element ID and attributes even when the subtree is too large to send.
+pub struct FocusedHtml<'a> {
+    pub id: uuid::Uuid,
+    pub element: &'a str,
+    pub opening_tag: &'a str,
+}
+
+pub fn focused_page_html<'a>(html: &'a str, ids: &[uuid::Uuid]) -> Vec<FocusedHtml<'a>> {
+    let index = index_page_code_sources(html, "", OutputType::Webpage);
+    ids.iter()
+        .filter_map(|&id| {
+            let key = id.to_string();
+            let elem = index.get(&key)?;
+            let (start, open_end) = elem.html_span;
+            let end = if is_void_tag(&elem.tag) || html[start..open_end].ends_with("/>") {
+                open_end
+            } else {
+                find_element_closing_tag_from(html, &key, start)
+                    .map(|close| (find_tag_end(html.as_bytes(), close + 2) + 1).min(html.len()))
+                    .filter(|&end| end > open_end)
+                    .unwrap_or(open_end)
+            };
+            Some(FocusedHtml {
+                id,
+                element: &html[start..end],
+                opening_tag: &html[start..open_end],
+            })
+        })
+        .collect()
+}
+
 fn escape_html_text(text: &str) -> String {
     text.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -483,8 +518,11 @@ pub fn insert_code_element(
 }
 
 fn find_element_closing_tag(html: &str, target_id: &str) -> Option<usize> {
+    find_element_closing_tag_from(html, target_id, 0)
+}
+
+fn find_element_closing_tag_from(html: &str, target_id: &str, mut i: usize) -> Option<usize> {
     let bytes = html.as_bytes();
-    let mut i = 0;
     let mut tracking: Option<(String, usize)> = None;
     while i < bytes.len() {
         if bytes[i] != b'<' {

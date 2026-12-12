@@ -1005,19 +1005,31 @@ pub(crate) fn validate_elements(
     ids: &mut BTreeSet<Uuid>,
     count: &mut usize,
 ) -> Result<()> {
+    validate_elements_with_limit(elements, project, sizes, ids, count, MAX_ELEMENTS)
+}
+
+pub(crate) fn validate_elements_with_limit(
+    elements: &[Element],
+    project: &Project,
+    sizes: &BTreeSet<Uuid>,
+    ids: &mut BTreeSet<Uuid>,
+    count: &mut usize,
+    limit: usize,
+) -> Result<()> {
     for element in elements {
-        validate_element(element, project, sizes, ids, count, 1)?;
+        validate_element(element, project, sizes, ids, count, 1, limit)?;
     }
     Ok(())
 }
 
-pub(crate) fn validate_element(
+fn validate_element(
     element: &Element,
     project: &Project,
     sizes: &BTreeSet<Uuid>,
     ids: &mut BTreeSet<Uuid>,
     count: &mut usize,
     depth: usize,
+    limit: usize,
 ) -> Result<()> {
     ensure_lazy(
         depth <= MAX_ELEMENT_DEPTH,
@@ -1028,11 +1040,8 @@ pub(crate) fn validate_element(
     )?;
     *count += 1;
     ensure_lazy(
-        *count <= MAX_ELEMENTS,
-        || format!(
-            "A project holds at most {} elements.",
-            crate::limits::MAX_ELEMENTS
-        ),
+        *count <= limit,
+        || format!("A project holds at most {limit} elements."),
     )?;
     ensure(
         ids.insert(element.id),
@@ -1044,7 +1053,47 @@ pub(crate) fn validate_element(
     )?;
     element.validate(project)?;
     for child in &element.children {
-        validate_element(child, project, sizes, ids, count, depth + 1)?;
+        validate_element(child, project, sizes, ids, count, depth + 1, limit)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_layout_links(
+    project: &Project,
+    size: Uuid,
+    elements: &[Element],
+    owners: &mut BTreeMap<Uuid, Uuid>,
+    ids: &mut BTreeSet<Uuid>,
+) -> Result<()> {
+    fn register_children(
+        element: &Element,
+        root: Uuid,
+        path: &mut Vec<usize>,
+        ids: &mut BTreeSet<Uuid>,
+    ) -> Result<()> {
+        for (index, child) in element.children.iter().enumerate() {
+            path.push(index);
+            ensure(
+                ids.insert(nested_element_id(root, path)),
+                "Element identifiers must be unique.",
+            )?;
+            register_children(child, root, path, ids)?;
+            path.pop();
+        }
+        Ok(())
+    }
+    for element in elements {
+        if let Some(link) = element.link {
+            ensure(
+                *owners.entry(link).or_insert(size) == size,
+                "A linked component cannot share editable content across layouts.",
+            )?;
+            if let Some(definition) = project.linked.get(&link) {
+                register_children(&definition.master, element.id, &mut Vec::new(), ids)?;
+            }
+        } else {
+            validate_layout_links(project, size, &element.children, owners, ids)?;
+        }
     }
     Ok(())
 }
@@ -1159,19 +1208,31 @@ pub fn resolve_elements(project: &Project, elements: &[Element]) -> Vec<Element>
 }
 
 pub fn resolve_for_size(project: &Project, page: &Page, size_id: Uuid) -> Vec<Element> {
-    let mut elements = page.elements.to_vec();
-    project_size(project, &mut elements, size_id);
+    if project.schema_version == crate::layout_migration::LEGACY_LAYOUT_SCHEMA_VERSION {
+        return resolve_v14_for_size(project, page, size_id);
+    }
+    let mut elements = page.size(size_id).map_or_else(Vec::new, |size| size.elements.to_vec());
+    project_size(project, &mut elements, None);
     elements
 }
 
-fn project_size(project: &Project, elements: &mut [Element], size_id: Uuid) {
+/// Schema-v14 shared-tree resolver, retained as the migration and visual parity oracle.
+pub fn resolve_v14_for_size(project: &Project, page: &Page, size_id: Uuid) -> Vec<Element> {
+    let mut elements = page.elements.to_vec();
+    project_size(project, &mut elements, Some(size_id));
+    elements
+}
+
+fn project_size(project: &Project, elements: &mut [Element], legacy_override: Option<Uuid>) {
     for element in elements {
         if let Some(definition) = element.link.and_then(|id| project.linked.get(&id)) {
             *element = resolved_instance(element, definition);
         }
-        apply_size_override(element, size_id);
+        if let Some(size_id) = legacy_override {
+            apply_size_override(element, size_id);
+        }
         project.styles.resolve(&mut element.style);
-        project_size(project, &mut element.children, size_id);
+        project_size(project, &mut element.children, legacy_override);
     }
 }
 
@@ -1261,18 +1322,24 @@ pub struct LinkLocation {
 }
 
 pub fn link_location(project: &Project, id: Uuid) -> Option<LinkLocation> {
+    let legacy = project.schema_version == crate::layout_migration::LEGACY_LAYOUT_SCHEMA_VERSION;
     for page in &project.pages {
-        if let Some(element) = find_element(&page.elements, id) {
-            let definition = element.link?;
-            return Some(LinkLocation {
-                definition,
-                instance: element.id,
-                page_id: page.id,
-                path: Vec::new(),
-            });
-        }
-        if let Some(location) = nested_link_location(project, &page.elements, page.id, id) {
-            return Some(location);
+        let roots = std::iter::once(&page.elements)
+            .filter(|_| legacy)
+            .chain(page.sizes.iter().filter(|_| !legacy).map(|size| &size.elements));
+        for elements in roots {
+            if let Some(element) = find_element(elements, id) {
+                let definition = element.link?;
+                return Some(LinkLocation {
+                    definition,
+                    instance: element.id,
+                    page_id: page.id,
+                    path: Vec::new(),
+                });
+            }
+            if let Some(location) = nested_link_location(project, elements, page.id, id) {
+                return Some(location);
+            }
         }
     }
     None
@@ -1518,7 +1585,7 @@ mod projection_tests {
             let page=&project.pages[0];
             for size in &page.sizes {
                 let expected=baseline(&project,size.id);
-                let actual=super::resolve_for_size(&project,page,size.id);
+                let actual=super::resolve_v14_for_size(&project,page,size.id);
                 assert_eq!(actual,expected);
                 assert_eq!(serde_json::to_vec(&actual).unwrap(),serde_json::to_vec(&expected).unwrap());
             }

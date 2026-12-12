@@ -9,9 +9,11 @@ import {fileURLToPath} from 'node:url';
 import {setTimeout as delay} from 'node:timers/promises';
 import {createPrivateXdg,desktopState,checkDesktop,stopGroup,exit as childExit} from '../../scripts/native-guard.mjs';
 import {resolveXvfbRun,resolveDbusRunSession,xvfbEnvironment} from '../../scripts/xvfb.mjs';
+import {verifyIndependentLayouts} from './gpui-independent-layouts.mjs';
 const root=fileURLToPath(new URL('../../',import.meta.url));
 if(!process.argv.includes('--isolated')){
  const evidence=await mkdtemp(join(root,'test-results/gpui-services-')),scratch=join(evidence,'session');await mkdir(scratch);const before=await desktopState();const env=xvfbEnvironment({...process.env,GPUI_SERVICE_EVIDENCE:evidence,DESEGNOS_DESKTOP_DISPLAY:process.env.DISPLAY??'',WEBKIT_DISABLE_DMABUF_RENDERER:'1'});await createPrivateXdg(scratch,env);env.DESEGNOS_DATA_DIR=join(scratch,"app-data");
+ if(process.argv.includes('--independent-layouts')) env.GPUI_SERVICE_LAYOUTS='1';
  const child=spawn(resolveXvfbRun(),['-d','-e',join(evidence,'xvfb.log'),'-s','-screen 0 1600x1100x24',resolveDbusRunSession(),'--','node',fileURLToPath(import.meta.url),'--isolated'],{cwd:root,env,stdio:'inherit',detached:true});
  let code;try{code=await childExit(child);}finally{await stopGroup(child.pid);await writeFile(join(evidence,'desktop-check.json'),JSON.stringify(await checkDesktop(before),null,2));}
  console.log(`Service evidence: ${evidence}`);process.exitCode=code;
@@ -24,7 +26,11 @@ if(!process.argv.includes('--isolated')){
  const call=(command,args={})=>new Promise((resolve,reject)=>{const id=++serial;const timer=setTimeout(()=>{pending.delete(id);reject(Error(`No response to ${command}`));},20000);pending.set(id,{resolve:v=>{clearTimeout(timer);resolve(v)},reject:e=>{clearTimeout(timer);reject(e)}});child.stdin.write(JSON.stringify({id,command,args})+'\n');});
  try{
   const status=await call('__status');assert.equal(status.editorWebviews,0);assert.equal(status.dataDirectory,process.env.DESEGNOS_DATA_DIR);
-  const originalSettings=await call('get_app_settings');assert.equal(originalSettings.editorTheme,'system');await call('set_editor_theme',{value:'dark'});await call('set_show_start_page',{value:false});const settings=await call('get_app_settings');assert.equal(settings.editorTheme,'dark');assert.equal(settings.showStartPage,false);await call('set_editor_theme',{value:'light'});const layout={dockWidth:340,propertiesHeight:400,propertiesCollapsed:true,layersCollapsed:false,panelWeights:{history:0.8,export:0.9,properties:1.6,layers:1.1},collapsedPanels:['export']};await call('set_editor_layout',{value:layout});assert.deepEqual((await call('get_app_settings')).editorLayout,layout);await assert.rejects(call('set_editor_layout',{value:{...layout,dockWidth:10000}}));assert.deepEqual((await call('get_app_settings')).editorLayout,layout);
+  let ordinaryResult;
+  if (process.env.GPUI_SERVICE_LAYOUTS==='1') {
+    await verifyIndependentLayouts({call,folder,root});
+  } else {
+  const originalSettings=await call('get_app_settings');assert.equal(originalSettings.editorTheme,'system');await call('set_editor_theme',{value:'dark'});await call('set_show_start_page',{value:false});const settings=await call('get_app_settings');assert.equal(settings.editorTheme,'dark');assert.equal(settings.showStartPage,false);await call('set_editor_theme',{value:'light'});const layout={dockWidth:340,codeWidth:550,propertiesHeight:400,propertiesCollapsed:true,layersCollapsed:false,panelWeights:{history:0.8,export:0.9,properties:1.6,layers:1.1},collapsedPanels:['export']};await call('set_editor_layout',{value:layout});assert.deepEqual((await call('get_app_settings')).editorLayout,layout);await assert.rejects(call('set_editor_layout',{value:{...layout,dockWidth:10000}}));await assert.rejects(call('set_editor_layout',{value:{...layout,codeWidth:10000}}));assert.deepEqual((await call('get_app_settings')).editorLayout,layout);
   assert.equal(originalSettings.editorUiScale,null,'Unconfigured interface size should follow the desktop');
   await call('set_editor_ui_scale',{value:125});
   const storedSettings=JSON.parse(await readFile(join(process.env.DESEGNOS_DATA_DIR,'project-settings.json'),'utf8'));
@@ -82,7 +88,12 @@ if(!process.argv.includes('--isolated')){
   await assert.rejects(call('edit_project',{revision:view.project.revision-1,command:{type:'rename_project',name:'stale'}}));
   await assert.rejects(call('get_workspace_not_registered'));
   const latest=await call('get_workspace');assert.equal(latest.project.id,id);assert.equal(latest.project.name,'GPUI service saved edit');
+  ordinaryResult={passed:true,projectId:id,checks:['workspace','new','edit','undo','redo','save','history','recent','stale edit rejection','unknown command rejection','clean shutdown','zero editor webviews','private data directory','save existing project','preview HTML','export job lookup','appearance persistence','validated dock layout persistence','interface size persistence and reset','web search provider persistence, validation, routing and no silent fallback']};
+  }
   child.stdin.end(JSON.stringify({id:++serial,command:'__quit'})+'\n');assert.equal(await Promise.race([childExit(child),delay(10000).then(()=>{throw Error('Native host did not quit')})]),0);
-  await writeFile(join(folder,'result.json'),JSON.stringify({passed:true,projectId:id,checks:['workspace','new','edit','undo','redo','save','history','recent','stale edit rejection','unknown command rejection','clean shutdown','zero editor webviews','private data directory','save existing project','preview HTML','export job lookup','appearance persistence','validated dock layout persistence','interface size persistence and reset','web search provider persistence, validation, routing and no silent fallback']},null,2));console.log('PASS: GPUI native service project flows');
+  if (ordinaryResult) {
+    await writeFile(join(folder,'result.json'),JSON.stringify(ordinaryResult,null,2));
+    console.log('PASS: GPUI native service project flows');
+  }
  }finally{lines.close();if(child.exitCode===null){child.stdin.end();child.kill('SIGTERM');}}
 }

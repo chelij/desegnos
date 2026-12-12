@@ -1,4 +1,4 @@
-use desegnos_core::{Command, Element, Page, Project, generate_page_code};
+use desegnos_core::{Command, Element, Page, PageCode, Project, generate_layout_code};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -149,6 +149,7 @@ fn changed_fields(before: &Value, after: &Value) -> Value {
 fn merge_layer(
     next: &mut Project,
     base_page: &Page,
+    size: Option<Uuid>,
     base: &Element,
     proposed: &Element,
     conflicts: &mut Vec<Conflict>,
@@ -159,7 +160,9 @@ fn merge_layer(
         return Ok(());
     }
     let target = label(base_page, base);
-    let Some((_, live)) = next.element(base.id) else {
+    let Some((_, _, live)) = next.element_with_size(base.id)
+        .filter(|(page, layout, _)| page.id == base_page.id && size.is_none_or(|id| id == layout.id))
+    else {
         // Include just the requested fields, even if the layer itself has been deleted.
         conflict(
             conflicts,
@@ -208,29 +211,33 @@ fn merge_layer(
 fn merge_elements(
     next: &mut Project,
     base: &Page,
-    proposed: &Page,
+    size: Option<Uuid>,
+    before_roots: &[Element],
+    proposed_roots: &[Element],
     conflicts: &mut Vec<Conflict>,
 ) -> desegnos_core::Result<()> {
     let mut original = BTreeMap::new();
     let mut requested = BTreeMap::new();
-    layer_index(&base.elements, None, &mut original);
-    layer_index(&proposed.elements, None, &mut requested);
+    layer_index(before_roots, None, &mut original);
+    layer_index(proposed_roots, None, &mut requested);
 
     for (&id, &(parent, before)) in &original {
         if let Some(&(_, after)) = requested.get(&id) {
-            merge_layer(next, base, before, after, conflicts)?;
+            merge_layer(next, base, size, before, after, conflicts)?;
             continue;
         }
         if parent.is_some_and(|parent| !requested.contains_key(&parent)) {
             continue; // The request removed the whole parent subtree.
         }
-        let Some((page, live)) = next.element(id) else {
+        let Some((page, live_size, live)) = next.element_with_size(id) else {
             continue;
         };
         let mut live_layers = BTreeMap::new();
-        layer_index(&page.elements, None, &mut live_layers);
+        let live_roots = if size.is_some() { &live_size.elements } else { &page.elements };
+        layer_index(live_roots, None, &mut live_layers);
         let target = label(base, before);
         if page.id != base.id
+            || size.is_some_and(|size| size != live_size.id)
             || live != before
             || live_layers.get(&id).map(|entry| entry.0) != Some(parent)
         {
@@ -261,12 +268,12 @@ fn merge_elements(
 
     let mut first_original_seen = false;
     let mut behind = 0;
-    for layer in &proposed.elements {
+    for layer in proposed_roots {
         if original.contains_key(&layer.id) {
             first_original_seen = true;
             continue;
         }
-        let target = label(proposed, layer);
+        let target = label(base, layer);
         if let Some((_, live)) = next.element(layer.id) {
             if live != layer {
                 conflict(
@@ -285,18 +292,23 @@ fn merge_elements(
                 None,
                 Some(json!(layer)),
             );
-        } else if let Some(page) = next.pages.iter_mut().find(|page| page.id == base.id) {
+        } else if let Some(roots) = next.pages.iter_mut().find(|page| page.id == base.id)
+            .and_then(|page| match size {
+                Some(size) => page.sizes.iter_mut().find(|candidate| candidate.id == size).map(|size| &mut size.elements),
+                None => Some(&mut page.elements),
+            })
+        {
             if first_original_seen {
-                page.elements.push(layer.clone());
+                roots.push(layer.clone());
             } else {
-                page.elements.insert(behind, layer.clone());
+                roots.insert(behind, layer.clone());
                 behind += 1;
             }
         } else {
             conflict(
                 conflicts,
                 &target,
-                "Page was deleted",
+                "Layout was deleted",
                 None,
                 Some(json!(layer)),
             );
@@ -475,25 +487,28 @@ fn merge_code(
     next: &mut Project,
     original: &Project,
     base: &Page,
-    proposed: &Page,
+    size: Option<Uuid>,
+    original_code: Option<&PageCode>,
+    proposed_code: Option<&PageCode>,
     conflicts: &mut Vec<Conflict>,
 ) -> desegnos_core::Result<()> {
-    if proposed.code == base.code {
+    if proposed_code == original_code {
         return Ok(());
     }
-    let Some(request) = &proposed.code else {
+    let Some(request) = proposed_code else {
         return Ok(());
     };
-    let before = match &base.code {
+    let layout_id = size.unwrap_or_else(|| base.base_size_id());
+    let before = match original_code {
         Some(code) => code.clone(),
-        None => generate_page_code(original, base.id)?,
+        None => generate_layout_code(original, base.id, layout_id)?,
     };
     let fields = [
         ("index.html", &before.html, &request.html),
         ("styles.css", &before.css, &request.css),
         ("script.js", &before.js, &request.js),
     ];
-    let Ok(page) = next.page(base.id) else {
+    let Some(page) = next.page(base.id).ok().filter(|page| page.size(layout_id).is_some()) else {
         for (file, before, request) in fields {
             if before != request {
                 conflict(conflicts, &base.name, file, None, Some(json!(request)));
@@ -501,9 +516,9 @@ fn merge_code(
         }
         return Ok(());
     };
-    let current = match &page.code {
+    let current = match super::code_for_layout(next, page, layout_id) {
         Some(code) => code.clone(),
-        None if base.code.is_none() => generate_page_code(next, base.id)?,
+        None if original_code.is_none() => generate_layout_code(next, base.id, layout_id)?,
         None => {
             for (file, before, request) in fields {
                 if before != request {
@@ -540,11 +555,7 @@ fn merge_code(
         ),
     };
     if merged != current {
-        next.pages
-            .iter_mut()
-            .find(|page| page.id == base.id)
-            .unwrap()
-            .code = Some(merged);
+        super::set_layout_code(next, base.id, layout_id, merged).map_err(desegnos_core::Error)?;
     }
     Ok(())
 }
@@ -563,18 +574,29 @@ pub(crate) fn merge(
     }
     for base in &original.pages {
         let request = proposed.page(base.id)?;
-        if base.elements != request.elements {
-            merge_elements(&mut next, base, request, &mut conflicts)?;
+        if original.schema_version < 15 {
+            if base.elements != request.elements {
+                merge_elements(&mut next, base, None, &base.elements, &request.elements, &mut conflicts)?;
+            }
+        } else {
+            for layout in &base.sizes {
+                if let Some(proposed) = request.size(layout.id) && layout.elements != proposed.elements {
+                    merge_elements(&mut next, base, Some(layout.id), &layout.elements, &proposed.elements, &mut conflicts)?;
+                }
+            }
         }
     }
     for base in &original.pages {
-        merge_code(
-            &mut next,
-            original,
-            base,
-            proposed.page(base.id)?,
-            &mut conflicts,
-        )?;
+        let request = proposed.page(base.id)?;
+        if original.schema_version < 15 {
+            merge_code(&mut next, original, base, None, base.code.as_ref(), request.code.as_ref(), &mut conflicts)?;
+        } else {
+            for layout in &base.sizes {
+                if let Some(proposed) = request.size(layout.id) {
+                    merge_code(&mut next, original, base, Some(layout.id), layout.code.as_ref(), proposed.code.as_ref(), &mut conflicts)?;
+                }
+            }
+        }
     }
     next.prune_picture_store()?;
     for (id, picture) in &current.pictures {
@@ -612,7 +634,7 @@ mod tests {
         );
         layer.name = Some("Original".into());
         layer.text = "Before".into();
-        project.pages[0].elements.push(layer);
+        project.pages[0].sizes[0].elements.push(layer);
         project
     }
 
@@ -621,13 +643,13 @@ mod tests {
         let base = fixture();
         let mut current = base.clone();
         let mut proposed = base.clone();
-        current.pages[0].elements[0].rect.x = 320.;
-        current.pages[0].elements[0].text = "My text".into();
-        proposed.pages[0].elements[0].text = "Request text".into();
-        proposed.pages[0].elements[0].style.text_style.color = "#ff0000".into();
+        current.pages[0].sizes[0].elements[0].rect.x = 320.;
+        current.pages[0].sizes[0].elements[0].text = "My text".into();
+        proposed.pages[0].sizes[0].elements[0].text = "Request text".into();
+        proposed.pages[0].sizes[0].elements[0].style.text_style.color = "#ff0000".into();
         let (result, conflicts) = merge(&base, &current, &proposed).unwrap();
         result.validate().unwrap();
-        let layer = &result.pages[0].elements[0];
+        let layer = &result.pages[0].sizes[0].elements[0];
         assert_eq!(layer.rect.x, 320.);
         assert_eq!(layer.text, "My text");
         assert_eq!(layer.style.text_style.color, "#ff0000");
@@ -640,15 +662,15 @@ mod tests {
     #[test]
     fn does_not_remove_edited_layers_or_resurrect_deleted_layers() {
         let mut base = fixture();
-        let mut second = base.pages[0].elements[0].clone();
+        let mut second = base.pages[0].sizes[0].elements[0].clone();
         second.id = uuid::Uuid::new_v4();
-        base.pages[0].elements.push(second);
+        base.pages[0].sizes[0].elements.push(second);
         let mut current = base.clone();
-        current.pages[0].elements.remove(0);
-        current.pages[0].elements[0].text = "Keep this edit".into();
+        current.pages[0].sizes[0].elements.remove(0);
+        current.pages[0].sizes[0].elements[0].text = "Keep this edit".into();
         let mut proposed = base.clone();
-        proposed.pages[0].elements[0].text = "Request text".into();
-        proposed.pages[0].elements.remove(1);
+        proposed.pages[0].sizes[0].elements[0].text = "Request text".into();
+        proposed.pages[0].sizes[0].elements.remove(1);
         let (result, conflicts) = merge(&base, &current, &proposed).unwrap();
         assert_eq!(result, current);
         assert_eq!(conflicts.len(), 2);
@@ -668,21 +690,21 @@ mod tests {
     #[test]
     fn merges_code_lines_and_keeps_conflicting_source_out_of_the_page() {
         let mut base = fixture();
-        base.pages[0].code = Some(PageCode {
+        base.pages[0].sizes[0].code = Some(PageCode {
             html: "<button>Before</button>".into(),
             css: "a {color: black}\nb {color: black}\nc {color: black}\n".into(),
             js: String::new(),
         });
         let mut current = base.clone();
         let mut proposed = base.clone();
-        let current_code = current.pages[0].code.as_mut().unwrap();
+        let current_code = current.pages[0].sizes[0].code.as_mut().unwrap();
         current_code.css = "a {color: blue}\nb {color: black}\nc {color: black}\n".into();
         current_code.js = "console.log('mine');".into();
-        let proposed_code = proposed.pages[0].code.as_mut().unwrap();
+        let proposed_code = proposed.pages[0].sizes[0].code.as_mut().unwrap();
         proposed_code.css = "a {color: red}\nb {color: green}\nc {color: black}\n".into();
         proposed_code.html = "<button>Request</button>".into();
         let (result, conflicts) = merge(&base, &current, &proposed).unwrap();
-        let code = result.pages[0].code.as_ref().unwrap();
+        let code = result.pages[0].sizes[0].code.as_ref().unwrap();
         assert_eq!(
             code.css,
             "a {color: blue}\nb {color: green}\nc {color: black}\n"

@@ -1,14 +1,19 @@
 use desegnos_core::{
     Appearance, CanvasTemplate, Command, DossierTarget, ElementKind, ElementMove, ElementPatch,
-    GenerationApplicationStatus, GenerationDossier, Project, Rect, Session, empty_element,
+    GenerationApplicationStatus, GenerationDossier, GeometryDelta, Project, Rect, Session,
+    empty_element,
 };
 use uuid::Uuid;
 
-fn base_project() -> (Project, Uuid, Vec<Uuid>) {
-    let project =
-        Project::untitled("Drag parity".into(), Appearance::Light, CanvasTemplate::SocialImage)
-            .unwrap();
+fn base_project() -> (Project, Uuid, Uuid, Vec<Uuid>) {
+    let project = Project::untitled(
+        "Drag parity".into(),
+        Appearance::Light,
+        CanvasTemplate::SocialImage,
+    )
+    .unwrap();
     let page_id = project.home_page_id;
+    let size_id = project.page(page_id).unwrap().base_size_id();
     let elements: Vec<_> = (0..4)
         .map(|index| {
             empty_element(
@@ -32,11 +37,11 @@ fn base_project() -> (Project, Uuid, Vec<Uuid>) {
                 index: 0,
                 elements,
                 picture_data_uri: None,
-                size_id: None,
+                size_id: Some(size_id),
             },
         )
         .unwrap();
-    (project, page_id, ids)
+    (project, page_id, size_id, ids)
 }
 
 fn serialize(project: &Project) -> Vec<u8> {
@@ -78,7 +83,7 @@ fn assert_parity(incremental: &Session, full: &Session, context: &str) {
 
 #[test]
 fn incremental_drag_and_full_edit_stay_equal_through_mixed_undo_redo() {
-    let (base, page_id, ids) = base_project();
+    let (base, page_id, size_id, ids) = base_project();
     let mut incremental = Session::adopt(base.clone()).unwrap();
     let mut full = Session::adopt(base).unwrap();
     let mut sequence = 0x9e37_79b9_u64;
@@ -99,6 +104,7 @@ fn incremental_drag_and_full_edit_stay_equal_through_mixed_undo_redo() {
                     page_id,
                     patches: vec![ElementPatch {
                         id,
+                        size_id: Some(size_id),
                         rect: Some(rect),
                         ..ElementPatch::default()
                     }],
@@ -107,6 +113,7 @@ fn incremental_drag_and_full_edit_stay_equal_through_mixed_undo_redo() {
                     page_id,
                     patches: vec![ElementPatch {
                         id,
+                        size_id: Some(size_id),
                         rect: Some(rect),
                         style: Some(style),
                         ..ElementPatch::default()
@@ -119,16 +126,12 @@ fn incremental_drag_and_full_edit_stay_equal_through_mixed_undo_redo() {
                 let revision = incremental.project().revision;
                 let name = format!("  Drag {step}  ");
                 incremental
-                    .execute(
-                        revision,
-                        Command::RenameProject { name: name.clone() },
-                    )
+                    .execute(revision, Command::RenameProject { name: name.clone() })
                     .unwrap();
                 full.execute(revision, Command::RenameProject { name })
                     .unwrap();
             }
             6 => {
-                let revision = incremental.project().revision;
                 let undo_a = incremental.undo();
                 let undo_b = full.undo();
                 assert_eq!(undo_a.is_ok(), undo_b.is_ok(), "{context}");
@@ -145,7 +148,7 @@ fn incremental_drag_and_full_edit_stay_equal_through_mixed_undo_redo() {
 
 #[test]
 fn signed_zero_survives_journal_delta_and_undo_redo() {
-    let (base, page_id, ids) = base_project();
+    let (base, page_id, size_id, ids) = base_project();
     let id = ids[0];
     assert_eq!(
         base.element(id).unwrap().1.rect.x.to_bits(),
@@ -159,6 +162,7 @@ fn signed_zero_survives_journal_delta_and_undo_redo() {
         page_id,
         patches: vec![ElementPatch {
             id,
+            size_id: Some(size_id),
             rect: Some(Rect {
                 x: -0.0,
                 ..base.element(id).unwrap().1.rect
@@ -170,6 +174,7 @@ fn signed_zero_survives_journal_delta_and_undo_redo() {
         page_id,
         patches: vec![ElementPatch {
             id,
+            size_id: Some(size_id),
             rect: Some(Rect {
                 x: -0.0,
                 ..base.element(id).unwrap().1.rect
@@ -185,27 +190,38 @@ fn signed_zero_survives_journal_delta_and_undo_redo() {
     let full_delta = full
         .execute_with_geometry_delta(revision, wide, Some(page_id))
         .unwrap()
-        .expect("the authoritative full edit should emit the same receipt");
+        .expect("the authoritative full edit should emit a full-root receipt");
     assert_eq!(
         journal.project().element(id).unwrap().1.rect.x.to_bits(),
         (-0.0_f64).to_bits()
     );
     assert_parity(&journal, &full, "after signed-zero move");
     assert_eq!(delta.changes.len(), 1);
+    assert_eq!(full_delta.changes.len(), 1);
+    let compact = serde_json::to_value(&delta).unwrap();
+    let replacement = serde_json::to_value(&full_delta).unwrap();
     assert_eq!(
-        serde_json::to_value(&delta).unwrap(),
-        serde_json::to_value(&full_delta).unwrap()
+        compact["changes"][0]["id"],
+        serde_json::to_value(id).unwrap()
     );
+    assert!(compact["changes"][0].get("element").is_none());
     assert_eq!(
-        serde_json::to_value(&delta)
-            .unwrap()
-            .get("changes")
-            .unwrap()[0]["element"]["rect"]["x"]
-            .as_f64()
-            .unwrap()
-            .to_bits(),
-        (-0.0_f64).to_bits()
+        replacement["changes"][0]["element"]["id"],
+        compact["changes"][0]["id"]
     );
+    for x in [
+        &compact["changes"][0]["rect"]["x"],
+        &replacement["changes"][0]["element"]["rect"]["x"],
+    ] {
+        assert_eq!(x.as_f64().unwrap().to_bits(), (-0.0_f64).to_bits());
+    }
+    for wire in [compact, replacement] {
+        assert_eq!(wire["sizeId"], serde_json::to_value(size_id).unwrap());
+        let mut mirror = Session::adopt(base.clone()).unwrap();
+        let receipt: GeometryDelta = serde_json::from_value(wire).unwrap();
+        mirror.apply_geometry_delta(receipt).unwrap();
+        assert_eq!(serialize(mirror.project()), serialize(journal.project()));
+    }
 
     journal.undo().unwrap();
     full.undo().unwrap();
@@ -225,7 +241,7 @@ fn signed_zero_survives_journal_delta_and_undo_redo() {
 
 #[test]
 fn single_layer_move_matches_project_apply_and_undoes_to_the_original_bytes() {
-    let (base, page_id, ids) = base_project();
+    let (base, page_id, size_id, ids) = base_project();
     let id = ids[1];
     let element = base.element(id).unwrap().1;
     let command = Command::MoveElements {
@@ -239,7 +255,7 @@ fn single_layer_move_matches_project_apply_and_undoes_to_the_original_bytes() {
                 y: element.rect.y + 9.0,
                 ..element.rect
             },
-            size_id: None,
+            size_id: Some(size_id),
             all_sizes: false,
         }],
     };
@@ -265,8 +281,8 @@ fn single_layer_move_matches_project_apply_and_undoes_to_the_original_bytes() {
     assert_eq!(serialize(session.project()), serialize(&redone));
 }
 
-fn generation_project() -> (Project, Uuid, Vec<Uuid>, GenerationDossier) {
-    let (mut project, page_id, ids) = base_project();
+fn generation_project() -> (Project, Uuid, Uuid, Vec<Uuid>, GenerationDossier) {
+    let (mut project, page_id, size_id, ids) = base_project();
     let job_id = Uuid::new_v4();
     let dossier = GenerationDossier {
         job_id,
@@ -288,12 +304,12 @@ fn generation_project() -> (Project, Uuid, Vec<Uuid>, GenerationDossier) {
     };
     project.applied_job_ids = vec![job_id];
     project.latest_generation = Some(dossier.clone());
-    (project, page_id, ids, dossier)
+    (project, page_id, size_id, ids, dossier)
 }
 
 #[test]
 fn reversible_moves_keep_revisions_monotonic_through_undo_and_redo() {
-    let (base, page_id, ids) = base_project();
+    let (base, page_id, size_id, ids) = base_project();
     let mut session = Session::adopt(base).unwrap();
     let mut sequence = 0x2545_f491_4f6c_dd1d_u64;
     for step in 0..64 {
@@ -305,6 +321,8 @@ fn reversible_moves_keep_revisions_monotonic_through_undo_and_redo() {
         let current = before.element(id).unwrap().1.rect;
         let index = before
             .page(page_id)
+            .unwrap()
+            .size(size_id)
             .unwrap()
             .elements
             .iter()
@@ -321,7 +339,7 @@ fn reversible_moves_keep_revisions_monotonic_through_undo_and_redo() {
                     y: current.y + ((sequence >> 8) % 41) as f64 - 20.0,
                     ..current
                 },
-                size_id: None,
+                size_id: Some(size_id),
                 all_sizes: false,
             }],
         };
@@ -369,7 +387,7 @@ fn reversible_moves_keep_revisions_monotonic_through_undo_and_redo() {
 
 #[test]
 fn generation_metadata_survives_reversible_history_traversal() {
-    let (base, page_id, ids, dossier) = generation_project();
+    let (base, page_id, size_id, ids, dossier) = generation_project();
     let mut session = Session::adopt(base).unwrap();
     let mut sequence = 0x9e37_79b9_7f4a_7c15_u64;
     for step in 0..48 {
@@ -382,6 +400,7 @@ fn generation_metadata_survives_reversible_history_traversal() {
             page_id,
             patches: vec![ElementPatch {
                 id,
+                size_id: Some(size_id),
                 rect: Some(Rect {
                     x: current.x + ((sequence >> 24) % 53) as f64 - 26.0,
                     ..current

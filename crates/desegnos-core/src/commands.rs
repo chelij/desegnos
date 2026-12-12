@@ -76,8 +76,21 @@ pub enum Command {
         page_id: Uuid,
         code: crate::PageCode,
     },
+    SetLayoutCode {
+        page_id: Uuid,
+        size_id: Uuid,
+        code: crate::PageCode,
+    },
     PatchPageCss {
         page_id: Uuid,
+        selector_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        breakpoint_max_width: Option<u32>,
+        declarations: BTreeMap<String, Option<String>>,
+    },
+    PatchLayoutCss {
+        page_id: Uuid,
+        size_id: Uuid,
         selector_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         breakpoint_max_width: Option<u32>,
@@ -93,14 +106,37 @@ pub enum Command {
         text: String,
         rect: Rect,
     },
+    InsertLayoutCodeElement {
+        page_id: Uuid,
+        size_id: Uuid,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_id: Option<String>,
+        element_id: String,
+        tag: String,
+        #[serde(default)]
+        text: String,
+        rect: Rect,
+    },
     SetCodeLayoutMode {
         page_id: Uuid,
         selector_id: String,
         mode: crate::CodeLayoutMode,
         rect: Rect,
     },
+    SetLayoutCodeMode {
+        page_id: Uuid,
+        size_id: Uuid,
+        selector_id: String,
+        mode: crate::CodeLayoutMode,
+        rect: Rect,
+    },
     AdaptSize {
         page_id: Uuid,
+        size_id: Uuid,
+    },
+    AdaptLayout {
+        page_id: Uuid,
+        source_size_id: Uuid,
         size_id: Uuid,
     },
     UpdatePageSize {
@@ -139,6 +175,15 @@ pub enum Command {
     },
     AddPageSize {
         page_id: Uuid,
+        size: PageSize,
+        #[serde(default)]
+        moves: Vec<CanvasPlacement>,
+        #[serde(default)]
+        reference: Vec<ReferencePlacement>,
+    },
+    DuplicatePageSize {
+        page_id: Uuid,
+        source_size_id: Uuid,
         size: PageSize,
         #[serde(default)]
         moves: Vec<CanvasPlacement>,
@@ -301,6 +346,11 @@ pub enum Command {
     PasteLinkedInstances {
         items: Vec<LinkedPasteInstance>,
     },
+    PasteLayoutLinkedInstances {
+        page_id: Uuid,
+        size_id: Uuid,
+        items: Vec<LinkedPasteInstance>,
+    },
     NudgeElements {
         moves: Vec<ElementMove>,
         dx: f64,
@@ -458,7 +508,11 @@ fn property_burst_key(page_id: Uuid, patches: &[ElementPatch], project: &Project
         {
             return None;
         }
-        let existing = page.and_then(|p| find_element(&p.elements, patch.id));
+        let existing = if project.independent_layouts() {
+            project.element(patch.id).filter(|(page, _)| page.id == page_id).map(|(_, element)| element)
+        } else {
+            page.and_then(|p| find_element(&p.elements, patch.id))
+        };
         let mut fields = Vec::new();
         if patch.rotation.is_some() {
             fields.push("rot".to_owned());
@@ -538,6 +592,9 @@ impl Command {
             Command::SetPageCode { page_id, .. } => {
                 Some(HistoryBurst::Edit(format!("page-code:{page_id}")))
             }
+            Command::SetLayoutCode { page_id, size_id, .. } => {
+                Some(HistoryBurst::Edit(format!("layout-code:{page_id}:{size_id}")))
+            }
             Command::PatchPageCss {
                 page_id,
                 selector_id,
@@ -551,6 +608,16 @@ impl Command {
                     keys.join("+")
                 )))
             }
+            Command::PatchLayoutCss {
+                page_id,
+                size_id,
+                selector_id,
+                breakpoint_max_width,
+                declarations,
+            } => Some(HistoryBurst::Property(format!(
+                "layout-css:{page_id}:{size_id}:{selector_id}:{breakpoint_max_width:?}:{}",
+                declarations.keys().cloned().collect::<Vec<_>>().join("+")
+            ))),
             Command::UpdatePageSize {
                 page_id, size_id, ..
             } => Some(HistoryBurst::Edit(format!("size:{page_id}:{size_id}"))),
@@ -587,16 +654,17 @@ impl Command {
             Self::SetGridSettings { .. } => "Changed the grid",
             Self::SetGenerationMode { .. } => "Changed the AI style",
             Self::UpdatePage { .. } => "Changed a boundary",
-            Self::SetPageCode { .. } => "Edited page code",
-            Self::PatchPageCss { .. } => "Styled element",
-            Self::InsertCodeElement { .. } => "Added element",
-            Self::SetCodeLayoutMode { .. } => "Changed layout mode",
+            Self::SetPageCode { .. } | Self::SetLayoutCode { .. } => "Edited page code",
+            Self::PatchPageCss { .. } | Self::PatchLayoutCss { .. } => "Styled element",
+            Self::InsertCodeElement { .. } | Self::InsertLayoutCodeElement { .. } => "Added element",
+            Self::SetCodeLayoutMode { .. } | Self::SetLayoutCodeMode { .. } => "Changed layout mode",
             Self::SetPageOutput { .. } => "Changed a boundary's output",
             Self::SetPageAppearance { .. } => "Changed a page's mode",
-            Self::AdaptSize { .. } => "Adapted layout",
+            Self::AdaptSize { .. } | Self::AdaptLayout { .. } => "Adapted layout",
             Self::UpdatePageSize { .. } => "Changed a size",
             Self::CreateBoundary { .. } | Self::AddCanvasPage { .. } => "Added a boundary",
             Self::AddPageSize { .. } => "Added a size",
+            Self::DuplicatePageSize { .. } => "Duplicated a layout",
             Self::RemovePageSize { .. } => "Removed a size",
             Self::SetCanvasLayout { .. } => "Moved boundaries",
             Self::AddNamedView { .. } => "Saved a view",
@@ -631,7 +699,9 @@ impl Command {
             Self::LinkElements { .. } => "Linked elements",
             Self::UnlinkElements { .. } => "Unlinked elements",
             Self::RemoveLinkedDefinition { .. } => "Removed a linked element",
-            Self::PasteLinkedInstances { .. } => "Pasted linked elements",
+            Self::PasteLinkedInstances { .. } | Self::PasteLayoutLinkedInstances { .. } => {
+                "Pasted linked elements"
+            }
             Self::NudgeElements { .. } => "Nudged elements",
             Self::StackElements { .. } => "Added Stack",
             Self::MoveElements { .. } => "Moved elements",
@@ -703,7 +773,10 @@ impl Project {
                 p.included = included;
             }
             Command::SetPageCode { page_id, code } => {
-                next.page_mut(page_id)?.code = Some(code);
+                *next.edit_page_code(page_id, None)? = Some(code);
+            }
+            Command::SetLayoutCode { page_id, size_id, code } => {
+                *next.edit_page_code(page_id, Some(size_id))? = Some(code);
             }
             Command::PatchPageCss {
                 page_id,
@@ -711,14 +784,10 @@ impl Project {
                 breakpoint_max_width,
                 declarations,
             } => {
-                let page = next.page_mut(page_id)?;
-                let code = page.code.get_or_insert_with(crate::PageCode::default);
-                code.css = crate::page_code::patch_managed_css(
-                    &code.css,
-                    &selector_id,
-                    breakpoint_max_width,
-                    &declarations,
-                );
+                next.patch_page_code_css(page_id, None, &selector_id, breakpoint_max_width, &declarations)?;
+            }
+            Command::PatchLayoutCss { page_id, size_id, selector_id, breakpoint_max_width, declarations } => {
+                next.patch_page_code_css(page_id, Some(size_id), &selector_id, breakpoint_max_width, &declarations)?;
             }
             Command::InsertCodeElement {
                 page_id,
@@ -728,22 +797,10 @@ impl Project {
                 text,
                 rect,
             } => {
-                let page = next.page_mut(page_id)?;
-                let output = page.output;
-                let code = page.code.get_or_insert_with(|| crate::PageCode {
-                    html: "<!doctype html><html><body><main></main></body></html>\n".into(),
-                    css: String::new(),
-                    js: String::new(),
-                });
-                crate::code_index::insert_code_element(
-                    code,
-                    output,
-                    parent_id.as_deref(),
-                    &element_id,
-                    &tag,
-                    &text,
-                    rect,
-                )?;
+                next.insert_page_code_element(page_id, None, parent_id.as_deref(), &element_id, &tag, &text, rect)?;
+            }
+            Command::InsertLayoutCodeElement { page_id, size_id, parent_id, element_id, tag, text, rect } => {
+                next.insert_page_code_element(page_id, Some(size_id), parent_id.as_deref(), &element_id, &tag, &text, rect)?;
             }
             Command::SetCodeLayoutMode {
                 page_id,
@@ -751,10 +808,12 @@ impl Project {
                 mode,
                 rect,
             } => {
-                let page = next.page_mut(page_id)?;
-                let code = page.code.get_or_insert_with(crate::PageCode::default);
                 let patch = crate::code_index::layout_mode_switch_patch(mode, rect);
-                code.css = crate::page_code::patch_managed_css(&code.css, &selector_id, None, &patch);
+                next.patch_page_code_css(page_id, None, &selector_id, None, &patch)?;
+            }
+            Command::SetLayoutCodeMode { page_id, size_id, selector_id, mode, rect } => {
+                let patch = crate::code_index::layout_mode_switch_patch(mode, rect);
+                next.patch_page_code_css(page_id, Some(size_id), &selector_id, None, &patch)?;
             }
             Command::SetPageOutput { page_id, output } => {
                 next.page_mut(page_id)?.output = output;
@@ -766,8 +825,15 @@ impl Project {
                 next.page_mut(page_id)?.appearance = appearance;
             }
             Command::AdaptSize { page_id, size_id } => {
+                ensure(!next.independent_layouts(), "Choose a source layout to adapt.")?;
                 let styles = next.styles.clone();
                 crate::adapt::adapt_with_styles(next.page_mut(page_id)?, size_id, &styles)?;
+            }
+            Command::AdaptLayout { page_id, source_size_id, size_id } => {
+                ensure(next.independent_layouts(), "Upgrade this project before adapting layouts.")?;
+                let adapted = crate::copy_into_layout(&next, page_id, source_size_id, size_id)?;
+                *next.page_mut(page_id)?.size_mut(size_id).expect("validated layout") = adapted;
+                next.prune_requests();
             }
             Command::UpdatePageSize {
                 page_id,
@@ -801,7 +867,7 @@ impl Project {
                 next.place_canvas(moves, reference)?;
             }
             Command::CreateBoundary {
-                page,
+                mut page,
                 after_page_id,
                 moves,
                 reference,
@@ -810,6 +876,7 @@ impl Project {
                     !next.pages.iter().any(|existing| existing.id == page.id),
                     "This boundary already exists.",
                 )?;
+                next.normalize_incoming_layouts(&mut page)?;
                 let index = if let Some(id) = after_page_id {
                     next.pages
                         .iter()
@@ -865,6 +932,12 @@ impl Project {
                 let page = next.page_mut(page_id)?;
                 size.validate()?;
                 page.sizes.push(size);
+                next.place_canvas(moves, reference)?;
+            }
+            Command::DuplicatePageSize { page_id, source_size_id, size, moves, reference } => {
+                ensure(next.independent_layouts(), "Upgrade this project before duplicating layouts.")?;
+                let size = crate::duplicate_layout(&next, page_id, source_size_id, size)?;
+                next.page_mut(page_id)?.sizes.push(size);
                 next.place_canvas(moves, reference)?;
             }
             Command::RemovePageSize { page_id, size_id } => {
@@ -1083,8 +1156,15 @@ impl Project {
                     if first && index == 0 {
                         next.home_page_id = page.id;
                     }
+                    next.normalize_incoming_layouts(&mut page)?;
                     let mut used = crate::element_edit::used_default_names(&next);
-                    crate::element_edit::assign_default_names(&mut page.elements, &mut used);
+                    if next.independent_layouts() {
+                        for size in &mut page.sizes {
+                            crate::element_edit::assign_default_names(&mut size.elements, &mut used);
+                        }
+                    } else {
+                        crate::element_edit::assign_default_names(&mut page.elements, &mut used);
+                    }
                     next.pages.push(page);
                 }
                 next.reference.extend(reference);
@@ -1147,6 +1227,10 @@ impl Project {
             Command::UnlinkElements { ids } => next.unlink_elements(ids)?,
             Command::RemoveLinkedDefinition { id } => next.remove_linked_definition(id)?,
             Command::PasteLinkedInstances { items } => next.paste_linked_instances(items)?,
+            Command::PasteLayoutLinkedInstances { page_id, size_id, items } => {
+                ensure(next.independent_layouts(), "Upgrade this project before pasting into a layout.")?;
+                next.paste_linked_instances_in(items, Some((page_id, size_id)))?;
+            }
             Command::NudgeElements { moves, dx, dy } => next.nudge_elements(moves, dx, dy)?,
             Command::StackElements { page_id, ids } => next.stack_elements(page_id, ids)?,
             Command::MoveElements { moves } => next.move_elements(moves)?,
@@ -1167,17 +1251,17 @@ impl Project {
                     )?;
                     next.requests.retain(|request| request.id != id);
                 }
-                let mut by_page: BTreeMap<Uuid, Vec<Uuid>> = BTreeMap::new();
+                let mut by_layout = BTreeMap::<(Uuid, Option<Uuid>), Vec<Uuid>>::new();
                 for (page_id, element_id) in elements {
                     next.page(page_id)?;
-                    exists(
-                        crate::elements::find_element(&next.page(page_id)?.elements, element_id)
-                            .is_some(),
-                        "layer",
-                    )?;
-                    by_page.entry(page_id).or_default().push(element_id);
+                    let size = if next.independent_layouts() {
+                        Some(next.edit_layout_id(page_id, None, [element_id])?)
+                    } else {
+                        None
+                    };
+                    by_layout.entry((page_id, size)).or_default().push(element_id);
                 }
-                for (page_id, ids) in by_page {
+                for ((page_id, _), ids) in by_layout {
                     next.remove_elements(page_id, ids)?;
                 }
                 for id in reference_ids {
@@ -1259,12 +1343,78 @@ impl Project {
         }
         next.prune_unreferenced_pictures();
         next.validate()?;
-        if crate::text_layout::sync_fit_rects(&mut next) {
+        if next.independent_layouts() {
+            if crate::text_layout::sync_layout_fit_rects(self, &mut next) {
+                next.validate()?;
+            }
+        } else {
+            if crate::text_layout::sync_fit_rects(&mut next) {
+                next.validate()?;
+            }
+            crate::adapt::adapt_changed_pages(self, &mut next)?;
             next.validate()?;
         }
-        crate::adapt::adapt_changed_pages(self, &mut next)?;
-        next.validate()?;
         Ok(next)
+    }
+
+    fn edit_page_code(&mut self, page: Uuid, size: Option<Uuid>) -> Result<&mut Option<crate::PageCode>> {
+        if self.independent_layouts() {
+            let size = self.edit_layout_id(page, size, [])?;
+            Ok(&mut self.page_mut(page)?.size_mut(size).expect("validated layout").code)
+        } else {
+            ensure(size.is_none(), "Upgrade this project before editing layout code.")?;
+            Ok(&mut self.page_mut(page)?.code)
+        }
+    }
+
+    fn normalize_incoming_layouts(&self, page: &mut Page) -> Result<()> {
+        if self.independent_layouts() && (!page.elements.is_empty() || page.code.is_some()) {
+            // An old singleton command has an unambiguous owner. Multi-size
+            // legacy projects must use the v14 migration, not silently drop
+            // their old responsive art when a command inserts a boundary.
+            let [size] = page.sizes.as_mut_slice() else {
+                return Err(Error("Art for a multi-layout boundary must name its layout.".into()));
+            };
+            ensure(
+                size.elements.is_empty() && size.code.is_none(),
+                "An incoming boundary mixes shared and layout-owned artwork.",
+            )?;
+            size.elements = std::mem::take(&mut page.elements);
+            size.code = page.code.take();
+        }
+        Ok(())
+    }
+
+    fn patch_page_code_css(
+        &mut self,
+        page: Uuid,
+        size: Option<Uuid>,
+        selector_id: &str,
+        breakpoint: Option<u32>,
+        declarations: &BTreeMap<String, Option<String>>,
+    ) -> Result<()> {
+        let code = self.edit_page_code(page, size)?.get_or_insert_with(crate::PageCode::default);
+        code.css = crate::page_code::patch_managed_css(&code.css, selector_id, breakpoint, declarations);
+        Ok(())
+    }
+
+    fn insert_page_code_element(
+        &mut self,
+        page: Uuid,
+        size: Option<Uuid>,
+        parent_id: Option<&str>,
+        id: &str,
+        tag: &str,
+        text: &str,
+        rect: Rect,
+    ) -> Result<()> {
+        let output = self.page(page)?.output;
+        let code = self.edit_page_code(page, size)?.get_or_insert_with(|| crate::PageCode {
+            html: "<!doctype html><html><body><main></main></body></html>\n".into(),
+            css: String::new(),
+            js: String::new(),
+        });
+        crate::code_index::insert_code_element(code, output, parent_id, id, tag, text, rect)
     }
 }
 
@@ -1323,14 +1473,18 @@ impl Project {
     }
 
     fn remove_page_size(&mut self, page_id: Uuid, size_id: Uuid) -> Result<()> {
+        let independent = self.independent_layouts();
         let page = self.page_mut(page_id)?;
         ensure(page.sizes.len() > 1, "A boundary keeps at least one size.")?;
         ensure(
-            page.base_size_id() != size_id,
+            independent || page.base_size_id() != size_id,
             "The base size cannot be removed.",
         )?;
         exists(page.size(size_id).is_some(), "size")?;
         page.sizes.retain(|size| size.id != size_id);
+        if independent {
+            return Ok(());
+        }
         for element in page.elements.iter_mut() {
             clear_size_overrides(element, size_id);
         }

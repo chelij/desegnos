@@ -19,6 +19,7 @@ mod identity;
 mod identity_pages;
 mod journal;
 mod json_parse;
+mod layout_migration;
 pub mod limits;
 mod model;
 mod page_code;
@@ -33,6 +34,7 @@ mod render;
 mod request_edit;
 mod request_history;
 mod requirements;
+mod responsive_export;
 mod schema_conformance;
 mod session;
 mod svg_validation;
@@ -45,16 +47,21 @@ mod website_import;
 
 pub use attachments::{AttachmentKind, RequestAttachment};
 pub use code_index::{
-    CodeLayoutMode, IndexedCodeElement, PageCodeIndex, code_button_replacement, default_element_css,
-    default_layout_mode, index_page_code, infer_layout_mode, insert_code_element,
-    layout_mode_switch_patch,
+    CodeLayoutMode, FocusedHtml, IndexedCodeElement, PageCodeIndex, code_button_replacement,
+    default_element_css, default_layout_mode, focused_page_html, index_page_code,
+    infer_layout_mode, insert_code_element, layout_mode_switch_patch,
 };
 pub use commands::{CanvasInsertion, Command};
+pub use layout_migration::{
+    LEGACY_LAYOUT_SCHEMA_VERSION, copy_into_layout, duplicate_layout, legacy_layout_element_id,
+    migrate_v14_layouts,
+};
 pub use page_code::{
-    PageCode, check_layer_css, animation_declaration, animation_declaration_full, animation_preview_css,
-    ensure_animation_keyframes, generate_page_code, migrate_project_to_code, patch_hover_effect,
-    patch_managed_css, read_animation_preset, read_animation_spec, read_hover_effect,
-    read_managed_css,
+    PageCode, animation_declaration, animation_declaration_full, animation_preview_css,
+    check_layer_css, ensure_animation_keyframes, generate_layout_code, generate_page_code,
+    migrate_project_to_code,
+    patch_hover_effect, patch_managed_css, read_animation_preset, read_animation_spec,
+    read_hover_effect, read_managed_css, visit_focused_css_rules,
 };
 pub use dossier::{
     DossierTarget, GenerationApplicationStatus, GenerationDossier, GenerationDossierContext,
@@ -66,7 +73,7 @@ pub use elements::{
     LinkedDefinition, LinkedPasteInstance, RequestRecord, SizingMode, StackAlign, StackDirection,
     StackJustify, StyleReferences, TextAlign, TextDecoration, VerticalAlign, default_element_size,
     default_element_text, default_layer_name_base, is_default_layer_name, link_location,
-    nested_element_id, resolve_element, resolve_for_size,
+    nested_element_id, resolve_element, resolve_for_size, resolve_v14_for_size,
 };
 pub use export::{
     EXPORT_MANIFEST_FILE, ExportBehaviour, ExportBundle, ExportPlan, ExportPlanKind, ExportReply,
@@ -98,7 +105,7 @@ pub use model::{
     GridUnit, NamedView, OutputType, Page, PageSize, PendingRequest, PlayAction, Pointer,
     PointerKind, PointerSource, PointerTarget, PointerWiring, Project, ProjectStyles, Rect,
     ReferenceItem, ReferenceKind, ReferencePlacement, RequestArea, RequestPoint, RequestShape,
-    RequestTarget, RootElements, SIZE_LABELS, Scope, SizePreset, TEMPLATE_GAP, TextStyle,
+    RequestTarget, RootElements, SCHEMA_VERSION, SIZE_LABELS, Scope, SizePreset, TEMPLATE_GAP, TextStyle,
     Viewport, size_label,
 };
 
@@ -148,7 +155,7 @@ pub use element_edit::{ElementMove, ElementPatch, empty_element};
 pub use picture_scaling::{scaled_to_width, thumbnail_bytes, thumbnail_data_uri};
 pub use validation::{digest, stable_uuid};
 
-pub use render::{canvas_snapshot, canvas_snapshot_for_elements, canvas_snapshot_for_elements_borrowed, reference_canvas_snapshot, CanvasSnapshot};
+pub use render::{canvas_layout_bounds, canvas_snapshot, canvas_snapshot_for_elements, canvas_snapshot_for_elements_borrowed, reference_canvas_snapshot, CanvasSnapshot};
 
 mod layer_affine;
 pub use layer_affine::LayerAffine;

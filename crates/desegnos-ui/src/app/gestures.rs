@@ -190,6 +190,8 @@ impl AppView {
                 kind,
                 x: rect.x,
                 y: rect.y,
+                elements: Default::default(),
+                code: None,
             };
             let command = super::layers::boundary_command(
                 self.session.project(),
@@ -351,7 +353,7 @@ impl AppView {
             if let Some((page, size)) = target {
                 element.rect.x -= size.x;
                 element.rect.y -= size.y;
-                let index = self.insertion_index(page);
+                let index = self.insertion_index(page, size.id);
                 self.execute(
                     Command::InsertElements {
                         page_id: page,

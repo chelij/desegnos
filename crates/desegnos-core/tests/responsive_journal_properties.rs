@@ -12,6 +12,7 @@ fn fixture(overlap: bool, count: usize) -> (Project, Uuid, Vec<Uuid>) {
         CanvasTemplate::Website,
     )
     .unwrap();
+    project.schema_version = 14;
     let page_id = project.home_page_id;
     let (width, height, spacing) = if overlap {
         (320., 180., 8.)

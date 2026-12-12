@@ -166,7 +166,9 @@ impl AppView {
     }
 
     pub(super) fn down(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        self.down_at(e, None, window, cx);
+        if !self.cef_mouse_down(e, window, cx) {
+            self.down_at(e, None, window, cx);
+        }
     }
 
     pub(super) fn down_at(
@@ -197,7 +199,6 @@ impl AppView {
         }
         self.context_menu = None;
         self.paste_choice = None;
-        self.cache.remove("ai-float-focused");
         self.cache.remove("inline-bar-focused");
         let closed_popover = self
             .cache
@@ -482,14 +483,6 @@ impl AppView {
                     x_targets.push(guide.position);
                 }
             }
-            #[cfg(target_os = "linux")]
-            for &(axis, pos) in self.canvas_guides.lines(self.session.project().id) {
-                if axis == 0 {
-                    x_targets.push(pos);
-                } else {
-                    y_targets.push(pos);
-                }
-            }
         }
         (x_targets, y_targets)
     }
@@ -580,7 +573,7 @@ impl AppView {
             for size in &page.sizes {
                 let area = overlap_area(rect, size.rect());
                 if area > 0. && best.as_ref().is_none_or(|(best_area, ..)| area > *best_area) {
-                    best = Some((area, page.id, size.clone()));
+                    best = Some((area, page.id, super::boundary_layout::geometry(size)));
                 }
             }
         }
@@ -699,23 +692,15 @@ impl AppView {
             if target.is_none() && hit.parent.is_none() {
                 continue;
             }
-            let page_changed = target.as_ref().is_some_and(|(page, _)| *page != hit.page);
-            let page_id = target.as_ref().map_or(hit.page, |(page, _)| *page);
-            let size_id = if page_changed {
-                None
-            } else {
-                Some(target.as_ref().map_or(hit.size, |(_, size)| size.id))
-            };
-            let page = self.session.project().page(page_id).ok();
-            let boundary = if page_changed {
-                page.and_then(|page| page.sizes.first())
-            } else {
-                size_id.and_then(|size_id| page.and_then(|page| page.size(size_id)))
-            };
-            let Some(boundary) = boundary else {
+            let (page_id, size_id) = target
+                .as_ref()
+                .map_or((hit.page, hit.size), |(page, size)| (*page, size.id));
+            let layout_changed = (page_id, size_id) != (hit.page, hit.size);
+            let Some(boundary) = self.session.project().page(page_id).ok().and_then(|page| page.size(size_id))
+            else {
                 continue;
             };
-            let rect = if page_changed {
+            let rect = if layout_changed {
                 Rect {
                     x: hit.rect.x + dx - boundary.x,
                     y: hit.rect.y + dy - boundary.y,
@@ -740,17 +725,11 @@ impl AppView {
             moves.push(desegnos_core::ElementMove {
                 id: hit.element.id,
                 to_page_id: page_id,
-                to_parent_id: if page_changed { None } else { hit.parent },
-                index: if page_changed {
-                    page.map_or(0, |page| page.elements.len())
-                } else {
-                    hit.index
-                },
+                to_parent_id: if layout_changed { None } else { hit.parent },
+                index: if layout_changed { boundary.elements.len() } else { hit.index },
                 rect,
-                size_id,
-                all_sizes: !page_changed
-                    && self.edit_all_sizes
-                    && target.as_ref().is_none_or(|(_, size)| size.id == hit.size),
+                size_id: Some(size_id),
+                all_sizes: !layout_changed && self.edit_all_sizes,
             });
         }
         moves
@@ -988,12 +967,7 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        #[cfg(target_os = "linux")]
-        if self.canvas_guides.active()
-            && self.guide_input(&PlatformInput::MouseMove(e.clone()), window, cx)
-        {
-            return;
-        }
+        self.cef_mouse_move(e, window, cx);
         if self.move_artwork_drag(e.position, e.modifiers.shift, cx) {
             return;
         }
@@ -1012,7 +986,7 @@ impl AppView {
             cx.notify();
             return;
         }
-        if let Some(drag) = self.cache.get("ai-card-drag").cloned()
+        if let Some(drag) = self.cache.get("request-card-drag").cloned()
             && let (
                 Some(key),
                 Some(sx),
@@ -1085,10 +1059,9 @@ impl AppView {
             && !matches!(drag.item, Some(DragItem::Draw(_)))
             && drag.dx.abs() + drag.dy.abs() > 2.
         {
-            #[cfg(target_os = "linux")]
-            if self.display_project.is_none()
-                && self.canvas_web.can_preview(self.drag.as_ref().unwrap())
-            {
+            let drag = self.drag.as_ref().unwrap();
+            let live_preview = self.cef_canvas.can_preview(drag);
+            if self.display_project.is_none() && live_preview {
                 cx.notify();
                 return;
             }
@@ -1196,8 +1169,10 @@ impl AppView {
         };
         if !alt {
             let mut backdrop = project.clone();
-            if let Some(p) = backdrop.pages.iter_mut().find(|p| p.id == page_id) {
-                for elem in &mut p.elements {
+            if let Some(layout) = backdrop.pages.iter_mut().find(|p| p.id == page_id)
+                .and_then(|p| p.size_mut(size_id))
+            {
+                for elem in &mut layout.elements {
                     if selected_ids.contains(&elem.id) {
                         elem.visible = false;
                     }
@@ -1308,12 +1283,18 @@ impl AppView {
     }
 
     pub(super) fn up(&mut self, e: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
-        #[cfg(target_os = "linux")]
-        if self.canvas_guides.active()
-            && self.guide_input(&PlatformInput::MouseUp(e.clone()), window, cx)
-        {
+        if self.floating.dragging() || self.cef_mouse_up(e, window, cx) {
             return;
         }
+        self.finish_canvas_mouse_up(e, window, cx);
+    }
+
+    pub(super) fn finish_canvas_mouse_up(
+        &mut self,
+        e: &MouseUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if e.button == MouseButton::Left && self.finish_artwork_drag(e.position, e.modifiers.shift, cx) {
             return;
         }
@@ -1327,7 +1308,7 @@ impl AppView {
             cx.notify();
             return;
         }
-        if let Some(drag) = self.cache.remove("ai-card-drag") {
+        if let Some(drag) = self.cache.remove("request-card-drag") {
             self.finish_request_draft_drag(&drag, cx);
             cx.notify();
             return;
@@ -2228,7 +2209,7 @@ impl AppView {
         {
             return div().into_any_element();
         }
-        let Some(bounds) = self.selection_bounds() else {
+        let Some(bounds) = self.transformed_selection_bounds().or_else(|| self.selection_bounds()) else {
             return div().into_any_element();
         };
         let [x, y, zoom] = self.camera;
@@ -2264,34 +2245,6 @@ impl AppView {
             screen.y + screen.height + if transforming { 12. } else { 8. }
         } else {
             above
-        };
-        // A native child is above the GPUI scene. Keep the selection toolbar out of its
-        // rectangle when it would otherwise be clipped through the middle of its controls.
-        #[cfg(target_os = "linux")]
-        let top = if let Some([pane_x, pane_y, pane_width, pane_height]) =
-            self.canvas_web.visible_bounds()
-        {
-            let y = f64::from(pane_y) - TOP;
-            let bottom = y + f64::from(pane_height);
-            let left_edge = f64::from(pane_x) - LEFT;
-            let right_edge = left_edge + f64::from(pane_width);
-            if top + SELECTION_BAR_HEIGHT > y
-                && top < bottom
-                && left < right_edge
-                && left + width > left_edge
-            {
-                if y >= SELECTION_BAR_HEIGHT + BOUNDARY_LABEL_HEIGHT + 8. {
-                    y - BOUNDARY_LABEL_HEIGHT - 8. - SELECTION_BAR_HEIGHT
-                } else if bottom + 8. + SELECTION_BAR_HEIGHT <= self.canvas_view(window).1 {
-                    bottom + 8.
-                } else {
-                    return div().into_any_element();
-                }
-            } else {
-                top
-            }
-        } else {
-            top
         };
         let text: Hsla = crate::theme::tokens(cx).text.into();
         let fill = self.selection_fill();
@@ -2744,7 +2697,7 @@ impl AppView {
         let Ok(page) = self.session.project().page(page_id) else {
             return false;
         };
-        let Some(base) = page.sizes.first().cloned() else {
+        let Some(base) = page.sizes.first().map(super::boundary_layout::geometry) else {
             return false;
         };
         let right = page
@@ -3022,7 +2975,17 @@ impl AppView {
             .gap(px(1.))
             .p(px(4.));
         let mut menu = popup_surface(frame, crate::theme::RADIUS_LG, cx)
+            .on_mouse_down_out(cx.listener(|s, _, window, cx| {
+                // Dismiss during capture so another control can still receive the click.
+                if s.context_menu.take().is_some() {
+                    if s.context_handles.iter().any(|handle| handle.is_focused(window)) {
+                        window.focus(&s.focus);
+                    }
+                    cx.notify();
+                }
+            }))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .on_key_down(cx.listener(Self::context_key));
         for (index, (action, enabled)) in items.into_iter().enumerate() {
@@ -3074,6 +3037,6 @@ impl AppView {
             }
             menu = menu.child(row);
         }
-        Some(self.occlude_canvas(menu).into_any_element())
+        Some(menu.into_any_element())
     }
 }

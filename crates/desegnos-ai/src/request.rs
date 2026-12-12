@@ -391,17 +391,19 @@ mod web_search_tests {
             RequestPart::Text("\"α".into()),
             RequestPart::Image { uri: Cow::Borrowed("data:image/png;base64,YQ=="), detail: "low" },
         ];
-        let expected = json!([{"role":"user","content":[
-            {"type":"input_file","filename":"requirements.md","file_data":"data:text/markdown;base64,YQo="},
-            {"type":"input_text","text":"\"α"},
-            {"type":"input_image","image_url":"data:image/png;base64,YQ==","detail":"low"}
-        ]}]);
+        // The typed writer has deliberate field order, unlike a serde_json::Value object.
+        let expected = concat!(
+            r#"[{"role":"user","content":["#,
+            r#"{"type":"input_file","filename":"requirements.md","file_data":"data:text/markdown;base64,YQo="},"#,
+            r#"{"type":"input_text","text":"\"α"},"#,
+            r#"{"type":"input_image","image_url":"data:image/png;base64,YQ==","detail":"low"}]}]"#,
+        );
         let content = [ResponsesInput { role: "user", content: ResponsesParts(&parts) }];
-        assert_eq!(serde_json::to_vec(&content).unwrap(), serde_json::to_vec(&expected).unwrap());
+        assert_eq!(serde_json::to_vec(&content).unwrap(), expected.as_bytes());
     }
 
     #[test]
-    fn counted_generation_keeps_wire_order_and_preview_cost() {
+    fn counted_generation_keeps_wire_contents_and_preview_cost() {
         let mut frozen = snapshot(Some(desegnos_core::CURRENT_REQUIREMENTS_FORMAT));
         frozen.images.push(desegnos_core::RequestImage {
             attachment_id: "fixture".into(),
@@ -413,6 +415,15 @@ mod web_search_tests {
         let schema = desegnos_core::result_schema();
         let settings = ProviderSettings::default();
         let (counted, reserve) = without_previews(&frozen);
+        let assert_wire = |actual: &[u8], expected: &[u8]| {
+            // The typed input writer and the reference Value can order object keys differently.
+            // Compare all fields and ordered arrays, and also enforce the exact UTF-8 byte count.
+            assert_eq!(actual.len(), expected.len());
+            assert_eq!(
+                serde_json::from_slice::<Value>(actual).unwrap(),
+                serde_json::from_slice::<Value>(expected).unwrap(),
+            );
+        };
         for auth in [AuthenticationMethod::ApiKey, AuthenticationMethod::Chatgpt] {
             let expected = |requirements| {
                 let mut wire = request_content(requirements, GenerationMode::Fuzzy, &schema)
@@ -423,7 +434,7 @@ mod web_search_tests {
             };
             let (wire, estimate) =
                 generation_body(auth, &frozen, GenerationMode::Fuzzy, &schema, &settings).unwrap();
-            assert_eq!(wire, expected(&frozen));
+            assert_wire(&wire, &expected(&frozen));
             let expected_counted = expected(&counted);
             assert_eq!(
                 estimate,
@@ -432,7 +443,7 @@ mod web_search_tests {
             );
             let (without, _) =
                 generation_body(auth, &counted, GenerationMode::Fuzzy, &schema, &settings).unwrap();
-            assert_eq!(without, expected_counted);
+            assert_wire(&without, &expected_counted);
         }
     }
 

@@ -58,20 +58,27 @@ fn swap_sources(project: &Project, mut needed: BTreeSet<Uuid>) -> BTreeMap<Uuid,
         if needed.is_empty() {
             break;
         }
-        let Some(size) = page.sizes.first() else {
-            continue;
-        };
-        if !may_supply_swap_source(project, &page.elements, &needed) {
-            continue;
-        }
-        let elements = desegnos_core::resolve_for_size(project, page, size.id);
-        needed.retain(|id| match find(&elements, *id) {
-            Some(source) => {
-                sources.insert(*id, source.clone());
-                false
+        for size in &page.sizes {
+            if needed.is_empty() {
+                break;
             }
-            None => true,
-        });
+            let roots = if project.schema_version > desegnos_core::LEGACY_LAYOUT_SCHEMA_VERSION {
+                &size.elements
+            } else {
+                &page.elements
+            };
+            if !may_supply_swap_source(project, roots, &needed) {
+                continue;
+            }
+            let elements = desegnos_core::resolve_for_size(project, page, size.id);
+            needed.retain(|id| match find(&elements, *id) {
+                Some(source) => {
+                    sources.insert(*id, source.clone());
+                    false
+                }
+                None => true,
+            });
+        }
     }
     sources
 }
@@ -587,6 +594,7 @@ mod tests {
             layer(direct.id.as_u128(), "late duplicate"),
         ]
         .into();
+        project.schema_version = desegnos_core::LEGACY_LAYOUT_SCHEMA_VERSION;
         project.pages = vec![skipped_page, source_page, duplicate_page];
         assert!(!may_supply_swap_source(
             &project,

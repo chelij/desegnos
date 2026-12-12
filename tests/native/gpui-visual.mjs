@@ -106,7 +106,6 @@ const SIZES_PLUS = {x: 1338, y: 375};
 const ADD_PHONE = {x: 1150, y: 402};
 const GRID_BUTTON = {x: 1242, y: 888};
 const HISTORY_BUTTON = {x: 966, y: 22};
-const DOCK_CLOSE = {x: 1361, y: 60};
 const LAYERS = {boundary: {x: 1200, y: 739}, top: {x: 1200, y: 768}};
 const SAVE = {name: {x: WINDOW.width / 2, y: WINDOW.height / 2 - 36}, submit: {x: WINDOW.width / 2 + 76, y: WINDOW.height / 2 + 86}};
 const RECENT_ROW = {x: 300, y: 392};
@@ -545,12 +544,12 @@ try {
   });
 
   await step('23-Surface-sweep-Export.png', async () => {
-    await click(DOCK_CLOSE.x, DOCK_CLOSE.y);
+    await key('Escape');
     await delay(600);
     await type('e', ['Control']);
     await delay(1100);
   }, async () => {
-    await click(DOCK_CLOSE.x, DOCK_CLOSE.y);
+    await key('Escape');
     await delay(500);
   });
 
@@ -560,12 +559,12 @@ try {
   });
 
   await step('25-Surface-sweep-History.png', async () => {
-    await click(DOCK_CLOSE.x, DOCK_CLOSE.y);
+    await key('Escape');
     await delay(600);
     await click(HISTORY_BUTTON.x, HISTORY_BUTTON.y);
     await delay(1100);
   }, async () => {
-    await click(DOCK_CLOSE.x, DOCK_CLOSE.y);
+    await key('Escape');
     await delay(500);
   });
 
