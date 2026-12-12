@@ -250,14 +250,8 @@ fn estimated_snapshot_bytes(project: &Project) -> usize {
     let boundaries = project
         .pages
         .iter()
-        .map(|page| {
-            content(&page.elements, &page.code)
-                + page
-                    .sizes
-                    .iter()
-                    .map(|size| content(&size.elements, &size.code))
-                    .sum::<usize>()
-        })
+        .flat_map(|page| &page.sizes)
+        .map(|size| content(&size.elements, &size.code))
         .sum::<usize>();
     let pictures = project
         .pictures

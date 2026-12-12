@@ -620,88 +620,6 @@ impl ElementMeta {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ElementOverride {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub text: Option<String>,
-    #[serde(default)]
-    pub automatic: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rect: Option<Rect>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub style: Option<ElementStyle>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub layout: Option<ElementLayout>,
-    #[serde(default)]
-    pub hidden: bool,
-    #[serde(default)]
-    pub dismissed: bool,
-}
-
-impl ElementOverride {
-    pub fn is_empty(&self) -> bool {
-        self.rect.is_none()
-            && self.text.is_none()
-            && self.style.is_none()
-            && self.layout.is_none()
-            && !self.hidden
-            && !self.dismissed
-    }
-
-    pub(crate) fn validate(&self, element: &Element) -> Result<()> {
-        if let Some(text) = &self.text {
-            ensure(
-                text.chars().count() <= MAX_PROMPT_CHARS && !text.contains('\0'),
-                "Element text is limited to 16,384 characters.",
-            )?;
-        }
-        if let Some(rect) = &self.rect {
-            validate_element_rect(rect)?;
-        }
-        if let Some(style) = &self.style {
-            style.validate()?;
-        }
-        if let Some(layout) = &self.layout {
-            ensure(
-                element.kind.holds_children(),
-                "Only a box lays out its children.",
-            )?;
-            layout.validate()?;
-        }
-        ensure(
-            !self.dismissed || self.hidden,
-            "A dismissed element stays hidden in that size.",
-        )
-    }
-
-    pub(crate) fn clear(
-        &mut self,
-        rect: bool,
-        style: bool,
-        layout: bool,
-        visible: bool,
-        text: bool,
-    ) {
-        if text {
-            self.text = None;
-        }
-        if rect {
-            self.rect = None;
-        }
-        if style {
-            self.style = None;
-        }
-        if layout {
-            self.layout = None;
-        }
-        if visible {
-            self.hidden = false;
-            self.dismissed = false;
-        }
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Element {
@@ -721,8 +639,6 @@ pub struct Element {
     pub image: Option<Uuid>,
     pub url: Option<String>,
     pub layout: ElementLayout,
-    #[serde(default)]
-    pub overrides: BTreeMap<Uuid, ElementOverride>,
     pub children: Vec<Element>,
     pub meta: ElementMeta,
 }
@@ -751,12 +667,6 @@ impl Element {
         )?;
         if let Some(name) = &self.name {
             validate_text(name, "Layer name", MAX_ELEMENT_NAME_CHARS, false)?;
-        }
-        for over in self.overrides.values() {
-            over.validate(self)?;
-            if let Some(style) = &over.style {
-                project.styles.validate_references(&style.references)?;
-            }
         }
         if self.link.is_some() {
             ensure(
@@ -1001,23 +911,21 @@ pub(crate) fn validate_colour(value: &str, label: &str) -> Result<()> {
 pub(crate) fn validate_elements(
     elements: &[Element],
     project: &Project,
-    sizes: &BTreeSet<Uuid>,
     ids: &mut BTreeSet<Uuid>,
     count: &mut usize,
 ) -> Result<()> {
-    validate_elements_with_limit(elements, project, sizes, ids, count, MAX_ELEMENTS)
+    validate_elements_with_limit(elements, project, ids, count, MAX_ELEMENTS)
 }
 
 pub(crate) fn validate_elements_with_limit(
     elements: &[Element],
     project: &Project,
-    sizes: &BTreeSet<Uuid>,
     ids: &mut BTreeSet<Uuid>,
     count: &mut usize,
     limit: usize,
 ) -> Result<()> {
     for element in elements {
-        validate_element(element, project, sizes, ids, count, 1, limit)?;
+        validate_element(element, project, ids, count, 1, limit)?;
     }
     Ok(())
 }
@@ -1025,7 +933,6 @@ pub(crate) fn validate_elements_with_limit(
 fn validate_element(
     element: &Element,
     project: &Project,
-    sizes: &BTreeSet<Uuid>,
     ids: &mut BTreeSet<Uuid>,
     count: &mut usize,
     depth: usize,
@@ -1047,13 +954,9 @@ fn validate_element(
         ids.insert(element.id),
         "Element identifiers must be unique.",
     )?;
-    ensure(
-        element.overrides.keys().all(|size| sizes.contains(size)),
-        "A size override names a size this boundary does not have.",
-    )?;
     element.validate(project)?;
     for child in &element.children {
-        validate_element(child, project, sizes, ids, count, depth + 1, limit)?;
+        validate_element(child, project, ids, count, depth + 1, limit)?;
     }
     Ok(())
 }
@@ -1122,14 +1025,9 @@ impl LinkedDefinition {
         )?;
         let mut ids = BTreeSet::new();
         let mut count = 0;
-        ensure(
-            self.master.overrides.is_empty(),
-            "Per-size overrides live on a copy, not on a linked element.",
-        )?;
         validate_elements(
             std::slice::from_ref(&self.master),
             project,
-            &BTreeSet::new(),
             &mut ids,
             &mut count,
         )
@@ -1207,32 +1105,19 @@ pub fn resolve_elements(project: &Project, elements: &[Element]) -> Vec<Element>
         .collect()
 }
 
-pub fn resolve_for_size(project: &Project, page: &Page, size_id: Uuid) -> Vec<Element> {
-    if project.schema_version == crate::layout_migration::LEGACY_LAYOUT_SCHEMA_VERSION {
-        return resolve_v14_for_size(project, page, size_id);
-    }
+pub fn resolve_layout_elements(project: &Project, page: &Page, size_id: Uuid) -> Vec<Element> {
     let mut elements = page.size(size_id).map_or_else(Vec::new, |size| size.elements.to_vec());
-    project_size(project, &mut elements, None);
+    project_layout(project, &mut elements);
     elements
 }
 
-/// Schema-v14 shared-tree resolver, retained as the migration and visual parity oracle.
-pub fn resolve_v14_for_size(project: &Project, page: &Page, size_id: Uuid) -> Vec<Element> {
-    let mut elements = page.elements.to_vec();
-    project_size(project, &mut elements, Some(size_id));
-    elements
-}
-
-fn project_size(project: &Project, elements: &mut [Element], legacy_override: Option<Uuid>) {
+fn project_layout(project: &Project, elements: &mut [Element]) {
     for element in elements {
         if let Some(definition) = element.link.and_then(|id| project.linked.get(&id)) {
             *element = resolved_instance(element, definition);
         }
-        if let Some(size_id) = legacy_override {
-            apply_size_override(element, size_id);
-        }
         project.styles.resolve(&mut element.style);
-        project_size(project, &mut element.children, legacy_override);
+        project_layout(project, &mut element.children);
     }
 }
 
@@ -1240,33 +1125,6 @@ pub fn resolve_shared_styles(project: &Project, elements: &mut [Element]) {
     for element in elements {
         project.styles.resolve(&mut element.style);
         resolve_shared_styles(project, &mut element.children);
-    }
-}
-
-pub(crate) fn apply_size_overrides(elements: &mut [Element], size_id: Uuid) {
-    for element in elements {
-        apply_size_override(element, size_id);
-        apply_size_overrides(&mut element.children, size_id);
-    }
-}
-
-fn apply_size_override(element: &mut Element, size_id: Uuid) {
-    if let Some(over) = element.overrides.get(&size_id) {
-        if let Some(text) = &over.text {
-            element.text = text.clone();
-        }
-        if let Some(rect) = &over.rect {
-            element.rect = *rect;
-        }
-        if let Some(style) = &over.style {
-            element.style = style.clone();
-        }
-        if let Some(layout) = &over.layout {
-            element.layout = layout.clone();
-        }
-        if over.hidden {
-            element.visible = false;
-        }
     }
 }
 
@@ -1278,7 +1136,6 @@ pub(crate) fn resolved_instance(instance: &Element, definition: &LinkedDefinitio
     concrete.visible = instance.visible;
     concrete.locked = instance.locked;
     concrete.meta = instance.meta.clone();
-    concrete.overrides = instance.overrides.clone();
     concrete.link = None;
     concrete.name = instance.name.clone();
     let mut path = Vec::new();
@@ -1322,12 +1179,8 @@ pub struct LinkLocation {
 }
 
 pub fn link_location(project: &Project, id: Uuid) -> Option<LinkLocation> {
-    let legacy = project.schema_version == crate::layout_migration::LEGACY_LAYOUT_SCHEMA_VERSION;
     for page in &project.pages {
-        let roots = std::iter::once(&page.elements)
-            .filter(|_| legacy)
-            .chain(page.sizes.iter().filter(|_| !legacy).map(|size| &size.elements));
-        for elements in roots {
+        for elements in page.sizes.iter().map(|size| &size.elements) {
             if let Some(element) = find_element(elements, id) {
                 let definition = element.link?;
                 return Some(LinkLocation {
@@ -1402,7 +1255,6 @@ pub(crate) fn definition_master(content: &Element) -> Element {
     master.link = None;
     master.rect.x = 0.0;
     master.rect.y = 0.0;
-    master.overrides.clear();
     master.meta = ElementMeta::default();
     master
 }
@@ -1466,101 +1318,7 @@ pub struct LinkedPasteInstance {
 
 #[cfg(test)]
 mod projection_tests {
-    use super::{Element, ElementKind, ElementOverride, LinkedDefinition, Project, Rect, Uuid};
-    use crate::{Appearance, CanvasTemplate, ColourStyle, empty_element};
-
-    fn baseline(project: &Project, size: Uuid) -> Vec<Element> {
-        let mut elements = super::resolve_elements(project, &project.pages[0].elements);
-        super::apply_size_overrides(&mut elements, size);
-        legacy_styles(project, &mut elements);
-        elements
-    }
-
-    fn legacy_styles(project: &Project, elements: &mut [Element]) {
-        for element in elements {
-            let style = &mut element.style;
-            let colour = |id| project.styles.colours.iter().find(|c| Some(c.id) == id).map(|c| c.value.clone());
-            if let Some(value) = colour(style.references.fill) {
-                style.fill = Some(value);
-            }
-            if let Some(value) = colour(style.references.stroke) {
-                style.stroke.color = Some(value);
-            }
-            if let Some(value) = colour(style.references.text_colour) {
-                style.text_style.color = value;
-            }
-            if let Some(text) = project.styles.text.iter().find(|t| Some(t.id) == style.references.text) {
-                style.text_style.font_family = text.font_family.clone();
-                style.text_style.size = text.size;
-                style.text_style.weight = text.weight;
-                style.text_style.line_height = text.line_height;
-                style.text_style.letter_spacing = text.letter_spacing;
-                style.text_style.italic = text.italic;
-            }
-            legacy_styles(project, &mut element.children);
-        }
-    }
-
-    fn fixture(count: usize, diverse: bool) -> Project {
-        let mut p = Project::untitled("Fused projection".into(), Appearance::Light, CanvasTemplate::Website).unwrap();
-        let mut fourth = p.pages[0].sizes[0].clone();
-        fourth.id = Uuid::from_u128(99);
-        p.pages[0].sizes.push(fourth);
-        let sizes = p.pages[0].sizes.iter().map(|s| s.id).collect::<Vec<_>>();
-        let color = Uuid::from_u128(505);
-        for i in 0..55 {
-            p.styles.colours.push(ColourStyle {id: Uuid::from_u128(730+i),name: format!("Other {i}"),value: "#112233".into()});
-        }
-        p.styles.colours.push(ColourStyle {id: color, name: "Fused palette".into(), value: "#312bb4".into()});
-        let font = Uuid::from_u128(506);
-        for i in 0..11 {
-            p.styles.text.push(crate::TextStyle{id: Uuid::from_u128(880+i),name:format!("Font {i}"),font_family:"Sans Serif".into(),size:26.,weight:400,line_height:1.2,letter_spacing:0.,italic:false});
-        }
-        p.styles.text.push(crate::TextStyle{id:font,name:"Fixture Font".into(),font_family:"Serif".into(),size:33.,weight:600,line_height:1.42,letter_spacing:0.4,italic:true});
-        let id = Uuid::from_u128(2);
-        let el = |i: usize| {
-            let mut e = empty_element(ElementKind::Box, Rect {x:(i%80) as f64*10.,y:((i/80)%50) as f64*12.,width:60.,height:40.});
-            e.id = Uuid::from_u128(10_000 + i as u128);
-            if diverse {
-                if i % 5 == 0 { e.style.references.fill = Some(color); }
-                if i % 13 == 0 { e.style.references.text = Some(font); }
-                if i%3==0 {
-                    let mut style=e.style.clone();
-                    style.fill=Some("#fa1244".into());
-                    if i%2==0 { style.references.fill=None; }
-                    e.overrides.insert(sizes[i%4], ElementOverride {
-                        text: Some(format!("override {i}")),
-                        rect: Some(Rect {x:55.,..e.rect}),
-                        style: Some(style),
-                        hidden: i%4==0,
-                        automatic:i%2==0,
-                        ..Default::default()
-                    });
-                }
-            }
-            e
-        };
-        let mut linked=el(4000);
-        linked.rect.x=0.;
-        linked.rect.y=0.;
-        linked.children.push(el(4001));
-        linked.children[0].children.push(el(4002));
-        p.linked.insert(id, LinkedDefinition{id,name:"Fixture link".into(),master:linked});
-        p.pages[0].elements=(0..count).map(|i| {
-            let mut root=el(i);
-            if diverse && i%11==0 {root.link=Some(id);}
-            else if diverse && i%7==0 {
-                let mut child=el(i+10_000);
-                let mut nested=el(i+20_000);
-                nested.link=Some(id);
-                child.children.push(nested);
-                root.children.push(child);
-            }
-            root
-        }).collect();
-        p
-    }
-
+    use super::Uuid;
     #[test]
     fn nested_ids_preserve_existing_uuid_bytes() {
         for root in [Uuid::nil(), Uuid::from_u128(0x12345678_aabb_4987_8abc_def012345678), Uuid::from_u128(u128::MAX)] {
@@ -1577,19 +1335,4 @@ mod projection_tests {
         }
     }
 
-    #[test]
-    fn merged_size_projection_keeps_override_style_order_and_linked_ids() {
-        for diverse in [false,true] {
-            let project=fixture(80,diverse);
-            let original=project.pages[0].elements.to_vec();
-            let page=&project.pages[0];
-            for size in &page.sizes {
-                let expected=baseline(&project,size.id);
-                let actual=super::resolve_v14_for_size(&project,page,size.id);
-                assert_eq!(actual,expected);
-                assert_eq!(serde_json::to_vec(&actual).unwrap(),serde_json::to_vec(&expected).unwrap());
-            }
-            assert_eq!(project.pages[0].elements.as_slice(),original.as_slice());
-        }
-    }
 }

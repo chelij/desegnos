@@ -115,23 +115,9 @@ impl AppView {
         cx.notify();
     }
 
-    fn element_request_target(
-        &self,
-        id: Uuid,
-        draft: &ElementRequestDraft,
-    ) -> Option<RequestTarget> {
-        let project = self.session.project();
-        let (page, owner, _) = project.element_with_size(id)?;
-        let size = if project.independent_layouts() {
-            owner.id
-        } else {
-            page.size(draft.size).map_or_else(|| owner.id, |size| size.id)
-        };
-        Some(RequestTarget::Element {
-            page: page.id,
-            size: Some(size),
-            id,
-        })
+    fn element_request_target(&self, id: Uuid) -> Option<RequestTarget> {
+        let (page, layout, _) = self.session.project().element_with_size(id)?;
+        Some(RequestTarget::Element { page: page.id, size: Some(layout.id), id })
     }
 
     pub(super) fn receive_element_request_drafts(&mut self, args: &Value, value: Value) {
@@ -242,7 +228,7 @@ impl AppView {
                     return None;
                 }
                 let RequestTarget::Element { page, size, .. } =
-                    self.element_request_target(id, draft)?
+                    self.element_request_target(id)?
                 else {
                     return None;
                 };
@@ -379,7 +365,7 @@ impl AppView {
                 if !open && saved.text.trim().is_empty() {
                     return None;
                 }
-                let target = self.element_request_target(id, saved)?;
+                let target = self.element_request_target(id)?;
                 self.request_target_rect(&target)?;
                 let active = open
                     || self.selected.is_some_and(|(_, selected, _)| selected == id)

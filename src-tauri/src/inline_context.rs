@@ -60,7 +60,7 @@ pub(super) fn initial_code_context(
 ) -> Option<String> {
     let page = project.page(page_id).ok()?;
     let size = size_id.unwrap_or_else(|| page.base_size_id());
-    let source = super::code_for_layout(project, page, size).map_or_else(
+    let source = super::code_for_layout(page, size).map_or_else(
         || generate_layout_code(project, page_id, size).map(Cow::Owned).ok(),
         |code| Some(Cow::Borrowed(code)),
     )?;

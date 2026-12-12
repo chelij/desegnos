@@ -1155,19 +1155,18 @@ impl AppView {
                         && let Ok(reply) = serde_json::from_str::<HitReply>(&message)
                         && reply.token == pane.nonce
                     {
-                        let waiting = pane
-                            .pick
-                            .as_ref()
-                            .is_some_and(|p| p.request == reply.request);
+                        let waiting = pane.pick.as_ref().filter(|pick| pick.request == reply.request);
                         if std::env::var_os("DESEGNOS_FRAME_TIMING").is_some() {
                             eprintln!(
-                                "desegnos-cef-pick-reply {} {} {}",
+                                "desegnos-cef-pick-reply {} {} {} {} {}",
                                 reply.request,
                                 reply.ids.len(),
-                                waiting
+                                waiting.is_some(),
+                                waiting.map_or(0, |pick| pick.sent.elapsed().as_millis()),
+                                waiting.is_some_and(|pick| pick.release.is_some()),
                             );
                         }
-                        if waiting {
+                        if waiting.is_some() {
                             hit = Some(reply.ids);
                         }
                     }

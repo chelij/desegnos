@@ -1106,41 +1106,6 @@ impl AppView {
         commit(self, &next, cx);
     }
 
-    pub(super) fn field_segmented(
-        &mut self,
-        key: &str,
-        value: Option<&str>,
-        choices: &[(&'static str, &'static str)],
-        choose: impl Fn(&mut AppView, &str, &mut Context<AppView>) + 'static,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let busy = self.properties_busy();
-        let choose = Rc::new(choose);
-        let mut row = crate::ui::segmented_track(cx).flex_none();
-        for (id, text) in choices {
-            let selected = value == Some(*id);
-            let picked = (*id).to_owned();
-            let choose = choose.clone();
-            let button = crate::ui::segmented_button(
-                SharedString::from(format!("{key}-{id}")),
-                *text,
-                selected,
-                20.,
-                cx,
-            )
-            .flex_none()
-            .flex_basis(gpui::auto())
-            .px(px(crate::theme::SPACE_3))
-            .text_size(px(crate::theme::TEXT_XS));
-            row = row.child(if busy {
-                button
-            } else {
-                button.on_click(cx.listener(move |s, _, _, cx| choose(s, &picked, cx)))
-            });
-        }
-        row.when(busy, |row| row.opacity(0.4).cursor_default())
-    }
-
     pub(super) fn field_check(
         &mut self,
         key: &str,

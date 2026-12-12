@@ -122,8 +122,6 @@ impl ElementUpdate {
             source: self.source,
             picture_data_uri: None,
             size_id: self.size_id,
-            all_sizes: false,
-            dismissed: None,
         }
     }
 }

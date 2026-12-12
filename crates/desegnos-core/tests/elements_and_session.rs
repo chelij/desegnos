@@ -1,7 +1,7 @@
 use desegnos_core::{
     Appearance, BoundaryKind, Command, Element, ElementKind, ElementMove, ElementPatch, OutputType,
     Page, PageSize, Project, Rect, Session, Viewport, empty_element, nested_element_id,
-    resolve_element, resolve_for_size,
+    resolve_element,
 };
 use serde_json::json;
 use uuid::Uuid;
@@ -16,7 +16,7 @@ fn rect(x: f64, y: f64, width: f64, height: f64) -> Rect {
 }
 
 fn project() -> Project {
-    let mut project = Project::new(
+    Project::new(
         "Test".into(),
         Viewport {
             width: 800,
@@ -24,9 +24,7 @@ fn project() -> Project {
         },
         Appearance::Light,
     )
-    .unwrap();
-    project.schema_version = 14;
-    project
+    .unwrap()
 }
 
 fn apply(project: &Project, command: Command) -> desegnos_core::Result<Project> {
@@ -75,7 +73,6 @@ fn step(session: &Session) -> usize {
     session.history().position
 }
 
-
 #[test]
 fn element_validation_rejects_bad_geometry_kind_content_and_duplicates() {
     let project = project();
@@ -113,7 +110,6 @@ fn element_validation_rejects_bad_geometry_kind_content_and_duplicates() {
     assert!(insert(&project, vec![missing_link]).is_err());
 }
 
-
 #[test]
 fn insert_update_move_reparent_and_remove_are_one_undo_step_each() {
     let mut session = Session::new(project()).unwrap();
@@ -138,9 +134,26 @@ fn insert_update_move_reparent_and_remove_are_one_undo_step_each() {
         )
         .unwrap();
     assert_eq!(step(&session), before + 1);
-    assert_eq!(session.project().page(page).unwrap().elements.len(), 2);
+    assert_eq!(
+        session
+            .project()
+            .page(page)
+            .unwrap()
+            .base_size()
+            .elements
+            .len(),
+        2
+    );
     session.undo().unwrap();
-    assert!(session.project().page(page).unwrap().elements.is_empty());
+    assert!(
+        session
+            .project()
+            .page(page)
+            .unwrap()
+            .base_size()
+            .elements
+            .is_empty()
+    );
     session.redo().unwrap();
 
     let before = step(&session);
@@ -178,7 +191,6 @@ fn insert_update_move_reparent_and_remove_are_one_undo_step_each() {
                     index: 0,
                     rect: rect(12.0, 18.0, 120.0, 24.0),
                     size_id: None,
-                    all_sizes: false,
                 }],
             },
         )
@@ -244,6 +256,7 @@ fn group_and_ungroup_are_one_undo_step_each() {
         .project()
         .page(page)
         .unwrap()
+        .base_size()
         .elements
         .iter()
         .map(|element| element.id)
@@ -260,7 +273,7 @@ fn group_and_ungroup_are_one_undo_step_each() {
         )
         .unwrap();
     assert_eq!(step(&session), before + 1);
-    let roots = &session.project().page(page).unwrap().elements;
+    let roots = &session.project().page(page).unwrap().base_size().elements;
     assert_eq!(roots.len(), 1);
     assert_eq!(roots[0].kind, ElementKind::Group);
     assert_eq!(roots[0].rect, rect(10.0, 10.0, 200.0, 100.0));
@@ -270,7 +283,16 @@ fn group_and_ungroup_are_one_undo_step_each() {
     let group_id = roots[0].id;
 
     session.undo().unwrap();
-    assert_eq!(session.project().page(page).unwrap().elements.len(), 2);
+    assert_eq!(
+        session
+            .project()
+            .page(page)
+            .unwrap()
+            .base_size()
+            .elements
+            .len(),
+        2
+    );
     session.redo().unwrap();
 
     let before = step(&session);
@@ -284,18 +306,26 @@ fn group_and_ungroup_are_one_undo_step_each() {
         )
         .unwrap();
     assert_eq!(step(&session), before + 1);
-    let roots = &session.project().page(page).unwrap().elements;
+    let roots = &session.project().page(page).unwrap().base_size().elements;
     assert_eq!(roots.len(), 2);
     assert_eq!(roots[0].rect, rect(10.0, 10.0, 100.0, 80.0));
     assert_eq!(roots[1].rect, rect(150.0, 50.0, 60.0, 60.0));
     session.undo().unwrap();
-    assert_eq!(session.project().page(page).unwrap().elements.len(), 1);
     assert_eq!(
-        session.project().page(page).unwrap().elements[0].kind,
+        session
+            .project()
+            .page(page)
+            .unwrap()
+            .base_size()
+            .elements
+            .len(),
+        1
+    );
+    assert_eq!(
+        session.project().page(page).unwrap().base_size().elements[0].kind,
         ElementKind::Group
     );
 }
-
 
 fn linked_boxes(project: &Project) -> (Project, Uuid, Uuid) {
     let left = Uuid::new_v4();
@@ -452,10 +482,12 @@ fn linking_creates_a_named_definition_when_unnamed() {
     let left = Uuid::new_v4();
     let right = Uuid::new_v4();
     let mut start = project();
-    start.pages[0]
-        .elements
-        .push(element(left, ElementKind::Box, rect(0.0, 0.0, 50.0, 50.0)));
-    start.pages[0].elements.push(element(
+    start.pages[0].sizes[0].elements.push(element(
+        left,
+        ElementKind::Box,
+        rect(0.0, 0.0, 50.0, 50.0),
+    ));
+    start.pages[0].sizes[0].elements.push(element(
         right,
         ElementKind::Box,
         rect(60.0, 0.0, 50.0, 50.0),
@@ -473,7 +505,6 @@ fn linking_creates_a_named_definition_when_unnamed() {
     assert_eq!(project.element(left).unwrap().1.name, None);
     assert_eq!(project.element(right).unwrap().1.name, None);
 }
-
 
 fn project_with_phone() -> (Project, Uuid, Uuid, Uuid) {
     let element_id = Uuid::new_v4();
@@ -515,8 +546,6 @@ fn add_page(project: &mut Project, path: &str, sizes: Vec<PageSize>) -> Uuid {
         sizes,
         background: "#ffffff".into(),
         appearance: None,
-        elements: vec![].into(),
-        code: None,
     });
     id
 }
@@ -536,395 +565,226 @@ fn page_size(id: Uuid, label: &str, width: u32, height: u32, x: f64) -> PageSize
 }
 
 #[test]
-fn size_override_edits_only_that_size_and_all_sizes_edits_clear_overrides() {
-    let (project, page, base, phone) = project_with_phone();
-    let element_id = project.page(page).unwrap().elements[0].id;
-
-    let mut sized = patch(element_id);
-    sized.rect = Some(rect(40.0, 60.0, 200.0, 30.0));
-    sized.text = Some("Edited in phone".into());
-    sized.size_id = Some(phone);
-    let project = apply(
-        &project,
-        Command::UpdateElements {
-            page_id: page,
-            patches: vec![sized],
-        },
-    )
-    .unwrap();
-    let page_ref = project.page(page).unwrap();
-    let phone_tree = resolve_for_size(&project, page_ref, phone);
-    let base_tree = resolve_for_size(&project, page_ref, base);
-    assert_eq!(phone_tree[0].rect, rect(40.0, 60.0, 200.0, 30.0));
-    assert_eq!(base_tree[0].rect, rect(10.0, 20.0, 120.0, 24.0));
-    assert_eq!(
-        project.page(page).unwrap().elements[0].overrides[&phone].rect,
-        Some(rect(40.0, 60.0, 200.0, 30.0))
-    );
-    assert_eq!(phone_tree[0].text, "Edited in phone");
-    assert_eq!(
-        base_tree[0].text, "Shared text",
-        "a phone edit preserves base text"
-    );
-
-    let mut base_patch = patch(element_id);
-    base_patch.rect = Some(rect(5.0, 6.0, 130.0, 26.0));
-    let project = apply(
-        &project,
-        Command::UpdateElements {
-            page_id: page,
-            patches: vec![base_patch],
-        },
-    )
-    .unwrap();
-    let page_ref = project.page(page).unwrap();
-    assert_eq!(resolve_for_size(&project, page_ref, base)[0].rect.x, 5.0);
-    assert_eq!(resolve_for_size(&project, page_ref, phone)[0].rect.x, 40.0);
-
-    let mut all = patch(element_id);
-    all.rect = Some(rect(70.0, 80.0, 140.0, 28.0));
-    all.text = Some("All sizes".into());
-    all.all_sizes = true;
-    let project = apply(
-        &project,
-        Command::UpdateElements {
-            page_id: page,
-            patches: vec![all],
-        },
-    )
-    .unwrap();
-    let page_ref = project.page(page).unwrap();
-    assert_eq!(
-        resolve_for_size(&project, page_ref, base)[0].rect,
-        rect(70.0, 80.0, 140.0, 28.0)
-    );
-    assert_eq!(
-        resolve_for_size(&project, page_ref, phone)[0].rect,
-        rect(70.0, 80.0, 140.0, 28.0)
-    );
-    assert!(
-        project.page(page).unwrap().elements[0].overrides[&phone]
-            .rect
-            .is_none(),
-        "the all-sizes edit removed the manually changed geometry"
-    );
-    assert_eq!(
-        resolve_for_size(&project, page_ref, base)[0].text,
-        "All sizes"
-    );
-    assert_eq!(
-        resolve_for_size(&project, page_ref, phone)[0].text,
-        "All sizes"
-    );
-    assert!(
-        page_ref.elements[0]
-            .overrides
-            .get(&phone)
-            .is_none_or(|over| over.text.is_none())
-    );
-}
-
-#[test]
-fn new_layers_are_shared_and_can_still_be_hidden_per_size() {
-    let (project, page, base, phone) = project_with_phone();
-    let added = Uuid::new_v4();
+fn layout_edit_changes_only_its_owner_and_rejects_foreign_layer_ids() {
+    let (project, page, desktop, phone) = project_with_phone();
+    let base = project.page(page).unwrap().size(desktop).unwrap();
+    let owner = base.elements[0].id;
+    let before = serde_json::to_vec(base).unwrap();
+    let id = Uuid::new_v4();
     let project = apply(
         &project,
         Command::InsertElements {
             page_id: page,
-            parent_id: None,
-            index: 1,
-            elements: vec![text(added, "Shared from phone")],
-            picture_data_uri: None,
             size_id: Some(phone),
-        },
-    )
-    .unwrap();
-    let page_ref = project.page(page).unwrap();
-    let base_element = resolve_for_size(&project, page_ref, base)
-        .into_iter()
-        .find(|element| element.id == added)
-        .unwrap();
-    let phone_element = resolve_for_size(&project, page_ref, phone)
-        .into_iter()
-        .find(|element| element.id == added)
-        .unwrap();
-    assert!(
-        base_element.visible,
-        "new elements are shared with the base size"
-    );
-    assert!(phone_element.visible);
-    assert!(
-        !project
-            .element(added)
-            .unwrap()
-            .1
-            .overrides
-            .contains_key(&base)
-    );
-
-    let mut dismiss = patch(added);
-    dismiss.visible = Some(false);
-    dismiss.dismissed = Some(true);
-    dismiss.size_id = Some(phone);
-    let dismissed = apply(
-        &project,
-        Command::UpdateElements {
-            page_id: page,
-            patches: vec![dismiss],
-        },
-    )
-    .unwrap();
-    let page_ref = dismissed.page(page).unwrap();
-    let phone_element = resolve_for_size(&dismissed, page_ref, phone)
-        .into_iter()
-        .find(|element| element.id == added)
-        .unwrap();
-    assert!(!phone_element.visible);
-    let over = &dismissed.element(added).unwrap().1.overrides[&phone];
-    assert!(over.hidden && over.dismissed);
-
-    let mut include = patch(added);
-    include.visible = Some(true);
-    include.size_id = Some(phone);
-    let included = apply(
-        &dismissed,
-        Command::UpdateElements {
-            page_id: page,
-            patches: vec![include],
-        },
-    )
-    .unwrap();
-    let page_ref = included.page(page).unwrap();
-    let phone_element = resolve_for_size(&included, page_ref, phone)
-        .into_iter()
-        .find(|element| element.id == added)
-        .unwrap();
-    assert!(phone_element.visible);
-    assert!(
-        !included.element(added).unwrap().1.overrides[&phone].hidden,
-        "including retains responsive geometry and clears visibility"
-    );
-
-    let mut phone_dismiss = patch(added);
-    phone_dismiss.visible = Some(false);
-    phone_dismiss.dismissed = Some(true);
-    phone_dismiss.size_id = Some(phone);
-    let phone_dismissed = apply(
-        &included,
-        Command::UpdateElements {
-            page_id: page,
-            patches: vec![phone_dismiss],
-        },
-    )
-    .unwrap();
-    let over = &phone_dismissed.element(added).unwrap().1.overrides[&phone];
-    assert!(over.hidden && over.dismissed);
-}
-
-#[test]
-fn new_layers_adapt_in_the_insertion_transaction() {
-    let (project, page, base, phone) = project_with_phone();
-    let wide = Uuid::new_v4();
-    let small = Uuid::new_v4();
-    let project = apply(
-        &project,
-        Command::InsertElements {
-            page_id: page,
             parent_id: None,
-            index: 1,
-            elements: vec![
-                element(wide, ElementKind::Box, rect(400.0, 20.0, 300.0, 40.0)),
-                element(small, ElementKind::Box, rect(100.0, 80.0, 100.0, 40.0)),
-            ],
+            index: 0,
+            elements: vec![text(id, "Mobile text")],
             picture_data_uri: None,
-            size_id: Some(base),
         },
     )
     .unwrap();
-    let page_ref = project.page(page).unwrap();
-    let desktop = resolve_for_size(&project, page_ref, base);
-    let phone_tree = resolve_for_size(&project, page_ref, phone);
-    let desktop_wide = desktop.iter().find(|element| element.id == wide).unwrap();
-    let phone_wide = phone_tree
-        .iter()
-        .find(|element| element.id == wide)
-        .unwrap();
-    let phone_small = phone_tree
-        .iter()
-        .find(|element| element.id == small)
-        .unwrap();
-    assert_eq!(desktop_wide.rect, rect(400.0, 20.0, 300.0, 40.0));
-    assert_eq!(phone_wide.rect.width, 300.0);
-    assert_eq!(phone_small.rect.width, 100.0);
-    assert!(phone_wide.rect.x + phone_wide.rect.width <= 390.0);
-    assert!(phone_small.rect.y >= phone_wide.rect.y + phone_wide.rect.height);
-    assert!(project.element(wide).unwrap().1.overrides[&phone].automatic);
-    assert!(phone_wide.visible && phone_small.visible && desktop_wide.visible);
-}
-
-#[test]
-fn cross_page_move_drops_source_only_size_overrides_and_undo_restores_them() {
-    let (project, source, _, phone) = project_with_phone();
-    let root_id = Uuid::new_v4();
-    let child_id = Uuid::new_v4();
-    let mut root = element(root_id, ElementKind::Box, rect(10.0, 20.0, 200.0, 100.0));
-    let mut child = text(child_id, "Nested");
-    child.rect = rect(5.0, 6.0, 80.0, 24.0);
-    root.children.push(child);
-    let project = insert(&project, vec![root]).unwrap();
-    let mut root_phone = patch(root_id);
-    root_phone.rect = Some(rect(7.0, 9.0, 180.0, 90.0));
-    root_phone.size_id = Some(phone);
-    let mut child_phone = patch(child_id);
-    child_phone.rect = Some(rect(3.0, 4.0, 70.0, 20.0));
-    child_phone.size_id = Some(phone);
-    let project = apply(
-        &project,
-        Command::UpdateElements {
-            page_id: source,
-            patches: vec![root_phone, child_phone],
-        },
-    )
-    .unwrap();
-    let mut project = project;
-    let destination = add_page(
-        &mut project,
-        "/page-2",
-        vec![page_size(Uuid::new_v4(), "Desktop", 1440, 900, 2000.0)],
-    );
-    let mut session = Session::new(project).unwrap();
-    let before = step(&session);
-    let moved_rect = rect(30.0, 40.0, 220.0, 120.0);
-    session
-        .execute(
-            session.project().revision,
-            Command::MoveElements {
-                moves: vec![ElementMove {
-                    id: root_id,
-                    to_page_id: destination,
-                    to_parent_id: None,
-                    index: 0,
-                    rect: moved_rect,
-                    size_id: None,
-                    all_sizes: false,
-                }],
-            },
-        )
-        .unwrap();
-    assert_eq!(step(&session), before + 1);
-    let (page, moved) = session.project().element(root_id).unwrap();
-    assert_eq!(page.id, destination);
-    assert_eq!(moved.rect, moved_rect);
-    assert!(
-        moved.overrides.is_empty(),
-        "source-only size overrides do not follow the layer"
-    );
-    assert!(
-        moved.children[0].overrides.is_empty(),
-        "nested source-only size overrides do not follow the layer"
-    );
-    assert!(
-        session
-            .project()
-            .page(source)
+    assert_eq!(
+        project
+            .page(page)
+            .unwrap()
+            .size(desktop)
             .unwrap()
             .elements
-            .iter()
-            .all(|element| element.id != root_id)
+            .len(),
+        1
     );
-    session.project().validate().unwrap();
-
+    let mut session = Session::adopt(project.clone()).unwrap();
+    let mut invalid = patch(owner);
+    invalid.size_id = Some(phone);
+    invalid.rect = Some(rect(1., 2., 20., 30.));
+    assert!(
+        session
+            .execute(
+                project.revision,
+                Command::UpdateElements {
+                    page_id: page,
+                    patches: vec![invalid],
+                }
+            )
+            .is_err()
+    );
+    assert_eq!(session.project(), &project);
+    assert_eq!(session.history().position, 0);
+    let mut local = patch(id);
+    local.size_id = Some(phone);
+    local.rect = Some(rect(40., 82., 100., 32.));
+    local.text = Some("Mobile only".into());
+    session
+        .execute(
+            project.revision,
+            Command::UpdateElements {
+                page_id: page,
+                patches: vec![local],
+            },
+        )
+        .unwrap();
+    let changed = session.project().page(page).unwrap().size(phone).unwrap();
+    assert_eq!(changed.elements[0].rect.x, 40.0);
+    assert_eq!(changed.elements[0].text, "Mobile only");
+    assert_eq!(
+        serde_json::to_vec(session.project().page(page).unwrap().size(desktop).unwrap()).unwrap(),
+        before
+    );
+    assert_eq!(session.history().position, 1);
     session.undo().unwrap();
-    let (page, restored) = session.project().element(root_id).unwrap();
-    assert_eq!(page.id, source);
-    assert_eq!(restored.rect, rect(10.0, 20.0, 200.0, 100.0));
+    let mut expected = project;
+    expected.revision = session.project().revision;
     assert_eq!(
-        restored.overrides[&phone].rect,
-        Some(rect(7.0, 9.0, 180.0, 90.0))
-    );
-    assert_eq!(
-        restored.children[0].overrides[&phone].rect,
-        Some(rect(3.0, 4.0, 70.0, 20.0))
+        serde_json::to_vec(session.project()).unwrap(),
+        serde_json::to_vec(&expected).unwrap()
     );
 }
 
 #[test]
-fn cross_page_move_remaps_matching_size_overrides_and_undo_restores_source_ids() {
-    let (project, source, _, phone) = project_with_phone();
-    let root_id = Uuid::new_v4();
-    let child_id = Uuid::new_v4();
-    let mut root = element(root_id, ElementKind::Box, rect(10.0, 20.0, 200.0, 100.0));
-    let mut child = text(child_id, "Nested");
-    child.rect = rect(5.0, 6.0, 80.0, 24.0);
-    root.children.push(child);
-    let project = insert(&project, vec![root]).unwrap();
-    let mut root_phone = patch(root_id);
-    root_phone.rect = Some(rect(7.0, 9.0, 180.0, 90.0));
-    root_phone.size_id = Some(phone);
-    let mut child_phone = patch(child_id);
-    child_phone.rect = Some(rect(3.0, 4.0, 70.0, 20.0));
-    child_phone.size_id = Some(phone);
-    let project = apply(
-        &project,
-        Command::UpdateElements {
-            page_id: source,
-            patches: vec![root_phone, child_phone],
-        },
-    )
-    .unwrap();
-    let mut project = project;
-    let destination_base = Uuid::new_v4();
-    let destination_phone = Uuid::new_v4();
-    let destination = add_page(
-        &mut project,
-        "/page-2",
-        vec![
-            page_size(destination_base, "Desktop", 1440, 900, 2000.0),
-            page_size(destination_phone, "Phone", 390, 844, 3600.0),
-        ],
+fn adding_and_hiding_a_wide_layer_never_adds_or_packs_it_into_another_layout() {
+    let (before, page, desktop, phone) = project_with_phone();
+    assert!(
+        before
+            .page(page)
+            .unwrap()
+            .size(phone)
+            .unwrap()
+            .elements
+            .is_empty()
     );
-    let mut session = Session::new(project).unwrap();
-    let before = step(&session);
-    let moved_rect = rect(30.0, 40.0, 220.0, 120.0);
+    let wide = Uuid::new_v4();
+    let mut session = Session::adopt(before.clone()).unwrap();
+    let art = element(wide, ElementKind::Box, rect(136.0, 606.0, 720.0, 356.0));
+    let command = Command::InsertElements {
+        page_id: page,
+        parent_id: None,
+        index: 1,
+        size_id: Some(phone),
+        elements: vec![art.clone()],
+        picture_data_uri: None,
+    };
+    session.execute(before.revision, command).unwrap();
+    let after_insert = session.project().clone();
+    let shape = after_insert.element(wide).unwrap().1;
+    assert_eq!(shape.rect, art.rect);
+    assert_eq!(
+        after_insert.page(page).unwrap().size(phone).unwrap().height,
+        844
+    );
+    let mut hide = patch(wide);
+    hide.size_id = Some(phone);
+    hide.visible = Some(false);
     session
         .execute(
-            session.project().revision,
-            Command::MoveElements {
-                moves: vec![ElementMove {
-                    id: root_id,
-                    to_page_id: destination,
-                    to_parent_id: None,
-                    index: 0,
-                    rect: moved_rect,
-                    size_id: None,
-                    all_sizes: false,
-                }],
+            after_insert.revision,
+            Command::UpdateElements {
+                page_id: page,
+                patches: vec![hide],
             },
         )
         .unwrap();
-    assert_eq!(step(&session), before + 1);
-    let moved = session.project().element(root_id).unwrap().1;
-    assert_eq!(moved.rect, moved_rect);
-    assert_eq!(
-        moved.overrides[&destination_phone].rect,
-        Some(rect(7.0, 9.0, 180.0, 90.0))
-    );
-    assert!(!moved.overrides.contains_key(&phone));
-    assert_eq!(
-        moved.children[0].overrides[&destination_phone].rect,
-        Some(rect(3.0, 4.0, 70.0, 20.0))
-    );
-    assert!(!moved.children[0].overrides.contains_key(&phone));
-    session.project().validate().unwrap();
-
+    assert!(!session.project().element(wide).unwrap().1.visible);
+    assert_eq!(session.history().position, 2);
     session.undo().unwrap();
-    let restored = session.project().element(root_id).unwrap().1;
+    assert!(session.project().element(wide).unwrap().1.visible);
+    session.undo().unwrap();
+    assert!(session.project().element(wide).is_none());
     assert_eq!(
-        restored.overrides[&phone].rect,
-        Some(rect(7.0, 9.0, 180.0, 90.0))
+        session.project().page(page).unwrap().size(desktop).unwrap(),
+        before.page(page).unwrap().size(desktop).unwrap(),
     );
-    assert!(!restored.overrides.contains_key(&destination_phone));
+}
+
+#[test]
+fn cross_page_move_keeps_exact_artwork_and_undo_restores_source_layout() {
+    for has_matching_mobile_label in [false, true] {
+        let (mut project, source_page, desktop, phone) = project_with_phone();
+        let id = Uuid::new_v4();
+        let child_id = Uuid::new_v4();
+        let mut group = element(id, ElementKind::Box, rect(11.0, 9.0, 100.0, 80.0));
+        group.children.push(text(child_id, "Nested mobile text"));
+        project = apply(
+            &project,
+            Command::InsertElements {
+                page_id: source_page,
+                parent_id: None,
+                index: 0,
+                elements: vec![group],
+                picture_data_uri: None,
+                size_id: Some(phone),
+            },
+        )
+        .unwrap();
+        let target = Uuid::new_v4();
+        let mut layouts = vec![page_size(Uuid::new_v4(), "Desktop", 940, 680, 2400.0)];
+        if has_matching_mobile_label {
+            layouts.push(page_size(target, "Phone", 390, 844, 3600.0));
+        } else {
+            layouts[0].id = target;
+        }
+        let destination_page = add_page(&mut project, "/destination", layouts);
+        let before = project.clone();
+        let mut session = Session::adopt(project).unwrap();
+        let mut movement = ElementMove {
+            id,
+            to_page_id: destination_page,
+            to_parent_id: None,
+            index: 0,
+            rect: rect(-0.0, 27.0, 100.0, 80.0),
+            size_id: None,
+        };
+        assert!(
+            session
+                .execute(
+                    before.revision,
+                    Command::MoveElements {
+                        moves: vec![movement.clone()],
+                    }
+                )
+                .is_err()
+        );
+        assert_eq!(session.project(), &before);
+        movement.size_id = Some(target);
+        session
+            .execute(
+                before.revision,
+                Command::MoveElements {
+                    moves: vec![movement],
+                },
+            )
+            .unwrap();
+        let (_, layout, moved) = session.project().element_with_size(id).unwrap();
+        assert_eq!(layout.id, target);
+        assert_eq!(moved.rect.x.to_bits(), (-0.0f64).to_bits());
+        assert_eq!(moved.rect.y, 27.0);
+        assert_eq!(moved.children[0], *before.element(child_id).unwrap().1);
+        assert!(
+            session
+                .project()
+                .page(source_page)
+                .unwrap()
+                .size(phone)
+                .unwrap()
+                .elements
+                .is_empty()
+        );
+        assert_eq!(
+            session
+                .project()
+                .page(source_page)
+                .unwrap()
+                .size(desktop)
+                .unwrap(),
+            before.page(source_page).unwrap().size(desktop).unwrap(),
+        );
+        session.undo().unwrap();
+        let mut expected = before;
+        expected.revision = session.project().revision;
+        assert_eq!(
+            serde_json::to_vec(session.project()).unwrap(),
+            serde_json::to_vec(&expected).unwrap()
+        );
+    }
 }
 
 #[test]
@@ -980,7 +840,15 @@ fn placing_text_and_typing_it_is_one_undo_step() {
     );
     session.undo().unwrap();
     session.undo().unwrap();
-    assert!(session.project().page(page).unwrap().elements.is_empty());
+    assert!(
+        session
+            .project()
+            .page(page)
+            .unwrap()
+            .base_size()
+            .elements
+            .is_empty()
+    );
 }
 
 #[test]
@@ -1036,7 +904,7 @@ fn reference_round_trip_preserves_shapes_text_children_pictures_and_history() {
             original.image = Some(picture);
         }
         let mut project = insert(&project, vec![original.clone()]).unwrap();
-        let original = project.page(page).unwrap().elements[0].clone();
+        let original = project.page(page).unwrap().base_size().elements[0].clone();
         project = apply(
             &project,
             Command::ElementToReference {
@@ -1047,7 +915,7 @@ fn reference_round_trip_preserves_shapes_text_children_pictures_and_history() {
             },
         )
         .unwrap();
-        assert!(project.page(page).unwrap().elements.is_empty());
+        assert!(project.page(page).unwrap().base_size().elements.is_empty());
         assert!(project.requests.is_empty());
         let stored = match &project.reference[0].kind {
             desegnos_core::ReferenceKind::Element { element, .. } => element,
@@ -1069,7 +937,10 @@ fn reference_round_trip_preserves_shapes_text_children_pictures_and_history() {
             },
         )
         .unwrap();
-        assert_eq!(restored.page(page).unwrap().elements, vec![original]);
+        assert_eq!(
+            restored.page(page).unwrap().base_size().elements,
+            vec![original]
+        );
         assert!(restored.reference.is_empty());
         assert!(
             restored.requests.is_empty(),
@@ -1079,22 +950,26 @@ fn reference_round_trip_preserves_shapes_text_children_pictures_and_history() {
 }
 
 #[test]
-fn reference_keeps_linked_size_overrides_and_existing_requests() {
+fn reference_keeps_layout_artwork_and_existing_requests() {
     use desegnos_core::{PendingRequest, ReferenceKind, RequestTarget};
-    let (project, page, _, phone) = project_with_phone();
-    let id = project.page(page).unwrap().elements[0].id;
-    let mut edit = patch(id);
-    edit.size_id = Some(phone);
-    edit.rect = Some(rect(20.0, 30.0, 80.0, 40.0));
+    let (project, page, desktop, phone) = project_with_phone();
+    let id = Uuid::new_v4();
+    let mut layer = text(id, "Native mobile art");
+    layer.rect = rect(20.0, 30.0, 80.0, 40.0);
     let project = apply(
         &project,
-        Command::UpdateElements {
+        Command::InsertElements {
             page_id: page,
-            patches: vec![edit],
+            parent_id: None,
+            index: 0,
+            elements: vec![layer],
+            picture_data_uri: None,
+            size_id: Some(phone),
         },
     )
     .unwrap();
-    let original = project.page(page).unwrap().elements[0].clone();
+    let original = project.element(id).unwrap().1.clone();
+    let desktop_before = project.page(page).unwrap().size(desktop).unwrap().clone();
     let request = PendingRequest {
         boundary_retry_order: Vec::new(),
         id: Uuid::new_v4(),
@@ -1126,7 +1001,7 @@ fn reference_keeps_linked_size_overrides_and_existing_requests() {
     )
     .unwrap();
     assert!(
-        matches!(&project.reference[0].kind, ReferenceKind::Element { element, size } if element.as_ref() == &original && *size == Some(phone))
+        matches!(&project.reference[0].kind, ReferenceKind::Element { element } if element.as_ref() == &original)
     );
     let restored = apply(
         &project,
@@ -1138,7 +1013,14 @@ fn reference_keeps_linked_size_overrides_and_existing_requests() {
         },
     )
     .unwrap();
-    assert_eq!(restored.page(page).unwrap().elements[0], original);
+    assert_eq!(
+        restored.page(page).unwrap().size(phone).unwrap().elements[0],
+        original
+    );
+    assert_eq!(
+        restored.page(page).unwrap().size(desktop).unwrap(),
+        &desktop_before
+    );
     assert_eq!(restored.requests, vec![request]);
 }
 
@@ -1191,7 +1073,6 @@ fn stored_reference_trees_still_validate_nested_identifiers() {
         rect: rect(-200.0, 0.0, 100.0, 80.0),
         kind: desegnos_core::ReferenceKind::Element {
             element: Box::new(group),
-            size: None,
         },
     });
     assert!(project.validate().is_err());
@@ -1218,7 +1099,6 @@ fn repeated_nudges_use_current_positions_and_share_one_undo_step() {
                         index: 0,
                         rect: initial,
                         size_id: None,
-                        all_sizes: true,
                     }],
                     dx: 1.0,
                     dy: 0.0,
@@ -1255,7 +1135,7 @@ fn stack_wraps_a_single_text_layer_and_converts_a_box_in_place() {
         },
     )
     .unwrap();
-    let container = &wrapped.page(page).unwrap().elements[0];
+    let container = &wrapped.page(page).unwrap().base_size().elements[0];
     assert_eq!(container.kind, ElementKind::Box);
     assert!(matches!(
         container.layout,

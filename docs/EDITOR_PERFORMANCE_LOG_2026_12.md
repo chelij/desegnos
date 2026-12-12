@@ -61,3 +61,9 @@ Historical measurements, design decisions, and rejected candidates. These record
 - Continued the ranked LOC ledger with the identical multiline sidebar field and 36px pane-header shells (45 more lines, 212 cumulative). All 118 UI unit tests passed. Different close actions, title color and multiline field keys/commit handlers stay at their call sites. Installed binaries unchanged.
 
 - [Completed LOC list](../test-results/desegnos-loc-execution-20261206/README.md): 100 tried, 78 applied, 22 rejected; 764 counted Rust lines removed (112,378 remain; fixed target 52,486). Normal binaries unchanged. Keep the half-codebase and 100× targets open; this list does not establish either. The execution ledger records test evidence and named rollbacks.
+
+## December 12: independent-layout runtime cleanup
+
+Phase 3 removed 3,284 physical Rust lines, from 140,255 at the Phase 2 migration checkpoint to 136,971. Count: first-party `crates/*/src` and `src-tauri/src`, including inline tests and comments, excluding integration tests, examples, and vendored code, using the 104,972-line historical baseline. The cleanup still leaves 31,999 more lines than that baseline and does not meet the 52,486-line target.
+
+Only the versioned migration decoder reads the old layout overrides. Edits and compact history now operate on an owning layout directly. A loaded-machine 1,000-layer microbenchmark measured 0.752 ms for one compact edit and 2.267 ms for full project apply; this is not a before/after frame-time result.

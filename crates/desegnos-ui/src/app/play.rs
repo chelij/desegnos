@@ -62,15 +62,10 @@ fn swap_sources(project: &Project, mut needed: BTreeSet<Uuid>) -> BTreeMap<Uuid,
             if needed.is_empty() {
                 break;
             }
-            let roots = if project.schema_version > desegnos_core::LEGACY_LAYOUT_SCHEMA_VERSION {
-                &size.elements
-            } else {
-                &page.elements
-            };
-            if !may_supply_swap_source(project, roots, &needed) {
+            if !may_supply_swap_source(project, &size.elements, &needed) {
                 continue;
             }
-            let elements = desegnos_core::resolve_for_size(project, page, size.id);
+            let elements = desegnos_core::resolve_layout_elements(project, page, size.id);
             needed.retain(|id| match find(&elements, *id) {
                 Some(source) => {
                     sources.insert(*id, source.clone());
@@ -493,8 +488,8 @@ mod tests {
         swap_sources,
     };
     use desegnos_core::{
-        Appearance, Element, ElementKind, ElementOverride, LinkedDefinition, Project, Rect,
-        Viewport, empty_element, nested_element_id, resolve_for_size,
+        Appearance, CanvasTemplate, Element, ElementKind, LinkedDefinition, Project, Rect,
+        empty_element, nested_element_id, resolve_layout_elements,
     };
     use std::collections::{BTreeMap, BTreeSet};
     use uuid::Uuid;
@@ -514,7 +509,7 @@ mod tests {
         element
     }
 
-    fn legacy_apply(elements: &mut [Element], all: &[Element], play: &Play) {
+    fn scan_and_apply(elements: &mut [Element], all: &[Element], play: &Play) {
         for element in elements {
             if let Some(hidden) = play.hidden.get(&element.id) {
                 element.visible = !*hidden;
@@ -536,27 +531,18 @@ mod tests {
                 }
                 synthetic(&mut element.children, element.id);
             } else {
-                legacy_apply(&mut element.children, all, play);
+                scan_and_apply(&mut element.children, all, play);
             }
         }
     }
 
     #[test]
-    fn selective_swap_lookup_matches_legacy_order_and_synthetic_children() {
-        let mut project = Project::new(
-            "Swap fixture".into(),
-            Viewport {
-                width: 1024,
-                height: 768,
-            },
-            Appearance::Light,
-        )
-        .unwrap();
-        let page = project.pages[0].clone();
-        let mut source_page = page.clone();
-        let mut duplicate_page = page.clone();
-        let mut skipped_page = page.clone();
-        skipped_page.sizes.clear();
+    fn selective_swap_lookup_finds_layers_in_other_layouts_and_linked_children() {
+        let mut project = Project::untitled(
+            "Swap fixture".into(), Appearance::Light, CanvasTemplate::Website,
+        ).unwrap();
+        let page = project.pages[0].id;
+        let size = project.pages[0].sizes[0].id;
         let link = Uuid::new_v4();
         let mut link_root = layer(0x1a5abe1300184cc0bc4f2b33ff226137, "linked raw root");
         link_root.link = Some(link);
@@ -573,33 +559,11 @@ mod tests {
             },
         );
         let nested = nested_element_id(link_root.id, &[0]);
-        let mut shadow = layer(6, "unresolved raw child");
-        let raw_only = shadow.id;
-        shadow.link = Some(link);
-        link_root.children.push(shadow);
-
-        let mut direct = layer(7, "base");
-        let size = source_page.sizes[0].id;
-        direct.overrides.insert(
-            size,
-            ElementOverride {
-                text: Some("first-size override".into()),
-                ..Default::default()
-            },
-        );
-        skipped_page.elements = vec![layer(direct.id.as_u128(), "no usable size")].into();
-        source_page.elements = vec![link_root.clone(), direct.clone()].into();
-        duplicate_page.elements = vec![
-            layer(nested.as_u128(), "late raw duplicate"),
-            layer(direct.id.as_u128(), "late duplicate"),
-        ]
-        .into();
-        project.schema_version = desegnos_core::LEGACY_LAYOUT_SCHEMA_VERSION;
-        project.pages = vec![skipped_page, source_page, duplicate_page];
+        let missing = Uuid::from_u128(6);
+        let direct = layer(7, "Phone artwork");
+        project.pages[0].sizes[2].elements = vec![link_root.clone(), direct.clone()].into();
         assert!(!may_supply_swap_source(
-            &project,
-            &project.pages[1].elements,
-            &BTreeSet::from([raw_only]),
+            &project, &project.pages[0].sizes[2].elements, &BTreeSet::from([missing]),
         ));
         let mut display = vec![
             layer(7, "target A"),
@@ -610,37 +574,31 @@ mod tests {
             .children
             .push(layer(10, "still walked when missing"));
         let play = Play {
-            boundary: page.id,
+            boundary: page,
             size,
             camera: [0.; 3],
             hidden: BTreeMap::from([(display[0].id, true), (display[2].children[0].id, true)]),
             swaps: BTreeMap::from([
                 (display[0].id, nested),
                 (display[1].id, direct.id),
-                (display[2].id, raw_only),
+                (display[2].id, missing),
                 (nested, direct.id),
                 (Uuid::from_u128(91), Uuid::from_u128(92)),
             ]),
         };
         let mut needed = BTreeSet::new();
         needed_swap_sources(&display, &play.swaps, &mut needed);
-        assert_eq!(needed, BTreeSet::from([nested, direct.id, raw_only]));
+        assert_eq!(needed, BTreeSet::from([nested, direct.id, missing]));
         let found = swap_sources(&project, needed);
         assert_eq!(found.len(), 2);
         assert_eq!(found[&nested].text, "nested first");
-        assert_eq!(found[&direct.id].text, "first-size override");
-        let all = project
-            .pages
-            .iter()
-            .flat_map(|page| {
-                page.sizes
-                    .first()
-                    .map(|size| resolve_for_size(&project, page, size.id))
-                    .unwrap_or_default()
-            })
+        assert_eq!(found[&direct.id].text, "Phone artwork");
+        let all = project.pages.iter()
+            .flat_map(|page| page.sizes.iter()
+                .flat_map(|size| resolve_layout_elements(&project, page, size.id)))
             .collect::<Vec<_>>();
         let mut expected = display.clone();
-        legacy_apply(&mut expected, &all, &play);
+        scan_and_apply(&mut expected, &all, &play);
         apply_play(&mut display, &found, &play);
         assert_eq!(display, expected);
         assert_ne!(

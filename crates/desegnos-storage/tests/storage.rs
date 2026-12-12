@@ -1,6 +1,6 @@
 use desegnos_core::{
-    Appearance, BoundaryKind, Command, ElementKind, PageSize, Project, Rect, Session, Viewport,
-    digest, empty_element,
+    Appearance, BoundaryKind, Command, ElementKind, PageCode, PageSize, Project, Rect, Session,
+    Viewport, digest, empty_element,
 };
 use desegnos_storage::ProjectDatabase;
 use desegnos_storage::project_db::now_millis;
@@ -52,7 +52,9 @@ fn opening_v14_layouts_is_byte_exact_and_save_appends_a_v15_head() {
         "../../../tests/fixtures/layout-v14-migration.json"
     ))
     .unwrap();
-    let source: Project = serde_json::from_value(fixture["project"].clone()).unwrap();
+    let source = &fixture["project"]["pages"][0];
+    let source_page: Uuid = serde_json::from_value(source["id"].clone()).unwrap();
+    let source_code: PageCode = serde_json::from_value(source["code"].clone()).unwrap();
     let db = ProjectDatabase::open(&path).unwrap();
     let loaded = db.load().unwrap();
     assert_eq!(loaded.source_schema, 14);
@@ -61,15 +63,24 @@ fn opening_v14_layouts_is_byte_exact_and_save_appends_a_v15_head() {
     assert_eq!(&fs::read(&path).unwrap(), bytes);
     let observer = rusqlite::Connection::open(&path).unwrap();
     let old_manifest = || {
-        observer.query_row("SELECT manifest FROM versions WHERE id = ?1", [loaded.version],
-            |row| row.get::<_, Vec<u8>>(0)).unwrap()
+        observer
+            .query_row(
+                "SELECT manifest FROM versions WHERE id = ?1",
+                [loaded.version],
+                |row| row.get::<_, Vec<u8>>(0),
+            )
+            .unwrap()
     };
     let raw_v14_manifest = old_manifest();
+    assert_eq!(
+        loaded.source_manifest.as_deref(),
+        Some(digest(&raw_v14_manifest).as_str())
+    );
     assert!(db.autosave(&loaded.project, loaded.created_at + 1).is_err());
     assert_eq!(&fs::read(&path).unwrap(), bytes);
     let base = &loaded.project.pages[0].sizes[0];
     assert!(base.code.is_some());
-    assert_eq!(base.code, source.pages[0].code);
+    assert_eq!(base.code.as_ref(), Some(&source_code));
     let parts = split_project(&loaded.project).unwrap();
     let html_part = desegnos_storage::project_parts::code_html_part(base.id);
     assert_eq!(
@@ -81,7 +92,7 @@ fn opening_v14_layouts_is_byte_exact_and_save_appends_a_v15_head() {
     assert!(
         parts
             .get(&desegnos_storage::project_parts::code_html_part(
-                source.pages[0].id
+                source_page
             ))
             .is_none()
     );
@@ -104,6 +115,141 @@ fn opening_v14_layouts_is_byte_exact_and_save_appends_a_v15_head() {
     assert_eq!(db.load().unwrap().source_schema, 15);
     assert_eq!(db.version_project(loaded.version).unwrap(), loaded.project);
     assert_eq!(db.load().unwrap().project, loaded.project);
+}
+
+#[test]
+fn phase2_v15_database_loads_without_rewriting_its_history() {
+    use desegnos_storage::project_parts::{boundary_part, code_css_part, code_html_part};
+    use std::collections::BTreeMap;
+
+    let temporary = TempDir::new("layout-phase2-compat");
+    let path = temporary.path("Phase2.desegnos");
+    let original = include_bytes!("../../../tests/fixtures/layout-phase2-v15.sqlite");
+    fs::write(&path, original).unwrap();
+
+    let db = ProjectDatabase::open(&path).unwrap();
+    let loaded = db.load().unwrap();
+    assert_eq!(loaded.source_schema, 15);
+    assert!(loaded.source_manifest.is_none());
+    assert_eq!(db.history().unwrap().versions.len(), 6);
+    for version in db.history().unwrap().versions {
+        let historical = db.version_project(version.id).unwrap();
+        assert_eq!(historical.schema_version, 15);
+        assert!(
+            historical.pages[0]
+                .sizes
+                .iter()
+                .all(|size| size.elements.len() == 1 && size.code.is_some())
+        );
+    }
+
+    let sql = rusqlite::Connection::open(&path).unwrap();
+    let raw: Vec<u8> = sql
+        .query_row(
+            "SELECT manifest FROM versions WHERE id = ?1",
+            [loaded.version],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let parts: BTreeMap<String, String> = serde_json::from_slice(&raw).unwrap();
+    let blob = |name: &str| {
+        sql.query_row(
+            "SELECT bytes FROM blobs WHERE hash = ?1",
+            [&parts[name]],
+            |row| row.get::<_, Vec<u8>>(0),
+        )
+        .unwrap()
+    };
+    let page = &loaded.project.pages[0];
+    let page_part = boundary_part(0, page.id);
+    let old_page: serde_json::Value = serde_json::from_slice(&blob(&page_part)).unwrap();
+    assert_eq!(old_page["elements"], serde_json::json!([]));
+    assert_eq!(
+        old_page["sizes"][0]["elements"][0]["overrides"],
+        serde_json::json!({})
+    );
+    for size in &page.sizes {
+        let code = size.code.as_ref().unwrap();
+        assert_eq!(blob(&code_html_part(size.id)), code.html.as_bytes());
+        assert_eq!(blob(&code_css_part(size.id)), code.css.as_bytes());
+    }
+    assert_eq!(&fs::read(&path).unwrap(), original);
+    let mut edited = loaded.project.clone();
+    edited.name.push_str(" edited");
+    edited.revision += 1;
+    let saved = db
+        .save(&edited, &[], None, loaded.created_at + 86_400_000)
+        .unwrap();
+    assert_eq!(saved.parent, Some(loaded.version));
+    let read_manifest = |version| {
+        sql.query_row(
+            "SELECT manifest FROM versions WHERE id = ?1",
+            [version],
+            |row| row.get::<_, Vec<u8>>(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(read_manifest(loaded.version), raw);
+    let new_parts: BTreeMap<String, String> =
+        serde_json::from_slice(&read_manifest(saved.id)).unwrap();
+    let new_page_bytes: Vec<u8> = sql
+        .query_row(
+            "SELECT bytes FROM blobs WHERE hash = ?1",
+            [&new_parts[&page_part]],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let new_page: serde_json::Value = serde_json::from_slice(&new_page_bytes).unwrap();
+    assert!(new_page.get("elements").is_none());
+    assert!(
+        new_page["sizes"][0]["elements"][0]
+            .get("overrides")
+            .is_none()
+    );
+    assert_eq!(db.load().unwrap().project, edited);
+}
+
+#[test]
+fn v15_legacy_markers_must_be_neutral_even_with_escaped_keys() {
+    use desegnos_storage::project_parts::{PartData, boundary_part};
+
+    let mut project = project();
+    let page = &mut project.pages[0];
+    page.sizes[0].elements.push(empty_element(
+        ElementKind::Box,
+        Rect {
+            x: 0.,
+            y: 0.,
+            width: 5.,
+            height: 5.,
+        },
+    ));
+    let name = boundary_part(0, page.id);
+    let mut parts = split_project(&project).unwrap();
+    let raw: serde_json::Value = serde_json::from_slice(parts[&name].json().unwrap()).unwrap();
+
+    for field in ["elements", "code", "overrides"] {
+        let mut bad = raw.clone();
+        match field {
+            "elements" => bad["elements"] = serde_json::json!([{}]),
+            "code" => bad["code"] = serde_json::json!({"html": "<p>Old</p>"}),
+            "overrides" => {
+                bad["sizes"][0]["elements"][0]["overrides"] = serde_json::json!({"bad": {}});
+            }
+            _ => unreachable!(),
+        }
+        let bytes = serde_json::to_string(&bad)
+            .unwrap()
+            .replace(r#""overrides""#, r#""ov\u0065rrides""#);
+        parts.insert(name.clone(), PartData::Json(bytes.into_bytes()));
+        assert!(
+            join_project(&parts)
+                .unwrap_err()
+                .to_string()
+                .contains(field),
+            "{field} must not be discarded silently"
+        );
+    }
 }
 
 #[test]

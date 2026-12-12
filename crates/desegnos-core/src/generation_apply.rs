@@ -69,39 +69,18 @@ fn element_page_and_parent(
     project: &Project,
     id: Uuid,
 ) -> Option<(Uuid, Option<Uuid>, crate::model::Rect)> {
-    if project.schema_version >= 15 {
-        let (page, layout, _) = project.element_with_size(id)?;
-        let elements = crate::elements::resolve_for_size(project, page, layout.id);
-        let bounds = crate::model::Rect { x: 0., y: 0., ..layout.rect() };
-        return find_parent_rect(&elements, id, None, bounds)
-            .map(|(parent, rect)| (page.id, parent, rect));
-    }
-    for page in &project.pages {
-        let elements = crate::elements::resolve_elements(project, &page.elements);
-        if let Some((parent, rect)) = find_parent_rect(&elements, id, None, page_rect(page)) {
-            return Some((page.id, parent, rect));
-        }
-    }
-    None
-}
-
-fn page_rect(page: &Page) -> crate::model::Rect {
-    let base = page.base_size();
-    crate::model::Rect {
-        x: 0.0,
-        y: 0.0,
-        width: base.width as f64,
-        height: base.height as f64,
-    }
+    let (page, layout, _) = project.element_with_size(id)?;
+    let elements = crate::elements::resolve_layout_elements(project, page, layout.id);
+    let bounds = crate::model::Rect { x: 0., y: 0., ..layout.rect() };
+    find_parent_rect(&elements, id, None, bounds).map(|(parent, rect)| (page.id, parent, rect))
 }
 
 fn requested_size<'a>(
     page: &'a Page,
     scope: &RequestScope,
     specified: Option<Uuid>,
-    independent: bool,
 ) -> Result<&'a crate::PageSize> {
-    let targets = independent.then(|| scope.target_sizes.get(&page.id)).flatten();
+    let targets = scope.target_sizes.get(&page.id);
     let chosen = match (specified, targets) {
         (Some(id), Some(targets)) if !targets.contains(&id) => {
             return Err(Error("The generation result targeted a different layout.".into()));
@@ -192,7 +171,6 @@ pub(crate) fn apply_operations_with_sources(
     image_sources: OperationImages<'_>,
     behaviour_sources: &mut Vec<crate::model::PointerSource>,
 ) -> GenerationResult<BTreeSet<Uuid>> {
-    let independent = project.schema_version >= 15;
     let images: BTreeMap<String, String> = image_sources
         .requests
         .iter()
@@ -296,7 +274,7 @@ pub(crate) fn apply_operations_with_sources(
                 };
                 let (from, to) = if let Some(page_id) = boundary {
                     let page = project.page(page_id)?;
-                    let size_id = independent.then(|| requested_size(page, scope, None, true).map(|size| size.id)).transpose()?;
+                    let size_id = Some(requested_size(page, scope, None)?.id);
                     (
                         crate::model::PointerSource::Boundary {
                             page_id,
@@ -319,12 +297,12 @@ pub(crate) fn apply_operations_with_sources(
                         crate::model::PointerSource::Element {
                             page_id: page.id,
                             element_id: *id,
-                            size_id: independent.then_some(size.id),
+                            size_id: Some(size.id),
                         },
                         crate::model::PointerTarget::Element {
                             page_id: page.id,
                             element_id: *id,
-                            size_id: independent.then_some(size.id),
+                            size_id: Some(size.id),
                         },
                     )
                 } else {
@@ -371,19 +349,12 @@ pub(crate) fn apply_operations_with_sources(
                     if !scope.allowed.contains(&patch.element_id) {
                         return Err(out_of_scope(Some(patch.element_id), "The generation result changed a layer outside its request."));
                     }
-                    let (owner, layout, current) = project
+                    let (_, layout, current) = project
                         .element_with_size(patch.element_id)
                         .ok_or_else(|| Error("This layer no longer exists.".into()))?;
-                    let owner_page = owner.id;
-                    let sizes: BTreeSet<Uuid> = project
-                        .page(owner_page)?
-                        .sizes
-                        .iter()
-                        .map(|size| size.id)
-                        .collect();
                     ensure(
-                        patch.size_id.is_none_or(|size_id| if independent { size_id == layout.id } else { sizes.contains(&size_id) }),
-                        "The generation result changed a size this boundary does not have.",
+                        patch.size_id.is_none_or(|id| id == layout.id),
+                        "The generation result changed a different layout.",
                     )?;
                     let (_, _, parent_rect) = element_page_and_parent(project, patch.element_id)
                         .ok_or_else(|| Error("This layer no longer exists.".into()))?;
@@ -400,13 +371,10 @@ pub(crate) fn apply_operations_with_sources(
                             ),
                         ));
                     }
-                    let target = if independent { crate::element_edit::SizeTarget::Base } else {
-                        crate::element_edit::size_target_for_patch(project, project.page(owner_page)?, &patch.clone().patch())?
-                    };
                     let element = project
                         .editable_element_mut(patch.element_id)
                         .ok_or_else(|| Error("This layer no longer exists.".into()))?;
-                    crate::element_edit::apply_sized_patch(element, patch.clone().patch(), target)?;
+                    patch.clone().patch().apply(element)?;
                     touched.insert(patch.element_id);
                 }
             }
@@ -474,7 +442,7 @@ pub(crate) fn apply_operations_with_sources(
                 }
                 let page = project.page(*page_id)?;
                 let output = page.output;
-                let size = requested_size(page, scope, *size_id, independent)?;
+                let size = requested_size(page, scope, *size_id)?;
                 let (layout_id, width, height) = (size.id, size.width, size.height);
                 let built = build_element(element, image_sources.generated, &images)?;
                 let right = built.rect.x + built.rect.width;
@@ -529,9 +497,7 @@ pub(crate) fn apply_operations_with_sources(
                 }
                 crate::elements::collect_ids(std::slice::from_ref(&built), &mut touched);
                 let page = project.page_mut(*page_id)?;
-                let elements = if independent {
-                    &mut page.size_mut(layout_id).expect("the layout exists").elements
-                } else { &mut page.elements };
+                let elements = &mut page.size_mut(layout_id).expect("the layout exists").elements;
                 if *behind == Some(true) {
                     elements.insert(0, built);
                 } else {
@@ -681,11 +647,11 @@ pub(crate) fn untouched_boundaries(
         .targets
         .iter()
         .filter_map(|target| match target {
-            crate::model::RequestTarget::Boundary { page, .. }
+            crate::model::RequestTarget::Boundary { page, size }
                 if !received.contains(page)
                     && project
                         .page(*page)
-                        .is_ok_and(|page| page.elements.is_empty()) =>
+                        .is_ok_and(|page| size.and_then(|id| page.size(id)).unwrap_or_else(|| page.base_size()).elements.is_empty()) =>
             {
                 Some(*page)
             }
@@ -1088,22 +1054,16 @@ pub fn apply_generation_output(
         dossier.accepted_decision_indices = accepted_decision_indices.to_vec();
     }
     let mut used = crate::element_edit::used_default_names(&next);
-    let independent = next.schema_version >= 15;
     for page in &mut next.pages {
-        if independent {
-            for layout in &mut page.sizes {
-                crate::element_edit::assign_default_names(&mut layout.elements, &mut used);
-            }
-        } else {
-            crate::element_edit::assign_default_names(&mut page.elements, &mut used);
+        for layout in &mut page.sizes {
+            crate::element_edit::assign_default_names(&mut layout.elements, &mut used);
         }
     }
     if !snapshot.licensed_images.is_empty() {
         next.prune_unreferenced_pictures();
     }
     next.validate()?;
-    crate::text_layout::sync_fit_rects(&mut next);
-    if !independent { crate::adapt::adapt_changed_pages(project, &mut next)?; }
+    crate::text_layout::sync_layout_fit_rects(project, &mut next);
     next.validate()?;
     Ok(next)
 }

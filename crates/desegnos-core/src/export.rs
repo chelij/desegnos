@@ -64,7 +64,7 @@ pub fn behaviour_fingerprint(project: &Project, pointer: &Pointer) -> String {
         .chain(target.filter(|endpoint| *endpoint != source))
         .map(|(id, element_id)| {
             project.pages.iter().find(|page| page.id == id).map(|page| {
-                let elements = crate::elements::resolve_for_size(project, page, page.base_size_id());
+                let elements = crate::elements::resolve_layout_elements(project, page, page.base_size_id());
                 let elements = if let Some(id) = element_id.filter(|_| !pointer.is_behaviour()) {
                     crate::elements::find_element(&elements, id)
                         .map(std::slice::from_ref)
@@ -354,7 +354,7 @@ pub fn plan_export(project: &Project, page_ids: &[Uuid], job_id: Uuid) -> Result
     for page in &ai_pages {
         let mut sizes = Vec::new();
         for size in &page.sizes {
-            let elements = crate::elements::resolve_for_size(project, page, size.id);
+            let elements = crate::elements::resolve_layout_elements(project, page, size.id);
             collect_links(&elements, &mut linked_ids);
             collect_pictures(project, &elements, &mut assets);
             collect_attachments(&elements, &mut references_json, &mut allowed_urls);
@@ -1166,7 +1166,7 @@ fn deterministic_bundle(
 #[derive(Clone, Copy)]
 pub(crate) enum WebTarget {
     Site,
-    Canvas { page: Uuid, size: Option<Uuid> },
+    Canvas { page: Uuid, size: Uuid },
 }
 
 pub(crate) fn render_web_files(
@@ -1178,7 +1178,6 @@ pub(crate) fn render_web_files(
     target: WebTarget,
     only: Option<Uuid>,
 ) -> Result<()> {
-    let independent = project.schema_version != crate::layout_migration::LEGACY_LAYOUT_SCHEMA_VERSION;
     let markers = web_codegen::behaviour_markers(project, behaviours.keys());
     let has_behaviours = !behaviours.is_empty();
     for planned in plan.pages.iter().filter(|page| {
@@ -1201,13 +1200,9 @@ pub(crate) fn render_web_files(
                           script: &str,
                           files: &mut BTreeMap<String, Vec<u8>>| {
             web_codegen::render_page(project, plan, target, has_behaviours, &markers, files);
-            let code = if independent {
-                target.layout.and_then(|id| page.size(id)).and_then(|size| size.code.as_ref())
-            } else {
-                page.code.as_ref()
-            };
+            let code = target.layout.code.as_ref();
             if let Some(code) = code {
-                let artwork = web_codegen::authored_artwork_css(project, page, target.layout);
+                let artwork = web_codegen::authored_artwork_css(project, page, target.layout.id);
                 if !code.css.trim().is_empty() || !artwork.is_empty() {
                     let mut css = if code.css.trim().is_empty() {
                         files.remove(target.css_file).unwrap_or_default()
@@ -1238,7 +1233,7 @@ pub(crate) fn render_web_files(
             }
         };
 
-        if independent && matches!(target, WebTarget::Site) && page.sizes.len() > 1 {
+        if matches!(target, WebTarget::Site) && page.sizes.len() > 1 {
             let points = responsive_export::breakpoints(page.sizes.iter().map(|size| size.width));
             let max_width = points.last().map(|point| point.width);
             let layouts: Vec<_> = page.sizes.iter().map(|size| {
@@ -1250,7 +1245,7 @@ pub(crate) fn render_web_files(
                 render(
                     web_codegen::WebPage {
                         page,
-                        layout: Some(size.id),
+                        layout: size,
                         scheme,
                         html_file: &layout.html,
                         css_file: &layout.css,
@@ -1269,14 +1264,11 @@ pub(crate) fn render_web_files(
             files.insert(css_file.to_owned(), shell.css.into_bytes());
         } else {
             let active = match target {
-                WebTarget::Canvas { page: id, size: Some(size) } if id == page.id => Some(size),
-                _ if independent => Some(page.base_size_id()),
-                _ => None,
+                WebTarget::Canvas { page: id, size } if id == page.id => page
+                    .size(size)
+                    .ok_or_else(|| Error("The rendered layout no longer exists.".into()))?,
+                _ => page.base_size(),
             };
-            ensure(
-                active.is_none_or(|id| page.size(id).is_some()),
-                "The rendered layout no longer exists.",
-            )?;
             render(
                 web_codegen::WebPage {
                     page, layout: active, scheme, html_file: &planned.file, css_file, max_width: None,
@@ -1444,11 +1436,7 @@ fn add_direct_outputs(
             .ok_or_else(|| Error("The image export plan has no SVG file.".into()))?;
         let render = crate::render::RenderPage::new(project, source, source.base_size_id())?;
         if files.contains_key(&png) {
-            let authored = if project.schema_version == crate::layout_migration::LEGACY_LAYOUT_SCHEMA_VERSION {
-                source.code.is_some()
-            } else {
-                source.base_size().code.is_some()
-            };
+            let authored = source.base_size().code.is_some();
             if !authored && is_vector_representable(&render.elements) {
                 files.insert(
                     svg.clone(),
@@ -1903,34 +1891,56 @@ mod tests {
     use crate::model::{Appearance, Viewport};
 
     #[test]
-    fn singleton_v15_export_keeps_exact_v14_file_bytes() {
+    fn singleton_export_keeps_frozen_v14_file_bytes() {
+        // Exact files exported by the v14 path at the Phase 2 checkpoint.
+        // Both font environments are pinned so a headless machine and a
+        // desktop with an installed sans-serif exercise the same oracle.
+        let bundled = crate::text_layout::resolve_font("system-ui", 400, false).bundled;
         for authored in [false, true] {
-            let mut independent = Project::new(
+            let mut project = Project::new(
                 "Parity".into(),
                 Viewport { width: 1440, height: 900 },
                 Appearance::Light,
             ).unwrap();
+            project.home_page_id = Uuid::from_u128(1);
+            project.pages[0].id = project.home_page_id;
+            project.pages[0].sizes[0].id = Uuid::from_u128(2);
             let mut element = crate::element_edit::empty_element(
                 ElementKind::Text,
                 crate::Rect { x: 40., y: 60., width: 300., height: 70. },
             );
+            element.id = Uuid::from_u128(3);
             element.text = "Same design".into();
-            independent.pages[0].sizes[0].elements.push(element);
-            if authored {
-                independent.pages[0].sizes[0].code = Some(crate::PageCode {
+            project.pages[0].sizes[0].elements.push(element);
+            let mut expected = if authored {
+                project.pages[0].sizes[0].code = Some(crate::PageCode {
                     html: "<body><h1>Same design</h1></body>".into(),
                     css: "body{background:#eee}".into(),
                     js: "document.body.dataset.ready='yes'".into(),
                 });
+                BTreeMap::from([
+                    ("index.css", "65a3415c47d1a10efa8cf92e1c82cfed3d1fa4b2c16aa4fefdfc671aa3db3d9c"),
+                    ("index.html", "39149b29943ba69288e529fbf6d5e0bf1ae9aa4d8b56b65ef52e6b3c8ec239b4"),
+                    ("scripts/00000000000000000000000000000001.js", "7c46829baa9a4d516ed65201c55d4cecb94bbb5cf2394be152ca6e893efbdff6"),
+                ])
+            } else {
+                BTreeMap::from([
+                    ("index.css", if bundled {
+                        "d92331f03bc165bd3d1465407872a7936df2ff0b8f86c3e07ecc264705d2215e"
+                    } else {
+                        "46f942336ea31b27c7d8ac4b0d341042249105dfda31b39db54d5e200449c9ce"
+                    }),
+                    ("index.html", "fb768da479b4391b773e6601d1f081ad99974dfb29a86cc646e29ae03756cb26"),
+                ])
+            };
+            if bundled {
+                expected.insert("assets/fonts/archivo.ttf", "0e094a7d3c7c4c25cf1310c4b30014f1dae9332220b1c2c88f4fa996f0b05053");
             }
-
-            let mut legacy = independent.clone();
-            legacy.schema_version = crate::layout_migration::LEGACY_LAYOUT_SCHEMA_VERSION;
-            legacy.pages[0].elements = std::mem::take(&mut legacy.pages[0].sizes[0].elements);
-            legacy.pages[0].code = legacy.pages[0].sizes[0].code.take();
-            let old = direct_export_bundle(&legacy, &[]).unwrap();
-            let new = direct_export_bundle(&independent, &[]).unwrap();
-            assert_eq!(old.files, new.files);
+            let actual = direct_export_bundle(&project, &[]).unwrap();
+            assert_eq!(actual.files.len(), expected.len());
+            for (file, bytes) in &actual.files {
+                assert_eq!(digest(bytes), expected[file.as_str()], "{file}");
+            }
         }
     }
 

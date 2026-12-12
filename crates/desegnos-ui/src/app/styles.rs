@@ -36,7 +36,7 @@ impl AppView {
                         },
                         _ => ElementLayout::Free,
                     };
-                    s.patch_targets(std::slice::from_ref(&h), true, cx, |hit| ElementPatch {
+                    s.patch_targets(std::slice::from_ref(&h), cx, |hit| ElementPatch {
                         id: hit.element.id,
                         layout: Some(layout.clone()),
                         ..Default::default()
@@ -96,7 +96,7 @@ impl AppView {
                         choice,
                         move |s, _, cx| {
                             if let Ok(layout) = serde_json::from_value::<desegnos_core::ElementLayout>(next.clone()) {
-                                s.patch_targets(std::slice::from_ref(&h), true, cx, |hit| {
+                                s.patch_targets(std::slice::from_ref(&h), cx, |hit| {
                                     ElementPatch {
                                         id: hit.element.id,
                                         layout: Some(layout.clone()),
@@ -123,7 +123,7 @@ impl AppView {
                     },
                     move |s, _, cx| {
                         if let Ok(layout) = serde_json::from_value::<desegnos_core::ElementLayout>(wrapped.clone()) {
-                            s.patch_targets(std::slice::from_ref(&h), true, cx, |hit| {
+                            s.patch_targets(std::slice::from_ref(&h), cx, |hit| {
                                 ElementPatch {
                                     id: hit.element.id,
                                     layout: Some(layout.clone()),
@@ -159,7 +159,7 @@ impl AppView {
                         layout["columns"] = json!(columns);
                     }
                     if let Ok(layout) = serde_json::from_value::<desegnos_core::ElementLayout>(layout) {
-                        s.patch_targets(std::slice::from_ref(&h), true, cx, |hit| ElementPatch {
+                        s.patch_targets(std::slice::from_ref(&h), cx, |hit| ElementPatch {
                             id: hit.element.id,
                             layout: Some(layout.clone()),
                             ..Default::default()
@@ -206,7 +206,6 @@ impl AppView {
                                 id: h.element.id,
                                 style: Some(style),
                                 size_id: Some(h.size),
-                                all_sizes: s.edit_all_sizes,
                                 ..Default::default()
                             });
                         }
@@ -306,7 +305,6 @@ impl AppView {
                                         patches: vec![ElementPatch {
                                             id: h.element.id,
                                             size_id: Some(h.size),
-                                            all_sizes: s.edit_all_sizes,
                                             style: Some(changed),
                                             ..Default::default()
                                         }],

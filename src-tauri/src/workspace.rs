@@ -2945,18 +2945,11 @@ mod tests {
         std::fs::create_dir_all(&directory).unwrap();
         let path = directory.join("Legacy.desegnos");
         let app_data = directory.join("app");
-        let bytes = include_bytes!("../../tests/fixtures/layout-v14-migration.sqlite");
-        std::fs::write(&path, bytes).unwrap();
-        let fixture: serde_json::Value = serde_json::from_str(include_str!(
-            "../../tests/fixtures/layout-v14-migration.json"
-        ))
-        .unwrap();
-        let mut old_work: Project = serde_json::from_value(fixture["project"].clone()).unwrap();
-        old_work.revision += 1;
-        old_work.name = "Abandoned v14 edits".into();
+        let original = include_bytes!("../../tests/fixtures/layout-v14-pending-recovery.sqlite");
+        std::fs::write(&path, original).unwrap();
         let db = ProjectDatabase::open(&path).unwrap();
-        db.autosave(&old_work, 24).unwrap();
-        let unchanged = std::fs::read(&path).unwrap();
+        let pending = db.autosave_work().unwrap().unwrap();
+        assert_eq!(pending.project.name, "Abandoned v14 edits");
         drop(db);
 
         let mut workspace = Workspace::from_directory(app_data.clone()).unwrap();
@@ -2968,9 +2961,9 @@ mod tests {
             })
         ));
         workspace.open_path(&path, true).unwrap();
-        assert_ne!(workspace.project().unwrap().name, old_work.name);
+        assert_ne!(workspace.project().unwrap().name, pending.project.name);
         drop(workspace);
-        assert_eq!(std::fs::read(&path).unwrap(), unchanged);
+        assert_eq!(&std::fs::read(&path).unwrap(), original);
 
         let mut workspace = Workspace::from_directory(app_data).unwrap();
         workspace.open_path(&path, false).unwrap();

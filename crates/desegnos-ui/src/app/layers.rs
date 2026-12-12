@@ -300,7 +300,7 @@ impl LayerSearch {
         if filter && self.misses.contains(&key) {
             return (Vec::new(), Some(BTreeSet::new()));
         }
-        let elements = desegnos_core::resolve_for_size(project, page, size);
+        let elements = desegnos_core::resolve_layout_elements(project, page, size);
         let keep = filter.then(|| matching_ids(&elements, &self.query));
         if keep.as_ref().is_some_and(BTreeSet::is_empty) {
             self.misses.insert(key);
@@ -616,8 +616,6 @@ pub(super) fn boundary_command(
             sizes: vec![size],
             background: "#ffffff".into(),
             appearance: None,
-            elements: vec![].into(),
-            code: None,
         },
         after_page_id: None,
         moves,
@@ -1187,11 +1185,7 @@ impl AppView {
         let Some(found) = self.session.project().page(page).ok().cloned() else {
             return;
         };
-        let remove_size = if self.session.project().independent_layouts() {
-            found.sizes.len() > 1
-        } else {
-            found.sizes.first().map(|first| first.id) != Some(size)
-        };
+        let remove_size = found.sizes.len() > 1;
         let (page_ids, size_ids) = if remove_size {
             (vec![], vec![(page, size)])
         } else {
@@ -1272,7 +1266,6 @@ impl AppView {
                     height: hit.rect.height,
                 },
                 size_id: Some(size),
-                all_sizes: self.edit_all_sizes,
             });
         }
         if !moves.is_empty() {
@@ -2954,7 +2947,7 @@ impl AppView {
                     else {
                         return;
                     };
-                    if project.independent_layouts() && !placed_instances.is_empty()
+                    if !placed_instances.is_empty()
                         && !placed_instances.iter().all(|id| {
                             project.element_with_size(*id).is_some_and(|(p, layout, _)| {
                                 (p.id, layout.id) == (page, size)
@@ -3017,7 +3010,6 @@ impl AppView {
         let selection = self.selection();
         let ids = selection.iter().map(|h| h.element.id).collect::<Vec<_>>();
         if let Some(first) = selection.first()
-            && self.session.project().independent_layouts()
             && selection.iter().any(|hit| (first.page, first.size) != (hit.page, hit.size))
         {
             return content.child("Linked copies must stay in the same layout.");
@@ -3234,7 +3226,7 @@ mod tests {
     #[test]
     fn support_matches_link_lookup_even_when_nested_id_shadows_a_later_root() {
         use super::LayerSupport;
-        use desegnos_core::{LinkedDefinition, link_location, nested_element_id, resolve_for_size};
+        use desegnos_core::{LinkedDefinition, link_location, nested_element_id, resolve_layout_elements};
 
         let mut project = Project::new(
             "Support".into(), Viewport { width: 800, height: 600 }, Appearance::Light,
@@ -3265,7 +3257,7 @@ mod tests {
         for expected in [None, Some(name)] {
             let support = LayerSupport::new(&project);
             for page in &project.pages {
-                let rows = resolve_for_size(&project, page, page.base_size_id());
+                let rows = resolve_layout_elements(&project, page, page.base_size_id());
                 for row in flatten_layers(&rows, &BTreeSet::new(), None) {
                     let id = row.element.id;
                     let oracle = link_location(&project, id)
@@ -3605,7 +3597,7 @@ mod tests {
             item(9., 0., ReferenceKind::Link { url: " https://example.test ".into(), title: " ".into() }),
             item(1., 5., ReferenceKind::Swatch { color: "#fefefe".into() }),
             item(1., 0., ReferenceKind::Image { picture: Uuid::new_v4(), name: "  ".into() }),
-            item(0., 5., ReferenceKind::Element { element: Box::new(named), size: None }),
+            item(0., 5., ReferenceKind::Element { element: Box::new(named) }),
         ];
         let ids = items.iter().map(|item| item.id).collect::<Vec<_>>();
         let rows = super::reference_rows(&items, "", true).unwrap();

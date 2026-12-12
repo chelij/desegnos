@@ -126,7 +126,7 @@ impl<'a> RenderPage<'a> {
             page,
             width: f64::from(size.width),
             height: f64::from(size.height),
-            elements: crate::elements::resolve_for_size(project, page, size_id),
+            elements: crate::elements::resolve_layout_elements(project, page, size_id),
         })
     }
 }
@@ -148,7 +148,7 @@ pub struct CanvasSnapshot {
 
 pub fn canvas_snapshot(project:&Project,page_id:uuid::Uuid,size_id:uuid::Uuid)->Result<CanvasSnapshot> {
     let page=project.pages.iter().find(|page|page.id==page_id).ok_or_else(||Error("This boundary no longer exists.".into()))?;
-    canvas_snapshot_for_elements(project,page_id,size_id,crate::elements::resolve_for_size(project,page,size_id))
+    canvas_snapshot_for_elements(project,page_id,size_id,crate::elements::resolve_layout_elements(project,page,size_id))
 }
 
 fn canvas(
@@ -187,15 +187,26 @@ pub fn canvas_layout_bounds(
         .bounds
 }
 
-pub fn reference_canvas_snapshot(project:&Project,item_id:uuid::Uuid)->Result<CanvasSnapshot>{
-    let item=project.reference.iter().find(|r|r.id==item_id).ok_or_else(||Error("This reference no longer exists.".into()))?;
-    let crate::ReferenceKind::Element{element,size}=&item.kind else{return Err(Error("This reference is not a design tree.".into()))};
-    let mut elements=vec![crate::elements::resolve_element(project,element)];
-    if let Some(size)=size{crate::elements::apply_size_overrides(&mut elements,*size);}
-    crate::elements::resolve_shared_styles(project,&mut elements);
-    elements[0].rect=Rect{x:0.,y:0.,width:item.rect.width,height:item.rect.height};
-    let page=Page{id:item.id,name:String::new(),path:"/".into(),included:false,output:crate::OutputType::Image,sizes:vec![],background:"transparent".into(),appearance:None,elements:vec![].into(),code:None};
-    Ok(canvas(project,&page,item.rect.width,item.rect.height,&elements))
+pub fn reference_canvas_snapshot(project: &Project, item_id: uuid::Uuid) -> Result<CanvasSnapshot> {
+    let item = project.reference.iter().find(|item| item.id == item_id)
+        .ok_or_else(|| Error("This reference no longer exists.".into()))?;
+    let crate::ReferenceKind::Element { element } = &item.kind else {
+        return Err(Error("This reference is not a design tree.".into()));
+    };
+    let mut elements = [crate::elements::resolve_element(project, element)];
+    crate::elements::resolve_shared_styles(project, &mut elements);
+    elements[0].rect = Rect { x: 0., y: 0., width: item.rect.width, height: item.rect.height };
+    let page = Page {
+        id: item.id,
+        name: String::new(),
+        path: "/".into(),
+        included: false,
+        output: crate::OutputType::Image,
+        sizes: vec![],
+        background: "transparent".into(),
+        appearance: None,
+    };
+    Ok(canvas(project, &page, item.rect.width, item.rect.height, &elements))
 }
 
 pub fn boundary_png(project: &Project, page: &Page, size_id: uuid::Uuid) -> Result<Vec<u8>> {
@@ -521,7 +532,7 @@ fn paint_embedded_page(
     }
     let mut next = stack.to_vec();
     next.push(page.id);
-    for child in crate::elements::resolve_for_size(project, page, size.id) {
+    for child in crate::elements::resolve_layout_elements(project, page, size.id) {
         let rect = sized_in(fonts, &child, page_rect);
         paint_element(
             project,
@@ -1951,6 +1962,9 @@ mod tests {
             crate::model::Appearance::Dark,
         )
         .unwrap();
+        use crate::text_layout::sync_layout_fit_rects;
+
+        let original = project.clone();
         let mut heading = text_element("Archivo");
         heading.rect = rect(104.0, 0.0, 800.0, 60.0);
         heading.text = "A heading that wraps inside the phone boundary".into();
@@ -1958,7 +1972,7 @@ mod tests {
         heading.style.sizing.width = crate::elements::SizingMode::Fit;
         heading.style.sizing.height = crate::elements::SizingMode::Fit;
         project.pages[0].sizes[0].elements = vec![heading].into();
-        assert!(sync_fit_rects(&mut project));
+        assert!(sync_layout_fit_rects(&original, &mut project));
         let heading = &project.pages[0].sizes[0].elements[0];
         assert_eq!(heading.rect.width, 286.0);
         let mut fonts = FontSet::new();
@@ -1990,16 +2004,18 @@ mod tests {
             svg,
             boundary_svg(&fixed_project, page, page.base_size_id()).unwrap()
         );
-        let before = project.pages[0].sizes[0].elements[0].rect;
-        sync_fit_rects(&mut project);
-        assert_eq!(project.pages[0].sizes[0].elements[0].rect, before);
+        let before = project.clone();
+        assert!(!sync_layout_fit_rects(&before, &mut project));
+        assert_eq!(project.pages[0], before.pages[0]);
 
         let mut parent =
             crate::element_edit::empty_element(ElementKind::Box, rect(0.0, 0.0, 240.0, 600.0));
+        let before = project.clone();
         parent.children = project.pages[0].sizes[0].elements.to_vec();
         project.pages[0].sizes[0].elements = vec![parent].into();
-        sync_fit_rects(&mut project);
+        assert!(sync_layout_fit_rects(&before, &mut project));
         assert_eq!(project.pages[0].sizes[0].elements[0].children[0].rect.width, 136.0);
+        let before = project.clone();
         project.pages[0].sizes[0].elements[0].layout = ElementLayout::Stack {
             direction: crate::elements::StackDirection::Column,
             gap: 0.0,
@@ -2008,13 +2024,14 @@ mod tests {
             justify: StackJustify::Start,
             wrap: false,
         };
-        sync_fit_rects(&mut project);
+        assert!(sync_layout_fit_rects(&before, &mut project));
         assert_eq!(project.pages[0].sizes[0].elements[0].children[0].rect.width, 200.0);
 
+        let before = project.clone();
         project.pages[0].sizes[0].elements[0].style.sizing.width = crate::elements::SizingMode::Fit;
         project.pages[0].sizes[0].elements[0].style.sizing.height = crate::elements::SizingMode::Fit;
         project.pages[0].sizes[0].elements[0].style.sizing.max_width = Some(160.0);
-        sync_fit_rects(&mut project);
+        assert!(sync_layout_fit_rects(&before, &mut project));
         let parent = &project.pages[0].sizes[0].elements[0];
         assert_eq!(parent.rect.width, 160.0);
         assert_eq!(parent.children[0].rect.width, 120.0);

@@ -363,7 +363,7 @@ impl AppView {
                 id: hit.element.id,
                 size_id: Some(hit.size),
                 style: Some(style),
-                all_sizes: self.edit_all_sizes,
+
                 ..Default::default()
             });
         }

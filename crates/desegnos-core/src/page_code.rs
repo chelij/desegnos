@@ -664,12 +664,7 @@ pub fn generate_layout_code(project: &Project, page_id: Uuid, size_id: Uuid) -> 
     let page = project.page(page_id)?;
     let size = page.size(size_id)
         .ok_or_else(|| crate::Error("The selected layout no longer exists.".into()))?;
-    let code = if project.schema_version == crate::layout_migration::LEGACY_LAYOUT_SCHEMA_VERSION {
-        page.code.as_ref()
-    } else {
-        size.code.as_ref()
-    };
-    if let Some(code) = code {
+    if let Some(code) = &size.code {
         return Ok(code.clone());
     }
     let document = crate::CanvasDocument::single_layout(project, page_id, size_id)?;
@@ -693,43 +688,21 @@ pub fn generate_page_code(project: &Project, page_id: Uuid) -> Result<PageCode> 
 
 /// Populates authored source only for layouts that do not yet have HTML/CSS/JS.
 pub fn migrate_project_to_code(project: &mut Project) -> Result<bool> {
-    if project.schema_version != crate::layout_migration::LEGACY_LAYOUT_SCHEMA_VERSION {
-        let mut generated = Vec::new();
-        for page in &project.pages {
-            for size in &page.sizes {
-                if size.code.is_none() {
-                    generated.push((page.id, size.id, generate_layout_code(project, page.id, size.id)?));
-                }
+    let mut generated = Vec::new();
+    for page in &project.pages {
+        for size in &page.sizes {
+            if size.code.is_none() {
+                generated.push((page.id, size.id, generate_layout_code(project, page.id, size.id)?));
             }
         }
-        let changed = !generated.is_empty();
-        for (page, size, code) in generated {
-            let size = project.page_mut(page)?.size_mut(size)
-                .expect("the generated layout still exists");
-            size.code = Some(code);
-        }
-        return Ok(changed);
     }
-    // Preserve the explicit v14 source conversion for the remaining migration helpers.
-    let missing: Vec<Uuid> = project
-        .pages
-        .iter()
-        .filter(|page| page.code.is_none())
-        .map(|page| page.id)
-        .collect();
-    if missing.is_empty() {
-        return Ok(false);
+    let changed = !generated.is_empty();
+    for (page, size, code) in generated {
+        let size = project.page_mut(page)?.size_mut(size)
+            .expect("the generated layout still exists");
+        size.code = Some(code);
     }
-    let mut generated = Vec::with_capacity(missing.len());
-    for page_id in missing {
-        generated.push((page_id, generate_page_code(project, page_id)?));
-    }
-    for (page_id, code) in generated {
-        if let Some(page) = project.pages.iter_mut().find(|p| p.id == page_id) {
-            page.code = Some(code);
-        }
-    }
-    Ok(true)
+    Ok(changed)
 }
 
 pub fn animation_keyframes_block(preset: &str) -> Option<&'static str> {
@@ -1007,7 +980,6 @@ mod tests {
         assert!(!migrate_project_to_code(&mut project).unwrap());
 
         let page = project.page(page_id).unwrap();
-        assert!(page.code.is_none());
         assert_eq!(page.sizes[1].code.as_ref().unwrap().html, "<p>Already authored</p>");
         let code = page.base_size().code.as_ref().unwrap();
         assert!(code.html.contains("Hello Dreamweaver"));

@@ -26,7 +26,6 @@ pub(super) fn contains(element: &Element, id: Uuid) -> bool {
 
 pub(super) fn renew_copy(element: &mut Element) {
     element.id = Uuid::new_v4();
-    element.overrides.clear();
     element.link = None;
     for child in &mut element.children {
         renew_copy(child);
@@ -296,7 +295,7 @@ pub(super) fn resized(
         height,
     }
 }
-pub(super) fn resized_layer(hit: &Hit, rect: Rect, all_sizes: bool) -> ElementPatch {
+pub(super) fn resized_layer(hit: &Hit, rect: Rect) -> ElementPatch {
     let width = &hit.element.style.sizing.width;
     let height = &hit.element.style.sizing.height;
     let takes_width = hit.element.kind == ElementKind::Text
@@ -324,7 +323,6 @@ pub(super) fn resized_layer(hit: &Hit, rect: Rect, all_sizes: bool) -> ElementPa
         rect: Some(rect),
         style,
         size_id: Some(hit.size),
-        all_sizes,
         ..Default::default()
     }
 }
@@ -687,7 +685,7 @@ mod tests {
             width: 240.,
             ..text.rect
         };
-        let patch = resized_layer(&hit(text.clone()), wider, false);
+        let patch = resized_layer(&hit(text.clone()), wider);
         let style = patch.style.expect("hug text keeps the width it was given");
         assert_eq!(style.sizing.width, SizingMode::Fixed);
         assert_eq!(
@@ -701,7 +699,7 @@ mod tests {
             width: 60.,
             ..text.rect
         };
-        let patch = resized_layer(&hit(text.clone()), narrower, false);
+        let patch = resized_layer(&hit(text.clone()), narrower);
         assert_eq!(
             patch
                 .style
@@ -713,25 +711,25 @@ mod tests {
         assert_eq!(patch.rect, Some(narrower));
         let mut authored = text.clone();
         authored.style.sizing.width = SizingMode::Fixed;
-        let patch = resized_layer(&hit(authored.clone()), narrower, false);
+        let patch = resized_layer(&hit(authored.clone()), narrower);
         assert!(
             patch.style.is_none(),
             "narrowing an authored text keeps its width, so the dragged width is saved"
         );
         assert_eq!(patch.rect, Some(narrower));
         assert!(
-            resized_layer(&hit(authored), wider, true).style.is_none(),
+            resized_layer(&hit(authored), wider).style.is_none(),
             "a wider authored text keeps the width it has"
         );
         assert!(
-            resized_layer(&hit(text.clone()), text.rect, false)
+            resized_layer(&hit(text.clone()), text.rect)
                 .style
                 .is_none()
         );
         let mut box_element = empty_element(ElementKind::Box, text.rect);
         box_element.style.sizing.width = SizingMode::Fit;
         assert!(
-            resized_layer(&hit(box_element), wider, true)
+            resized_layer(&hit(box_element), wider)
                 .style
                 .is_none()
         );

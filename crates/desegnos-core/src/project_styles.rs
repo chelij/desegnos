@@ -16,29 +16,22 @@ impl Project {
         )?;
         fn detach(styles: &ProjectStyles, elements: &mut [Element], id: Uuid) {
             for element in elements {
-                for style in std::iter::once(&mut element.style).chain(
-                    element
-                        .overrides
-                        .values_mut()
-                        .filter_map(|o| o.style.as_mut()),
-                ) {
-                    styles.resolve(style);
-                    for reference in [
-                        &mut style.references.fill,
-                        &mut style.references.stroke,
-                        &mut style.references.text_colour,
-                        &mut style.references.text,
-                    ] {
-                        if *reference == Some(id) {
-                            *reference = None;
-                        }
+                let style = &mut element.style;
+                styles.resolve(style);
+                for reference in [
+                    &mut style.references.fill,
+                    &mut style.references.stroke,
+                    &mut style.references.text_colour,
+                    &mut style.references.text,
+                ] {
+                    if *reference == Some(id) {
+                        *reference = None;
                     }
                 }
                 detach(styles, &mut element.children, id);
             }
         }
         for page in &mut self.pages {
-            detach(&self.styles, &mut page.elements, id);
             for size in &mut page.sizes {
                 detach(&self.styles, &mut size.elements, id);
             }

@@ -6,7 +6,7 @@ use crate::limits::{
 };
 use crate::{
     Result, elements::Element, elements::ElementKind, elements::ElementLayout,
-    elements::ElementOverride, elements::ElementShadow, elements::ElementStroke,
+    elements::ElementShadow, elements::ElementStroke,
     elements::ElementStyle, elements::ElementTextStyle, elements::InputType, elements::SizingMode,
     elements::StackAlign, elements::StackDirection, elements::StackJustify, elements::TextAlign,
     model::BoundaryKind, model::OutputType, model::Page, model::PageSize, model::Pointer,
@@ -1318,14 +1318,11 @@ pub fn import_website(
         .fold(0.0_f64, f64::min);
     right += 160.0;
     let mut imported = ImportedWebsite::default();
-    let independent = project.schema_version >= 15;
     let mut element_total = project
         .pages
         .iter()
-        .map(|page| {
-            count_elements(&page.elements)
-                + page.sizes.iter().map(|layout| count_elements(&layout.elements)).sum::<usize>()
-        })
+        .flat_map(|page| &page.sizes)
+        .map(|layout| count_elements(&layout.elements))
         .sum::<usize>();
     let pointer_room = crate::limits::MAX_POINTERS.saturating_sub(project.pointers.len());
     let mut pointer_total = 0usize;
@@ -1347,7 +1344,7 @@ pub fn import_website(
             warnings,
         };
         let converter = make_converter(Vec::new());
-        let mut base_elements =
+        let base_elements =
             converter.body_elements(&plan.desktop.nodes, plan.desktop.width, desktop_height);
         let mut phone_size = Vec::new();
         if let Some(phone) = plan.phone {
@@ -1355,23 +1352,9 @@ pub fn import_website(
             let phone_converter = make_converter(Vec::new());
             let mut phone_elements =
                 phone_converter.body_elements(&phone.nodes, phone.width, phone_height);
-            let roots = if independent {
-                fn assign_ids(elements: &mut [Element], layout: Uuid) {
-                    for element in elements {
-                        element.id = stable_uuid(&format!("website:layout:{layout}:{}", element.id));
-                        assign_ids(&mut element.children, layout);
-                    }
-                }
-                assign_ids(&mut phone_elements, plan.phone_size_id);
-                phone_elements.into()
-            } else {
-                let mut overrides = BTreeMap::new();
-                collect_overrides(&phone_elements, &mut overrides);
-                apply_overrides(&mut base_elements, &overrides, plan.phone_size_id);
-                Default::default()
-            };
+            assign_layout_ids(&mut phone_elements, plan.phone_size_id);
             phone_size.push(PageSize {
-                elements: roots,
+                elements: phone_elements.into(),
                 code: None,
                 id: plan.phone_size_id,
                 label: "Phone".into(),
@@ -1387,7 +1370,7 @@ pub fn import_website(
                 .extend(phone_converter.warnings.iter().cloned());
         }
         let mut sizes = vec![PageSize {
-            elements: Default::default(),
+            elements: base_elements.into(),
             code: None,
             id: plan.size_id,
             label: "Desktop".into(),
@@ -1405,8 +1388,7 @@ pub fn import_website(
         };
         right = page_x + width + 160.0;
 
-        let page_elements = count_elements(&base_elements)
-            + sizes.iter().map(|layout| count_elements(&layout.elements)).sum::<usize>();
+        let page_elements = sizes.iter().map(|layout| count_elements(&layout.elements)).sum::<usize>();
         if element_total + page_elements > crate::limits::MAX_ELEMENTS {
             imported.warnings.push(
                 "The remaining pages were left out to stay inside the project element limit."
@@ -1464,12 +1446,6 @@ pub fn import_website(
 
         let pointers = behaviour_pointers(plan.desktop, plan);
         script_ranges.push(script_start..imported.reference.len());
-        let elements = if independent {
-            sizes[0].elements = base_elements.into();
-            Default::default()
-        } else {
-            base_elements.into()
-        };
         let page = Page {
             id: plan.page_id,
             name: plan.name.clone(),
@@ -1479,8 +1455,6 @@ pub fn import_website(
             sizes,
             background: "#ffffff".into(),
             appearance: None,
-            elements,
-            code: None,
         };
         for pointer in pointers {
             if pointer_total >= pointer_room {
@@ -1558,12 +1532,8 @@ fn layout_sitemap(
     let mut edges = Vec::new();
     for page in &imported.pages {
         let mut targets = Vec::new();
-        if project.schema_version >= 15 {
-            for layout in &page.sizes {
-                links(&layout.elements, &paths, &mut targets);
-            }
-        } else {
-            links(&page.elements, &paths, &mut targets);
+        for layout in &page.sizes {
+            links(&layout.elements, &paths, &mut targets);
         }
         edges.push(targets);
     }
@@ -1688,37 +1658,10 @@ fn count_elements(elements: &[Element]) -> usize {
         .sum()
 }
 
-fn collect_overrides(elements: &[Element], overrides: &mut BTreeMap<Uuid, ElementOverride>) {
+fn assign_layout_ids(elements: &mut [Element], layout: Uuid) {
     for element in elements {
-        overrides.insert(
-            element.id,
-            ElementOverride {
-                rect: Some(element.rect),
-                style: Some(element.style.clone()),
-                layout: element
-                    .kind
-                    .holds_children()
-                    .then(|| element.layout.clone()),
-                hidden: false,
-                dismissed: false,
-                automatic: false,
-                text: None,
-            },
-        );
-        collect_overrides(&element.children, overrides);
-    }
-}
-
-fn apply_overrides(
-    elements: &mut [Element],
-    overrides: &BTreeMap<Uuid, ElementOverride>,
-    phone_size: Uuid,
-) {
-    for element in elements {
-        if let Some(over) = overrides.get(&element.id) {
-            element.overrides.insert(phone_size, over.clone());
-        }
-        apply_overrides(&mut element.children, overrides, phone_size);
+        element.id = stable_uuid(&format!("website:layout:{layout}:{}", element.id));
+        assign_layout_ids(&mut element.children, layout);
     }
 }
 

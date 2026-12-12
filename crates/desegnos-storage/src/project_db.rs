@@ -165,7 +165,6 @@ struct CachedBoundary {
     typed_json: Arc<[u8]>,
     metadata_json: Arc<[u8]>,
     hash: String,
-    roots: std::sync::Weak<Vec<Element>>,
     layout_roots: Vec<std::sync::Weak<Vec<Element>>>,
 }
 
@@ -1226,13 +1225,8 @@ fn write_autosave_parts(
         && project
             .pages
             .iter()
-            .map(|p| {
-                p.elements.len()
-                    + p.sizes
-                        .iter()
-                        .map(|size| size.elements.len())
-                        .sum::<usize>()
-            })
+            .flat_map(|page| &page.sizes)
+            .map(|size| size.elements.len())
             .sum::<usize>()
             >= 512;
     let mut prepared: std::collections::VecDeque<(Vec<u8>, Vec<u8>)> =
@@ -1304,11 +1298,7 @@ fn write_autosave_parts(
         };
         metadata_json.clear();
         if remaining > 0 || previous.contains_key(&page.id) {
-            let mut metadata = Page {
-                elements: RootElements::new(),
-                code: None,
-                ..boundary_page.as_ref().clone()
-            };
+            let mut metadata = boundary_page.as_ref().clone();
             for size in &mut metadata.sizes {
                 size.elements = RootElements::new();
             }
@@ -1370,7 +1360,6 @@ fn write_autosave_parts(
                         typed_json: typed,
                         metadata_json: metadata,
                         hash: hash.clone(),
-                        roots: page.elements.witness(),
                         layout_roots: page
                             .sizes
                             .iter()
@@ -1402,7 +1391,6 @@ fn cached_boundary<'a>(
     };
     if metadata_json.is_empty()
         || cached.metadata_json.as_ref() != metadata_json
-        || !page.elements.matches_witness(&cached.roots)
         || page.sizes.len() != cached.layout_roots.len()
         || page
             .sizes
@@ -2493,7 +2481,6 @@ mod tests {
                 typed_json: Arc::from(typed_json.as_slice()),
                 metadata_json: Arc::from(metadata_json.as_slice()),
                 hash: hash.into(),
-                roots: page.elements.witness(),
                 layout_roots: page
                     .sizes
                     .iter()

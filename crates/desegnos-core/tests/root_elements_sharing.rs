@@ -33,8 +33,6 @@ fn page(path: &str) -> Page {
         }],
         background: "#ffffff".into(),
         appearance: None,
-        elements: vec![].into(),
-        code: None,
     }
 }
 
@@ -99,7 +97,6 @@ fn moving_the_only_box_on_a_later_page_keeps_earlier_roots_shared() {
                     index: 0,
                     rect: rect(20.0, 20.0, 40.0, 40.0),
                     size_id: Some(destination_size),
-                    all_sizes: false,
                 }],
             },
         )

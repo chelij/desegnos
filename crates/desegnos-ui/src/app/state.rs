@@ -1458,7 +1458,7 @@ impl AppView {
         }));
         self.workspace = Value::Object(metadata);
         if has_changes {
-            self.refresh_geometry_page(page, size);
+            self.refresh_geometry_page(page, Some(size));
         }
     }
 

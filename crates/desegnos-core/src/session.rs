@@ -24,7 +24,6 @@ pub struct SessionHistory {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ExecutionWork {
     pub project_clones: usize,
-    pub responsive_layouts: usize,
     pub changed_layers: usize,
 }
 
@@ -43,13 +42,10 @@ impl Project {
 #[derive(Debug, Clone)]
 enum HistoryStep {
     Snapshot(Project, Option<uuid::Uuid>),
-    Change(crate::journal::ReversibleChange),
-    Responsive(crate::journal::ResponsiveChange),
     LayoutRects(LayoutRects),
 }
 
-/// An in-place geometry edit of independent root layers. It never constructs
-/// a responsive projection or duplicates a sibling layout for Undo.
+/// A compact reversible edit of root rectangles in one layout.
 #[derive(Debug, Clone)]
 struct LayoutRects {
     page: uuid::Uuid,
@@ -73,38 +69,53 @@ impl LayoutRects {
     fn plan(project: &Project, command: &Command) -> Option<Self> {
         use crate::{Element, SizingMode};
         use std::collections::{BTreeMap, BTreeSet};
-        let (page, target, edits, move_index) = if let Some((page, patches)) = command.geometry_patches() {
-            let [first, ..] = patches else { return None };
-            if !patches.iter().all(crate::journal::rect_only_patch) {
+        let (page, target, edits, move_index) =
+            if let Some((page, patches)) = command.geometry_patches() {
+                let [first, ..] = patches else { return None };
+                if !patches.iter().all(crate::geometry_delta::rect_only_patch) {
+                    return None;
+                }
+                let target = project
+                    .edit_layout_id(page, first.size_id, [first.id])
+                    .ok()?;
+                (
+                    page,
+                    target,
+                    patches
+                        .iter()
+                        .map(|patch| {
+                            (
+                                patch.id,
+                                patch.size_id,
+                                patch.rect.expect("rect only patch"),
+                            )
+                        })
+                        .collect::<Vec<_>>(),
+                    None,
+                )
+            } else if let Command::MoveElements { moves } = command {
+                let [movement] = moves.as_slice() else {
+                    return None;
+                };
+                if movement.to_parent_id.is_some() {
+                    return None;
+                }
+                let page = movement.to_page_id;
+                let target = project
+                    .edit_layout_id(page, movement.size_id, [movement.id])
+                    .ok()?;
+                (
+                    page,
+                    target,
+                    vec![(movement.id, movement.size_id, movement.rect)],
+                    Some(movement.index),
+                )
+            } else {
                 return None;
-            }
-            let target = project.edit_layout_id(page, first.size_id, [first.id]).ok()?;
-            (
-                page,
-                target,
-                patches.iter().map(|patch| (patch.id, patch.size_id, patch.rect.expect("rect only patch"))).collect::<Vec<_>>(),
-                None,
-            )
-        } else if let Command::MoveElements { moves } = command {
-            let [movement] = moves.as_slice() else { return None };
-            if movement.to_parent_id.is_some() {
-                return None;
-            }
-            let page = movement.to_page_id;
-            let target = project.edit_layout_id(page, movement.size_id, [movement.id]).ok()?;
-            (
-                page,
-                target,
-                vec![(movement.id, movement.size_id, movement.rect)],
-                Some(movement.index),
-            )
-        } else {
-            return None;
-        };
+            };
         let size = project.page(page).ok()?.size(target)?;
         fn simple(element: &Element) -> bool {
             element.link.is_none()
-                && element.overrides.is_empty()
                 && element.style.sizing.width != SizingMode::Fit
                 && element.style.sizing.height != SizingMode::Fit
                 && element.children.iter().all(simple)
@@ -119,8 +130,14 @@ impl LayoutRects {
             let used = project.referenced_picture_ids();
             if !project.pictures.keys().all(|id| used.contains(id))
                 || project.imported_identity.as_ref().is_some_and(|identity| {
-                    identity.assets.iter().any(|asset| !used.contains(&asset.id))
-                        || identity.photos.iter().any(|photo| !used.contains(&photo.id))
+                    identity
+                        .assets
+                        .iter()
+                        .any(|asset| !used.contains(&asset.id))
+                        || identity
+                            .photos
+                            .iter()
+                            .any(|photo| !used.contains(&photo.id))
                 })
             {
                 return None;
@@ -130,7 +147,10 @@ impl LayoutRects {
         if wanted.len() != edits.len() {
             return None;
         }
-        let slots = size.elements.iter().enumerate()
+        let slots = size
+            .elements
+            .iter()
+            .enumerate()
             .filter(|(_, element)| wanted.contains(&element.id))
             .map(|(index, element)| (element.id, (index, element)))
             .collect::<BTreeMap<_, _>>();
@@ -144,14 +164,25 @@ impl LayoutRects {
                 return None;
             }
             crate::elements::validate_element_rect(&after).ok()?;
-            roots.push(LayoutRect { index, id, before: element.rect, after });
+            roots.push(LayoutRect {
+                index,
+                id,
+                before: element.rect,
+                after,
+            });
         }
         roots.sort_unstable_by_key(|change| change.index);
-        Some(Self { page, size: target, roots })
+        Some(Self {
+            page,
+            size: target,
+            roots,
+        })
     }
 
     fn apply(&self, project: &mut Project, forward: bool) -> Result<()> {
-        let size = project.page(self.page)?.size(self.size)
+        let size = project
+            .page(self.page)?
+            .size(self.size)
             .ok_or_else(|| Error("The layout changed before this edit.".into()))?;
         for change in &self.roots {
             let expected = if forward { change.before } else { change.after };
@@ -169,13 +200,28 @@ impl LayoutRects {
         Ok(())
     }
 
-    fn delta(&self, project: &Project, previous_revision: u64, forward: bool) -> crate::GeometryDelta {
+    fn delta(
+        &self,
+        project: &Project,
+        previous_revision: u64,
+        forward: bool,
+    ) -> crate::GeometryDelta {
         crate::GeometryDelta::layout_rects(
-            project.id, previous_revision, project.revision, self.page, self.size,
-            self.roots.iter().filter(|change| rect_bits(change.before) != rect_bits(change.after))
-                .map(|change| (
-                    change.index, change.id, if forward { change.after } else { change.before }
-                )),
+            project.id,
+            previous_revision,
+            project.revision,
+            self.page,
+            self.size,
+            self.roots
+                .iter()
+                .filter(|change| rect_bits(change.before) != rect_bits(change.after))
+                .map(|change| {
+                    (
+                        change.index,
+                        change.id,
+                        if forward { change.after } else { change.before },
+                    )
+                }),
         )
     }
 }
@@ -268,7 +314,8 @@ impl Session {
     }
 
     pub fn execute(&mut self, revision: u64, command: Command) -> Result<()> {
-        self.execute_with_geometry_delta(revision, command, None).map(|_| ())
+        self.execute_with_geometry_delta(revision, command, None)
+            .map(|_| ())
     }
 
     pub fn execute_with_geometry_delta(
@@ -286,23 +333,13 @@ impl Session {
             command => command,
         };
         let policy = command.history(&self.project);
-        if policy.burst.is_none() {
-            if self.project.independent_layouts() {
-                if let Some(change) = LayoutRects::plan(&self.project, &command) {
-                    return self.execute_layout_rects(change, delta_page, policy.label);
-                }
-            } else {
-                if let Some(change) = crate::journal::ReversibleChange::plan(&self.project, &command) {
-                    return self.execute_reversible(change, delta_page, policy.label);
-                }
-                if let Some(plan) = crate::journal::ResponsivePlan::plan(&self.project, &command) {
-                    return self.execute_responsive(plan, delta_page, policy.label);
-                }
-            }
+        if policy.burst.is_none()
+            && let Some(change) = LayoutRects::plan(&self.project, &command)
+        {
+            return self.execute_layout_rects(change, delta_page, policy.label);
         }
-        let tagged_geometry = policy.burst.is_none()
-            && delta_page.is_some()
-            && command.geometry_page() == delta_page;
+        let tagged_geometry =
+            policy.burst.is_none() && delta_page.is_some() && command.geometry_page() == delta_page;
         self.last_work.project_clones = 1;
         let candidate = self.project.apply(self.project.revision, command)?;
         if candidate.revision == self.project.revision {
@@ -310,7 +347,7 @@ impl Session {
         }
         let delta = delta_page
             .and_then(|page| crate::GeometryDelta::between(page, &self.project, &candidate));
-        if tagged_geometry && let Some(receipt) = delta.as_ref().filter(|delta| delta.is_dense() || delta.size_id.is_some()) {
+        if tagged_geometry && let Some(receipt) = delta.as_ref() {
             self.commit_snapshot(candidate, policy.label, Some(receipt.page_id));
         } else {
             self.commit_or_merge_at(
@@ -338,57 +375,14 @@ impl Session {
             let _ = change.apply(&mut self.project, false);
             return Err(error);
         }
-        let delta = (delta_page == Some(change.page)).then(|| change.delta(&self.project, previous_revision, true));
-        self.last_work.changed_layers = change.roots.iter()
-            .filter(|change| rect_bits(change.before) != rect_bits(change.after)).count();
+        let delta = (delta_page == Some(change.page))
+            .then(|| change.delta(&self.project, previous_revision, true));
+        self.last_work.changed_layers = change
+            .roots
+            .iter()
+            .filter(|change| rect_bits(change.before) != rect_bits(change.after))
+            .count();
         self.commit_step(HistoryStep::LayoutRects(change), label);
-        Ok(delta)
-    }
-
-    fn execute_reversible(
-        &mut self,
-        change: crate::journal::ReversibleChange,
-        delta_page: Option<uuid::Uuid>,
-        label: &str,
-    ) -> Result<Option<crate::GeometryDelta>> {
-        let previous_revision = self.project.revision;
-        let revision = next_revision(previous_revision)?;
-        change.apply(&mut self.project, true)?;
-        self.project.revision = revision;
-        if let Err(error) = self.project.validate() {
-            self.project.revision = previous_revision;
-            let _ = change.apply(&mut self.project, false);
-            return Err(error);
-        }
-        let delta = (delta_page == Some(change.page_id)).then(|| {
-            let index = change.changes_geometry().then_some(change.index);
-            crate::GeometryDelta::single(
-                self.project.id,
-                previous_revision,
-                revision,
-                change.page_id,
-                index,
-                change.after.clone(),
-            )
-        });
-        self.last_work.changed_layers = usize::from(change.changes_geometry());
-        self.commit_step(HistoryStep::Change(change), label);
-        Ok(delta)
-    }
-
-    fn execute_responsive(
-        &mut self,
-        plan: crate::journal::ResponsivePlan,
-        delta_page: Option<uuid::Uuid>,
-        label: &str,
-    ) -> Result<Option<crate::GeometryDelta>> {
-        let previous_revision = self.project.revision;
-        let revision = next_revision(previous_revision)?;
-        let (change, delta) =
-            plan.commit(&mut self.project, previous_revision, revision, delta_page)?;
-        self.last_work.responsive_layouts = change.layouts();
-        self.last_work.changed_layers = change.changed_layers();
-        self.commit_step(HistoryStep::Responsive(change), label);
         Ok(delta)
     }
 
@@ -616,13 +610,13 @@ impl Session {
         &mut self,
         candidate: Project,
         label: &str,
-        dense_page: Option<uuid::Uuid>,
+        geometry_page: Option<uuid::Uuid>,
     ) {
         self.record_history_step(label);
         self.set_user_floor(candidate.revision);
         self.undo.push(HistoryStep::Snapshot(
             std::mem::replace(&mut self.project, candidate),
-            dense_page,
+            geometry_page,
         ));
         self.record_checkpoint(label);
         self.trim_history();
@@ -685,29 +679,20 @@ impl Session {
                 )
             })?
         };
-        let apply_step = |step: &HistoryStep, project: &mut Project, forward: bool| match step {
-            HistoryStep::Change(change) => change.apply(project, forward),
-            HistoryStep::Responsive(change) => change.apply(project, forward),
-            HistoryStep::LayoutRects(change) => change.apply(project, forward),
-            HistoryStep::Snapshot(..) => unreachable!("snapshot steps do not use the journal path"),
-        };
         let mut delta = None;
         let step = match step {
-            HistoryStep::Snapshot(mut candidate, dense_page) => {
+            HistoryStep::Snapshot(mut candidate, geometry_page) => {
                 candidate.revision = next_revision(self.project.revision)?;
                 candidate.carry_metadata(&self.project, transition);
                 candidate.validate()?;
-                if include_delta
-                    && let Some(page_id) = dense_page
-                {
-                    delta = crate::GeometryDelta::between(page_id, &self.project, &candidate)
-                        .filter(|delta| delta.is_dense() || delta.size_id.is_some());
+                if include_delta && let Some(page_id) = geometry_page {
+                    delta = crate::GeometryDelta::between(page_id, &self.project, &candidate);
                 }
                 self.finish_history_move(undo, candidate.revision);
                 let previous = std::mem::replace(&mut self.project, candidate);
-                HistoryStep::Snapshot(previous, dense_page)
+                HistoryStep::Snapshot(previous, geometry_page)
             }
-            step @ (HistoryStep::Change(_) | HistoryStep::Responsive(_) | HistoryStep::LayoutRects(_)) => {
+            HistoryStep::LayoutRects(change) => {
                 let previous_revision = self.project.revision;
                 let revision = next_revision(previous_revision)?;
                 let has_generation_metadata = self.project.latest_generation.is_some()
@@ -715,55 +700,24 @@ impl Session {
                 if has_generation_metadata {
                     let mut candidate = self.project.clone();
                     candidate.revision = revision;
-                    apply_step(&step, &mut candidate, !undo)?;
+                    change.apply(&mut candidate, !undo)?;
                     candidate.carry_metadata(&self.project, transition);
                     candidate.validate()?;
                     self.project = candidate;
                 } else {
-                    apply_step(&step, &mut self.project, !undo)?;
+                    change.apply(&mut self.project, !undo)?;
                     self.project.revision = revision;
                     if let Err(error) = self.project.validate() {
                         self.project.revision = previous_revision;
-                        let _ = apply_step(&step, &mut self.project, undo);
+                        let _ = change.apply(&mut self.project, undo);
                         return Err(error);
                     }
                 }
                 if include_delta && !has_generation_metadata {
-                    delta = match &step {
-                        HistoryStep::Change(change) => Some(crate::GeometryDelta::single(
-                            self.project.id,
-                            previous_revision,
-                            revision,
-                            change.page_id,
-                            change.changes_geometry().then_some(change.index),
-                            if undo {
-                                change.before.clone()
-                            } else {
-                                change.after.clone()
-                            },
-                        )),
-                        HistoryStep::Responsive(change) => {
-                            let page_elements = self
-                                .project
-                                .page(change.page_id())
-                                .map_or(0, |page| page.elements.len());
-                            let limit = (page_elements / 4).clamp(1, 64);
-                            change.geometry_delta(
-                                self.project.id,
-                                previous_revision,
-                                revision,
-                                !undo,
-                                limit,
-                            )
-                        }
-                        HistoryStep::LayoutRects(change) => {
-                            Some(change.delta(&self.project, previous_revision, !undo))
-                        }
-                        HistoryStep::Snapshot(..) => None,
-                    };
+                    delta = Some(change.delta(&self.project, previous_revision, !undo));
                 }
                 self.finish_history_move(undo, revision);
-                step
+                HistoryStep::LayoutRects(change)
             }
         };
         if undo {
@@ -847,9 +801,18 @@ mod tests {
         let mut merged = session.project().clone();
         merged.show_grid = !merged.show_grid;
         let grid = merged.show_grid;
-        session.commit_external_edit(revision, merged, "AI inline edit").unwrap();
+        session
+            .commit_external_edit(revision, merged, "AI inline edit")
+            .unwrap();
 
-        session.execute(revision, Command::RenameProject { name: "My edit".into() }).unwrap();
+        session
+            .execute(
+                revision,
+                Command::RenameProject {
+                    name: "My edit".into(),
+                },
+            )
+            .unwrap();
         assert!(session.project().show_grid == grid);
         assert_eq!(session.project().name, "My edit");
     }
@@ -1069,7 +1032,9 @@ mod tests {
         ordinary
             .execute(
                 original.revision,
-                Command::RenameProject { name: "  One  ".into() },
+                Command::RenameProject {
+                    name: "  One  ".into(),
+                },
             )
             .unwrap();
         assert_eq!(fast.project(), ordinary.project());
@@ -1244,12 +1209,14 @@ mod tests {
     fn rapid_code_css_patches_coalesce_and_undo_restores_exact_prior_code() {
         let mut session = session();
         let page_id = session.project().home_page_id;
+        let size_id = session.project().page(page_id).unwrap().base_size_id();
         let rev = session.project().revision;
         session
             .execute(
                 rev,
-                Command::InsertCodeElement {
+                Command::InsertLayoutCodeElement {
                     page_id,
+                    size_id,
                     parent_id: None,
                     element_id: "headline".into(),
                     tag: "h1".into(),
@@ -1263,7 +1230,14 @@ mod tests {
                 },
             )
             .unwrap();
-        let before_code = session.project().page(page_id).unwrap().base_size().code.clone().unwrap();
+        let before_code = session
+            .project()
+            .page(page_id)
+            .unwrap()
+            .base_size()
+            .code
+            .clone()
+            .unwrap();
         let before_undo = session.undo.len();
 
         for px in ["25px", "26px", "27px", "28px"] {
@@ -1273,8 +1247,9 @@ mod tests {
             session
                 .execute(
                     rev,
-                    Command::PatchPageCss {
+                    Command::PatchLayoutCss {
                         page_id,
+                        size_id,
                         selector_id: "headline".into(),
                         breakpoint_max_width: None,
                         declarations: decls,
@@ -1285,9 +1260,16 @@ mod tests {
         assert_eq!(
             session.undo.len(),
             before_undo + 1,
-            "four rapid PatchPageCss font-size updates coalesce into one undo step"
+            "four rapid PatchLayoutCss font-size updates coalesce into one undo step"
         );
-        let after_code = session.project().page(page_id).unwrap().base_size().code.as_ref().unwrap();
+        let after_code = session
+            .project()
+            .page(page_id)
+            .unwrap()
+            .base_size()
+            .code
+            .as_ref()
+            .unwrap();
         assert_eq!(
             crate::read_managed_css(&after_code.css, "headline", None)
                 .get("font-size")
@@ -1297,7 +1279,13 @@ mod tests {
 
         session.undo().unwrap();
         assert_eq!(
-            session.project().page(page_id).unwrap().base_size().code.as_ref(),
+            session
+                .project()
+                .page(page_id)
+                .unwrap()
+                .base_size()
+                .code
+                .as_ref(),
             Some(&before_code),
             "Ctrl+Z restores exact prior HTML/CSS bytes"
         );
@@ -1305,17 +1293,26 @@ mod tests {
 
     fn independent_fixture() -> (Project, uuid::Uuid, [uuid::Uuid; 2], [uuid::Uuid; 2]) {
         let mut project = Project::untitled(
-            "Independent web layouts".into(), crate::Appearance::Light, crate::CanvasTemplate::Website,
-        ).unwrap();
+            "Independent web layouts".into(),
+            crate::Appearance::Light,
+            crate::CanvasTemplate::Website,
+        )
+        .unwrap();
         let page = &mut project.pages[0];
         page.sizes.remove(1); // Desktop and Phone.
         let page_id = page.id;
         let mut sizes = [uuid::Uuid::nil(); 2];
         let mut layers = sizes;
         for (i, size) in page.sizes.iter_mut().enumerate() {
-            let element = crate::empty_element(crate::ElementKind::Box, crate::Rect {
-                x: i as f64 * 100., y: 40., width: 50., height: 60.,
-            });
+            let element = crate::empty_element(
+                crate::ElementKind::Box,
+                crate::Rect {
+                    x: i as f64 * 100.,
+                    y: 40.,
+                    width: 50.,
+                    height: 60.,
+                },
+            );
             sizes[i] = size.id;
             layers[i] = element.id;
             size.code = Some(crate::PageCode {
@@ -1332,38 +1329,64 @@ mod tests {
     #[test]
     fn layout_geometry_receipt_is_local_atomic_and_reversible() {
         let (project, page, [desktop, phone], [hero, _]) = independent_fixture();
-        let phone_bytes = serde_json::to_vec(project.page(page).unwrap().size(phone).unwrap()).unwrap();
-        let bytes_at = |project: &Project, size| serde_json::to_vec(project.page(page).unwrap().size(size).unwrap()).unwrap();
+        let phone_bytes =
+            serde_json::to_vec(project.page(page).unwrap().size(phone).unwrap()).unwrap();
+        let bytes_at = |project: &Project, size| {
+            serde_json::to_vec(project.page(page).unwrap().size(size).unwrap()).unwrap()
+        };
         let prior = bytes_at(&project, desktop);
-        let rect = crate::Rect { x: 30., ..project.element(hero).unwrap().1.rect };
-        let command = Command::UpdateElements { page_id: page, patches: vec![crate::ElementPatch {
-            id: hero, size_id: Some(desktop), rect: Some(rect), all_sizes: true, ..Default::default()
-        }] };
+        let rect = crate::Rect {
+            x: 30.,
+            ..project.element(hero).unwrap().1.rect
+        };
+        let command = Command::UpdateElements {
+            page_id: page,
+            patches: vec![crate::ElementPatch {
+                id: hero,
+                size_id: Some(desktop),
+                rect: Some(rect),
+                ..Default::default()
+            }],
+        };
         let mut session = Session::new(project.clone()).unwrap();
         let full = project.apply(project.revision, command.clone()).unwrap();
-        let delta = session.execute_with_geometry_delta(project.revision, command, Some(page)).unwrap().unwrap();
+        let delta = session
+            .execute_with_geometry_delta(project.revision, command, Some(page))
+            .unwrap()
+            .unwrap();
         assert_eq!(session.project(), &full);
         assert_eq!(session.last_work().project_clones, 0);
-        assert_eq!(session.last_work().responsive_layouts, 0);
         assert_eq!(session.history().position, 1);
-        assert_eq!(delta.size_id, Some(desktop));
+        assert_eq!(delta.size_id, desktop);
         assert_eq!(bytes_at(session.project(), phone), phone_bytes);
 
         let mut wire = serde_json::to_value(&delta).unwrap();
         wire["sizeId"] = serde_json::to_value(phone).unwrap();
         let mut mirror = Session::new(project.clone()).unwrap();
-        assert!(mirror.apply_geometry_delta(serde_json::from_value(wire).unwrap()).is_err());
+        assert!(
+            mirror
+                .apply_geometry_delta(serde_json::from_value(wire).unwrap())
+                .is_err()
+        );
         assert_eq!(mirror.project(), &project);
         let wire = serde_json::to_vec(&delta).unwrap();
         mirror.apply_geometry_delta(delta).unwrap();
         assert_eq!(mirror.project(), session.project());
-        assert!(mirror.apply_geometry_delta(serde_json::from_slice(&wire).unwrap()).is_err());
+        assert!(
+            mirror
+                .apply_geometry_delta(serde_json::from_slice(&wire).unwrap())
+                .is_err()
+        );
 
-        mirror.apply_geometry_delta(session.undo_with_geometry_delta().unwrap().unwrap()).unwrap();
+        mirror
+            .apply_geometry_delta(session.undo_with_geometry_delta().unwrap().unwrap())
+            .unwrap();
         assert_eq!(bytes_at(session.project(), desktop), prior);
         assert_eq!(bytes_at(session.project(), phone), phone_bytes);
         assert_eq!(mirror.project(), session.project());
-        mirror.apply_geometry_delta(session.redo_with_geometry_delta().unwrap().unwrap()).unwrap();
+        mirror
+            .apply_geometry_delta(session.redo_with_geometry_delta().unwrap().unwrap())
+            .unwrap();
         assert_eq!(mirror.project(), session.project());
         assert_eq!(bytes_at(session.project(), phone), phone_bytes);
     }
@@ -1372,43 +1395,154 @@ mod tests {
     fn layout_ownership_guards_structural_and_code_edits_and_duplication() {
         let (project, page, [desktop, phone], [hero, phone_hero]) = independent_fixture();
         let mut session = Session::new(project.clone()).unwrap();
-        let execute = |session: &mut Session, command| session.execute(session.project().revision, command);
+        let execute =
+            |session: &mut Session, command| session.execute(session.project().revision, command);
         let mobile = project.page(page).unwrap().size(phone).unwrap().clone();
-        let edited = crate::empty_element(crate::ElementKind::Box, project.element(hero).unwrap().1.rect);
+        let edited = crate::empty_element(
+            crate::ElementKind::Box,
+            project.element(hero).unwrap().1.rect,
+        );
         let added = edited.id;
-        execute(&mut session, Command::InsertElements {
-            page_id: page, size_id: Some(desktop), parent_id: None, index: 1, elements: vec![edited],
-            picture_data_uri: None,
-        }).unwrap();
+        execute(
+            &mut session,
+            Command::InsertElements {
+                page_id: page,
+                size_id: Some(desktop),
+                parent_id: None,
+                index: 1,
+                elements: vec![edited],
+                picture_data_uri: None,
+            },
+        )
+        .unwrap();
         let before = session.project().clone();
-        assert!(execute(&mut session, Command::UpdateElements { page_id: page, patches: vec![
-            crate::ElementPatch { id: added, size_id: Some(desktop), visible: Some(false), ..Default::default() },
-            crate::ElementPatch { id: phone_hero, size_id: Some(desktop), visible: Some(false), ..Default::default() },
-        ] }).is_err());
+        assert!(
+            execute(
+                &mut session,
+                Command::UpdateElements {
+                    page_id: page,
+                    patches: vec![
+                        crate::ElementPatch {
+                            id: added,
+                            size_id: Some(desktop),
+                            visible: Some(false),
+                            ..Default::default()
+                        },
+                        crate::ElementPatch {
+                            id: phone_hero,
+                            size_id: Some(desktop),
+                            visible: Some(false),
+                            ..Default::default()
+                        },
+                    ]
+                }
+            )
+            .is_err()
+        );
         assert_eq!(session.project(), &before);
-        assert!(execute(&mut session, Command::GroupElements { page_id: page, ids: vec![hero, phone_hero] }).is_err());
-        assert!(execute(&mut session, Command::LinkElements { ids: vec![hero, phone_hero], source_id: Some(hero) }).is_err());
+        assert!(
+            execute(
+                &mut session,
+                Command::GroupElements {
+                    page_id: page,
+                    ids: vec![hero, phone_hero]
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            execute(
+                &mut session,
+                Command::LinkElements {
+                    ids: vec![hero, phone_hero],
+                    source_id: Some(hero)
+                }
+            )
+            .is_err()
+        );
         assert_eq!(session.project(), &before);
         let added_rect = session.project().element(added).unwrap().1.rect;
-        execute(&mut session, Command::MoveElements { moves: vec![crate::ElementMove {
-            id: added, to_page_id: page, to_parent_id: None, size_id: Some(desktop), index: 0,
-            all_sizes: false, rect: added_rect,
-        }] }).unwrap();
+        execute(
+            &mut session,
+            Command::MoveElements {
+                moves: vec![crate::ElementMove {
+                    id: added,
+                    to_page_id: page,
+                    to_parent_id: None,
+                    size_id: Some(desktop),
+                    index: 0,
+                    rect: added_rect,
+                }],
+            },
+        )
+        .unwrap();
         let document = session.project().page(page).unwrap();
-        assert_eq!(document.size(desktop).unwrap().elements.iter().map(|layer| layer.id).collect::<Vec<_>>(), [added, hero]);
+        assert_eq!(
+            document
+                .size(desktop)
+                .unwrap()
+                .elements
+                .iter()
+                .map(|layer| layer.id)
+                .collect::<Vec<_>>(),
+            [added, hero]
+        );
         assert_eq!(document.size(phone), Some(&mobile));
-        execute(&mut session, Command::RemoveElements { page_id: page, ids: vec![added] }).unwrap();
-        let mut code = session.project().page(page).unwrap().size(desktop).unwrap().code.clone().unwrap();
+        execute(
+            &mut session,
+            Command::RemoveElements {
+                page_id: page,
+                ids: vec![added],
+            },
+        )
+        .unwrap();
+        let mut code = session
+            .project()
+            .page(page)
+            .unwrap()
+            .size(desktop)
+            .unwrap()
+            .code
+            .clone()
+            .unwrap();
         code.css.push_str("p { display: block; }");
-        execute(&mut session, Command::SetLayoutCode { page_id: page, size_id: desktop, code }).unwrap();
-        let mut target = session.project().page(page).unwrap().size(desktop).unwrap().clone();
+        execute(
+            &mut session,
+            Command::SetLayoutCode {
+                page_id: page,
+                size_id: desktop,
+                code,
+            },
+        )
+        .unwrap();
+        let mut target = session
+            .project()
+            .page(page)
+            .unwrap()
+            .size(desktop)
+            .unwrap()
+            .clone();
         target.id = uuid::Uuid::new_v4();
         target.label = "Copy".into();
         let id = target.id;
-        let source_before = session.project().page(page).unwrap().size(desktop).unwrap().clone();
-        execute(&mut session, Command::DuplicatePageSize {
-            page_id: page, source_size_id: desktop, size: target, moves: vec![], reference: vec![],
-        }).unwrap();
+        let source_before = session
+            .project()
+            .page(page)
+            .unwrap()
+            .size(desktop)
+            .unwrap()
+            .clone();
+        execute(
+            &mut session,
+            Command::DuplicatePageSize {
+                page_id: page,
+                source_size_id: desktop,
+                size: target,
+                moves: vec![],
+                reference: vec![],
+            },
+        )
+        .unwrap();
         let document = session.project().page(page).unwrap();
         assert_eq!(document.size(desktop), Some(&source_before));
         assert_eq!(document.size(phone), Some(&mobile));
@@ -1417,12 +1551,29 @@ mod tests {
         assert_ne!(copy_id, hero);
         assert_ne!(copy_id, phone_hero);
         let duplication_code = duplicated.code.as_ref().unwrap();
-        for source in [&duplication_code.html, &duplication_code.css, &duplication_code.js] {
+        for source in [
+            &duplication_code.html,
+            &duplication_code.css,
+            &duplication_code.js,
+        ] {
             assert!(source.contains(&copy_id.to_string()) && !source.contains(&hero.to_string()));
         }
-        execute(&mut session, Command::RemoveElements { page_id: page, ids: vec![copy_id] }).unwrap();
-        assert_eq!(session.project().page(page).unwrap().size(desktop), Some(&source_before));
-        assert_eq!(session.project().page(page).unwrap().size(phone), Some(&mobile));
+        execute(
+            &mut session,
+            Command::RemoveElements {
+                page_id: page,
+                ids: vec![copy_id],
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            session.project().page(page).unwrap().size(desktop),
+            Some(&source_before)
+        );
+        assert_eq!(
+            session.project().page(page).unwrap().size(phone),
+            Some(&mobile)
+        );
     }
 
     #[test]
@@ -1430,19 +1581,51 @@ mod tests {
         let (project, page, [desktop, phone], [hero, phone_hero]) = independent_fixture();
         let mut session = Session::new(project.clone()).unwrap();
         let rect = project.element(hero).unwrap().1.rect;
-        let command = |size_id| Command::MoveElements { moves: vec![crate::ElementMove {
-            id: hero, to_page_id: page, to_parent_id: None, size_id, index: 1,
-            all_sizes: false, rect,
-        }] };
+        let command = |size_id| Command::MoveElements {
+            moves: vec![crate::ElementMove {
+                id: hero,
+                to_page_id: page,
+                to_parent_id: None,
+                size_id,
+                index: 1,
+                rect,
+            }],
+        };
         let revision = session.project().revision;
         session.execute(revision, command(None)).unwrap();
-        assert_eq!(session.project().element_with_size(hero).unwrap().1.id, desktop);
+        assert_eq!(
+            session.project().element_with_size(hero).unwrap().1.id,
+            desktop
+        );
         let revision = session.project().revision;
         session.execute(revision, command(Some(phone))).unwrap();
-        assert_eq!(session.project().element_with_size(hero).unwrap().1.id, phone);
-        assert!(session.project().page(page).unwrap().size(desktop).unwrap().elements.is_empty());
-        assert_eq!(session.project().element_with_size(phone_hero).unwrap().1.id, phone);
+        assert_eq!(
+            session.project().element_with_size(hero).unwrap().1.id,
+            phone
+        );
+        assert!(
+            session
+                .project()
+                .page(page)
+                .unwrap()
+                .size(desktop)
+                .unwrap()
+                .elements
+                .is_empty()
+        );
+        assert_eq!(
+            session
+                .project()
+                .element_with_size(phone_hero)
+                .unwrap()
+                .1
+                .id,
+            phone
+        );
         session.undo().unwrap();
-        assert_eq!(session.project().page(page).unwrap().sizes, project.page(page).unwrap().sizes);
+        assert_eq!(
+            session.project().page(page).unwrap().sizes,
+            project.page(page).unwrap().sizes
+        );
     }
 }

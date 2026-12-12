@@ -1,9 +1,9 @@
 use crate::model::normalized_swatch;
 use crate::model::{attachment_id, reference_picture_name};
 use crate::{
-    Error, Result, limits::MAX_REFERENCE_ITEMS, model::PageSize, model::PendingRequest,
-    model::Project, model::Rect, model::ReferenceItem, model::ReferenceKind,
-    model::ReferencePlacement, model::RequestTarget, validation::ensure,
+    Error, Result, limits::MAX_REFERENCE_ITEMS, model::PendingRequest, model::Project, model::Rect,
+    model::ReferenceItem, model::ReferenceKind, model::ReferencePlacement, model::RequestTarget,
+    validation::ensure,
 };
 use std::collections::BTreeSet;
 use uuid::Uuid;
@@ -49,7 +49,10 @@ impl Project {
             self.reference,
             item,
             MAX_REFERENCE_ITEMS,
-            format!("A reference holds at most {} items.", crate::limits::MAX_REFERENCE_ITEMS),
+            format!(
+                "A reference holds at most {} items.",
+                crate::limits::MAX_REFERENCE_ITEMS
+            ),
             "This reference item already exists."
         )
     }
@@ -64,31 +67,13 @@ impl Project {
         color: Option<String>,
     ) -> Result<()> {
         let has_content = text.is_some() || url.is_some() || title.is_some() || color.is_some();
-        let independent = self.independent_layouts();
         let item = self.reference_mut(item_id)?;
         if let Some(rect) = rect {
             if (rect.width != item.rect.width || rect.height != item.rect.height)
-                && let ReferenceKind::Element { element, size } = &mut item.kind
+                && let ReferenceKind::Element { element } = &mut item.kind
             {
-                let resized = Rect {
-                    width: rect.width,
-                    height: rect.height,
-                    ..element.rect
-                };
-                if let Some(size) = size.filter(|_| !independent) {
-                    let original = element
-                        .overrides
-                        .get(&size)
-                        .and_then(|over| over.rect)
-                        .unwrap_or(element.rect);
-                    element.overrides.entry(size).or_default().rect = Some(Rect {
-                        width: rect.width,
-                        height: rect.height,
-                        ..original
-                    });
-                } else {
-                    element.rect = resized;
-                }
+                element.rect.width = rect.width;
+                element.rect.height = rect.height;
             }
             item.rect = rect;
         }
@@ -149,15 +134,7 @@ impl Project {
             rect.width >= 0.0 && rect.height >= 0.0,
             "Layer dimensions cannot be negative.",
         )?;
-        let independent = self.independent_layouts();
-        let source = size_id;
-        let reference_size = if independent {
-            None // A stored v15 reference is already sized artwork, not an override.
-        } else {
-            let base = self.page(page_id)?.base_size_id();
-            size_id.filter(|id| *id != base)
-        };
-        let roots = self.edit_roots_mut(page_id, source, [element_id])?;
+        let roots = self.edit_roots_mut(page_id, size_id, [element_id])?;
         let element = crate::elements::remove_element(roots, element_id)
             .ok_or_else(|| Error("This layer no longer exists.".into()))?;
         let item_id = Uuid::new_v4();
@@ -181,7 +158,6 @@ impl Project {
             },
             kind: ReferenceKind::Element {
                 element: Box::new(element),
-                size: reference_size,
             },
         });
         Ok(())
@@ -330,49 +306,8 @@ impl Project {
             };
         let mut request: Option<(String, Vec<crate::attachments::RequestAttachment>)> = None;
         let restored = matches!(&item.kind, ReferenceKind::Element { .. });
-        let independent = self.independent_layouts();
         let mut element = match item.kind {
-            ReferenceKind::Element { element, size } => {
-                let mut element = *element;
-                if independent && let Some(size) = size {
-                    crate::elements::apply_size_overrides(std::slice::from_mut(&mut element), size);
-                }
-                let page = self.page(page_id)?;
-                fn rebase(
-                    element: &mut crate::elements::Element,
-                    sizes: &[PageSize],
-                    source: Option<Uuid>,
-                ) {
-                    if element
-                        .overrides
-                        .keys()
-                        .any(|id| !sizes.iter().any(|size| size.id == *id))
-                    {
-                        if let Some(over) = source.and_then(|id| element.overrides.get(&id)) {
-                            if let Some(text) = &over.text {
-                                element.text = text.clone();
-                            }
-                            if let Some(rect) = over.rect {
-                                element.rect = rect;
-                            }
-                            if let Some(style) = &over.style {
-                                element.style = style.clone();
-                            }
-                            if let Some(layout) = &over.layout {
-                                element.layout = layout.clone();
-                            }
-                        }
-                        element
-                            .overrides
-                            .retain(|id, _| sizes.iter().any(|size| size.id == *id));
-                    }
-                    for child in &mut element.children {
-                        rebase(child, sizes, source);
-                    }
-                }
-                rebase(&mut element, &page.sizes, size);
-                element
-            }
+            ReferenceKind::Element { element } => *element,
             ReferenceKind::Image { picture, .. } => {
                 let mut element =
                     crate::element_edit::empty_element(crate::elements::ElementKind::Image, rect);
@@ -417,51 +352,23 @@ impl Project {
                 element
             }
         };
-        let page = self.page(page_id)?;
-        ensure(
-            size_id.is_none_or(|id| page.sizes.iter().any(|size| size.id == id)),
-            "This boundary size no longer exists.",
-        )?;
         if restored {
-            if let Some(size) = size_id.filter(|id| !independent && *id != page.base_size_id()) {
-                let original = element
-                    .overrides
-                    .get(&size)
-                    .and_then(|over| over.rect)
-                    .unwrap_or(element.rect);
-                element.overrides.entry(size).or_default().rect = Some(Rect {
-                    x: rect.x,
-                    y: rect.y,
-                    ..original
-                });
-            } else {
-                element.rect.x = rect.x;
-                element.rect.y = rect.y;
-            }
+            element.rect.x = rect.x;
+            element.rect.y = rect.y;
         } else {
             element.rect = rect;
         }
-        let target_size = if independent {
-            // Already-sized v15 artwork must never regain a legacy override.
-            fn clear_overrides(element: &mut crate::Element) {
-                element.overrides.clear();
-                for child in &mut element.children {
-                    clear_overrides(child);
-                }
-            }
-            clear_overrides(&mut element);
-            Some(self.edit_layout_id(page_id, size_id, [])?)
-        } else {
-            size_id.or(Some(page.base_size_id()))
-        };
-        self.edit_roots_mut(page_id, target_size, [])?.push(element.clone());
+        let target_size = self.edit_layout_id(page_id, size_id, [])?;
+        let element_id = element.id;
+        self.edit_roots_mut(page_id, Some(target_size), [])?
+            .push(element);
         for request in &mut self.requests {
             for target in &mut request.targets {
                 if matches!(target, RequestTarget::Reference { id } if *id == item_id) {
                     *target = RequestTarget::Element {
                         page: page_id,
-                        size: target_size,
-                        id: element.id,
+                        size: Some(target_size),
+                        id: element_id,
                     };
                 }
             }
@@ -474,8 +381,8 @@ impl Project {
                 attachments,
                 targets: vec![RequestTarget::Element {
                     page: page_id,
-                    size: target_size,
-                    id: element.id,
+                    size: Some(target_size),
+                    id: element_id,
                 }],
                 area: None,
                 requested_at: "reference".into(),

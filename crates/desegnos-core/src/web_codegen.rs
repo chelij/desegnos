@@ -380,20 +380,6 @@ fn markup(
             escape(language),
             escape(source)
         )),
-        Text if element.overrides.values().any(|over| over.text.is_some()) => {
-            out.push_str(&format!(
-                "<span data-desegnos-text=\"base\">{}</span>",
-                escape(&element.text)
-            ));
-            for (size, over) in &element.overrides {
-                if let Some(text) = &over.text {
-                    out.push_str(&format!(
-                        "<span data-desegnos-text=\"{size}\">{}</span>",
-                        escape(text)
-                    ));
-                }
-            }
-        }
         _ => out.push_str(&escape(&element.text)),
     }
     for child in &element.children {
@@ -490,26 +476,6 @@ impl Declarations {
         let mut css = String::new();
         for (property, value, reset) in self.effective() {
             if !reset {
-                css.push_str(&format!("{property}:{value};"));
-            }
-        }
-        css
-    }
-
-    fn diff(&self, base: &Declarations) -> String {
-        let mut base_values: BTreeMap<&str, &str> = BTreeMap::new();
-        for (property, value, reset) in base.effective() {
-            if !reset {
-                base_values.insert(property, value);
-            }
-        }
-        let mut css = String::new();
-        for (property, value, reset) in self.effective() {
-            let changed = match base_values.get(property) {
-                Some(base) => *base != value,
-                None => !reset,
-            };
-            if changed {
                 css.push_str(&format!("{property}:{value};"));
             }
         }
@@ -990,26 +956,6 @@ fn declarations(element: &Element, parent: &ElementLayout, fonts: &mut Fonts) ->
     css
 }
 
-fn text_size_rules(elements: &[Element], size: Uuid, css: &mut String) {
-    for element in elements {
-        if matches!(element.kind, ElementKind::Text)
-            && element.overrides.values().any(|over| over.text.is_some())
-        {
-            let active = if element
-                .overrides
-                .get(&size)
-                .is_some_and(|over| over.text.is_some())
-            {
-                size.to_string()
-            } else {
-                "base".into()
-            };
-            css.push_str(&format!(".{}>[data-desegnos-text]{{display:none}}\n.{}>[data-desegnos-text=\"{active}\"]{{display:contents}}\n", class(element.id), class(element.id)));
-        }
-        text_size_rules(&element.children, size, css);
-    }
-}
-
 fn rules(
     elements: &[Element],
     parent: &ElementLayout,
@@ -1090,7 +1036,7 @@ fn collect_fonts(element: &Element, fonts: &mut Fonts) {
 pub(super) fn authored_artwork_css(
     project: &Project,
     page: &crate::Page,
-    layout: Option<Uuid>,
+    layout: Uuid,
 ) -> String {
     fn declarations(elements: &[Element], css: &mut String) {
         use std::fmt::Write;
@@ -1104,51 +1050,10 @@ pub(super) fn authored_artwork_css(
             declarations(&element.children, css);
         }
     }
-    if let Some(layout) = layout {
-        let mut css = String::new();
-        declarations(&crate::resolve_for_size(project, page, layout), &mut css);
-        if !css.is_empty() {
-            css.insert(0, '\n');
-        }
-        return css;
-    }
-    fn has_transform(elements: &[Element]) -> bool {
-        elements.iter().any(|e| {
-            e.style.artwork_transform.is_some()
-                || e.overrides.values().any(|over| over.style.as_ref().is_some_and(|s| s.artwork_transform.is_some()))
-                || has_transform(&e.children)
-        })
-    }
-    if !has_transform(&page.elements)
-        && !project.linked.values().any(|link| has_transform(std::slice::from_ref(&link.master)))
-    {
-        return String::new();
-    }
-    let mut sizes: Vec<_> = page.sizes.iter().collect();
-    sizes.sort_by_key(|size| (size.width, size.id));
-    sizes.dedup_by_key(|size| size.width);
-    let mut rules = Vec::with_capacity(sizes.len());
-    for size in &sizes {
-        let mut css = String::new();
-        declarations(&crate::resolve_for_size(project, page, size.id), &mut css);
-        rules.push(css);
-    }
     let mut css = String::new();
-    let mut prev = 0;
-    for end in 1..=rules.len() {
-        if end < rules.len() && rules[prev] == rules[end] {
-            continue;
-        }
-        if !rules[prev].is_empty() {
-            let mut query = Vec::new();
-            if prev > 0 { query.push(format!("(min-width:{}px)", sizes[prev].width)); }
-            if end < sizes.len() { query.push(format!("(width < {}px)", sizes[end].width)); }
-            css.push('\n');
-            if !query.is_empty() { css.push_str(&format!("@media {}{{\n", query.join(" and "))); }
-            css.push_str(&rules[prev]);
-            if !query.is_empty() { css.push_str("}\n"); }
-        }
-        prev = end;
+    declarations(&crate::elements::resolve_layout_elements(project, page, layout), &mut css);
+    if !css.is_empty() {
+        css.insert(0, '\n');
     }
     css
 }
@@ -1190,7 +1095,7 @@ pub(super) fn behaviour_markers<'a>(
 #[derive(Clone, Copy)]
 pub(super) struct WebPage<'a> {
     pub page: &'a crate::Page,
-    pub layout: Option<Uuid>,
+    pub layout: &'a crate::model::PageSize,
     pub html_file: &'a str,
     pub css_file: &'a str,
     pub scheme: &'a str,
@@ -1215,44 +1120,22 @@ pub(super) fn render_page(
         max_width,
         framed,
     } = target;
-    let mut sizes: Vec<_> = page
-        .sizes
-        .iter()
-        .filter(|size| layout.is_none_or(|id| size.id == id))
-        .collect();
-    sizes.sort_by_key(|size| (size.width, size.id));
-    let resolved: Vec<_> = sizes
-        .iter()
-        .map(|size| crate::elements::resolve_for_size(project, page, size.id))
-        .collect();
+    let elements = crate::elements::resolve_layout_elements(project, page, layout.id);
     let mut fonts = Fonts::default();
-    for element in resolved.iter().flatten() {
+    for element in &elements {
         collect_fonts(element, &mut fonts);
     }
     for text in &project.styles.text {
         fonts.family(&text.font_family, text.weight, text.italic);
     }
-    let initially_hidden: BTreeSet<_> = resolved.iter()
-        .flat_map(|elements| initially_hidden_ids(elements))
-        .collect();
-    let selected = layout.unwrap_or_else(|| page.base_size_id());
+    let initially_hidden = initially_hidden_ids(&elements).into_iter().collect();
     let mut html = String::new();
-    if let Some(index) = sizes.iter().position(|size| size.id == selected) {
-        for element in &resolved[index] {
-            markup(
-                element,
-                plan,
-                &page.path,
-                markers,
-                &initially_hidden,
-                framed,
-                &mut html,
-            );
-        }
+    for element in &elements {
+        markup(element, plan, &page.path, markers, &initially_hidden, framed, &mut html);
     }
     let mut css = format!(
         "html,body{{margin:0;padding:0;overflow-x:clip;}}\n.desegnos-viewport{{container-type:inline-size;width:100%;max-width:{}px;margin:0 auto;overflow-x:clip;}}\n.desegnos-page{{position:relative;width:100%;isolation:isolate;}}\n",
-        max_width.unwrap_or_else(|| sizes.last().map_or(1, |size| size.width))
+        max_width.unwrap_or(layout.width)
     );
     css.push_str("[data-desegnos-id][hidden]{display:none!important;}\n");
     if plan.assets.iter().any(|asset| asset.path.ends_with(".svg")) {
@@ -1273,48 +1156,15 @@ pub(super) fn render_page(
         css.push_str(&format!("{property}:{value};"));
     }
     css.push_str("}\n");
-    let mut base_page: Option<Declarations> = None;
-    let mut base_rules: Option<BTreeMap<Uuid, Declarations>> = None;
-    for (index, size) in sizes.iter().enumerate() {
-        if index > 0 {
-            css.push_str(&format!("@media (min-width:{}px){{\n", size.width));
-        }
-        let elements = &resolved[index];
-        css.push_str(&format!("/* size:{} */\n", size.id));
-        let page_css = page_declarations(size, elements, page);
-        let mut sorted = BTreeMap::new();
-        rules(elements, &ElementLayout::Free, &mut fonts, &mut sorted);
-        text_size_rules(elements, size.id, &mut css);
-        match (&base_page, &base_rules) {
-            (Some(base_page), Some(base_rules)) => {
-                let declarations = page_css.diff(base_page);
-                if !declarations.is_empty() {
-                    css.push_str(&format!(".desegnos-page{{{declarations}}}\n"));
-                }
-                for (id, declarations) in &sorted {
-                    let block = match base_rules.get(id) {
-                        Some(base) => declarations.diff(base),
-                        None => declarations.block(),
-                    };
-                    if !block.is_empty() {
-                        css.push_str(&format!(".{}{{{block}}}\n", class(*id)));
-                    }
-                }
-            }
-            _ => {
-                css.push_str(&format!(".desegnos-page{{{}}}\n", page_css.block()));
-                for (id, declarations) in &sorted {
-                    let block = declarations.block();
-                    if !block.is_empty() {
-                        css.push_str(&format!(".{}{{{block}}}\n", class(*id)));
-                    }
-                }
-            }
-        }
-        base_page = Some(page_css);
-        base_rules = Some(sorted);
-        if index > 0 {
-            css.push_str("}\n");
+    css.push_str(&format!("/* size:{} */\n", layout.id));
+    let page_css = page_declarations(layout, &elements, page);
+    css.push_str(&format!(".desegnos-page{{{}}}\n", page_css.block()));
+    let mut sorted = BTreeMap::new();
+    rules(&elements, &ElementLayout::Free, &mut fonts, &mut sorted);
+    for (id, declarations) in sorted {
+        let block = declarations.block();
+        if !block.is_empty() {
+            css.push_str(&format!(".{}{{{block}}}\n", class(id)));
         }
     }
     let behaviour_script = if !behaviours {
@@ -1350,15 +1200,14 @@ mod tests {
     use super::*;
     use crate::export::*;
     use crate::{
-        element_edit::empty_element, elements::ElementOverride, elements::ElementStroke,
+        element_edit::empty_element, elements::ElementStroke,
         elements::InputType, model::Appearance, model::BoundaryKind, model::PageSize,
         model::PointerKind, model::Rect, model::Viewport,
     };
     use crate::{model::ExportRecord, model::Pointer, model::PointerSource, model::PointerTarget};
 
-    // This suite preserves the v14 responsive projection as a migration oracle.
     fn project() -> Project {
-        let mut project = Project::new(
+        Project::new(
             "Export".into(),
             Viewport {
                 width: 800,
@@ -1366,9 +1215,7 @@ mod tests {
             },
             Appearance::Light,
         )
-        .unwrap();
-        project.schema_version = crate::layout_migration::LEGACY_LAYOUT_SCHEMA_VERSION;
-        project
+        .unwrap()
     }
 
     fn element(kind: ElementKind) -> Element {
@@ -1415,58 +1262,56 @@ mod tests {
     #[test]
     fn authored_artwork_is_projected_only_at_its_responsive_size() {
         let mut project = project();
+        let desktop = project.pages[0].base_size_id();
         let phone = add_size(&mut project, "Phone", 390, 844, BoundaryKind::Screen, 1200., 0.);
         let mut layer = element(ElementKind::Box);
         let id = layer.id;
-        let mut style = layer.style.clone();
-        style.artwork_transform = Some(crate::LayerAffine([1., 0., 0.5, 1., 7., 4.]));
-        layer.overrides.insert(phone, ElementOverride {style:Some(style), ..Default::default()});
+        layer.style.artwork_transform = Some(crate::LayerAffine([1., 0., 0.5, 1., 7., 4.]));
         let page = &mut project.pages[0];
-        page.elements.push(layer);
+        page.sizes[1].elements.push(layer);
         let css = "main{display:grid}";
-        page.code = Some(crate::PageCode {
+        page.sizes[1].code = Some(crate::PageCode {
             html: format!("<main><div data-d=\"{id}\"></div></main>"),
             css: css.to_owned(),
             js: String::new(),
         });
-        let output = exported_css(&project);
-        assert!(output.starts_with(css));
-        assert!(output.contains("@media (width < 800px)"));
-        assert!(output.contains("matrix(1.00000000,0.00000000,0.50000000,1.00000000,7.00000,4.00000)"));
-        lightningcss::stylesheet::StyleSheet::parse(&output, Default::default()).unwrap();
-        assert_eq!(project.pages[0].code.as_ref().unwrap().css, css);
-    }
-
-    #[test]
-    fn sized_text_keeps_both_labels_and_selects_the_matching_breakpoint() {
-        let mut project = project();
-        let phone = add_size(&mut project, "Phone", 390, 844, BoundaryKind::Screen, 1200.0, 0.0);
-        let mut text = element(ElementKind::Text);
-        text.text = "Desktop label".into();
-        text.overrides.insert(
-            phone,
-            ElementOverride {
-                text: Some("Phone label".into()),
-                ..Default::default()
-            },
-        );
-        project.pages[0].elements.push(text);
         let bundle = direct_export_bundle(&project, &[]).unwrap();
-        let html = std::str::from_utf8(&bundle.files["index.html"]).unwrap();
-        let css = std::str::from_utf8(&bundle.files["index.css"]).unwrap();
-        assert!(html.contains("Desktop label</span>"));
-        assert!(html.contains("Phone label</span>"));
-        assert!(css.contains(&format!(
-            "[data-desegnos-text=\"{phone}\"]{{display:contents}}"
-        )));
-        assert!(css.contains("[data-desegnos-text=\"base\"]{display:contents}"));
+        let desktop_file = crate::responsive_export::layout_files("index.html", desktop.as_u128());
+        let phone_file = crate::responsive_export::layout_files("index.html", phone.as_u128());
+        let output = std::str::from_utf8(&bundle.files[&phone_file.css]).unwrap();
+        assert!(output.starts_with(css));
+        let matrix = "matrix(1.00000000,0.00000000,0.50000000,1.00000000,7.00000,4.00000)";
+        assert!(output.contains(matrix));
+        assert!(!std::str::from_utf8(&bundle.files[&desktop_file.css]).unwrap().contains(matrix));
+        lightningcss::stylesheet::StyleSheet::parse(output, Default::default()).unwrap();
+        assert_eq!(project.pages[0].sizes[1].code.as_ref().unwrap().css, css);
     }
 
     #[test]
-    fn hidden_layers_keep_normal_display_and_inline_visibility_tracks_sizes() {
+    fn generated_labels_are_isolated_in_their_layout_documents() {
         let mut project = project();
-        let base = project.pages[0].base_size_id();
-        let phone = add_size(&mut project, "Phone", 390, 844, BoundaryKind::Screen, 1000.0, 0.0);
+        let desktop = project.pages[0].base_size_id();
+        let phone = add_size(&mut project, "Phone", 390, 844, BoundaryKind::Screen, 1200., 0.);
+        for (index, label) in ["Desktop label", "Phone label"].into_iter().enumerate() {
+            let mut text = element(ElementKind::Text);
+            text.text = label.into();
+            project.pages[0].sizes[index].elements.push(text);
+        }
+        let bundle = direct_export_bundle(&project, &[]).unwrap();
+        for (size, expected, absent) in [
+            (desktop, "Desktop label", "Phone label"),
+            (phone, "Phone label", "Desktop label"),
+        ] {
+            let layout = crate::responsive_export::layout_files("index.html", size.as_u128());
+            let html = std::str::from_utf8(&bundle.files[&layout.html]).unwrap();
+            assert!(html.contains(expected), "{html}");
+            assert!(!html.contains(absent), "{html}");
+        }
+    }
+
+    #[test]
+    fn hidden_layers_keep_normal_display_without_extra_visibility_markup() {
+        let mut project = project();
         let mut elements = vec![
             element(ElementKind::Text),
             element(ElementKind::Button),
@@ -1482,24 +1327,7 @@ mod tests {
         for element in &mut elements {
             element.visible = false;
         }
-        let mut responsive = element(ElementKind::Box);
-        responsive.overrides.insert(
-            phone,
-            ElementOverride {
-                hidden: true,
-                ..Default::default()
-            },
-        );
-        elements.push(responsive);
-        elements[0].visible = true;
-        elements[0].overrides.insert(
-            base,
-            ElementOverride {
-                hidden: true,
-                ..Default::default()
-            },
-        );
-        project.pages[0].elements = elements.clone().into();
+        project.pages[0].sizes[0].elements = elements.clone().into();
         let bundle = direct_export_bundle(&project, &[]).unwrap();
         let html = std::str::from_utf8(&bundle.files["index.html"]).unwrap();
         let css = std::str::from_utf8(&bundle.files["index.css"]).unwrap();
@@ -1514,20 +1342,9 @@ mod tests {
             );
             assert!(!tag.contains(" hidden"));
         }
-        let phone_css = css
-            .split(&format!("/* size:{phone} */"))
-            .nth(1)
-            .unwrap()
-            .split("@media")
-            .next()
-            .unwrap();
-        let base_css = css.split(&format!("/* size:{base} */")).nth(1).unwrap();
-        assert!(rule_of(phone_css, elements[0].id).contains("--desegnos-initial-display:block;"));
-        assert!(rule_of(base_css, elements[0].id).contains("--desegnos-initial-display:none;"));
-        assert!(rule_of(phone_css, elements[1].id).contains("display:flex;"));
-        assert!(rule_of(phone_css, elements[2].id).contains("display:grid;"));
-        assert!(rule_of(phone_css, elements[5].id).contains("--desegnos-initial-display:none;"));
-        assert!(rule_of(base_css, elements[5].id).contains("--desegnos-initial-display:block;"));
+        assert!(rule_of(css, elements[0].id).contains("--desegnos-initial-display:none;"));
+        assert!(rule_of(css, elements[1].id).contains("display:flex;"));
+        assert!(rule_of(css, elements[2].id).contains("display:grid;"));
         assert!(
             !css.replace("--desegnos-initial-display:none;", "")
                 .replace("[data-desegnos-id][hidden]{display:none!important;}", "")
@@ -1556,8 +1373,8 @@ mod tests {
         );
         let mut instance = element(ElementKind::Group);
         instance.link = Some(definition_id);
-        project.pages[0].elements.push(instance);
-        let resolved = crate::elements::resolve_for_size(
+        project.pages[0].sizes[0].elements.push(instance);
+        let resolved = crate::elements::resolve_layout_elements(
             &project,
             &project.pages[0],
             project.pages[0].base_size_id(),
@@ -1584,7 +1401,7 @@ mod tests {
             let mut project = project();
             let mut field = element(ElementKind::Textarea);
             field.text = text.into();
-            project.pages[0].elements.push(field);
+            project.pages[0].sizes[0].elements.push(field);
             let bundle = direct_export_bundle(&project, &[]).unwrap();
             let html = std::str::from_utf8(&bundle.files["index.html"]).unwrap();
             let parsed = dom_query::Document::from(html);
@@ -1596,8 +1413,6 @@ mod tests {
 
     fn dense_project(count: usize) -> Project {
         let mut project = project();
-        let tablet = add_size(&mut project, "Tablet", 600, 900, BoundaryKind::Screen, 0.0, 0.0);
-        let phone = add_size(&mut project, "Phone", 390, 844, BoundaryKind::Screen, 0.0, 0.0);
         let mut elements = Vec::new();
         for index in 0..count {
             let kind = if index % 3 == 0 {
@@ -1629,25 +1444,9 @@ mod tests {
                 layer.style.shadow.color = Some("#00000033".into());
                 layer.style.opacity = 0.9;
             }
-            if index % 10 == 0 {
-                for (id, width) in [(tablet, 120.0), (phone, 90.0)] {
-                    layer.overrides.insert(
-                        id,
-                        ElementOverride {
-                            rect: Some(Rect {
-                                x: layer.rect.x,
-                                y: layer.rect.y,
-                                width,
-                                height: layer.rect.height,
-                            }),
-                            ..Default::default()
-                        },
-                    );
-                }
-            }
             elements.push(layer);
         }
-        project.pages[0].elements = elements.into();
+        project.pages[0].sizes[0].elements = elements.into();
         project
     }
 
@@ -1663,52 +1462,6 @@ mod tests {
     }
 
     #[test]
-    fn a_size_override_emits_only_the_declarations_it_changes() {
-        let mut project = project();
-        let tablet = add_size(&mut project, "Tablet", 600, 900, BoundaryKind::Screen, 0.0, 0.0);
-        add_size(&mut project, "Phone", 390, 844, BoundaryKind::Screen, 0.0, 0.0);
-        let mut changed = element(ElementKind::Box);
-        changed.overrides.insert(
-            tablet,
-            ElementOverride {
-                rect: Some(Rect {
-                    x: 12.0,
-                    y: 24.0,
-                    width: 100.0,
-                    height: 40.0,
-                }),
-                ..Default::default()
-            },
-        );
-        let unchanged = element(ElementKind::Box);
-        project.pages[0].elements = vec![changed.clone(), unchanged.clone()].into();
-        let css = exported_css(&project);
-        assert!(css.contains(&format!(
-            ".{}{{position:absolute;left:{};top:{};width:{};height:{};",
-            class(changed.id),
-            length(12.0),
-            length(24.0),
-            length(160.0),
-            length(40.0)
-        )));
-        let start = css.find("@media (min-width:600px){").expect("tablet query");
-        let media = &css[start..];
-        let media = &media[..media.find("\n}\n").expect("tablet query end")];
-        let rule = rule_of(media, changed.id);
-        assert!(
-            rule.contains(&format!("width:{};", length(100.0))),
-            "{rule}"
-        );
-        for property in ["height:", "left:", "top:", "display:", "background:"] {
-            assert!(!rule.contains(property), "{property} repeated in {rule}");
-        }
-        assert!(
-            !media.contains(&format!(".{}{{", class(unchanged.id))),
-            "a layer with no change still wrote a rule"
-        );
-    }
-
-    #[test]
     fn a_plain_layer_states_only_what_it_paints() {
         let mut project = project();
         let mut plain = element(ElementKind::Box);
@@ -1716,7 +1469,7 @@ mod tests {
         let mut text = element(ElementKind::Text);
         text.text = "Hi".into();
         let image = element(ElementKind::Image);
-        project.pages[0].elements = vec![plain.clone(), text.clone(), image.clone()].into();
+        project.pages[0].sizes[0].elements = vec![plain.clone(), text.clone(), image.clone()].into();
         let css = exported_css(&project);
         let rule = rule_of(&css, plain.id);
         for property in [
@@ -1795,7 +1548,7 @@ mod tests {
         let mut bundled = regular.clone();
         bundled.id = Uuid::new_v4();
         bundled.style.text_style.font_family = "Archivo".into();
-        project.pages[0].elements = vec![
+        project.pages[0].sizes[0].elements = vec![
             regular.clone(),
             bold.clone(),
             italic.clone(),
@@ -1839,7 +1592,7 @@ mod tests {
         let mut text = element(ElementKind::Text);
         text.text = "Hello".into();
         text.style.text_style.font_family = family.into();
-        project.pages[0].elements = vec![text.clone()].into();
+        project.pages[0].sizes[0].elements = vec![text.clone()].into();
         let bundle = direct_export_bundle(&project, &[]).unwrap();
         let css = std::str::from_utf8(&bundle.files["index.css"]).unwrap();
         assert!(
@@ -1915,7 +1668,7 @@ mod tests {
                     control.text = "GET TICKETS".into();
                     control.style.text_style.align = align;
                     control.style.text_style.decoration = decoration;
-                    project.pages[0].elements = vec![control.clone()].into();
+                    project.pages[0].sizes[0].elements = vec![control.clone()].into();
                     let bundle = direct_export_bundle(&project, &[]).unwrap();
                     let css = std::str::from_utf8(&bundle.files["index.css"]).unwrap();
                     let rule = rule_of(css, control.id);
@@ -1941,7 +1694,7 @@ mod tests {
         let mut project = project();
         let mut text = element(ElementKind::Text);
         text.text = "Hello".into();
-        project.pages[0].elements = vec![text].into();
+        project.pages[0].sizes[0].elements = vec![text].into();
         let bundle = direct_export_bundle(&project, &[]).unwrap();
         assert!(!bundle.files.contains_key(BEHAVIOURS_FILE));
         let html = std::str::from_utf8(&bundle.files["index.html"]).unwrap();
@@ -2118,40 +1871,13 @@ mod tests {
     }
 
     #[test]
-    fn linked_size_text_css_never_clips_to_measured_boxes() {
-        let mut project = dense_project(0);
+    fn generated_text_css_never_clips_to_measured_boxes() {
+        let mut project = project();
         let mut text = element(ElementKind::Text);
         text.text = "Welcome to Nightfall".into();
-        text.style.sizing.width = crate::elements::SizingMode::Fit;
-        text.style.sizing.height = crate::elements::SizingMode::Fit;
-        for size in project.pages[0].sizes.iter().skip(1) {
-            let mut style = text.style.clone();
-            style.sizing.width = crate::elements::SizingMode::Fixed;
-            style.sizing.height = crate::elements::SizingMode::Fixed;
-            text.overrides.insert(
-                size.id,
-                ElementOverride {
-                    rect: Some(Rect {
-                        x: 20.0,
-                        y: 40.0,
-                        width: 185.0,
-                        height: 29.0,
-                    }),
-                    style: Some(style),
-                    automatic: true,
-                    ..Default::default()
-                },
-            );
-        }
-        project.pages[0].elements = vec![text.clone()].into();
-        for size in &project.pages[0].sizes {
-            let resolved = crate::elements::resolve_for_size(&project, &project.pages[0], size.id);
-            let css =
-                declarations(&resolved[0], &ElementLayout::Free, &mut Fonts::default()).block();
-            assert!(css.contains("width:max-content;height:auto;"), "{css}");
-            assert!(!css.contains("overflow:hidden;"), "{css}");
-            assert!(!css.contains("height:calc("), "{css}");
-        }
+        text.style.sizing.width = crate::elements::SizingMode::Fixed;
+        text.style.sizing.height = crate::elements::SizingMode::Fixed;
+        project.pages[0].sizes[0].elements.push(text.clone());
         let bundle = direct_export_bundle(&project, &[]).unwrap();
         let css = std::str::from_utf8(&bundle.files["index.css"]).unwrap();
         let selector = format!(".{}{{", class(text.id));
@@ -2228,30 +1954,22 @@ mod tests {
     }
 
     #[test]
-    fn each_breakpoint_uses_its_own_pixel_space() {
+    fn each_breakpoint_uses_its_own_pixel_space_and_page_height() {
         let mut project = project();
-        let base = project.pages[0].base_size().width;
-        add_size(&mut project, "Phone", 390, 844, BoundaryKind::Page, 1000.0, 0.0);
-        let css = exported_css(&project);
-        assert!(css.contains("100cqw / 390"), "{css}");
-        assert!(css.contains(&format!("100cqw / {base}")), "{css}");
+        let desktop = project.pages[0].base_size_id();
+        let phone = add_size(&mut project, "Phone", 390, 844, BoundaryKind::Page, 1000.0, 0.0);
+        let tablet = add_size(&mut project, "Tablet", 600, 900, BoundaryKind::Page, 1500.0, 0.0);
+        let bundle = direct_export_bundle(&project, &[]).unwrap();
+        for (size, width, height) in [(desktop, 800, 600), (tablet, 600, 900), (phone, 390, 844)] {
+            let layout = crate::responsive_export::layout_files("index.html", size.as_u128());
+            let css = std::str::from_utf8(&bundle.files[&layout.css]).unwrap();
+            assert!(css.contains(&format!("100cqw / {width}")), "{css}");
+            assert!(css.contains(&format!("height:calc({height} * var(--desegnos-unit))")), "{css}");
+        }
     }
 
     #[test]
-    fn breakpoints_restore_values_that_match_the_smallest_size() {
-        let mut project = project();
-        add_size(&mut project, "Phone", 390, 600, BoundaryKind::Page, 1000.0, 0.0);
-        add_size(&mut project, "Tablet", 600, 900, BoundaryKind::Page, 1500.0, 0.0);
-        let css = exported_css(&project);
-        let desktop = css.split("@media (min-width:800px)").nth(1).unwrap();
-        assert!(
-            desktop.contains("height:calc(600 * var(--desegnos-unit))"),
-            "{desktop}"
-        );
-    }
-
-    #[test]
-    fn codegen_covers_kinds_layouts_and_size_overrides_deterministically() {
+    fn codegen_covers_element_kinds_and_layout_modes_deterministically() {
         let mut project = project();
         let kinds = vec![
             ElementKind::Box,
@@ -2304,38 +2022,11 @@ mod tests {
         elements[2].rotation = 15.0;
         elements[2].style.opacity = 0.5;
         elements[2].style.shadow.color = Some("#123456".into());
-        let phone = Uuid::new_v4();
-        elements[2].overrides.insert(
-            phone,
-            ElementOverride {
-                rect: Some(Rect {
-                    x: 8.0,
-                    y: 16.0,
-                    width: 100.0,
-                    height: 30.0,
-                }),
-                ..Default::default()
-            },
-        );
-        elements[3].overrides.insert(
-            phone,
-            ElementOverride {
-                hidden: true,
-                ..Default::default()
-            },
-        );
-        project.pages[0].elements = elements.into();
-        project.pages[0].sizes.push(PageSize {
-            id: phone,
-            label: "Phone".into(),
-            width: 390,
-            height: 844,
-            kind: BoundaryKind::Screen,
-            x: 1000.0,
-            y: 0.0,
-            elements: Default::default(),
-            code: None,
-        });
+        elements[3].visible = false;
+        let size = &mut project.pages[0].sizes[0];
+        size.elements = elements.into();
+        size.width = 390;
+        size.kind = BoundaryKind::Screen;
         let one = direct_export_bundle(&project, &[]).unwrap();
         let two = direct_export_bundle(&project, &[]).unwrap();
         assert_eq!(one.files, two.files);
@@ -2368,7 +2059,6 @@ mod tests {
             "display:flex",
             "display:grid",
             "grid-template-columns:repeat(2",
-            "@media (min-width:800px)",
             "100cqw / 390",
             "rotate(15deg)",
             "opacity:0.5",
@@ -2387,7 +2077,7 @@ mod tests {
         let source_id = source.id;
         let target = element(ElementKind::Box);
         let target_id = target.id;
-        project.pages[0].elements = vec![source, target].into();
+        project.pages[0].sizes[0].elements = vec![source, target].into();
         let page_id = project.pages[0].id;
         for comment in ["Toggle target", "Focus target"] {
             project.pointers.push(Pointer {
@@ -2462,7 +2152,7 @@ mod tests {
         );
         let cached_plan = plan_export(&project, &[], Uuid::new_v4()).unwrap();
         assert_eq!(reused_export_behaviour_count(&project, &cached_plan), 2);
-        project.pages[0].elements[0].text = "New label".into();
+        project.pages[0].sizes[0].elements[0].text = "New label".into();
         let reused = direct_export_bundle(&project, &[]).unwrap();
         assert_ne!(initial.files["index.html"], reused.files["index.html"]);
         assert_eq!(initial.files["index.css"], reused.files["index.css"]);
@@ -2487,7 +2177,7 @@ mod tests {
         assert_eq!(changed.pointers.len(), 1);
         assert_eq!(reused_export_behaviour_count(&project, &changed), 1);
         assert_eq!(changed.pointers[0].id, project.pointers[0].id);
-        project.pages[0].elements[1]
+        project.pages[0].sizes[0].elements[1]
             .children
             .push(element(ElementKind::Text));
         assert_eq!(
@@ -2515,8 +2205,7 @@ mod tests {
 
     #[test]
     fn an_embed_frames_a_project_page_file_with_scripts_and_never_the_page_itself() {
-        let mut project = project();
-        project.schema_version = crate::model::SCHEMA_VERSION;
+        let project = project();
         let mut project = project
             .apply(
                 project.revision,
@@ -2539,14 +2228,13 @@ mod tests {
                 },
             )
             .unwrap();
-        project.schema_version = crate::layout_migration::LEGACY_LAYOUT_SCHEMA_VERSION;
         let mut own = element(ElementKind::Embed);
         own.url = Some("/about".into());
         let mut external = element(ElementKind::Embed);
         external.url = Some("https://example.test/map".into());
         let mut itself = element(ElementKind::Embed);
         itself.url = Some(project.pages[0].path.clone());
-        project.pages[0].elements = vec![own.clone(), external.clone(), itself.clone()].into();
+        project.pages[0].sizes[0].elements = vec![own.clone(), external.clone(), itself.clone()].into();
         let bundle = direct_export_bundle(&project, &[]).unwrap();
         let html = std::str::from_utf8(&bundle.files["index.html"]).unwrap();
         assert!(
