@@ -3,6 +3,7 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { toolchainEnvironment } from './toolchain.mjs';
 import { runCommand } from './run.mjs';
+import { cefWorkerExecutable } from './prepare-cef.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 
@@ -14,14 +15,18 @@ export async function buildRelease({ run = (program, args, options) => runComman
   await run(process.execPath, [join(root, 'scripts/run.mjs'), 'tauri', 'build', '--no-bundle', '--features', 'custom-protocol', '--config', join(root, 'target/gpui-sidecar/tauri.gpui.conf.json')], { env: buildEnv });
   const metadata = JSON.parse(await run('cargo', ['metadata', '--offline', '--no-deps', '--format-version', '1'], { env, capture: true }));
   const target = env.CARGO_BUILD_TARGET;
-  const windows = target ? target.includes('windows') : platform === 'win32';
+  const targetPlatform = target ? (target.includes('windows') ? 'win32' : target.includes('darwin') ? 'darwin' : 'linux') : platform;
+  const windows = targetPlatform === 'win32';
   const binary = join(metadata.target_directory, ...(target ? [target] : []), 'release', windows ? 'desegnos.exe' : 'desegnos');
   const editor = join(metadata.target_directory, ...(target ? [target] : []), 'release', windows ? 'desegnos-gpui.exe' : 'desegnos-gpui');
+  const cefWorker = join(metadata.target_directory, ...(target ? [target] : []), 'release', 'cef', cefWorkerExecutable(targetPlatform));
   await inspect(editor);
+  await inspect(cefWorker);
   const information = await inspect(binary);
   console.log(`${binary}: ${information.size} bytes; modified ${information.mtime.toISOString()}`);
+  console.log(`CEF runtime: ${cefWorker}`);
   if (platform === 'linux' && (!target || target.includes('linux'))) {
-    await run(process.execPath, [join(root, 'tests/native/gpui-editor.mjs')], { env: {...env, GPUI_EDITOR_BINARY:binary, GPUI_EDITOR_WRAPPER:'1', DESEGNOS_NATIVE_BINARY:binary} });
+    await run(process.execPath, [join(root, 'tests/native/gpui-editor.mjs'), '--osr'], { env: {...env, GPUI_EDITOR_BINARY:binary, GPUI_EDITOR_WRAPPER:'1', DESEGNOS_NATIVE_BINARY:binary} });
   } else console.log('Skipping guarded Xvfb startup check: it requires a Linux host and Linux executable.');
 }
 

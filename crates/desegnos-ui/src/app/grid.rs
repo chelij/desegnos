@@ -660,6 +660,10 @@ pub(super) struct GridImage {
 }
 
 impl GridImage {
+    pub(super) fn retire(self, window: &mut Window) {
+        let _ = window.drop_image(self.image);
+    }
+
     fn new(key: GridKey) -> Self {
         let frame = key.rasterise();
         Self {

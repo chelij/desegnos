@@ -4,6 +4,7 @@ import {fileURLToPath} from 'node:url';
 import {runCommand} from './run.mjs';
 import {toolchainEnvironment} from './toolchain.mjs';
 import {homedir} from 'node:os';
+import {patchWaylandSeat} from './gpui-wayland-seat.mjs';
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'..');
 const original=`impl rwh::HasWindowHandle for X11Window {
     fn window_handle(&self) -> Result<rwh::WindowHandle<'_>, rwh::HandleError> {
@@ -262,6 +263,8 @@ await patchGpuiFile('platform/blade/blade_renderer.rs', [[
   `        self.last_sync_point = Some(sync_point);
         self.atlas.reclaim_upload_belt();`,
 ]]);
+
+await patchWaylandSeat(patchGpuiFile);
 
 const windowSourcePath = join(destination,'src/window.rs');
 const windowSource = await readFile(windowSourcePath,'utf8');

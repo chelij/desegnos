@@ -6,6 +6,7 @@ import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 import { runCommand } from './run.mjs';
 import { toolchainEnvironment } from './toolchain.mjs';
+import { verifyMacCefRuntime } from './verify-cef-macos.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 export const cefVersion = '156.0.34+g69a489b+chromium-156.0.8078.129';
@@ -32,8 +33,24 @@ export function cefBundleConfig(runtime, target) {
   }
   const resources = { [runtime]: 'cef/' };
   return target.includes('windows')
-    ? { resources, windows: { nsis: { installerHooks: join(root, 'src-tauri', 'windows', 'cef-runtime.nsh') } } }
-    : { resources };
+    ? { resources, windows: {
+      nsis: { installerHooks: join(root, 'src-tauri', 'windows', 'cef-runtime.nsh') },
+      wix: {
+        fragmentPaths: [join(root, 'src-tauri', 'windows', 'cef-runtime.wxs')],
+        componentRefs: ['DesegnosCefRuntimeAcl'],
+      },
+    } }
+    : {
+      resources,
+      // libcef is a bundled shared library, so the launcher's link scan
+      // does not see these runtime dependencies.
+      linux: {
+        deb: { depends: ['libasound2 | libasound2t64', 'libcups2 | libcups2t64', 'libgbm1',
+          'libnspr4', 'libnss3', 'libudev1', 'libxcomposite1', 'libxdamage1', 'libxrandr2', 'libxkbcommon0'] },
+        rpm: { depends: ['alsa-lib', 'cups-libs', 'mesa-libgbm', 'nspr', 'nss',
+          'systemd-libs', 'libXcomposite', 'libXdamage', 'libXrandr', 'libxkbcommon'] },
+      },
+    };
 }
 
 export function cefPlatform(platform, arch, target) {
@@ -125,6 +142,12 @@ export async function prepareCef({
   }
   await run('cmake', ['--install', build, '--config', configuration, '--prefix', destination], { env, cwd: root });
   if (!await exists(join(destination, triplet.executable))) throw new Error(`CEF worker missing after installation in ${destination}`);
+  if (platform === 'darwin') {
+    await verifyMacCefRuntime(join(destination, 'desegnos-cef-worker.app'), {
+      arch: triplet.arch,
+      run: (program, args) => run(program, args, { env, cwd: root }),
+    });
+  }
   await writeFile(stamp, receipt);
   return join(destination, triplet.executable);
 }

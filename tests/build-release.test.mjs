@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { join } from 'node:path';
 import { buildRelease, localProfile } from '../scripts/build-release.mjs';
+import { cefWorkerExecutable } from '../scripts/prepare-cef.mjs';
 
 for (const [platform, target, executable, startup] of [
   ['win32', undefined, 'desegnos.exe', false],
@@ -28,7 +29,12 @@ for (const [platform, target, executable, startup] of [
     assert.equal(calls[2].program, 'cargo');
     assert.deepEqual(calls[2].args, ['metadata', '--offline', '--no-deps', '--format-version', '1']);
     const binary = join('custom target', 'directory', ...(target ? [target] : []), 'release', executable);
-    assert.deepEqual(inspected, [join('custom target', 'directory', ...(target ? [target] : []), 'release', executable.replace('desegnos','desegnos-gpui')), binary]);
+    const output = join('custom target', 'directory', ...(target ? [target] : []), 'release');
+    assert.deepEqual(inspected, [
+      join(output, executable.replace('desegnos','desegnos-gpui')),
+      join(output, 'cef', cefWorkerExecutable(target?.includes('windows') ? 'win32' : platform)),
+      binary,
+    ]);
     assert.equal(calls.length, startup ? 4 : 3);
     if (startup) { assert.match(calls[3].args[0], /gpui-editor\.mjs$/); assert.equal(calls[3].options.env.DESEGNOS_NATIVE_BINARY, binary); }
     assert.deepEqual(calls[0].options.env, { ...env, ...localProfile });
@@ -50,4 +56,15 @@ test('a failed release build stops before inspecting or launching an executable'
     calls++; throw new Error('build failed');
   }, inspect: async () => assert.fail('must not inspect a stale binary') }), /build failed/);
   assert.equal(calls, 1);
+});
+
+test('a missing installed CEF worker prevents the guarded release launch', async () => {
+  const calls = [];
+  await assert.rejects(buildRelease({ platform: 'linux', env: {},
+    run: async (program, args) => { calls.push(args); return JSON.stringify({ target_directory: 'target' }); },
+    inspect: async path => {
+      if (path.endsWith(join('cef', 'desegnos-cef-worker'))) throw new Error('CEF worker not staged');
+      return { size: 1, mtime: new Date(0) };
+    } }), /CEF worker not staged/);
+  assert.equal(calls.length, 3);
 });

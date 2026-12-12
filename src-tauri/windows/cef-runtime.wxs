@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Fragment>
+    <!-- Include this fragment through Tauri's componentRefs without replacing
+         its pinned installer template or changing its upgrade identity. -->
+    <DirectoryRef Id="INSTALLDIR">
+      <Component Id="DesegnosCefRuntimeAcl" Guid="C3361AEA-4DA4-4E71-9DB8-9C633A58F7E1">
+        <RegistryValue Root="HKLM" Key="Software\Desegnos\CEF"
+                       Name="RuntimeAcl" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </DirectoryRef>
+    <!-- Same language-independent low-privilege package SID and read/execute
+         mask as NSIS. Run the system utility directly, never via a shell. -->
+    <CustomAction Id="DesegnosSetCefRuntimeAcl"
+                  Directory="INSTALLDIR"
+                  ExeCommand="&quot;[SystemFolder]icacls.exe&quot; &quot;[INSTALLDIR]cef&quot; /grant &quot;*S-1-15-2-2:(OI)(CI)(RX)&quot;"
+                  Execute="deferred" Impersonate="no" Return="check" />
+    <InstallExecuteSequence>
+      <Custom Action="DesegnosSetCefRuntimeAcl" After="InstallFiles">NOT (REMOVE~="ALL")</Custom>
+    </InstallExecuteSequence>
+  </Fragment>
+</Wix>

@@ -6,14 +6,15 @@ import {copyFile,mkdir,mkdtemp,readFile,writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {promisify} from 'node:util';
+import {verifyResponsiveBreakpoints} from './responsive-browser.mjs';
 
 const exec = promisify(execFile);
-const desktopPaint = '#a9452a', editedPaint = '#244ac3', mobilePaint = '#257d52';
+const desktopPaint = '#a9452a', editedPaint = '#244ac3', tabletPaint = '#674ca8', mobilePaint = '#257d52';
 
 function authored(elementId, name, color) {
   return {
-    html:`<!doctype html><html><head><meta charset="utf-8"></head><body><main data-d="${elementId}">${name}</main></body></html>`,
-    css:`html,body{margin:0;width:100%;height:100%}[data-d="${elementId}"]{width:100%;height:100%;background:${color}}`,
+    html:`<!doctype html><html><head><meta charset="utf-8"></head><body><main id="shared-headline" data-d="${elementId}">${name}</main></body></html>`,
+    css:`html,body{margin:0;width:100%;height:100%}#shared-headline[data-d="${elementId}"]{width:100%;height:100%;background:${color}}`,
     js:'',
   };
 }
@@ -94,13 +95,14 @@ export async function verifyIndependentLayouts({call,folder,root}) {
   assert.equal(project.schemaVersion,15);
   const desktop = layout('Desktop',1440,0,desktopPaint);
   const mobile = layout('Mobile',390,1600,mobilePaint);
+  const tablet = layout('Tablet',768,2100,tabletPaint);
   const pageId = randomUUID();
   const edit = async command => {
     ({project}=await call('edit_project',{revision:project.revision,command}));
   };
   const getLayout = id => project.pages.find(page=>page.id===pageId).sizes.find(size=>size.id===id);
   await edit({type:'create_boundary',page:{id:pageId,name:'Adaptive page',path:'/',included:true,
-    output:'webpage',sizes:[desktop,mobile],background:'#ffffff'}});
+    output:'webpage',sizes:[desktop,tablet,mobile],background:'#ffffff'}});
   const projectPath = join(folder,'responsive.desegnos');
   let saved = await call('save_untitled_project',{name:'Native independent layouts',path:projectPath});
   assert.equal(saved.status,'saved');
@@ -117,7 +119,7 @@ export async function verifyIndependentLayouts({call,folder,root}) {
   assert.deepEqual(getLayout(desktop.id).elements[0].rect,shiftedRect,'Desktop geometry edit did not apply');
   assert.equal(JSON.stringify(getLayout(mobile.id)),mobileBytes,'Desktop geometry and code must not change Mobile bytes');
 
-  const duplicate = {id:randomUUID(),label:'Copy',width:1000,height:500,x:2100,y:0,kind:'page'};
+  const duplicate = {id:randomUUID(),label:'Copy',width:1000,height:500,x:3000,y:0,kind:'page'};
   await edit({type:'duplicate_page_size',page_id:pageId,source_size_id:desktop.id,size:duplicate});
   const copy = getLayout(duplicate.id);
   const copyLayer = copy.elements[0];
@@ -157,9 +159,14 @@ export async function verifyIndependentLayouts({call,folder,root}) {
   assert.doesNotMatch(shell,/<script(?:\s|>)/i,'Responsive layout switching must not require runtime script');
   await verifyBrowser(folder,entry,1440,editedPaint);
   await verifyBrowser(folder,entry,390,mobilePaint);
+  const breakpoints = await verifyResponsiveBreakpoints(folder,entry,[
+    {label:desktop.label,width:desktop.width,text:'New desktop',modelId:desktopLayer.id,color:editedPaint},
+    {label:tablet.label,width:tablet.width,text:tablet.label,modelId:tablet.elements[0].id,color:tabletPaint},
+    {label:mobile.label,width:mobile.width,text:mobile.label,modelId:mobile.elements[0].id,color:mobilePaint},
+  ]);
   await writeFile(join(folder,'layout-result.json'),JSON.stringify({
     migratedWithoutWriting:true, untouchedMobile:true, freshIdsAndCode:true,
-    responsiveBrowser:{desktop:1440,mobile:390,noSwitcherScript:true},
+    responsiveBrowser:{desktop:1440,tablet:768,mobile:390,noSwitcherScript:true,...breakpoints},
   },null,2));
-  console.log('PASS: v14 opens without rewriting, Desktop changes preserve Mobile, duplicates remap IDs, and public export paints at 1440px / 390px.');
+  console.log('PASS: v14 opens without rewriting, Desktop changes preserve Mobile, duplicates remap IDs, and Chromium selects one independently styled export layout at each breakpoint.');
 }
