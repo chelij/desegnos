@@ -37,9 +37,8 @@ pub(crate) fn scope_for(
                         .iter()
                         .find(|item| item.id == *page)
                         .is_some_and(|item| {
-                            let roots = if project.schema_version < 15 { Some(&item.elements) }
-                                else { size.and_then(|id| item.size(id)).map(|layout| &layout.elements) };
-                            roots.is_some_and(|roots| roots.iter().any(|el| el.id == *id))
+                            size.and_then(|id| item.size(id))
+                                .is_some_and(|layout| layout.elements.iter().any(|el| el.id == *id))
                         })
                     {
                         root_target_pages.insert(*page);
@@ -50,9 +49,7 @@ pub(crate) fn scope_for(
                     if let Some(page) = project.pages.iter().find(|item| item.id == *page) {
                         let size = size.unwrap_or_else(|| page.base_size_id());
                         target_sizes.entry(page.id).or_default().insert(size);
-                        let roots = if project.schema_version < 15 { Some(&page.elements) }
-                            else { page.size(size).map(|layout| &layout.elements) };
-                        for element in roots.into_iter().flatten() {
+                        for element in page.size(size).into_iter().flat_map(|layout| &layout.elements) {
                             allowed.extend(project.element_subtree_ids(element.id));
                             let (_, pages) = project.editable_element_ids(page.id, element.id);
                             boundary_pages.extend(pages);

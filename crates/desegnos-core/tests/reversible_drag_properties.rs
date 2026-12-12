@@ -256,7 +256,6 @@ fn single_layer_move_matches_project_apply_and_undoes_to_the_original_bytes() {
                 ..element.rect
             },
             size_id: Some(size_id),
-            all_sizes: false,
         }],
     };
     let expected = base.apply(base.revision, command.clone()).unwrap();
@@ -340,7 +339,6 @@ fn reversible_moves_keep_revisions_monotonic_through_undo_and_redo() {
                     ..current
                 },
                 size_id: Some(size_id),
-                all_sizes: false,
             }],
         };
         let revision = before.revision;

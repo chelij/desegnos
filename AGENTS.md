@@ -37,23 +37,20 @@ Start at [the project map](docs/PROJECT_MAP.md). GPUI owns the editor; `src-taur
   adopting them. Reorders or broad/global edits return the complete workspace. The editor
   reuses unrelated canvas surfaces and hit regions only when no picture, identity, playback,
   width preview or dependent internal embed needs a general refresh.
-- The responsive journal only handles isolated geometry edits on simple visual roots with
-  automatically managed narrower sizes. Preserve the full edit path for overlap, manual
-  overrides, Fit and linked content; use the full project as the parity oracle. A compact
-  receipt cannot represent changed boundary heights, so return full state in that case.
+- Each layout owns its artwork and page code. Edit the active (page, layout) only; copying
+  or adapting another layout requires an explicit command. Keep v14 decoding in the
+  migration module and leave the original file unchanged until explicit Save.
+- Compact geometry edits include the owning page/layout and match the full command path.
+  Use full validation for nested or Fit content and return full state for broad edits.
 - Explicit recovery loads its selected autosave once under ownership. Keep saved-head
   validation and refresh the recovery list after activation. A saved manifest can map more
   than one part name to the same address; batched loads must reconstruct every name.
 - A multi-boundary Properties edit is one atomic canvas command and one history entry.
   Single-boundary edits keep their existing command.
 
-- Both responsive edit paths share one base sibling preparation across narrower sizes.
-  It is local to one edit; base structure must remain unchanged while the linked sizes
-  are being adapted. Do not cache across project revisions or duplicate packing rules.
-
 - Undo/Redo can opt in to the existing compact geometry receipt with the current project
-  id and revision. Snapshot steps, broad changes, linked boundary height changes, and
-  generation metadata still return full state. The editor captures the revision at send
+  id and revision. Snapshot steps, broad changes, and generation metadata still return
+  full state. The editor captures the revision at send
   time and resynchronizes instead of replaying stale history.
 
 ## Rendering and pictures

@@ -398,7 +398,6 @@ impl AppView {
                     rect: reference_rect,
                     kind: ReferenceKind::Element {
                         element: Box::new(element),
-                        size: None,
                     },
                 };
                 self.reference = Some(item.id);

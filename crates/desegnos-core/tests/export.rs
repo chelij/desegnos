@@ -18,7 +18,7 @@ fn rect(x: f64, y: f64, width: f64, height: f64) -> Rect {
 }
 
 fn project() -> Project {
-    let mut project = Project::new(
+    Project::new(
         "Export".into(),
         Viewport {
             width: 800,
@@ -26,9 +26,7 @@ fn project() -> Project {
         },
         Appearance::Light,
     )
-    .unwrap();
-    project.schema_version = 14;
-    project
+    .unwrap()
 }
 
 fn apply(project: &Project, command: Command) -> Project {
@@ -122,27 +120,26 @@ fn excluded_boundaries_can_be_previewed_without_joining_the_full_export() {
 }
 
 #[test]
-fn export_packet_lists_hidden_hooks_including_nested_and_size_overrides() {
+fn export_packet_lists_hidden_hooks_per_layout_including_nested_elements() {
     let (mut project, _) = webpage_project();
     let mut parent = empty_element(ElementKind::Group, rect(0.0, 0.0, 300.0, 200.0));
     let mut child = empty_element(ElementKind::Text, rect(0.0, 0.0, 100.0, 20.0));
     child.visible = false;
     let child_id = child.id;
-    let parent_id = parent.id;
     parent.children.push(child);
-    let phone = Uuid::new_v4();
-    parent.overrides.insert(
-        phone,
-        desegnos_core::ElementOverride {
-            hidden: true,
-            ..Default::default()
-        },
-    );
-    project.pages[0].elements.push(parent);
+    project.pages[0].sizes[0].elements.push(parent);
+
+    let mut phone_parent = empty_element(ElementKind::Group, rect(0.0, 0.0, 280.0, 160.0));
+    phone_parent.visible = false;
+    let phone_parent_id = phone_parent.id;
+    let mut phone_child = empty_element(ElementKind::Text, rect(0.0, 0.0, 80.0, 24.0));
+    phone_child.visible = false;
+    let phone_child_id = phone_child.id;
+    phone_parent.children.push(phone_child);
     project.pages[0].sizes.push(PageSize {
-        elements: Default::default(),
+        elements: vec![phone_parent].into(),
         code: None,
-        id: phone,
+        id: Uuid::new_v4(),
         label: "Phone".into(),
         width: 390,
         height: 844,
@@ -150,6 +147,7 @@ fn export_packet_lists_hidden_hooks_including_nested_and_size_overrides() {
         x: 1000.0,
         y: 0.0,
     });
+    project.validate().unwrap();
     let plan = plan_export(&project, &[], Uuid::new_v4()).unwrap();
     let design = plan
         .markdown
@@ -167,7 +165,7 @@ fn export_packet_lists_hidden_hooks_including_nested_and_size_overrides() {
     );
     assert_eq!(
         sizes[1]["initiallyHiddenIds"],
-        serde_json::json!([parent_id, child_id])
+        serde_json::json!([phone_parent_id, phone_child_id])
     );
     assert!(
         plan.markdown
@@ -727,8 +725,9 @@ fn website_captures_become_boundaries_elements_script_notes_and_pointers() {
     assert_eq!(page.output, OutputType::Webpage);
     assert_eq!(page.sizes.len(), 1);
     assert_eq!(page.sizes[0].width, 1440);
-    assert!(!page.elements.is_empty());
+    assert!(!page.base_size().elements.is_empty());
     let boxed = page
+        .base_size()
         .elements
         .iter()
         .find(|element| element.kind == ElementKind::Box)
@@ -773,7 +772,7 @@ fn website_captures_become_boundaries_elements_script_notes_and_pointers() {
     let again = import_website(&[import_website_capture()], &BTreeMap::new(), &project).unwrap();
     assert_eq!(again.pages[0].path, "/example");
     assert_eq!(again.pages[0].id, page.id);
-    assert_eq!(again.pages[0].elements[0].id, page.elements[0].id);
+    assert_eq!(again.pages[0].base_size().elements[0].id, page.base_size().elements[0].id);
 }
 
 fn import_website_capture() -> WebCapture {
@@ -824,16 +823,17 @@ fn importing_a_website_command_is_one_undo_step() {
 }
 
 #[test]
-fn phone_captures_never_give_text_a_layout_override() {
+fn phone_and_desktop_captures_have_independent_geometry_and_artwork() {
     let project = project();
     let capture = |width: f64| {
+        let (x, label) = if width <= 390. { (18., "Mobile") } else { (156., "Desktop") };
         let mut text = node(
             "p",
-            rect(20.0, 20.0, width - 40.0, 40.0),
+            rect(x, 20.0, width - x - 35.0, 40.0),
             styles(""),
             vec![],
         );
-        text.text = Some("Plain paragraph".into());
+        text.text = Some(format!("{label} paragraph"));
         WebCapture {
             url: "https://example.test/".into(),
             site: "Example".into(),
@@ -856,30 +856,63 @@ fn phone_captures_never_give_text_a_layout_override() {
         &project,
     )
     .unwrap();
-    let page = &imported.pages[0];
-    assert_eq!(page.sizes.len(), 2, "the phone capture adds a phone size");
-    fn check(elements: &[desegnos_core::Element]) -> usize {
-        elements
-            .iter()
-            .map(|element| {
-                if !element.kind.holds_children() {
-                    assert!(
-                        element
-                            .overrides
-                            .values()
-                            .all(|value| value.layout.is_none()),
-                        "{:?} carries a layout override",
-                        element.kind
-                    );
-                }
-                usize::from(!element.overrides.is_empty()) + check(&element.children)
-            })
-            .sum()
-    }
-    assert!(
-        check(&page.elements) > 0,
-        "the phone size is stored as overrides"
+    let page_id = imported.pages[0].id;
+    let project = apply(
+        &project,
+        Command::ImportWebsite {
+            pages: imported.pages,
+            reference: imported.reference,
+            pointers: imported.pointers,
+            pictures: BTreeMap::new(),
+        },
     );
+    let page = project.page(page_id).unwrap();
+    assert_eq!(page.sizes.len(), 2, "the phone capture adds its own layout");
+    let paragraph = |size: &PageSize| -> (Uuid, f64) {
+        fn find(elements: &[Element]) -> Option<&Element> {
+            elements.iter().find_map(|element| {
+                if element.kind == ElementKind::Text && element.text.ends_with("paragraph") {
+                    Some(element)
+                } else {
+                    find(&element.children)
+                }
+            })
+        }
+        let text = find(&size.elements).expect("the captured paragraph survives");
+        assert!(matches!(text.layout, desegnos_core::ElementLayout::Free));
+        (text.id, text.rect.x)
+    };
+    let desktop = page.base_size();
+    let mobile = page.sizes.iter().find(|size| size.width == 390).unwrap();
+    let (desktop_element, desk_x) = paragraph(desktop);
+    let (mobile_element, phone_x) = paragraph(mobile);
+    assert_ne!(desktop_element, mobile_element, "both captures own their IDs");
+    assert_eq!((desk_x, phone_x), (156., 18.), "capture placement is artboard-local");
+    let mobile_id = mobile.id;
+    let before = serde_json::to_vec(mobile).unwrap();
+    let desktop_id = desktop.id;
+    let changed = apply(
+        &project,
+        Command::UpdateElements {
+            page_id,
+            patches: vec![desegnos_core::ElementPatch {
+                id: desktop_element,
+                size_id: Some(desktop_id),
+                text: Some("Edited desktop".into()),
+                ..Default::default()
+            }],
+        },
+    );
+    let mobile = changed.page(page_id).unwrap().size(mobile_id).unwrap();
+    assert_eq!(serde_json::to_vec(mobile).unwrap(), before);
+    let mobile_render =
+        desegnos_core::CanvasDocument::for_editor_layout(&changed, page_id, mobile_id).unwrap();
+    assert!(mobile_render.html.contains("Mobile paragraph"));
+    assert!(!mobile_render.html.contains("Edited desktop"));
+    let desktop_render =
+        desegnos_core::CanvasDocument::for_editor_layout(&changed, page_id, desktop_id).unwrap();
+    assert!(desktop_render.html.contains("Edited desktop"));
+    assert!(!desktop_render.html.contains("Mobile paragraph"));
 }
 
 #[test]
@@ -923,8 +956,8 @@ fn links_to_page_files_point_at_the_imported_pages() {
                 .or_else(|| link(&element.children))
         })
     }
-    let to_about = link(&imported.pages[0].elements).expect("the home page keeps its link");
-    let to_home = link(&imported.pages[1].elements).expect("the about page keeps its link");
+    let to_about = link(&imported.pages[0].base_size().elements).expect("the home page keeps its link");
+    let to_home = link(&imported.pages[1].base_size().elements).expect("the about page keeps its link");
     assert_eq!(
         to_about.url.as_deref(),
         Some(imported.pages[1].path.as_str())
@@ -977,8 +1010,8 @@ fn old_site_links_on_the_original_domain_find_the_imported_pages() {
                 .or_else(|| link(&element.children))
         })
     }
-    let to_p002 = link(&imported.pages[0].elements).expect("the home link is kept");
-    let to_main = link(&imported.pages[2].elements).expect("the page link is kept");
+    let to_p002 = link(&imported.pages[0].base_size().elements).expect("the home link is kept");
+    let to_main = link(&imported.pages[2].base_size().elements).expect("the page link is kept");
     assert_eq!(
         to_p002.url.as_deref(),
         Some(imported.pages[2].path.as_str())
@@ -1027,7 +1060,7 @@ fn public_import_links_keep_pointing_at_the_original_site() {
                 .or_else(|| link(&element.children))
         })
     }
-    let link = link(&imported.pages[0].elements).expect("the home link is kept");
+    let link = link(&imported.pages[0].base_size().elements).expect("the home link is kept");
     assert_eq!(link.url.as_deref(), Some(href));
 }
 
@@ -1068,7 +1101,7 @@ fn a_matching_path_on_another_domain_stays_external() {
                 .or_else(|| link(&element.children))
         })
     }
-    let social = link(&imported.pages[0].elements).expect("the social link is kept");
+    let social = link(&imported.pages[0].base_size().elements).expect("the social link is kept");
     assert_eq!(social.url.as_deref(), Some("https://social.example/about"));
 }
 
@@ -1131,7 +1164,7 @@ fn table_cells_keep_their_background_and_place_their_content() {
         }
     }
     let mut placed = Vec::new();
-    all(&imported.pages[0].elements, (0.0, 0.0), &mut placed);
+    all(&imported.pages[0].base_size().elements, (0.0, 0.0), &mut placed);
     assert!(
         placed
             .iter()
@@ -1445,7 +1478,7 @@ fn behaviour_is_requested_once_and_wrapped_in_export_javascript() {
             desegnos_core::PointerState::Wired
         );
         let sibling = empty_element(ElementKind::Text, rect(0.0, 50.0, 100.0, 20.0));
-        project.pages[0].elements.push(sibling);
+        project.pages[0].sizes[0].elements.push(sibling);
         assert_eq!(
             plan_export(&project, &[], Uuid::new_v4())
                 .unwrap()
@@ -1514,7 +1547,7 @@ fn browser_image_artifact_keeps_authored_css_out_of_legacy_svg() {
     let mut project = project();
     let page = &mut project.pages[0];
     page.output = OutputType::Image;
-    page.code = Some(desegnos_core::PageCode {
+    page.sizes[0].code = Some(desegnos_core::PageCode {
         html: "<main>Authored card</main>".into(),
         css: "main { display: grid; }".into(),
         js: "document.body.classList.add('card');".into(),

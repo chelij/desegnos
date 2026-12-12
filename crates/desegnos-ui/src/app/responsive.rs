@@ -16,72 +16,16 @@ pub(super) fn preview(
 ) -> Option<Project> {
     let page = project.page(page_id).ok()?;
     page.size(size_id)?;
-    let mut sizes = page.sizes.iter().collect::<Vec<_>>();
-    if project.independent_layouts() {
-        // Stable sort: later layouts with the same width win, as in web export.
-        sizes.sort_by_key(|s| s.width);
-    } else {
-        sizes.sort_by_key(|s| (s.width, s.id));
-    }
-    let source = sizes
-        .iter()
-        .rev()
-        .find(|s| s.width <= width)
-        .copied()
-        .or_else(|| {
-            let first = sizes.first()?;
-            if project.independent_layouts() {
-                sizes.iter().rev().find(|s| s.width == first.width).copied()
-            } else {
-                Some(*first)
-            }
-        })?;
-    if project.independent_layouts() {
-        let mut result = project.clone();
-        let target = result.pages.iter_mut().find(|p| p.id == page_id)?.size_mut(size_id)?;
-        if source.id != size_id {
-            *target = desegnos_core::copy_into_layout(project, page_id, source.id, size_id).ok()?;
-        }
-        target.width = width;
-        return Some(result);
-    }
-    let desired = desegnos_core::resolve_for_size(project, page, source.id);
-    fn collect(elements: &[Element], map: &mut BTreeMap<Uuid, Element>) {
-        for element in elements {
-            map.insert(element.id, element.clone());
-            collect(&element.children, map);
-        }
-    }
-    let mut resolved = BTreeMap::new();
-    collect(&desired, &mut resolved);
-    fn override_tree(elements: &mut [Element], map: &BTreeMap<Uuid, Element>, size: Uuid) {
-        for element in elements {
-            element.link = None;
-            if let Some(desired) = map.get(&element.id) {
-                element.overrides.insert(
-                    size,
-                    desegnos_core::ElementOverride {
-                        rect: Some(desired.rect),
-                        style: Some(desired.style.clone()),
-                        layout: Some(desired.layout.clone()),
-                        hidden: !desired.visible,
-                        text: Some(desired.text.clone()),
-                        ..Default::default()
-                    },
-                );
-            }
-            override_tree(&mut element.children, map, size);
-        }
-    }
+    // Last layout wins when widths tie, as in the public responsive export.
+    let source = page.sizes.iter().filter(|size| size.width <= width)
+        .max_by_key(|size| size.width)
+        .or_else(|| page.sizes.iter().rev().min_by_key(|size| size.width))?;
     let mut result = project.clone();
-    let target = result.pages.iter_mut().find(|p| p.id == page_id)?;
-    target.elements = page
-        .elements
-        .iter()
-        .map(|e| desegnos_core::resolve_element(project, e))
-        .collect();
-    override_tree(&mut target.elements, &resolved, size_id);
-    target.sizes.iter_mut().find(|s| s.id == size_id)?.width = width;
+    let target = result.pages.iter_mut().find(|page| page.id == page_id)?.size_mut(size_id)?;
+    if source.id != size_id {
+        *target = desegnos_core::copy_into_layout(project, page_id, source.id, size_id).ok()?;
+    }
+    target.width = width;
     Some(result)
 }
 
@@ -187,71 +131,6 @@ mod tests {
     use desegnos_core::{Appearance, CanvasTemplate, ElementKind, Project, Rect, empty_element};
 
     #[test]
-    fn preview_uses_the_website_breakpoint_without_mutating_saved_sizes_or_other_views() {
-        let mut project = Project::untitled(
-            "Width preview".into(),
-            Appearance::Light,
-            CanvasTemplate::Website,
-        )
-        .unwrap();
-        project.schema_version = desegnos_core::LEGACY_LAYOUT_SCHEMA_VERSION;
-        project.pages[0].sizes.sort_by_key(|s| s.width);
-        let page = &mut project.pages[0];
-        let (small, large) = (
-            page.sizes.first().unwrap().clone(),
-            page.sizes.last().unwrap().clone(),
-        );
-        let mut element = empty_element(
-            ElementKind::Box,
-            Rect {
-                x: 40.,
-                y: 30.,
-                width: 240.,
-                height: 120.,
-            },
-        );
-        let narrow = Rect {
-            x: 10.,
-            y: 20.,
-            width: 100.,
-            height: 80.,
-        };
-        element.overrides.insert(
-            small.id,
-            desegnos_core::ElementOverride {
-                rect: Some(narrow),
-                ..Default::default()
-            },
-        );
-        let id = element.id;
-        page.elements.push(element);
-        let page_id = page.id;
-        let original = project.clone();
-        let width = small.width + 1;
-        let shown = preview(&project, page_id, large.id, width).unwrap();
-        assert_eq!(project, original);
-        assert_eq!(shown.pages[0].size(large.id).unwrap().width, width);
-        assert_eq!(shown.revision, project.revision);
-        assert_eq!(
-            desegnos_core::resolve_for_size(&shown, &shown.pages[0], large.id)[0].rect,
-            narrow
-        );
-        assert_eq!(
-            desegnos_core::resolve_for_size(&shown, &shown.pages[0], small.id)[0].id,
-            id
-        );
-        let original_view = desegnos_core::canvas_snapshot(&project, page_id, small.id).unwrap();
-        let other_view = desegnos_core::canvas_snapshot(&shown, page_id, small.id).unwrap();
-        assert_eq!(original_view.svg, other_view.svg);
-        assert_eq!(original_view.bounds, other_view.bounds);
-        let full = preview(&project, page_id, large.id, large.width).unwrap();
-        assert_eq!(
-            desegnos_core::resolve_for_size(&full, &full.pages[0], large.id)[0].rect,
-            project.pages[0].elements[0].rect
-        );
-    }
-
-    #[test]
     fn independent_width_preview_reads_mobile_without_replacing_desktop_artwork() {
         let mut project = Project::untitled(
             "Width preview".into(),
@@ -261,6 +140,7 @@ mod tests {
         let page = &mut project.pages[0];
         let page_id = page.id;
         let desktop = page.sizes[0].id;
+        let desktop_width = page.sizes[0].width;
         let mobile = page.sizes.iter().min_by_key(|size| size.width).unwrap().id;
         let desktop_node = empty_element(ElementKind::Box, Rect {
             x: 63., y: 12., width: 200., height: 50.,
@@ -275,10 +155,16 @@ mod tests {
         let page = shown.page(page_id).unwrap();
         let crop = page.size(desktop).unwrap();
         assert_eq!(crop.width, 390);
+        assert_eq!(shown.revision, project.revision);
         assert_eq!(crop.elements[0].rect, mobile_node.rect);
         assert_eq!(crop.elements[0].kind, mobile_node.kind);
         assert_ne!(crop.elements[0].id, mobile_node.id);
         assert_eq!(page.size(mobile), original.page(page_id).unwrap().size(mobile));
+        let original_mobile = desegnos_core::canvas_snapshot(&project, page_id, mobile).unwrap();
+        let shown_mobile = desegnos_core::canvas_snapshot(&shown, page_id, mobile).unwrap();
+        assert_eq!((original_mobile.svg, original_mobile.bounds), (shown_mobile.svg, shown_mobile.bounds));
+        let full = preview(&project, page_id, desktop, desktop_width).unwrap();
+        assert_eq!(full.page(page_id).unwrap().size(desktop).unwrap().elements[0], desktop_node);
         assert_eq!(project, original);
         assert_eq!(project.page(page_id).unwrap().size(desktop).unwrap().elements[0], desktop_node);
     }

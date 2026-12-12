@@ -2,8 +2,8 @@
 
 use crate::{
     Element, Error, PageCode, PageSize, Project, Result,
-    elements::{resolve_elements, resolve_v14_for_size},
-    model::{PlayAction, PointerSource, PointerTarget, RequestTarget, SCHEMA_VERSION},
+    elements::resolve_elements,
+    model::{PlayAction, PointerSource, PointerTarget, RequestTarget},
 };
 use sha2::{Digest, Sha256};
 use std::{
@@ -12,7 +12,14 @@ use std::{
 };
 use uuid::Uuid;
 
+mod legacy_v14;
+mod v15_defaults;
+
 pub const LEGACY_LAYOUT_SCHEMA_VERSION: u32 = 14;
+pub use legacy_v14::decode_v14_layouts as migrate_v14_json;
+pub use v15_defaults::{
+    boundary_needs_reserved_field_scan, normalize_v15_boundary, normalize_v15_header,
+};
 
 type Ids = BTreeMap<Uuid, Uuid>;
 type LayoutIds = BTreeMap<(Uuid, Uuid), Ids>;
@@ -41,97 +48,6 @@ fn derived_id(project: Uuid, page: Uuid, size: Uuid, old: Uuid, attempt: u64) ->
     bytes[6] = (bytes[6] & 0x0f) | 0x80; // UUID version 8: application-defined bytes.
     bytes[8] = (bytes[8] & 0x3f) | 0x80; // RFC variant.
     Uuid::from_bytes(bytes)
-}
-
-/// Materialize using the v14 resolver before altering any page. This also resolves
-/// mutable linked instances into independent concrete trees. Only the returned project
-/// changes; neither its revision nor the original project/database is written back.
-pub fn migrate_v14_layouts(source: &Project) -> Result<Project> {
-    source.validate_v14_layouts()?;
-    check_materialization_budget(source)?;
-    let mut next = source.clone();
-    let fixed = non_element_ids(source);
-    let mut reserved = fixed.clone();
-    for page in &source.pages {
-        collect_ids(&page.elements, &mut reserved);
-        reserved.extend(code_ids(page.code.as_ref()));
-    }
-    let mut used = fixed.clone();
-    let mut maps = LayoutIds::new();
-    let mut base_sizes = BTreeMap::new();
-    for (before, after) in source.pages.iter().zip(&mut next.pages) {
-        let base = before
-            .sizes
-            .first()
-            .ok_or_else(|| Error("A boundary needs at least one size.".into()))?
-            .id;
-        base_sizes.insert(before.id, base);
-        for size in &mut after.sizes {
-            let elements = resolve_v14_for_size(source, before, size.id);
-            let ids = materialize(
-                size,
-                elements,
-                before.code.as_ref(),
-                source.id,
-                before.id,
-                size.id == base,
-                &mut used,
-                &reserved,
-                &fixed,
-            );
-            maps.insert((before.id, size.id), ids);
-        }
-        after.elements = Default::default();
-        after.code = None;
-    }
-    remap_project_targets(&mut next, &maps, &base_sizes);
-    next.schema_version = SCHEMA_VERSION;
-    next.validate()?;
-    Ok(next)
-}
-
-fn check_materialization_budget(project: &Project) -> Result<()> {
-    fn count(nodes: &[Element], instances: &BTreeMap<Uuid, usize>) -> usize {
-        nodes.iter().fold(0, |sum, element| {
-            sum.saturating_add(
-                element
-                    .link
-                    .and_then(|id| instances.get(&id).copied())
-                    .unwrap_or_else(|| 1 + count(&element.children, instances)),
-            )
-        })
-    }
-    let instances = project
-        .linked
-        .iter()
-        .map(|(id, definition)| {
-            (
-                *id,
-                count(std::slice::from_ref(&definition.master), &BTreeMap::new()),
-            )
-        })
-        .collect();
-    let mut estimated = 0_usize;
-    for page in &project.pages {
-        estimated = estimated
-            .saturating_add(count(&page.elements, &instances).saturating_mul(page.sizes.len()));
-    }
-    for reference in &project.reference {
-        if let crate::ReferenceKind::Element { element, .. } = &reference.kind {
-            // References stay outside the independent layouts and are not expanded here.
-            estimated = estimated.saturating_add(count(
-                std::slice::from_ref(element.as_ref()),
-                &BTreeMap::new(),
-            ));
-        }
-    }
-    let limit = crate::limits::MAX_ELEMENTS * crate::limits::MAX_PAGE_SIZES;
-    if estimated > limit {
-        return Err(Error(format!(
-            "This project expands to {estimated} layers across its layouts (limit {limit}). The original has not been changed."
-        )));
-    }
-    Ok(())
 }
 
 /// Fill a freshly allocated destination geometry with independent data from the source.
@@ -236,6 +152,16 @@ fn collect_ids(elements: &[Element], ids: &mut BTreeSet<Uuid>) {
 }
 
 fn non_element_ids(project: &Project) -> BTreeSet<Uuid> {
+    let mut ids = non_element_ids_without_references(project);
+    for item in &project.reference {
+        if let crate::ReferenceKind::Element { element } = &item.kind {
+            collect_ids(std::slice::from_ref(element.as_ref()), &mut ids);
+        }
+    }
+    ids
+}
+
+fn non_element_ids_without_references(project: &Project) -> BTreeSet<Uuid> {
     let mut ids = BTreeSet::from([project.id]);
     ids.extend(project.pages.iter().map(|page| page.id));
     ids.extend(
@@ -251,9 +177,6 @@ fn non_element_ids(project: &Project) -> BTreeSet<Uuid> {
     ids.extend(project.exceptions.iter().map(|exception| exception.id));
     for item in &project.reference {
         ids.insert(item.id);
-        if let crate::ReferenceKind::Element { element, .. } = &item.kind {
-            collect_ids(std::slice::from_ref(element.as_ref()), &mut ids);
-        }
     }
     if let Some(identity) = &project.imported_identity {
         ids.extend(identity.assets.iter().map(|asset| asset.id));
@@ -294,7 +217,6 @@ fn materialize(
             // If legacy resolved links shared a derived ID, give every concrete node a unique
             // ID; historical references to the ambiguous old hook resolve to the first one.
             map.entry(old).or_insert(node.id);
-            node.overrides.clear();
             visit(&mut node.children, map, assign);
         }
     }
@@ -770,7 +692,7 @@ mod tests {
         assert_eq!(nodes.len(), expected.len());
         for (node, expected) in nodes.iter().zip(expected) {
             assert!(ids.insert(node.id), "duplicate layout element {}", node.id);
-            assert!(node.link.is_none() && node.overrides.is_empty());
+            assert!(node.link.is_none());
             assert_eq!(
                 json!([node.rect.x, node.rect.y, node.rect.width, node.rect.height]),
                 expected["rect"]
@@ -797,13 +719,13 @@ mod tests {
     #[test]
     fn golden_v14_migrates_without_changing_source_and_rewrites_qualified_targets() {
         let value = fixture();
-        let source: Project = serde_json::from_value(value["project"].clone()).unwrap();
-        let bytes = serde_json::to_vec(&source).unwrap();
-        let project = migrate_v14_layouts(&source).unwrap();
-        assert_eq!(serde_json::to_vec(&source).unwrap(), bytes);
-        assert_eq!(migrate_v14_layouts(&source).unwrap(), project);
-        assert_eq!(project.revision, source.revision);
-        let old = &source.pages[0];
+        let source = &value["project"];
+        let bytes = serde_json::to_vec(source).unwrap();
+        let project = migrate_v14_json(source.clone()).unwrap();
+        assert_eq!(serde_json::to_vec(source).unwrap(), bytes);
+        assert_eq!(migrate_v14_json(source.clone()).unwrap(), project);
+        assert_eq!(json!(project.revision), source["revision"]);
+        let old = &source["pages"][0];
         let page = &project.pages[0];
         let mut ids = BTreeSet::new();
         for (index, size) in page.sizes.iter().enumerate() {
@@ -815,7 +737,7 @@ mod tests {
                 &mut ids,
             );
         }
-        assert_eq!(page.sizes[0].code, old.code);
+        assert_eq!(json!(page.sizes[0].code), old["code"]);
         let mobile = &page.sizes[2];
         let mobile_card = mobile.elements[1].id;
         let tablet = &page.sizes[1];
@@ -854,9 +776,68 @@ mod tests {
     }
 
     #[test]
+    fn a_legacy_reference_freezes_the_selected_linked_appearance_in_both_saved_schemas() {
+        let mut legacy = fixture()["project"].clone();
+        let mobile = legacy["pages"][0]["sizes"][2]["id"].clone();
+        let item = Uuid::from_u128(100_001);
+        let root = Uuid::from_u128(100_002);
+        let mut linked = legacy["pages"][0]["elements"][2].clone();
+        linked["id"] = json!(root);
+        let appearance = linked["overrides"][mobile.as_str().unwrap()]["rect"].clone();
+        assert!(!appearance.is_null());
+        let reference = json!({
+            "id": item,
+            "rect": crate::Rect { x: -300., y: 20., width: 120., height: 60. },
+            "kind": {"kind":"element", "size":mobile,"element":linked}
+        });
+        legacy["reference"] = json!([reference.clone()]);
+        legacy["requests"][0]["targets"] = json!([{"kind":"reference","id":item}]);
+        let v14_migrated = migrate_v14_json(legacy).unwrap();
+        let source = &v14_migrated.reference[0];
+        let crate::ReferenceKind::Element { element } = &source.kind else {
+            panic!("reference lost its design");
+        };
+        assert_eq!(element.id, root);
+        assert_eq!(element.rect, serde_json::from_value::<crate::Rect>(appearance).unwrap());
+        assert!(element.link.is_none() && !element.children.is_empty());
+        assert!(matches!(v14_migrated.requests[0].targets[0],
+            RequestTarget::Reference { id } if id == item));
+
+        // The first v15 writer could persist the old reference tree verbatim,
+        // including overrides inherited on its v14 load. Simulate that header.
+        let mut saved = json!(v14_migrated);
+        saved["reference"] = json!([reference]);
+        normalize_v15_header(&mut saved).unwrap();
+        assert!(saved["reference"][0]["kind"].get("size").is_none());
+        let reopened: Project = serde_json::from_value(saved).unwrap();
+        reopened.validate().unwrap();
+        assert_eq!(reopened.reference, v14_migrated.reference);
+        assert_eq!(reopened.requests, v14_migrated.requests);
+    }
+
+    #[test]
+    fn v14_json_rejects_foreign_or_invalid_overrides_and_duplicate_source_ids() {
+        let fixture = fixture();
+        let source = fixture["project"].clone();
+        let mut foreign = source.clone();
+        foreign["pages"][0]["elements"][0]["overrides"][Uuid::nil().to_string()] = json!({});
+        assert!(migrate_v14_json(foreign).unwrap_err().0.contains("override names a size"));
+
+        let mut invalid = source.clone();
+        let mobile = invalid["pages"][0]["sizes"][2]["id"].as_str().unwrap().to_string();
+        invalid["pages"][0]["elements"][0]["overrides"][&mobile]["rect"] = json!({
+            "x":0, "y":0, "width":-1, "height":20
+        });
+        assert!(migrate_v14_json(invalid).is_err());
+
+        let mut duplicate = source;
+        duplicate["pages"][0]["elements"][1]["id"] = duplicate["pages"][0]["elements"][0]["id"].clone();
+        assert!(migrate_v14_json(duplicate).unwrap_err().0.contains("unique"));
+    }
+
+    #[test]
     fn duplication_remaps_roots_and_code_without_mutating_either_layout() {
-        let source: Project = serde_json::from_value(fixture()["project"].clone()).unwrap();
-        let project = migrate_v14_layouts(&source).unwrap();
+        let project = migrate_v14_json(fixture()["project"].clone()).unwrap();
         let page = &project.pages[0];
         let old = &page.sizes[2];
         let old_bytes = serde_json::to_vec(old).unwrap();
@@ -877,9 +858,8 @@ mod tests {
     }
 
     #[test]
-    fn v15_rejects_duplicate_ids_overrides_and_wrong_layout_targets() {
-        let source: Project = serde_json::from_value(fixture()["project"].clone()).unwrap();
-        let project = migrate_v14_layouts(&source).unwrap();
+    fn v15_rejects_duplicate_ids_and_wrong_layout_targets() {
+        let project = migrate_v14_json(fixture()["project"].clone()).unwrap();
         let mut wrong = project.clone();
         wrong.pages[0].sizes[2].elements[0].id = wrong.pages[0].sizes[0].elements[0].id;
         assert!(
@@ -888,15 +868,6 @@ mod tests {
                 .unwrap_err()
                 .0
                 .contains("Element identifiers must be unique")
-        );
-        let mut wrong = project.clone();
-        let size = wrong.pages[0].sizes[2].id;
-        wrong.pages[0].sizes[2].elements[0]
-            .overrides
-            .insert(size, Default::default());
-        assert!(
-            wrong.validate().is_err(),
-            "v15 stores a concrete layout, not overrides"
         );
         let mut wrong = project;
         let desktop = wrong.pages[0].sizes[0].id;

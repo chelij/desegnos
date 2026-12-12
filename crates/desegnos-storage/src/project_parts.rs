@@ -101,14 +101,9 @@ pub fn split_project(project: &Project) -> Result<BTreeMap<String, PartData>> {
             .and_then(Value::as_str)
             .and_then(|id| Uuid::parse_str(id).ok())
             .ok_or_else(|| Error("A boundary in the project has no valid id.".into()))?;
-        if let Value::Object(map) = &mut page {
-            map.remove("code");
-            if let Some(Value::Array(sizes)) = map.get_mut("sizes") {
-                for size in sizes {
-                    if let Value::Object(size) = size {
-                        size.remove("code");
-                    }
-                }
+        if let Some(sizes) = page.get_mut("sizes").and_then(Value::as_array_mut) {
+            for size in sizes.iter_mut().filter_map(Value::as_object_mut) {
+                size.remove("code");
             }
         }
         parts.insert(
@@ -137,27 +132,18 @@ pub(crate) fn add_code_parts(project: &Project, parts: &mut BTreeMap<String, Par
             PartData::Code(code.js.as_bytes().to_vec()),
         );
     };
-    for page in &project.pages {
-        if project.schema_version == LEGACY_LAYOUT_SCHEMA_VERSION {
-            if let Some(code) = &page.code {
-                add(page.id, code);
-            }
-        } else {
-            for size in &page.sizes {
-                if let Some(code) = &size.code {
-                    add(size.id, code);
-                }
-            }
+    for size in project.pages.iter().flat_map(|page| &page.sizes) {
+        if let Some(code) = &size.code {
+            add(size.id, code);
         }
     }
 }
 
 pub(crate) fn boundary_without_code(page: &Page) -> Cow<'_, Page> {
-    if page.code.is_none() && page.sizes.iter().all(|size| size.code.is_none()) {
+    if page.sizes.iter().all(|size| size.code.is_none()) {
         return Cow::Borrowed(page);
     }
     let mut boundary = page.clone();
-    boundary.code = None;
     for size in &mut boundary.sizes {
         size.code = None;
     }
@@ -217,34 +203,36 @@ pub(crate) fn join_project_with_schema(
         _ => return Err(Error("The project settings part is not an object.".into())),
     };
 
-    let mut pages: Vec<(usize, Page)> = Vec::new();
+    let source_schema = root
+        .get("schemaVersion")
+        .and_then(Value::as_u64)
+        .and_then(|value| u32::try_from(value).ok())
+        .ok_or_else(|| Error("The saved project has no valid schema version.".into()))?;
+    let legacy = source_schema == LEGACY_LAYOUT_SCHEMA_VERSION;
+    ensure(
+        legacy || source_schema == desegnos_core::SCHEMA_VERSION,
+        "This project uses an unsupported schema version. The original has not been changed.",
+    )?;
+
+    let mut pages = Vec::new();
     let mut pictures = BTreeMap::new();
     let mut code_parts: BTreeMap<Uuid, (Option<String>, Option<String>, Option<String>)> =
         BTreeMap::new();
     for (name, part) in parts {
         if let Some(index) = boundary_index(name) {
-            let page = match part {
-                PartData::Json(bytes) => match serde_json::from_slice::<Page>(bytes) {
-                    Ok(page) => page,
-                    Err(_) => serde_json::from_value(parse(name, part)?).map_err(json)?,
-                },
-                PartData::Code(_) | PartData::Picture { .. } => {
-                    return Err(Error(format!("The {name} part does not hold JSON.")));
-                }
-            };
-            pages.push((index, page));
+            pages.push((index, name.as_str(), part));
         } else if let Some((id, file)) = parse_code_part(name) {
             let PartData::Code(bytes) = part else {
                 return Err(Error(format!("The code part {name} does not hold code.")));
             };
             let text = String::from_utf8(bytes.clone())
-                .map_err(|error| Error(format!("The code part {name} is not valid UTF-8: {error}")))?;
+                .map_err(|err| Error(format!("The code part {name} is not valid UTF-8: {err}")))?;
             let entry = code_parts.entry(id).or_default();
             match file {
                 "index.html" => entry.0 = Some(text),
                 "styles.css" => entry.1 = Some(text),
                 "script.js" => entry.2 = Some(text),
-                _ => {}
+                _ => unreachable!("parse_code_part checks file names"),
             }
         } else if let Some(id) = picture_id(name) {
             let PartData::Picture { uri } = part else {
@@ -254,15 +242,13 @@ pub(crate) fn join_project_with_schema(
             pictures.insert(id, Arc::clone(uri));
         }
     }
-    pages.sort_by_key(|(index, _)| *index);
-    for (expected, (index, _)) in pages.iter().enumerate() {
+    pages.sort_by_key(|(index, _, _)| *index);
+    for (expected, (index, _, _)) in pages.iter().enumerate() {
         ensure(
             *index == expected,
-            "The saved project is missing a boundary.".to_string(),
+            "The saved project is missing a boundary.",
         )?;
     }
-    let legacy = root.get("schemaVersion").and_then(Value::as_u64)
-        == Some(u64::from(LEGACY_LAYOUT_SCHEMA_VERSION));
     let mut take_code = |id| {
         code_parts.remove(&id).map(|(html, css, js)| PageCode {
             html: html.unwrap_or_default(),
@@ -270,24 +256,6 @@ pub(crate) fn join_project_with_schema(
             js: js.unwrap_or_default(),
         })
     };
-    for (_, page) in &mut pages {
-        if legacy {
-            if let Some(code) = take_code(page.id) {
-                page.code = Some(code);
-            }
-        } else {
-            for size in &mut page.sizes {
-                if let Some(code) = take_code(size.id) {
-                    size.code = Some(code);
-                }
-            }
-        }
-    }
-    ensure(
-        code_parts.is_empty(),
-        "A stored code part does not belong to a project boundary.",
-    )?;
-    root.insert("pages".into(), Value::Array(vec![]));
     root.insert("reference".into(), list(read(parts, REFERENCE)?)?);
     root.insert("pointers".into(), list(read(parts, POINTERS)?)?);
     root.insert("brief".into(), read(parts, BRIEF)?);
@@ -296,22 +264,91 @@ pub(crate) fn join_project_with_schema(
         root.insert("importedIdentity".into(), identity);
     }
     root.insert("latestGeneration".into(), read(parts, DOSSIER)?);
-    if !pictures.is_empty() {
-        root.remove("pictures");
-    }
 
-    let mut project: Project = serde_json::from_value(Value::Object(root)).map_err(json)?;
-    project.pages = pages.into_iter().map(|(_, page)| page).collect();
+    let mut project = if legacy {
+        let raw_pages: Vec<Value> = pages
+            .into_iter()
+            .map(|(_, name, part)| {
+                let mut raw = parse(name, part)?;
+                let fields = raw
+                    .as_object_mut()
+                    .ok_or_else(|| Error(format!("The saved boundary {name} is not an object.")))?;
+                let page_id: Uuid =
+                    serde_json::from_value(fields.get("id").cloned().unwrap_or(Value::Null))
+                        .map_err(json)?;
+                if let Some(code) = take_code(page_id) {
+                    if let Some(existing) = fields.get("code") {
+                        // The previous typed Page decode checked inline shape before
+                        // reattaching external text. Do not mask malformed inline JSON.
+                        let _: Option<PageCode> =
+                            serde_json::from_value(existing.clone()).map_err(json)?;
+                    }
+                    fields.insert("code".into(), serde_json::to_value(code).map_err(json)?);
+                }
+                Ok(raw)
+            })
+            .collect::<Result<_>>()?;
+        ensure(
+            code_parts.is_empty(),
+            "A stored code part does not belong to a project boundary.",
+        )?;
+        root.insert("pages".into(), Value::Array(raw_pages));
+        if !pictures.is_empty() {
+            // Very old data put pictures in settings; real blob parts override
+            // that map exactly as before. Only v14 pays this temporary copy, and
+            // the output can still reuse the original Arc allocations.
+            root.insert(
+                "pictures".into(),
+                serde_json::to_value(&pictures).map_err(json)?,
+            );
+        }
+        desegnos_core::migrate_v14_json(Value::Object(root))?
+    } else {
+        let mut typed = Vec::with_capacity(pages.len());
+        for (_, name, part) in pages {
+            let mut page = read_v15_boundary(name, part)?;
+            for size in &mut page.sizes {
+                if let Some(code) = take_code(size.id) {
+                    size.code = Some(code);
+                }
+            }
+            typed.push(page);
+        }
+        ensure(
+            code_parts.is_empty(),
+            "A stored code part does not belong to a project boundary.",
+        )?;
+        root.insert("pages".into(), Value::Array(vec![]));
+        if !pictures.is_empty() {
+            root.remove("pictures");
+        }
+        let mut header = Value::Object(root);
+        desegnos_core::normalize_v15_header(&mut header)?;
+        let mut project: Project = serde_json::from_value(header).map_err(json)?;
+        project.pages = typed;
+        project
+    };
     if !pictures.is_empty() {
         project.pictures = pictures;
     }
-    let source_schema = project.schema_version;
-    if source_schema == LEGACY_LAYOUT_SCHEMA_VERSION {
-        project = desegnos_core::migrate_v14_layouts(&project)?;
-    } else {
+    if !legacy {
         project.validate()?;
     }
     Ok((project, source_schema))
+}
+
+fn read_v15_boundary(name: &str, part: &PartData) -> Result<Page> {
+    let bytes = part
+        .json()
+        .ok_or_else(|| Error(format!("The {name} part does not hold JSON.")))?;
+    if !desegnos_core::boundary_needs_reserved_field_scan(bytes)
+        && let Ok(page) = serde_json::from_slice::<Page>(bytes)
+    {
+        return Ok(page);
+    }
+    let mut raw = parse(name, part)?;
+    desegnos_core::normalize_v15_boundary(&mut raw)?;
+    serde_json::from_value(raw).map_err(json)
 }
 
 fn list(value: Value) -> Result<Value> {

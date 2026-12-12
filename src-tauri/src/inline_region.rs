@@ -1,5 +1,5 @@
 use desegnos_core::{
-    Element, Project, Rect, canvas_layout_bounds, default_layer_name_base, resolve_for_size,
+    Element, Project, Rect, canvas_layout_bounds, default_layer_name_base, resolve_layout_elements,
 };
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, fmt::Write};
@@ -7,7 +7,6 @@ use uuid::Uuid;
 
 pub(super) fn target_region_context(
     project: &Project,
-    size_id: Option<Uuid>,
     area_rect: Option<Rect>,
     element_ids: &[Uuid],
 ) -> Option<String> {
@@ -20,7 +19,7 @@ pub(super) fn target_region_context(
         );
     }
     if !element_ids.is_empty() {
-        let bounds = selected_targets(project, size_id, element_ids);
+        let bounds = selected_targets(project, element_ids);
         if !bounds.is_empty() {
             let _ = write!(
                 note,
@@ -32,16 +31,11 @@ pub(super) fn target_region_context(
     (!note.is_empty()).then_some(note)
 }
 
-fn selected_targets(project: &Project, size_id: Option<Uuid>, ids: &[Uuid]) -> Vec<Value> {
+fn selected_targets(project: &Project, ids: &[Uuid]) -> Vec<Value> {
     // Resolve each owning artboard once; its bounds are in page-local pixels.
     let mut pages = BTreeMap::<(Uuid, Uuid), Vec<Uuid>>::new();
     for id in ids {
         if let Some((page, layout, _)) = project.element_with_size(*id) {
-            let layout = if project.schema_version < 15 {
-                size_id.and_then(|id| page.size(id)).unwrap_or(layout)
-            } else {
-                layout
-            };
             let targets = pages.entry((page.id, layout.id)).or_default();
             if !targets.contains(id) {
                 targets.push(*id);
@@ -54,7 +48,7 @@ fn selected_targets(project: &Project, size_id: Option<Uuid>, ids: &[Uuid]) -> V
             continue;
         };
         let Some(size) = page.size(size_id) else { continue };
-        let elements = resolve_for_size(project, page, size.id);
+        let elements = resolve_layout_elements(project, page, size.id);
         let bounds = canvas_layout_bounds(project, page, size, &elements);
         for id in ids {
             let Some((element, rect)) = find_target(&elements, id, [0., 0.], &bounds) else {
@@ -97,7 +91,7 @@ fn find_target<'a>(
 mod tests {
     use super::target_region_context;
     use desegnos_core::{
-        Appearance, ElementKind, ElementLayout, ElementOverride, Project, Rect, Viewport,
+        Appearance, ElementKind, ElementLayout, Project, Rect, Viewport,
         empty_element,
     };
     use serde_json::{Value, json};
@@ -114,7 +108,6 @@ mod tests {
             Appearance::Light,
         )
         .unwrap();
-        project.schema_version = 14;
         let page = &mut project.pages[0];
         let page_id = page.id;
         let mut smaller = page.base_size().clone();
@@ -138,29 +131,16 @@ mod tests {
         let mut child = empty_element(
             ElementKind::Box,
             Rect {
-                x: 12.,
-                y: 16.,
-                width: 45.,
-                height: 22.,
+                x: 33.5,
+                y: 26.,
+                width: 96.,
+                height: 40.,
             },
         );
         child.name = Some("Badge dock".into());
         let child_id = child.id;
-        child.overrides.insert(
-            size_id,
-            ElementOverride {
-                rect: Some(Rect {
-                    x: 33.5,
-                    y: 26.,
-                    width: 96.,
-                    height: 40.,
-                }),
-                automatic: false,
-                ..Default::default()
-            },
-        );
         group.children.push(child);
-        page.elements = vec![group].into();
+        page.size_mut(size_id).unwrap().elements = vec![group].into();
 
         let area = Rect {
             x: 226.5,
@@ -168,7 +148,7 @@ mod tests {
             width: 190.,
             height: 105.5,
         };
-        let text = target_region_context(&project, Some(size_id), Some(area), &[child_id]).unwrap();
+        let text = target_region_context(&project, Some(area), &[child_id]).unwrap();
         let (drawn, rest) = text.split_once('\n').unwrap();
         assert_eq!(
             drawn,

@@ -48,7 +48,7 @@ fn row_height(project: &Project, page: &desegnos_core::Page, size: &PageSize) ->
     if size.kind == desegnos_core::BoundaryKind::Screen {
         (size.height as f64).max(1.)
     } else {
-        let content = desegnos_core::resolve_for_size(project, page, size.id);
+        let content = desegnos_core::resolve_layout_elements(project, page, size.id);
         content_height(&content, size.height as f64).clamp(1., 6000.)
     }
 }
@@ -128,8 +128,6 @@ pub(super) fn page_geometry(page: &desegnos_core::Page) -> desegnos_core::Page {
         sizes: page.sizes.iter().map(geometry).collect(),
         background: page.background.clone(),
         appearance: page.appearance,
-        elements: Default::default(),
-        code: None,
     }
 }
 

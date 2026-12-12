@@ -878,12 +878,8 @@ impl GenerationService {
                 areas: {
                     let mut rows = Vec::new();
                     for page in &project.pages {
-                        if project.schema_version < 15 {
-                            collect_generation_targets(page.id, &page.elements, &requirements_targets, &mut rows);
-                        } else {
-                            for layout in &page.sizes {
-                                collect_generation_targets(page.id, &layout.elements, &requirements_targets, &mut rows);
-                            }
+                        for layout in &page.sizes {
+                            collect_generation_targets(page.id, &layout.elements, &requirements_targets, &mut rows);
                         }
                     }
                     rows

@@ -44,7 +44,6 @@ fn scale_children(
     scale_x: f64,
     scale_y: f64,
     size: Uuid,
-    all_sizes: bool,
     patches: &mut Vec<ElementPatch>,
 ) {
     for child in elements {
@@ -57,10 +56,9 @@ fn scale_children(
                 height: child.rect.height * scale_y,
             }),
             size_id: Some(size),
-            all_sizes,
             ..Default::default()
         });
-        scale_children(&child.children, scale_x, scale_y, size, all_sizes, patches);
+        scale_children(&child.children, scale_x, scale_y, size, patches);
     }
 }
 
@@ -672,7 +670,6 @@ impl AppView {
             index,
             rect: hit.element.rect,
             size_id: Some(hit.size),
-            all_sizes: self.edit_all_sizes,
         })
     }
 
@@ -729,7 +726,6 @@ impl AppView {
                 index: if layout_changed { boundary.elements.len() } else { hit.index },
                 rect,
                 size_id: Some(size_id),
-                all_sizes: !layout_changed && self.edit_all_sizes,
             });
         }
         moves
@@ -867,7 +863,6 @@ impl AppView {
                         sx,
                         sy,
                         hit.size,
-                        self.edit_all_sizes,
                         patches,
                     );
                 }
@@ -875,7 +870,7 @@ impl AppView {
                 rect.x += dx;
                 rect.y += dy;
             }
-            let patch = super::transform::resized_layer(hit, rect, self.edit_all_sizes);
+            let patch = super::transform::resized_layer(hit, rect);
             patches.push(patch);
         }
         let mut reference_transforms = vec![];
@@ -1150,7 +1145,7 @@ impl AppView {
             width: local_region.width,
             height: local_region.height,
         };
-        let resolved = desegnos_core::resolve_for_size(project, page, size_id);
+        let resolved = desegnos_core::resolve_layout_elements(project, page, size_id);
         let sprite_elements: Vec<Element> = resolved
             .into_iter()
             .filter(|e| selected_ids.contains(&e.id))
@@ -1811,7 +1806,6 @@ impl AppView {
                 id: hit.element.id,
                 style: Some(style),
                 size_id: Some(hit.size),
-                all_sizes: self.edit_all_sizes,
                 ..Default::default()
             });
         }
@@ -2565,7 +2559,7 @@ impl AppView {
                 height: (hit.element.rect.height * scale_y).max(1.),
             };
             let patches = pages.entry(hit.page).or_default();
-            let patch = super::transform::resized_layer(hit, rect, self.edit_all_sizes);
+            let patch = super::transform::resized_layer(hit, rect);
             patches.push(patch);
             if hit.element.kind == ElementKind::Group {
                 scale_children(
@@ -2573,7 +2567,6 @@ impl AppView {
                     scale_x,
                     scale_y,
                     hit.size,
-                    false,
                     patches,
                 );
             }

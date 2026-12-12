@@ -1036,9 +1036,8 @@ fn a_boundary_request_answered_with_insert_on_an_unrelated_layer_is_still_reject
 
 #[test]
 fn a_boundary_behaviour_from_a_generation_reply_is_planned_for_export() {
-    let legacy: Project =
-        serde_json::from_str(include_str!("fixtures/nightfall/project.json")).unwrap();
-    let mut project = desegnos_core::migrate_v14_layouts(&legacy).unwrap();
+    let legacy = serde_json::from_str(include_str!("fixtures/nightfall/project.json")).unwrap();
+    let mut project = desegnos_core::migrate_v14_json(legacy).unwrap();
     let page = project.pages[0].clone();
     let request = Uuid::new_v4();
     project.requests.push(PendingRequest {
@@ -2160,46 +2159,6 @@ fn page_names_resolve_in_updates_inserts_and_replacement_children() {
             "{kind}"
         );
     }
-}
-
-#[test]
-fn legacy_generated_children_are_adapted_in_the_generation_undo_step() {
-    let (mut project, page, target, _) = setup();
-    project.schema_version = desegnos_core::LEGACY_LAYOUT_SCHEMA_VERSION;
-    project.pages[0].elements = std::mem::take(&mut project.pages[0].sizes[0].elements);
-    let phone = Uuid::new_v4();
-    let mut size = project.pages[0].base_size().clone();
-    size.id = phone;
-    size.width = 390;
-    project.pages[0].sizes.push(size);
-    let snapshot = project.prepare_requirements().unwrap();
-    let reply = candidate(&snapshot, target, page, project.pointers[0].id);
-    let mut session = Session::new(project.clone()).unwrap();
-    session
-        .apply_generation(&snapshot, &reply, &[], &BTreeMap::new())
-        .unwrap();
-    let child = &session.project().element(target).unwrap().1.children[0];
-    assert!(child.overrides[&phone].automatic);
-    assert!(
-        child.overrides[&phone]
-            .style
-            .as_ref()
-            .unwrap()
-            .text_style
-            .size
-            >= 14.0
-    );
-    session.undo().unwrap();
-    assert!(
-        session
-            .project()
-            .element(target)
-            .unwrap()
-            .1
-            .children
-            .is_empty()
-    );
-    assert_eq!(session.project().pages, project.pages);
 }
 
 #[test]

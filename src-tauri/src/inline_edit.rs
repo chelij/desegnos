@@ -554,8 +554,8 @@ fn canvas_summary_json(project: &Project, page_id: Option<Uuid>, size_id: Option
         .filter(|p| page_id.is_none_or(|id| p.id == id))
         .map(|p| {
             let size = size_id.and_then(|id| p.size(id)).unwrap_or_else(|| p.base_size());
-            let code = code_for_layout(project, p, size.id);
-            let layers = desegnos_core::resolve_for_size(project, p, size.id);
+            let code = code_for_layout(p, size.id);
+            let layers = desegnos_core::resolve_layout_elements(project, p, size.id);
             json!({
                 "pageId": p.id,
                 "sizeId": size.id,
@@ -575,17 +575,13 @@ fn inline_size(page: &desegnos_core::Page, anchor: Option<(Uuid, Uuid)>) -> Uuid
     anchor.filter(|(id, _)| *id == page.id).map_or_else(|| page.base_size_id(), |(_, size)| size)
 }
 
-fn code_for_layout<'a>(project: &Project, page: &'a desegnos_core::Page, size: Uuid) -> Option<&'a PageCode> {
-    if project.schema_version < 15 {
-        page.code.as_ref()
-    } else {
-        page.size(size)?.code.as_ref()
-    }
+fn code_for_layout(page: &desegnos_core::Page, size: Uuid) -> Option<&PageCode> {
+    page.size(size)?.code.as_ref()
 }
 
 fn remap_followup_targets(project: &Project, (page_id, size_id): (Uuid, Uuid), targets: &mut [Uuid]) {
     let Ok(page) = project.page(page_id) else { return };
-    if project.schema_version < 15 || size_id == page.base_size_id() || targets.is_empty() {
+    if size_id == page.base_size_id() || targets.is_empty() {
         return;
     }
     let mut code_index = None;
@@ -597,7 +593,7 @@ fn remap_followup_targets(project: &Project, (page_id, size_id): (Uuid, Uuid), t
         if owns(*target) {
             continue;
         }
-        let code_match = || code_for_layout(project, page, size_id).map_or_else(
+        let code_match = || code_for_layout(page, size_id).map_or_else(
             desegnos_core::PageCodeIndex::default,
             |code| desegnos_core::index_page_code(code, page.output),
         );
@@ -611,14 +607,8 @@ fn remap_followup_targets(project: &Project, (page_id, size_id): (Uuid, Uuid), t
 }
 
 fn set_layout_code(project: &mut Project, page: Uuid, size: Uuid, code: PageCode) -> Result<(), String> {
-    let legacy = project.schema_version < 15;
     let page = project.pages.iter_mut().find(|candidate| candidate.id == page).ok_or("Page not found.")?;
-    if legacy {
-        page.code = Some(code);
-    } else {
-        let size = page.sizes.iter_mut().find(|candidate| candidate.id == size).ok_or("Layout not found.")?;
-        size.code = Some(code);
-    }
+    page.size_mut(size).ok_or("Layout not found.")?.code = Some(code);
     Ok(())
 }
 
@@ -632,7 +622,7 @@ async fn inline_preview(
 ) -> bool {
     let Ok(page) = project.page(page_id) else { return false };
     let size = inline_size(page, anchor);
-    let code_backed = code_for_layout(project, page, size).is_some();
+    let code_backed = code_for_layout(page, size).is_some();
     let preview = if code_backed {
         #[cfg(target_os = "linux")]
         {
@@ -684,8 +674,8 @@ fn unchecked_code_page(
 fn changed_code_pages<'a>(staged: &'a Project, original: &'a Project) -> impl Iterator<Item = Uuid> + 'a {
     staged.pages.iter()
         .filter(|page| original.page(page.id).is_ok_and(|before| {
-            before.code != page.code || page.sizes.iter().any(|size| {
-                code_for_layout(original, before, size.id) != code_for_layout(staged, page, size.id)
+            page.sizes.iter().any(|size| {
+                code_for_layout(before, size.id) != size.code.as_ref()
             })
         }))
         .map(|page| page.id)
@@ -755,7 +745,7 @@ Never invent image URLs or IDs. Use only existing image IDs or search_images res
         messages.push(json!({"role": turn.role, "content": turn.text}));
     }
     let mut current_user_parts = vec![json!({"type": "text", "text": context_note})];
-    if let Some(bounds) = region::target_region_context(&staged, anchor_size, area_rect, &focus_elements) {
+    if let Some(bounds) = region::target_region_context(&staged, area_rect, &focus_elements) {
         current_user_parts.push(json!({"type": "text", "text": bounds}));
     }
     let anchor = anchor_page.zip(anchor_size);
@@ -1193,14 +1183,11 @@ fn remove_element_from_list(elements: &mut Vec<Element>, id: Uuid) -> bool {
 fn remove_element_from_project(project: &mut Project, id: Uuid, anchor: Option<(Uuid, Uuid)>) -> bool {
     let Some((page, layout, _)) = project.element_with_size(id) else { return false };
     let (page, layout) = (page.id, layout.id);
-    let legacy = project.schema_version < 15;
-    if !legacy && anchor.is_some_and(|target| target != (page, layout)) {
+    if anchor.is_some_and(|target| target != (page, layout)) {
         return false;
     }
     let page = project.pages.iter_mut().find(|candidate| candidate.id == page).expect("known page");
-    let roots = if legacy { &mut page.elements } else {
-        &mut page.sizes.iter_mut().find(|size| size.id == layout).expect("known layout").elements
-    };
+    let roots = &mut page.size_mut(layout).expect("known layout").elements;
     remove_element_from_list(roots, id)
 }
 
@@ -1235,9 +1222,8 @@ fn apply_update_layer(
     let Some(id) = args["elementId"].as_str().and_then(|s| Uuid::parse_str(s).ok()) else {
         return json!({"error": "Missing or invalid elementId."}).to_string();
     };
-    let legacy = project.schema_version < 15;
     let location = project.element_with_size(id).map(|(page, size, layer)| ((page.id, size.id), layer));
-    if !legacy && location.is_some_and(|(layout, _)| anchor.is_some_and(|active| layout != active)) {
+    if location.is_some_and(|(layout, _)| anchor.is_some_and(|active| layout != active)) {
         return json!({"error": "That layer is in another layout."}).to_string();
     }
     let target = location.map(|(layout, _)| layout).or(anchor);
@@ -1252,9 +1238,6 @@ fn apply_update_layer(
             !matches!(el.kind, ElementKind::Box | ElementKind::Text | ElementKind::Button)
                 || el.locked || el.link.is_some() || el.url.is_some() || !el.children.is_empty()
                 || !el.layout.is_free()
-                || el.overrides.values().any(|over| {
-                    over.layout.as_ref().is_some_and(|layout| !layout.is_free())
-                })
         }) {
             return json!({"error": "This layer cannot be converted directly. Keep its existing content and use a targeted edit."}).to_string();
         }
@@ -1265,14 +1248,10 @@ fn apply_update_layer(
             return json!({"error": "Layer not found."}).to_string();
         };
         let output = page.output;
-        let (elements, code) = if legacy {
-            (&mut page.elements, &mut page.code)
-        } else {
-            let Some(size) = page.sizes.iter_mut().find(|size| size.id == size_id) else {
-                return json!({"error": "Layout not found."}).to_string();
-            };
-            (&mut size.elements, &mut size.code)
+        let Some(size) = page.size_mut(size_id) else {
+            return json!({"error": "Layout not found."}).to_string();
         };
+        let (elements, code) = (&mut size.elements, &mut size.code);
         if let Some(code) = code.as_mut().filter(|code| !code.html.trim().is_empty()) {
             match desegnos_core::code_button_replacement(code, output, &id.to_string(), args["text"].as_str()) {
                 Ok(html) => {
@@ -1289,9 +1268,6 @@ fn apply_update_layer(
         let Some(el) = find_element_mut(elements, id) else {
             return json!({"error": "Layer not found."}).to_string();
         };
-        for over in el.overrides.values_mut() {
-            over.layout = None;
-        }
         el.kind = ElementKind::Button;
     }
     if let Some(image_str) = args["imageId"].as_str() {
@@ -1306,7 +1282,6 @@ fn apply_update_layer(
     else {
         return json!({"error": "Layer not found."}).to_string();
     };
-    let prior_style = args.get("kind").map(|_| el.style.clone());
     if let Some(name) = args["name"].as_str() {
         el.name = Some(name.chars().take(120).collect());
     }
@@ -1351,18 +1326,6 @@ fn apply_update_layer(
     if let Some(size) = args["fontSize"].as_f64() {
         el.style.text_style.size = size.clamp(6.0, 400.0);
     }
-    if let Some(prior) = prior_style {
-        for style in el.overrides.values_mut().filter(|over| over.automatic).filter_map(|over| over.style.as_mut()) {
-            if style.fill == prior.fill { style.fill.clone_from(&el.style.fill); }
-            if style.radius == prior.radius { style.radius = el.style.radius; }
-            if style.text_style.color == prior.text_style.color {
-                style.text_style.color.clone_from(&el.style.text_style.color);
-            }
-            if style.text_style.size == prior.text_style.size {
-                style.text_style.size = el.style.text_style.size;
-            }
-        }
-    }
     if let Some(visible) = args["visible"].as_bool() {
         el.visible = visible;
     }
@@ -1392,7 +1355,7 @@ fn apply_add_layer(
     else {
         return json!({"error": "No target pageId."}).to_string();
     };
-    if project.schema_version >= 15 && anchor.is_some_and(|(active_page, _)| active_page != page_id) {
+    if anchor.is_some_and(|(active_page, _)| active_page != page_id) {
         return json!({"error": "Add layers in the active layout."}).to_string();
     }
     let kind = match args["kind"].as_str().unwrap_or("box") {
@@ -1472,22 +1435,18 @@ fn apply_add_layer(
         image,
         url: None,
         layout: ElementLayout::Free,
-        overrides: BTreeMap::new(),
         children: vec![],
         meta: ElementMeta::default(),
     };
     let behind = args["behind"].as_bool().unwrap_or(false);
-    let legacy = project.schema_version < 15;
     let Some(page) = project.pages.iter_mut().find(|p| p.id == page_id) else {
         return json!({"error": "Page not found."}).to_string();
     };
     let size_id = inline_size(page, anchor);
-    let roots = if legacy { &mut page.elements } else {
-        let Some(size) = page.sizes.iter_mut().find(|size| size.id == size_id) else {
-            return json!({"error": "Layout not found."}).to_string();
-        };
-        &mut size.elements
+    let Some(size) = page.size_mut(size_id) else {
+        return json!({"error": "Layout not found."}).to_string();
     };
+    let roots = &mut size.elements;
     if behind {
         roots.insert(0, element);
     } else {
@@ -1513,7 +1472,7 @@ fn apply_read_code(project: &Project, args: &Value, anchor: Option<(Uuid, Uuid)>
     };
     let Ok(page) = project.page(page_id) else { return json!({"error": "Page not found."}).to_string() };
     let size_id = inline_size(page, anchor);
-    let code = match code_for_layout(project, page, size_id) {
+    let code = match code_for_layout(page, size_id) {
         Some(code) => std::borrow::Cow::Borrowed(code),
         None => match desegnos_core::generate_layout_code(project, page_id, size_id) {
             Ok(code) => std::borrow::Cow::Owned(code),
@@ -1598,13 +1557,13 @@ fn apply_code_patch(
     let result = (|| -> Result<Value, String> {
         let page_id = resolve_target_page_id(project, args, anchor.map(|(page, _)| page))
             .ok_or("No page available.")?;
-        if project.schema_version >= 15 && anchor.is_some_and(|(active_page, _)| active_page != page_id) {
+        if anchor.is_some_and(|(active_page, _)| active_page != page_id) {
             return Err("Edit code in the active layout.".into());
         }
         let page = project.page(page_id).map_err(|error| error.to_string())?;
         let size_id = inline_size(page, anchor);
         let output = page.output;
-        let original = match code_for_layout(project, page, size_id) {
+        let original = match code_for_layout(page, size_id) {
             Some(code) => std::borrow::Cow::Borrowed(code),
             None => std::borrow::Cow::Owned(
                 desegnos_core::generate_layout_code(project, page_id, size_id).map_err(|e| e.to_string())?,
@@ -1893,37 +1852,38 @@ mod code_tool_tests {
     }
 
     #[test]
-    fn button_conversion_keeps_the_layer_identity_and_uses_a_real_control_in_both_canvases() {
+    fn button_conversion_keeps_identity_and_uses_a_real_control_without_changing_other_layouts() {
         let mut project = Project::new(
             "Control test".into(),
             Viewport { width: 1440, height: 900 },
             Appearance::Dark,
         ).unwrap();
-        project.schema_version = 14;
         let page_id = project.home_page_id;
         let anchor = Some((page_id, project.pages[0].base_size_id()));
         let rect = Rect { x: 160., y: 180., width: 144., height: 44. };
-        let mut target = empty_element(ElementKind::Box, rect);
+        let target = empty_element(ElementKind::Box, rect);
         let id = target.id;
-        let size = project.pages[0].base_size_id();
-        let size_rect = Rect { width: 110., ..rect };
-        target.overrides.insert(size, desegnos_core::ElementOverride {
-            automatic: true,
-            rect: Some(size_rect),
-            layout: Some(ElementLayout::Free),
-            style: Some(target.style.clone()),
-            ..Default::default()
-        });
+        let mobile_target = empty_element(ElementKind::Box, Rect { width: 110., ..rect });
         let mut sibling = empty_element(ElementKind::Text, rect);
         sibling.text = "Unrelated heading".into();
-        project.pages[0].elements = vec![target, sibling.clone()].into();
+        let mobile = desegnos_core::PageSize {
+            id: Uuid::new_v4(),
+            label: "Mobile".into(),
+            width: 390,
+            x: 1600.,
+            elements: vec![mobile_target].into(),
+            ..project.pages[0].sizes[0].clone()
+        };
+        project.pages[0].sizes[0].elements = vec![target, sibling.clone()].into();
+        project.pages[0].sizes.push(mobile);
+        let mobile_before = serde_json::to_vec(&project.pages[0].sizes[1]).unwrap();
 
         for code_backed in [false, true] {
             let mut updated = project.clone();
             let css = code_backed.then(|| {
                 let code = desegnos_core::generate_page_code(&updated, page_id).unwrap();
                 let css = code.css.clone();
-                updated.pages[0].code = Some(code);
+                updated.pages[0].sizes[0].code = Some(code);
                 css
             });
             let original = updated.clone();
@@ -1940,14 +1900,12 @@ mod code_tool_tests {
                 anchor, &BTreeMap::new(), &mut touched,
             )).unwrap();
             assert_eq!(outcome["ok"], true);
-            let layer = &updated.pages[0].elements[0];
+            let layer = &updated.pages[0].sizes[0].elements[0];
             assert_eq!((layer.id, &layer.kind, layer.rect), (id, &ElementKind::Button, rect));
-            assert_eq!(layer.overrides[&size].rect, Some(size_rect));
-            assert!(layer.overrides[&size].layout.is_none());
-            let style = layer.overrides[&size].style.as_ref().unwrap();
-            assert_eq!(style.fill.as_deref(), Some("#2771c4"));
-            assert_eq!(style.radius, 8.);
-            assert_eq!(updated.pages[0].elements[1..], [sibling.clone()]);
+            assert_eq!(layer.style.fill.as_deref(), Some("#2771c4"));
+            assert_eq!(layer.style.radius, 8.);
+            assert_eq!(updated.pages[0].sizes[0].elements[1..], [sibling.clone()]);
+            assert_eq!(serde_json::to_vec(&updated.pages[0].sizes[1]).unwrap(), mobile_before);
             assert_eq!(touched, [id]);
             let (merged, conflicts) = merge::merge(&original, &original, &updated).unwrap();
             assert!(conflicts.is_empty());
@@ -1959,7 +1917,7 @@ mod code_tool_tests {
             assert_eq!(doc.html.matches("<button").count(), 1);
             assert!(!doc.html.contains(" download="));
             assert!(doc.html.contains("Unrelated heading"));
-            if let Some(css) = css { assert_eq!(session.project().pages[0].code.as_ref().unwrap().css, css); }
+            if let Some(css) = css { assert_eq!(session.project().pages[0].sizes[0].code.as_ref().unwrap().css, css); }
             session.undo().unwrap();
             assert_eq!(session.project().pages, original.pages);
         }

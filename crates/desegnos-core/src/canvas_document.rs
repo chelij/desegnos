@@ -159,7 +159,9 @@ fn export_canvas(
     size: Option<Uuid>,
     linked: bool,
 ) -> Result<(ExportPlan, BTreeMap<String, Vec<u8>>)> {
-    let output = project.page(page)?.output;
+    let owner = project.page(page)?;
+    let output = owner.output;
+    let size = size.unwrap_or_else(|| owner.base_size_id());
     project.page_mut(page)?.output = OutputType::Webpage;
     let result = (|| {
         let mut pages = vec![page];
@@ -188,7 +190,7 @@ struct PageAssets {
     fonts: BTreeSet<(String, u16, bool)>,
 }
 impl PageAssets {
-    fn collect(project: &Project, page: &Page, layout: Option<Uuid>) -> Self {
+    fn collect(project: &Project, page: &Page, layout: Uuid) -> Self {
         fn visit(elements: &[Element], assets: &mut PageAssets) {
             for elem in elements {
                 if let Some(id) = elem.image {
@@ -202,20 +204,15 @@ impl PageAssets {
             }
         }
         let mut assets = Self::default();
-        for size in &page.sizes {
-            if layout.is_none_or(|id| size.id == id) {
-                visit(&crate::resolve_for_size(project, page, size.id), &mut assets);
-            }
-        }
+        visit(&crate::elements::resolve_layout_elements(project, page, layout), &mut assets);
         assets
     }
 }
 
 struct EditorSnapshot {
     active: Uuid,
-    layout: Option<Uuid>,
+    layout: Uuid,
     active_elements: Weak<Vec<Element>>,
-    active_sizes: Vec<Uuid>,
     project: Uuid,
     pages: Vec<Page>,
     styles: crate::ProjectStyles,
@@ -227,7 +224,7 @@ struct EditorSnapshot {
 }
 
 impl EditorSnapshot {
-    fn matches(&self, project: &Project, active: &Page, layout: Option<Uuid>) -> bool {
+    fn matches(&self, project: &Project, active: &Page, layout: Uuid) -> bool {
         self.active == active.id
             && self.layout == layout
             && self.project == project.id
@@ -272,18 +269,11 @@ impl EditorCanvasCompiler {
         size: Option<Uuid>,
     ) -> Result<CanvasDocument> {
         let page = project.page(id)?;
-        let independent = project.schema_version != crate::layout_migration::LEGACY_LAYOUT_SCHEMA_VERSION;
-        let layout = size.or_else(|| independent.then(|| page.base_size_id()));
-        let layout_size = layout.map(|id| page.size(id).ok_or_else(|| Error("The rendered layout no longer exists.".into()))).transpose()?;
-        let active_roots = if independent {
-            &layout_size.expect("independent page layout").elements
-        } else {
-            &page.elements
-        };
-        let active_sizes: Vec<_> = page.sizes.iter()
-            .filter(|size| layout.is_none_or(|id| size.id == id))
-            .map(|size| size.id)
-            .collect();
+        let layout = size.unwrap_or_else(|| page.base_size_id());
+        let active_roots = &page
+            .size(layout)
+            .ok_or_else(|| Error("The rendered layout no longer exists.".into()))?
+            .elements;
         let target = WebTarget::Canvas { page: id, size: layout };
         let path = page_file(page).to_lowercase();
         let cacheable = project.imported_identity.is_none()
@@ -294,8 +284,7 @@ impl EditorCanvasCompiler {
         if let Some(previous) = self.previous.as_mut()
             && cacheable
             && previous.matches(&project, page, layout)
-            && ((previous.active_sizes == active_sizes
-                && active_roots.matches_witness(&previous.active_elements))
+            && (active_roots.matches_witness(&previous.active_elements)
                 || PageAssets::collect(&project, page, layout) == previous.page_assets)
         {
             let mut files = BTreeMap::new();
@@ -320,13 +309,12 @@ impl EditorCanvasCompiler {
             let mut document = CanvasDocument::take_files(&path, &mut assets)?;
             previous.assets = assets.clone();
             previous.active_elements = active_roots.witness();
-            previous.active_sizes = active_sizes;
             document.assets = assets;
             return document.for_appearance(page);
         }
 
         self.previous = None;
-        let (mut plan, files) = export_canvas(&mut project, id, layout, true)?;
+        let (mut plan, files) = export_canvas(&mut project, id, Some(layout), true)?;
         let mut document = CanvasDocument::from_files(&path, files)?;
         let page = project.page(id)?;
         if !cacheable {
@@ -336,17 +324,10 @@ impl EditorCanvasCompiler {
         // Retain the linked pages, not an extra version of the active page's
         // potentially large source or element tree.
         let page_assets = PageAssets::collect(&project, page, layout);
-        let active_elements = if independent {
-            page.size(layout.expect("independent page layout"))
-                .expect("validated layout").elements.witness()
-        } else {
-            page.elements.witness()
-        };
+        let active_elements = page.size(layout).expect("validated layout").elements.witness();
         let assets = document.assets.clone();
         document = document.for_appearance(page)?;
         let active_page = project.page_mut(id)?;
-        active_page.elements = Default::default();
-        active_page.code = None;
         active_page.sizes.clear();
         plan.markdown = String::new();
         plan.schema = serde_json::Value::Null;
@@ -354,7 +335,6 @@ impl EditorCanvasCompiler {
             active: id,
             layout,
             active_elements,
-            active_sizes,
             project: project.id,
             pages: project.pages,
             styles: project.styles,
@@ -385,8 +365,6 @@ mod tests {
             CanvasTemplate::Website,
         )
         .unwrap();
-        // The old linked/override behavior is still the schema-v14 comparison oracle.
-        project.schema_version = crate::layout_migration::LEGACY_LAYOUT_SCHEMA_VERSION;
         let active = project.home_page_id;
         let linked = Uuid::new_v4();
         let picture = Uuid::new_v4();
@@ -405,7 +383,7 @@ mod tests {
         for size in &mut other.sizes {
             size.id = Uuid::new_v4();
         }
-        other.code = Some(crate::PageCode {
+        other.sizes[0].code = Some(crate::PageCode {
             html: format!(
                 r#"<html><head></head><body><img src="{svg_path}"><iframe src="index.html"></iframe>Elsewhere</body></html>"#
             ),
@@ -422,7 +400,7 @@ mod tests {
             },
         );
         image.image = Some(picture);
-        other.elements.push(image);
+        other.sizes[0].elements.push(image);
         project.pages.push(other);
         (project, active, linked, picture, svg_path)
     }
@@ -499,7 +477,7 @@ mod tests {
             },
         );
         link.url = Some(project.page(linked).unwrap().path.clone());
-        project.pages[0].elements.push(link);
+        project.pages[0].sizes[0].elements.push(link);
         let mut compiler = EditorCanvasCompiler::default();
         let first = equal_to_full(&mut compiler, &project, active);
         assert!(
@@ -517,30 +495,22 @@ mod tests {
             String::from_utf8_lossy(&first.assets[&linked_path]).contains("src=\"index.html\"")
         );
         let snapshot = compiler.previous.as_ref().unwrap();
-        assert!(snapshot.pages[0].elements.is_empty());
-        assert!(snapshot.pages[0].code.is_none());
+        assert!(snapshot.pages[0].sizes.is_empty());
 
         project.revision += 1;
-        project.pages[0].code = Some(crate::PageCode {
+        project.pages[0].sizes[0].code = Some(crate::PageCode {
             html: format!(
                 r#"<html><head></head><body><a href="{linked_path}">Updated</a></body></html>"#
             ),
             css: "body{background:purple}".into(),
             js: "document.body.dataset.active = 'true'".into(),
         });
-        let narrow = project.pages[0].sizes.last().unwrap().id;
-        project.pages[0].elements[0].overrides.insert(
-            narrow,
-            crate::ElementOverride {
-                rect: Some(crate::Rect {
-                    x: 1.,
-                    y: 2.,
-                    width: 60.,
-                    height: 40.,
-                }),
-                ..Default::default()
-            },
-        );
+        project.pages[0].sizes[0].elements[0].rect = crate::Rect {
+            x: 1.,
+            y: 2.,
+            width: 60.,
+            height: 40.,
+        };
         let second = equal_to_full(&mut compiler, &project, active);
         assert!(second.html.contains("Updated"));
         assert!(second.patch_script(active).contains("dataset.active"));
@@ -553,7 +523,7 @@ mod tests {
             &second.assets[&svg_path]
         ));
 
-        project.pages[0].code.as_mut().unwrap().js.clear();
+        project.pages[0].sizes[0].code.as_mut().unwrap().js.clear();
         let third = equal_to_full(&mut compiler, &project, active);
         assert!(
             !third
@@ -574,7 +544,7 @@ mod tests {
         let first = equal_to_full(&mut compiler, &project, active);
 
         // The same revision/preview can arrive as a different snapshot.
-        project.pages[1].code.as_mut().unwrap().html = "<body>Changed other route</body>".into();
+        project.pages[1].sizes[0].code.as_mut().unwrap().html = "<body>Changed other route</body>".into();
         let second = equal_to_full(&mut compiler, &project, active);
         assert_ne!(first.assets[&linked_path], second.assets[&linked_path]);
 
@@ -588,7 +558,7 @@ mod tests {
             },
         );
         image.image = Some(picture);
-        project.pages[0].elements.push(image);
+        project.pages[0].sizes[0].elements.push(image);
         project.pages[0].appearance = Some(Appearance::Dark);
         let dark = equal_to_full(&mut compiler, &project, active);
         let stem = svg_path.strip_suffix(".svg").unwrap();
@@ -607,7 +577,7 @@ mod tests {
             &light.assets[&linked_path]
         ));
 
-        project.pages[0].elements[0].style.text_style.font_family = "serif".into();
+        project.pages[0].sizes[0].elements[0].style.text_style.font_family = "serif".into();
         let font = equal_to_full(&mut compiler, &project, active);
         assert!(!Arc::ptr_eq(
             &light.assets[&linked_path],

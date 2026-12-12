@@ -1,10 +1,10 @@
 use crate::elements::{
-    Element, ElementKind, ElementLayout, ElementMeta, ElementOverride, ElementShadow,
-    ElementSizing, ElementStroke, ElementStyle, ElementTextStyle, InputType, LinkLocation,
-    LinkedDefinition, LinkedPasteInstance, SizingMode, StackAlign, StackDirection, StackJustify,
-    StyleReferences, collect_ids, collect_link_instances, collect_nested_ids, collect_resolved_ids,
-    default_layer_name_base, definition_master, find_element, find_element_mut, link_location,
-    remove_element, resolve_element, resolve_elements, resolve_for_size, same_element_structure,
+    Element, ElementKind, ElementLayout, ElementMeta, ElementShadow, ElementSizing, ElementStroke,
+    ElementStyle, ElementTextStyle, InputType, LinkLocation, LinkedDefinition, LinkedPasteInstance,
+    SizingMode, StackAlign, StackDirection, StackJustify, StyleReferences, collect_ids,
+    collect_link_instances, collect_nested_ids, collect_resolved_ids, default_layer_name_base,
+    definition_master, find_element, find_element_mut, link_location, remove_element,
+    resolve_element, resolve_elements, resolve_layout_elements, same_element_structure,
     tree_has_link, validate_element_rect, validate_element_url,
 };
 use crate::limits::{MAX_ELEMENT_CODE_CHARS, MAX_ELEMENT_CONTEXT, MAX_ELEMENT_NAME_CHARS};
@@ -17,29 +17,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
 impl Project {
-    pub fn independent_layouts(&self) -> bool {
-        self.schema_version >= 15
-    }
-
     pub fn element(&self, id: Uuid) -> Option<(&Page, &Element)> {
-        self.pages.iter().find_map(|page| {
-            let element = if self.independent_layouts() {
-                page.sizes
-                    .iter()
-                    .find_map(|size| find_element(&size.elements, id))
-            } else {
-                find_element(&page.elements, id)
-            }?;
-            Some((page, element))
-        })
+        self.element_with_size(id)
+            .map(|(page, _, element)| (page, element))
     }
 
-    /// Finds a stored layer and its exact layout. In a v14 project the shared
-    /// layer tree is reported against the base layout.
+    /// Finds a stored layer and its exact layout.
     pub fn element_with_size(&self, id: Uuid) -> Option<(&Page, &PageSize, &Element)> {
-        if !self.independent_layouts() {
-            return self.element(id).map(|(page, element)| (page, page.base_size(), element));
-        }
         self.pages.iter().find_map(|page| {
             page.sizes.iter().find_map(|size| {
                 find_element(&size.elements, id).map(|element| (page, size, element))
@@ -48,26 +32,18 @@ impl Project {
     }
 
     pub fn element_mut(&mut self, id: Uuid) -> Option<&mut Element> {
-        if self.independent_layouts() {
-            let (page, size) = self.stored_layout_owner(id)?;
-            return find_element_mut(&mut self.page_mut(page).ok()?.size_mut(size)?.elements, id);
-        }
-        for page in &mut self.pages {
-            if let Some(element) = find_element_mut(&mut page.elements, id) {
-                return Some(element);
-            }
-        }
-        None
+        let (page, size) = self.stored_layout_owner(id)?;
+        find_element_mut(&mut self.page_mut(page).ok()?.size_mut(size)?.elements, id)
     }
 
     fn stored_layout_owner(&self, id: Uuid) -> Option<(Uuid, Uuid)> {
-        self.element_with_size(id).map(|(page, size, _)| (page.id, size.id))
+        self.element_with_size(id)
+            .map(|(page, size, _)| (page.id, size.id))
     }
 
     pub(crate) fn layout_owner(&self, id: Uuid) -> Option<(Uuid, Uuid)> {
-        self.stored_layout_owner(id).or_else(|| {
-            self.stored_layout_owner(link_location(self, id)?.instance)
-        })
+        self.stored_layout_owner(id)
+            .or_else(|| self.stored_layout_owner(link_location(self, id)?.instance))
     }
 
     pub(crate) fn edit_layout_id(
@@ -107,21 +83,12 @@ impl Project {
         explicit: Option<Uuid>,
         ids: impl IntoIterator<Item = Uuid>,
     ) -> Result<&mut Vec<Element>> {
-        let size = if self.independent_layouts() {
-            Some(self.edit_layout_id(page_id, explicit, ids)?)
-        } else {
-            let page = self.page(page_id)?;
-            ensure(
-                explicit.is_none_or(|size| page.size(size).is_some()),
-                "This size is not part of the boundary.",
-            )?;
-            None
-        };
-        let page = self.page_mut(page_id)?;
-        Ok(match size {
-            Some(size) => &mut page.size_mut(size).expect("validated layout").elements,
-            None => &mut page.elements,
-        })
+        let size = self.edit_layout_id(page_id, explicit, ids)?;
+        Ok(&mut self
+            .page_mut(page_id)?
+            .size_mut(size)
+            .expect("validated layout")
+            .elements)
     }
 
     pub fn element_subtree_ids(&self, element_id: Uuid) -> BTreeSet<Uuid> {
@@ -162,18 +129,10 @@ impl Project {
     }
 
     pub(crate) fn remove_editable_element(&mut self, id: Uuid) -> bool {
-        if self.independent_layouts() {
-            if let Some((page, size)) = self.stored_layout_owner(id)
-                && let Ok(roots) = self.edit_roots_mut(page, Some(size), [])
-            {
-                return remove_element(roots, id).is_some();
-            }
-        } else {
-            for page in &mut self.pages {
-                if remove_element(&mut page.elements, id).is_some() {
-                    return true;
-                }
-            }
+        if let Some((page, size)) = self.stored_layout_owner(id)
+            && let Ok(roots) = self.edit_roots_mut(page, Some(size), [])
+        {
+            return remove_element(roots, id).is_some();
         }
         let Some(location) = link_location(self, id) else {
             return false;
@@ -244,42 +203,6 @@ impl Project {
         patches: Vec<ElementPatch>,
     ) -> Result<()> {
         ensure(!patches.is_empty(), "Choose a layer to change.")?;
-        if self.independent_layouts() {
-            return self.update_layout_elements(page_id, patches);
-        }
-        let page = self.page(page_id)?;
-        let targets: Vec<SizeTarget> = patches
-            .iter()
-            .map(|patch| size_target_for_patch(self, page, patch))
-            .collect::<Result<_>>()?;
-        for (mut patch, target) in patches.into_iter().zip(targets) {
-            let mut picture = None;
-            if let Some(uri) = patch.picture_data_uri.take() {
-                let stored = crate::project_assets::store_picture_uri(&uri)?;
-                self.pictures
-                    .insert(stored, std::sync::Arc::from(uri.as_str()));
-                picture = Some(stored);
-            }
-            if let Some(location) = link_location(self, patch.id) {
-                self.apply_linked_patch(location, patch, picture, target)?;
-                continue;
-            }
-            let page = self.page_mut(page_id)?;
-            let element = find_element_mut(&mut page.elements, patch.id)
-                .ok_or_else(|| Error("This layer no longer exists.".into()))?;
-            if let Some(picture) = picture {
-                ensure(
-                    matches!(element.kind, ElementKind::Image),
-                    "Only an image element uses a picture.",
-                )?;
-                element.image = Some(picture);
-            }
-            apply_sized_patch(element, patch, target)?;
-        }
-        Ok(())
-    }
-
-    fn update_layout_elements(&mut self, page_id: Uuid, patches: Vec<ElementPatch>) -> Result<()> {
         // Validate ownership up front. A claimed size must never redirect an ID
         // belonging to a different layout, including within a batched edit.
         let targets = patches
@@ -296,11 +219,8 @@ impl Project {
                     Ok::<_, Error>(id)
                 })
                 .transpose()?;
-            if patch.visible.is_none() {
-                patch.visible = patch.dismissed.map(|dismissed| !dismissed);
-            }
             if let Some(location) = link_location(self, patch.id) {
-                self.apply_linked_patch(location, patch, picture, SizeTarget::Base)?;
+                self.apply_linked_patch(location, patch, picture)?;
                 continue;
             }
             if let Some(picture) = picture {
@@ -320,38 +240,7 @@ impl Project {
         location: LinkLocation,
         mut patch: ElementPatch,
         picture: Option<Uuid>,
-        target: SizeTarget,
     ) -> Result<()> {
-        let target = if location.path.is_empty() {
-            target
-        } else {
-            SizeTarget::Base
-        };
-        if let SizeTarget::Size(size_id) = target {
-            let (over, visible, dismissed) = sized_override(&mut patch)?;
-            let owner = self
-                .override_owner_mut(&location)
-                .ok_or_else(|| Error("This linked layer no longer exists.".into()))?;
-            let entry = owner.overrides.entry(size_id).or_default();
-            merge_override(entry, &over, visible, dismissed);
-            if entry.is_empty() {
-                owner.overrides.remove(&size_id);
-            }
-        } else if target == SizeTarget::AllSizes {
-            let cleared = cleared_fields(&patch);
-            if let Some(owner) = self.override_owner_mut(&location) {
-                for over in owner.overrides.values_mut() {
-                    over.clear(
-                        cleared.0,
-                        cleared.1,
-                        cleared.2,
-                        cleared.3,
-                        patch.text.is_some(),
-                    );
-                }
-                owner.overrides.retain(|_, over| !over.is_empty());
-            }
-        }
         if let Some(picture) = picture {
             let node = self.definition_node(&location)?;
             ensure(
@@ -455,20 +344,13 @@ impl Project {
         }
     }
 
-    fn override_owner_mut(&mut self, location: &LinkLocation) -> Option<&mut Element> {
-        if location.path.is_empty() {
-            return self.element_mut(location.instance);
-        }
-        self.linked_node_mut(location.definition, &location.path).ok()
-    }
-
-    pub fn resolve_for_size(&self, page_id: Uuid, size_id: Uuid) -> Result<Vec<Element>> {
+    pub fn resolve_layout_elements(&self, page_id: Uuid, size_id: Uuid) -> Result<Vec<Element>> {
         let page = self.page(page_id)?;
         ensure(
             page.size(size_id).is_some(),
             "This size is not part of the boundary.",
         )?;
-        Ok(resolve_for_size(self, page, size_id))
+        Ok(resolve_layout_elements(self, page, size_id))
     }
 
     fn definition_node(&self, location: &LinkLocation) -> Result<&Element> {
@@ -538,13 +420,11 @@ impl Project {
 
     pub(crate) fn link_elements(&mut self, ids: Vec<Uuid>, source_id: Option<Uuid>) -> Result<()> {
         ensure(!ids.is_empty(), "Choose a layer to link.")?;
-        if self.independent_layouts() {
-            let owner = self.layout_owner(ids[0]);
-            ensure(
-                owner.is_some() && ids.iter().all(|id| self.layout_owner(*id) == owner),
-                "Linked layers must belong to the same layout.",
-            )?;
-        }
+        let owner = self.layout_owner(ids[0]);
+        ensure(
+            owner.is_some() && ids.iter().all(|id| self.layout_owner(*id) == owner),
+            "Linked layers must belong to the same layout.",
+        )?;
         let mut unique = BTreeSet::new();
         ensure(
             ids.iter().all(|id| unique.insert(*id)),
@@ -605,7 +485,6 @@ impl Project {
         )?;
         let mut instances = Vec::new();
         for page in &self.pages {
-            collect_link_instances(&page.elements, id, &mut instances);
             for size in &page.sizes {
                 collect_link_instances(&size.elements, id, &mut instances);
             }
@@ -623,27 +502,22 @@ impl Project {
             "This linked element no longer exists.",
         )?;
         ensure(
-            !self
-                .pages
-                .iter()
-                .any(|page| {
-                    tree_has_link(&page.elements, id)
-                        || page.sizes.iter().any(|size| tree_has_link(&size.elements, id))
-                }),
+            !self.pages.iter().any(|page| {
+                page.sizes
+                    .iter()
+                    .any(|size| tree_has_link(&size.elements, id))
+            }),
             "This linked element is still used on the canvas.",
         )?;
         self.linked.remove(&id);
         Ok(())
     }
 
-    pub(crate) fn paste_linked_instances(&mut self, items: Vec<LinkedPasteInstance>) -> Result<()> {
-        self.paste_linked_instances_in(items, None)
-    }
-
-    pub(crate) fn paste_linked_instances_in(
+    pub(crate) fn paste_linked_instances(
         &mut self,
+        page_id: Uuid,
+        size_id: Uuid,
         items: Vec<LinkedPasteInstance>,
-        layout: Option<(Uuid, Uuid)>,
     ) -> Result<()> {
         ensure(!items.is_empty(), "Choose a layer to paste.")?;
         for item in items {
@@ -652,21 +526,12 @@ impl Project {
                 self.element(item.id).is_none(),
                 "A pasted layer already exists.",
             )?;
-            let size = if self.independent_layouts() {
-                let target = self.edit_layout_id(
-                    item.page_id,
-                    layout.filter(|(page, _)| *page == item.page_id).map(|(_, size)| size),
-                    item.parent_id,
-                )?;
-                ensure(
-                    layout.is_none_or(|pair| pair == (item.page_id, target))
-                        && self.layout_owner(item.source_id) == Some((item.page_id, target)),
-                    "Linked layers must belong to the same layout.",
-                )?;
-                Some(target)
-            } else {
-                None
-            };
+            self.edit_layout_id(page_id, Some(size_id), item.parent_id)?;
+            ensure(
+                item.page_id == page_id
+                    && self.layout_owner(item.source_id) == Some((page_id, size_id)),
+                "Linked layers must belong to the same layout.",
+            )?;
             let definition = match link_location(self, item.source_id) {
                 Some(location) => location.definition,
                 None => {
@@ -697,7 +562,7 @@ impl Project {
                 item.index,
                 vec![instance],
                 None,
-                size,
+                Some(size_id),
             )?;
         }
         Ok(())
@@ -718,27 +583,16 @@ impl Project {
         for (page_id, moves) in pages {
             let page = self.page(page_id)?;
             let mut by_layout = BTreeMap::new();
-            if !self.independent_layouts() {
-                by_layout.insert(None, resolve_elements(self, &page.elements));
-            }
             let mut patches = Vec::with_capacity(moves.len());
             for movement in moves {
-                let size = if self.independent_layouts() {
-                    Some(self.edit_layout_id(page_id, movement.size_id, [movement.id])?)
-                } else {
-                    None
-                };
-                let resolved = by_layout.entry(size).or_insert_with(|| {
-                    let layout = page.size(size.expect("v15 layout")).expect("validated layout");
+                let size_id = self.edit_layout_id(page_id, movement.size_id, [movement.id])?;
+                let resolved = by_layout.entry(size_id).or_insert_with(|| {
+                    let layout = page.size(size_id).expect("validated layout");
                     resolve_elements(self, &layout.elements)
                 });
-                let element = find_element(&resolved, movement.id)
-                    .ok_or_else(|| Error("This layer no longer exists.".into()))?;
-                let rect = movement
-                    .size_id
-                    .and_then(|id| element.overrides.get(&id))
-                    .and_then(|over| over.rect)
-                    .unwrap_or(element.rect);
+                let rect = find_element(resolved, movement.id)
+                    .ok_or_else(|| Error("This layer no longer exists.".into()))?
+                    .rect;
                 patches.push(ElementPatch {
                     id: movement.id,
                     rect: Some(Rect {
@@ -746,8 +600,7 @@ impl Project {
                         y: rect.y + dy,
                         ..rect
                     }),
-                    size_id: movement.size_id,
-                    all_sizes: movement.all_sizes,
+                    size_id: Some(size_id),
                     ..Default::default()
                 });
             }
@@ -758,141 +611,24 @@ impl Project {
 
     pub(crate) fn move_elements(&mut self, moves: Vec<ElementMove>) -> Result<()> {
         ensure(!moves.is_empty(), "Choose a layer to move.")?;
-        if self.independent_layouts() {
-            return self.move_layout_elements(moves);
-        }
-        let mut moving = BTreeSet::new();
-        let mut nested = Vec::new();
-        let mut targets = Vec::with_capacity(moves.len());
-        for movement in &moves {
-            ensure(
-                moving.insert(movement.id),
-                "A layer was moved twice in one step.",
-            )?;
-            let destination = self
-                .page(movement.to_page_id)
-                .map_err(|_| Error("The destination page no longer exists.".into()))?;
-            let target = size_target(destination, movement.size_id, movement.all_sizes)?;
-            targets.push(target);
-            validate_element_rect(&movement.rect)?;
-            let Some(element) = self.element(movement.id).map(|(_, element)| element) else {
-                let location = link_location(self, movement.id)
-                    .filter(|location| !location.path.is_empty())
-                    .ok_or_else(|| Error("This layer no longer exists.".into()))?;
-                let (index, parent_path) = location
-                    .path
-                    .split_last()
-                    .expect("a nested layer has a parent path");
-                ensure(
-                    movement.index == *index,
-                    "Reorder layers inside a linked element in one copy.",
-                )?;
-                if let Some(parent_id) = movement.to_parent_id {
-                    let parent = link_location(self, parent_id)
-                        .ok_or_else(|| Error("Move the box this layer sits in.".into()))?;
-                    ensure(
-                        parent.definition == location.definition
-                            && parent.instance == location.instance
-                            && parent.path == parent_path,
-                        "A layer inside a linked element keeps its parent.",
-                    )?;
-                }
-                nested.push((location, movement.rect, target));
-                continue;
-            };
-            if let Some(parent_id) = movement.to_parent_id {
-                let parent = self
-                    .element(parent_id)
-                    .map(|(_, element)| element)
-                    .ok_or_else(|| Error("The destination box no longer exists.".into()))?;
-                ensure(
-                    parent.kind.holds_children(),
-                    "Only a box or a group can hold children.",
-                )?;
-                let mut descendants = BTreeSet::new();
-                collect_ids(&element.children, &mut descendants);
-                ensure(
-                    !descendants.contains(&parent_id) && parent_id != element.id,
-                    "A layer cannot be moved into itself.",
-                )?;
-            }
-        }
-        for (location, rect, _target) in nested {
-            let node = self.linked_node_mut(location.definition, &location.path)?;
-            write_rect(node, rect, SizeTarget::Base);
-        }
-        let stored: Vec<(ElementMove, SizeTarget)> = moves
-            .into_iter()
-            .zip(targets)
-            .filter(|(movement, _)| self.element(movement.id).is_some())
-            .collect();
-        if stored.is_empty() {
-            return Ok(());
-        }
-        let mut removed = Vec::with_capacity(stored.len());
-        for (movement, _) in &stored {
-            let source_page_id = self
-                .element(movement.id)
-                .map(|(page, _)| page.id)
-                .ok_or_else(|| Error("This layer no longer exists.".into()))?;
-            let page = self.page_mut(source_page_id)?;
-            let element = remove_element(&mut page.elements, movement.id)
-                .ok_or_else(|| Error("This layer no longer exists.".into()))?;
-            removed.push((source_page_id, element));
-        }
-        for ((movement, target), (source_page_id, mut element)) in
-            stored.into_iter().zip(removed)
-        {
-            if source_page_id != movement.to_page_id {
-                let source = self.page(source_page_id)?;
-                let destination = self
-                    .page(movement.to_page_id)
-                    .map_err(|_| Error("The destination page no longer exists.".into()))?;
-                let mapping = cross_page_size_mapping(source, destination);
-                let destination_sizes: BTreeSet<Uuid> =
-                    destination.sizes.iter().map(|size| size.id).collect();
-                normalize_moved_element(
-                    &mut element,
-                    &destination_sizes,
-                    destination.base_size_id(),
-                    &mapping,
-                );
-            }
-            write_rect(&mut element, movement.rect, target);
-            let page = self
-                .page_mut(movement.to_page_id)
-                .map_err(|_| Error("The destination page no longer exists.".into()))?;
-            let children: &mut Vec<Element> = match movement.to_parent_id {
-                None => &mut page.elements,
-                Some(parent_id) => {
-                    let parent = find_element_mut(&mut page.elements, parent_id)
-                        .ok_or_else(|| Error("The destination box no longer exists.".into()))?;
-                    ensure(
-                        parent.kind.holds_children(),
-                        "Only a box or a group can hold children.",
-                    )?;
-                    &mut parent.children
-                }
-            };
-            let at = movement.index.min(children.len());
-            children.insert(at, element);
-        }
-        Ok(())
-    }
-
-    fn move_layout_elements(&mut self, moves: Vec<ElementMove>) -> Result<()> {
         let mut moving = BTreeSet::new();
         let mut stored = Vec::new();
         let mut linked = Vec::new();
         for movement in moves {
-            ensure(moving.insert(movement.id), "A layer was moved twice in one step.")?;
+            ensure(
+                moving.insert(movement.id),
+                "A layer was moved twice in one step.",
+            )?;
             validate_element_rect(&movement.rect)?;
-            let source = self.layout_owner(movement.id)
+            let source = self
+                .layout_owner(movement.id)
                 .ok_or_else(|| Error("This layer no longer exists.".into()))?;
             let page = movement.to_page_id;
             let size = self.edit_layout_id(
                 page,
-                movement.size_id.or_else(|| (page == source.0).then_some(source.1)),
+                movement
+                    .size_id
+                    .or_else(|| (page == source.0).then_some(source.1)),
                 movement.to_parent_id,
             )?;
             let crosses_layout = source != (page, size);
@@ -908,7 +644,10 @@ impl Project {
                     fn has_link(element: &Element) -> bool {
                         element.link.is_some() || element.children.iter().any(has_link)
                     }
-                    ensure(!has_link(element), "Unlink this layer before moving it to another layout.")?;
+                    ensure(
+                        !has_link(element),
+                        "Unlink this layer before moving it to another layout.",
+                    )?;
                 }
                 if let Some(parent) = movement.to_parent_id {
                     let parent_element = self
@@ -926,14 +665,20 @@ impl Project {
                 }
                 stored.push((movement, source, size));
             } else {
-                ensure(!crosses_layout, "Unlink this layer before moving it to another layout.")?;
+                ensure(
+                    !crosses_layout,
+                    "Unlink this layer before moving it to another layout.",
+                )?;
                 let location = link_location(self, movement.id)
                     .ok_or_else(|| Error("This layer no longer exists.".into()))?;
                 let (index, parent_path) = location
                     .path
                     .split_last()
                     .ok_or_else(|| Error("This layer no longer exists.".into()))?;
-                ensure(movement.index == *index, "Reorder layers inside a linked element in one copy.")?;
+                ensure(
+                    movement.index == *index,
+                    "Reorder layers inside a linked element in one copy.",
+                )?;
                 if let Some(parent) = movement.to_parent_id {
                     let parent = link_location(self, parent)
                         .ok_or_else(|| Error("Move the box this layer sits in.".into()))?;
@@ -946,7 +691,8 @@ impl Project {
             }
         }
         for (location, rect) in linked {
-            self.linked_node_mut(location.definition, &location.path)?.rect = rect;
+            self.linked_node_mut(location.definition, &location.path)?
+                .rect = rect;
         }
         let mut lifted = Vec::with_capacity(stored.len());
         let mut moved_to = BTreeMap::new();
@@ -987,7 +733,11 @@ impl Project {
                 }
             }
             for pointer in &mut self.pointers {
-                if let PointerSource::Element { page_id, size_id, element_id } = &mut pointer.from
+                if let PointerSource::Element {
+                    page_id,
+                    size_id,
+                    element_id,
+                } = &mut pointer.from
                     && let Some((page, size)) = moved_to.get(element_id)
                 {
                     *page_id = *page;
@@ -995,7 +745,11 @@ impl Project {
                         *size_id = Some(*size);
                     }
                 }
-                if let PointerTarget::Element { page_id, size_id, element_id } = &mut pointer.to
+                if let PointerTarget::Element {
+                    page_id,
+                    size_id,
+                    element_id,
+                } = &mut pointer.to
                     && let Some((page, size)) = moved_to.get(element_id)
                 {
                     *page_id = *page;
@@ -1010,25 +764,13 @@ impl Project {
 
     pub(crate) fn remove_elements(&mut self, page_id: Uuid, ids: Vec<Uuid>) -> Result<()> {
         ensure(!ids.is_empty(), "Choose a layer to remove.")?;
-        if self.independent_layouts() {
-            let size = self.edit_layout_id(page_id, None, ids.iter().copied())?;
-            let roots = self.edit_roots_mut(page_id, Some(size), [])?;
-            ensure(
-                ids.iter().all(|id| find_element(roots, *id).is_some()),
-                "Choose the entire linked element to remove it.",
-            )?;
-            remove_selected(roots, &ids.iter().copied().collect());
-        } else {
-            let page = self.page_mut(page_id)?;
-            for id in &ids {
-                ensure(
-                    find_element(&page.elements, *id).is_some(),
-                    "This layer no longer exists.",
-                )?;
-            }
-            let present: BTreeSet<Uuid> = ids.iter().copied().collect();
-            remove_selected(&mut page.elements, &present);
-        }
+        let size = self.edit_layout_id(page_id, None, ids.iter().copied())?;
+        let roots = self.edit_roots_mut(page_id, Some(size), [])?;
+        ensure(
+            ids.iter().all(|id| find_element(roots, *id).is_some()),
+            "Choose the entire linked element to remove it.",
+        )?;
+        remove_selected(roots, &ids.iter().copied().collect());
         self.prune_requests();
         Ok(())
     }
@@ -1039,12 +781,8 @@ impl Project {
 
     pub(crate) fn stack_elements(&mut self, page_id: Uuid, ids: Vec<Uuid>) -> Result<()> {
         if ids.len() == 1 {
-            let page = self.page(page_id)?;
-            let resolved = if self.independent_layouts() {
-                self.resolve_for_size(page_id, self.edit_layout_id(page_id, None, [ids[0]])?)?
-            } else {
-                resolve_elements(self, &page.elements)
-            };
+            let size = self.edit_layout_id(page_id, None, [ids[0]])?;
+            let resolved = self.resolve_layout_elements(page_id, size)?;
             if let Some(element) = find_element(&resolved, ids[0])
                 && element.kind == ElementKind::Box
             {
@@ -1243,14 +981,10 @@ pub struct ElementPatch {
     pub picture_data_uri: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size_id: Option<Uuid>,
-    #[serde(default)]
-    pub all_sizes: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dismissed: Option<bool>,
 }
 
 impl ElementPatch {
-    fn apply(self, element: &mut Element) -> Result<()> {
+    pub(crate) fn apply(self, element: &mut Element) -> Result<()> {
         if let Some(rect) = self.rect {
             validate_element_rect(&rect)?;
             element.rect = rect;
@@ -1349,274 +1083,6 @@ impl ElementPatch {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SizeTarget {
-    Base,
-    AllSizes,
-    Size(Uuid),
-}
-
-pub(crate) fn size_target(
-    page: &Page,
-    size_id: Option<Uuid>,
-    all_sizes: bool,
-) -> Result<SizeTarget> {
-    if all_sizes {
-        return Ok(SizeTarget::AllSizes);
-    }
-    match size_id {
-        None => Ok(SizeTarget::Base),
-        Some(id) if page.base_size_id() == id => Ok(SizeTarget::Base),
-        Some(id) if page.size(id).is_some() => Ok(SizeTarget::Size(id)),
-        Some(_) => Err(Error("This size is not part of the boundary.".into())),
-    }
-}
-
-pub(crate) fn size_target_for_patch(
-    project: &Project,
-    page: &Page,
-    patch: &ElementPatch,
-) -> Result<SizeTarget> {
-    let target = size_target(page, patch.size_id, patch.all_sizes)?;
-    if target != SizeTarget::Base || (patch.visible.is_none() && patch.dismissed.is_none()) {
-        return Ok(target);
-    }
-    let Some(size_id) = patch.size_id else {
-        return Ok(target);
-    };
-    let has_override = project
-        .element(patch.id)
-        .is_some_and(|(_, element)| element.overrides.contains_key(&size_id))
-        || link_location(project, patch.id).is_some_and(|location| {
-            location.path.is_empty()
-                && project
-                    .element(location.instance)
-                    .is_some_and(|(_, element)| element.overrides.contains_key(&size_id))
-        });
-    Ok(if has_override {
-        SizeTarget::Size(size_id)
-    } else {
-        target
-    })
-}
-
-fn cleared_fields(patch: &ElementPatch) -> (bool, bool, bool, bool) {
-    (
-        patch.rect.is_some(),
-        patch.style.is_some(),
-        patch.layout.is_some(),
-        patch.visible.is_some() || patch.dismissed.is_some(),
-    )
-}
-
-fn sized_override(
-    patch: &mut ElementPatch,
-) -> Result<(ElementOverride, Option<bool>, Option<bool>)> {
-    let mut over = ElementOverride::default();
-    if let Some(text) = patch.text.take() {
-        ensure(
-            text.chars().count() <= MAX_PROMPT_CHARS && !text.contains('\0'),
-            "Element text is limited to 16,384 characters.",
-        )?;
-        over.text = Some(text);
-    }
-    if let Some(rect) = patch.rect.take() {
-        validate_element_rect(&rect)?;
-        over.rect = Some(rect);
-    }
-    if let Some(style) = patch.style.take() {
-        style.validate()?;
-        over.style = Some(style);
-    }
-    if let Some(layout) = patch.layout.take() {
-        layout.validate()?;
-        over.layout = Some(layout);
-    }
-    Ok((over, patch.visible.take(), patch.dismissed.take()))
-}
-
-fn merge_override(
-    entry: &mut ElementOverride,
-    over: &ElementOverride,
-    visible: Option<bool>,
-    dismissed: Option<bool>,
-) {
-    if over.text.is_some()
-        || over.rect.is_some()
-        || over.style.is_some()
-        || over.layout.is_some()
-        || visible.is_some()
-        || dismissed.is_some()
-    {
-        entry.automatic = false;
-    }
-    if over.text.is_some() {
-        entry.text = over.text.clone();
-    }
-    if over.rect.is_some() {
-        entry.rect = over.rect;
-    }
-    if over.style.is_some() {
-        entry.style = over.style.clone();
-    }
-    if over.layout.is_some() {
-        entry.layout = over.layout.clone();
-    }
-    if let Some(visible) = visible {
-        entry.hidden = !visible;
-        if visible {
-            entry.dismissed = false;
-        }
-    }
-    if let Some(dismissed) = dismissed {
-        entry.dismissed = dismissed;
-        if dismissed {
-            entry.hidden = true;
-        }
-    }
-}
-
-pub(crate) fn apply_sized_patch(
-    element: &mut Element,
-    mut patch: ElementPatch,
-    target: SizeTarget,
-) -> Result<()> {
-    match target {
-        SizeTarget::Base => {
-            ensure(
-                patch.dismissed.is_none(),
-                "Only a size can dismiss a layer.",
-            )?;
-            patch.apply(element)
-        }
-        SizeTarget::Size(size_id) => {
-            let (over, visible, dismissed) = sized_override(&mut patch)?;
-            let entry = element.overrides.entry(size_id).or_default();
-            merge_override(entry, &over, visible, dismissed);
-            if entry.is_empty() {
-                element.overrides.remove(&size_id);
-            }
-            patch.apply(element)
-        }
-        SizeTarget::AllSizes => {
-            let (rect, style, layout, visible) = cleared_fields(&patch);
-            let text = patch.text.is_some();
-            patch.apply(element)?;
-            let mut empty = Vec::new();
-            for (size_id, over) in element.overrides.iter_mut() {
-                over.clear(rect, style, layout, visible, text);
-                if over.is_empty() {
-                    empty.push(*size_id);
-                }
-            }
-            for size_id in empty {
-                element.overrides.remove(&size_id);
-            }
-            Ok(())
-        }
-    }
-}
-
-fn cross_page_size_mapping(source: &Page, destination: &Page) -> BTreeMap<Uuid, Option<Uuid>> {
-    let source_base = source.base_size_id();
-    let destination_base = destination.base_size_id();
-    let same_role = |source_size: &PageSize, destination_size: &PageSize| {
-        (source_size.id == source_base) == (destination_size.id == destination_base)
-    };
-    let same_label = |source_size: &PageSize, destination_size: &PageSize| {
-        source_size.kind == destination_size.kind
-            && source_size
-                .label
-                .trim()
-                .eq_ignore_ascii_case(destination_size.label.trim())
-    };
-    let same_viewport = |source_size: &PageSize, destination_size: &PageSize| {
-        source_size.kind == destination_size.kind
-            && source_size.width == destination_size.width
-            && source_size.height == destination_size.height
-    };
-    let candidates = |source_size: &PageSize, matches: &dyn Fn(&PageSize, &PageSize) -> bool| {
-        destination
-            .sizes
-            .iter()
-            .filter(|destination_size| {
-                same_role(source_size, destination_size)
-                    && matches(source_size, destination_size)
-            })
-            .map(|destination_size| destination_size.id)
-            .collect::<Vec<_>>()
-    };
-    let mut mapping = BTreeMap::new();
-    for source_size in &source.sizes {
-        let mut matched = candidates(source_size, &same_label);
-        if matched.is_empty() {
-            matched = candidates(source_size, &same_viewport);
-        }
-        let destination_size = match matched.as_slice() {
-            [size_id] => Some(*size_id),
-            _ => None,
-        };
-        mapping.insert(source_size.id, destination_size);
-    }
-    let mut used = BTreeMap::new();
-    for destination_size in mapping.values().flatten() {
-        *used.entry(*destination_size).or_insert(0_usize) += 1;
-    }
-    for destination_size in mapping.values_mut() {
-        if destination_size.is_some_and(|id| used.get(&id).copied().unwrap_or(0) > 1) {
-            *destination_size = None;
-        }
-    }
-    mapping
-}
-
-fn normalize_moved_element(
-    element: &mut Element,
-    destination_sizes: &BTreeSet<Uuid>,
-    destination_base: Uuid,
-    mapping: &BTreeMap<Uuid, Option<Uuid>>,
-) {
-    let overrides = std::mem::take(&mut element.overrides);
-    for (size_id, mut over) in overrides {
-        let target = if destination_sizes.contains(&size_id) {
-            Some(size_id)
-        } else {
-            mapping.get(&size_id).copied().flatten()
-        };
-        let Some(target) = target else {
-            continue;
-        };
-        if target == destination_base {
-            over.rect = None;
-        }
-        if over.is_empty() {
-            continue;
-        }
-        element.overrides.entry(target).or_insert(over);
-    }
-    for child in &mut element.children {
-        normalize_moved_element(child, destination_sizes, destination_base, mapping);
-    }
-}
-
-fn write_rect(element: &mut Element, rect: Rect, target: SizeTarget) {
-    match target {
-        SizeTarget::Size(size_id) => {
-            let entry = element.overrides.entry(size_id).or_default();
-            entry.automatic = false;
-            entry.rect = Some(rect);
-        }
-        SizeTarget::AllSizes => {
-            element.rect = rect;
-            for over in element.overrides.values_mut() {
-                over.rect = None;
-            }
-            element.overrides.retain(|_, over| !over.is_empty());
-        }
-        SizeTarget::Base => element.rect = rect,
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ElementMove {
@@ -1627,8 +1093,6 @@ pub struct ElementMove {
     pub rect: Rect,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size_id: Option<Uuid>,
-    #[serde(default)]
-    pub all_sizes: bool,
 }
 
 fn double_option<'de, D, T>(deserializer: D) -> std::result::Result<Option<Option<T>>, D::Error>
@@ -1672,12 +1136,8 @@ pub(crate) fn used_default_names(project: &Project) -> BTreeMap<String, u32> {
     }
     let mut used = BTreeMap::new();
     for page in &project.pages {
-        if project.independent_layouts() {
-            for size in &page.sizes {
-                walk(&size.elements, &mut used);
-            }
-        } else {
-            walk(&page.elements, &mut used);
+        for size in &page.sizes {
+            walk(&size.elements, &mut used);
         }
     }
     for definition in project.linked.values() {
@@ -1748,7 +1208,6 @@ pub fn empty_element(kind: ElementKind, rect: Rect) -> Element {
         image: None,
         url: None,
         layout: ElementLayout::Free,
-        overrides: BTreeMap::new(),
         children: vec![],
         meta: ElementMeta::default(),
     }
@@ -1990,7 +1449,8 @@ mod tests {
                 text,
             ],
         );
-        let names: Vec<_> = project.pages[0].base_size()
+        let names: Vec<_> = project.pages[0]
+            .base_size()
             .elements
             .iter()
             .map(|element| element.name.clone().unwrap())
@@ -2016,7 +1476,7 @@ mod tests {
     }
 
     #[test]
-    fn shared_style_edits_resolve_after_overrides_and_delete_preserves_values() {
+    fn shared_style_edits_resolve_in_layout_and_delete_preserves_values() {
         let mut project = Project::new(
             "Styles".into(),
             crate::model::Viewport {
@@ -2026,7 +1486,6 @@ mod tests {
             crate::model::Appearance::Light,
         )
         .unwrap();
-        project.schema_version = 14;
         let colour = crate::model::ColourStyle {
             id: Uuid::new_v4(),
             name: "Ink".into(),
@@ -2051,18 +1510,10 @@ mod tests {
             },
         );
         element.style.references.text_colour = Some(colour.id);
-        let mut over = element.style.clone();
-        over.references.fill = Some(colour.id);
-        element.overrides.insert(
-            size,
-            ElementOverride {
-                style: Some(over),
-                ..Default::default()
-            },
-        );
-        project.pages[0].elements.push(element);
+        element.style.references.fill = Some(colour.id);
+        project.pages[0].sizes[0].elements.push(element);
         project.validate().unwrap();
-        let resolved = resolve_for_size(&project, &project.pages[0], size);
+        let resolved = resolve_layout_elements(&project, &project.pages[0], size);
         assert_eq!(resolved[0].style.text_style.color, "#123456");
         assert_eq!(resolved[0].style.fill.as_deref(), Some("#123456"));
         project = project
@@ -2077,7 +1528,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            resolve_for_size(&project, &project.pages[0], size)[0]
+            resolve_layout_elements(&project, &project.pages[0], size)[0]
                 .style
                 .text_style
                 .color,
@@ -2089,7 +1540,7 @@ mod tests {
                 crate::commands::Command::RemoveColourStyle { id: colour.id },
             )
             .unwrap();
-        let resolved = resolve_for_size(&project, &project.pages[0], size);
+        let resolved = resolve_layout_elements(&project, &project.pages[0], size);
         assert_eq!(resolved[0].style.text_style.color, "#abcdef");
         assert_eq!(resolved[0].style.references.text_colour, None);
         assert!(

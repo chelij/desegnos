@@ -98,134 +98,96 @@ fn compact_rename_matches_full_edit_and_failed_steps_are_atomic() {
 }
 
 #[test]
-fn rectangle_edit_change_set_must_include_derived_sibling_changes() {
-    use desegnos_core::{CanvasTemplate, ElementKind, Rect, empty_element};
-    use serde_json::json;
-
-    for (template, legacy_overrides) in [
-        (CanvasTemplate::SocialImage, false),
-        (CanvasTemplate::Website, false),
-        (CanvasTemplate::Website, true),
-    ] {
-        let mut project = Project::untitled("Layout".into(), Appearance::Light, template).unwrap();
-        if legacy_overrides {
-            // Only v14 uses one shared root set and packs the narrower sizes.
-            project.schema_version = 14;
+fn rectangle_edit_change_set_must_include_derived_fit_changes_without_touching_siblings() {
+    use desegnos_core::{
+        CanvasTemplate, ElementKind, ElementPatch, GeometryDelta, Rect, SizingMode, empty_element,
+    };
+    fn rect(x: f64, width: f64) -> Rect {
+        Rect {
+            x,
+            y: 12.0,
+            width,
+            height: 40.0,
         }
-        let page_id = project.home_page_id;
-        let home = project.page(page_id).unwrap();
-        let size_id = home.base_size_id();
-        let other_layouts: Vec<_> = home.sizes[1..].iter().map(|size| size.id).collect();
-        let mut session = Session::new(project).unwrap();
-        if !legacy_overrides {
-            for &other in &other_layouts {
-                session
-                    .execute(
-                        session.project().revision,
-                        Command::InsertElements {
-                            page_id,
-                            parent_id: None,
-                            index: 0,
-                            elements: vec![empty_element(
-                                ElementKind::Box,
-                                Rect {
-                                    x: 7.0,
-                                    y: 32.0,
-                                    width: 48.0,
-                                    height: 40.0,
-                                },
-                            )],
-                            picture_data_uri: None,
-                            size_id: Some(other),
-                        },
-                    )
-                    .unwrap();
-            }
-        }
-        let elements: Vec<_> = (0..10)
-            .map(|i| {
-                empty_element(
-                    ElementKind::Box,
-                    Rect {
-                        x: i as f64 * 8.0,
-                        y: 0.0,
-                        width: 320.0,
-                        height: 180.0,
-                    },
-                )
-            })
-            .collect();
-        let moved_id = elements[0].id;
-        let mut rect = elements[0].rect;
-        session
-            .execute(
-                session.project().revision,
+    }
+    let mut project =
+        Project::untitled("Layout".into(), Appearance::Light, CanvasTemplate::Website).unwrap();
+    let page_id = project.home_page_id;
+    let home = project.page(page_id).unwrap();
+    let desktop = home.base_size_id();
+    let layouts: Vec<_> = home.sizes.iter().map(|size| size.id).collect();
+    let child = empty_element(ElementKind::Box, rect(12.0, 80.0));
+    let child_id = child.id;
+    let mut fit = empty_element(ElementKind::Box, rect(20.0, 320.0));
+    fit.children.push(child);
+    fit.style.sizing.width = SizingMode::Fit;
+    let fit_id = fit.id;
+    for id in layouts {
+        let element = if id == desktop {
+            fit.clone()
+        } else {
+            empty_element(ElementKind::Box, rect(7.0, 48.0))
+        };
+        project = project
+            .apply(
+                project.revision,
                 Command::InsertElements {
                     page_id,
                     parent_id: None,
                     index: 0,
-                    elements,
+                    elements: vec![element],
                     picture_data_uri: None,
-                    size_id: Some(size_id),
+                    size_id: Some(id),
                 },
             )
             .unwrap();
+    }
+    let mut session = Session::adopt(project).unwrap();
 
-        for x in [8.0, 9.0, 8.0, 9.0] {
-            let mut replay = session.project().clone();
-            rect.x = x;
-            let patch = serde_json::from_value(json!({
-                "id": moved_id, "rect": rect, "size_id": size_id,
-            }))
+    for x in [8.0, 9.0, -0.0, 0.0] {
+        let before = session.project().clone();
+        let mut mirror = Session::adopt(before.clone()).unwrap();
+        let moved = rect(x, 80.0);
+        let command = Command::UpdateElements {
+            page_id,
+            patches: vec![ElementPatch {
+                id: child_id,
+                size_id: Some(desktop),
+                rect: Some(moved),
+                ..Default::default()
+            }],
+        };
+        let delta = session
+            .execute_with_geometry_delta(before.revision, command, Some(page_id))
+            .unwrap()
+            .expect("the updated Fit root can be replaced in one compact receipt");
+        let wire = serde_json::to_value(delta).unwrap();
+        assert_eq!(
+            wire["changes"][0]["element"]["id"],
+            serde_json::json!(fit_id)
+        );
+        mirror
+            .apply_geometry_delta(serde_json::from_value::<GeometryDelta>(wire).unwrap())
             .unwrap();
-            session
-                .execute(
-                    replay.revision,
-                    Command::UpdateElements {
-                        page_id,
-                        patches: vec![patch],
-                    },
-                )
-                .unwrap();
-            let authoritative = session.project();
-            replay.revision = authoritative.revision;
-            let mut changed = 0;
-            let (before, after) = if legacy_overrides {
-                (
-                    &mut replay.pages[0].elements,
-                    &authoritative.pages[0].elements,
-                )
-            } else {
-                (
-                    &mut replay.pages[0].sizes[0].elements,
-                    &authoritative.pages[0].sizes[0].elements,
-                )
-            };
-            assert_eq!(before.len(), after.len());
-            for (old, new) in before.iter_mut().zip(after) {
-                assert_eq!(
-                    old.id, new.id,
-                    "rectangle edits keep the layer order and identity"
-                );
-                if old != new {
-                    *old = new.clone();
-                    changed += 1;
-                }
-            }
-            // The full project is the oracle, so unrelated v15 layout
-            // bytes must match without advancing their content.
+        let authoritative = session.project();
+        assert_eq!(
+            authoritative.element(child_id).unwrap().1.rect.x.to_bits(),
+            x.to_bits()
+        );
+        assert_eq!(authoritative.element(fit_id).unwrap().1.rect.width, 80. + x);
+        assert_eq!(
+            serde_json::to_vec(mirror.project()).unwrap(),
+            serde_json::to_vec(authoritative).unwrap()
+        );
+        for (prior, after) in before.pages[0].sizes[1..]
+            .iter()
+            .zip(&authoritative.pages[0].sizes[1..])
+        {
+            assert!(prior.elements.ptr_eq(&after.elements));
             assert_eq!(
-                serde_json::to_vec(&replay).unwrap(),
-                serde_json::to_vec(authoritative).unwrap()
+                serde_json::to_vec(prior).unwrap(),
+                serde_json::to_vec(after).unwrap()
             );
-            if legacy_overrides {
-                assert!(
-                    changed > 1,
-                    "a one-layer echo drops derived linked-size edits"
-                );
-            } else {
-                assert_eq!(changed, 1, "fixed-size geometry does not change siblings");
-            }
         }
     }
 }

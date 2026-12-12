@@ -332,7 +332,7 @@ fn element_count(page: &desegnos_core::Page) -> usize {
             .map(|element| 1 + count(&element.children))
             .sum()
     }
-    count(&page.elements) + page.sizes.iter().map(|layout| count(&layout.elements)).sum::<usize>()
+    page.sizes.iter().map(|layout| count(&layout.elements)).sum()
 }
 
 pub async fn import_website_pages(

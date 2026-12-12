@@ -4,18 +4,12 @@ use desegnos_core::{
 };
 use serde_json::{Value, json};
 
-fn fixture(template: CanvasTemplate, legacy_overrides: bool) -> Session {
-    let mut project = Project::untitled("Synthetic geometry".into(), Appearance::Light, template).unwrap();
-    if legacy_overrides {
-        project.schema_version = 14;
-    }
+fn fixture(template: CanvasTemplate) -> Session {
+    let project =
+        Project::untitled("Synthetic geometry".into(), Appearance::Light, template).unwrap();
     let mut session = Session::adopt(project).unwrap();
     let shape_count = 20;
-    let (width, height, spacing) = if legacy_overrides {
-        (320., 180., 8.)
-    } else {
-        (8., 8., 20.)
-    };
+    let (width, height, spacing) = (8., 8., 20.);
     let elements = (0..shape_count)
         .map(|i| {
             empty_element(
@@ -54,7 +48,7 @@ fn from_wire(value: &Value) -> GeometryDelta {
 #[test]
 fn compact_move_matches_full_history_and_rebuilds_equivalent_bounds() {
     for offset in [-12., -1., 1., 30.] {
-        let mut host = fixture(CanvasTemplate::SocialImage, false);
+        let mut host = fixture(CanvasTemplate::SocialImage);
         let start = host.project().clone();
         let page = &start.pages[0];
         let element = &page.base_size().elements[0];
@@ -69,7 +63,6 @@ fn compact_move_matches_full_history_and_rebuilds_equivalent_bounds() {
                     ..element.rect
                 },
                 size_id: Some(page.sizes[0].id),
-                all_sizes: false,
             }],
         };
         let mut full = Session::adopt(start.clone()).unwrap();
@@ -109,7 +102,7 @@ fn compact_move_matches_full_history_and_rebuilds_equivalent_bounds() {
 
 #[test]
 fn wrong_project_or_malformed_second_change_is_atomic() {
-    let mut host = fixture(CanvasTemplate::SocialImage, false);
+    let mut host = fixture(CanvasTemplate::SocialImage);
     let base = host.project().clone();
     let page = &base.pages[0];
     let command = Command::UpdateElements {
@@ -160,7 +153,7 @@ fn wrong_project_or_malformed_second_change_is_atomic() {
 
 #[test]
 fn sparse_layout_replacement_validates_full_element_before_applying_any_change() {
-    let mut host = fixture(CanvasTemplate::SocialImage, false);
+    let mut host = fixture(CanvasTemplate::SocialImage);
     let before = host.project().clone();
     let page = &before.pages[0];
     let command = Command::UpdateElements {
@@ -192,21 +185,26 @@ fn sparse_layout_replacement_validates_full_element_before_applying_any_change()
 }
 
 #[test]
-fn dense_override_receipt_roundtrips_and_matches_full_history() {
-    let mut host = fixture(CanvasTemplate::Website, true);
+fn dense_rectangle_receipt_roundtrips_and_matches_full_history() {
+    let mut host = fixture(CanvasTemplate::Website);
     let start = host.project().clone();
     let page = &start.pages[0];
-    let element = &page.elements[0];
+    let size = page.base_size();
     let command = Command::UpdateElements {
         page_id: page.id,
-        patches: vec![ElementPatch {
-            id: element.id,
-            rect: Some(Rect {
-                x: element.rect.x + 8.,
-                ..element.rect
-            }),
-            ..ElementPatch::default()
-        }],
+        patches: size
+            .elements
+            .iter()
+            .map(|element| ElementPatch {
+                id: element.id,
+                size_id: Some(size.id),
+                rect: Some(Rect {
+                    x: element.rect.x + 8.,
+                    ..element.rect
+                }),
+                ..ElementPatch::default()
+            })
+            .collect(),
     };
     let mut full = Session::adopt(start.clone()).unwrap();
     let history_before = (host.history().position, full.history().position);
@@ -215,18 +213,21 @@ fn dense_override_receipt_roundtrips_and_matches_full_history() {
     let delta = host
         .execute_with_geometry_delta(start.revision, command, hint)
         .unwrap()
-        .expect("a broad reflow should use the dense receipt");
+        .expect("a dense same-layout rectangle move has a compact receipt");
     let wire = serde_json::to_value(&delta).unwrap();
-    assert!(wire.get("dense").is_some());
+    assert_eq!(wire["sizeId"], json!(size.id));
     let changes = wire["changes"].as_array().unwrap();
-    assert!(changes.iter().any(|change| {
-        change.get("element").is_none()
-            && change["overrides"]
-                .as_array()
-                .is_some_and(|overrides| !overrides.is_empty())
-    }));
+    assert_eq!(changes.len(), size.elements.len());
+    assert!(
+        changes
+            .iter()
+            .all(|change| { change.get("element").is_none() && change["rect"].is_object() })
+    );
     assert_eq!(host.project(), full.project());
-    assert_eq!(host.history().position - history_before.0, full.history().position - history_before.1);
+    assert_eq!(
+        host.history().position - history_before.0,
+        full.history().position - history_before.1
+    );
     let mut mirror = Session::adopt(start.clone()).unwrap();
     mirror.apply_geometry_delta(from_wire(&wire)).unwrap();
     assert_eq!(
@@ -246,18 +247,24 @@ fn dense_override_receipt_roundtrips_and_matches_full_history() {
     assert!(restored.undo_with_geometry_delta().unwrap().is_none());
     let mut expected_restore = start.clone();
     expected_restore.revision = restored.project().revision;
-    assert_eq!(serde_json::to_vec(restored.project()).unwrap(), serde_json::to_vec(&expected_restore).unwrap());
+    assert_eq!(
+        serde_json::to_vec(restored.project()).unwrap(),
+        serde_json::to_vec(&expected_restore).unwrap()
+    );
     assert!(restored.redo_with_geometry_delta().unwrap().is_none());
     expected_restore = edited.clone();
     expected_restore.revision = restored.project().revision;
-    assert_eq!(serde_json::to_vec(restored.project()).unwrap(), serde_json::to_vec(&expected_restore).unwrap());
+    assert_eq!(
+        serde_json::to_vec(restored.project()).unwrap(),
+        serde_json::to_vec(&expected_restore).unwrap()
+    );
 
     let undo = host
         .undo_with_geometry_delta()
         .unwrap()
-        .expect("the dense snapshot step should have a compact undo receipt");
+        .expect("the dense rectangle step should have a compact undo receipt");
     let undo_wire = serde_json::to_value(&undo).unwrap();
-    assert!(undo_wire.get("dense").is_some());
+    assert_eq!(undo_wire["sizeId"], json!(size.id));
     assert_eq!(undo.previous_revision, edited.revision);
     assert_eq!(undo.revision, edited.revision + 1);
     let mut expected = start.clone();
@@ -277,9 +284,9 @@ fn dense_override_receipt_roundtrips_and_matches_full_history() {
     let redo = host
         .redo_with_geometry_delta()
         .unwrap()
-        .expect("the dense snapshot step should have a compact redo receipt");
+        .expect("the dense rectangle step should have a compact redo receipt");
     let redo_wire = serde_json::to_value(&redo).unwrap();
-    assert!(redo_wire.get("dense").is_some());
+    assert_eq!(redo_wire["sizeId"], json!(size.id));
     assert_eq!(redo.previous_revision, undo.revision);
     assert_eq!(redo.revision, undo.revision + 1);
     let mut expected = edited;
@@ -296,79 +303,90 @@ fn dense_override_receipt_roundtrips_and_matches_full_history() {
     assert!(mirror.apply_geometry_delta(from_wire(&redo_wire)).is_err());
     assert_eq!(mirror.project(), host.project());
 
-    let roots: Vec<usize> = changes
-        .iter()
-        .enumerate()
-        .filter(|(_, change)| change.get("element").is_none())
-        .map(|(index, _)| index)
-        .collect();
-    assert!(roots.len() > 1);
-    for fault in ["duplicate root", "duplicate override", "wrong size", "mixed shapes"] {
+    for fault in [
+        "duplicate root",
+        "wrong layout",
+        "non-finite endpoint",
+        "mixed shapes",
+    ] {
         let mut broken = wire.clone();
-        let target = roots[1];
         match fault {
-            "duplicate root" => broken["changes"][target] = changes[roots[0]].clone(),
-            "duplicate override" => {
-                let overrides = broken["changes"][target]["overrides"].as_array_mut().unwrap();
-                overrides.push(overrides[0].clone());
+            "duplicate root" => broken["changes"][1] = changes[0].clone(),
+            "wrong layout" => broken["sizeId"] = json!(page.sizes[1].id),
+            "non-finite endpoint" => {
+                broken["changes"][1]["rect"]["x"] = json!(f64::MAX);
+                broken["changes"][1]["rect"]["width"] = json!(f64::MAX);
             }
-            "wrong size" => broken["changes"][target]["overrides"][0]["size_id"] = json!(uuid::Uuid::new_v4()),
-            _ => broken["changes"][target]["element"] = serde_json::to_value(&page.elements[0]).unwrap(),
+            _ => broken["changes"][1]["element"] = serde_json::to_value(&size.elements[1]).unwrap(),
         }
         let mut duplicate = Session::adopt(start.clone()).unwrap();
         let before = serde_json::to_vec(duplicate.project()).unwrap();
         let duplicate_history = duplicate.history();
-        assert!(duplicate.apply_geometry_delta(from_wire(&broken)).is_err(), "{fault}");
-        assert_eq!(serde_json::to_vec(duplicate.project()).unwrap(), before, "{fault}");
+        assert!(
+            duplicate.apply_geometry_delta(from_wire(&broken)).is_err(),
+            "{fault}"
+        );
+        assert_eq!(
+            serde_json::to_vec(duplicate.project()).unwrap(),
+            before,
+            "{fault}"
+        );
         assert_eq!(duplicate.history(), duplicate_history, "{fault}");
     }
 }
 
 #[test]
-fn dense_style_and_layout_option_flips_use_lossless_replacement() {
-    let mut host = fixture(CanvasTemplate::Website, true);
+fn wide_style_and_layout_option_flips_use_exact_snapshot_fallback() {
+    let mut host = fixture(CanvasTemplate::Website);
     let start = host.project().clone();
     let page = &start.pages[0];
-    let size_id = page.sizes[1].id;
-    let page_id = page.id;
-    let patches = page
-        .elements
-        .iter()
-        .map(|element| ElementPatch {
-            id: element.id,
-            style: Some(ElementStyle {
-                flip_x: !element.style.flip_x,
-                ..element.style.clone()
-            }),
-            layout: Some(ElementLayout::Free),
-            size_id: Some(size_id),
-            ..ElementPatch::default()
-        })
-        .collect();
-    let command = Command::UpdateElements { page_id, patches };
-    let mut full = Session::adopt(start.clone()).unwrap();
-    full.execute(start.revision, command.clone()).unwrap();
-    let delta = host
-        .execute_with_geometry_delta(start.revision, command, Some(page_id))
-        .unwrap()
-        .expect("the override-only edit should use the dense receipt");
-    let wire = serde_json::to_value(&delta).unwrap();
-    assert!(wire.get("dense").is_some());
-    assert!(wire["changes"].as_array().unwrap().iter().any(|change| {
-        change["overrides"].as_array().is_some_and(|overrides| {
-            overrides.iter().any(|over| {
-                over.get("replace").is_some_and(|value| !value.is_null())
+    let size = page.base_size();
+    let command = Command::UpdateElements {
+        page_id: page.id,
+        patches: size
+            .elements
+            .iter()
+            .map(|element| ElementPatch {
+                id: element.id,
+                style: Some(ElementStyle {
+                    flip_x: true,
+                    ..element.style.clone()
+                }),
+                layout: Some(ElementLayout::Free),
+                size_id: Some(size.id),
+                ..ElementPatch::default()
             })
-        })
-    }));
-    let mut mirror = Session::adopt(start).unwrap();
-    mirror.apply_geometry_delta(from_wire(&wire)).unwrap();
-    assert_eq!(mirror.project(), full.project());
+            .collect(),
+    };
+    let expected = start.apply(start.revision, command.clone()).unwrap();
+    assert!(
+        host.execute_with_geometry_delta(start.revision, command, Some(page.id))
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        serde_json::to_vec(host.project()).unwrap(),
+        serde_json::to_vec(&expected).unwrap()
+    );
+    assert!(host.undo_with_geometry_delta().unwrap().is_none());
+    let mut reverted = start;
+    reverted.revision = host.project().revision;
+    assert_eq!(
+        serde_json::to_vec(host.project()).unwrap(),
+        serde_json::to_vec(&reverted).unwrap()
+    );
+    assert!(host.redo_with_geometry_delta().unwrap().is_none());
+    let mut redone = expected;
+    redone.revision = host.project().revision;
+    assert_eq!(
+        serde_json::to_vec(host.project()).unwrap(),
+        serde_json::to_vec(&redone).unwrap()
+    );
 }
 
 #[test]
 fn signed_zero_move_keeps_bytes_equal_to_authoritative_reply() {
-    let mut host = fixture(CanvasTemplate::SocialImage, false);
+    let mut host = fixture(CanvasTemplate::SocialImage);
     let before = host.project().clone();
     let page = &before.pages[0];
     let element = &page.base_size().elements[0];
@@ -394,7 +412,10 @@ fn signed_zero_move_keeps_bytes_equal_to_authoritative_reply() {
     let mut mirror = Session::adopt(before).unwrap();
     mirror.apply_geometry_delta(from_wire(&wire)).unwrap();
     assert_eq!(
-        host.project().pages[0].base_size().elements[0].rect.x.to_bits(),
+        host.project().pages[0].base_size().elements[0]
+            .rect
+            .x
+            .to_bits(),
         (-0.0f64).to_bits()
     );
     assert_eq!(
@@ -405,7 +426,7 @@ fn signed_zero_move_keeps_bytes_equal_to_authoritative_reply() {
 
 #[test]
 fn compact_undo_and_redo_match_the_authoritative_revisions() {
-    let mut host = fixture(CanvasTemplate::SocialImage, false);
+    let mut host = fixture(CanvasTemplate::SocialImage);
     let start = host.project().clone();
     let page = &start.pages[0];
     let element = &page.base_size().elements[0];
@@ -420,7 +441,6 @@ fn compact_undo_and_redo_match_the_authoritative_revisions() {
                 ..element.rect
             },
             size_id: Some(page.sizes[0].id),
-            all_sizes: false,
         }],
     };
     let hint = command.geometry_page();
@@ -444,7 +464,10 @@ fn compact_undo_and_redo_match_the_authoritative_revisions() {
     assert_eq!(undo.changes.len(), 1);
     let mut expected = start.clone();
     expected.revision = undo.revision;
-    assert_eq!(serde_json::to_vec(host.project()).unwrap(), serde_json::to_vec(&expected).unwrap());
+    assert_eq!(
+        serde_json::to_vec(host.project()).unwrap(),
+        serde_json::to_vec(&expected).unwrap()
+    );
     let undo_wire = from_wire(&serde_json::to_value(&undo).unwrap());
     mirror.apply_geometry_delta(undo_wire).unwrap();
     assert_eq!(mirror.project(), host.project());
@@ -462,7 +485,10 @@ fn compact_undo_and_redo_match_the_authoritative_revisions() {
     assert_eq!(redo.revision, undone.revision + 1);
     let mut expected = moved_project;
     expected.revision = redo.revision;
-    assert_eq!(serde_json::to_vec(host.project()).unwrap(), serde_json::to_vec(&expected).unwrap());
+    assert_eq!(
+        serde_json::to_vec(host.project()).unwrap(),
+        serde_json::to_vec(&expected).unwrap()
+    );
     mirror
         .apply_geometry_delta(from_wire(&serde_json::to_value(&redo).unwrap()))
         .unwrap();
@@ -471,7 +497,7 @@ fn compact_undo_and_redo_match_the_authoritative_revisions() {
 
 #[test]
 fn zero_geometry_change_still_gets_an_exact_empty_receipt() {
-    let mut host = fixture(CanvasTemplate::SocialImage, false);
+    let mut host = fixture(CanvasTemplate::SocialImage);
     let before = host.project().clone();
     let page = &before.pages[0];
     let element = &page.base_size().elements[0];
@@ -507,7 +533,7 @@ fn zero_geometry_change_still_gets_an_exact_empty_receipt() {
 
 #[test]
 fn snapshot_steps_keep_the_full_history_fallback_inside_mixed_history() {
-    let mut host = fixture(CanvasTemplate::SocialImage, false);
+    let mut host = fixture(CanvasTemplate::SocialImage);
     let start = host.project().clone();
     let page = &start.pages[0];
     let element = &page.base_size().elements[0];
@@ -522,7 +548,6 @@ fn snapshot_steps_keep_the_full_history_fallback_inside_mixed_history() {
                 ..element.rect
             },
             size_id: Some(page.sizes[0].id),
-            all_sizes: false,
         }],
     };
     let hint = move_command.geometry_page();
@@ -547,12 +572,15 @@ fn snapshot_steps_keep_the_full_history_fallback_inside_mixed_history() {
     );
     let mut expected = start.clone();
     expected.revision = host.project().revision;
-    assert_eq!(serde_json::to_vec(host.project()).unwrap(), serde_json::to_vec(&expected).unwrap());
+    assert_eq!(
+        serde_json::to_vec(host.project()).unwrap(),
+        serde_json::to_vec(&expected).unwrap()
+    );
 }
 
 #[test]
 fn multi_page_snapshot_changes_keep_the_full_history_fallback() {
-    let mut host = fixture(CanvasTemplate::SlideDeck, false);
+    let mut host = fixture(CanvasTemplate::SlideDeck);
     let start = host.project().clone();
     let source = &start.pages[0];
     let target = &start.pages[1];
@@ -565,16 +593,21 @@ fn multi_page_snapshot_changes_keep_the_full_history_fallback() {
             index: 0,
             rect: element.rect,
             size_id: Some(target.sizes[0].id),
-            all_sizes: false,
         }],
     };
     host.execute(start.revision, command).unwrap();
-    assert!(start.pages[0].base_size().elements.len() > 1 && start.pages[1].base_size().elements.is_empty());
+    assert!(
+        start.pages[0].base_size().elements.len() > 1
+            && start.pages[1].base_size().elements.is_empty()
+    );
     assert!(
         host.undo_with_geometry_delta().unwrap().is_none(),
         "a change spanning two pages must publish the full project"
     );
     let mut expected = start.clone();
     expected.revision = host.project().revision;
-    assert_eq!(serde_json::to_vec(host.project()).unwrap(), serde_json::to_vec(&expected).unwrap());
+    assert_eq!(
+        serde_json::to_vec(host.project()).unwrap(),
+        serde_json::to_vec(&expected).unwrap()
+    );
 }

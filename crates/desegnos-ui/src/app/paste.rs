@@ -139,7 +139,6 @@ pub(super) fn canvas_data(mut value: Value) -> Option<Value> {
     let mut origins = Vec::with_capacity(layers.len());
     for layer in layers {
         let mut element = serde_json::from_value::<Element>(layer.get_mut("element")?.take()).ok()?;
-        element.overrides.clear();
         element.link = None;
         element.rect.x = layer["world"]["x"].as_f64()?;
         element.rect.y = layer["world"]["y"].as_f64()?;
@@ -211,8 +210,7 @@ impl AppView {
                             return false;
                         };
                         project.element_with_size(id).is_some_and(|(page, layout, _)| {
-                            !project.independent_layouts()
-                                || (page.id, layout.id) == (target.page, target.size)
+                            (page.id, layout.id) == (target.page, target.size)
                         })
                     })
             })
@@ -580,11 +578,8 @@ impl AppView {
             ids.insert(source, item.id);
             item.rect.x += extras;
             item.rect.y += extras;
-            if let ReferenceKind::Element { element, size } = &mut item.kind {
+            if let ReferenceKind::Element { element } = &mut item.kind {
                 renew(element, &mut ids, cross_project);
-                if cross_project {
-                    *size = None;
-                }
             }
             items.insert(CanvasItem::Reference(item.id));
         }

@@ -217,24 +217,12 @@ impl AppView {
     fn target_patches(
         &self,
         targets: &[Hit],
-        sized: bool,
         patch: impl Fn(&Hit) -> ElementPatch,
     ) -> BTreeMap<Uuid, Vec<ElementPatch>> {
-        let all_sizes = self.edit_all_sizes;
         let mut groups: BTreeMap<Uuid, Vec<ElementPatch>> = BTreeMap::new();
         for hit in targets {
             let mut patch = patch(hit);
-            if self.session.project().schema_version >= 15 {
-                patch.size_id = Some(hit.size);
-                patch.all_sizes = false;
-            } else if sized {
-                if all_sizes {
-                    patch.size_id = None;
-                    patch.all_sizes = true;
-                } else {
-                    patch.size_id = Some(hit.size);
-                }
-            }
+            patch.size_id = Some(hit.size);
             groups.entry(hit.page).or_default().push(patch);
         }
         groups
@@ -243,12 +231,10 @@ impl AppView {
     pub(super) fn patch_targets(
         &mut self,
         targets: &[Hit],
-        sized: bool,
         cx: &mut Context<Self>,
         patch: impl Fn(&Hit) -> ElementPatch,
     ) {
-        let groups = self.target_patches(targets, sized, patch);
-        self.execute_patches(groups, cx);
+        self.execute_patches(self.target_patches(targets, patch), cx);
     }
 
     fn style_patches(
@@ -256,7 +242,7 @@ impl AppView {
         targets: &[Hit],
         change: impl Fn(&mut ElementStyle),
     ) -> BTreeMap<Uuid, Vec<ElementPatch>> {
-        self.target_patches(targets, true, move |hit| {
+        self.target_patches(targets, move |hit| {
             let mut style = hit.element.style.clone();
             change(&mut style);
             ElementPatch {
@@ -330,7 +316,7 @@ impl AppView {
         if hit.element.text == text {
             return;
         }
-        self.patch_targets(std::slice::from_ref(&hit), false, cx, |hit| ElementPatch {
+        self.patch_targets(std::slice::from_ref(&hit), cx, |hit| ElementPatch {
             id: hit.element.id,
             text: Some(text.to_owned()),
             ..Default::default()
@@ -474,13 +460,6 @@ impl AppView {
         let visual = hits
             .iter()
             .all(|hit| hit.element.kind != ElementKind::Group);
-        let page_sizes = self
-            .session
-            .project()
-            .page(hits[0].page)
-            .map(|page| page.sizes.len())
-            .unwrap_or(1);
-
         let mut title = div()
             .w_full()
             .flex()
@@ -506,19 +485,6 @@ impl AppView {
                     .child(kind_label(&hit.element)),
             );
         }
-        if page_sizes > 1 && self.session.project().schema_version < 15 {
-            title = title.child(self.field_segmented(
-                "property-scope",
-                Some(if self.edit_all_sizes { "all" } else { "this" }),
-                &[("this", "This size"), ("all", "All sizes")],
-                |s, value, cx| {
-                    s.flush_properties(cx);
-                    s.edit_all_sizes = value == "all";
-                    cx.notify();
-                },
-                cx,
-            ));
-        }
         body = body.child(title);
 
         if let Some(hit) = &single {
@@ -534,7 +500,7 @@ impl AppView {
                         return;
                     }
                     let value = (!name.is_empty()).then(|| name.to_owned());
-                    s.patch_targets(std::slice::from_ref(&target), false, cx, |hit| {
+                    s.patch_targets(std::slice::from_ref(&target), cx, |hit| {
                         ElementPatch {
                             id: hit.element.id,
                             name: Some(value.clone()),
@@ -600,7 +566,7 @@ impl AppView {
                     if name.is_empty() {
                         return;
                     }
-                    s.patch_targets(std::slice::from_ref(&target), false, cx, |hit| {
+                    s.patch_targets(std::slice::from_ref(&target), cx, |hit| {
                         ElementPatch {
                             id: hit.element.id,
                             linked_name: Some(Some(name.to_owned())),
@@ -1089,7 +1055,7 @@ impl AppView {
                     let targets = targets.clone();
                     move |s, value, cx| {
                         let input_type = InputType::from_html_keyword(value);
-                        s.patch_targets(&targets, false, cx, move |hit| ElementPatch {
+                        s.patch_targets(&targets, cx, move |hit| ElementPatch {
                             id: hit.element.id,
                             input_type: Some(input_type),
                             ..Default::default()
@@ -1117,7 +1083,7 @@ impl AppView {
                         if options.is_empty() {
                             return;
                         }
-                        s.patch_targets(&targets, false, cx, move |hit| ElementPatch {
+                        s.patch_targets(&targets, cx, move |hit| ElementPatch {
                             id: hit.element.id,
                             options: Some(options.clone()),
                             ..Default::default()
@@ -1137,7 +1103,7 @@ impl AppView {
                 let targets = targets.clone();
                 move |s: &mut AppView, text: &str, cx| {
                     let value = text.to_owned();
-                    s.patch_targets(&targets, false, cx, move |hit| ElementPatch {
+                    s.patch_targets(&targets, cx, move |hit| ElementPatch {
                         id: hit.element.id,
                         text: Some(value.clone()),
                         ..Default::default()
@@ -1201,7 +1167,7 @@ impl AppView {
                     let targets = targets.clone();
                     move |s: &mut AppView, text: &str, cx| {
                         let Some(value) = number(text) else { return };
-                        s.patch_targets(&targets, true, cx, move |hit| {
+                        s.patch_targets(&targets, cx, move |hit| {
                             let mut rect = hit.element.rect;
                             if axis == 0 {
                                 rect.x = value;
@@ -1311,7 +1277,7 @@ impl AppView {
                             .get("property-lock-ratio")
                             .and_then(Value::as_bool)
                             .unwrap_or(false);
-                        s.patch_targets(&targets, true, cx, move |hit| {
+                        s.patch_targets(&targets, cx, move |hit| {
                             let mut rect = hit.element.rect;
                             let max_side = f64::from(limits::MAX_VIEWPORT_SIDE);
                             if width {
@@ -1406,7 +1372,7 @@ impl AppView {
                 move |s: &mut AppView, text: &str, cx| {
                     let Some(value) = number(text) else { return };
                     let value = normalize_angle(value);
-                    s.patch_targets(&targets, false, cx, move |hit| ElementPatch {
+                    s.patch_targets(&targets, cx, move |hit| ElementPatch {
                         id: hit.element.id,
                         rotation: Some(value),
                         ..Default::default()
@@ -1620,7 +1586,7 @@ impl AppView {
         cx: &mut Context<Self>,
         change: impl Fn(ElementPadding) -> ElementPadding,
     ) {
-        self.patch_targets(targets, true, cx, move |hit| {
+        self.patch_targets(targets, cx, move |hit| {
             if hit.element.layout.is_free() {
                 return ElementPatch {
                     id: hit.element.id,
@@ -2274,7 +2240,7 @@ impl AppView {
                 "Embed page…",
                 hit.element.url.as_deref(),
                 move |s: &mut AppView, path: Option<String>, cx| {
-                    s.patch_targets(std::slice::from_ref(&target), false, cx, move |hit| {
+                    s.patch_targets(std::slice::from_ref(&target), cx, move |hit| {
                         ElementPatch {
                             id: hit.element.id,
                             url: Some(path.clone()),
@@ -2319,7 +2285,7 @@ impl AppView {
                             return;
                         }
                         let url = Some((!text.is_empty()).then(|| text.to_owned()));
-                        s.patch_targets(&targets, false, cx, move |hit| ElementPatch {
+                        s.patch_targets(&targets, cx, move |hit| ElementPatch {
                             id: hit.element.id,
                             url: url.clone(),
                             ..Default::default()
@@ -2353,7 +2319,7 @@ impl AppView {
                 if language.is_empty() {
                     return;
                 }
-                s.patch_targets(std::slice::from_ref(&target), false, cx, move |hit| {
+                s.patch_targets(std::slice::from_ref(&target), cx, move |hit| {
                     ElementPatch {
                         id: hit.element.id,
                         language: Some(language.to_owned()),
@@ -2370,7 +2336,7 @@ impl AppView {
             &language,
             &source,
             move |s: &mut AppView, text: &str, cx| {
-                s.patch_targets(std::slice::from_ref(&target), false, cx, move |hit| {
+                s.patch_targets(std::slice::from_ref(&target), cx, move |hit| {
                     ElementPatch {
                         id: hit.element.id,
                         source: Some(text.to_owned()),
@@ -2453,7 +2419,7 @@ impl AppView {
             "Link to…",
             hit.element.url.as_deref(),
             move |s: &mut AppView, path: Option<String>, cx| {
-                s.patch_targets(std::slice::from_ref(&target), false, cx, move |hit| {
+                s.patch_targets(std::slice::from_ref(&target), cx, move |hit| {
                     ElementPatch {
                         id: hit.element.id,
                         url: Some(path.clone()),
@@ -2481,7 +2447,7 @@ impl AppView {
                     return;
                 }
                 let url = Some((!text.is_empty()).then(|| text.to_owned()));
-                s.patch_targets(std::slice::from_ref(&target), false, cx, move |hit| {
+                s.patch_targets(std::slice::from_ref(&target), cx, move |hit| {
                     ElementPatch {
                         id: hit.element.id,
                         url: url.clone(),
@@ -2497,7 +2463,7 @@ impl AppView {
             body = body.child(div().w_full().flex().child(self.property_action(
                 crate::ui::dock_action("property-remove-link", "Remove link", cx),
                 move |s, cx| {
-                    s.patch_targets(std::slice::from_ref(&target), false, cx, |hit| {
+                    s.patch_targets(std::slice::from_ref(&target), cx, |hit| {
                         ElementPatch {
                             id: hit.element.id,
                             url: Some(None),

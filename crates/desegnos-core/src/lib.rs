@@ -1,4 +1,3 @@
-mod adapt;
 mod attachments;
 mod code_index;
 mod commands;
@@ -17,7 +16,6 @@ mod geometry;
 mod geometry_delta;
 mod identity;
 mod identity_pages;
-mod journal;
 mod json_parse;
 mod layout_migration;
 pub mod limits;
@@ -54,7 +52,7 @@ pub use code_index::{
 pub use commands::{CanvasInsertion, Command};
 pub use layout_migration::{
     LEGACY_LAYOUT_SCHEMA_VERSION, copy_into_layout, duplicate_layout, legacy_layout_element_id,
-    migrate_v14_layouts,
+    migrate_v14_json, normalize_v15_boundary, normalize_v15_header, boundary_needs_reserved_field_scan,
 };
 pub use page_code::{
     PageCode, animation_declaration, animation_declaration_full, animation_preview_css,
@@ -68,12 +66,12 @@ pub use dossier::{
 };
 pub use elements::{
     ColorFilter, ColorFilterKind, Element, ElementKind, ElementLayout, ElementMeta,
-    ElementOverride, ElementPadding,
+    ElementPadding,
     ElementShadow, ElementSizing, ElementStroke, ElementStyle, ElementTextStyle, InputType,
     LinkedDefinition, LinkedPasteInstance, RequestRecord, SizingMode, StackAlign, StackDirection,
     StackJustify, StyleReferences, TextAlign, TextDecoration, VerticalAlign, default_element_size,
     default_element_text, default_layer_name_base, is_default_layer_name, link_location,
-    nested_element_id, resolve_element, resolve_for_size, resolve_v14_for_size,
+    nested_element_id, resolve_element, resolve_layout_elements,
 };
 pub use export::{
     EXPORT_MANIFEST_FILE, ExportBehaviour, ExportBundle, ExportPlan, ExportPlanKind, ExportReply,

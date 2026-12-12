@@ -39,7 +39,6 @@ impl ClipboardPictures {
     }
 
     fn collect(&mut self, element: &mut Element, project: &Project) -> desegnos_core::Result<()> {
-        element.overrides.clear();
         element.link = None;
         if let Some(source) = element.image
             && let Some(id) = self.prepare(project, source, element.rect.width)?
@@ -112,7 +111,6 @@ impl AppView {
                     patches: vec![ElementPatch {
                         id: hit.element.id,
                         size_id: Some(hit.size),
-                        all_sizes: self.edit_all_sizes,
                         style: Some(style.clone()),
                         ..Default::default()
                     }],
@@ -512,7 +510,7 @@ mod tests {
         project.pages[0].sizes[0].elements = nodes.into();
         let page = &project.pages[0];
         let size = page.base_size_id();
-        let mut resolved = desegnos_core::resolve_for_size(&project, page, size);
+        let mut resolved = desegnos_core::resolve_layout_elements(&project, page, size);
         let child = resolved[0].children[0].children[0].clone();
         let mirror = child.clone();
         let displaced = child.clone();

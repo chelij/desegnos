@@ -233,47 +233,27 @@ pub(crate) fn resolve_auto_size(
     at
 }
 
-pub(crate) fn sync_fit_rects(project: &mut Project) -> bool {
-    sync_fit_rects_impl(None, project)
-}
-
-/// Re-measure changed layout roots only. A change made on one layout must not
-/// normalize older, unchanged stored rectangles on another layout.
+/// Re-measure only changed layout roots and linked definitions.
 pub(crate) fn sync_layout_fit_rects(before: &Project, project: &mut Project) -> bool {
-    sync_fit_rects_impl(Some(before), project)
-}
+    use crate::elements::SizingMode::Fit;
 
-fn sync_fit_rects_impl(before: Option<&Project>, project: &mut Project) -> bool {
     fn has_fit(elements: &[Element]) -> bool {
         elements.iter().any(|element| {
-            let fits = |style: &crate::elements::ElementStyle| {
-                style.sizing.width == crate::elements::SizingMode::Fit
-                    || style.sizing.height == crate::elements::SizingMode::Fit
-            };
-            fits(&element.style)
-                || element
-                    .overrides
-                    .values()
-                    .any(|over| over.style.as_ref().is_some_and(fits))
+            element.style.sizing.width == Fit
+                || element.style.sizing.height == Fit
                 || has_fit(&element.children)
         })
     }
 
-    let independent = project.independent_layouts();
-    if !project.pages.iter().any(|page| {
-        if independent {
-            page.sizes.iter().any(|size| has_fit(&size.elements))
-        } else {
-            has_fit(&page.elements)
-        }
-    })
-        && !project
-            .linked
-            .values()
-            .any(|definition| has_fit(std::slice::from_ref(&definition.master)))
-    {
-        return false;
+    fn changed_link(before: &Project, after: &Project, roots: &[Element]) -> bool {
+        roots.iter().any(|element| {
+            element
+                .link
+                .is_some_and(|id| before.linked.get(&id) != after.linked.get(&id))
+                || changed_link(before, after, &element.children)
+        })
     }
+
     fn measure_tree(fonts: &mut FontSet, elements: &mut [Element], parent: Rect, flow: bool) {
         for element in elements {
             let available = (parent.width - if flow { 0.0 } else { element.rect.x }).max(0.0);
@@ -299,53 +279,47 @@ fn sync_fit_rects_impl(before: Option<&Project>, project: &mut Project) -> bool 
         }
     }
 
-    fn write_tree(stored: &mut [Element], measured: &[Element], size_id: Option<uuid::Uuid>) {
+    fn write_tree(stored: &mut [Element], measured: &[Element]) -> bool {
+        let mut changed = false;
         for (element, measured) in stored.iter_mut().zip(measured) {
-            let fit_width = measured.style.sizing.width == crate::elements::SizingMode::Fit;
-            let fit_height = measured.style.sizing.height == crate::elements::SizingMode::Fit;
-            if fit_width || fit_height {
-                let mut rect = size_id
-                    .and_then(|id| element.overrides.get(&id).and_then(|over| over.rect))
-                    .unwrap_or(element.rect);
-                let previous = rect;
-                if fit_width {
-                    rect.width = measured.rect.width;
-                }
-                if fit_height {
-                    rect.height = measured.rect.height;
-                }
-                if rect != previous {
-                    if let Some(id) = size_id {
-                        element.overrides.entry(id).or_default().rect = Some(rect);
-                    } else {
-                        element.rect = rect;
-                    }
-                }
+            let mut rect = element.rect;
+            if measured.style.sizing.width == Fit {
+                rect.width = measured.rect.width;
+            }
+            if measured.style.sizing.height == Fit {
+                rect.height = measured.rect.height;
+            }
+            if rect != element.rect {
+                element.rect = rect;
+                changed = true;
             }
             if element.link.is_none() {
-                write_tree(&mut element.children, &measured.children, size_id);
+                changed |= write_tree(&mut element.children, &measured.children);
             }
         }
+        changed
     }
 
     thread_local! {
         static FONTS: std::cell::RefCell<FontSet> = std::cell::RefCell::new(FontSet::new());
     }
     FONTS.with_borrow_mut(|fonts| {
+        let mut changed = false;
+        let styles_changed = before.styles != project.styles;
         let definitions: Vec<_> = project
             .linked
             .iter()
             .filter(|(id, definition)| {
-                !independent
-                    || before.is_none_or(|before| {
-                        before.styles != project.styles || before.linked.get(*id) != Some(*definition)
-                    })
+                styles_changed || before.linked.get(*id) != Some(*definition)
             })
-            .map(|(id, definition)| {
+            .filter_map(|(id, definition)| {
                 let mut elements = crate::elements::resolve_elements(
                     project,
                     std::slice::from_ref(&definition.master),
                 );
+                if !has_fit(&elements) {
+                    return None;
+                }
                 crate::elements::resolve_shared_styles(project, &mut elements);
                 measure_tree(
                     fonts,
@@ -358,109 +332,63 @@ fn sync_fit_rects_impl(before: Option<&Project>, project: &mut Project) -> bool 
                     },
                     false,
                 );
-                (*id, elements)
+                Some((*id, elements))
             })
             .collect();
         for (id, elements) in definitions {
             if let Some(definition) = project.linked.get_mut(&id) {
-                write_tree(
-                    std::slice::from_mut(&mut definition.master),
-                    &elements,
-                    None,
+                changed |= write_tree(std::slice::from_mut(&mut definition.master), &elements);
+            }
+        }
+
+        for page_index in 0..project.pages.len() {
+            for layout_index in 0..project.pages[page_index].sizes.len() {
+                let page = &project.pages[page_index];
+                let layout = &page.sizes[layout_index];
+                let unchanged = !styles_changed
+                    && before
+                        .page(page.id)
+                        .ok()
+                        .and_then(|page| page.size(layout.id))
+                        .is_some_and(|old| {
+                            old.width == layout.width
+                                && old.height == layout.height
+                                && old.elements.ptr_eq(&layout.elements)
+                                && !changed_link(before, project, &layout.elements)
+                        });
+                if unchanged
+                    || (!has_fit(&layout.elements) && !layout.elements.iter().any(has_link_in_tree))
+                {
+                    continue;
+                }
+                let mut resolved =
+                    crate::elements::resolve_layout_elements(project, page, layout.id);
+                if !has_fit(&resolved) {
+                    continue;
+                }
+                measure_tree(
+                    fonts,
+                    &mut resolved,
+                    Rect {
+                        x: 0.,
+                        y: 0.,
+                        width: f64::from(layout.width),
+                        height: f64::from(layout.height),
+                    },
+                    false,
+                );
+                changed |= write_tree(
+                    &mut project.pages[page_index].sizes[layout_index].elements,
+                    &resolved,
                 );
             }
         }
-        if independent {
-            for page_index in 0..project.pages.len() {
-                for size_index in 0..project.pages[page_index].sizes.len() {
-                    let page = &project.pages[page_index];
-                    let size = &page.sizes[size_index];
-                    let unchanged = before
-                        .and_then(|before| {
-                            Some((before, before.page(page.id).ok()?.size(size.id)?))
-                        })
-                        .is_some_and(|(before, old)| {
-                            fn changed_link(before: &Project, after: &Project, roots: &[Element]) -> bool {
-                                roots.iter().any(|element| {
-                                    element.link.is_some_and(|id| before.linked.get(&id) != after.linked.get(&id))
-                                        || changed_link(before, after, &element.children)
-                                })
-                            }
-                            old.width == size.width
-                                && old.height == size.height
-                                && old.elements.ptr_eq(&size.elements)
-                                && before.styles == project.styles
-                                && !changed_link(before, project, &size.elements)
-                        });
-                    if unchanged {
-                        continue;
-                    }
-                    let mut resolved = crate::elements::resolve_for_size(project, page, size.id);
-                    if !has_fit(&resolved) {
-                        continue;
-                    }
-                    measure_tree(
-                        fonts,
-                        &mut resolved,
-                        Rect {
-                            x: 0.,
-                            y: 0.,
-                            width: f64::from(size.width),
-                            height: f64::from(size.height),
-                        },
-                        false,
-                    );
-                    write_tree(
-                        &mut project.pages[page_index].sizes[size_index].elements,
-                        &resolved,
-                        None,
-                    );
-                }
-            }
-            return;
-        }
-        for index in 0..project.pages.len() {
-            let page = &project.pages[index];
-            let mut base = crate::elements::resolve_elements(project, &page.elements);
-            crate::elements::resolve_shared_styles(project, &mut base);
-            measure_tree(
-                fonts,
-                &mut base,
-                Rect {
-                    x: 0.0,
-                    y: 0.0,
-                    width: page.base_size().width as f64,
-                    height: page.base_size().height as f64,
-                },
-                false,
-            );
-            let sizes: Vec<_> = page
-                .sizes
-                .iter()
-                .map(|size| {
-                    let mut elements = crate::elements::resolve_for_size(project, page, size.id);
-                    measure_tree(
-                        fonts,
-                        &mut elements,
-                        Rect {
-                            x: 0.0,
-                            y: 0.0,
-                            width: size.width as f64,
-                            height: size.height as f64,
-                        },
-                        false,
-                    );
-                    (size.id, elements)
-                })
-                .collect();
-            let stored = &mut project.pages[index].elements;
-            write_tree(stored, &base, None);
-            for (id, elements) in sizes {
-                write_tree(stored, &elements, Some(id));
-            }
-        }
-    });
-    true
+        changed
+    })
+}
+
+fn has_link_in_tree(element: &Element) -> bool {
+    element.link.is_some() || element.children.iter().any(has_link_in_tree)
 }
 
 pub(crate) fn text_box(element: &Element, content: Rect) -> (Rect, TextAlign) {
@@ -521,7 +449,10 @@ pub(crate) fn wrap_text(
                 line_len = 0.0;
             }
             while word_len > width
-                && word.chars().next().is_some_and(|first| first.len_utf8() < word.len())
+                && word
+                    .chars()
+                    .next()
+                    .is_some_and(|first| first.len_utf8() < word.len())
             {
                 let mut fitting_len = 0.0;
                 let mut split = word.len();
@@ -544,11 +475,15 @@ pub(crate) fn wrap_text(
                 lines.push(word[..split].to_owned());
                 word = &word[split..];
                 word_len = if nonnegative
-                    && word.chars().next().is_some_and(|first| first.len_utf8() < word.len())
+                    && word
+                        .chars()
+                        .next()
+                        .is_some_and(|first| first.len_utf8() < word.len())
                 {
                     word.chars()
                         .try_fold(-0.0, |length, character| {
-                            let length = length + (fonts.advance(run, character) + style.letter_spacing);
+                            let length =
+                                length + (fonts.advance(run, character) + style.letter_spacing);
                             (length <= width).then_some(length)
                         })
                         .unwrap_or(f64::INFINITY)
@@ -569,7 +504,6 @@ pub(crate) fn wrap_text(
     }
     lines
 }
-
 
 #[derive(Clone)]
 pub struct ResolvedFont {
@@ -1067,47 +1001,6 @@ impl OutlineBuilder for PathBuilder {
     }
 }
 
-
-pub(crate) struct ResponsiveTextMeasure(FontSet, crate::model::ProjectStyles, f64);
-impl ResponsiveTextMeasure {
-    pub(crate) fn new(styles: crate::model::ProjectStyles) -> Self {
-        Self(FontSet::new(), styles, f64::INFINITY)
-    }
-    pub(crate) fn set_viewport(&mut self, width: f64) {
-        self.2 = width;
-    }
-    pub(crate) fn viewport(&self) -> f64 {
-        self.2
-    }
-    pub(crate) fn resolve_style(
-        &self,
-        base: &crate::elements::ElementStyle,
-    ) -> crate::elements::ElementStyle {
-        let mut style = base.clone();
-        self.1.resolve(&mut style);
-        style
-    }
-    pub(crate) fn height(
-        &mut self,
-        element: &Element,
-        style: &crate::elements::ElementStyle,
-        width: f64,
-    ) -> f64 {
-        let mut measured = element.clone();
-        measured.style = style.clone();
-        text_height(&mut self.0, &measured, width)
-    }
-    pub(crate) fn natural_width(
-        &mut self,
-        element: &Element,
-        style: &crate::elements::ElementStyle,
-    ) -> f64 {
-        let mut measured = element.clone();
-        measured.style = style.clone();
-        natural_text_width(&mut self.0, &measured)
-    }
-}
-
 #[cfg(test)]
 mod glyph_metric_cache_tests {
     use super::*;
@@ -1131,19 +1024,26 @@ mod glyph_metric_cache_tests {
                         };
                         let run = Run::of(&style);
                         let measure = |fonts: &mut FontSet| {
-                            let widths: Vec<_> = text.lines().map(|line| {
-                                line_width(fonts, line, &style).to_bits()
-                            }).collect();
-                            let wrapped = [3.0, 40.0, 200.0].map(|width| {
-                                wrap_text(fonts, text, &style, width, true)
-                            });
-                            let outlines: Vec<_> = text.chars().map(|char| {
-                                let (advance, outline) = fonts.glyph(run, char, 13.75, 29.25);
-                                (advance.to_bits(), outline.map(|outline| outline.svg_data()))
-                            }).collect();
+                            let widths: Vec<_> = text
+                                .lines()
+                                .map(|line| line_width(fonts, line, &style).to_bits())
+                                .collect();
+                            let wrapped = [3.0, 40.0, 200.0]
+                                .map(|width| wrap_text(fonts, text, &style, width, true));
+                            let outlines: Vec<_> = text
+                                .chars()
+                                .map(|char| {
+                                    let (advance, outline) = fonts.glyph(run, char, 13.75, 29.25);
+                                    (advance.to_bits(), outline.map(|outline| outline.svg_data()))
+                                })
+                                .collect();
                             (widths, wrapped, outlines)
                         };
-                        assert_eq!(measure(&mut cached), measure(&mut plain), "{family} {weight} {italic} {size}");
+                        assert_eq!(
+                            measure(&mut cached),
+                            measure(&mut plain),
+                            "{family} {weight} {italic} {size}"
+                        );
                     }
                 }
             }

@@ -16,7 +16,7 @@ impl AppView {
             let Ok(page_view) = self.session.project().page(page) else {
                 continue;
             };
-            let resolved = desegnos_core::resolve_for_size(self.session.project(), page_view, size);
+            let resolved = desegnos_core::resolve_layout_elements(self.session.project(), page_view, size);
             fn children(elements: &[Element], id: Uuid) -> Option<&[Element]> {
                 for e in elements {
                     if e.id == id {
@@ -68,7 +68,6 @@ impl AppView {
                         index,
                         rect: hit.element.rect,
                         size_id: Some(size),
-                        all_sizes: self.edit_all_sizes,
                     });
                 }
             }
@@ -95,7 +94,6 @@ impl AppView {
                     index: hit.index,
                     rect: hit.element.rect,
                     size_id: Some(hit.size),
-                    all_sizes: false,
                 })
             }).collect();
             if !moves.is_empty() {

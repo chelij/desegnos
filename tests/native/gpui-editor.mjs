@@ -184,7 +184,7 @@ if(!process.argv.includes('--isolated')){
  // This visual fixture uses no AI credentials. Do not let a freshly created
  // desktop keyring steal focus in the private Xvfb session.
  process.env.DBUS_SESSION_BUS_ADDRESS = 'unix:path=' + join(folder, 'unused-session-bus');
- const styledCanvas = lifecycle || panAppearance || canvasContext || liveMenus || liveZoom || osr;
+ const styledCanvas = lifecycle || panAppearance || canvasContext || liveMenus || liveZoom || boundaryOutline || osr;
  const nudgePath = join(folder,'projects','nudge.desegnos');
  if (nudge) await seedProject(nudgePath, 'Nudge fixture');
  if (reopenAppearance) {
@@ -202,13 +202,12 @@ if(!process.argv.includes('--isolated')){
      html:`<!doctype html><html><body><main><div id="crop-target" data-d="${cropFixture.id}"></div><div id="live-marker"></div><svg id="pattern" viewBox="0 0 192 24" shape-rendering="crispEdges">${stripes}</svg></main></body></html>`,
      // Exercise an IPC arrival after the old 40 ms budget and the actual
      // mouse release. The selection must come from CEF, not model fallback.
-     js:`addEventListener("message", event => {
-       if (!event.isTrusted || event.source !== parent
-           || !Number.isSafeInteger(event.data?.request)) return;
-       event.stopImmediatePropagation();
-       const {source, origin, data} = event;
-       setTimeout(() => dispatchEvent(new MessageEvent("message", {source, origin, data})), 90);
-     }, true);`,
+     js:`const hitTest = document.elementsFromPoint.bind(document);
+       document.elementsFromPoint = (x, y) => {
+         const until = performance.now() + 85;
+         while (performance.now() < until) {} // Reproduce a busy renderer only at pick time.
+         return hitTest(x, y);
+       };`,
      css:'html,body{margin:0;background:#39415a}main{height:3200px}'
        + '#crop-target{position:absolute;left:350px;top:1100px;width:38px;height:32px;background:#f46932}'
        + '#crop-target:hover{background:#1fd0ef}'
@@ -330,40 +329,89 @@ if(!process.argv.includes('--isolated')){
     } while (Date.now() < deadline);
     assert.deepEqual(pixel, expected, message);
   };
+  const ink = process.env.GPUI_EDITOR_THEME==='dark' ? [48,95,149] : [224,61,49];
+  // Derive the artwork geometry from GPUI's actual pixels. An X11 child
+  // could move without presenting a frame, and CEF must not create one.
+  const canvasX = Math.round(x+75*panScale), canvasRight = Math.round(x+width-270*panScale);
+  const pixelBounds = async (colors, {left=canvasX,top=y+64,right=canvasRight,bottom=y+height-24}={}) =>
+    JSON.parse((await exec('python3',['-c',`
+import json, os, sys
+from PIL import Image, ImageChops, ImageGrab
+l,t,r,b=map(int,sys.argv[1:5])
+rgb=ImageGrab.grab(bbox=(l,t,r,b),xdisplay=os.environ["DISPLAY"]).convert("RGB")
+bounds=[]
+for color in json.loads(sys.argv[5]):
+    r,g,b=ImageChops.difference(rgb, Image.new("RGB",rgb.size,tuple(color))).split()
+    rect=ImageChops.lighter(ImageChops.lighter(r,g),b).point(lambda v: 255 if v == 0 else 0).getbbox()
+    bounds.append(dict(x=l+rect[0],y=t+rect[1],width=rect[2]-rect[0],height=rect[3]-rect[1]) if rect else None)
+print(json.dumps(bounds))
+`,...([left,top,right,bottom,JSON.stringify(colors)].map(String))])).stdout);
+  const visibleArtboard = async (color=ink, options) => {
+    const deadline=Date.now()+5000;
+    let rect;
+    do {
+      [rect]=await pixelBounds([color],options);
+      if (rect && rect.width>=10 && rect.height>=10) return rect;
+      await delay(80);
+    } while (Date.now()<deadline);
+    assert.fail(`Expected live artboard pixels of RGB ${color}; last bounds ${JSON.stringify(rect)}`);
+  };
+  const cefBrowser = async expected => {
+    const deadline=Date.now()+4000;
+    let workers;
+    do {
+      workers=(await descendants(editorPid)).filter(p=>p.exe.startsWith('desegnos-cef'));
+      if (workers.length && (expected===undefined || workers[0].pid===expected)) break;
+      await delay(85);
+    } while (Date.now()<deadline);
+    assert.ok(workers.length,'The live OSR canvas must have a CEF worker');
+    if (expected!==undefined) assert.equal(workers[0].pid,expected,'The same live CEF worker must survive this input');
+    assert.equal((await input({action:'inspect'})).children.length,0,'Live CEF must remain composited in GPUI, without an X11 child');
+    return workers[0].pid;
+  };
+  // Shapes store #d9d9d9; on the X11 OSR canvas the opaque interior has
+  // measured #d7d7d7. Keep the 2-level budget specific to that fill.
+  const defaultRectangle = [217,217,217];
+  const waitForDefaultRectangle = (point,message) =>
+    waitForCanvasPixel(point,defaultRectangle,message,2500,2);
   if (floatingPanel) {
     await verifyFloatingPanel({folder,input,shot,key,window:state.window,requests:floatingFixture.requests});
   } else if (codePane) {
     await verifyCodePane({folder,input,shot,key,window:state.window});
   } else if (reopenAppearance) {
     const verify = async mode => {
-      let state;
-      const expected = new RegExp(`Saved ${mode} page`);
-      const deadline = Date.now()+6000;
-      do {
-        state = await input({action:'inspect'});
-        if (expected.test(state.window.title) && state.children.length) break;
-        await delay(100);
-      } while (Date.now()<deadline);
-      assert.match(state.window.title,expected);
-      const [page] = state.children;
-      assert.ok(page,'The saved page must render in its browser surface');
-      const at = fraction => ({x:page.x+Math.round(page.width*fraction),y:page.y+Math.round(page.height*0.2)});
+      assert.match((await input({action:'inspect'})).window.title,new RegExp(`Saved ${mode} page`));
       const color = mode==='dark'?[37,209,129]:[245,158,11];
-      await waitForCanvasPixel(at(0.20), color,
-        `The reopened SVG must use the saved ${mode} page appearance`);
-      await waitForCanvasPixel(at(1.18), color,
-        `The cached tablet view must use the saved ${mode} page appearance`);
+      const first=await visibleArtboard(color);
+      const regions=JSON.parse((await exec('python3',['-c',`
+import itertools, json, os, sys
+from PIL import ImageGrab
+left,right,y=map(int,sys.argv[1:4])
+rgb=tuple(map(int,sys.argv[4:]))
+row=ImageGrab.grab(bbox=(left,y,right,y+1),xdisplay=os.environ["DISPLAY"]).convert("RGB")
+print(json.dumps([len(list(run)) for visible,run in itertools.groupby(v==rgb for v in row.getdata()) if visible]))
+`,...([canvasX,canvasRight,first.y+Math.round(first.height/3),...color].map(String))])).stdout);
+      // Desktop and Tablet start together; the authored color must have
+      // a distinct painted region on both, rather than just the active view.
+      assert.ok(regions.filter(width=>width>=8).length>=2,
+        `Two distinct layout SVGs must retain the saved ${mode} appearance: ${JSON.stringify(regions)}`);
+      return cefBrowser();
     };
-    await verify('dark');
+    let worker=await verify('dark');
     for (const mode of ['light','dark']) {
       await input({action:'move',point:{x:x+width-120,y:y+200}});
       await key('n',['Control']);
-      await delay(400);
+      const deadline=Date.now()+4500;
+      const active=async()=> (await descendants(editorPid)).some(p=>p.exe.startsWith('desegnos-cef'));
+      while (Date.now()<deadline && await active()) await delay(80);
+      assert.ok(!(await active()),'Returning to Home before reopen must stop the old CEF worker');
       assert.equal((await input({action:'inspect'})).window.title,'Desegnos');
       await shot(`home-before-${mode}`);
       await click(300,mode==='dark'?392:438);
-      await delay(1200);
-      await verify(mode);
+      await delay(800);
+      const reopened=await verify(mode);
+      assert.notEqual(reopened,worker,'Reopening a project must start a fresh owned CEF worker');
+      worker=reopened;
     }
     console.log('Saved dark and light appearance survived reopening, including embedded SVGs');
   } else if (process.env.GPUI_EDITOR_GUIDES === '1') {
@@ -507,7 +555,11 @@ print(json.dumps(dict(rect=rect, live=live, transitions=transitions, outline=blu
       return view;
     };
     const acceptedPicks=async()=> (await readFile(join(folder,'editor.log'),'utf8')).split('\n')
-      .filter(line=>line===`desegnos-cef-pick ${cropFixture.id}`).length;
+      .flatMap((line,index,all)=> {
+        if (line!==`desegnos-cef-pick ${cropFixture.id}`) return [];
+        const reply=all[index-1]?.match(/^desegnos-cef-pick-reply \d+ \d+ true (\d+) (true|false)$/);
+        return reply ? [{elapsed:Number(reply[1]),released:reply[2]==='true'}] : [];
+      });
     for (const [target, notches] of [[2,count],[4,12]]) {
       const view=await expectZoom(target,notches);
       const at=await scan(`crop-${target}x`,anchor,view.zoom*dpr);
@@ -515,12 +567,15 @@ print(json.dumps(dict(rect=rect, live=live, transitions=transitions, outline=blu
       assert.ok(Math.abs(at.rect[2]-at.rect[0]+1-38*view.zoom*dpr)<=5,`CSS artwork must remain aligned after crop: ${JSON.stringify(at.rect)}`);
       await input({action:'move',point:anchor});
       await waitForCanvasPixel(anchor,[31,208,239], 'Hover must map into the cropped CEF viewport',3500,2);
-      const previousPicks=await acceptedPicks();
+      const previousPicks=(await acceptedPicks()).length;
       await input({action:'click',point:anchor,pressMs:40});
       const deadline=Date.now()+1500;
-      while (Date.now()<deadline && await acceptedPicks()===previousPicks) await delay(30);
-      assert.equal(await acceptedPicks(),previousPicks+1,
+      while (Date.now()<deadline && (await acceptedPicks()).length===previousPicks) await delay(30);
+      const picks=await acceptedPicks();
+      assert.equal(picks.length,previousPicks+1,
         'The delayed pick after release must select in CEF, not via the native fallback');
+      assert.ok(picks.at(-1).elapsed>=80 && picks.at(-1).released,
+        `CEF must resolve this stationary click after release and the old 40 ms timeout: ${JSON.stringify(picks.at(-1))}`);
       await delay(100);
       const picked=await scan(`crop-picked-${target}x`,anchor,view.zoom*dpr,at.rect);
       assert.ok(picked.outline.every(Boolean),`Pick outline must align with artwork: ${JSON.stringify(picked)}`);
@@ -721,8 +776,8 @@ crop.resize((crop.width*2,crop.height*2)).save(sys.argv[2])
       }
     }
   } else if (liveZoom) {
-    const {children:[page]} = await input({action:'inspect'});
-    assert.ok(page, 'The styled page must open in an embedded canvas');
+    const page=await visibleArtboard();
+    const worker=await cefBrowser();
     const at = (dx,dy) => ({x:page.x+Math.round(page.width*dx),y:page.y+Math.round(page.height*dy)});
     const from = at(0.24,0.25), to = at(0.76,0.66), sample = at(0.16,0.4);
     const cached = at(-0.55,0.4);
@@ -734,18 +789,16 @@ crop.resize((crop.width*2,crop.height*2)).save(sys.argv[2])
     const gesture = input({action:'drag',from,to,hold:850,holdZoom:true});
     try {
       await delay(365);
-      const {children} = await input({action:'inspect'});
-      assert.deepEqual(children.map(child=>child.id),[page.id],
-        'Box zoom must keep the same active page mapped throughout the drag');
+      await cefBrowser(worker);
       await waitForCanvasPixel(sample,color,'Box zoom must preserve the active page’s CSS',500);
       assert.deepEqual(await canvasPixel(cached),cachedColor,'The inactive page must stay cached during box zoom');
     } finally {
       await gesture;
     }
     await delay(300);
-    const {children:[zoomed]} = await input({action:'inspect'});
-    assert.equal(zoomed.id,page.id);
-    assert.ok(zoomed.width>page.width,'Releasing the box must zoom in');
+    const zoomed=await visibleArtboard();
+    await cefBrowser(worker);
+    assert.ok(zoomed.width>page.width+20,'Releasing the box must visibly zoom in');
     const rulerDigest = async () => (await exec('python3',['-c',`
 import hashlib, os, sys
 from PIL import ImageGrab
@@ -759,7 +812,7 @@ print(hashlib.sha256(image.tobytes()).hexdigest())
     assert.equal(await rulerDigest(),ruler,'A drag after releasing Z must leave the camera still');
     await click(width-341,height-12);
     await delay(350);
-    const {children:[fitted]} = await input({action:'inspect'});
+    const fitted=await visibleArtboard();
     const secondLeft = fitted.x - Math.round(fitted.width*(1+120/1440));
     await input({action:'click',point:{x:secondLeft+12,y:fitted.y-12}});
     const sampleY = fitted.y+Math.round(fitted.height*0.4);
@@ -767,7 +820,7 @@ print(hashlib.sha256(image.tobytes()).hexdigest())
       'Selecting the second page must make it live');
     await waitForCanvasPixel({x:fitted.x+Math.round(fitted.width/2),y:sampleY},[255,255,255],
       'The previously active page must return to cached artwork');
-    assert.equal((await input({action:'inspect'})).children.length,1,'Only the active page may stay live');
+    await cefBrowser(); // Active green CEF art and white former active fallback asserted above.
     console.log('Box zoom preserved the active page CSS, kept the other page cached, and released the Z tool');
   } else if (liveMenus) {
     assert.match((await input({action:'inspect'})).window.title, /Styled canvas fixture/);
@@ -805,7 +858,8 @@ print(hashlib.sha256(image.tobytes()).hexdigest())
     await key('Escape');
     await waitForCanvasPixel(page,color,'Closing the palette must reveal the live page');
 
-    const {children:[artboard]} = await input({action:'inspect'});
+    const artboard=await visibleArtboard(color);
+    const worker=await cefBrowser();
     await input({action:'click',point:{x:artboard.x+12,y:artboard.y-12}});
     const picker = at(1150,408);
     const inspector = await canvasPixel(picker);
@@ -830,12 +884,13 @@ print(hashlib.sha256(image.tobytes()).hexdigest())
     await delay(600);
     assert.match((await input({action:'inspect'})).window.title, /Renamed live canvas fixture/,
       'The focused side-panel field must receive keys while the pointer is over the live page');
+    await cefBrowser(worker);
     console.log('Top Menu, flyout, Settings, palette, color picker, and side panel preserved the live canvas');
   } else if (canvasContext) {
     await verifyContextDismissal({folder,input,shot,canvasPixel,waitForCanvasPixel,window:state.window});
   } else if (boundaryOutline) {
-    const {children:[canvas]} = await input({action:'inspect'});
-    assert.ok(canvas, 'The embedded canvas must be visible');
+    const canvas=await visibleArtboard();
+    const worker=await cefBrowser();
     await input({action:'click',point:{x:canvas.x+12,y:canvas.y-12}});
     const countOutlines = async name => {
       await shot(name);
@@ -859,8 +914,9 @@ print(json.dumps(bands))`, join(folder,name+'.png'), String(canvas.x), String(ca
     await input({action:'move',point:{x:canvas.x + canvas.width + 14,y:canvas.y + 80}});
     await key('r');
     await delay(350);
-    assert.equal((await input({action:'inspect'})).children.length, 0, 'The rectangle tool must reveal the native canvas');
-    assert.deepEqual(await countOutlines('boundary-selected-native'), outlines, 'The selection outline must stay in place when the canvas switches renderers');
+    await cefBrowser(worker);
+    await waitForCanvasPixel({x:canvas.x+30,y:canvas.y+100},ink,'The rectangle tool must retain the live authored canvas');
+    assert.deepEqual(await countOutlines('boundary-drawing-tool'), outlines, 'The selection outline must stay in place when changing tools');
     console.log('Single boundary selection outline passed');
   } else if (nudge) {
     assert.match((await input({action:'inspect'})).window.title, /Nudge fixture/);
@@ -870,7 +926,7 @@ print(json.dumps(bands))`, join(folder,name+'.png'), String(canvas.x), String(ca
     await click(300,330);
     await delay(700);
     const point = {x:x+320,y:y+345};
-    await waitForCanvasPixel(point, [217,217,217], 'The rectangle must be visible');
+    await waitForDefaultRectangle(point, 'The rectangle must be visible');
     const saveElements = async ({overCanvas = false} = {}) => {
       if (!overCanvas) await moveOffCanvas();
       await input({action:'key',key:'S',modifiers:['Control'],preserveFocus:overCanvas});
@@ -883,19 +939,20 @@ page = json.loads(c.execute('select bytes from blobs where hash=?', (digest,)).f
 print(json.dumps(page['sizes'][0].get('elements', [])))`, nudgePath])).stdout);
     };
     const saveRect = async options => (await saveElements(options))[0].rect;
-    const original = await saveRect();
+    const [originalLayer] = await saveElements();
+    assert.equal(originalLayer.style.fill,'#d9d9d9','The saved native box retains its authored default fill');
+    const original = originalLayer.rect;
     await input({action:'click',point});
     await delay(300);
-    const {children} = await input({action:'inspect'});
-    assert.ok(children.some(child => point.x >= child.x && point.x < child.x + child.width
-      && point.y >= child.y && point.y < child.y + child.height), 'Pointer must be inside the embedded canvas');
+    await cefBrowser();
     await input({action:'key',key:'Right',preserveFocus:true});
     await input({action:'key',key:'Down',modifiers:['Shift'],preserveFocus:true});
     await input({action:'key',key:'Up',count:3,preserveFocus:true});
     const nudged = {...original,x:original.x+1,y:original.y+7};
     assert.deepEqual(await saveRect({overCanvas:true}), nudged,
-      'Ctrl+S over the embedded canvas must save every arrow-key nudge');
+      'Ctrl+S over the live canvas must save every arrow-key nudge');
     if (process.env.GPUI_EDITOR_PROPERTY_WHEEL === '1') {
+      await shot('property-wheel-before');
       const field = {x:x+width-205,y:y+299};
       await input({action:'click',point:field});
       await input({action:'wheel',point:field,direction:'up',count:20});
@@ -903,13 +960,14 @@ print(json.dumps(page['sizes'][0].get('elements', [])))`, nudgePath])).stdout);
       const wheeled = {...nudged,x:nudged.x+20};
       await input({action:'move',point});
       assert.deepEqual(await saveRect({overCanvas:true}), wheeled,
-        'Ctrl+S over the embedded canvas must save every wheel step in the focused X field');
+        'Ctrl+S over the live canvas must save every wheel step in the focused X field');
       await key('z',['Control']);
       assert.deepEqual(await saveRect(), nudged, 'Undo must revert the wheel burst');
       await key('z',['Control','Shift']);
       assert.deepEqual(await saveRect(), wheeled, 'Redo must restore the wheel burst');
       console.log('Repeated wheel steps and undo/redo in Properties passed');
     } else {
+      await shot('layers-nudge-before');
       await click(width-205,654);
       await input({action:'key',key:'Right',preserveFocus:true});
       await input({action:'key',key:'Down',modifiers:['Shift'],preserveFocus:true});
@@ -929,101 +987,91 @@ print(json.dumps(page['sizes'][0].get('elements', [])))`, nudgePath])).stdout);
   } else if (panAppearance) {
     assert.match((await input({action:'inspect'})).window.title, /Styled canvas fixture/);
     const at = (dx,dy) => ({x:x+Math.round(dx*panScale),y:y+Math.round(dy*panScale)});
+    const rulerBottom=at(0,64).y;
+    const geometry=()=>pixelBounds([ink,[46,250,121],[249,218,49]],{top:rulerBottom});
     await input({action:'click',point:at(49,396)});
-    const from = at(320,345), to = at(405,405);
-    const color = process.env.GPUI_EDITOR_THEME === 'dark' ? [48,95,149] : [224,61,49];
-    await waitForCanvasPixel(from, color, 'Canvas must show the page’s theme before panning');
-    const {children:[before]} = await input({action:'inspect'});
-    assert.ok(before, 'The page must start in the embedded canvas');
-    const drag = input({action:'drag',from,to,hold:1700});
+    const before=await visibleArtboard(ink,{top:rulerBottom});
+    const worker=await cefBrowser();
+    const from={x:before.x+Math.round(before.width*.31),y:before.y+Math.round(before.height*.42)};
+    const to={x:from.x+Math.round(85*panScale),y:from.y+Math.round(60*panScale)};
+    await waitForCanvasPixel(from,ink,'Canvas must show the page’s theme before panning');
+    const drag=input({action:'drag',from,to,hold:1700});
     let during;
     try {
       await delay(550);
-      await waitForCanvasPixel(to, color, 'Panning must preserve the page’s theme', 650);
-      const {children} = await input({action:'inspect'});
-      during = children[0];
-      assert.ok(during, 'The embedded page must remain visible while dragging');
-      assert.ok(Math.abs(during.x - before.x - (to.x - from.x)) <= 2, 'Pan must follow horizontal pointer motion');
-      assert.ok(Math.abs(during.y - before.y - (to.y - from.y)) <= 2, 'Pan must follow vertical pointer motion');
-    } finally {
-      await drag;
-    }
-    await waitForCanvasPixel(to, color, 'Releasing the drag must preserve the page’s theme');
-    await input({action:'move',point:at(450,440)});
+      [during]=await geometry();
+      assert.ok(during,'Active drag must show the authored pixels');
+      assert.ok(Math.abs(during.x-before.x-(to.x-from.x))<=2,'Paint must follow horizontal pointer motion');
+      assert.ok(Math.abs(during.y-before.y-(to.y-from.y))<=2,'Paint must follow vertical pointer motion');
+    } finally { await drag; }
+    await input({action:'move',point:{x:to.x+25,y:to.y+25}});
     await delay(150);
-    const {children:[released]} = await input({action:'inspect'});
-    assert.deepEqual([released.x,released.y], [during.x,during.y], 'Panning must stop when the button is released');
-    const ruler = at(400,51), belowRuler = at(400,73), up = at(405,85);
-    const rulerColor = await canvasPixel(ruler);
-    assert.notDeepEqual(rulerColor,color,'The ruler must be visible before panning the page over it');
-    const band = async () => JSON.parse((await exec('python3',['-c',`
-import json, os, sys
-from PIL import ImageGrab
-x = int(sys.argv[1])
-im = ImageGrab.grab(xdisplay=os.environ["DISPLAY"]).convert("RGB")
-print(json.dumps([y for y in range(im.height) if im.getpixel((x,y)) == (46,250,121)]))
-`,String(at(400,0).x)])).stdout);
-    const bandBefore = await band();
-    assert.ok(bandBefore.length >= 4, 'The test stripe must be visible before clipping');
-    const panUp = input({action:'drag',from:to,to:up,hold:1700});
+    const [released,bandBefore]=await geometry();
+    assert.deepEqual(released,during,'Artwork must stop when the button is released');
+    assert.ok(bandBefore?.height>=4,'The authored stripe must be visible before clipping');
+    const ruler={x:to.x+24,y:rulerBottom-12};
+    const belowRuler={x:ruler.x,y:rulerBottom+9};
+    const rulerColor=await canvasPixel(ruler);
+    assert.notDeepEqual(rulerColor,ink,'The ruler must remain above the artwork');
+    const up={x:to.x,y:Math.round(rulerBottom+(to.y-released.y)-28*panScale)};
+    const panUp=input({action:'drag',from:to,to:up,hold:1700});
     try {
       await delay(550);
-      const {children:[clipped]} = await input({action:'inspect'});
-      assert.equal(clipped?.y, at(0,64).y,'The live page must stop at the bottom of the top ruler');
-      assert.deepEqual(clipped.hostBounds.slice(2), released.hostBounds.slice(2),
-        'Crossing the ruler must clip the page without resizing the browser surface');
-      const bandAfter = await band();
-      assert.ok(Math.abs(bandAfter.length - bandBefore.length) <= 1,
-        'The visible stripe must keep the same height while the page is clipped');
-      assert.ok(Math.abs(bandAfter[0] - bandBefore[0] - (up.y-to.y)) <= 1,
-        'The visible stripe must move by the pointer displacement');
-      await waitForCanvasPixel(ruler,rulerColor,'The ruler must remain visible during the drag',650);
-      await waitForCanvasPixel(belowRuler,color,'The live page must remain visible below the ruler',650);
-    } finally {
-      await panUp;
-    }
-    await waitForCanvasPixel(ruler,rulerColor,'Releasing the drag must leave the ruler visible');
+      const [clipped,bandAfter]=await geometry();
+      assert.ok(clipped&&bandAfter,'Clipping must not drop live artwork');
+      assert.ok(Math.abs(clipped.y-rulerBottom)<=2,'Live pixels must begin immediately below the top ruler');
+      assert.ok(Math.abs(bandAfter.height-bandBefore.height)<=1,'A clipped page must keep the same rendered scale');
+      assert.ok(Math.abs(bandAfter.y-bandBefore.y-(up.y-to.y))<=2,'The stripe must follow pointer displacement');
+      await waitForCanvasPixel(ruler,rulerColor,'The ruler must stay above the live canvas',650);
+      await waitForCanvasPixel(belowRuler,ink,'The live page must be visible immediately below the ruler',650);
+    } finally { await panUp; }
     await input({action:'drag',from:up,to});
     await delay(350);
-    const {children:[returned]} = await input({action:'inspect'});
-    assert.deepEqual([returned.x,returned.y], [released.x,released.y], 'Reversing the pan must restore the original position');
-    const start = {x:returned.x+Math.round(returned.width*0.36),y:returned.y+Math.round(returned.height*0.4)};
-    const path = Array.from({length:57}, (_, i) => ({
-      x:start.x+Math.round(Math.sin(i/3)*110*panScale),
-      y:start.y,
-    }));
-    const {panSamples} = await input({action:'drag',from:start,to:path.at(-1),path,
-      panProbe:{canvasId:returned.id,y:start.y,color:0xf9da31}});
-    assert.ok(new Set(panSamples.map(([edge])=>edge)).size>=6,
-      `The rapid-pan check must sample several distinct positions: ${JSON.stringify(panSamples)}`);
-    const anchor = panSamples[0][1]-panSamples[0][0];
-    assert.ok(panSamples.every(([edge,marker])=>marker !== null && Math.abs(marker-edge-anchor)<=2),
-      `The live page marker must move with its edge during every captured reversal: ${JSON.stringify(panSamples)}`);
+    const [returned]=await geometry();
+    assert.deepEqual(returned,released,'Reversing pan must restore the visible bounds');
+    await cefBrowser(worker);
+    const start={x:returned.x+Math.round(returned.width*.36),y:returned.y+Math.round(returned.height*.4)};
+    const path=Array.from({length:89},(_,i)=>({x:start.x+Math.round(85*panScale*Math.sin(Math.PI*i/22)**2),y:start.y}));
+    const row={top:start.y,bottom:start.y+1};
+    const [base,marker]=await pixelBounds([ink,[249,218,49]],row);
+    assert.ok(base&&marker,'The live pan stripe must have an initial painted position');
+    const offset=marker.x-base.x, samples=[];
+    const rapid=input({action:'drag',from:start,to:path.at(-1),path});
+    try {
+      await delay(200);
+      for(let i=0;i<16;i++) {
+        const [body,mark]=await pixelBounds([ink,[249,218,49]],row);
+        samples.push({edge:body?.x,marker:mark?.x});
+        await delay(45);
+      }
+    } finally { await rapid; }
+    assert.ok(new Set(samples.map(v=>v.edge)).size>=6,'The composited pan probe must sample at least six positions');
+    assert.ok(samples.every(v=>Number.isFinite(v.edge)&&Number.isFinite(v.marker)&&Math.abs(v.marker-v.edge-offset)<=2),
+      `The painted marker and edge must move together through reversals: ${JSON.stringify(samples)}`);
+    await writeFile(join(folder,'osr-pan-appearance.json'),JSON.stringify({before,during,released,returned,samples},null,2));
     console.log('Canvas appearance and ruler clipping while panning passed');
   } else if (process.env.GPUI_EDITOR_SELECTED_UNDO === '1') {
     const point = {x:x+320,y:y+345};
-    const blank = [255,255,255], rectangle = [217,217,217];
+    const blank = [255,255,255];
     await waitForCanvasPixel(point, blank, 'The blank artboard must be visible');
     await key('r');
     await click(300,330);
     await delay(700);
     await click(320,345);
     await delay(400);
-    const {children} = await input({action:'inspect'});
-    assert.ok(children.some(child => point.x >= child.x && point.x < child.x + child.width
-      && point.y >= child.y && point.y < child.y + child.height), 'Pointer must be inside the embedded canvas');
-    await waitForCanvasPixel(point, rectangle, 'Inserted rectangle must fill the sample point');
+    await cefBrowser();
+    await waitForDefaultRectangle(point, 'Inserted rectangle must fill the sample point');
     await input({action:'key',key:'Z',modifiers:['Control'],preserveFocus:true});
     await waitForCanvasPixel(point, blank, 'Ctrl+Z must remove the selected rectangle');
     await input({action:'key',key:'Z',modifiers:['Control','Shift'],preserveFocus:true});
-    await waitForCanvasPixel(point, rectangle, 'Ctrl+Shift+Z must restore the rectangle');
+    await waitForDefaultRectangle(point, 'Ctrl+Shift+Z must restore the rectangle');
     for (const key of ['Delete','BackSpace']) {
       await input({action:'click',point});
       await delay(300);
       await input({action:'key',key,preserveFocus:true});
       await waitForCanvasPixel(point, blank, `${key} must remove the selected rectangle`);
       await input({action:'key',key:'Z',modifiers:['Control'],preserveFocus:true});
-      await waitForCanvasPixel(point, rectangle, 'Ctrl+Z must restore the deleted rectangle');
+      await waitForDefaultRectangle(point, 'Ctrl+Z must restore the deleted rectangle');
     }
     console.log('Selected canvas element undo, redo, and deletion passed');
   } else {
@@ -1260,14 +1308,25 @@ m=json.loads(r[0]) if r else {};print(json.dumps([json.loads(c.execute('select b
   const mixedResized=await inspectProject();assert.ok(mixedResized.reference[0].rect.width>mixedNote.rect.width,'Mixed resize lost the note');assert.ok(getElements(mixedResized).find(e=>e.id===textLayer.id).rect.width>mixedText.rect.width,'Mixed resize lost the layer');await shot('resized-mixed-selection');
   await key('z',['Control']);await delay(400);await key('s',['Control']);await delay(500);const mixedUndone=await inspectProject();assert.deepEqual(mixedUndone.reference[0].rect,mixedNote.rect,'Mixed resize did not undo the note in one step');assert.deepEqual(getElements(mixedUndone).find(e=>e.id===textLayer.id).rect,mixedText.rect,'Mixed resize did not undo the layer in one step');
   await click(130,520);await delay(400);await shot('responsive-before');await click(width-180,260);await delay(500);await shot('responsive-width');
+  // Scan through the lower artboard interior, below the inserted layers.
+  // The edge of a white run near a layer is not the artboard edge.
+  const artboardStart=screen({x:sizes[0].x,y:sizes[0].y+sizes[0].height*0.72});
+  const artboardEnd=screen({x:sizes[0].x+sizes[0].width,y:sizes[0].y+sizes[0].height*0.80});
   const widths=JSON.parse((await exec('python3',['-c',`from PIL import Image
-import json,sys
-x,y=int(sys.argv[3])+110,int(sys.argv[4])+285
+import itertools,json,sys
+left,top,right,bottom=map(int,sys.argv[3:])
 def width(path):
- im=Image.open(path).convert('RGB');right=x
- while right<im.width and im.getpixel((right,y))==(255,255,255):right+=1
- return right-x
-print(json.dumps([width(sys.argv[1]),width(sys.argv[2])]))`,join(folder,'responsive-before.png'),join(folder,'responsive-width.png'),String(x),String(y)])).stdout);assert.ok(widths[1]<widths[0]-30,'Responsive slider did not change the visible boundary width');
+ im=Image.open(path).convert('RGB')
+ best=0
+ for y in range(top,bottom,3):
+  best=max(best,max((sum(1 for _ in run) for clear,run in itertools.groupby(
+      im.getpixel((x,y))==(255,255,255) for x in range(left+1,right)) if clear),default=0))
+ return best
+print(json.dumps([width(sys.argv[1]),width(sys.argv[2])]))`,
+    join(folder,'responsive-before.png'),join(folder,'responsive-width.png'),
+    ...[artboardStart.x,artboardStart.y,artboardEnd.x,artboardEnd.y].map(String)])).stdout);
+  assert.ok(widths[0]>80 && widths[1]>30 && widths[1]<widths[0]-30,
+    `Width preview did not visibly resize the artboard: ${JSON.stringify(widths)}`);
   await key('Escape');await key('s',['Control']);await delay(400);assert.deepEqual(getBoundary(await inspectProject()).sizes.map(s=>s.width),getBoundary(restored).sizes.map(s=>s.width),'Responsive preview changed the saved sizes');
   await click(250,350);await key('i',['Control']);await delay(250);await click(width-270,90);await delay(350);await shot('picture-gallery');await key('Escape');
   await click(300,700);await key('n',['Control']);await delay(400);assert.equal((await input({action:'inspect'})).window.title,'Desegnos','Home navigation did not leave the editor');await shot('home-with-project');

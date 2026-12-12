@@ -1088,7 +1088,6 @@ impl AppView {
             .gap(px(crate::theme::PROPS_ROW));
         for linked in page.sizes.clone() {
             let linked_id = linked.id;
-            let is_base = linked_id == base_id;
             let size_name = if fixed_presets {
                 output_presets
                     .iter()
@@ -1134,7 +1133,7 @@ impl AppView {
                     cx,
                 ));
             }
-            if page.sizes.len() > 1 && (self.session.project().independent_layouts() || !is_base) {
+            if page.sizes.len() > 1 {
                 let name = label;
                 head = head.child(
                     crate::ui::icon_button_sm(
@@ -1428,7 +1427,7 @@ impl AppView {
         body = body.child(div().w_full().flex().child(
             crate::ui::dock_action(
                 "boundary-delete",
-                if page.sizes.len() > 1 && self.session.project().independent_layouts() {
+                if page.sizes.len() > 1 {
                     "Delete layout".to_owned()
                 } else {
                     format!("Delete {}", kind_word.to_lowercase())
@@ -1457,7 +1456,6 @@ impl AppView {
     }
     fn choose_image(&mut self, replacement: Option<(Uuid, Uuid, Uuid)>, cx: &mut Context<Self>) {
         self.flush_properties(cx);
-        let all_sizes = self.edit_all_sizes;
         let project = self.session.project().id;
         let picker = cx.prompt_for_paths(PathPromptOptions {
             files: true,
@@ -1489,7 +1487,6 @@ impl AppView {
                                     patches: vec![ElementPatch {
                                         id,
                                         size_id: Some(size),
-                                        all_sizes,
                                         picture_data_uri: Some(uri),
                                         ..Default::default()
                                     }],

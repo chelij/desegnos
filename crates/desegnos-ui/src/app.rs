@@ -294,17 +294,9 @@ fn page_uses_scaled_pictures(project: &Project, page: &desegnos_core::Page) -> b
         page: &desegnos_core::Page,
         visited: &mut BTreeSet<Uuid>,
     ) -> bool {
-        if page.sizes.is_empty() {
-            walk(&page.elements, project, visited)
-        } else {
-            page.sizes.iter().any(|size| {
-                walk(
-                    &desegnos_core::resolve_for_size(project, page, size.id),
-                    project,
-                    visited,
-                )
-            })
-        }
+        page.sizes.iter().any(|size| {
+            walk(&desegnos_core::resolve_layout_elements(project, page, size.id), project, visited)
+        })
     }
     let mut visited = BTreeSet::from([page.id]);
     page_tree_uses_scaled_pictures(project, page, &mut visited)
@@ -613,7 +605,6 @@ pub struct AppView {
     tool: &'static str,
     boundary_kind: &'static str,
     tool_menu: Option<(&'static str, f32)>,
-    edit_all_sizes: bool,
     focus_text: bool,
     focus_name: bool,
     request_shape: &'static str,
@@ -790,7 +781,6 @@ impl AppView {
             tool: "select",
             boundary_kind: "page",
             tool_menu: None,
-            edit_all_sizes: false,
             focus_text: false,
             focus_name: false,
             request_shape: "pick",
@@ -1449,7 +1439,7 @@ impl AppView {
             }
         }
         for size in sizes {
-            let mut elements = desegnos_core::resolve_for_size(project, page, size.id);
+            let mut elements = desegnos_core::resolve_layout_elements(project, page, size.id);
             play_elements(&mut elements);
             let forest = Arc::new(elements);
             let start = hits.len();
@@ -1496,39 +1486,31 @@ impl AppView {
     }
 
     fn canvas_picture_widths(project: &Project) -> BTreeMap<Uuid, f64> {
-        fn walk(elements: &[Element], widths: &mut BTreeMap<Uuid, f64>) {
+        fn walk(elements: &[Element], widths: &mut BTreeMap<Uuid, f64>, instances: bool) {
             for element in elements {
-                if let Some(id) = element.image {
-                    let width = element
-                        .overrides
-                        .values()
-                        .filter_map(|over| over.rect.as_ref().map(|rect| rect.width))
-                        .fold(element.rect.width, f64::max);
-                    let entry = widths.entry(id).or_insert(0.);
-                    *entry = entry.max(width);
+                // A linked instance only changes position; its picture and width
+                // come from the master, which is visited once below.
+                if instances && element.link.is_some() {
+                    continue;
                 }
-                walk(&element.children, widths);
+                if let Some(id) = element.image {
+                    let entry = widths.entry(id).or_insert(0.);
+                    *entry = entry.max(element.rect.width);
+                }
+                walk(&element.children, widths, instances);
             }
         }
         let mut widths = BTreeMap::new();
-        for page in &project.pages {
-            for size in &page.sizes {
-                walk(
-                    &desegnos_core::resolve_for_size(project, page, size.id),
-                    &mut widths,
-                );
-            }
-            if page.sizes.is_empty() {
-                walk(&page.elements, &mut widths);
-            }
+        for layout in project.pages.iter().flat_map(|page| &page.sizes) {
+            walk(&layout.elements, &mut widths, true);
         }
         for item in &project.reference {
-            if let desegnos_core::ReferenceKind::Element { element, .. } = &item.kind {
-                walk(std::slice::from_ref(element.as_ref()), &mut widths);
+            if let desegnos_core::ReferenceKind::Element { element } = &item.kind {
+                walk(std::slice::from_ref(element.as_ref()), &mut widths, false);
             }
         }
         for definition in project.linked.values() {
-            walk(std::slice::from_ref(&definition.master), &mut widths);
+            walk(std::slice::from_ref(&definition.master), &mut widths, false);
         }
         widths
     }
@@ -3085,6 +3067,39 @@ mod preview_tests {
     };
     use std::{collections::BTreeMap, sync::Arc};
     use uuid::Uuid;
+
+    #[test]
+    fn picture_widths_use_independent_artwork_and_the_linked_master_not_instance_data() {
+        let mut project = Project::untitled(
+            "Picture widths".into(), desegnos_core::Appearance::Light,
+            desegnos_core::CanvasTemplate::Website,
+        ).unwrap();
+        let picture = Uuid::new_v4();
+        let stale = Uuid::new_v4();
+        let another = Uuid::new_v4();
+        let definition = Uuid::new_v4();
+        let picture_element = |id, width| {
+            let mut element = empty_element(ElementKind::Image, Rect {
+                x: 0., y: 0., width, height: 200.,
+            });
+            element.image = Some(id);
+            element
+        };
+        project.linked.insert(definition, desegnos_core::LinkedDefinition {
+            id: definition,
+            name: "Linked picture".into(),
+            master: picture_element(picture, 860.),
+        });
+        let mut instance = picture_element(stale, 920.);
+        instance.link = Some(definition);
+        project.pages[0].sizes[0].elements.push(instance);
+        project.pages[0].sizes[1].elements.push(picture_element(picture, 245.));
+        project.pages[0].sizes[2].elements.push(picture_element(another, 320.));
+        assert_eq!(
+            AppView::canvas_picture_widths(&project),
+            BTreeMap::from([(picture, 860.), (another, 320.)]),
+        );
+    }
 
     fn two_page_project() -> (Project, Vec<Uuid>) {
         let mut project =

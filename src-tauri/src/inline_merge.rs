@@ -149,7 +149,7 @@ fn changed_fields(before: &Value, after: &Value) -> Value {
 fn merge_layer(
     next: &mut Project,
     base_page: &Page,
-    size: Option<Uuid>,
+    size: Uuid,
     base: &Element,
     proposed: &Element,
     conflicts: &mut Vec<Conflict>,
@@ -161,7 +161,7 @@ fn merge_layer(
     }
     let target = label(base_page, base);
     let Some((_, _, live)) = next.element_with_size(base.id)
-        .filter(|(page, layout, _)| page.id == base_page.id && size.is_none_or(|id| id == layout.id))
+        .filter(|(page, layout, _)| page.id == base_page.id && size == layout.id)
     else {
         // Include just the requested fields, even if the layer itself has been deleted.
         conflict(
@@ -211,7 +211,7 @@ fn merge_layer(
 fn merge_elements(
     next: &mut Project,
     base: &Page,
-    size: Option<Uuid>,
+    size: Uuid,
     before_roots: &[Element],
     proposed_roots: &[Element],
     conflicts: &mut Vec<Conflict>,
@@ -233,11 +233,10 @@ fn merge_elements(
             continue;
         };
         let mut live_layers = BTreeMap::new();
-        let live_roots = if size.is_some() { &live_size.elements } else { &page.elements };
-        layer_index(live_roots, None, &mut live_layers);
+        layer_index(&live_size.elements, None, &mut live_layers);
         let target = label(base, before);
         if page.id != base.id
-            || size.is_some_and(|size| size != live_size.id)
+            || size != live_size.id
             || live != before
             || live_layers.get(&id).map(|entry| entry.0) != Some(parent)
         {
@@ -293,10 +292,7 @@ fn merge_elements(
                 Some(json!(layer)),
             );
         } else if let Some(roots) = next.pages.iter_mut().find(|page| page.id == base.id)
-            .and_then(|page| match size {
-                Some(size) => page.sizes.iter_mut().find(|candidate| candidate.id == size).map(|size| &mut size.elements),
-                None => Some(&mut page.elements),
-            })
+            .and_then(|page| page.size_mut(size).map(|size| &mut size.elements))
         {
             if first_original_seen {
                 roots.push(layer.clone());
@@ -487,7 +483,7 @@ fn merge_code(
     next: &mut Project,
     original: &Project,
     base: &Page,
-    size: Option<Uuid>,
+    layout_id: Uuid,
     original_code: Option<&PageCode>,
     proposed_code: Option<&PageCode>,
     conflicts: &mut Vec<Conflict>,
@@ -498,7 +494,6 @@ fn merge_code(
     let Some(request) = proposed_code else {
         return Ok(());
     };
-    let layout_id = size.unwrap_or_else(|| base.base_size_id());
     let before = match original_code {
         Some(code) => code.clone(),
         None => generate_layout_code(original, base.id, layout_id)?,
@@ -516,7 +511,7 @@ fn merge_code(
         }
         return Ok(());
     };
-    let current = match super::code_for_layout(next, page, layout_id) {
+    let current = match super::code_for_layout(page, layout_id) {
         Some(code) => code.clone(),
         None if original_code.is_none() => generate_layout_code(next, base.id, layout_id)?,
         None => {
@@ -574,27 +569,17 @@ pub(crate) fn merge(
     }
     for base in &original.pages {
         let request = proposed.page(base.id)?;
-        if original.schema_version < 15 {
-            if base.elements != request.elements {
-                merge_elements(&mut next, base, None, &base.elements, &request.elements, &mut conflicts)?;
-            }
-        } else {
-            for layout in &base.sizes {
-                if let Some(proposed) = request.size(layout.id) && layout.elements != proposed.elements {
-                    merge_elements(&mut next, base, Some(layout.id), &layout.elements, &proposed.elements, &mut conflicts)?;
-                }
+        for layout in &base.sizes {
+            if let Some(proposed) = request.size(layout.id) && layout.elements != proposed.elements {
+                merge_elements(&mut next, base, layout.id, &layout.elements, &proposed.elements, &mut conflicts)?;
             }
         }
     }
     for base in &original.pages {
         let request = proposed.page(base.id)?;
-        if original.schema_version < 15 {
-            merge_code(&mut next, original, base, None, base.code.as_ref(), request.code.as_ref(), &mut conflicts)?;
-        } else {
-            for layout in &base.sizes {
-                if let Some(proposed) = request.size(layout.id) {
-                    merge_code(&mut next, original, base, Some(layout.id), layout.code.as_ref(), proposed.code.as_ref(), &mut conflicts)?;
-                }
+        for layout in &base.sizes {
+            if let Some(proposed) = request.size(layout.id) {
+                merge_code(&mut next, original, base, layout.id, layout.code.as_ref(), proposed.code.as_ref(), &mut conflicts)?;
             }
         }
     }
