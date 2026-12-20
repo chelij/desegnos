@@ -1,9 +1,13 @@
 use desegnos_core::Project;
-use serde::{Deserialize, Serialize};
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{self, DeserializeSeed, MapAccess, Visitor, value::StrDeserializer},
+};
 use serde_json::{Value, json, value::RawValue};
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, HashMap},
-    io::{BufRead, BufReader, BufWriter, Write},
+    io::{BufRead, BufReader, BufWriter, Read, Write},
     path::PathBuf,
     process::{Child, ChildStdin, Command, Stdio},
     sync::{
@@ -11,7 +15,61 @@ use std::{
         atomic::{AtomicU64, Ordering},
         mpsc::{self, Receiver, Sender},
     },
+    task::{Context, Poll, Waker},
 };
+
+#[derive(Default)]
+struct WakeState {
+    awake: bool,
+    waker: Option<Waker>,
+}
+
+#[derive(Default)]
+pub struct WakeSignal {
+    state: Mutex<WakeState>,
+}
+
+impl WakeSignal {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn signal(&self) {
+        let waker = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.awake = true;
+            state.waker.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+
+    pub fn poll(&self, cx: &mut Context<'_>) -> Poll<()> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.awake {
+            state.awake = false;
+            return Poll::Ready(());
+        }
+        state.waker = Some(cx.waker().clone());
+        Poll::Pending
+    }
+
+    pub async fn wait(&self, timer: impl std::future::Future) {
+        let mut timer = std::pin::pin!(timer);
+        std::future::poll_fn(|cx| {
+            if self.poll(cx).is_ready() {
+                return Poll::Ready(());
+            }
+            if std::future::Future::poll(timer.as_mut(), cx).is_ready() {
+                return Poll::Ready(());
+            }
+            Poll::Pending
+        })
+        .await;
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).waker = None;
+    }
+}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -45,13 +103,14 @@ fn write_request(input: impl Write, request: &Request<'_>) -> std::io::Result<()
 pub enum ReplyValue {
     Value(Value),
     Workspace(Box<WorkspaceReply>),
+    Saved(Box<WorkspaceReply>),
 }
 
 impl ReplyValue {
     pub fn metadata(&self) -> Option<&Value> {
         match self {
             Self::Value(value) => Some(value),
-            Self::Workspace(workspace) => Some(&workspace.metadata),
+            Self::Workspace(workspace) | Self::Saved(workspace) => Some(&workspace.metadata),
         }
     }
 }
@@ -85,20 +144,126 @@ fn raw_value(raw: &RawValue) -> Option<Value> {
     serde_json::from_str(raw.get()).ok()
 }
 
-fn typed_project(raw: &RawValue) -> Option<(Project, Option<Vec<uuid::Uuid>>)> {
-    let mut fields = serde_json::from_str::<BTreeMap<String, &RawValue>>(raw.get()).ok()?;
-    let omitted = fields.remove("picturesOmitted");
-    let picture_ids = fields.remove("pictureIds");
-    match (omitted, picture_ids) {
-        (None, None) => Some((serde_json::from_str(raw.get()).ok()?, None)),
-        (Some(omitted), Some(picture_ids)) => {
-            if !serde_json::from_str::<bool>(omitted.get()).ok()? {
-                return None;
+struct ProjectWireDeserializer<'a, D> {
+    inner: &'a mut D,
+    omitted: &'a mut Option<bool>,
+    picture_ids: &'a mut Option<Vec<uuid::Uuid>>,
+}
+
+impl<'de, 'a, D> Deserializer<'de> for ProjectWireDeserializer<'a, D>
+where
+    &'a mut D: Deserializer<'de>,
+{
+    type Error = <&'a mut D as Deserializer<'de>>::Error;
+
+    fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        self.inner.deserialize_map(WireProjectMapVisitor {
+            visitor,
+            omitted: self.omitted,
+            picture_ids: self.picture_ids,
+        })
+    }
+
+    fn deserialize_map<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        self.deserialize_any(visitor)
+    }
+
+    fn deserialize_struct<V: Visitor<'de>>(
+        self,
+        _name: &'static str,
+        _fields: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.deserialize_any(visitor)
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+        bytes byte_buf option unit unit_struct newtype_struct seq tuple
+        tuple_struct enum identifier ignored_any
+    }
+}
+
+struct WireProjectMapVisitor<'a, V> {
+    visitor: V,
+    omitted: &'a mut Option<bool>,
+    picture_ids: &'a mut Option<Vec<uuid::Uuid>>,
+}
+
+impl<'de, V: Visitor<'de>> Visitor<'de> for WireProjectMapVisitor<'_, V> {
+    type Value = V::Value;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.visitor.expecting(formatter)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+        self.visitor.visit_map(FilteredProjectMapAccess {
+            map,
+            omitted: self.omitted,
+            picture_ids: self.picture_ids,
+        })
+    }
+}
+
+struct FilteredProjectMapAccess<'a, A> {
+    map: A,
+    omitted: &'a mut Option<bool>,
+    picture_ids: &'a mut Option<Vec<uuid::Uuid>>,
+}
+
+impl<'de, A: MapAccess<'de>> MapAccess<'de> for FilteredProjectMapAccess<'_, A> {
+    type Error = A::Error;
+
+    fn next_key_seed<K: DeserializeSeed<'de>>(
+        &mut self,
+        seed: K,
+    ) -> Result<Option<K::Value>, Self::Error> {
+        while let Some(key) = self.map.next_key::<Cow<'de, str>>()? {
+            match key.as_ref() {
+                "picturesOmitted" => {
+                    if self.omitted.is_some() {
+                        return Err(de::Error::duplicate_field("picturesOmitted"));
+                    }
+                    *self.omitted = Some(self.map.next_value()?);
+                }
+                "pictureIds" => {
+                    if self.picture_ids.is_some() {
+                        return Err(de::Error::duplicate_field("pictureIds"));
+                    }
+                    *self.picture_ids = Some(self.map.next_value()?);
+                }
+                field => {
+                    let value = seed.deserialize(StrDeserializer::<A::Error>::new(field))?;
+                    return Ok(Some(value));
+                }
             }
-            let picture_ids = serde_json::from_str::<Vec<uuid::Uuid>>(picture_ids.get()).ok()?;
-            let bytes = serde_json::to_vec(&fields).ok()?;
-            Some((serde_json::from_slice(&bytes).ok()?, Some(picture_ids)))
         }
+        Ok(None)
+    }
+
+    fn next_value_seed<V: DeserializeSeed<'de>>(
+        &mut self,
+        seed: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.map.next_value_seed(seed)
+    }
+}
+
+fn typed_project(raw: &RawValue) -> Option<(Project, Option<Vec<uuid::Uuid>>)> {
+    let mut inner = serde_json::Deserializer::from_str(raw.get());
+    let mut omitted = None;
+    let mut picture_ids = None;
+    let project = Project::deserialize(ProjectWireDeserializer {
+        inner: &mut inner,
+        omitted: &mut omitted,
+        picture_ids: &mut picture_ids,
+    })
+    .ok()?;
+    inner.end().ok()?;
+    match (omitted, picture_ids) {
+        (None, None) => Some((project, None)),
+        (Some(true), Some(picture_ids)) => Some((project, Some(picture_ids))),
         _ => None,
     }
 }
@@ -123,10 +288,29 @@ fn typed_workspace(raw: &RawValue) -> Option<WorkspaceReply> {
     })
 }
 
+fn typed_saved_workspace(raw: &RawValue) -> Option<WorkspaceReply> {
+    let mut fields = serde_json::from_str::<BTreeMap<String, &RawValue>>(raw.get()).ok()?;
+    let status = fields.remove("status")?;
+    let workspace = fields.remove("workspace")?;
+    if !fields.is_empty() || serde_json::from_str::<&str>(status.get()).ok()? != "saved" {
+        return None;
+    }
+    typed_workspace(workspace)
+}
+
 fn parse_workspace_line(line: &str) -> Option<ParsedLine> {
     let envelope = serde_json::from_str::<RawSuccess>(line).ok()?;
-    let reply = typed_workspace(envelope.value)?;
-    Some(ParsedLine::Reply(envelope.id, Ok(ReplyValue::Workspace(Box::new(reply)))))
+    if let Some(reply) = typed_workspace(envelope.value) {
+        return Some(ParsedLine::Reply(
+            envelope.id,
+            Ok(ReplyValue::Workspace(Box::new(reply))),
+        ));
+    }
+    let reply = typed_saved_workspace(envelope.value)?;
+    Some(ParsedLine::Reply(
+        envelope.id,
+        Ok(ReplyValue::Saved(Box::new(reply))),
+    ))
 }
 
 fn parse_legacy_line(line: &str) -> Option<ParsedLine> {
@@ -157,11 +341,54 @@ fn parse_line(line: &str) -> Option<ParsedLine> {
     }
 }
 
+fn spawn_response_reader(
+    output: impl Read + Send + 'static,
+    responses: Pending,
+    events: Sender<(String, Value)>,
+    wake: Arc<WakeSignal>,
+) -> std::io::Result<()> {
+    std::thread::Builder::new()
+        .name("desegnos-native-responses".into())
+        .spawn(move || {
+            for line in BufReader::new(output).lines() {
+                let Ok(line) = line else { break };
+                let Some(parsed) = parse_line(&line) else {
+                    continue;
+                };
+                match parsed {
+                    ParsedLine::Event(event, value) => {
+                        let _ = events.send((event, value));
+                        wake.signal();
+                    }
+                    ParsedLine::Reply(id, reply) => {
+                        if let Some(waiter) = responses.lock().unwrap().remove(&id) {
+                            let _ = waiter.send(reply);
+                            wake.signal();
+                        }
+                    }
+                }
+            }
+            let error = json!({"kind":"command","message":
+                "Desegnos's native services stopped. Your latest published edits are kept for recovery."});
+            let mut woke = false;
+            for (_, waiter) in responses.lock().unwrap().drain() {
+                let _ = waiter.send(Err(error.clone()));
+                woke = true;
+            }
+            if woke {
+                wake.signal();
+            }
+        })
+        .map(|_| ())
+}
+
 pub struct Backend {
+    host: Option<desegnos_desktop::host::AppHandle>,
     input: Option<ChildStdin>,
     child: Option<Child>,
     next: AtomicU64,
     pending: Pending,
+    wake: Arc<WakeSignal>,
     executable: PathBuf,
     pub events: Receiver<(String, Value)>,
 }
@@ -178,7 +405,33 @@ impl Backend {
                         "desegnos"
                     })
             });
-        let mut command = Command::new(&executable);
+        let pending: Pending = Arc::default();
+        let wake = Arc::new(WakeSignal::new());
+        let (events, receive_events) = mpsc::channel();
+        let out_of_process = std::env::var_os("DESEGNOS_OUT_OF_PROCESS_BACKEND")
+            .is_some_and(|v| !v.is_empty() && v != "0");
+        if !out_of_process {
+            let wake_cb = wake.clone();
+            let host = desegnos_desktop::initialize_host(Some((
+                events,
+                Arc::new(move || wake_cb.signal()),
+            )))
+            .map_err(anyhow::Error::msg)?;
+            return Ok(Self {
+                host: Some(host),
+                input: None,
+                child: None,
+                next: AtomicU64::new(1),
+                pending,
+                wake,
+                executable,
+                events: receive_events,
+            });
+        }
+        let backend_executable = std::env::var_os("DESEGNOS_NATIVE_BINARY")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::env::current_exe().unwrap());
+        let mut command = Command::new(&backend_executable);
         #[cfg(target_os = "linux")]
         if let Some((key, value)) = crate::backend_environment::explicit_sync_override() {
             command.env(key, value);
@@ -192,47 +445,26 @@ impl Backend {
             .map_err(|e| {
                 anyhow::anyhow!(
                     "Couldn't start Desegnos's native services ({}): {e}",
-                    executable.display()
+                    backend_executable.display()
                 )
             })?;
         let input = child.stdin.take().unwrap();
         let output = child.stdout.take().unwrap();
-        let pending: Pending = Arc::default();
-        let responses = pending.clone();
-        let (events, receive_events) = mpsc::channel();
-        std::thread::Builder::new()
-            .name("desegnos-native-responses".into())
-            .spawn(move || {
-                for line in BufReader::new(output).lines() {
-                    let Ok(line) = line else { break };
-                    let Some(parsed) = parse_line(&line) else {
-                        continue;
-                    };
-                    match parsed {
-                        ParsedLine::Event(event, value) => {
-                            let _ = events.send((event, value));
-                        }
-                        ParsedLine::Reply(id, reply) => {
-                            if let Some(waiter) = responses.lock().unwrap().remove(&id) {
-                                let _ = waiter.send(reply);
-                            }
-                        }
-                    }
-                }
-                let error = json!({"kind":"command","message":
-                    "Desegnos's native services stopped. Your latest published edits are kept for recovery."});
-                for (_, waiter) in responses.lock().unwrap().drain() {
-                    let _ = waiter.send(Err(error.clone()));
-                }
-            })?;
+        spawn_response_reader(output, pending.clone(), events, wake.clone())?;
         Ok(Self {
+            host: None,
             input: Some(input),
             child: Some(child),
             next: AtomicU64::new(1),
             pending,
+            wake,
             executable,
             events: receive_events,
         })
+    }
+
+    pub fn wake_signal(&self) -> Arc<WakeSignal> {
+        self.wake.clone()
     }
     pub fn restart(&mut self) -> anyhow::Result<()> {
         let executable = if cfg!(target_os = "linux") {
@@ -245,6 +477,9 @@ impl Backend {
         self.restart_with(executable)
     }
     fn restart_with(&mut self, executable: PathBuf) -> anyhow::Result<()> {
+        if let Some(app) = self.host.take() {
+            desegnos_desktop::shutdown_host(&app);
+        }
         if let Some(mut input) = self.input.take() {
             input.write_all(b"{\"id\":0,\"command\":\"__quit\"}\n")?;
             input.flush()?;
@@ -295,8 +530,38 @@ impl Backend {
         args: Value,
         picture_cache: Option<PictureCache>,
     ) -> Receiver<Reply> {
-        let id = self.next.fetch_add(1, Ordering::Relaxed);
         let (send, receive) = mpsc::channel();
+        if let Some(app) = &self.host {
+            let wake = self.wake.clone();
+            desegnos_desktop::dispatch_in_process(
+                app.clone(),
+                command.to_owned(),
+                args,
+                move |result| {
+                    let reply = result.map(|in_process| match in_process {
+                        desegnos_desktop::InProcessReply::Value(value) => ReplyValue::Value(value),
+                        desegnos_desktop::InProcessReply::Workspace { metadata, project } => {
+                            ReplyValue::Workspace(Box::new(WorkspaceReply {
+                                project,
+                                picture_ids: None,
+                                metadata,
+                            }))
+                        }
+                        desegnos_desktop::InProcessReply::Saved { metadata, project } => {
+                            ReplyValue::Saved(Box::new(WorkspaceReply {
+                                project,
+                                picture_ids: None,
+                                metadata,
+                            }))
+                        }
+                    });
+                    let _ = send.send(reply);
+                    wake.signal();
+                },
+            );
+            return receive;
+        }
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
         self.pending.lock().unwrap().insert(id, send);
         let result = (|| -> std::io::Result<()> {
             let input = self
@@ -317,6 +582,7 @@ impl Backend {
             && let Some(waiter) = self.pending.lock().unwrap().remove(&id)
         {
             let _ = waiter.send(Err(json!({"kind":"command","message":error.to_string()})));
+            self.wake.signal();
         }
         receive
     }
@@ -340,10 +606,13 @@ mod reply_tests {
             Appearance::Light,
         )
         .unwrap();
-        for id in [1, 2] {
+        for id in [1u128, 2] {
+            let mut gif = b"GIF89a\x01\x00\x01\x00".to_vec();
+            gif.extend_from_slice(&(id as u32).to_le_bytes());
+            gif.push(b';');
             project.pictures.insert(
                 Uuid::from_u128(id),
-                Arc::from(format!("picture-{id}")),
+                desegnos_core::PictureData::from_bytes("image/gif", gif).unwrap(),
             );
         }
         project
@@ -484,7 +753,6 @@ mod reply_tests {
                 "geometryDelta": {"projectId": Uuid::from_u128(9)},
                 "metadata": {"project": sample_project, "openProjects": padding()},
             }),
-            json!({"status": "saved", "workspace": workspace(&sample_project, json!([]))}),
             workspace(&Value::Null, json!([])),
         ] {
             let wire = serde_json::to_string(&json!({"id": 7, "value": value})).unwrap();
@@ -492,6 +760,34 @@ mod reply_tests {
                 panic!("an indirect workspace must remain generic");
             };
             assert_eq!(actual, value);
+        }
+    }
+
+    #[test]
+    fn saved_outcome_workspace_decodes_directly() {
+        let expected = project();
+        let (cached_project, ids) = omitted(&expected);
+        let open_projects = json!([{"id": "saved-project"}]);
+        let mut stripped = expected.clone();
+        stripped.pictures.clear();
+        for (project, expected, ids) in [
+            (value(&expected), expected, None),
+            (cached_project, stripped, Some(ids)),
+        ] {
+            let ws = workspace(&project, open_projects.clone());
+            let wire = serde_json::to_string(&json!({
+                "id": 7,
+                "value": {"status": "saved", "workspace": ws},
+            }))
+            .unwrap();
+            let ReplyValue::Saved(actual) = reply(&wire) else {
+                panic!("saved outcome workspace should decode directly");
+            };
+            assert_eq!(actual.project, expected);
+            assert_eq!(actual.picture_ids, ids);
+            let mut metadata = ws;
+            metadata["project"] = Value::Null;
+            assert_eq!(actual.metadata, metadata);
         }
     }
 
@@ -569,6 +865,178 @@ mod reply_tests {
         }
     }
 
+    #[test]
+    fn typed_project_decodes_single_pass_and_enforces_sentinels_and_unknown_fields() {
+        use super::typed_project;
+        use serde_json::value::RawValue;
+
+        let full = project();
+        let full_raw = RawValue::from_string(serde_json::to_string(&full).unwrap()).unwrap();
+        let (decoded, ids) = typed_project(&full_raw).expect("full project should decode");
+        assert_eq!(decoded, full);
+        assert_eq!(ids, None);
+
+        let (omitted_value, expected_ids) = omitted(&full);
+        let omitted_raw =
+            RawValue::from_string(serde_json::to_string(&omitted_value).unwrap()).unwrap();
+        let (decoded, ids) = typed_project(&omitted_raw).expect("omitted project should decode");
+        let mut stripped = full.clone();
+        stripped.pictures.clear();
+        assert_eq!(decoded, stripped);
+        assert_eq!(ids, Some(expected_ids.clone()));
+
+        let mut omitted_false = omitted_value.clone();
+        omitted_false["picturesOmitted"] = json!(false);
+        let raw = RawValue::from_string(serde_json::to_string(&omitted_false).unwrap()).unwrap();
+        assert!(typed_project(&raw).is_none());
+
+        let mut only_ids = value(&full);
+        only_ids
+            .as_object_mut()
+            .unwrap()
+            .insert("pictureIds".into(), json!(&expected_ids));
+        let raw = RawValue::from_string(serde_json::to_string(&only_ids).unwrap()).unwrap();
+        assert!(typed_project(&raw).is_none());
+
+        let mut unknown = value(&full);
+        unknown
+            .as_object_mut()
+            .unwrap()
+            .insert("unexpectedField".into(), json!(1));
+        let raw = RawValue::from_string(serde_json::to_string(&unknown).unwrap()).unwrap();
+        assert!(typed_project(&raw).is_none());
+
+        let dup_json = format!(
+            "{{\"picturesOmitted\":true,\"picturesOmitted\":true,\"pictureIds\":{},{}",
+            serde_json::to_string(&expected_ids).unwrap(),
+            &serde_json::to_string(&stripped).unwrap()[1..],
+        );
+        let raw = RawValue::from_string(dup_json).unwrap();
+        assert!(typed_project(&raw).is_none());
+    }
+
+    #[test]
+    fn response_reader_wakes_signal_immediately_on_reply_event_and_eof() {
+        use super::{Pending, WakeSignal, spawn_response_reader};
+        use std::{
+            io::{self, Read},
+            sync::{Condvar, Mutex, mpsc},
+            task::{Context, Poll, Wake, Waker},
+            time::Duration,
+        };
+
+        struct ChannelReader {
+            rx: mpsc::Receiver<Vec<u8>>,
+            buf: Vec<u8>,
+            pos: usize,
+        }
+
+        impl Read for ChannelReader {
+            fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+                while self.pos >= self.buf.len() {
+                    let Ok(chunk) = self.rx.recv() else {
+                        return Ok(0);
+                    };
+                    self.buf = chunk;
+                    self.pos = 0;
+                }
+                let n = out.len().min(self.buf.len() - self.pos);
+                out[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
+                self.pos += n;
+                Ok(n)
+            }
+        }
+
+        #[derive(Default)]
+        struct NotifyWaker {
+            woken: Mutex<bool>,
+            cv: Condvar,
+        }
+
+        impl NotifyWaker {
+            fn reset(&self) {
+                *self.woken.lock().unwrap() = false;
+            }
+            fn wait(&self, timeout: Duration) -> bool {
+                let guard = self.woken.lock().unwrap();
+                let (guard, _) = self
+                    .cv
+                    .wait_timeout_while(guard, timeout, |woken| !*woken)
+                    .unwrap();
+                *guard
+            }
+        }
+
+        impl Wake for NotifyWaker {
+            fn wake(self: Arc<Self>) {
+                *self.woken.lock().unwrap() = true;
+                self.cv.notify_all();
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                *self.woken.lock().unwrap() = true;
+                self.cv.notify_all();
+            }
+        }
+
+        let wake = Arc::new(WakeSignal::new());
+        let notify = Arc::new(NotifyWaker::default());
+        let waker = Waker::from(notify.clone());
+        let mut cx = Context::from_waker(&waker);
+
+        // Pre-signaled wakeup must not be lost before poll.
+        wake.signal();
+        assert_eq!(wake.poll(&mut cx), Poll::Ready(()));
+
+        let (tx, rx) = mpsc::channel::<Vec<u8>>();
+        let pending: Pending = Arc::default();
+        let (event_tx, event_rx) = mpsc::channel();
+        spawn_response_reader(
+            ChannelReader {
+                rx,
+                buf: Vec::new(),
+                pos: 0,
+            },
+            pending.clone(),
+            event_tx,
+            wake.clone(),
+        )
+        .unwrap();
+
+        // 1. Reply arrival wakes the registered waker immediately.
+        let (reply_tx, reply_rx) = mpsc::channel();
+        pending.lock().unwrap().insert(1, reply_tx);
+        notify.reset();
+        assert_eq!(wake.poll(&mut cx), Poll::Pending);
+        tx.send(b"{\"id\":1,\"value\":{\"ok\":true}}\n".to_vec())
+            .unwrap();
+        assert!(notify.wait(Duration::from_secs(2)), "reply did not wake GPUI");
+        assert_eq!(wake.poll(&mut cx), Poll::Ready(()));
+        let Ok(ReplyValue::Value(val)) = reply_rx.try_recv().unwrap() else {
+            panic!("expected reply value");
+        };
+        assert_eq!(val["ok"], true);
+
+        // 2. Event arrival wakes the registered waker immediately.
+        notify.reset();
+        assert_eq!(wake.poll(&mut cx), Poll::Pending);
+        tx.send(b"{\"event\":\"update-progress\",\"value\":{\"pct\":50}}\n".to_vec())
+            .unwrap();
+        assert!(notify.wait(Duration::from_secs(2)), "event did not wake GPUI");
+        assert_eq!(wake.poll(&mut cx), Poll::Ready(()));
+        let (name, payload) = event_rx.try_recv().unwrap();
+        assert_eq!(name, "update-progress");
+        assert_eq!(payload["pct"], 50);
+
+        // 3. Reader EOF drains pending waiters and wakes immediately.
+        let (eof_tx, eof_rx) = mpsc::channel();
+        pending.lock().unwrap().insert(2, eof_tx);
+        notify.reset();
+        assert_eq!(wake.poll(&mut cx), Poll::Pending);
+        drop(tx);
+        assert!(notify.wait(Duration::from_secs(2)), "EOF did not wake GPUI");
+        assert_eq!(wake.poll(&mut cx), Poll::Ready(()));
+        assert!(eof_rx.try_recv().unwrap().is_err());
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -666,10 +1134,12 @@ mod tests {
         let input = child.stdin.take();
         let (_, events) = mpsc::channel();
         let mut backend = Backend {
+            host: None,
             input,
             child: Some(child),
             next: AtomicU64::new(1),
             pending: Pending::default(),
+            wake: std::sync::Arc::new(super::WakeSignal::new()),
             executable: executable.clone(),
             events,
         };
@@ -700,6 +1170,9 @@ impl Drop for Backend {
         if std::thread::panicking() {
             let reply=self.request("record_frontend_crash",json!({"message":"The GPUI editor panicked.","stack":std::backtrace::Backtrace::force_capture().to_string()}));
             let _ = reply.recv_timeout(std::time::Duration::from_secs(1));
+        }
+        if let Some(app) = self.host.take() {
+            desegnos_desktop::shutdown_host(&app);
         }
         if let Some(mut input) = self.input.take() {
             let _ = input.write_all(b"{\"id\":0,\"command\":\"__quit\"}\n");

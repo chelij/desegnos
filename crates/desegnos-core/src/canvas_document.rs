@@ -1,6 +1,6 @@
 use crate::export::{
     BEHAVIOURS_FILE, ExportPlan, WebTarget, canvas_export_bundle_from_plan, check_bundle,
-    plan_export, render_web_files,
+    plan_canvas_export, render_web_files,
 };
 use crate::{Element, Error, OutputType, Page, Project, Result, page_file};
 use std::{
@@ -64,9 +64,11 @@ impl CanvasDocument {
 
     fn compile(project: &Project, page: Uuid, size: Option<Uuid>, linked_pages: bool) -> Result<Self> {
         // Static boundaries are compiled as Webpages, without changing the caller.
-        let mut project = project.clone();
-        let (_, files) = export_canvas(&mut project, page, size, linked_pages)?;
-        Self::from_files(&page_file(project.page(page)?).to_lowercase(), files)
+        let mut working = project.clone();
+        let (_, files) = export_canvas(&mut working, page, size, linked_pages)?;
+        let mut doc = Self::from_files(&page_file(working.page(page)?).to_lowercase(), files)?;
+        apply_slide_deck_chrome(project, page, &mut doc);
+        Ok(doc)
     }
 
     fn from_files(path: &str, files: BTreeMap<String, Vec<u8>>) -> Result<Self> {
@@ -174,12 +176,87 @@ fn export_canvas(
                     .map(|other| other.id),
             );
         }
-        let plan = plan_export(project, &pages, Uuid::new_v4())?;
-        let files = canvas_export_bundle_from_plan(project, &plan, WebTarget::Canvas { page, size })?.files;
+        let plan = plan_canvas_export(project, &pages, Uuid::new_v4())?;
+        // Standalone Code source comes through the unlinked path. Only
+        // real browser documents need the generated SVG definitions.
+        let files = canvas_export_bundle_from_plan(
+            project, &plan, WebTarget::Canvas { page, size, render_tints: linked },
+        )?.files;
         Ok((plan, files))
     })();
     project.page_mut(page)?.output = output;
     result
+}
+
+fn body_inner_html(html: &str) -> &str {
+    let lower = html.to_ascii_lowercase();
+    let Some(body_open) = lower.find("<body") else {
+        return html;
+    };
+    let Some(open_end_rel) = html[body_open..].find('>') else {
+        return html;
+    };
+    let start = body_open + open_end_rel + 1;
+    let end = lower[start..].rfind("</body>").map_or(html.len(), |i| start + i);
+    &html[start..end]
+}
+
+fn apply_slide_deck_chrome(project: &Project, page_id: Uuid, doc: &mut CanvasDocument) {
+    let Ok(page) = project.page(page_id) else {
+        return;
+    };
+    if page.output != OutputType::Slide {
+        return;
+    }
+    let settings = &project.styles.slide_deck;
+    if let Some(master_id) = settings.master_page_id
+        && master_id != page_id
+        && let Ok(master) = project.page(master_id)
+        && master.output == OutputType::Slide
+    {
+        let mut master_project = project.clone();
+        if let Ok((_, files)) = export_canvas(&mut master_project, master_id, None, false)
+            && let Ok(master_doc) = CanvasDocument::from_files(
+                &page_file(master).to_lowercase(),
+                files,
+            )
+        {
+            let master_inner = body_inner_html(&master_doc.html);
+            let overlay = format!(
+                "<div class=\"desegnos-slide-master\" aria-hidden=\"true\" style=\"position:fixed;inset:0;width:100%;height:100%;pointer-events:none;z-index:0;\">{master_inner}</div>"
+            );
+            let lower = doc.html.to_ascii_lowercase();
+            if let Some(body_open) = lower.find("<body")
+                && let Some(rel) = doc.html[body_open..].find('>')
+            {
+                doc.html.insert_str(body_open + rel + 1, &overlay);
+            } else {
+                doc.html.insert_str(0, &overlay);
+            }
+            if !master_doc.css.trim().is_empty() {
+                doc.css = format!("{}\n{}", master_doc.css, doc.css);
+            }
+            for (path, bytes) in master_doc.assets {
+                doc.assets.entry(path).or_insert(bytes);
+            }
+        }
+    }
+    if settings.show_slide_numbers {
+        let slides = crate::export::slide_order(project);
+        if let Some(pos) = slides.iter().position(|s| s.id == page_id) {
+            let badge = format!(
+                "<div class=\"desegnos-slide-number\" aria-hidden=\"true\" style=\"position:fixed;right:16px;bottom:12px;font-family:system-ui,sans-serif;font-size:14px;color:#64748b;pointer-events:none;z-index:9999;\">{} / {}</div>",
+                pos + 1,
+                slides.len()
+            );
+            let lower = doc.html.to_ascii_lowercase();
+            if let Some(body_close) = lower.rfind("</body>") {
+                doc.html.insert_str(body_close, &badge);
+            } else {
+                doc.html.push_str(&badge);
+            }
+        }
+    }
 }
 
 // Font and picture dependencies must not change when retaining a byte-for-byte
@@ -190,7 +267,7 @@ struct PageAssets {
     fonts: BTreeSet<(String, u16, bool)>,
 }
 impl PageAssets {
-    fn collect(project: &Project, page: &Page, layout: Uuid) -> Self {
+    fn collect(project: &Project, page: &Page) -> Self {
         fn visit(elements: &[Element], assets: &mut PageAssets) {
             for elem in elements {
                 if let Some(id) = elem.image {
@@ -204,20 +281,86 @@ impl PageAssets {
             }
         }
         let mut assets = Self::default();
-        visit(&crate::elements::resolve_layout_elements(project, page, layout), &mut assets);
+        for size in &page.sizes {
+            visit(
+                &crate::elements::resolve_layout_elements(project, page, size.id),
+                &mut assets,
+            );
+        }
         assets
     }
+}
+
+fn active_page_witnesses(page: &Page) -> Vec<(Uuid, Weak<Vec<Element>>)> {
+    page.sizes
+        .iter()
+        .map(|size| (size.id, size.elements.witness()))
+        .collect()
+}
+
+fn active_page_matches_witnesses(page: &Page, witnesses: &[(Uuid, Weak<Vec<Element>>)]) -> bool {
+    page.sizes.len() == witnesses.len()
+        && page
+            .sizes
+            .iter()
+            .zip(witnesses)
+            .all(|(size, (id, witness))| size.id == *id && size.elements.matches_witness(witness))
+}
+
+fn pointer_touches(pointer: &crate::Pointer, page_id: Uuid) -> bool {
+    pointer.source_endpoint().0 == page_id
+        || pointer
+            .target_endpoint()
+            .is_some_and(|(page, _)| page == page_id)
+}
+
+fn resolve_canvas_behaviours(
+    project: &Project,
+    plan: &ExportPlan,
+) -> BTreeMap<Uuid, crate::export::ExportBehaviour> {
+    let Some(record) = project.last_export.as_ref() else {
+        return BTreeMap::new();
+    };
+    if record.behaviours.is_empty() || project.pointers.is_empty() {
+        return BTreeMap::new();
+    }
+    project
+        .pointers
+        .iter()
+        .filter(|pointer| {
+            pointer.kind == crate::PointerKind::Change
+                && !pointer.is_broken(project)
+                && record.pointers.contains_key(&pointer.id)
+                && plan
+                    .pages
+                    .iter()
+                    .any(|page| pointer_touches(pointer, page.page_id))
+        })
+        .filter_map(|pointer| {
+            record
+                .behaviours
+                .get(&pointer.id)
+                .filter(|code| {
+                    code.fingerprint == crate::export::behaviour_fingerprint(project, pointer)
+                })
+                .map(|code| (pointer.id, code.clone()))
+        })
+        .collect()
 }
 
 struct EditorSnapshot {
     active: Uuid,
     layout: Uuid,
-    active_elements: Weak<Vec<Element>>,
+    active_elements: Vec<(Uuid, Weak<Vec<Element>>)>,
     project: Uuid,
-    pages: Vec<Page>,
+    pages: crate::SharedPages,
     styles: crate::ProjectStyles,
     linked: BTreeMap<Uuid, crate::LinkedDefinition>,
-    pictures: BTreeMap<Uuid, Arc<str>>,
+    pictures: BTreeMap<Uuid, crate::PictureData>,
+    imported_identity: Option<crate::identity::ImportedIdentity>,
+    pointers: Vec<crate::Pointer>,
+    behaviours: BTreeMap<Uuid, crate::export::ExportBehaviour>,
+    behaviours_js: Option<Arc<Vec<u8>>>,
     page_assets: PageAssets,
     plan: ExportPlan,
     assets: BTreeMap<String, Arc<Vec<u8>>>,
@@ -231,6 +374,8 @@ impl EditorSnapshot {
             && self.styles == project.styles
             && self.linked == project.linked
             && self.pictures == project.pictures
+            && self.imported_identity == project.imported_identity
+            && self.pointers == project.pointers
             && self.pages.len() == project.pages.len()
             && self
                 .pages
@@ -270,28 +415,22 @@ impl EditorCanvasCompiler {
     ) -> Result<CanvasDocument> {
         let page = project.page(id)?;
         let layout = size.unwrap_or_else(|| page.base_size_id());
-        let active_roots = &page
-            .size(layout)
-            .ok_or_else(|| Error("The rendered layout no longer exists.".into()))?
-            .elements;
-        let target = WebTarget::Canvas { page: id, size: layout };
+        if page.size(layout).is_none() {
+            return Err(Error("The rendered layout no longer exists.".into()));
+        }
+        let target = WebTarget::Canvas { page: id, size: layout, render_tints: true };
         let path = page_file(page).to_lowercase();
-        let cacheable = project.imported_identity.is_none()
-            && project
-                .last_export
-                .as_ref()
-                .is_none_or(|export| export.behaviours.is_empty());
         if let Some(previous) = self.previous.as_mut()
-            && cacheable
             && previous.matches(&project, page, layout)
-            && (active_roots.matches_witness(&previous.active_elements)
-                || PageAssets::collect(&project, page, layout) == previous.page_assets)
+            && (active_page_matches_witnesses(page, &previous.active_elements)
+                || PageAssets::collect(&project, page) == previous.page_assets)
+            && resolve_canvas_behaviours(&project, &previous.plan) == previous.behaviours
         {
             let mut files = BTreeMap::new();
             render_web_files(
                 &project,
                 &previous.plan,
-                &BTreeMap::new(),
+                &previous.behaviours,
                 &[],
                 &mut files,
                 target,
@@ -305,10 +444,13 @@ impl EditorCanvasCompiler {
                     assets.insert(path, Arc::new(bytes));
                 }
             }
+            if let Some(js) = &previous.behaviours_js {
+                assets.insert(BEHAVIOURS_FILE.into(), js.clone());
+            }
             check_bundle(&assets, |bytes| bytes.len())?;
             let mut document = CanvasDocument::take_files(&path, &mut assets)?;
             previous.assets = assets.clone();
-            previous.active_elements = active_roots.witness();
+            previous.active_elements = active_page_witnesses(page);
             document.assets = assets;
             return document.for_appearance(page);
         }
@@ -317,14 +459,14 @@ impl EditorCanvasCompiler {
         let (mut plan, files) = export_canvas(&mut project, id, Some(layout), true)?;
         let mut document = CanvasDocument::from_files(&path, files)?;
         let page = project.page(id)?;
-        if !cacheable {
-            return document.for_appearance(page);
-        }
+        let behaviours = resolve_canvas_behaviours(&project, &plan);
+        let behaviours_js =
+            (!document.js.is_empty()).then(|| Arc::new(document.js.as_bytes().to_vec()));
 
         // Retain the linked pages, not an extra version of the active page's
         // potentially large source or element tree.
-        let page_assets = PageAssets::collect(&project, page, layout);
-        let active_elements = page.size(layout).expect("validated layout").elements.witness();
+        let page_assets = PageAssets::collect(&project, page);
+        let active_elements = active_page_witnesses(page);
         let assets = document.assets.clone();
         document = document.for_appearance(page)?;
         let active_page = project.page_mut(id)?;
@@ -340,6 +482,10 @@ impl EditorCanvasCompiler {
             styles: project.styles,
             linked: project.linked,
             pictures: project.pictures,
+            imported_identity: project.imported_identity,
+            pointers: project.pointers,
+            behaviours,
+            behaviours_js,
             page_assets,
             plan,
             assets,
@@ -358,7 +504,6 @@ mod tests {
     use crate::{Appearance, CanvasTemplate};
 
     fn fixture() -> (Project, Uuid, Uuid, Uuid, String) {
-        use base64::{Engine as _, engine::general_purpose::STANDARD};
         let mut project = Project::untitled(
             "Linked canvas".into(),
             Appearance::Light,
@@ -371,10 +516,7 @@ mod tests {
         let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><style>rect{fill:red}@media (prefers-color-scheme: dark){rect{fill:blue}}</style><rect width="16" height="16"/></svg>"#;
         project.pictures.insert(
             picture,
-            Arc::from(format!(
-                "data:image/svg+xml;base64,{}",
-                STANDARD.encode(svg),
-            )),
+            crate::PictureData::from_bytes("image/svg+xml", svg.as_bytes().to_vec()).unwrap(),
         );
         let svg_path = format!("assets/{}.svg", picture.simple());
         let mut other = project.pages[0].clone();
@@ -383,13 +525,13 @@ mod tests {
         for size in &mut other.sizes {
             size.id = Uuid::new_v4();
         }
-        other.sizes[0].code = Some(crate::PageCode {
+        other.sizes[0].code = Some((crate::PageCode {
             html: format!(
                 r#"<html><head></head><body><img src="{svg_path}"><iframe src="index.html"></iframe>Elsewhere</body></html>"#
             ),
             css: "body{background:green}".into(),
             js: "document.body.dataset.linked = 'true'".into(),
-        });
+        }).into());
         let mut image = crate::element_edit::empty_element(
             crate::ElementKind::Image,
             crate::Rect {
@@ -429,18 +571,18 @@ mod tests {
         let mut mobile = page.base_size().clone();
         mobile.id = Uuid::new_v4();
         mobile.width = 390;
-        mobile.code = Some(crate::PageCode {
+        mobile.code = Some((crate::PageCode {
             html: "<body>Mobile only</body>".into(),
             css: "body{background:purple}".into(),
             js: "document.body.dataset.mobile = 'yes'".into(),
-        });
+        }).into());
         let mobile_id = mobile.id;
         page.sizes.push(mobile);
-        page.sizes[0].code = Some(crate::PageCode {
+        page.sizes[0].code = Some((crate::PageCode {
             html: "<body>Desktop only</body>".into(),
             css: "body{background:green}".into(),
             js: "document.body.dataset.desktop = 'yes'".into(),
-        });
+        }).into());
 
         let mut compiler = EditorCanvasCompiler::default();
         for (id, label, script) in [
@@ -498,13 +640,13 @@ mod tests {
         assert!(snapshot.pages[0].sizes.is_empty());
 
         project.revision += 1;
-        project.pages[0].sizes[0].code = Some(crate::PageCode {
+        project.pages[0].sizes[0].code = Some((crate::PageCode {
             html: format!(
                 r#"<html><head></head><body><a href="{linked_path}">Updated</a></body></html>"#
             ),
             css: "body{background:purple}".into(),
             js: "document.body.dataset.active = 'true'".into(),
-        });
+        }).into());
         project.pages[0].sizes[0].elements[0].rect = crate::Rect {
             x: 1.,
             y: 2.,
@@ -625,5 +767,283 @@ mod tests {
             Some(document.css.as_bytes())
         );
         assert!(document.file(&path, "../secrets").is_none());
+    }
+
+    #[test]
+    fn editor_cache_reuses_and_invalidates_with_imported_identity() {
+        let (mut project, active, linked, _, _) = fixture();
+        let linked_path = page_file(project.page(linked).unwrap()).to_lowercase();
+        project.imported_identity = Some(crate::identity::ImportedIdentity {
+            source_name: "brand.zip".into(),
+            source_sha256: "a".repeat(64),
+            summary: "Brand guide".into(),
+            assets: vec![],
+            photos: vec![],
+            content: vec![],
+            pages: vec![],
+        });
+        let mut compiler = EditorCanvasCompiler::default();
+        let first = equal_to_full(&mut compiler, &project, active);
+        assert!(compiler.previous.is_some());
+
+        project.pages[0].sizes[0].code = Some((crate::PageCode {
+            html: "<body>Updated with identity</body>".into(),
+            css: "body{color:navy}".into(),
+            js: String::new(),
+        }).into());
+        let second = equal_to_full(&mut compiler, &project, active);
+        assert!(second.html.contains("Updated with identity"));
+        assert!(Arc::ptr_eq(
+            &first.assets[&linked_path],
+            &second.assets[&linked_path]
+        ));
+
+        project.imported_identity.as_mut().unwrap().summary = "Revised guide".into();
+        let third = equal_to_full(&mut compiler, &project, active);
+        assert!(!Arc::ptr_eq(
+            &second.assets[&linked_path],
+            &third.assets[&linked_path]
+        ));
+    }
+
+    #[test]
+    fn editor_cache_reuses_and_invalidates_with_behaviours() {
+        let (mut project, active, linked, _, _) = fixture();
+        let linked_path = page_file(project.page(linked).unwrap()).to_lowercase();
+        let button = crate::element_edit::empty_element(
+            crate::ElementKind::Box,
+            crate::Rect {
+                x: 10.,
+                y: 10.,
+                width: 80.,
+                height: 32.,
+            },
+        );
+        let button_id = button.id;
+        let unrelated = crate::element_edit::empty_element(
+            crate::ElementKind::Box,
+            crate::Rect {
+                x: 120.,
+                y: 10.,
+                width: 60.,
+                height: 32.,
+            },
+        );
+        project.pages[0].sizes[0].elements.push(button);
+        project.pages[0].sizes[0].elements.push(unrelated);
+        let pointer = crate::Pointer {
+            id: Uuid::new_v4(),
+            from: crate::PointerSource::Element {
+                page_id: active,
+                size_id: None,
+                element_id: button_id,
+            },
+            to: crate::PointerTarget::Element {
+                page_id: active,
+                size_id: None,
+                element_id: button_id,
+            },
+            comment: "Toggle state".into(),
+            kind: crate::PointerKind::Change,
+            wiring: None,
+            play: None,
+            play_comment: String::new(),
+        };
+        let pointer_id = pointer.id;
+        project.pointers.push(pointer.clone());
+        let fingerprint = crate::export::behaviour_fingerprint(&project, &pointer);
+        project.last_export = Some(crate::ExportRecord {
+            id: Uuid::new_v4(),
+            project_id: project.id,
+            version: 1,
+            destination: "out".into(),
+            exported_at: String::new(),
+            pages: vec![],
+            pointers: BTreeMap::from([(
+                pointer_id,
+                crate::ExportedPointer {
+                    fingerprint: fingerprint.clone(),
+                    comment: "Toggle state".into(),
+                },
+            )]),
+            behaviours: BTreeMap::from([(
+                pointer_id,
+                crate::export::ExportBehaviour {
+                    accepted_revision: project.revision,
+                    fingerprint,
+                    js: "window.__desegnosToggle = 1;".into(),
+                },
+            )]),
+        });
+
+        let mut compiler = EditorCanvasCompiler::default();
+        let first = equal_to_full(&mut compiler, &project, active);
+        assert!(first.js.contains("window.__desegnosToggle = 1;"));
+        assert!(compiler.previous.is_some());
+
+        // Moving an unrelated element preserves behaviour_fingerprint and hits cache.
+        project.pages[0].sizes[0].elements[1].rect.x += 25.;
+        let second = equal_to_full(&mut compiler, &project, active);
+        assert_eq!(second.js, first.js);
+        assert!(Arc::ptr_eq(
+            &first.assets[&linked_path],
+            &second.assets[&linked_path]
+        ));
+
+        // Updating cached behaviour JS invalidates the snapshot.
+        project
+            .last_export
+            .as_mut()
+            .unwrap()
+            .behaviours
+            .get_mut(&pointer_id)
+            .unwrap()
+            .js = "window.__desegnosToggle = 2;".into();
+        let third = equal_to_full(&mut compiler, &project, active);
+        assert!(third.js.contains("window.__desegnosToggle = 2;"));
+        assert!(!Arc::ptr_eq(
+            &second.assets[&linked_path],
+            &third.assets[&linked_path]
+        ));
+
+        // Changing the pointer element's kind alters behaviour_fingerprint, dropping the behaviour.
+        project.pages[0].sizes[0].elements[0].kind = crate::ElementKind::Button;
+        let fourth = equal_to_full(&mut compiler, &project, active);
+        assert!(fourth.js.is_empty());
+        assert!(!Arc::ptr_eq(
+            &third.assets[&linked_path],
+            &fourth.assets[&linked_path]
+        ));
+    }
+
+    #[test]
+    fn sibling_layout_asset_use_invalidates_warm_plan_with_identity_and_behaviours() {
+        let (mut project, active, linked, _, _) = fixture();
+        let linked_path = page_file(project.page(linked).unwrap()).to_lowercase();
+
+        // Store a second picture that is not yet referenced by any layout.
+        let sibling_pic = Uuid::new_v4();
+        let sibling_svg =
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><circle cx="4" cy="4" r="3" fill="teal"/></svg>"#;
+        project.pictures.insert(
+            sibling_pic,
+            crate::PictureData::from_bytes("image/svg+xml", sibling_svg.as_bytes().to_vec())
+                .unwrap(),
+        );
+        let sibling_asset = format!("assets/{}.svg", sibling_pic.simple());
+
+        // Add a sibling mobile layout on the active page, plus imported identity and a behaviour.
+        let desktop = project.pages[0].base_size_id();
+        let mut mobile = project.pages[0].base_size().clone();
+        mobile.id = Uuid::new_v4();
+        mobile.width = 390;
+        let mobile_id = mobile.id;
+        project.pages[0].sizes.push(mobile);
+
+        let button = crate::element_edit::empty_element(
+            crate::ElementKind::Box,
+            crate::Rect {
+                x: 8.,
+                y: 8.,
+                width: 64.,
+                height: 28.,
+            },
+        );
+        let button_id = button.id;
+        project.pages[0].sizes[0].elements.push(button);
+
+        project.imported_identity = Some(crate::identity::ImportedIdentity {
+            source_name: "kit.zip".into(),
+            source_sha256: "b".repeat(64),
+            summary: "Kit".into(),
+            assets: vec![],
+            photos: vec![],
+            content: vec![],
+            pages: vec![],
+        });
+        let pointer = crate::Pointer {
+            id: Uuid::new_v4(),
+            from: crate::PointerSource::Element {
+                page_id: active,
+                size_id: Some(desktop),
+                element_id: button_id,
+            },
+            to: crate::PointerTarget::Element {
+                page_id: active,
+                size_id: Some(desktop),
+                element_id: button_id,
+            },
+            comment: "Ping".into(),
+            kind: crate::PointerKind::Change,
+            wiring: None,
+            play: None,
+            play_comment: String::new(),
+        };
+        let pointer_id = pointer.id;
+        project.pointers.push(pointer.clone());
+        let fingerprint = crate::export::behaviour_fingerprint(&project, &pointer);
+        project.last_export = Some(crate::ExportRecord {
+            id: Uuid::new_v4(),
+            project_id: project.id,
+            version: 1,
+            destination: "out".into(),
+            exported_at: String::new(),
+            pages: vec![],
+            pointers: BTreeMap::from([(
+                pointer_id,
+                crate::ExportedPointer {
+                    fingerprint: fingerprint.clone(),
+                    comment: "Ping".into(),
+                },
+            )]),
+            behaviours: BTreeMap::from([(
+                pointer_id,
+                crate::export::ExportBehaviour {
+                    accepted_revision: project.revision,
+                    fingerprint,
+                    js: "window.__siblingParity = 1;".into(),
+                },
+            )]),
+        });
+
+        let mut compiler = EditorCanvasCompiler::default();
+        let cold_first = CanvasDocument::for_editor_layout(&project, active, desktop).unwrap();
+        let warm_first = compiler
+            .compile_layout(project.clone(), active, desktop)
+            .unwrap();
+        assert_eq!(warm_first, cold_first);
+        assert!(!warm_first.assets.contains_key(&sibling_asset));
+
+        // Using the already-stored picture for the first time in the inactive sibling layout
+        // must invalidate the warm asset plan even though the active desktop layout did not change.
+        let mut img = crate::element_edit::empty_element(
+            crate::ElementKind::Image,
+            crate::Rect {
+                x: 4.,
+                y: 4.,
+                width: 8.,
+                height: 8.,
+            },
+        );
+        img.image = Some(sibling_pic);
+        project
+            .pages[0]
+            .sizes
+            .iter_mut()
+            .find(|s| s.id == mobile_id)
+            .unwrap()
+            .elements
+            .push(img);
+
+        let cold_second = CanvasDocument::for_editor_layout(&project, active, desktop).unwrap();
+        let warm_second = compiler
+            .compile_layout(project.clone(), active, desktop)
+            .unwrap();
+        assert_eq!(warm_second, cold_second);
+        assert!(warm_second.assets.contains_key(&sibling_asset));
+        assert!(!Arc::ptr_eq(
+            &warm_first.assets[&linked_path],
+            &warm_second.assets[&linked_path]
+        ));
     }
 }

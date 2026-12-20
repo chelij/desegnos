@@ -17,11 +17,23 @@ pub(crate) fn scope_for(
     request: Option<&crate::model::PendingRequest>,
     anchor_page: Option<Uuid>,
 ) -> RequestScope {
+    let mode = project.generation_mode;
     let mut allowed = BTreeSet::new();
     let mut boundary_pages = BTreeSet::new();
     let mut root_target_pages = BTreeSet::new();
     let mut target_sizes = BTreeMap::<Uuid, BTreeSet<Uuid>>::new();
-    if let Some(request) = request {
+    if mode == crate::model::GenerationMode::Global {
+        for page in &project.pages {
+            boundary_pages.insert(page.id);
+            root_target_pages.insert(page.id);
+            for layout in &page.sizes {
+                target_sizes.entry(page.id).or_default().insert(layout.id);
+                for element in &layout.elements {
+                    allowed.extend(project.element_subtree_ids(element.id));
+                }
+            }
+        }
+    } else if let Some(request) = request {
         for target in &request.targets {
             match target {
                 crate::model::RequestTarget::Element { page, size, id } => {
@@ -29,9 +41,13 @@ pub(crate) fn scope_for(
                     if let Some(size) = size {
                         target_sizes.entry(*page).or_default().insert(size);
                     }
-                    let (elements, pages) = project.editable_element_ids(*page, *id);
-                    allowed.extend(elements);
-                    boundary_pages.extend(pages);
+                    if mode == crate::model::GenerationMode::Element {
+                        allowed.extend(project.element_subtree_ids(*id));
+                    } else {
+                        let (elements, pages) = project.editable_element_ids(*page, *id);
+                        allowed.extend(elements);
+                        boundary_pages.extend(pages);
+                    }
                     if project
                         .pages
                         .iter()
@@ -45,23 +61,26 @@ pub(crate) fn scope_for(
                     }
                 }
                 crate::model::RequestTarget::Boundary { page, size } => {
-                    boundary_pages.insert(*page);
-                    if let Some(page) = project.pages.iter().find(|item| item.id == *page) {
-                        let size = size.unwrap_or_else(|| page.base_size_id());
-                        target_sizes.entry(page.id).or_default().insert(size);
-                        for element in page.size(size).into_iter().flat_map(|layout| &layout.elements) {
-                            allowed.extend(project.element_subtree_ids(element.id));
-                            let (_, pages) = project.editable_element_ids(page.id, element.id);
-                            boundary_pages.extend(pages);
+                    if mode != crate::model::GenerationMode::Element {
+                        boundary_pages.insert(*page);
+                        if let Some(page) = project.pages.iter().find(|item| item.id == *page) {
+                            let size = size.unwrap_or_else(|| page.base_size_id());
+                            target_sizes.entry(page.id).or_default().insert(size);
+                            for element in page.size(size).into_iter().flat_map(|layout| &layout.elements) {
+                                allowed.extend(project.element_subtree_ids(element.id));
+                                let (_, pages) = project.editable_element_ids(page.id, element.id);
+                                boundary_pages.extend(pages);
+                            }
                         }
                     }
                 }
                 crate::model::RequestTarget::Pointer { id } => {
-                    if let Some(pointer) = project
-                        .pointers
-                        .iter()
-                        .find(|pointer| pointer.id == *id)
-                        .filter(|pointer| crate::pointers::pointer_grants_change(pointer))
+                    if mode != crate::model::GenerationMode::Element
+                        && let Some(pointer) = project
+                            .pointers
+                            .iter()
+                            .find(|pointer| pointer.id == *id)
+                            .filter(|pointer| crate::pointers::pointer_grants_change(pointer))
                     {
                         match &pointer.to {
                             crate::model::PointerTarget::Element {
@@ -91,16 +110,53 @@ pub(crate) fn scope_for(
                 crate::model::RequestTarget::Reference { .. } => {}
             }
         }
+        if mode == crate::model::GenerationMode::Page {
+            for (page_id, sizes) in &target_sizes {
+                boundary_pages.insert(*page_id);
+                if let Ok(page) = project.page(*page_id) {
+                    for size_id in sizes {
+                        if let Some(layout) = page.size(*size_id) {
+                            for element in &layout.elements {
+                                allowed.extend(project.element_subtree_ids(element.id));
+                            }
+                        }
+                    }
+                }
+            }
+        }
     } else if let Some(page_id) = anchor_page {
-        boundary_pages.insert(page_id);
+        if mode != crate::model::GenerationMode::Element {
+            boundary_pages.insert(page_id);
+            if let Ok(page) = project.page(page_id) {
+                let size = page.base_size_id();
+                target_sizes.entry(page_id).or_default().insert(size);
+                for element in page.size(size).into_iter().flat_map(|layout| &layout.elements) {
+                    allowed.extend(project.element_subtree_ids(element.id));
+                }
+            }
+        }
     }
     let mut request_pages = BTreeSet::new();
     if let Some(request) = request {
         request_pages.extend(request.targets.iter().filter_map(|target| target.page()));
         request_pages.extend(request.area.as_ref().and_then(|area| area.page));
-        if let Some(area) = request.area.as_ref() && let Some(page) = area.page {
-            if let Some(size) = area.size.or_else(|| project.page(page).ok().map(|page| page.base_size_id())) {
-                target_sizes.entry(page).or_default().insert(size);
+        if mode != crate::model::GenerationMode::Element
+            && let Some(area) = request.area.as_ref()
+            && let Some(page) = area.page
+            && let Some(size) = area.size.or_else(|| {
+                project.page(page).ok().map(|page| page.base_size_id())
+            })
+        {
+            target_sizes.entry(page).or_default().insert(size);
+            if mode == crate::model::GenerationMode::Page {
+                boundary_pages.insert(page);
+                if let Ok(p) = project.page(page)
+                    && let Some(layout) = p.size(size)
+                {
+                    for element in &layout.elements {
+                        allowed.extend(project.element_subtree_ids(element.id));
+                    }
+                }
             }
         }
     } else {
@@ -124,7 +180,9 @@ pub(crate) fn scope_for(
         boundary_pages,
         root_target_pages,
         target_sizes,
-        area: request.and_then(|request| request.area.clone()),
+        // Drawn areas guide placement in the prompt; scope enforcement is controlled
+        // by Global / Page / Element rather than blocking movement outside the drawn rect.
+        area: None,
     }
 }
 
@@ -196,4 +254,196 @@ pub(crate) fn area_allows(area: &crate::model::RequestArea, rect: &crate::model:
     corners
         .iter()
         .all(|(x, y)| shape_contains(&area.shape, crate::model::RequestPoint { x: *x, y: *y }))
+}
+
+fn css_top_level_blocks(css: &str) -> Vec<(String, String)> {
+    let mut blocks = Vec::new();
+    let bytes = css.as_bytes();
+    let mut i = 0;
+    let mut start = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if bytes[i] == b'{' {
+            let header = css[start..i].trim().to_owned();
+            let mut depth = 1usize;
+            let body_start = i;
+            i += 1;
+            while i < bytes.len() && depth > 0 {
+                match bytes[i] {
+                    b'{' => depth += 1,
+                    b'}' => depth -= 1,
+                    b'"' | b'\'' => {
+                        let q = bytes[i];
+                        i += 1;
+                        while i < bytes.len() && bytes[i] != q {
+                            if bytes[i] == b'\\' {
+                                i += 1;
+                            }
+                            i += 1;
+                        }
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            let full = css[body_start..i].trim().to_owned();
+            if !header.is_empty() {
+                blocks.push((header, full));
+            }
+            start = i;
+            continue;
+        }
+        i += 1;
+    }
+    blocks
+}
+
+fn selector_contains_class(selector: &str, class: &str) -> bool {
+    let needle = format!(".{class}");
+    let bytes = selector.as_bytes();
+    let mut pos = 0;
+    while let Some(found) = selector[pos..].find(&needle) {
+        let end = pos + found + needle.len();
+        let next_ok = bytes
+            .get(end)
+            .is_none_or(|b| !(b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_'));
+        if next_ok {
+            return true;
+        }
+        pos += found + 1;
+    }
+    false
+}
+
+/// Enforce Element Request scope on HTML, CSS, and JS patches: reject edits that
+/// modify, remove, or insert unrelated elements or modify rules/scripts for them.
+pub fn validate_element_scope_code_patch(
+    before: &crate::PageCode,
+    after: &crate::PageCode,
+    allowed: &BTreeSet<Uuid>,
+) -> std::result::Result<(), String> {
+    let before_doc = dom_query::Document::from(before.html.as_str());
+    let mut allowed_classes: BTreeSet<String> = BTreeSet::new();
+    let mut unrelated_classes: BTreeSet<String> = BTreeSet::new();
+    let mut unrelated_ids: BTreeSet<String> = BTreeSet::new();
+    let mut allowed_id_strings: BTreeSet<String> = BTreeSet::new();
+    for id in allowed {
+        allowed_id_strings.insert(id.to_string());
+    }
+
+    let node_id = |node: &dom_query::Selection| -> Option<Uuid> {
+        node.attr("data-d")
+            .or_else(|| node.attr("data-desegnos-id"))
+            .and_then(|v| Uuid::parse_str(v.trim()).ok())
+    };
+    let node_classes = |node: &dom_query::Selection| -> Vec<String> {
+        node.attr("class")
+            .map(|c| c.split_whitespace().map(str::to_owned).collect())
+            .unwrap_or_default()
+    };
+
+    let mut before_unrelated_html: BTreeMap<Uuid, String> = BTreeMap::new();
+    for node in before_doc.select("[data-d],[data-desegnos-id]").iter() {
+        let Some(id) = node_id(&node) else { continue };
+        let has_allowed_descendant = node
+            .select("[data-d],[data-desegnos-id]")
+            .iter()
+            .skip(1)
+            .any(|child| node_id(&child).is_some_and(|cid| allowed.contains(&cid)));
+        if allowed.contains(&id) {
+            for cls in node_classes(&node) {
+                allowed_classes.insert(cls);
+            }
+        } else {
+            unrelated_ids.insert(id.to_string());
+            for cls in node_classes(&node) {
+                unrelated_classes.insert(cls);
+            }
+            if !has_allowed_descendant {
+                before_unrelated_html.insert(id, node.html().to_string());
+            }
+        }
+    }
+    for cls in &allowed_classes {
+        unrelated_classes.remove(cls);
+    }
+
+    if after.html != before.html {
+        let after_doc = dom_query::Document::from(after.html.as_str());
+        for (id, expected_html) in &before_unrelated_html {
+            let selector = format!(r#"[data-d="{id}"],[data-desegnos-id="{id}"]"#);
+            let found = after_doc.select(&selector);
+            if found.length() == 0 || found.first().html().as_ref() != expected_html.as_str() {
+                return Err("Element Request cannot modify or remove unrelated HTML elements.".into());
+            }
+        }
+        for node in after_doc.select("[data-d],[data-desegnos-id]").iter() {
+            let Some(id) = node_id(&node) else { continue };
+            if allowed.contains(&id) || before_unrelated_html.contains_key(&id) {
+                continue;
+            }
+            let existed_before = before_doc
+                .select(&format!(r#"[data-d="{id}"],[data-desegnos-id="{id}"]"#))
+                .length()
+                > 0;
+            if existed_before {
+                continue;
+            }
+            let mut inside_allowed = false;
+            let mut cur = node.parent();
+            while cur.length() > 0 {
+                if node_id(&cur).is_some_and(|pid| allowed.contains(&pid)) {
+                    inside_allowed = true;
+                    break;
+                }
+                cur = cur.parent();
+            }
+            if !inside_allowed {
+                return Err("Element Request cannot insert new HTML elements outside the targeted element.".into());
+            }
+        }
+    }
+
+    if after.css != before.css {
+        let before_blocks = css_top_level_blocks(&before.css);
+        let after_blocks = css_top_level_blocks(&after.css);
+        let before_set: BTreeSet<(String, String)> = before_blocks.iter().cloned().collect();
+        let after_set: BTreeSet<(String, String)> = after_blocks.iter().cloned().collect();
+        for (header, _) in before_set.symmetric_difference(&after_set) {
+            let trimmed = header.trim();
+            if trimmed.starts_with("@keyframes") {
+                continue;
+            }
+            if unrelated_ids.iter().any(|uid| trimmed.contains(uid))
+                || unrelated_classes.iter().any(|cls| selector_contains_class(trimmed, cls))
+            {
+                return Err("Element Request cannot modify CSS rules for unrelated elements.".into());
+            }
+            let targets_allowed = allowed_id_strings.iter().any(|aid| trimmed.contains(aid))
+                || allowed_classes.iter().any(|cls| selector_contains_class(trimmed, cls));
+            if !targets_allowed {
+                return Err("Element Request CSS changes must target only the selected element.".into());
+            }
+        }
+    }
+
+    if after.js != before.js {
+        if unrelated_ids.iter().any(|uid| {
+            after.js.contains(uid) && !before.js.contains(uid)
+                || before.js.contains(uid) && !after.js.contains(uid)
+        }) {
+            return Err("Element Request cannot modify scripts for unrelated elements.".into());
+        }
+        if !allowed_id_strings.iter().any(|aid| after.js.contains(aid)) {
+            return Err("Element Request JS changes must target only the selected element.".into());
+        }
+    }
+    Ok(())
 }

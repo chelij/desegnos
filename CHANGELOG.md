@@ -2,18 +2,17 @@
 
 ## 0.1.0 (unreleased)
 
-First public preview of the visual canvas loop: draw boundaries and frames → describe them → Generate → edit elements → save → export.
+First public preview of Desegnos: a native GPUI editor with an embedded CEF rendering engine, independent layouts, bidirectional visual/code editing, and spatial AI.
 
-- One infinite canvas per project, with Page and Screen boundaries, linked phone/tablet/desktop sizes and a dot grid.
-- Element tree per boundary: boxes with free, stack and grid layout; text, shapes, lines, images, buttons, links, form controls, video, audio, embeds and code blocks.
-- Frames, reference items, pointers with comments, automatic link lines, Play actions and clash choices.
-- Tool strip, Properties/Layers dock, project brief, Style guide, History and alternatives.
-- Several projects open at once as project tabs, each with its own canvas.
-- Website import from an address, folder or ZIP: pages render in a script-disabled frame and become boundaries and elements, with project pictures, script notes, behaviour pointers and one undo step.
-- One keymap for every canvas action, shared by tooltips, menu and keyboard help.
-- Generate with an API key, ChatGPT plan or OpenAI-compatible local server; frozen requests, cancellation and usage reporting. The AI answers with elements, not code.
-- AI-built website and app exports; direct PDF slide decks and PNG/SVG images. Export metadata saves without adding undo steps.
-- `.desegnos` SQLite projects with content-addressed versions, crash recovery, save conflicts and previous-file backups.
-- Opt-in, scrubbed crash reports; manual update checks; private security reporting; install guide and release-notes template.
+- **Native GPUI editor & embedded CEF canvas:** GPU-accelerated (Vulkan, with `--software` fallback) native desktop editor backed by an embedded CEF engine for live canvas rendering, Play, Preview, and export.
+- **One infinite canvas per project:** Page, Screen, Slide, and Image boundaries with a dot grid; everything inside a boundary ships at export, and everything outside stays as AI reference material.
+- **Independent layouts:** Phone, tablet, and desktop layouts sit side by side and each owns its own element tree and editable HTML, CSS, and JavaScript—editing one layout never mutates another.
+- **Visual editing & split Code drawer:** Select, move, resize, edit text inline, adjust typography/layout/styles in Properties, or edit HTML/CSS/JS directly in the split Code drawer with bidirectional sync.
+- **Spatial AI requests (`F` / `Ctrl+K`):** Target elements or draw request areas on the canvas; inline AI edits update layout-local HTML, CSS, and JavaScript with atomic checkpoints, cancellation, cost/budget controls, and multi-provider BYOK (OpenAI, Anthropic, Google, OpenRouter, OpenCode Go, ChatGPT plan, or local OpenAI-compatible servers, with separate LLM and image models).
+- **Pointers, Play, and Preview:** Reference and change pointers with plain-language comments, automatic link lines, in-canvas Play (`Shift+Space`), and live exported Preview (`Ctrl/Cmd+Enter`).
+- **Website import & design references:** Capture a URL, folder, or ZIP in a script-disabled frame into editable boundaries, layers, pictures, and reference notes (one undo step), or attach website design references via URL or web search (Firecrawl / SearXNG).
+- **Local-first `.desegnos` storage:** Single-file SQLite projects with content-addressed version history, automatic labelled versions, local Alternatives branches, crash recovery, and save-conflict handling.
+- **Zero-lock-in exports:** Ordinary HTML/CSS/JS folders for websites and app screens, plus PDF slide decks and PNG/SVG images.
+- **Unified keymap & release hygiene:** One shared keymap (`keymap.json`) for tooltips, menu, and keyboard help; opt-in scrubbed crash reports, update checks, private security reporting, and install guide.
 
-Linux is the tested platform. Windows/macOS builds are untested previews; signing, notarization and remaining 1.0 features are deferred.
+**v0.1 platform & output status:** Websites is the verified release gate (Slides, Social images, and App screens ship as early preview). Linux (AppImage/`.deb`) and Windows (unsigned) are tested; macOS is unsigned and untested.

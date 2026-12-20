@@ -1,12 +1,64 @@
 use super::view::{FIT_MAX_ZOOM, FIT_PADDING};
 use super::*;
 use desegnos_core::{PlayAction, PointerSource};
+struct MasterOverlayCache {
+    key: (Uuid, Uuid, u64, u32),
+    image: Arc<RenderImage>,
+}
+
 pub(super) struct Play {
     pub boundary: Uuid,
     pub size: Uuid,
     pub hidden: BTreeMap<Uuid, bool>,
     pub swaps: BTreeMap<Uuid, Uuid>,
     pub camera: [f64; 3],
+    pub notes_open: bool,
+    master_cache: Option<MasterOverlayCache>,
+}
+
+fn strip_svg_background_rect(svg: &str) -> String {
+    const PREFIX: &str = "<rect width=\"100%\" height=\"100%\" fill=\"";
+    let Some(start) = svg.find(PREFIX) else {
+        return svg.to_owned();
+    };
+    let Some(rel_end) = svg[start..].find("/>") else {
+        return svg.to_owned();
+    };
+    let end = start + rel_end + 2;
+    let mut out = String::with_capacity(svg.len() - (end - start));
+    out.push_str(&svg[..start]);
+    out.push_str(&svg[end..]);
+    out
+}
+
+fn slide_number_badge_text(project: &Project, active_page: Uuid) -> Option<String> {
+    if !project.styles.slide_deck.show_slide_numbers {
+        return None;
+    }
+    let slides: Vec<Uuid> = project
+        .pages
+        .iter()
+        .filter(|page| page.output == OutputType::Slide)
+        .map(|page| page.id)
+        .collect();
+    let index = slides.iter().position(|&id| id == active_page)?;
+    Some(format!("{} / {}", index + 1, slides.len()))
+}
+
+fn master_slide_for_page(project: &Project, page_id: Uuid) -> Option<Uuid> {
+    let active_page = project.page(page_id).ok()?;
+    if active_page.output != OutputType::Slide {
+        return None;
+    }
+    let master_id = project.styles.slide_deck.master_page_id?;
+    if master_id == page_id {
+        return None;
+    }
+    project
+        .pages
+        .iter()
+        .find(|p| p.id == master_id && p.output == OutputType::Slide)
+        .map(|p| p.id)
 }
 
 fn find(elements: &[Element], id: Uuid) -> Option<&Element> {
@@ -127,11 +179,15 @@ impl AppView {
     pub(super) fn toggle_play(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.cache.remove("playing-preview").is_some() {
             self.web = None;
+        self.close_preview_cef();
             self.preview_url = None;
             self.invoke("close_preview", json!({}), cx);
             return;
         }
-        if let Some(play) = self.play.take() {
+        if let Some(mut play) = self.play.take() {
+            if let Some(cache) = play.master_cache.take() {
+                let _ = window.drop_image(cache.image);
+            }
             self.camera = play.camera;
             self.refresh();
             cx.notify();
@@ -145,6 +201,7 @@ impl AppView {
                 .or_else(|| project.pages.first())
         });
         self.web = None;
+        self.close_preview_cef();
         self.preview_url = None;
         self.invoke("close_preview", json!({}), cx);
         let Some((boundary, size)) = target else {
@@ -193,6 +250,8 @@ impl AppView {
             hidden: BTreeMap::new(),
             swaps: BTreeMap::new(),
             camera: self.camera,
+            notes_open: false,
+            master_cache: None,
         });
         self.selected = None;
         self.additional.clear();
@@ -374,7 +433,7 @@ impl AppView {
                         .gap(px(crate::theme::SPACE_3))
                         .rounded(px(crate::theme::RADIUS_PILL))
                         .border_1()
-                        .border_color(t.accent_mix_40)
+                        .border_color(t.accent_border)
                         .bg(t.accent_tint)
                         .text_color(t.text)
                         .text_size(px(crate::theme::TEXT_XS))
@@ -411,6 +470,77 @@ impl AppView {
         )
     }
 
+    pub(super) fn toggle_presenter_notes(&mut self) {
+        if let Some(play) = &mut self.play {
+            play.notes_open = !play.notes_open;
+        }
+    }
+
+    fn master_slide_overlay(
+        &mut self,
+        window: &mut Window,
+        zoom: f64,
+    ) -> Option<(Arc<RenderImage>, Rect)> {
+        let (active_page, active_size) = self.play.as_ref().map(|p| (p.boundary, p.size))?;
+        let project = self.session.project();
+        let master_id = master_slide_for_page(project, active_page)?;
+        let master_page = project.page(master_id).ok()?;
+        let master_size = master_page.sizes.first()?;
+        let active_rect = project.page(active_page).ok()?.size(active_size)?.rect();
+        let raster_scale = (zoom * f64::from(window.scale_factor())).clamp(0.25, 4.0);
+        let scale_bucket = (raster_scale * 100.0).round() as u32;
+        let key = (master_id, master_size.id, project.revision, scale_bucket);
+        if let Some(image) = self
+            .play
+            .as_ref()
+            .and_then(|p| p.master_cache.as_ref())
+            .filter(|c| c.key == key)
+            .map(|c| c.image.clone())
+        {
+            return Some((image, active_rect));
+        }
+        let master_svg = self
+            .surfaces
+            .iter()
+            .find(|s| s.page == master_id && s.size == master_size.id)
+            .map(|s| s.svg.as_ref().to_owned())
+            .or_else(|| {
+                let elements =
+                    desegnos_core::resolve_layout_elements(project, master_page, master_size.id);
+                if elements.is_empty() {
+                    return None;
+                }
+                desegnos_core::canvas_snapshot_for_elements_borrowed(
+                    project,
+                    master_id,
+                    master_size.id,
+                    &elements,
+                )
+                .ok()
+                .map(|snap| snap.svg)
+            })?;
+        let overlay_svg = strip_svg_background_rect(&master_svg);
+        let image = super::canvas_tiles::raster_svg_region(
+            &overlay_svg,
+            Rect {
+                x: 0.,
+                y: 0.,
+                width: f64::from(master_size.width),
+                height: f64::from(master_size.height),
+            },
+            raster_scale,
+        )?;
+        if let Some(play) = &mut self.play {
+            if let Some(old) = play.master_cache.replace(MasterOverlayCache {
+                key,
+                image: image.clone(),
+            }) {
+                let _ = window.drop_image(old.image);
+            }
+        }
+        Some((image, active_rect))
+    }
+
     pub(super) fn render_presentation(
         &mut self,
         window: &mut Window,
@@ -444,7 +574,143 @@ impl AppView {
             cx,
             None,
         );
-        root = root.child(super::canvas_tiles::paint_canvas_tiles(tiles, [x, y], z));
+        let master_overlay = self.master_slide_overlay(window, z);
+        root = root.child(super::canvas_tiles::paint_canvas_layers(
+            tiles,
+            [None, None],
+            master_overlay,
+            [x, y],
+            z,
+        ));
+
+        let active_play = self
+            .play
+            .as_ref()
+            .map(|p| (p.boundary, p.size, p.notes_open));
+        if let Some((active_page, active_size, notes_open)) = active_play {
+            let project = self.session.project();
+            if let Some(badge_text) = slide_number_badge_text(project, active_page) {
+                let (right_edge, bottom_edge) = project
+                    .page(active_page)
+                    .ok()
+                    .and_then(|page| page.size(active_size))
+                    .map(|size| {
+                        let rect = size.rect();
+                        let right = (w - (x + (rect.x + rect.width) * z)).max(0.) + 16.;
+                        let bottom = (h - (y + (rect.y + rect.height) * z)).max(0.) + 16.;
+                        (right, bottom)
+                    })
+                    .unwrap_or((16., 56.));
+                root = root.child(
+                    div()
+                        .absolute()
+                        .right(px(right_edge as f32))
+                        .bottom(px(bottom_edge as f32))
+                        .px(px(crate::theme::SPACE_3))
+                        .py(px(crate::theme::SPACE_1))
+                        .rounded(px(crate::theme::RADIUS_SM))
+                        .bg(rgba(0x181818cc))
+                        .text_color(rgb(0xf0f0f0))
+                        .text_size(px(crate::theme::TEXT_XS))
+                        .font_weight(crate::theme::WEIGHT_MEDIUM)
+                        .whitespace_nowrap()
+                        .child(badge_text),
+                );
+            }
+            if notes_open {
+                let note = project
+                    .styles
+                    .slide_deck
+                    .presenter_notes
+                    .get(&active_page)
+                    .map(|text| text.trim())
+                    .filter(|text| !text.is_empty())
+                    .map(str::to_owned);
+                root = root.child(
+                    div()
+                        .absolute()
+                        .bottom(px(56.))
+                        .left_0()
+                        .w_full()
+                        .flex()
+                        .justify_center()
+                        .px(px(crate::theme::SPACE_5))
+                        .child(
+                            div()
+                                .w_full()
+                                .max_w(px(640.))
+                                .max_h(px(200.))
+                                .flex()
+                                .flex_col()
+                                .overflow_hidden()
+                                .rounded(px(crate::theme::RADIUS_MD))
+                                .border_1()
+                                .border_color(rgb(0x383838))
+                                .bg(rgb(0x1c1c1c))
+                                .text_color(rgb(0xf0f0f0))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .px(px(crate::theme::SPACE_4))
+                                        .py(px(crate::theme::SPACE_2))
+                                        .border_b_1()
+                                        .border_color(rgb(0x2e2e2e))
+                                        .child(
+                                            div()
+                                                .text_size(px(crate::theme::TEXT_XS))
+                                                .font_weight(crate::theme::WEIGHT_SEMIBOLD)
+                                                .text_color(rgb(0xc8c8c8))
+                                                .child("Presenter notes"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("close-presenter-notes")
+                                                .px(px(crate::theme::SPACE_2))
+                                                .py(px(2.))
+                                                .rounded(px(crate::theme::RADIUS_XS))
+                                                .text_size(px(crate::theme::TEXT_XS))
+                                                .text_color(rgb(0xb0b0b0))
+                                                .cursor_pointer()
+                                                .hover(|d| d.bg(rgb(0x2e2e2e)).text_color(rgb(0xffffff)))
+                                                .child("Hide")
+                                                .on_click(cx.listener(|s, _, _, cx| {
+                                                    s.toggle_presenter_notes();
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("presenter-notes-scroll")
+                                        .flex_1()
+                                        .min_h(px(0.))
+                                        .overflow_y_scroll()
+                                        .px(px(crate::theme::SPACE_4))
+                                        .py(px(crate::theme::SPACE_3))
+                                        .text_size(px(crate::theme::TEXT_SM))
+                                        .text_color(if note.is_some() {
+                                            rgb(0xf0f0f0)
+                                        } else {
+                                            rgb(0x8c8c8c)
+                                        })
+                                        .child(note.unwrap_or_else(|| {
+                                            "No presenter notes for this slide.".into()
+                                        })),
+                                ),
+                        ),
+                );
+            }
+        }
+
+        let notes_label = if self.play.as_ref().is_some_and(|p| p.notes_open) {
+            "Hide notes"
+        } else {
+            "Notes"
+        };
         let controls = div()
             .absolute()
             .bottom(px(8.))
@@ -464,18 +730,27 @@ impl AppView {
                     .bg(rgb(0x242424))
                     .text_color(rgb(0xffffff))
                     .child(self.button(
-                "previous-slide",
-                "Previous",
-                |s, w, cx| s.slide(-1, w, cx),
-                cx,
-            ))
-            .child(self.button("next-slide", "Next", |s, w, cx| s.slide(1, w, cx), cx))
-            .child(self.button(
-                "stop-presentation",
-                "Stop",
-                |s, w, cx| s.toggle_play(w, cx),
-                cx,
-            )),
+                        "previous-slide",
+                        "Previous",
+                        |s, w, cx| s.slide(-1, w, cx),
+                        cx,
+                    ))
+                    .child(self.button("next-slide", "Next", |s, w, cx| s.slide(1, w, cx), cx))
+                    .child(self.button(
+                        "toggle-presenter-notes",
+                        notes_label,
+                        |s, _, cx| {
+                            s.toggle_presenter_notes();
+                            cx.notify();
+                        },
+                        cx,
+                    ))
+                    .child(self.button(
+                        "stop-presentation",
+                        "Stop",
+                        |s, w, cx| s.toggle_play(w, cx),
+                        cx,
+                    )),
             );
         root.child(controls)
     }
@@ -585,6 +860,8 @@ mod tests {
                 (nested, direct.id),
                 (Uuid::from_u128(91), Uuid::from_u128(92)),
             ]),
+            notes_open: false,
+            master_cache: None,
         };
         let mut needed = BTreeSet::new();
         needed_swap_sources(&display, &play.swaps, &mut needed);
@@ -617,6 +894,8 @@ mod tests {
             camera: [0.; 3],
             hidden: BTreeMap::new(),
             swaps: BTreeMap::new(),
+            notes_open: false,
+            master_cache: None,
         };
         let mut element = layer(42, "authored hidden");
         element.visible = false;
@@ -630,5 +909,60 @@ mod tests {
         assert_eq!(play.hidden.get(&element.id), Some(&false));
         apply_play(std::slice::from_mut(&mut element), &BTreeMap::new(), &play);
         assert!(element.visible);
+    }
+
+    #[test]
+    fn master_svg_background_stripping_and_slide_number_badge() {
+        let svg = "<svg viewBox=\"0 0 1920 1080\"><rect width=\"100%\" height=\"100%\" fill=\"#ffffff\"/><rect x=\"10\" y=\"10\" width=\"50\" height=\"50\" fill=\"#000\"/></svg>";
+        let stripped = super::strip_svg_background_rect(svg);
+        assert!(!stripped.contains("width=\"100%\" height=\"100%\""));
+        assert!(stripped.contains("x=\"10\" y=\"10\""));
+
+        let mut project =
+            Project::untitled("Deck".into(), Appearance::Light, CanvasTemplate::SlideDeck).unwrap();
+        let first = project.pages[0].id;
+        assert_eq!(super::slide_number_badge_text(&project, first), None);
+        project.styles.slide_deck.show_slide_numbers = true;
+        assert_eq!(
+            super::slide_number_badge_text(&project, first).as_deref(),
+            Some("1 / 3")
+        );
+    }
+
+    #[test]
+    fn master_slide_overlay_applies_only_to_non_master_slide_pages_in_mixed_project() {
+        let mut project =
+            Project::untitled("Mixed Deck".into(), Appearance::Light, CanvasTemplate::SlideDeck)
+                .unwrap();
+        let master_slide_id = project.pages[0].id;
+        let second_slide_id = project.pages[1].id;
+
+        let mut web_page = project.pages[0].clone();
+        web_page.id = Uuid::new_v4();
+        web_page.name = "Landing".into();
+        web_page.output = desegnos_core::OutputType::Webpage;
+        let web_page_id = web_page.id;
+
+        let mut image_page = project.pages[0].clone();
+        image_page.id = Uuid::new_v4();
+        image_page.name = "Poster".into();
+        image_page.output = desegnos_core::OutputType::Image;
+        let image_page_id = image_page.id;
+
+        project.pages.push(web_page);
+        project.pages.push(image_page);
+        project.styles.slide_deck.master_page_id = Some(master_slide_id);
+
+        assert_eq!(super::master_slide_for_page(&project, master_slide_id), None);
+        assert_eq!(
+            super::master_slide_for_page(&project, second_slide_id),
+            Some(master_slide_id)
+        );
+        assert_eq!(super::master_slide_for_page(&project, web_page_id), None);
+        assert_eq!(super::master_slide_for_page(&project, image_page_id), None);
+
+        // Non-slide master page id never applies even to Slide pages.
+        project.styles.slide_deck.master_page_id = Some(web_page_id);
+        assert_eq!(super::master_slide_for_page(&project, second_slide_id), None);
     }
 }

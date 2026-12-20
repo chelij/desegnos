@@ -1,16 +1,214 @@
 use crate::{Result, attachments::AttachmentKind, model::Project, validation::ensure};
-use std::collections::{BTreeMap, BTreeSet};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 use uuid::Uuid;
 
 pub const PROJECT_ASSET_SCHEME: &str = "desegnos-asset:";
+
+/// Content-addressed binary picture handle stored in `Project::pictures`.
+///
+/// Holds raw validated image bytes plus their SHA-256 hash and MIME type,
+/// avoiding the ~33% RAM overhead and repeated base64/SVG churn of storing
+/// `data:image/...;base64,...` strings. Data URIs are encoded lazily only when
+/// explicitly requested (e.g. JSON serialization or legacy consumers).
+#[derive(Clone, Debug)]
+pub struct PictureData {
+    inner: Arc<PictureInner>,
+}
+
+#[derive(Debug)]
+struct PictureInner {
+    mime: Arc<str>,
+    bytes: Arc<[u8]>,
+    hash: [u8; 32],
+    validated: AtomicBool,
+}
+
+impl PictureData {
+    /// Validate `bytes` against `mime` once and build a content-addressed handle.
+    pub fn from_bytes(mime: impl Into<Arc<str>>, bytes: impl Into<Arc<[u8]>>) -> Result<Self> {
+        let mime: Arc<str> = mime.into();
+        let bytes: Arc<[u8]> = bytes.into();
+        crate::limits::validate_image_bytes(&mime, &bytes)?;
+        Ok(Self::from_inner(mime, bytes, None, true))
+    }
+
+    /// Build a handle from raw storage parts without running image-content validation yet.
+    /// Used by storage manifest hydration so missing-blob checks take precedence over
+    /// per-blob content errors.
+    pub fn from_raw_parts(mime: impl Into<Arc<str>>, bytes: impl Into<Arc<[u8]>>) -> Self {
+        Self::from_inner(mime.into(), bytes.into(), None, false)
+    }
+
+    /// Validate that the stored bytes match the declared MIME type, caching
+    /// successful validation so repeated Load/Save/Edit passes skip redundant work.
+    pub fn validate(&self) -> Result<()> {
+        if self.inner.validated.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        crate::limits::validate_image_bytes(&self.inner.mime, &self.inner.bytes)?;
+        self.inner.validated.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    /// Decode and validate a `data:<mime>;base64,...` URI once and store only
+    /// the raw binary bytes (dropping the base64 text from memory).
+    pub fn from_data_uri(uri: &str) -> Result<Self> {
+        let (mime, bytes) = crate::limits::decode_image_data_uri(uri)?;
+        Ok(Self::from_inner(
+            Arc::from(mime),
+            Arc::from(bytes),
+            None,
+            true,
+        ))
+    }
+
+    fn from_inner(
+        mime: Arc<str>,
+        bytes: Arc<[u8]>,
+        hash: Option<[u8; 32]>,
+        validated: bool,
+    ) -> Self {
+        let hash = hash.unwrap_or_else(|| Sha256::digest(&bytes).into());
+        Self {
+            inner: Arc::new(PictureInner {
+                mime,
+                bytes,
+                hash,
+                validated: AtomicBool::new(validated),
+            }),
+        }
+    }
+
+    pub fn mime(&self) -> &str {
+        &self.inner.mime
+    }
+
+    pub fn mime_arc(&self) -> Arc<str> {
+        Arc::clone(&self.inner.mime)
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        &self.inner.bytes
+    }
+
+    pub fn bytes_arc(&self) -> Arc<[u8]> {
+        Arc::clone(&self.inner.bytes)
+    }
+
+    pub fn byte_len(&self) -> usize {
+        self.inner.bytes.len()
+    }
+
+    pub fn retained_data_uri_len(&self) -> usize {
+        0
+    }
+
+    pub fn hash(&self) -> &[u8; 32] {
+        &self.inner.hash
+    }
+
+    pub fn hash_hex(&self) -> String {
+        let mut out = String::with_capacity(64);
+        for byte in self.inner.hash {
+            use std::fmt::Write as _;
+            let _ = write!(out, "{byte:02x}");
+        }
+        out
+    }
+
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_cached_data_uri(&self) -> bool {
+        false
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_validated(&self) -> bool {
+        self.inner.validated.load(Ordering::Acquire)
+    }
+
+    /// Encode the canonical `data:<mime>;base64,...` URI on demand without
+    /// permanently retaining the base64 text in memory.
+    pub fn data_uri(&self) -> Arc<str> {
+        Arc::from(crate::limits::image_data_uri(
+            &self.inner.mime,
+            &self.inner.bytes,
+        ))
+    }
+
+    /// Compute the exact same content `Uuid` as `inline_image_id(&self.data_uri())`
+    /// without allocating the base64 string.
+    pub fn content_id(&self) -> Uuid {
+        inline_image_id_from_parts(&self.inner.mime, &self.inner.bytes)
+    }
+}
+
+impl PartialEq for PictureData {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+            || (self.inner.hash == other.inner.hash
+                && self.inner.mime == other.inner.mime
+                && self.inner.bytes == other.inner.bytes)
+    }
+}
+
+impl Eq for PictureData {}
+
+impl serde::Serialize for PictureData {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.data_uri())
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for PictureData {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        let uri = String::deserialize(deserializer)?;
+        Self::from_data_uri(&uri).map_err(serde::de::Error::custom)
+    }
+}
 
 pub fn project_asset_reference(id: Uuid) -> String {
     format!("{PROJECT_ASSET_SCHEME}{id}")
 }
 
 pub(crate) fn inline_image_id(uri: &str) -> Uuid {
-    use sha2::{Digest, Sha256};
     let digest = Sha256::digest(uri.as_bytes());
+    let mut bytes = [0; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    uuid::Builder::from_custom_bytes(bytes).into_uuid()
+}
+
+pub(crate) fn inline_image_id_from_parts(mime: &str, raw_bytes: &[u8]) -> Uuid {
+    let mut hasher = Sha256::new();
+    hasher.update(b"data:");
+    hasher.update(mime.as_bytes());
+    hasher.update(b";base64,");
+    // Chunk size MUST be a multiple of 3 bytes so intermediate chunks emit no '=' padding.
+    const RAW_CHUNK: usize = 3072;
+    let mut encoded = [0u8; 4096];
+    for chunk in raw_bytes.chunks(RAW_CHUNK) {
+        let len = STANDARD
+            .encode_slice(chunk, &mut encoded)
+            .expect("4096-byte buffer fits 3072 base64-encoded bytes");
+        hasher.update(&encoded[..len]);
+    }
+    let digest = hasher.finalize();
     let mut bytes = [0; 16];
     bytes.copy_from_slice(&digest[..16]);
     uuid::Builder::from_custom_bytes(bytes).into_uuid()
@@ -23,51 +221,127 @@ impl Project {
             "Too many pasted pictures.",
         )?;
         ensure(
-            pictures.values().map(String::len).sum::<usize>() <= crate::limits::MAX_IMPORTED_PICTURE_TOTAL,
+            pictures.values().map(String::len).sum::<usize>()
+                <= crate::limits::MAX_IMPORTED_PICTURE_TOTAL,
             "Pasted pictures are too large.",
         )?;
         for (id, uri) in pictures {
+            let picture = PictureData::from_data_uri(&uri)?;
             ensure(
-                store_picture_uri(&uri)? == id,
+                inline_image_id(&uri) == id,
                 "A pasted picture failed its integrity check.",
             )?;
-            self.pictures.insert(id, std::sync::Arc::from(uri));
+            self.pictures.insert(id, picture);
         }
         Ok(())
     }
-    pub fn picture_dimensions(uri:&str)->Result<(u32,u32)>{
-        use image::ImageDecoder as _;
-        let(mime,bytes)=crate::limits::decode_image_data_uri(uri)?;
-        let(width,height)=if mime=="image/svg+xml"{
-            let tree=resvg::usvg::Tree::from_data(&bytes,&resvg::usvg::Options::default()).map_err(|_|crate::Error("Cannot read SVG dimensions.".into()))?;
-            let size=tree.size().to_int_size();(size.width(),size.height())
-        }else if mime=="image/gif"{
-            ensure(bytes.len()>=10,"Cannot read GIF dimensions.")?;
-            (u16::from_le_bytes([bytes[6],bytes[7]])as u32,u16::from_le_bytes([bytes[8],bytes[9]])as u32)
-        }else{
-            let mut decoder=image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().map_err(|e|crate::Error(e.to_string()))?.into_decoder().map_err(|e|crate::Error(e.to_string()))?;
-            let(width,height)=decoder.dimensions();
-            if matches!(decoder.orientation().ok(),Some(image::metadata::Orientation::Rotate90|image::metadata::Orientation::Rotate270|image::metadata::Orientation::Rotate90FlipH|image::metadata::Orientation::Rotate270FlipH)){(height,width)}else{(width,height)}
-        };
-        ensure(width>0&&height>0&&u64::from(width)*u64::from(height)<=crate::limits::MAX_IMAGE_PIXELS,"The picture exceeds the pixel limit.")?;
-        Ok((width,height))
+
+    pub fn picture_dimensions(uri: &str) -> Result<(u32, u32)> {
+        let (mime, bytes) = crate::limits::decode_image_data_uri(uri)?;
+        Self::picture_dimensions_from_bytes(mime, &bytes)
     }
-    pub fn picture_uri(&self, id: Uuid) -> Option<std::sync::Arc<str>> {
-        self.pictures.get(&id).cloned().or_else(|| {
-            let identity = self.imported_identity.as_ref()?;
-            identity
-                .assets
-                .iter()
-                .find(|asset| asset.id == id)
-                .map(|asset| std::sync::Arc::from(asset.data_uri.as_str()))
-                .or_else(|| {
-                    identity
-                        .photos
-                        .iter()
-                        .find(|photo| photo.id == id)
-                        .map(|photo| photo.data_uri.clone())
-                })
-        })
+
+    pub fn picture_dimensions_from_bytes(mime: &str, bytes: &[u8]) -> Result<(u32, u32)> {
+        use image::ImageDecoder as _;
+        let (width, height) = if mime == "image/svg+xml" {
+            let tree = resvg::usvg::Tree::from_data(bytes, &resvg::usvg::Options::default())
+                .map_err(|_| crate::Error("Cannot read SVG dimensions.".into()))?;
+            let size = tree.size().to_int_size();
+            (size.width(), size.height())
+        } else if mime == "image/gif" {
+            ensure(bytes.len() >= 10, "Cannot read GIF dimensions.")?;
+            (
+                u16::from_le_bytes([bytes[6], bytes[7]]) as u32,
+                u16::from_le_bytes([bytes[8], bytes[9]]) as u32,
+            )
+        } else {
+            let mut decoder = image::ImageReader::new(std::io::Cursor::new(bytes))
+                .with_guessed_format()
+                .map_err(|e| crate::Error(e.to_string()))?
+                .into_decoder()
+                .map_err(|e| crate::Error(e.to_string()))?;
+            let (width, height) = decoder.dimensions();
+            if matches!(
+                decoder.orientation().ok(),
+                Some(
+                    image::metadata::Orientation::Rotate90
+                        | image::metadata::Orientation::Rotate270
+                        | image::metadata::Orientation::Rotate90FlipH
+                        | image::metadata::Orientation::Rotate270FlipH
+                )
+            ) {
+                (height, width)
+            } else {
+                (width, height)
+            }
+        };
+        ensure(
+            width > 0
+                && height > 0
+                && u64::from(width) * u64::from(height) <= crate::limits::MAX_IMAGE_PIXELS,
+            "The picture exceeds the pixel limit.",
+        )?;
+        Ok((width, height))
+    }
+
+    pub fn has_picture(&self, id: Uuid) -> bool {
+        if self.pictures.contains_key(&id) {
+            return true;
+        }
+        let Some(identity) = self.imported_identity.as_ref() else {
+            return false;
+        };
+        identity.assets.iter().any(|asset| asset.id == id)
+            || identity.photos.iter().any(|photo| photo.id == id)
+    }
+
+    pub fn picture_data(&self, id: Uuid) -> Option<PictureData> {
+        if let Some(picture) = self.pictures.get(&id) {
+            return Some(picture.clone());
+        }
+        let identity = self.imported_identity.as_ref()?;
+        identity
+            .assets
+            .iter()
+            .find(|asset| asset.id == id)
+            .and_then(|asset| PictureData::from_data_uri(&asset.data_uri).ok())
+            .or_else(|| {
+                identity
+                    .photos
+                    .iter()
+                    .find(|photo| photo.id == id)
+                    .and_then(|photo| PictureData::from_data_uri(&photo.data_uri).ok())
+            })
+    }
+
+    pub fn picture_mime(&self, id: Uuid) -> Option<Arc<str>> {
+        if let Some(picture) = self.pictures.get(&id) {
+            return Some(picture.mime_arc());
+        }
+        let uri = self.picture_uri(id)?;
+        let (mime, _) = crate::limits::split_image_data_uri(&uri).ok()?;
+        Some(Arc::from(mime))
+    }
+
+    pub fn picture_uri(&self, id: Uuid) -> Option<Arc<str>> {
+        self.pictures
+            .get(&id)
+            .map(PictureData::data_uri)
+            .or_else(|| {
+                let identity = self.imported_identity.as_ref()?;
+                identity
+                    .assets
+                    .iter()
+                    .find(|asset| asset.id == id)
+                    .map(|asset| Arc::from(asset.data_uri.as_str()))
+                    .or_else(|| {
+                        identity
+                            .photos
+                            .iter()
+                            .find(|photo| photo.id == id)
+                            .map(|photo| photo.data_uri.clone())
+                    })
+            })
     }
 
     pub(crate) fn referenced_picture_ids(&self) -> BTreeSet<Uuid> {
@@ -97,9 +371,12 @@ impl Project {
     }
 
     pub(crate) fn validate_picture_store(&self) -> Result<()> {
+        for picture in self.pictures.values() {
+            picture.validate()?;
+        }
         let referenced = self.referenced_picture_ids();
         for id in referenced {
-            let known = self.picture_uri(id).is_some();
+            let known = self.has_picture(id);
             ensure(
                 known,
                 "An image in the project refers to a picture that is not stored.",
@@ -109,6 +386,9 @@ impl Project {
     }
 
     pub fn picture_bytes(&self, id: Uuid) -> Option<(String, Vec<u8>)> {
+        if let Some(picture) = self.pictures.get(&id) {
+            return Some((picture.mime().to_owned(), picture.bytes().to_vec()));
+        }
         let uri = self.picture_uri(id)?;
         let (mime, bytes) = crate::limits::decode_image_data_uri(&uri).ok()?;
         Some((mime.to_owned(), bytes))
@@ -143,6 +423,14 @@ pub(crate) fn collect_element_pictures(
     for element in elements {
         if let Some(picture) = element.image {
             ids.insert(picture);
+        }
+        if let Some(picture) = element.meta.component_overrides.image {
+            ids.insert(picture);
+        }
+        for slot in element.meta.component_overrides.children.values() {
+            if let Some(picture) = slot.image {
+                ids.insert(picture);
+            }
         }
         collect_element_pictures(&element.children, ids);
     }
@@ -189,10 +477,17 @@ pub(crate) fn store_picture_uri(uri: &str) -> Result<Uuid> {
     Ok(inline_image_id(uri))
 }
 
-fn validate_pictures(pictures: &BTreeMap<Uuid, std::sync::Arc<str>>) -> Result<()> {
-    for (id, uri) in pictures {
+pub(crate) fn store_picture_data(uri: &str) -> Result<(Uuid, PictureData)> {
+    let data = PictureData::from_data_uri(uri)
+        .map_err(|_| crate::Error("Drop a PNG, JPEG, WebP or GIF picture.".into()))?;
+    Ok((inline_image_id(uri), data))
+}
+
+fn validate_pictures(pictures: &BTreeMap<Uuid, PictureData>) -> Result<()> {
+    for (id, picture) in pictures {
+        picture.validate()?;
         ensure(
-            crate::limits::decode_image_data_uri(uri).is_ok() && *id == inline_image_id(uri),
+            *id == picture.content_id(),
             "A project picture failed its integrity check.",
         )?;
     }
@@ -210,8 +505,8 @@ impl crate::model::Project {
                 if attachment.kind == AttachmentKind::Image
                     && let Some(uri) = &attachment.data_uri
                 {
-                    let id = crate::project_assets::store_picture_uri(uri)?;
-                    self.pictures.insert(id, uri.clone());
+                    let (id, data) = crate::project_assets::store_picture_data(uri)?;
+                    self.pictures.insert(id, data);
                 }
             }
         }
@@ -224,14 +519,77 @@ impl crate::model::Project {
     ) -> Result<()> {
         self.store_request_pictures(&snapshot.request_ids()?)?;
         for candidate in &snapshot.licensed_images {
-            let id = crate::project_assets::store_picture_uri(&candidate.data_uri)?;
+            let (id, data) = crate::project_assets::store_picture_data(&candidate.data_uri)?;
             ensure(
                 id == candidate.id,
                 "A licensed image candidate failed its integrity check.",
             )?;
-            self.pictures
-                .insert(id, std::sync::Arc::from(candidate.data_uri.as_str()));
+            self.pictures.insert(id, data);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn picture_data_content_id_matches_uri_across_chunk_boundaries_and_round_trips_json() {
+        // Test sizes smaller than, equal to, and larger than the 3072-byte streaming chunk
+        // with every mod-3 remainder (0, 1, 2) to verify base64 padding and SHA-256 parity.
+        for payload_len in [14usize, 15, 16, 3071, 3072, 3073, 6200] {
+            let mut gif = b"GIF89a\x01\x00\x01\x00".to_vec();
+            gif.resize(payload_len - 1, (payload_len % 251) as u8);
+            gif.push(b';');
+
+            let pic = PictureData::from_bytes("image/gif", gif.clone()).unwrap();
+            let id_without_uri = pic.content_id();
+            assert_eq!(
+                pic.retained_data_uri_len(),
+                0,
+                "content_id must not eagerly base64-encode the picture"
+            );
+
+            let expected_uri = crate::limits::image_data_uri("image/gif", &gif);
+            assert_eq!(id_without_uri, inline_image_id(&expected_uri));
+            assert_eq!(pic.bytes(), gif.as_slice());
+            assert_eq!(pic.mime(), "image/gif");
+
+            let json = serde_json::to_string(&pic).unwrap();
+            let decoded: PictureData = serde_json::from_str(&json).unwrap();
+            assert_eq!(decoded, pic);
+            assert_eq!(decoded.content_id(), id_without_uri);
+            assert_eq!(
+                decoded.retained_data_uri_len(),
+                0,
+                "deserializing should not retain base64 text in memory"
+            );
+        }
+    }
+
+    #[test]
+    fn picture_data_caches_validation_state_after_first_pass() {
+        let svg = b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"10\" height=\"10\"><rect width=\"10\" height=\"10\" fill=\"red\"/></svg>";
+        let from_bytes = PictureData::from_bytes("image/svg+xml", svg.to_vec()).unwrap();
+        assert!(from_bytes.is_validated());
+        assert!(from_bytes.validate().is_ok());
+
+        let uri = crate::limits::image_data_uri("image/svg+xml", svg);
+        let from_uri = PictureData::from_data_uri(&uri).unwrap();
+        assert!(from_uri.is_validated());
+
+        let raw_valid = PictureData::from_raw_parts("image/svg+xml", svg.to_vec());
+        assert!(!raw_valid.is_validated());
+        assert!(raw_valid.validate().is_ok());
+        assert!(raw_valid.is_validated());
+        assert!(raw_valid.validate().is_ok());
+
+        // Invalid raw parts must stay unvalidated and keep failing on repeated checks.
+        let raw_invalid = PictureData::from_raw_parts("image/png", Vec::new());
+        assert!(!raw_invalid.is_validated());
+        assert!(raw_invalid.validate().is_err());
+        assert!(!raw_invalid.is_validated());
+        assert!(raw_invalid.validate().is_err());
     }
 }

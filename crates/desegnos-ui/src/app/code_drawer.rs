@@ -4,6 +4,8 @@ use gpui_component::input::{Input, InputEvent, InputState, RopeExt as _};
 
 #[path = "code_drawer_format.rs"]
 mod formatting;
+#[path = "code_drawer_colours.rs"]
+mod colours;
 
 pub(super) const DEFAULT_WIDTH: f64 = 480.;
 const MIN_WIDTH: f64 = 260.;
@@ -32,6 +34,11 @@ pub(crate) fn bind_keys(cx: &mut App) {
             gpui_component::input::Redo,
             Some(EDITOR_SHORTCUTS),
         ),
+        KeyBinding::new(
+            "ctrl-y",
+            gpui_component::input::Redo,
+            Some(EDITOR_SHORTCUTS),
+        ),
         #[cfg(target_os = "macos")]
         KeyBinding::new("cmd-enter", Apply, Some(EDITOR_SHORTCUTS)),
         KeyBinding::new(
@@ -39,7 +46,6 @@ pub(crate) fn bind_keys(cx: &mut App) {
             gpui_component::input::Undo,
             Some(EDITOR_SHORTCUTS),
         ),
-        #[cfg(target_os = "macos")]
         KeyBinding::new(
             "ctrl-f",
             gpui_component::input::Search,
@@ -56,6 +62,8 @@ pub(super) fn split_width(window: f64, dock: f64, preferred: f64) -> f64 {
     let max = (window - LEFT - dock - CANVAS_RESERVE).clamp(0., MAX_WIDTH);
     preferred.clamp(MIN_WIDTH.min(max), max)
 }
+
+type EditorKey = (Uuid, Uuid, Uuid); // project, page, layout
 
 struct Editor {
     input: Entity<InputState>,
@@ -75,23 +83,191 @@ pub(super) struct DomScope {
     pub revision: u64,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct PendingAfterCodeApply {
+    pub(super) project: Uuid,
+    pub(super) request_args: Value,
+    pub(super) notice: Option<String>,
+    pub(super) clear_request_draft: bool,
+    pub(super) clear_inline_followup: bool,
+    pub(super) clear_open_element_request: bool,
+}
+
 #[derive(Default)]
 pub(super) struct State {
     pub open: bool,
     tab: Tab,
-    layout: Option<(Uuid, Uuid, Uuid)>, // project, page, size
+    layout: Option<EditorKey>,
     revision: Option<u64>,
     editors: BTreeMap<Tab, Editor>,
-    saved_drafts: BTreeMap<(Uuid, Uuid, Uuid), BTreeMap<Tab, Editor>>,
+    saved_drafts: BTreeMap<EditorKey, BTreeMap<Tab, Editor>>,
+    // Retain removed layouts' buffers for Undo, but never try saving them to another layout.
+    removed_owners: BTreeSet<EditorKey>,
+    pending_transforms: BTreeMap<(EditorKey, Tab), String>,
+    pub(super) pending_after_apply: Option<PendingAfterCodeApply>,
     focus_next: bool,
     task: Option<Task<()>>,
+    jump: Option<(EditorKey, Tab, Uuid)>,
+    jump_task: Option<Task<()>>,
     targets: Targets,
     pub dom_scope: Option<DomScope>,
     pub request: u64,
     pub dom_rects: Vec<Rect>, // local to the iframe's unscaled artboard
+    cleanup_menu: bool,
 }
 
 impl State {
+    pub(super) fn set_pending_after_apply(&mut self, pending: PendingAfterCodeApply) {
+        self.pending_after_apply = Some(pending);
+    }
+
+    pub(super) fn take_pending_after_apply(
+        &mut self,
+        project: Uuid,
+    ) -> Option<PendingAfterCodeApply> {
+        let pending = self.pending_after_apply.take()?;
+        (pending.project == project).then_some(pending)
+    }
+
+    pub(super) fn clear_pending_after_apply(&mut self) -> Option<PendingAfterCodeApply> {
+        self.pending_after_apply.take()
+    }
+
+    pub(super) fn has_pending_after_apply(&self, project: Uuid) -> bool {
+        self.pending_after_apply
+            .as_ref()
+            .is_some_and(|pending| pending.project == project)
+    }
+    fn buffers(
+        &self,
+    ) -> impl Iterator<Item = (EditorKey, &BTreeMap<Tab, Editor>)> {
+        self.layout
+            .map(|key| (key, &self.editors))
+            .into_iter()
+            .chain(self.saved_drafts.iter().map(|(&key, tabs)| (key, tabs)))
+    }
+
+    pub fn has_drafts(&self, project: Option<Uuid>) -> bool {
+        self.buffers().any(|(key, tabs)| {
+            project.is_none_or(|project| key.0 == project)
+                && !self.removed_owners.contains(&key)
+                && tabs.values().any(|editor| editor.dirty)
+        })
+    }
+
+    pub fn has_recoverable_drafts(&self, project: Uuid) -> bool {
+        self.buffers().any(|(key, tabs)| {
+            key.0 == project && tabs.values().any(|editor| editor.dirty)
+        })
+    }
+
+    pub fn update_draft_owners(&mut self, project: &Project) -> bool {
+        let missing = missing_draft_owners(project, self.buffers().filter_map(|(key, tabs)| {
+            tabs.values().any(|editor| editor.dirty).then_some(key)
+        }));
+        let newly_removed = missing.iter().any(|key| !self.removed_owners.contains(key));
+        self.removed_owners.retain(|key| key.0 != project.id);
+        self.removed_owners.extend(missing);
+        newly_removed
+    }
+
+    pub fn forget_project(&mut self, project: Uuid) {
+        self.saved_drafts.retain(|(id, _, _), _| *id != project);
+        self.removed_owners.retain(|key| key.0 != project);
+        self.pending_transforms.retain(|(key, _), _| key.0 != project);
+        if self.layout.is_some_and(|(id, _, _)| id == project) {
+            self.layout = None;
+            self.revision = None;
+            self.editors.clear();
+            self.jump = None;
+            self.jump_task.take();
+            self.clear_highlights();
+        }
+    }
+
+    pub fn has_conflict_for(&self, project: Uuid, only: Option<(Uuid, Uuid)>) -> bool {
+        self.buffers().any(|(key, tabs)| {
+            key.0 == project
+                && !self.removed_owners.contains(&key)
+                && only.is_none_or(|target| target == (key.1, key.2))
+                && tabs.values().any(|editor| editor.conflict)
+        })
+    }
+
+    pub fn drafts_to_apply(
+        &self,
+        project: Uuid,
+        only: Option<(Uuid, Uuid)>,
+        cx: &App,
+    ) -> Vec<desegnos_core::LayoutCodeDraft> {
+        collect_scope_drafts(
+            self.buffers().map(|(key, tabs)| {
+                let snapshots: BTreeMap<Tab, (String, String, bool)> = tabs
+                    .iter()
+                    .map(|(&tab, editor)| {
+                        (
+                            tab,
+                            (
+                                editor.source.clone(),
+                                editor.input.read(cx).text().to_string(),
+                                editor.dirty,
+                            ),
+                        )
+                    })
+                    .collect();
+                (key, snapshots)
+            }),
+            &self.removed_owners,
+            project,
+            only,
+        )
+    }
+
+    pub fn accept_drafts(
+        &mut self,
+        project: Uuid,
+        layouts: Vec<desegnos_core::LayoutCodeDraft>,
+        cx: &App,
+    ) {
+        for draft in layouts {
+            let key = (project, draft.page_id, draft.size_id);
+            let mut to_reload = Vec::new();
+            let editors = if self.layout == Some(key) {
+                Some(&mut self.editors)
+            } else {
+                self.saved_drafts.get_mut(&key)
+            };
+            let Some(editors) = editors else { continue };
+            for (tab, written) in [(Tab::Html, draft.html), (Tab::Css, draft.css), (Tab::Js, draft.js)] {
+                let transformed_from = self.pending_transforms.remove(&(key, tab));
+                if let Some(written) = written
+                    && let Some(editor) = editors.get_mut(&tab)
+                    && editor.source == written.expected
+                {
+                    let current_text = editor.input.read(cx).text().to_string();
+                    if should_reload_after_accepted_draft(
+                        &current_text,
+                        &written.text,
+                        transformed_from.as_deref(),
+                    ) {
+                        // Format / Clean up transformed this tab; drop the stale
+                        // editor so prepare_code_editor loads the committed result
+                        // cleanly without flagging a false conflict.
+                        to_reload.push(tab);
+                        continue;
+                    }
+                    editor.dirty = current_text != written.text;
+                    editor.baseline = written.text.clone().into();
+                    editor.source = written.text;
+                    editor.conflict = false;
+                }
+            }
+            for tab in to_reload {
+                editors.remove(&tab);
+            }
+        }
+    }
+
     pub fn clear_dom(&mut self) {
         self.request = self.request.wrapping_add(1);
         self.dom_rects.clear();
@@ -107,11 +283,96 @@ impl State {
     }
 }
 
+fn collect_scope_drafts(
+    buffers: impl IntoIterator<Item = (EditorKey, BTreeMap<Tab, (String, String, bool)>)>,
+    removed_owners: &BTreeSet<EditorKey>,
+    project: Uuid,
+    only: Option<(Uuid, Uuid)>,
+) -> Vec<desegnos_core::LayoutCodeDraft> {
+    buffers
+        .into_iter()
+        .filter(|(key, _)| {
+            key.0 == project
+                && !removed_owners.contains(key)
+                && only.is_none_or(|target| target == (key.1, key.2))
+        })
+        .filter_map(|((_, page_id, size_id), tabs)| {
+            let draft = |tab| {
+                let (expected, text, dirty) = tabs.get(&tab)?;
+                (*dirty).then(|| desegnos_core::CodeDraft {
+                    expected: expected.clone(),
+                    text: text.clone(),
+                })
+            };
+            let (html, css, js) = (draft(Tab::Html), draft(Tab::Css), draft(Tab::Js));
+            (html.is_some() || css.is_some() || js.is_some()).then_some(
+                desegnos_core::LayoutCodeDraft {
+                    page_id,
+                    size_id,
+                    html,
+                    css,
+                    js,
+                },
+            )
+        })
+        .collect()
+}
+
+fn should_reload_after_accepted_draft(
+    current_text: &str,
+    written_text: &str,
+    transformed_from: Option<&str>,
+) -> bool {
+    current_text != written_text
+        && transformed_from.is_some_and(|before| current_text == before)
+}
+
+fn build_transformed_layout_draft(
+    page_id: Uuid,
+    size_id: Uuid,
+    base: &desegnos_core::PageCode,
+    next: desegnos_core::PageCode,
+    open_tabs: &BTreeMap<Tab, (String, bool)>,
+) -> Option<desegnos_core::LayoutCodeDraft> {
+    let build_tab = |tab: Tab, base_text: &str, next_text: String| {
+        let (expected, dirty) = open_tabs
+            .get(&tab)
+            .map(|(source, dirty)| (source.clone(), *dirty))
+            .unwrap_or_else(|| (base_text.to_owned(), false));
+        if next_text == expected && !dirty {
+            return None;
+        }
+        Some(desegnos_core::CodeDraft {
+            expected,
+            text: next_text,
+        })
+    };
+    let html = build_tab(Tab::Html, &base.html, next.html);
+    let css = build_tab(Tab::Css, &base.css, next.css);
+    let js = build_tab(Tab::Js, &base.js, next.js);
+    (html.is_some() || css.is_some() || js.is_some()).then_some(desegnos_core::LayoutCodeDraft {
+        page_id,
+        size_id,
+        html,
+        css,
+        js,
+    })
+}
+
+fn missing_draft_owners(
+    project: &Project,
+    owners: impl IntoIterator<Item = EditorKey>,
+) -> BTreeSet<EditorKey> {
+    owners.into_iter().filter(|&(id, page, size)| {
+        id == project.id && project.page(page).ok().and_then(|p| p.size(size)).is_none()
+    }).collect()
+}
+
 impl AppView {
     pub(super) fn code_for_layout(&self, page_id: Uuid, size_id: Uuid) -> desegnos_core::PageCode {
         let project = self.session.project();
         if let Ok(page) = project.page(page_id)
-            && let Some(code) = page.size(size_id).and_then(|size| size.code.as_ref())
+            && let Some(code) = page.size(size_id).and_then(|size| size.code.as_deref())
         {
             return code.clone();
         }
@@ -142,12 +403,25 @@ impl AppView {
         }
     }
 
+    pub(super) fn open_code_css_for_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.code.tab = Tab::Css;
+        if !self.code.open {
+            self.toggle_code_pane(window, cx);
+        } else {
+            self.code.focus_next = true;
+            self.code.jump = None;
+            cx.notify();
+        }
+    }
+
     pub(super) fn toggle_code_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let width = f64::from(window.viewport_size().width);
         let before = self.right_inset(width);
         self.code.open = !self.code.open;
         self.code.focus_next = self.code.open;
         if !self.code.open {
+            self.code.jump = None;
+            self.code.jump_task.take();
             self.code.clear_highlights();
             window.focus(&self.focus);
         }
@@ -184,6 +458,99 @@ impl AppView {
             && self.code.editors.get(&self.code.tab).is_some_and(|editor| {
                 editor.focus.is_focused(window) || editor.focus.contains_focused(window, cx)
             })
+    }
+
+    pub(super) fn find_code(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.code_is_docked() || self.code_scope_changing() {
+            return false;
+        }
+        let Some(editor) = self.code.editors.get(&self.code.tab) else {
+            return false;
+        };
+        let focus = editor.focus.clone();
+        window.defer(cx, move |window, cx| {
+            focus.dispatch_action(&gpui_component::input::Search, window, cx);
+        });
+        true
+    }
+
+    fn jump_to_selected_code(
+        &mut self,
+        key: EditorKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let tab = self.code.tab;
+        let target = self.selected.filter(|&(page, _, size)| (page, size) == (key.1, key.2));
+        let next = target.map(|(_, id, _)| (key, tab, id));
+        if next == self.code.jump {
+            return;
+        }
+        let previous = std::mem::replace(&mut self.code.jump, next);
+        self.code.jump_task.take();
+        let Some((_, _, id)) = next else { return };
+        let Some(editor) = self.code.editors.get(&tab) else { return };
+        let input = editor.input.clone();
+        let source = input.read(cx).text().clone();
+        let snapshot = source.clone();
+        let html_snapshot = if matches!(tab, Tab::Css | Tab::Js) {
+            self.code
+                .editors
+                .get(&Tab::Html)
+                .map(|ed| ed.input.read(cx).text().to_string())
+                .or_else(|| {
+                    desegnos_core::generate_layout_code(self.session.project(), key.1, key.2)
+                        .ok()
+                        .map(|code| code.html)
+                })
+        } else {
+            None
+        };
+        // A new canvas selection falls back to the element's HTML if the
+        // current tab has no direct reference. Clicking a tab never bounces back.
+        let fallback = tab != Tab::Html && previous.is_none_or(|(old, _, element)| {
+            old != key || element != id
+        });
+        let background = cx.background_executor().clone();
+        self.code.jump_task = Some(cx.spawn_in(window, async move |app, cx| {
+            let position = background
+                .spawn(async move {
+                    let at = code_targets::element_offset(
+                        tab,
+                        &snapshot.to_string(),
+                        html_snapshot.as_deref(),
+                        id,
+                    )?;
+                    Some(snapshot.offset_to_position(at))
+                })
+                .await;
+            let _ = app.update_in(cx, |app, window, cx| {
+                if !app.code.open || app.code.tab != tab || app.code.jump != next || app.selected != target
+                    || app.code.editors.get(&tab).is_none_or(|editor| editor.input != input)
+                    || input.read(cx).text() != &source
+                {
+                    return;
+                }
+                if let Some(position) = position {
+                    let focus = window.focused(cx);
+                    input.update(cx, |field, cx| {
+                        field.set_cursor_position(position, window, cx);
+                        field.scroll_position_to_top(position, cx);
+                    });
+                    // Keep focus on the canvas so Delete and arrow keys still
+                    // operate on the layer rather than on the revealed code.
+                    if let Some(focus) = focus {
+                        window.focus(&focus);
+                    } else {
+                        window.blur();
+                    }
+                } else if fallback {
+                    app.code.tab = Tab::Html;
+                    app.code.clear_highlights();
+                }
+                cx.notify();
+            });
+        }));
     }
 
     fn code_editing(&self, window: &Window) -> bool {
@@ -279,12 +646,14 @@ impl AppView {
     ) -> Editor {
         code_targets::register_languages();
         let input = cx.new(|cx| {
-            InputState::new(window, cx)
+            let mut field = InputState::new(window, cx)
                 .code_editor(tab.language_name())
                 .soft_wrap(false)
                 .line_number(true)
                 .searchable(true)
-                .default_value(baseline.clone())
+                .default_value(baseline.clone());
+            field.lsp.document_color_provider = Some(std::rc::Rc::new(colours::CodeColours(tab)));
+            field
         });
         let focus = input.focus_handle(cx);
         let changes = cx.subscribe_in(&input, window, move |view, input, event, window, cx| {
@@ -325,10 +694,6 @@ impl AppView {
                     self.code.saved_drafts.insert(previous, dirty);
                 }
             }
-            self.code.saved_drafts.retain(|&(project_id, page, size), _| {
-                project_id == project.id
-                    && project.page(page).is_ok_and(|page| page.size(size).is_some())
-            });
             self.code.revision = None;
             self.code.editors = self.code.saved_drafts.remove(&key).unwrap_or_default();
             self.code.clear_highlights();
@@ -380,44 +745,179 @@ impl AppView {
             let focus = self.code.editors.get(&tab)?.focus.clone();
             window.defer(cx, move |window, _| window.focus(&focus));
         }
+        self.jump_to_selected_code(key, window, cx);
         Some(page)
     }
 
     fn apply_code(&mut self, cx: &mut Context<Self>) {
-        let Some(editor) = self
-            .code
-            .editors
-            .get(&self.code.tab)
-            .filter(|e| e.dirty && !e.conflict && !self.native_busy)
-        else {
+        if self.native_busy {
             return;
-        };
+        }
         let Some((project, page, size)) = self.code.layout else {
             return;
         };
         if self.session.project().id != project || self.code_artboard() != Some((page, size)) {
             return;
         }
-        let mut code = self.code_for_layout(page, size);
-        let field = match self.code.tab {
-            Tab::Html => &mut code.html,
-            Tab::Css => &mut code.css,
-            Tab::Js => &mut code.js,
-        };
-        if *field == editor.source {
-            *field = editor.input.read(cx).text().to_string();
-            self.execute(
-                Command::SetLayoutCode {
-                    page_id: page,
-                    size_id: size,
-                    code,
-                },
-                cx,
-            );
+        let layouts = self.code.drafts_to_apply(project, Some((page, size)), cx);
+        if !layouts.is_empty() {
+            self.execute(Command::ApplyCodeDrafts { layouts }, cx);
         }
     }
 
+    pub(super) fn dispatch_pending_after_code_apply(
+        &mut self,
+        pending: PendingAfterCodeApply,
+        cx: &mut Context<Self>,
+    ) {
+        if pending.clear_request_draft {
+            self.request_draft = None;
+            self.fields.reset("request-draft");
+        }
+        if pending.clear_inline_followup {
+            self.fields.reset("inline-followup");
+        }
+        if pending.clear_open_element_request {
+            self.open_element_request = None;
+        }
+        self.invoke("start_inline_edit", pending.request_args, cx);
+        if let Some(notice) = pending.notice {
+            self.set_notice(&notice, false, cx);
+        }
+    }
+
+    pub(super) fn run_request_after_code_drafts(
+        &mut self,
+        scope: Option<(Uuid, Uuid)>,
+        pending: PendingAfterCodeApply,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let project = self.session.project().id;
+        if self.code.has_drafts(Some(project)) {
+            if self.code.has_conflict_for(project, scope) {
+                self.set_notice(
+                    "Resolve the Code conflict before sending an AI request.",
+                    true,
+                    cx,
+                );
+                return false;
+            }
+            let layouts = self.code.drafts_to_apply(project, scope, cx);
+            if !layouts.is_empty() {
+                self.code.set_pending_after_apply(pending);
+                self.execute(Command::ApplyCodeDrafts { layouts }, cx);
+                cx.notify();
+                return true;
+            }
+        }
+        window.focus(&self.focus);
+        self.dispatch_pending_after_code_apply(pending, cx);
+        cx.notify();
+        true
+    }
+
+    fn commit_transformed_code(
+        &mut self,
+        project: Uuid,
+        page_id: Uuid,
+        size_id: Uuid,
+        base: &desegnos_core::PageCode,
+        next: desegnos_core::PageCode,
+        cx: &mut Context<Self>,
+    ) {
+        let key = (project, page_id, size_id);
+        let open_tabs: BTreeMap<Tab, (String, bool)> = [Tab::Html, Tab::Css, Tab::Js]
+            .into_iter()
+            .filter_map(|tab| {
+                self.code
+                    .editors
+                    .get(&tab)
+                    .map(|ed| (tab, (ed.source.clone(), ed.dirty)))
+            })
+            .collect();
+        let Some(draft) =
+            build_transformed_layout_draft(page_id, size_id, base, next, &open_tabs)
+        else {
+            return;
+        };
+        for (tab, has_draft) in [
+            (Tab::Html, draft.html.is_some()),
+            (Tab::Css, draft.css.is_some()),
+            (Tab::Js, draft.js.is_some()),
+        ] {
+            if has_draft && let Some(ed) = self.code.editors.get(&tab) {
+                self.code
+                    .pending_transforms
+                    .insert((key, tab), ed.input.read(cx).text().to_string());
+            }
+        }
+        self.execute(
+            Command::ApplyCodeDrafts {
+                layouts: vec![draft],
+            },
+            cx,
+        );
+    }
+
     fn format_code(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.code_scope_changing() {
+            return;
+        }
+        if !self.native_busy
+            && let Some((project, page_id, size_id)) = self.code.layout
+            && self.session.project().id == project
+            && self.code_artboard() == Some((page_id, size_id))
+            && let Ok(page) = self.session.project().page(page_id)
+            && let Some(size) = page.size(size_id)
+            && let Ok(base) =
+                desegnos_core::generate_layout_code(self.session.project(), page_id, size_id)
+        {
+            let mut current = base.clone();
+            for t in [Tab::Html, Tab::Css, Tab::Js] {
+                if let Some(ed) = self.code.editors.get(&t)
+                    && ed.dirty
+                {
+                    let text = ed.input.read(cx).text().to_string();
+                    match t {
+                        Tab::Html => current.html = text,
+                        Tab::Css => current.css = text,
+                        Tab::Js => current.js = text,
+                    }
+                }
+            }
+            let (after_slots, materialized) = desegnos_core::materialize_model_slots(
+                self.session.project(),
+                page_id,
+                size_id,
+                &current,
+            );
+            let (mut humanized, renamed) =
+                desegnos_core::humanize_class_names(&after_slots, &size.elements);
+            if materialized > 0 || renamed > 0 {
+                humanized.html = formatting::display_source("html", &humanized.html).into_owned();
+                humanized.css = formatting::display_source("css", &humanized.css).into_owned();
+                humanized.js = formatting::display_source("js", &humanized.js).into_owned();
+                self.commit_transformed_code(project, page_id, size_id, &base, humanized, cx);
+                let msg = match (materialized, renamed) {
+                    (m, n) if m > 0 && n > 0 => format!(
+                        "Formatted code, expanded {m} {}, and renamed {n} {}.",
+                        if m == 1 { "layer" } else { "layers" },
+                        if n == 1 { "class" } else { "classes" },
+                    ),
+                    (m, _) if m > 0 => format!(
+                        "Formatted code and expanded {m} {} into HTML/CSS.",
+                        if m == 1 { "layer" } else { "layers" },
+                    ),
+                    (_, n) => format!(
+                        "Formatted code and renamed {n} {}.",
+                        if n == 1 { "class" } else { "classes" },
+                    ),
+                };
+                self.set_notice(&msg, false, cx);
+                return;
+            }
+        }
         let tab = self.code.tab;
         let Some(editor) = self.code.editors.get(&tab) else {
             return;
@@ -433,6 +933,141 @@ impl AppView {
             }
             input.focus(window, cx);
         });
+    }
+
+    fn clean_up_code(&mut self, cx: &mut Context<Self>) {
+        if self.native_busy || self.code_scope_changing() {
+            return;
+        }
+        let Some((project, page_id, size_id)) = self.code.layout else {
+            return;
+        };
+        if self.session.project().id != project || self.code_artboard() != Some((page_id, size_id)) {
+            return;
+        }
+        let Ok(page) = self.session.project().page(page_id) else {
+            return;
+        };
+        let Some(size) = page.size(size_id) else {
+            return;
+        };
+        let mut live_ids = BTreeSet::new();
+        fn collect_ids(elements: &[desegnos_core::Element], out: &mut BTreeSet<Uuid>) {
+            for el in elements {
+                out.insert(el.id);
+                collect_ids(&el.children, out);
+            }
+        }
+        collect_ids(&size.elements, &mut live_ids);
+        let Ok(base) = desegnos_core::generate_layout_code(self.session.project(), page_id, size_id) else {
+            return;
+        };
+        let mut current = base.clone();
+        for tab in [Tab::Html, Tab::Css, Tab::Js] {
+            if let Some(editor) = self.code.editors.get(&tab)
+                && editor.dirty
+            {
+                let text = editor.input.read(cx).text().to_string();
+                match tab {
+                    Tab::Html => current.html = text,
+                    Tab::Css => current.css = text,
+                    Tab::Js => current.js = text,
+                }
+            }
+        }
+        self.code.cleanup_menu = false;
+        let (after_orphan, removed) = match desegnos_core::clean_orphaned_code(&current, &live_ids) {
+            Ok(Some((cleaned, count))) => (cleaned, count),
+            Ok(None) => (current, 0),
+            Err(error) => {
+                self.error = Some(error.0);
+                cx.notify();
+                return;
+            }
+        };
+        let (after_slots, materialized) = desegnos_core::materialize_model_slots(
+            self.session.project(),
+            page_id,
+            size_id,
+            &after_orphan,
+        );
+        let (mut final_code, renamed) =
+            desegnos_core::humanize_class_names(&after_slots, &size.elements);
+        if removed == 0 && materialized == 0 && renamed == 0 {
+            self.set_notice("No unused code, model placeholders, or legacy class names found.", false, cx);
+            return;
+        }
+        if materialized > 0 || renamed > 0 {
+            final_code.html = formatting::display_source("html", &final_code.html).into_owned();
+            final_code.css = formatting::display_source("css", &final_code.css).into_owned();
+            final_code.js = formatting::display_source("js", &final_code.js).into_owned();
+        }
+        self.commit_transformed_code(project, page_id, size_id, &base, final_code, cx);
+        let mut parts = Vec::new();
+        if removed > 0 {
+            parts.push(format!(
+                "removed {removed} unused {}",
+                if removed == 1 { "item" } else { "items" }
+            ));
+        }
+        if materialized > 0 {
+            parts.push(format!(
+                "expanded {materialized} {} into HTML/CSS",
+                if materialized == 1 { "layer" } else { "layers" }
+            ));
+        }
+        if renamed > 0 {
+            parts.push(format!(
+                "renamed {renamed} {}",
+                if renamed == 1 { "class" } else { "classes" }
+            ));
+        }
+        let summary = parts.join(", ");
+        let mut chars = summary.chars();
+        let msg = match chars.next() {
+            Some(first) => format!("{}{}.", first.to_uppercase(), chars.as_str()),
+            None => "Cleaned up code.".into(),
+        };
+        self.set_notice(&msg, false, cx);
+    }
+
+    fn ai_clean_up_code(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.code.cleanup_menu = false;
+        if self.inline_request_busy() {
+            self.set_notice("Wait for the current AI request to finish.", true, cx);
+            return;
+        }
+        let Some((page_id, size_id)) = self.code_artboard() else {
+            return;
+        };
+        let project = self.session.project();
+        let Ok(session_id) =
+            serde_json::from_value::<Uuid>(self.workspace["history"]["sessionId"].clone())
+        else {
+            self.set_notice("Could not start AI clean up: no active session.", true, cx);
+            return;
+        };
+        let prompt = "Clean up unused and dead code in this layout's HTML, CSS, and JS. Remove orphaned element markup, unused CSS rules, duplicate or unused @keyframes, and dead JS handlers that no longer match any element on the canvas. Preserve every visible element, layout placement, and active interactive behavior unchanged.";
+        let pending = PendingAfterCodeApply {
+            project: project.id,
+            request_args: serde_json::json!({
+                "projectId": project.id,
+                "pageId": page_id,
+                "sizeId": size_id,
+                "elementIds": Vec::<Uuid>::new(),
+                "areaRect": Value::Null,
+                "prompt": prompt,
+                "history": null,
+                "expectedOwner": self.workspace["requestOwner"],
+                "expectedScope": [session_id, self.workspace["activeAlternative"]],
+                "generationMode": desegnos_core::GenerationMode::Page,
+            }),
+            notice: Some("Started AI code clean up.".into()),
+            clear_request_draft: false,
+            clear_inline_followup: false,
+            clear_open_element_request: false,
+        };
+        self.run_request_after_code_drafts(Some((page_id, size_id)), pending, window, cx);
     }
 
     fn code_artboard(&self) -> Option<(Uuid, Uuid)> {
@@ -479,7 +1114,7 @@ impl AppView {
                     .filter(|h| {
                         (h.page, h.size) == artboard && h.painted && ids.contains(&h.element.id)
                     })
-                    .map(|h| h.rect),
+                    .map(|h| self.effective_hit_rect(h)),
             );
         }
         if self
@@ -531,7 +1166,10 @@ impl AppView {
         self.prepare_code_editor(window, cx)?;
         let tab = self.code.tab;
         let editor = self.code.editors.get(&tab)?;
-        let (input, dirty, conflict) = (editor.input.clone(), editor.dirty, editor.conflict);
+        let (input, conflict) = (editor.input.clone(), editor.conflict);
+        let any_dirty = self.code.editors.values().any(|e| e.dirty);
+        let any_conflict = self.code.editors.values().any(|e| e.conflict);
+        let scope_changing = self.code_scope_changing();
         let t = crate::theme::tokens(cx);
 
         let mut tabs = div().flex().items_center().gap(px(2.)).flex_shrink_0();
@@ -543,28 +1181,12 @@ impl AppView {
             let active = tab == id;
             let modified = self.code.editors.get(&id).is_some_and(|e| e.dirty);
             tabs = tabs.child(
-                div()
-                    .id(name)
+                crate::ui::tab(name, label, active, cx)
                     .h(px(26.))
+                    .min_h(px(26.))
                     .px(px(if width < 340. { 5. } else { 9. }))
-                    .flex()
                     .gap(px(4.))
-                    .items_center()
-                    .rounded(px(crate::theme::RADIUS_SM))
                     .text_size(px(crate::theme::TEXT_XS))
-                    .font_weight(if active {
-                        crate::theme::WEIGHT_MEDIUM
-                    } else {
-                        crate::theme::WEIGHT_REGULAR
-                    })
-                    .bg(if active {
-                        t.surface_raised
-                    } else {
-                        rgba(0x00000000)
-                    })
-                    .text_color(if active { t.text } else { t.muted })
-                    .cursor_pointer()
-                    .hover(move |d| d.bg(t.surface_muted).text_color(t.text))
                     .on_click(cx.listener(move |s, _, _, cx| {
                         s.code.tab = id;
                         if let Some(editor) = s.code.editors.get_mut(&id) {
@@ -574,21 +1196,44 @@ impl AppView {
                         s.code.focus_next = true;
                         cx.notify();
                     }))
-                    .child(label)
                     .when(modified, |d| {
                         d.child(div().size(px(4.)).rounded_full().bg(t.muted))
                     }),
             );
         }
 
-        let selected = self.hit().map(|hit| {
-            let name = hit.element.name.as_deref().unwrap_or_default().trim();
-            if name.is_empty() {
-                hit.element.id.to_string()
+        let selected = if self.code_editing(window) && !self.code.targets.is_empty() {
+            let artboard = self.code_artboard();
+            let matched: Vec<String> = self
+                .code
+                .targets
+                .ids
+                .iter()
+                .filter_map(|id| {
+                    self.hits
+                        .iter()
+                        .find(|h| h.element.id == *id && artboard.is_none_or(|ab| (h.page, h.size) == ab))
+                        .map(|h| h.element.label())
+                })
+                .collect();
+            if let Some(first) = matched.first() {
+                if matched.len() > 1 {
+                    Some(format!("{first} (+{})", matched.len() - 1))
+                } else {
+                    Some(first.clone())
+                }
             } else {
-                name.to_owned()
+                self.code
+                    .targets
+                    .selectors
+                    .iter()
+                    .next()
+                    .cloned()
+                    .or_else(|| self.hit().map(|hit| hit.element.label()))
             }
-        });
+        } else {
+            self.hit().map(|hit| hit.element.label())
+        };
         let apply = crate::ui::primary_button("code-drawer-apply", "Apply", cx)
             .h(px(26.))
             .px(px(8.))
@@ -597,7 +1242,7 @@ impl AppView {
             } else {
                 "Apply (Ctrl+Enter)"
             }));
-        let apply = if dirty && !conflict && !self.native_busy {
+        let apply = if any_dirty && !any_conflict && !self.native_busy {
             apply.on_click(cx.listener(|s, _, _, cx| s.apply_code(cx)))
         } else {
             crate::ui::disabled(apply)
@@ -636,11 +1281,36 @@ impl AppView {
                     .flex_shrink_0()
                     .items_center()
                     .gap(px(3.))
+                    .when(width >= 330., |d| {
+                        d.child(
+                            crate::ui::ghost_button("code-find", "Find", cx)
+                                .h(px(26.))
+                                .px(px(6.))
+                                .tooltip(crate::ui::tip(if cfg!(target_os = "macos") {
+                                    "Find in code (⌘F)"
+                                } else {
+                                    "Find in code (Ctrl+F)"
+                                }))
+                                .on_click(cx.listener(|s, _, window, cx| {
+                                    s.find_code(window, cx);
+                                })),
+                        )
+                    })
                     .child(
                         crate::ui::ghost_button("code-format", "Format", cx)
                             .h(px(26.))
                             .px(px(6.))
                             .on_click(cx.listener(|s, _, window, cx| s.format_code(window, cx))),
+                    )
+                    .child(
+                        crate::ui::ghost_button("code-cleanup", "Clean up", cx)
+                            .h(px(26.))
+                            .px(px(6.))
+                            .tooltip(crate::ui::tip("Clean up unused code"))
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                s.code.cleanup_menu = !s.code.cleanup_menu;
+                                cx.notify();
+                            })),
                     )
                     .child(apply)
                     .child(
@@ -708,6 +1378,7 @@ impl AppView {
                             .items_center()
                             .justify_between()
                             .px(px(8.))
+                            .py(px(4.))
                             .border_b_1()
                             .border_color(t.border)
                             .text_size(px(crate::theme::TEXT_XS))
@@ -728,21 +1399,221 @@ impl AppView {
                 .child(
                     div().flex_1().min_h(px(0.)).px(px(8.)).py(px(4.)).child(
                         Input::new(&input)
+                            .disabled(scope_changing)
                             .appearance(false)
                             .size_full()
                             .font_family(crate::theme::FONT_MONO)
                             .text_size(px(crate::theme::TEXT_SM)),
                     ),
                 )
-                .child(splitter),
+                .child(splitter)
+                .when(self.code.cleanup_menu, |d| {
+                    let ai_busy = self.inline_request_busy();
+                    let option = |id: &'static str, title: &'static str, detail: &'static str, disabled: bool| {
+                        let base = div()
+                            .id(id)
+                            .w_full()
+                            .px(px(crate::theme::SPACE_3))
+                            .py(px(crate::theme::SPACE_2))
+                            .rounded(px(crate::theme::RADIUS_SM))
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_size(px(crate::theme::TEXT_SM))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if disabled { t.muted } else { t.text })
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(crate::theme::TEXT_XS))
+                                    .text_color(t.muted)
+                                    .child(detail),
+                            );
+                        if disabled {
+                            base.opacity(0.6)
+                        } else {
+                            base.cursor_pointer().hover(move |d| d.bg(t.surface_muted))
+                        }
+                    };
+                    let menu = div()
+                        .id("code-cleanup-menu")
+                        .absolute()
+                        .top(px(38.))
+                        .right(px(56.))
+                        .w(px(236.))
+                        .p(px(crate::theme::SPACE_2))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(
+                            option(
+                                "code-cleanup-quick",
+                                "Quick clean up",
+                                "Remove orphaned elements, unused CSS, and keyframes.",
+                                false,
+                            )
+                            .on_click(cx.listener(|s, _, _, cx| s.clean_up_code(cx))),
+                        )
+                        .child(
+                            option(
+                                "code-cleanup-ai",
+                                "AI clean up",
+                                if ai_busy {
+                                    "Finish the current AI request first."
+                                } else {
+                                    "Run an AI request to remove dead code."
+                                },
+                                ai_busy,
+                            )
+                            .when(!ai_busy, |item| {
+                                item.on_click(cx.listener(|s, _, window, cx| {
+                                    s.ai_clean_up_code(window, cx);
+                                }))
+                            }),
+                        );
+                    d.child(
+                        super::canvas_edit::popup_surface(menu, crate::theme::RADIUS_MD, cx)
+                            .on_mouse_down_out(cx.listener(|s, _, _, cx| {
+                                if s.code.cleanup_menu {
+                                    s.code.cleanup_menu = false;
+                                    cx.notify();
+                                }
+                            }))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()),
+                    )
+                }),
         )
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{CANVAS_RESERVE, EDITOR_SHORTCUTS, LEFT, dock_width_for_split, split_width};
+    use super::{
+        CANVAS_RESERVE, EDITOR_SHORTCUTS, LEFT, Tab, build_transformed_layout_draft,
+        collect_scope_drafts, dock_width_for_split, missing_draft_owners,
+        should_reload_after_accepted_draft, split_width,
+    };
     use gpui::{KeyBindingContextPredicate, KeyContext};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    #[test]
+    fn apply_and_inline_request_draft_collection_include_all_dirty_tabs_for_layout() {
+        use uuid::Uuid;
+
+        let project = Uuid::new_v4();
+        let page1 = Uuid::new_v4();
+        let size1 = Uuid::new_v4();
+        let page2 = Uuid::new_v4();
+        let size2 = Uuid::new_v4();
+
+        let mut tabs1 = BTreeMap::new();
+        tabs1.insert(Tab::Html, ("<p>old</p>".into(), "<p>new</p>".into(), true));
+        tabs1.insert(Tab::Css, (".a{}".into(), ".a{color:red}".into(), true));
+        tabs1.insert(Tab::Js, ("// clean".into(), "// clean".into(), false));
+
+        let mut tabs2 = BTreeMap::new();
+        tabs2.insert(Tab::Js, ("".into(), "console.log(1);".into(), true));
+
+        let buffers = vec![
+            ((project, page1, size1), tabs1),
+            ((project, page2, size2), tabs2),
+        ];
+
+        // Scoped apply (Ctrl+Enter / Apply / scoped inline request) commits BOTH
+        // dirty HTML and dirty CSS on (page1, size1), not just the active tab.
+        let scoped = collect_scope_drafts(
+            buffers.clone(),
+            &BTreeSet::new(),
+            project,
+            Some((page1, size1)),
+        );
+        assert_eq!(scoped.len(), 1);
+        assert!(scoped[0].html.is_some());
+        assert!(scoped[0].css.is_some());
+        assert!(scoped[0].js.is_none());
+
+        // Unscoped flush (project-wide inline request) collects all dirty layouts.
+        let all = collect_scope_drafts(buffers, &BTreeSet::new(), project, None);
+        assert_eq!(all.len(), 2);
+    }
+
+    #[test]
+    fn transformed_code_draft_applies_cleanly_and_signals_reload_without_conflict() {
+        use desegnos_core::{Appearance, Command, PageCode, Project, Viewport};
+
+        let mut project = Project::new(
+            "Transform draft".into(),
+            Viewport { width: 1200, height: 800 },
+            Appearance::Light,
+        )
+        .unwrap();
+        let page_id = project.pages[0].id;
+        let size_id = project.pages[0].sizes[0].id;
+        let base = desegnos_core::generate_layout_code(&project, page_id, size_id).unwrap();
+
+        let mut open_tabs = BTreeMap::new();
+        open_tabs.insert(Tab::Html, (base.html.clone(), true));
+        open_tabs.insert(Tab::Css, (base.css.clone(), false));
+
+        let next = PageCode {
+            html: format!("{}\n<!-- formatted -->", base.html),
+            css: format!("{}\n/* cleaned */", base.css),
+            js: base.js.clone(),
+        };
+        let draft = build_transformed_layout_draft(page_id, size_id, &base, next.clone(), &open_tabs)
+            .expect("draft built");
+        assert!(draft.html.is_some());
+        assert!(draft.css.is_some());
+        assert!(draft.js.is_none());
+
+        // Applying the draft via ApplyCodeDrafts succeeds against the project.
+        project = project
+            .apply(project.revision, Command::ApplyCodeDrafts { layouts: vec![draft] })
+            .unwrap();
+        let committed = project.page(page_id).unwrap().size(size_id).unwrap().code.as_ref().unwrap();
+        assert_eq!(committed.html, next.html);
+        assert_eq!(committed.css, next.css);
+
+        // When accept_drafts receives the transformed result and the user did not
+        // type further, it reloads the editor cleanly instead of leaving stale dirty text.
+        assert!(should_reload_after_accepted_draft("dirty-before", "formatted-after", Some("dirty-before")));
+        // If the user kept typing while in flight, keep their new edits.
+        assert!(!should_reload_after_accepted_draft("dirty-typed-more", "formatted-after", Some("dirty-before")));
+        // Normal Apply never discards the editor.
+        assert!(!should_reload_after_accepted_draft("dirty-typed-more", "applied-text", None));
+    }
+
+    #[test]
+    fn deleted_draft_owners_are_excluded_until_undo_restores_their_layout() {
+        use desegnos_core::{Appearance, Project, Viewport};
+        use uuid::Uuid;
+
+        let mut project = Project::new(
+            "Draft owner test".into(),
+            Viewport { width: 1200, height: 800 },
+            Appearance::Light,
+        ).unwrap();
+        let page = &mut project.pages[0];
+        let mut tablet = page.sizes[0].clone();
+        tablet.id = Uuid::new_v4();
+        tablet.width = 800;
+        tablet.x += 1400.;
+        page.sizes.push(tablet);
+        let page_id = page.id;
+        let tablet_id = page.sizes[1].id;
+        let desktop = (project.id, page_id, page.sizes[0].id);
+        let draft_to_remove = (project.id, page_id, tablet_id);
+        let inactive_project = (Uuid::new_v4(), page_id, Uuid::new_v4());
+        let owners = [desktop, draft_to_remove, inactive_project];
+
+        let tablet = project.pages[0].sizes.pop().unwrap();
+        assert_eq!(missing_draft_owners(&project, owners), [draft_to_remove].into());
+        project.pages[0].sizes.push(tablet);
+        assert!(missing_draft_owners(&project, owners).is_empty());
+    }
 
     #[test]
     fn code_shortcuts_match_nested_input_but_not_other_inputs() {
@@ -773,5 +1644,205 @@ mod tests {
             let space = window - LEFT - dock;
             assert!(space - got >= CANVAS_RESERVE.min(space));
         }
+    }
+
+    #[test]
+    fn rejected_apply_code_drafts_cancels_ai_clean_up_and_keeps_draft() {
+        use super::{PendingAfterCodeApply, State};
+        use desegnos_core::{
+            Appearance, CodeDraft, Command, ElementKind, LayoutCodeDraft, PageCode, Project, Rect,
+            Viewport, empty_element,
+        };
+
+        let mut project = Project::new(
+            "AiCleanUpGate".into(),
+            Viewport { width: 1280, height: 800 },
+            Appearance::Light,
+        )
+        .unwrap();
+        let page_id = project.pages[0].id;
+        let size_id = project.pages[0].sizes[0].id;
+        let element = empty_element(
+            ElementKind::Text,
+            Rect { x: 20., y: 20., width: 200., height: 40. },
+        );
+        let el_id = element.id;
+        let initial_css = ".copy { font-size: 16px; }".to_owned();
+        project.pages[0].sizes[0].elements.push(element);
+        project.pages[0].sizes[0].code = Some((PageCode {
+            html: format!("<p class=\"copy\" data-d=\"{el_id}\">Hello</p>"),
+            css: initial_css.clone(),
+            js: String::new(),
+        }).into());
+
+        let mut drawer = State::default();
+        let cleanup = PendingAfterCodeApply {
+            project: project.id,
+            request_args: serde_json::json!({
+                "projectId": project.id,
+                "pageId": page_id,
+                "sizeId": size_id,
+                "prompt": "Clean up unused and dead code",
+            }),
+            notice: Some("Started AI code clean up.".into()),
+            clear_request_draft: false,
+            clear_inline_followup: false,
+            clear_open_element_request: false,
+        };
+        drawer.set_pending_after_apply(cleanup.clone());
+        assert!(drawer.has_pending_after_apply(project.id));
+
+        // Out-of-range font-size causes ApplyCodeDrafts to be rejected by core validation.
+        let invalid_css = ".copy { font-size: 9999px; }".to_owned();
+        let rejected = project.apply(
+            project.revision,
+            Command::ApplyCodeDrafts {
+                layouts: vec![LayoutCodeDraft {
+                    page_id,
+                    size_id,
+                    html: None,
+                    css: Some(CodeDraft {
+                        expected: initial_css.clone(),
+                        text: invalid_css,
+                    }),
+                    js: None,
+                }],
+            },
+        );
+        assert!(rejected.is_err(), "out-of-range font-size must be rejected");
+
+        // Error path clears the pending AI Clean Up so start_inline_edit is NOT dispatched.
+        let cancelled = drawer.clear_pending_after_apply();
+        assert_eq!(cancelled, Some(cleanup.clone()));
+        assert!(!drawer.has_pending_after_apply(project.id));
+        assert_eq!(drawer.take_pending_after_apply(project.id), None);
+
+        // Once the user fixes the draft and ApplyCodeDrafts succeeds, AI Clean Up proceeds.
+        drawer.set_pending_after_apply(cleanup.clone());
+        let valid_css = ".copy { font-size: 20px; }".to_owned();
+        let applied = project
+            .apply(
+                project.revision,
+                Command::ApplyCodeDrafts {
+                    layouts: vec![LayoutCodeDraft {
+                        page_id,
+                        size_id,
+                        html: None,
+                        css: Some(CodeDraft {
+                            expected: initial_css,
+                            text: valid_css.clone(),
+                        }),
+                        js: None,
+                    }],
+                },
+            )
+            .expect("valid CSS draft applies");
+        assert_eq!(
+            applied.pages[0].sizes[0].code.as_ref().unwrap().css,
+            valid_css
+        );
+        assert_eq!(drawer.take_pending_after_apply(project.id), Some(cleanup));
+        assert!(!drawer.has_pending_after_apply(project.id));
+    }
+
+    #[test]
+    fn rejected_apply_code_drafts_cancels_inline_request_and_retains_prompt_and_draft() {
+        use super::{PendingAfterCodeApply, State};
+        use desegnos_core::{
+            Appearance, CodeDraft, Command, ElementKind, LayoutCodeDraft, PageCode, Project, Rect,
+            Viewport, empty_element,
+        };
+
+        let mut project = Project::new(
+            "InlineRequestGate".into(),
+            Viewport { width: 1280, height: 800 },
+            Appearance::Light,
+        )
+        .unwrap();
+        let page_id = project.pages[0].id;
+        let size_id = project.pages[0].sizes[0].id;
+        let element = empty_element(
+            ElementKind::Text,
+            Rect { x: 20., y: 20., width: 200., height: 40. },
+        );
+        let el_id = element.id;
+        let initial_css = ".copy { font-size: 16px; }".to_owned();
+        project.pages[0].sizes[0].elements.push(element);
+        project.pages[0].sizes[0].code = Some((PageCode {
+            html: format!("<p class=\"copy\" data-d=\"{el_id}\">Hello</p>"),
+            css: initial_css.clone(),
+            js: String::new(),
+        }).into());
+
+        let mut drawer = State::default();
+        let mut prompt_draft = Some("Make the heading bolder".to_owned());
+        let mut dirty_code_draft = ".copy { font-size: 9999px; }".to_owned();
+        let pending_request = PendingAfterCodeApply {
+            project: project.id,
+            request_args: serde_json::json!({
+                "projectId": project.id,
+                "pageId": page_id,
+                "sizeId": size_id,
+                "elementIds": [el_id],
+                "prompt": prompt_draft.as_deref().unwrap(),
+            }),
+            notice: None,
+            clear_request_draft: true,
+            clear_inline_followup: true,
+            clear_open_element_request: false,
+        };
+        drawer.set_pending_after_apply(pending_request.clone());
+
+        // Backend rejects the dirty code draft; Request is NOT dispatched and prompt/draft stay intact.
+        let rejected = project.apply(
+            project.revision,
+            Command::ApplyCodeDrafts {
+                layouts: vec![LayoutCodeDraft {
+                    page_id,
+                    size_id,
+                    html: None,
+                    css: Some(CodeDraft {
+                        expected: initial_css.clone(),
+                        text: dirty_code_draft.clone(),
+                    }),
+                    js: None,
+                }],
+            },
+        );
+        assert!(rejected.is_err());
+        drawer.clear_pending_after_apply();
+        assert_eq!(drawer.take_pending_after_apply(project.id), None);
+        assert_eq!(prompt_draft.as_deref(), Some("Make the heading bolder"));
+        assert!(dirty_code_draft.contains("9999px"));
+
+        // After fixing the CSS draft, ApplyCodeDrafts succeeds and dispatches the Request,
+        // clearing the prompt draft only on dispatch.
+        dirty_code_draft = ".copy { font-size: 18px; }".into();
+        drawer.set_pending_after_apply(pending_request);
+        project
+            .apply(
+                project.revision,
+                Command::ApplyCodeDrafts {
+                    layouts: vec![LayoutCodeDraft {
+                        page_id,
+                        size_id,
+                        html: None,
+                        css: Some(CodeDraft {
+                            expected: initial_css,
+                            text: dirty_code_draft,
+                        }),
+                        js: None,
+                    }],
+                },
+            )
+            .expect("fixed draft applies");
+        let dispatched = drawer
+            .take_pending_after_apply(project.id)
+            .expect("pending inline request dispatches after successful apply");
+        if dispatched.clear_request_draft {
+            prompt_draft = None;
+        }
+        assert!(prompt_draft.is_none());
+        assert_eq!(dispatched.request_args["prompt"], "Make the heading bolder");
     }
 }

@@ -1,3 +1,4 @@
+mod authored_geometry;
 mod attachments;
 mod code_index;
 mod commands;
@@ -12,6 +13,7 @@ mod generation;
 mod generation_apply;
 mod generation_schema;
 mod generation_scope;
+pub use generation_scope::validate_element_scope_code_patch;
 mod geometry;
 mod geometry_delta;
 mod identity;
@@ -25,8 +27,10 @@ mod picture_scaling;
 mod pointer_edit;
 mod pointers;
 mod project_assets;
+pub use project_assets::PictureData;
 mod project_new;
 mod project_styles;
+pub use project_styles::{ExtractedStyles, extract_project_tokens};
 mod reference_edit;
 mod render;
 mod request_edit;
@@ -35,6 +39,7 @@ mod requirements;
 mod responsive_export;
 mod schema_conformance;
 mod session;
+mod request_lock;
 mod svg_validation;
 pub use svg_validation::svg_for_scheme;
 mod text_layout;
@@ -43,35 +48,56 @@ mod web_codegen;
 mod website;
 mod website_import;
 
+pub use web_codegen::{humanize_class_names, materialize_model_slots, sidebar_style, token_slug};
+pub use authored_geometry::{
+    AuthoredButtonCopy, apply_computed_css_layout, apply_computed_css_style,
+    authored_element_has_text, read_hover_effect_for_element, read_pseudo_decorations,
+    ControlStateCapabilities, element_html_control_capabilities, read_state_declarations,
+    PseudoDecoration,
+    resolve_element_css_property_for_width, resolve_element_layout_from_code_for_width,
+    resolve_element_style_from_code, resolve_element_style_from_code_for_width,
+    strip_css_blur_function,
+};
+pub use code_index::{AuthoredTextStatus, authored_editable_text, clean_orphaned_code};
 pub use attachments::{AttachmentKind, RequestAttachment};
 pub use code_index::{
     CodeLayoutMode, FocusedHtml, IndexedCodeElement, PageCodeIndex, code_button_replacement,
     default_element_css, default_layout_mode, focused_page_html, index_page_code,
     infer_layout_mode, insert_code_element, layout_mode_switch_patch,
 };
-pub use commands::{CanvasInsertion, Command};
+pub use commands::{
+    CanvasInsertion, CodeDraft, Command, LayoutCodeDraft, ProjectFindMatch, project_find_matches,
+};
 pub use layout_migration::{
     LEGACY_LAYOUT_SCHEMA_VERSION, copy_into_layout, duplicate_layout, legacy_layout_element_id,
     migrate_v14_json, normalize_v15_boundary, normalize_v15_header, boundary_needs_reserved_field_scan,
 };
 pub use page_code::{
-    PageCode, animation_declaration, animation_declaration_full, animation_preview_css,
+    changed_layer_css,
+    PageCode, SharedPageCode, animation_declaration, animation_declaration_full, animation_preview_css,
     ensure_animation_keyframes, generate_layout_code, generate_page_code,
     migrate_project_to_code,
-    patch_hover_effect, patch_managed_css, read_animation_preset, read_animation_spec,
-    read_hover_effect, read_managed_css, visit_focused_css_rules,
+    patch_hover_effect, patch_image_framing_css, patch_inspector_code, patch_managed_css,
+    patch_position_css, patch_pseudo_decoration_enabled,
+    patch_state_css, patch_text_format_css, read_animation_preset, read_animation_spec,
+    read_hover_effect, read_image_framing_css, read_managed_css, read_position_css,
+    read_state_css, read_text_format_css, replace_state_css_declarations, state_preview_css, toggle_html_list,
+    visit_focused_css_rules,
 };
 pub use dossier::{
     DossierTarget, GenerationApplicationStatus, GenerationDossier, GenerationDossierContext,
 };
 pub use elements::{
-    ColorFilter, ColorFilterKind, Element, ElementKind, ElementLayout, ElementMeta,
-    ElementPadding,
-    ElementShadow, ElementSizing, ElementStroke, ElementStyle, ElementTextStyle, InputType,
-    LinkedDefinition, LinkedPasteInstance, RequestRecord, SizingMode, StackAlign, StackDirection,
-    StackJustify, StyleReferences, TextAlign, TextDecoration, VerticalAlign, default_element_size,
-    default_element_text, default_layer_name_base, is_default_layer_name, link_location,
-    nested_element_id, resolve_element, resolve_layout_elements,
+    PathNode, VectorPath,
+    BlendMode, ColorFilter, ColorFilterKind, ComponentOverrides, CornerRadii, CssGradient, Element,
+    ElementKind, ElementLayout, ElementMeta, ElementPadding, ElementShadow, ElementSizing,
+    ElementStroke, ElementStyle, ElementTextStyle, GradientKind, GradientStop, InputType,
+    LinkedDefinition, LinkedPasteInstance, Overflow, RequestRecord, SEMANTIC_HTML_TAGS, SizingMode,
+    SlotOverride, StackAlign, StackDirection, StackJustify, StrokeSides, StrokeStyle,
+    StyleReferences, TextAlign,
+    TextDecoration, VerticalAlign, default_element_size, default_element_text,
+    default_layer_name_base, is_default_layer_name, link_location, nested_element_id,
+    resolve_element, resolve_layout_elements, valid_semantic_html_tag,
 };
 pub use export::{
     EXPORT_MANIFEST_FILE, ExportBehaviour, ExportBundle, ExportPlan, ExportPlanKind, ExportReply,
@@ -92,22 +118,25 @@ pub use identity::{
     ProjectPhoto, SourcePage, SourcePageRef, raster_dimensions,
 };
 pub use identity_pages::{
-    identity_source_page, page_references_image, source_page_at_route, source_page_kind,
-    source_page_path, validate_source_page_ref,
+    PageImageIndex, identity_source_page, page_references_image, source_page_at_route,
+    source_page_kind, source_page_path, validate_source_page_ref,
 };
 pub use json_parse::{complete_truncated_operations, parse_provider_json, parse_structured_reply};
 pub use model::{
     Appearance, BoundaryKind, Brief, CanvasPlacement, CanvasTemplate, ColourStyle, Decision,
-    DesignException, ExportRecord, ExportedPage, ExportedPointer, GenerationMode, GridKind,
-    GridSettings,
-    GridUnit, NamedView, OutputType, Page, PageSize, PendingRequest, PlayAction, Pointer,
-    PointerKind, PointerSource, PointerTarget, PointerWiring, Project, ProjectStyles, Rect,
-    ReferenceItem, ReferenceKind, ReferencePlacement, RequestArea, RequestPoint, RequestShape,
-    RequestTarget, RootElements, SCHEMA_VERSION, SIZE_LABELS, Scope, SizePreset, TEMPLATE_GAP, TextStyle,
-    Viewport, size_label,
+    DesignException, DesignTokens, ExportRecord, ExportedPage, ExportedPointer, GenerationMode,
+    GridKind, GridSettings, GridUnit, NamedView, OutputType, Page, PageSeo, PageSize,
+    PendingRequest, PlayAction, Pointer, PointerKind, PointerSource, PointerTarget, PointerWiring,
+    Project, ProjectStyles, Rect, ReferenceItem, ReferenceKind, ReferencePlacement, RequestArea,
+    RequestPoint, RequestShape, RequestTarget, RootElements, RulerGuide, SCHEMA_VERSION,
+    SIZE_LABELS, Scope, SharedPages, SharedSizes, SiteSeo, SizePreset, SlideDeckSettings,
+    TEMPLATE_GAP, TextStyle, TokenEntry, Viewport, size_label,
 };
 
-pub use pointers::{PointerState, PointerStateView, pointer_needs_classifying};
+pub use pointers::{
+    PointerState, PointerStateView, pointer_needs_classifying, pointer_target_description,
+    source_description,
+};
 
 pub use geometry::Rgba;
 pub use geometry_delta::GeometryDelta;
@@ -122,9 +151,10 @@ pub use requirements::{
     LICENSED_IMAGE_LICENSE, LicensedImageCandidate, MAX_GENERATION_SEARCH_QUERIES,
     MAX_GENERATION_SEARCH_SOURCES, MAX_LICENSED_IMAGE_CANDIDATES, RequestImage,
     RequirementsSnapshot, WebSearchSource, current_requirements_heading,
-    explicit_online_search_query, fenced_json,
+    explicit_online_search_query, fenced_json, format_design_tokens_for_prompt,
 };
 pub use session::{ExecutionWork, HistoryEntry, Session};
+pub use request_lock::RequestLayerLock;
 pub use text_layout::{ResolvedFont, font_families, resolve_font, standalone_face};
 pub use website::{css_urls, website_assets, website_links};
 pub use website_import::{
@@ -151,9 +181,15 @@ pub use generation_schema::{candidate_schema, result_schema};
 pub use element_edit::{ElementMove, ElementPatch, empty_element};
 
 pub use picture_scaling::{scaled_to_width, thumbnail_bytes, thumbnail_data_uri};
-pub use validation::{digest, stable_uuid};
+pub use validation::{digest, stable_uuid, valid_link_url};
 
-pub use render::{canvas_layout_bounds, canvas_snapshot, canvas_snapshot_for_elements, canvas_snapshot_for_elements_borrowed, reference_canvas_snapshot, CanvasSnapshot};
+pub use render::{
+    CanvasSnapshot, canvas_layout_bounds, canvas_snapshot, canvas_snapshot_for_elements,
+    canvas_snapshot_for_elements_borrowed, element_css_snippet, element_png, element_svg,
+    element_svg_scaled, reference_canvas_snapshot,
+};
 
 mod layer_affine;
 pub use layer_affine::LayerAffine;
+mod artwork_transform;
+pub use artwork_transform::ArtworkTransform;

@@ -422,7 +422,7 @@ fn migrate(
     let mut reserved = fixed.clone();
     for page in &source.pages {
         collect_ids(&page.base_size().elements, &mut reserved);
-        reserved.extend(code_ids(page.base_size().code.as_ref()));
+        reserved.extend(code_ids(page.base_size().code.as_deref()));
     }
     let mut used = fixed.clone();
     let mut maps = LayoutIds::new();
@@ -448,7 +448,7 @@ fn migrate(
             let ids = materialize(
                 size,
                 roots,
-                base.code.as_ref(),
+                base.code.as_deref(),
                 source.id,
                 before.id,
                 size.id == base.id,

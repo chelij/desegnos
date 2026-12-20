@@ -241,7 +241,8 @@ fn a_reviewed_choice_of_a_verified_cc0_candidate_imports_only_the_chosen_picture
 
 #[test]
 fn candidate_validation_rejects_scope_escape_duplicates_and_wrong_identity() {
-    let (project, page, target, outsider) = setup();
+    let (mut project, page, target, outsider) = setup();
+    project.generation_mode = desegnos_core::GenerationMode::Element;
     let pointer = project.pointers[0].id;
     let snapshot = project.prepare_requirements().unwrap();
 
@@ -557,7 +558,13 @@ fn set_behaviour_validates_scope_and_creates_updates_removes_in_one_undo_step() 
                 behaviour: "Move".into(),
             }];
             if destination != "boundary" || words == "Follow the mouse" {
-                assert!(escaped.validate(&snapshot, &project).is_err());
+                let mut strict_project = project.clone();
+                strict_project.generation_mode = desegnos_core::GenerationMode::Element;
+                let strict_snapshot = strict_project.prepare_requirements().unwrap();
+                let mut strict_escaped = escaped.clone();
+                strict_escaped.job_id = strict_snapshot.job_id;
+                strict_escaped.requirements_sha256 = strict_snapshot.sha256.clone();
+                assert!(strict_escaped.validate(&strict_snapshot, &strict_project).is_err());
             }
             let mut session = Session::new(project.clone()).unwrap();
             let before = session.history().position;

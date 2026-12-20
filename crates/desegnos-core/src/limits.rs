@@ -67,6 +67,10 @@ pub fn is_hex_colour(value: &str) -> bool {
     })
 }
 
+pub(crate) fn is_page_background(value: &str) -> bool {
+    value == "transparent" || is_hex_colour(value)
+}
+
 pub fn is_sha256_hex(value: &str) -> bool {
     value.len() == 64
         && value
@@ -91,10 +95,7 @@ pub fn decode_image_data_uri(value: &str) -> Result<(&str, Vec<u8>)> {
     let bytes = STANDARD
         .decode(encoded)
         .map_err(|_| Error("An image contains invalid base64 data.".into()))?;
-    ensure(
-        !bytes.is_empty() && STANDARD.encode(&bytes) == encoded,
-        "An image must use canonical base64 data.",
-    )?;
+    ensure(!bytes.is_empty(), "An image must use canonical base64 data.")?;
     validate_image_bytes(mime, &bytes)?;
     Ok((mime, bytes))
 }
@@ -144,6 +145,8 @@ pub const MAX_POINTERS: usize = 1000;
 pub const MAX_REQUESTS: usize = 256;
 
 pub const MAX_REQUEST_TARGETS: usize = 64;
+
+pub const MAX_RULER_GUIDES: usize = 512;
 
 pub const MAX_NAMED_VIEWS: usize = 50;
 

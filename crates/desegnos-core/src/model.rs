@@ -25,8 +25,11 @@ pub enum Appearance {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum GenerationMode {
-    Fuzzy,
-    Strict,
+    Global,
+    #[serde(alias = "fuzzy")]
+    Page,
+    #[serde(alias = "strict")]
+    Element,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -53,6 +56,8 @@ fn default_true() -> bool {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct GridSettings {
     pub spacing: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spacing_y: Option<f64>,
     pub unit: GridUnit,
     pub snap: bool,
     #[serde(default)]
@@ -72,7 +77,8 @@ pub struct GridSettings {
 impl Default for GridSettings {
     fn default() -> Self {
         Self {
-            spacing: 8.0,
+            spacing: 64.0,
+            spacing_y: None,
             unit: GridUnit::Pixels,
             snap: true,
             kind: GridKind::Dots,
@@ -86,16 +92,27 @@ impl Default for GridSettings {
 }
 
 impl GridSettings {
+    pub fn effective_spacing_y(&self) -> f64 {
+        self.spacing_y.unwrap_or(self.spacing)
+    }
+
     pub fn validate(&self) -> Result<()> {
-        let valid = match self.unit {
-            GridUnit::Pixels => (crate::limits::GRID_PIXEL_MIN..=crate::limits::GRID_PIXEL_MAX)
-                .contains(&self.spacing),
-            GridUnit::Percent => (crate::limits::GRID_PERCENT_MIN
-                ..=crate::limits::GRID_PERCENT_MAX)
-                .contains(&self.spacing),
+        let valid = |value: f64| {
+            value.is_finite()
+                && match self.unit {
+                    GridUnit::Pixels => {
+                        (crate::limits::GRID_PIXEL_MIN..=crate::limits::GRID_PIXEL_MAX)
+                            .contains(&value)
+                    }
+                    GridUnit::Percent => {
+                        (crate::limits::GRID_PERCENT_MIN..=crate::limits::GRID_PERCENT_MAX)
+                            .contains(&value)
+                    }
+                }
         };
+        let y_valid = self.spacing_y.is_none_or(valid);
         ensure_lazy(
-            self.spacing.is_finite() && valid,
+            valid(self.spacing) && y_valid,
             || format!(
                 "Grid spacing must be between {} and {} pixels, or {} and {} percent.",
                 crate::limits::GRID_PIXEL_MIN,
@@ -433,7 +450,7 @@ pub struct PageSize {
     #[serde(default, skip_serializing_if = "RootElements::is_empty")]
     pub elements: RootElements,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub code: Option<crate::PageCode>,
+    pub code: Option<crate::SharedPageCode>,
 }
 
 impl PageSize {
@@ -524,7 +541,7 @@ impl CanvasTemplate {
             path: path.into(),
             included: true,
             output,
-            sizes,
+            sizes: sizes.into(),
             background: crate::limits::DEFAULT_PAGE_BACKGROUND.into(),
             appearance: None,
         }
@@ -710,7 +727,7 @@ impl ReferenceItem {
             }
             ReferenceKind::Image { picture, name } => {
                 ensure(
-                    project.picture_uri(*picture).is_some(),
+                    project.has_picture(*picture),
                     "A reference picture is not in this project.",
                 )?;
                 validate_text(name, "Picture name", crate::limits::MAX_NAME_CHARS, false)?;
@@ -991,129 +1008,143 @@ pub(crate) fn reference_picture_name(picture: Uuid, name: &str) -> String {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(transparent)]
-pub struct RootElements(std::sync::Arc<Vec<Element>>);
+macro_rules! shared_vec {
+    ($name:ident, $item:ty) => {
+        #[derive(Debug, Clone, Serialize, Deserialize)]
+        #[serde(transparent)]
+        pub struct $name(std::sync::Arc<Vec<$item>>);
 
-impl RootElements {
-    pub fn new() -> Self {
-        Self::default()
-    }
+        impl $name {
+            pub fn new() -> Self {
+                Self::default()
+            }
 
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
+            pub fn is_empty(&self) -> bool {
+                self.0.is_empty()
+            }
 
-    pub fn ptr_eq(&self, other: &Self) -> bool {
-        std::sync::Arc::ptr_eq(&self.0, &other.0)
-    }
+            pub fn ptr_eq(&self, other: &Self) -> bool {
+                std::sync::Arc::ptr_eq(&self.0, &other.0)
+            }
 
-    pub fn witness(&self) -> std::sync::Weak<Vec<Element>> {
-        std::sync::Arc::downgrade(&self.0)
-    }
+            pub fn witness(&self) -> std::sync::Weak<Vec<$item>> {
+                std::sync::Arc::downgrade(&self.0)
+            }
 
-    pub fn matches_witness(&self, witness: &std::sync::Weak<Vec<Element>>) -> bool {
-        witness
-            .upgrade()
-            .is_some_and(|live| std::sync::Arc::ptr_eq(&live, &self.0))
-    }
+            pub fn matches_witness(&self, witness: &std::sync::Weak<Vec<$item>>) -> bool {
+                witness
+                    .upgrade()
+                    .is_some_and(|live| std::sync::Arc::ptr_eq(&live, &self.0))
+            }
 
-    pub fn into_vec(self) -> Vec<Element> {
-        match std::sync::Arc::try_unwrap(self.0) {
-            Ok(elements) => elements,
-            Err(shared) => (*shared).clone(),
+            pub fn into_vec(self) -> Vec<$item> {
+                match std::sync::Arc::try_unwrap(self.0) {
+                    Ok(items) => items,
+                    Err(shared) => (*shared).clone(),
+                }
+            }
         }
-    }
+
+        impl PartialEq for $name {
+            fn eq(&self, other: &Self) -> bool {
+                std::sync::Arc::ptr_eq(&self.0, &other.0) || *self.0 == *other.0
+            }
+        }
+
+        impl Default for $name {
+            fn default() -> Self {
+                Self(std::sync::Arc::new(Vec::new()))
+            }
+        }
+
+        impl std::ops::Deref for $name {
+            type Target = Vec<$item>;
+
+            fn deref(&self) -> &Self::Target {
+                &self.0
+            }
+        }
+
+        impl std::ops::DerefMut for $name {
+            fn deref_mut(&mut self) -> &mut Self::Target {
+                std::sync::Arc::make_mut(&mut self.0)
+            }
+        }
+
+        impl AsRef<[$item]> for $name {
+            fn as_ref(&self) -> &[$item] {
+                self.0.as_slice()
+            }
+        }
+
+        impl AsMut<[$item]> for $name {
+            fn as_mut(&mut self) -> &mut [$item] {
+                std::ops::DerefMut::deref_mut(self).as_mut_slice()
+            }
+        }
+
+        impl From<Vec<$item>> for $name {
+            fn from(items: Vec<$item>) -> Self {
+                Self(std::sync::Arc::new(items))
+            }
+        }
+
+        impl From<&[$item]> for $name {
+            fn from(items: &[$item]) -> Self {
+                items.to_vec().into()
+            }
+        }
+
+        impl FromIterator<$item> for $name {
+            fn from_iter<I: IntoIterator<Item = $item>>(iter: I) -> Self {
+                iter.into_iter().collect::<Vec<_>>().into()
+            }
+        }
+
+        impl IntoIterator for $name {
+            type Item = $item;
+            type IntoIter = std::vec::IntoIter<$item>;
+
+            fn into_iter(self) -> Self::IntoIter {
+                self.into_vec().into_iter()
+            }
+        }
+
+        impl<'a> IntoIterator for &'a $name {
+            type Item = &'a $item;
+            type IntoIter = std::slice::Iter<'a, $item>;
+
+            fn into_iter(self) -> Self::IntoIter {
+                self.0.iter()
+            }
+        }
+
+        impl<'a> IntoIterator for &'a mut $name {
+            type Item = &'a mut $item;
+            type IntoIter = std::slice::IterMut<'a, $item>;
+
+            fn into_iter(self) -> Self::IntoIter {
+                std::ops::DerefMut::deref_mut(self).iter_mut()
+            }
+        }
+
+        impl PartialEq<Vec<$item>> for $name {
+            fn eq(&self, other: &Vec<$item>) -> bool {
+                self.0.as_slice() == other.as_slice()
+            }
+        }
+
+        impl PartialEq<$name> for Vec<$item> {
+            fn eq(&self, other: &$name) -> bool {
+                self.as_slice() == other.0.as_slice()
+            }
+        }
+    };
 }
 
-impl Default for RootElements {
-    fn default() -> Self {
-        Self(std::sync::Arc::new(Vec::new()))
-    }
-}
-
-impl std::ops::Deref for RootElements {
-    type Target = Vec<Element>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl std::ops::DerefMut for RootElements {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        std::sync::Arc::make_mut(&mut self.0)
-    }
-}
-
-impl AsRef<[Element]> for RootElements {
-    fn as_ref(&self) -> &[Element] {
-        self.0.as_slice()
-    }
-}
-
-impl AsMut<[Element]> for RootElements {
-    fn as_mut(&mut self) -> &mut [Element] {
-        std::ops::DerefMut::deref_mut(self).as_mut_slice()
-    }
-}
-
-impl From<Vec<Element>> for RootElements {
-    fn from(elements: Vec<Element>) -> Self {
-        Self(std::sync::Arc::new(elements))
-    }
-}
-
-impl From<&[Element]> for RootElements {
-    fn from(elements: &[Element]) -> Self {
-        elements.to_vec().into()
-    }
-}
-
-impl FromIterator<Element> for RootElements {
-    fn from_iter<I: IntoIterator<Item = Element>>(iter: I) -> Self {
-        iter.into_iter().collect::<Vec<_>>().into()
-    }
-}
-
-impl IntoIterator for RootElements {
-    type Item = Element;
-    type IntoIter = std::vec::IntoIter<Element>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.into_vec().into_iter()
-    }
-}
-
-impl<'a> IntoIterator for &'a RootElements {
-    type Item = &'a Element;
-    type IntoIter = std::slice::Iter<'a, Element>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.0.iter()
-    }
-}
-
-impl<'a> IntoIterator for &'a mut RootElements {
-    type Item = &'a mut Element;
-    type IntoIter = std::slice::IterMut<'a, Element>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        std::ops::DerefMut::deref_mut(self).iter_mut()
-    }
-}
-
-impl PartialEq<Vec<Element>> for RootElements {
-    fn eq(&self, other: &Vec<Element>) -> bool {
-        self.0.as_slice() == other.as_slice()
-    }
-}
-
-impl PartialEq<RootElements> for Vec<Element> {
-    fn eq(&self, other: &RootElements) -> bool {
-        self.as_slice() == other.0.as_slice()
-    }
-}
+shared_vec!(RootElements, Element);
+shared_vec!(SharedSizes, PageSize);
+shared_vec!(SharedPages, Page);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -1124,7 +1155,7 @@ pub struct Page {
     pub included: bool,
     #[serde(default)]
     pub output: OutputType,
-    pub sizes: Vec<PageSize>,
+    pub sizes: SharedSizes,
     pub background: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub appearance: Option<Appearance>,
@@ -1257,9 +1288,211 @@ pub struct TextStyle {
 }
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SlideDeckSettings {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub show_slide_numbers: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub master_page_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub presenter_notes: std::collections::BTreeMap<Uuid, String>,
+}
+impl SlideDeckSettings {
+    pub fn is_empty(&self) -> bool {
+        !self.show_slide_numbers
+            && self.master_page_id.is_none()
+            && self.presenter_notes.values().all(|note| note.trim().is_empty())
+    }
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TokenEntry {
+    pub id: Uuid,
+    pub name: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DesignTokens {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spacing: Vec<TokenEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub radii: Vec<TokenEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shadows: Vec<TokenEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dark_colours: Vec<ColourStyle>,
+}
+
+impl DesignTokens {
+    pub fn is_empty(&self) -> bool {
+        self.spacing.is_empty()
+            && self.radii.is_empty()
+            && self.shadows.is_empty()
+            && self.dark_colours.is_empty()
+    }
+
+    pub(crate) fn validate(&self) -> Result<()> {
+        let total = self.spacing.len()
+            + self.radii.len()
+            + self.shadows.len()
+            + self.dark_colours.len();
+        ensure_lazy(total <= crate::limits::MAX_PROJECT_STYLES, || {
+            format!(
+                "A project supports at most {} design tokens.",
+                crate::limits::MAX_PROJECT_STYLES
+            )
+        })?;
+        let mut ids = BTreeSet::new();
+        for entry in self
+            .spacing
+            .iter()
+            .chain(self.radii.iter())
+            .chain(self.shadows.iter())
+        {
+            ensure(
+                !entry.id.is_nil() && ids.insert(entry.id),
+                "Design token identifiers must be nonempty and unique.",
+            )?;
+            validate_text(&entry.name, "Token name", crate::limits::MAX_NAME_CHARS, true)?;
+            validate_text(&entry.value, "Token value", 256, true)?;
+            ensure(
+                !entry.value.contains([';', '{', '}']),
+                "Token value cannot contain CSS delimiters.",
+            )?;
+        }
+        let mut dark_ids = BTreeSet::new();
+        for colour in &self.dark_colours {
+            ensure(
+                !colour.id.is_nil() && dark_ids.insert(colour.id),
+                "Dark colour token identifiers must be nonempty and unique.",
+            )?;
+            validate_text(
+                &colour.name,
+                "Dark colour name",
+                crate::limits::MAX_NAME_CHARS,
+                true,
+            )?;
+            crate::elements::validate_colour(&colour.value, "Dark colour")?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SiteSeo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub favicon: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lang: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_head: Option<String>,
+}
+
+impl SiteSeo {
+    pub fn is_empty(&self) -> bool {
+        self.favicon.as_deref().is_none_or(|v| v.trim().is_empty())
+            && self.lang.as_deref().is_none_or(|v| v.trim().is_empty())
+            && self
+                .custom_head
+                .as_deref()
+                .is_none_or(|v| v.trim().is_empty())
+    }
+
+    pub(crate) fn validate(&self) -> Result<()> {
+        if let Some(favicon) = &self.favicon {
+            validate_text(favicon, "Favicon", crate::limits::MAX_HTTP_URL_BYTES, false)?;
+        }
+        if let Some(lang) = &self.lang {
+            validate_text(lang, "HTML language", 32, false)?;
+        }
+        if let Some(head) = &self.custom_head {
+            validate_text(head, "Custom head", MAX_PROMPT_CHARS, false)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PageSeo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub og_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub og_description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub og_image: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_head: Option<String>,
+}
+
+impl PageSeo {
+    pub fn is_empty(&self) -> bool {
+        self.title.as_deref().is_none_or(|v| v.trim().is_empty())
+            && self
+                .description
+                .as_deref()
+                .is_none_or(|v| v.trim().is_empty())
+            && self.og_title.as_deref().is_none_or(|v| v.trim().is_empty())
+            && self
+                .og_description
+                .as_deref()
+                .is_none_or(|v| v.trim().is_empty())
+            && self.og_image.as_deref().is_none_or(|v| v.trim().is_empty())
+            && self
+                .custom_head
+                .as_deref()
+                .is_none_or(|v| v.trim().is_empty())
+    }
+
+    pub(crate) fn validate(&self) -> Result<()> {
+        if let Some(v) = &self.title {
+            validate_text(v, "SEO title", 300, false)?;
+        }
+        if let Some(v) = &self.description {
+            validate_text(v, "SEO description", 1000, false)?;
+        }
+        if let Some(v) = &self.og_title {
+            validate_text(v, "OpenGraph title", 300, false)?;
+        }
+        if let Some(v) = &self.og_description {
+            validate_text(v, "OpenGraph description", 1000, false)?;
+        }
+        if let Some(v) = &self.og_image {
+            validate_text(
+                v,
+                "OpenGraph image",
+                crate::limits::MAX_HTTP_URL_BYTES,
+                false,
+            )?;
+        }
+        if let Some(v) = &self.custom_head {
+            validate_text(v, "Page custom head", MAX_PROMPT_CHARS, false)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ProjectStyles {
     pub colours: Vec<ColourStyle>,
     pub text: Vec<TextStyle>,
+    #[serde(default, skip_serializing_if = "SlideDeckSettings::is_empty")]
+    pub slide_deck: SlideDeckSettings,
+    #[serde(default, skip_serializing_if = "DesignTokens::is_empty")]
+    pub tokens: DesignTokens,
+    #[serde(default, skip_serializing_if = "SiteSeo::is_empty")]
+    pub site_seo: SiteSeo,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub page_seo: BTreeMap<Uuid, PageSeo>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub page_backgrounds: BTreeMap<Uuid, Uuid>,
 }
 impl ProjectStyles {
     pub fn resolve(&self, style: &mut crate::elements::ElementStyle) {
@@ -1279,6 +1512,21 @@ impl ProjectStyles {
         if let Some(value) = colour(style.references.text_colour) {
             style.text_style.color = value;
         }
+        if let Some(value) = colour(style.references.tint)
+            && let Some(filter) = style.color_filter.as_mut()
+            && matches!(filter.kind, crate::elements::ColorFilterKind::Tint(_))
+            && let Some(kind) = crate::elements::ColorFilterKind::tint_from_hex(&value)
+        {
+            filter.kind = kind;
+        }
+        if let Some(value) = colour(style.shadow.color_style) {
+            style.shadow.color = Some(value);
+        }
+        for shadow in &mut style.shadows {
+            if let Some(value) = colour(shadow.color_style) {
+                shadow.color = Some(value);
+            }
+        }
         if let Some(id) = style.references.text
             && let Some(text) = self.text.iter().find(|t| t.id == id)
         {
@@ -1291,7 +1539,7 @@ impl ProjectStyles {
         }
     }
     pub fn validate_references(&self, refs: &crate::elements::StyleReferences) -> Result<()> {
-        for id in [refs.fill, refs.stroke, refs.text_colour]
+        for id in [refs.fill, refs.stroke, refs.text_colour, refs.tint]
             .into_iter()
             .flatten()
         {
@@ -1305,6 +1553,19 @@ impl ProjectStyles {
                 .is_none_or(|id| self.text.iter().any(|t| t.id == id)),
             "A text style no longer exists.",
         )
+    }
+    pub fn validate_style_references(&self, style: &crate::elements::ElementStyle) -> Result<()> {
+        self.validate_references(&style.references)?;
+        for id in std::iter::once(style.shadow.color_style)
+            .chain(style.shadows.iter().map(|s| s.color_style))
+            .flatten()
+        {
+            ensure(
+                self.colours.iter().any(|c| c.id == id),
+                "A colour style no longer exists.",
+            )?;
+        }
+        Ok(())
     }
     fn validate(&self) -> Result<()> {
         ensure_lazy(
@@ -1345,8 +1606,28 @@ impl ProjectStyles {
             self.resolve(&mut style);
             style.validate()?;
         }
+        self.tokens.validate()?;
+        self.site_seo.validate()?;
+        for seo in self.page_seo.values() {
+            seo.validate()?;
+        }
+        for id in self.page_backgrounds.values() {
+            ensure(
+                self.colours.iter().any(|c| c.id == *id),
+                "A colour style no longer exists.",
+            )?;
+        }
         Ok(())
     }
+}
+
+/// An editor-only guide in project canvas coordinates.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RulerGuide {
+    pub id: Uuid,
+    pub horizontal: bool,
+    pub position: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -1363,14 +1644,16 @@ pub struct Project {
     pub appearance: Appearance,
     pub show_grid: bool,
     pub grid_settings: GridSettings,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ruler_guides: Vec<RulerGuide>,
     pub generation_mode: GenerationMode,
     pub home_page_id: Uuid,
-    pub pages: Vec<Page>,
+    pub pages: SharedPages,
     pub brief: Brief,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub imported_identity: Option<crate::identity::ImportedIdentity>,
     #[serde(default)]
-    pub pictures: BTreeMap<Uuid, std::sync::Arc<str>>,
+    pub pictures: BTreeMap<Uuid, crate::project_assets::PictureData>,
     #[serde(default)]
     pub reference: Vec<ReferenceItem>,
     #[serde(default)]
@@ -1440,6 +1723,74 @@ impl Project {
         validate_text(name, "Project name", crate::limits::MAX_NAME_CHARS, true)
     }
 
+    /// Incremental validation for compact root-rectangle edits on one already-validated layout.
+    /// Avoids re-validating every page, layout, request, pointer, and picture across the project.
+    pub fn validate_layout_rects(
+        &self,
+        page_id: Uuid,
+        size_id: Uuid,
+        edited_indices: &[usize],
+    ) -> Result<()> {
+        ensure(
+            self.schema_version == SCHEMA_VERSION,
+            "This project uses an unsupported schema version. The original has not been changed.",
+        )?;
+        let page = self.page(page_id)?;
+        let size = page
+            .size(size_id)
+            .ok_or_else(|| Error("This layout no longer exists.".into()))?;
+        size.validate()?;
+        for &index in edited_indices {
+            let element = size
+                .elements
+                .get(index)
+                .ok_or_else(|| Error("This layer no longer exists.".into()))?;
+            crate::elements::validate_element_rect(&element.rect)?;
+            ensure(
+                element
+                    .style
+                    .artwork_transform
+                    .is_none_or(|matrix| matrix.fits(element.rect.width, element.rect.height)),
+                "A layer perspective must keep every corner in front of the camera.",
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Incremental validation for a single layout on an already-validated project.
+    pub fn validate_layout(&self, page_id: Uuid, size_id: Uuid) -> Result<()> {
+        ensure(
+            self.schema_version == SCHEMA_VERSION,
+            "This project uses an unsupported schema version. The original has not been changed.",
+        )?;
+        let page = self.page(page_id)?;
+        let size = page
+            .size(size_id)
+            .ok_or_else(|| Error("This layout no longer exists.".into()))?;
+        size.validate()?;
+        let mut ids = BTreeSet::new();
+        let mut element_count = 0_usize;
+        let element_limit = crate::limits::MAX_ELEMENTS * MAX_PAGE_SIZES;
+        crate::elements::validate_elements_with_limit(
+            &size.elements,
+            self,
+            &mut ids,
+            &mut element_count,
+            element_limit,
+        )?;
+        if !self.linked.is_empty() {
+            let mut layout_links = BTreeMap::new();
+            crate::elements::validate_layout_links(
+                self,
+                size.id,
+                &size.elements,
+                &mut layout_links,
+                &mut ids,
+            )?;
+        }
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<()> {
         ensure(
             self.schema_version == SCHEMA_VERSION,
@@ -1447,6 +1798,17 @@ impl Project {
         )?;
         Self::validate_name(&self.name)?;
         self.grid_settings.validate()?;
+        ensure(
+            self.ruler_guides.len() <= crate::limits::MAX_RULER_GUIDES,
+            "The project has too many ruler guides.",
+        )?;
+        let mut guide_ids = BTreeSet::new();
+        for guide in &self.ruler_guides {
+            ensure(
+                !guide.id.is_nil() && guide_ids.insert(guide.id) && guide.position.is_finite(),
+                "Ruler guides need unique identifiers and finite positions.",
+            )?;
+        }
         self.styles.validate()?;
         ensure_lazy(
             self.requests.len() <= MAX_REQUESTS,
@@ -1603,8 +1965,8 @@ impl Project {
             ensure(ids.insert(page.id), "Project identifiers must be unique.")?;
             validate_text(&page.name, "Page name", crate::limits::MAX_NAME_CHARS, true)?;
             ensure(
-                is_hex_colour(&page.background),
-                "Boundary background must be a hex colour.",
+                crate::limits::is_page_background(&page.background),
+                "Boundary background must be a hex colour or transparent.",
             )?;
             validate_path(&page.path)?;
             ensure(
@@ -1774,4 +2136,58 @@ pub(crate) fn validate_path(path: &str) -> Result<()> {
         )?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod shared_code_tests {
+    use super::{BoundaryKind, PageSize, RootElements, SharedSizes};
+    use crate::PageCode;
+    use uuid::Uuid;
+
+    #[test]
+    fn shared_sizes_cow_keeps_untouched_sibling_code_shared() {
+        let html = "a".repeat(1024 * 1024);
+        let css = "b".repeat(1024 * 1024);
+        let js = "c".repeat(1024 * 1024);
+        let mut sizes = SharedSizes::from(vec![
+            PageSize {
+                id: Uuid::new_v4(),
+                label: "Desktop".into(),
+                width: 1440,
+                height: 900,
+                kind: BoundaryKind::Page,
+                x: 0.0,
+                y: 0.0,
+                elements: RootElements::default(),
+                code: None,
+            },
+            PageSize {
+                id: Uuid::new_v4(),
+                label: "Phone".into(),
+                width: 390,
+                height: 844,
+                kind: BoundaryKind::Page,
+                x: 1500.0,
+                y: 0.0,
+                elements: RootElements::default(),
+                code: Some(PageCode { html, css, js }.into()),
+            },
+        ]);
+        let snapshot = sizes.clone();
+        let before = snapshot[1].code.as_ref().unwrap();
+        let (h_ptr, c_ptr, j_ptr) = (
+            before.html.as_ptr(),
+            before.css.as_ptr(),
+            before.js.as_ptr(),
+        );
+        sizes[0].width = 1280;
+        let after = sizes[1].code.as_ref().unwrap();
+        assert_eq!(after.html.as_ptr(), h_ptr);
+        assert_eq!(after.css.as_ptr(), c_ptr);
+        assert_eq!(after.js.as_ptr(), j_ptr);
+        assert_eq!(
+            serde_json::to_value(after).unwrap(),
+            serde_json::to_value(after.as_ref()).unwrap(),
+        );
+    }
 }

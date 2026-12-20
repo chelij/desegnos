@@ -318,6 +318,23 @@ fn unique_file(used: &mut BTreeSet<String>, candidate: String) -> String {
 }
 
 pub fn plan_export(project: &Project, page_ids: &[Uuid], job_id: Uuid) -> Result<ExportPlan> {
+    plan_export_for(project, page_ids, job_id, true)
+}
+
+pub(crate) fn plan_canvas_export(
+    project: &Project,
+    page_ids: &[Uuid],
+    job_id: Uuid,
+) -> Result<ExportPlan> {
+    plan_export_for(project, page_ids, job_id, false)
+}
+
+fn plan_export_for(
+    project: &Project,
+    page_ids: &[Uuid],
+    job_id: Uuid,
+    responsive: bool,
+) -> Result<ExportPlan> {
     ensure(
         !job_id.is_nil(),
         "An export job needs a nonempty identifier.",
@@ -345,6 +362,11 @@ pub fn plan_export(project: &Project, page_ids: &[Uuid], job_id: Uuid) -> Result
         .copied()
         .filter(|page| page.output.needs_ai())
         .collect();
+    if responsive {
+        for page in &ai_pages {
+            responsive_export::check_unique_widths(page)?;
+        }
+    }
     let mut pointers: Vec<ExportPointerPlan> = Vec::new();
     let mut assets: BTreeMap<Uuid, ExportAssetPlan> = BTreeMap::new();
     let mut pages_json: Vec<serde_json::Value> = Vec::new();
@@ -495,8 +517,9 @@ pub fn plan_export(project: &Project, page_ids: &[Uuid], job_id: Uuid) -> Result
             "brief": project.brief,
             "identity": identity,
             "generationMode": match project.generation_mode {
-                GenerationMode::Fuzzy => "flexible",
-                GenerationMode::Strict => "precise",
+                GenerationMode::Global => "global",
+                GenerationMode::Page => "page",
+                GenerationMode::Element => "element",
             },
         },
         "pages": pages_json,
@@ -588,8 +611,9 @@ around it or a trailing period when the old comment has none.";
 
 fn mode_name(mode: GenerationMode) -> &'static str {
     match mode {
-        GenerationMode::Fuzzy => "fuzzy",
-        GenerationMode::Strict => "strict",
+        GenerationMode::Global => "global",
+        GenerationMode::Page => "page",
+        GenerationMode::Element => "element",
     }
 }
 
@@ -1117,7 +1141,16 @@ fn deterministic_bundle(
     // without a matching browser on the deterministic renderer.
     for (name, bytes) in rendered {
         ensure(
-            plan.pages.iter().any(|page| !page.output.needs_ai() && page.file == name),
+            plan.pages.iter().any(|page| {
+                !page.output.needs_ai()
+                    && (page.file == name
+                        || page.companion_file.as_deref() == Some(name.as_str())
+                        || (page.output == crate::model::OutputType::Image
+                            && page.file.strip_suffix(".png").is_some_and(|stem| {
+                                name == format!("{stem}@2x.png")
+                                    || name == format!("{stem}@3x.png")
+                            })))
+            }),
             "A rendered artifact does not belong to this export plan.",
         )?;
         files.insert(name, bytes);
@@ -1166,7 +1199,7 @@ fn deterministic_bundle(
 #[derive(Clone, Copy)]
 pub(crate) enum WebTarget {
     Site,
-    Canvas { page: Uuid, size: Uuid },
+    Canvas { page: Uuid, size: Uuid, render_tints: bool },
 }
 
 pub(crate) fn render_web_files(
@@ -1196,44 +1229,114 @@ pub(crate) fn render_web_files(
                 .map(|entry| entry.color_scheme.as_str()),
         );
         let default_script = crate::CanvasDocument::page_script(page.id);
+        let render_tints = !matches!(target, WebTarget::Canvas { render_tints: false, .. });
+        let is_site = matches!(target, WebTarget::Site);
         let render = |target: web_codegen::WebPage<'_>,
                           script: &str,
                           files: &mut BTreeMap<String, Vec<u8>>| {
-            web_codegen::render_page(project, plan, target, has_behaviours, &markers, files);
+            let defs = web_codegen::render_page(project, plan, target, has_behaviours, &markers, files);
             let code = target.layout.code.as_ref();
             if let Some(code) = code {
-                let artwork = web_codegen::authored_artwork_css(project, page, target.layout.id);
-                if !code.css.trim().is_empty() || !artwork.is_empty() {
-                    let mut css = if code.css.trim().is_empty() {
-                        files.remove(target.css_file).unwrap_or_default()
-                    } else {
-                        code.css.as_bytes().to_vec()
-                    };
-                    css.extend_from_slice(artwork.as_bytes());
-                    files.insert(target.css_file.to_owned(), css);
-                }
                 let script = (!code.js.trim().is_empty()).then(|| {
                     files.insert(script.to_owned(), code.js.as_bytes().to_vec());
                     script
                 });
-                let mut html = if code.html.trim().is_empty() {
+                let html = if code.html.trim().is_empty() {
                     String::from_utf8_lossy(&files[target.html_file]).into_owned()
                 } else if target.framed {
                     relink_layout_markup(&code.html, css_file, target.css_file, &default_script, script)
                 } else {
                     code.html.clone()
                 };
-                html = link_page_code(html, target.css_file, script, has_behaviours);
+                let (projected, model_css) =
+                    web_codegen::render_model_slots(project, plan, target, html, &markers, files);
+                let (projected, linked_css) = web_codegen::sync_linked_instances_in_code(
+                    project, plan, target, projected, &markers, files,
+                );
+                let artwork = web_codegen::authored_artwork_css(
+                    project, page, target.layout.id, &code.css, &projected,
+                );
+                if !code.css.trim().is_empty()
+                    || !artwork.is_empty()
+                    || !model_css.is_empty()
+                    || !linked_css.is_empty()
+                {
+                    if code.css.trim().is_empty() {
+                        let mut css = files.remove(target.css_file).unwrap_or_default();
+                        css.extend_from_slice(model_css.as_bytes());
+                        css.extend_from_slice(artwork.as_bytes());
+                        css.extend_from_slice(linked_css.as_bytes());
+                        files.insert(target.css_file.to_owned(), css);
+                    } else {
+                        let mut css = code.css.clone();
+                        css.push_str(&model_css);
+                        css.push_str(&artwork);
+                        css.push_str(&linked_css);
+                        if !project.styles.colours.is_empty()
+                            || !project.styles.text.is_empty()
+                            || !project.styles.tokens.is_empty()
+                        {
+                            crate::page_code::refresh_generated_style_tokens(
+                                &mut css,
+                                &String::from_utf8_lossy(&files[target.css_file]),
+                            );
+                        }
+                        files.insert(target.css_file.to_owned(), css.into_bytes());
+                    }
+                }
+                let html = link_page_code(projected, target.css_file, script, has_behaviours);
+                let html = if !code.html.trim().is_empty() {
+                    let elements =
+                        crate::elements::resolve_layout_elements(project, page, target.layout.id);
+                    let html = web_codegen::apply_authored_semantics(html, &elements);
+                    if is_site {
+                        web_codegen::apply_authored_seo(
+                            html,
+                            &project.styles.site_seo,
+                            project.styles.page_seo.get(&page.id),
+                            &page.name,
+                        )
+                    } else {
+                        html
+                    }
+                } else {
+                    html
+                };
                 files.insert(target.html_file.to_owned(), html.into_bytes());
             }
-            if target.framed && code.is_some_and(|code| !code.html.trim().is_empty()) {
+            if is_site
+                && let Some(html_bytes) = files.get(target.html_file)
+            {
+                let html = String::from_utf8_lossy(html_bytes).into_owned();
+                let css = files
+                    .get(target.css_file)
+                    .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
+                    .unwrap_or_default();
+                let elements =
+                    crate::elements::resolve_layout_elements(project, page, target.layout.id);
+                if let Some(updated) = inject_google_fonts_links(&html, &elements, &css) {
+                    files.insert(target.html_file.to_owned(), updated.into_bytes());
+                }
+            }
+            if render_tints && let Some(defs) = defs {
+                let html = &files[target.html_file];
+                let doc = dom_query::Document::from(String::from_utf8_lossy(html).as_ref());
+                doc.select("body").append_html(defs.as_str());
+                files.insert(target.html_file.to_owned(), doc.html().as_bytes().to_vec());
+            }
+            if target.framed {
                 let html = String::from_utf8_lossy(&files[target.html_file]);
-                let html = frame_navigation(&html, plan, planned);
+                let html = if code.is_some_and(|code| !code.html.trim().is_empty()) {
+                    frame_navigation(&html, plan, planned)
+                } else {
+                    responsive_export::add_navigation_to_generated_head(html.into_owned())
+                };
                 files.insert(target.html_file.to_owned(), html.into_bytes());
             }
         };
 
         if matches!(target, WebTarget::Site) && page.sizes.len() > 1 {
+            responsive_export::check_unique_widths(page)?;
             let points = responsive_export::breakpoints(page.sizes.iter().map(|size| size.width));
             let max_width = points.last().map(|point| point.width);
             let layouts: Vec<_> = page.sizes.iter().map(|size| {
@@ -1260,11 +1363,19 @@ pub(crate) fn render_web_files(
                 responsive_export::Frame { file: &layout.html, label: &size.label }
             }).collect();
             let shell = responsive_export::framed_shell(&page.name, scheme, css_file, &points, &frames);
-            files.insert(planned.file.clone(), shell.html.into_bytes());
+            let shell_html = web_codegen::apply_authored_seo(
+                shell.html,
+                &project.styles.site_seo,
+                project.styles.page_seo.get(&page.id),
+                &page.name,
+            );
+            files.insert(planned.file.clone(), shell_html.into_bytes());
             files.insert(css_file.to_owned(), shell.css.into_bytes());
+            files.entry(responsive_export::NAVIGATION_PATH.to_owned())
+                .or_insert_with(|| responsive_export::NAVIGATION_SCRIPT.to_vec());
         } else {
             let active = match target {
-                WebTarget::Canvas { page: id, size } if id == page.id => page
+                WebTarget::Canvas { page: id, size, .. } if id == page.id => page
                     .size(size)
                     .ok_or_else(|| Error("The rendered layout no longer exists.".into()))?,
                 _ => page.base_size(),
@@ -1315,17 +1426,16 @@ fn relink_layout_markup(
     document.html().to_string()
 }
 
-/// Navigate out of the variant for normal links. Fragment-only links stay in
-/// the same document, and explicit target/download choices belong to the author.
+/// Keep public routes in the shell while author styles and scripts run inside
+/// independent responsive layout documents. Explicit author targets still win.
 fn frame_navigation(html: &str, plan: &ExportPlan, owner: &ExportPagePlan) -> String {
     let document = dom_query::Document::from(html);
     let authored_target = document.select("base[target]").exists();
+    let authored_base = document.select("base[href]").exists();
     let links = document.select("a[href],area[href]");
-    let mut changed = false;
     for script in document.select("script:not([src])").nodes() {
         if let Some(rebased) = web_codegen::inherit_saved_embed_chain(&script.text()) {
             script.set_text(rebased);
-            changed = true;
         }
     }
     for node in links.nodes() {
@@ -1343,27 +1453,70 @@ fn frame_navigation(html: &str, plan: &ExportPlan, owner: &ExportPagePlan) -> St
             continue;
         }
         let destination = destination.strip_prefix("./").unwrap_or(destination);
-        if let Some(page) = plan.pages.iter().find(|page| {
+        // A query-relative link otherwise escapes with the private variant
+        // filename, bypassing the public responsive route on the next load.
+        if destination.is_empty()
+            && suffix.starts_with('?')
+            && !authored_base
+            && !authored_target
+            && node.attr("target").is_none()
+        {
+            node.set_attr("href", &format!("{}{suffix}", owner.file));
+        } else if let Some(page) = plan.pages.iter().find(|page| {
             !page.file.is_empty() && (destination == page.path || destination == page.file)
         }) {
             if page.page_id == owner.page_id && suffix.starts_with('#') && node.attr("target").is_none()
                 && !authored_target
             {
                 node.set_attr("href", suffix);
-                changed = true;
                 continue;
             }
             if destination != page.file {
                 node.set_attr("href", &format!("{}{suffix}", page.file));
-                changed = true;
             }
         }
         if !authored_target && node.attr("target").is_none() {
             node.set_attr("target", "_parent");
-            changed = true;
         }
     }
-    if changed { document.html().to_string() } else { html.to_owned() }
+    if !authored_target && !authored_base {
+        for form in document.select("form:not([target])").nodes() {
+            if !form.attr("method").is_none_or(|method| method.trim().eq_ignore_ascii_case("get")) {
+                continue;
+            }
+            let action = form.attr("action").unwrap_or_default();
+            let action = action.trim();
+            let (destination, suffix) = action.split_at(action.find(['#', '?']).unwrap_or(action.len()));
+            let destination = destination.strip_prefix("./").unwrap_or(destination);
+            let page = if destination.is_empty() {
+                Some(owner)
+            } else {
+                plan.pages.iter().find(|page| {
+                    page.output == crate::model::OutputType::Webpage
+                        && (destination == page.path
+                            || destination.trim_start_matches('/') == page.file
+                                && !destination.starts_with("//"))
+                })
+            };
+            if let Some(page) = page {
+                form.set_attr("action", &format!("{}{suffix}", page.file));
+                form.set_attr("target", "_parent");
+            }
+        }
+    }
+
+    // Place the same-origin asset synchronously before authored scripts,
+    // after preceding metadata including the author's CSP. If the author
+    // supplies a URL base, don't resolve our asset against that unknown URL.
+    if !authored_base {
+        let first_script = document.select("head > script").first();
+        if first_script.exists() {
+            first_script.before_html(responsive_export::navigation_tag());
+        } else {
+            document.select("head").append_html(responsive_export::navigation_tag());
+        }
+    }
+    document.html().to_string()
 }
 
 fn link_page_code(mut html: String, css_file: &str, script: Option<&str>, behaviours: bool) -> String {
@@ -1392,6 +1545,205 @@ fn link_page_code(mut html: String, css_file: &str, script: Option<&str>, behavi
     html
 }
 
+fn is_system_or_generic_font(family: &str) -> bool {
+    matches!(
+        family.to_ascii_lowercase().as_str(),
+        "" | "archivo"
+            | "sans-serif"
+            | "serif"
+            | "monospace"
+            | "cursive"
+            | "fantasy"
+            | "system-ui"
+            | "ui-sans-serif"
+            | "ui-serif"
+            | "ui-monospace"
+            | "ui-rounded"
+            | "-apple-system"
+            | "blinkmacsystemfont"
+            | "emoji"
+            | "math"
+            | "fangsong"
+            | "inherit"
+            | "initial"
+            | "unset"
+            | "revert"
+            | "arial"
+            | "helvetica"
+            | "helvetica neue"
+            | "times new roman"
+            | "times"
+            | "georgia"
+            | "courier new"
+            | "courier"
+            | "verdana"
+            | "tahoma"
+            | "trebuchet ms"
+            | "segoe ui"
+            | "impact"
+            | "comic sans ms"
+            | "lucida console"
+            | "lucida sans unicode"
+            | "palatino"
+            | "palatino linotype"
+            | "garamond"
+            | "bookman"
+            | "sf pro"
+            | "sf pro display"
+            | "sf pro text"
+            | "sf mono"
+            | "menlo"
+            | "monaco"
+            | "consolas"
+            | "liberation sans"
+            | "liberation serif"
+            | "liberation mono"
+            | "dejavu sans"
+            | "dejavu serif"
+            | "dejavu sans mono"
+            | "noto color emoji"
+            | "apple color emoji"
+            | "segoe ui emoji"
+            | "segoe ui symbol"
+    )
+}
+
+fn primary_font_family(raw: &str) -> Option<String> {
+    let first = raw.split(',').next()?.trim();
+    if first.is_empty() || first.contains("var(") {
+        return None;
+    }
+    let clean = first.trim_matches(['"', '\'']).trim();
+    if clean.is_empty() || is_system_or_generic_font(clean) {
+        return None;
+    }
+    if !clean
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | '_'))
+    {
+        return None;
+    }
+    Some(clean.to_owned())
+}
+
+fn collect_element_webfonts(
+    elements: &[Element],
+    families: &mut BTreeMap<String, (String, BTreeSet<u16>)>,
+) {
+    for el in elements {
+        if let Some(name) = primary_font_family(&el.style.text_style.font_family) {
+            let key = name.to_ascii_lowercase();
+            let weight = el.style.text_style.weight.clamp(100, 900);
+            families
+                .entry(key)
+                .or_insert_with(|| (name, BTreeSet::new()))
+                .1
+                .insert(weight);
+        }
+        collect_element_webfonts(&el.children, families);
+    }
+}
+
+fn collect_css_webfonts(
+    css: &str,
+    families: &mut BTreeMap<String, (String, BTreeSet<u16>)>,
+    defined_faces: &mut BTreeSet<String>,
+) {
+    for block in crate::page_code::scan_blocks(css) {
+        let header = css[block.header_start..block.header_end].trim();
+        let body = &css[block.body_start..block.body_end];
+        if header.eq_ignore_ascii_case("@font-face") {
+            for (prop, val) in crate::page_code::parse_declarations(body) {
+                if prop.eq_ignore_ascii_case("font-family") {
+                    let clean = val.trim().trim_matches(['"', '\'']).trim();
+                    if !clean.is_empty() {
+                        defined_faces.insert(clean.to_ascii_lowercase());
+                    }
+                }
+            }
+            continue;
+        }
+        if header.starts_with('@') {
+            collect_css_webfonts(body, families, defined_faces);
+            continue;
+        }
+        for (prop, val) in crate::page_code::parse_declarations(body) {
+            if prop.eq_ignore_ascii_case("font-family")
+                && let Some(name) = primary_font_family(&val)
+            {
+                let key = name.to_ascii_lowercase();
+                families
+                    .entry(key)
+                    .or_insert_with(|| (name, BTreeSet::new()));
+            }
+        }
+    }
+}
+
+/// Builds Google Fonts `<link>` tags for non-system, non-`@font-face` webfonts
+/// used by the layout's elements or CSS, and injects them into `<head>`.
+pub fn inject_google_fonts_links(
+    html: &str,
+    elements: &[Element],
+    css: &str,
+) -> Option<String> {
+    let mut families: BTreeMap<String, (String, BTreeSet<u16>)> = BTreeMap::new();
+    let mut defined_faces: BTreeSet<String> = BTreeSet::new();
+    collect_element_webfonts(elements, &mut families);
+    collect_css_webfonts(css, &mut families, &mut defined_faces);
+    families.retain(|key, (name, _)| {
+        if defined_faces.contains(key) {
+            return false;
+        }
+        let encoded = name.replace(' ', "+");
+        let already_linked = html.contains("fonts.googleapis.com")
+            && (html.contains(&format!("family={encoded}"))
+                || html.contains(&format!("family={}", name.replace(' ', "%20"))));
+        !already_linked
+    });
+    if families.is_empty() {
+        return None;
+    }
+    let mut params = Vec::with_capacity(families.len());
+    for (_, (name, weights)) in families {
+        let encoded = name.replace(' ', "+");
+        let wght = if weights.is_empty() {
+            "400;500;600;700".to_owned()
+        } else {
+            weights
+                .into_iter()
+                .map(|w| w.to_string())
+                .collect::<Vec<_>>()
+                .join(";")
+        };
+        params.push(format!("family={encoded}:wght@{wght}"));
+    }
+    let href = format!(
+        "https://fonts.googleapis.com/css2?{}&amp;display=swap",
+        params.join("&amp;")
+    );
+    let mut tags = String::new();
+    if !html.contains("https://fonts.googleapis.com") {
+        tags.push_str("<link rel=\"preconnect\" href=\"https://fonts.googleapis.com\">");
+    }
+    if !html.contains("https://fonts.gstatic.com") {
+        tags.push_str(
+            "<link rel=\"preconnect\" href=\"https://fonts.gstatic.com\" crossorigin>",
+        );
+    }
+    tags.push_str(&format!("<link rel=\"stylesheet\" href=\"{href}\">"));
+
+    let mut out = html.to_owned();
+    if let Some(at) = out.find("</head>") {
+        out.insert_str(at, &tags);
+    } else if let Some(at) = out.find("<body") {
+        out.insert_str(at, &format!("<head>{tags}</head>"));
+    } else {
+        out = format!("<!doctype html><html><head>{tags}</head><body>{out}</body></html>");
+    }
+    Some(out)
+}
+
 fn add_direct_outputs(
     project: &Project,
     plan: &ExportPlan,
@@ -1406,13 +1758,42 @@ fn add_direct_outputs(
         && !slides.is_empty()
         && !files.contains_key(&output.file)
     {
+        let master_page = project
+            .styles
+            .slide_deck
+            .master_page_id
+            .and_then(|id| project.pages.iter().find(|p| p.id == id))
+            .filter(|p| p.output == crate::model::OutputType::Slide);
+        let show_numbers = project.styles.slide_deck.show_slide_numbers;
+        let total = slides.len();
         let mut render = Vec::new();
-        for page in &slides {
-            render.push(crate::render::RenderPage::new(
-                project,
-                page,
-                page.base_size_id(),
-            )?);
+        for (idx, page) in slides.iter().enumerate() {
+            let mut rp = crate::render::RenderPage::new(project, page, page.base_size_id())?;
+            if let Some(master) = master_page
+                && master.id != page.id
+            {
+                let mut combined =
+                    crate::elements::resolve_layout_elements(project, master, master.base_size_id());
+                combined.extend(rp.elements);
+                rp.elements = combined;
+            }
+            if show_numbers {
+                let mut badge = crate::element_edit::empty_element(
+                    crate::elements::ElementKind::Text,
+                    crate::model::Rect {
+                        x: (rp.width - 96.0).max(0.0),
+                        y: (rp.height - 36.0).max(0.0),
+                        width: 80.0,
+                        height: 24.0,
+                    },
+                );
+                badge.text = format!("{} / {total}", idx + 1);
+                badge.style.text_style.size = 14.0;
+                badge.style.text_style.color = "#64748b".into();
+                badge.style.text_style.align = crate::elements::TextAlign::Right;
+                rp.elements.push(badge);
+            }
+            render.push(rp);
         }
         files.insert(
             output.file.clone(),
@@ -1437,7 +1818,7 @@ fn add_direct_outputs(
         let render = crate::render::RenderPage::new(project, source, source.base_size_id())?;
         if files.contains_key(&png) {
             let authored = source.base_size().code.is_some();
-            if !authored && is_vector_representable(&render.elements) {
+            if !authored && !files.contains_key(svg) && is_vector_representable(&render.elements) {
                 files.insert(
                     svg.clone(),
                     crate::render::boundary_svg_for_render(project, &render).into_bytes(),
@@ -1733,18 +2114,7 @@ fn collect_pictures(
         if let Some(picture) = element.image
             && let std::collections::btree_map::Entry::Vacant(entry) = assets.entry(picture)
         {
-            let extension = project
-                .picture_bytes(picture)
-                .map(|(mime, _)| match mime.as_str() {
-                    "image/png" => "png",
-                    "image/jpeg" => "jpg",
-                    "image/webp" => "webp",
-                    "image/gif" => "gif",
-                    "image/svg+xml" => "svg",
-                    _ => "bin",
-                })
-                .unwrap_or("bin");
-            let path = format!("assets/{}.{}", picture.simple(), extension);
+            let path = picture_export_path_for_mime(picture, project.picture_mime(picture).as_deref());
             entry.insert(ExportAssetPlan {
                 picture_id: picture,
                 path,
@@ -1753,6 +2123,26 @@ fn collect_pictures(
         }
         collect_pictures(project, &element.children, assets);
     }
+}
+
+pub(crate) fn picture_export_path_for_mime(picture: Uuid, mime: Option<&str>) -> String {
+    let extension = match mime {
+        Some("image/png") => "png",
+        Some("image/jpeg") => "jpg",
+        Some("image/webp") => "webp",
+        Some("image/gif") => "gif",
+        Some("image/svg+xml") => "svg",
+        _ => "bin",
+    };
+    format!("assets/{}.{}", picture.simple(), extension)
+}
+
+#[allow(dead_code)]
+pub(crate) fn picture_export_path(picture: Uuid, uri: Option<&str>) -> String {
+    let mime = uri
+        .and_then(|uri| crate::limits::split_image_data_uri(uri).ok())
+        .map(|(mime, _)| mime);
+    picture_export_path_for_mime(picture, mime)
 }
 
 fn collect_attachments(
@@ -1913,11 +2303,11 @@ mod tests {
             element.text = "Same design".into();
             project.pages[0].sizes[0].elements.push(element);
             let mut expected = if authored {
-                project.pages[0].sizes[0].code = Some(crate::PageCode {
+                project.pages[0].sizes[0].code = Some((crate::PageCode {
                     html: "<body><h1>Same design</h1></body>".into(),
                     css: "body{background:#eee}".into(),
                     js: "document.body.dataset.ready='yes'".into(),
-                });
+                }).into());
                 BTreeMap::from([
                     ("index.css", "65a3415c47d1a10efa8cf92e1c82cfed3d1fa4b2c16aa4fefdfc671aa3db3d9c"),
                     ("index.html", "39149b29943ba69288e529fbf6d5e0bf1ae9aa4d8b56b65ef52e6b3c8ec239b4"),
@@ -1928,9 +2318,9 @@ mod tests {
                     ("index.css", if bundled {
                         "d92331f03bc165bd3d1465407872a7936df2ff0b8f86c3e07ecc264705d2215e"
                     } else {
-                        "46f942336ea31b27c7d8ac4b0d341042249105dfda31b39db54d5e200449c9ce"
+                        "104d4f09eccbcd1b802b09347805a06b80f0b00380aa8899d63f8d1386dc1ff8"
                     }),
-                    ("index.html", "fb768da479b4391b773e6601d1f081ad99974dfb29a86cc646e29ae03756cb26"),
+                    ("index.html", "d3ed9a5c7ca20fdaed736f43fd3bfdbf30c817f879a1307e4961be85999b540f"),
                 ])
             };
             if bundled {
@@ -1955,20 +2345,25 @@ mod tests {
         let desktop = project.pages[0].base_size_id();
         let script = crate::CanvasDocument::page_script(index);
         let author = |name: &str, colour: &str| crate::PageCode {
-            html: format!("<html><head><title>{name}</title><link rel=\"stylesheet\" href=\"index.css\"><script src=\"{script}\" defer></script></head><body><h1 id=\"top\">{name}</h1><a href=\"/about?from=home\">About</a><a href=\"#top\">Top</a><a href=\"index.html#top\">Local</a></body></html>"),
+            html: format!(r##"<html><head><title>{name}</title><link rel="stylesheet" href="index.css"><script src="{script}" defer></script></head><body>
+                <h1 id="top">{name}</h1><a href="/about?from=home">About</a><a href="#top">Top</a>
+                <a href="index.html#top">Local</a><a href="?sort=price">Sort</a>
+                <form id="search" action="/about#results"><input name="search"><button>Go</button></form>
+                <form id="local" method="get"><button>Refresh</button></form>
+                <form id="explicit" action="/about" target="_self"><button>Stay</button></form>
+                <form id="posts" method="post" action="/about"><button>Send</button></form>
+                <form id="external" action="https://example.com/search"><button>External</button></form>
+                </body></html>"##),
             css: format!("body{{background:{colour}}}"),
             js: format!("document.body.dataset.active='{name}'"),
         };
-        project.pages[0].sizes[0].code = Some(author("Desktop", "purple"));
+        project.pages[0].sizes[0].code = Some((author("Desktop", "purple")).into());
         let mut mobile = project.pages[0].base_size().clone();
         mobile.id = Uuid::new_v4();
+        mobile.label = "Mobile".into();
         mobile.width = 390;
         mobile.height = 844;
-        mobile.code = Some(author("Excluded duplicate", "yellow"));
-        let stale = mobile.id;
-        project.pages[0].sizes.push(mobile.clone());
-        mobile.id = Uuid::new_v4();
-        mobile.code = Some(author("Mobile", "tomato"));
+        mobile.code = Some((author("Mobile", "tomato")).into());
         let phone = mobile.id;
         project.pages[0].sizes.push(mobile);
         let mut about = project.pages[0].clone();
@@ -1984,13 +2379,11 @@ mod tests {
         let text = |path: &str| std::str::from_utf8(&bundle.files[path]).unwrap();
         let desktop = responsive_export::layout_files("index.html", desktop.as_u128());
         let mobile = responsive_export::layout_files("index.html", phone.as_u128());
-        let stale = responsive_export::layout_files("index.html", stale.as_u128());
         let shell = dom_query::Document::from(text("index.html"));
         let frames = shell.select("iframe[src]");
         let sources: Vec<_> = frames.nodes().iter().map(|node| node.attr("src").unwrap().to_string()).collect();
         assert_eq!(sources, [mobile.html.as_str(), desktop.html.as_str()]);
         assert_eq!(shell.select("script").length(), 0);
-        assert!(!bundle.files.contains_key(&stale.html));
         lightningcss::stylesheet::StyleSheet::parse(text("index.css"), Default::default()).unwrap();
         for (files, expected, other, color) in [
             (&desktop, "Desktop", "Mobile", "purple"),
@@ -2000,10 +2393,22 @@ mod tests {
             assert_eq!(variant.select("h1").text().to_string(), expected);
             assert!(!text(&files.html).contains(other));
             assert_eq!(variant.select("link[rel=stylesheet]").attr("href").unwrap().to_string(), files.css);
-            assert_eq!(variant.select("script[src]").attr("src").unwrap().to_string(), files.js);
+            let scripts = variant.select("script[src]");
+            let sources: Vec<_> = scripts.nodes().iter()
+                .map(|script| script.attr("src").unwrap().to_string()).collect();
+            assert_eq!(sources, [responsive_export::NAVIGATION_PATH, files.js.as_str()]);
+            assert_eq!(bundle.files[responsive_export::NAVIGATION_PATH], responsive_export::NAVIGATION_SCRIPT);
             assert_eq!(variant.select("a[href='about.html?from=home']").attr("target").unwrap().to_string(), "_parent");
             assert_eq!(variant.select("a[href='#top']").length(), 2);
             assert!(!variant.select("a[href='#top']").has_attr("target"));
+            assert_eq!(variant.select("a[href='index.html?sort=price']").attr("target").as_deref(), Some("_parent"));
+            assert_eq!(variant.select("#search").attr("action").as_deref(), Some("about.html#results"));
+            assert_eq!(variant.select("#search").attr("target").as_deref(), Some("_parent"));
+            assert_eq!(variant.select("#local").attr("action").as_deref(), Some("index.html"));
+            assert_eq!(variant.select("#local").attr("target").as_deref(), Some("_parent"));
+            assert_eq!(variant.select("#explicit").attr("target").as_deref(), Some("_self"));
+            assert!(!variant.select("#posts").has_attr("target"));
+            assert!(!variant.select("#external").has_attr("target"));
             assert!(text(&files.css).contains(color));
             assert!(text(&files.js).contains(expected));
         }
@@ -2037,5 +2442,50 @@ mod tests {
                 .files,
             prepared.files
         );
+    }
+
+    #[test]
+    fn google_fonts_stylesheet_is_injected_only_for_non_system_webfonts() {
+        let mut project = Project::new(
+            "Webfonts".into(),
+            Viewport { width: 1280, height: 800 },
+            Appearance::Light,
+        )
+        .unwrap();
+        let mut heading = crate::element_edit::empty_element(
+            ElementKind::Text,
+            crate::Rect { x: 40., y: 40., width: 400., height: 60. },
+        );
+        heading.text = "Editorial".into();
+        heading.style.text_style.font_family = "Playfair Display".into();
+        heading.style.text_style.weight = 700;
+        let mut body = crate::element_edit::empty_element(
+            ElementKind::Text,
+            crate::Rect { x: 40., y: 120., width: 400., height: 40. },
+        );
+        body.text = "Body copy".into();
+        body.style.text_style.font_family = "Inter, sans-serif".into();
+        body.style.text_style.weight = 400;
+        project.pages[0].sizes[0].elements.push(heading);
+        project.pages[0].sizes[0].elements.push(body);
+
+        let bundle = direct_export_bundle(&project, &[]).unwrap();
+        let html = std::str::from_utf8(&bundle.files["index.html"]).unwrap();
+        assert!(html.contains("https://fonts.googleapis.com/css2?"), "{html}");
+        assert!(html.contains("family=Inter:wght@400"), "{html}");
+        assert!(html.contains("family=Playfair+Display:wght@700"), "{html}");
+        assert!(html.contains("display=swap"), "{html}");
+
+        // Authored CSS webfont also triggers injection, while an already-linked font is not duplicated.
+        let authored_html = "<!doctype html><html><head><title>T</title></head><body><h1>Hi</h1></body></html>";
+        let authored_css = "h1 { font-family: \"Space Grotesk\", sans-serif; }";
+        let injected = inject_google_fonts_links(authored_html, &[], authored_css)
+            .expect("should inject Space Grotesk");
+        assert!(injected.contains("family=Space+Grotesk:wght@400;500;600;700"));
+        assert!(inject_google_fonts_links(&injected, &[], authored_css).is_none());
+
+        // Local @font-face or Archivo/system-ui never injects Google Fonts.
+        let local_css = "@font-face { font-family: 'CustomFace'; src: url(a.woff2); } h1 { font-family: 'CustomFace', Archivo, system-ui; }";
+        assert!(inject_google_fonts_links(authored_html, &[], local_css).is_none());
     }
 }

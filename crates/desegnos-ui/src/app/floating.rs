@@ -133,6 +133,7 @@ struct Gesture {
 #[derive(Default)]
 pub(super) struct FloatingPanels {
     rects: BTreeMap<&'static str, Rect>,
+    resized: std::collections::BTreeSet<&'static str>,
     gesture: Option<Gesture>,
 }
 
@@ -145,11 +146,22 @@ impl FloatingPanels {
         }
     }
 
+    fn resolve(&self, panel: &str, default: Rect, limits: Limits) -> Rect {
+        let base = match self.rects.get(panel).copied() {
+            Some(stored) if self.resized.contains(panel) => stored,
+            Some(stored) => Rect {
+                x: stored.x,
+                y: stored.y,
+                width: default.width,
+                height: default.height,
+            },
+            None => default,
+        };
+        limits.clamp(base, Self::min_height(panel))
+    }
+
     pub(super) fn rect(&self, panel: &str, default: Rect, window: &Window) -> Rect {
-        Limits::viewport(window).clamp(
-            self.rects.get(panel).copied().unwrap_or(default),
-            Self::min_height(panel),
-        )
+        self.resolve(panel, default, Limits::viewport(window))
     }
 
     pub(super) fn dragging(&self) -> bool {
@@ -160,18 +172,29 @@ impl FloatingPanels {
         self.gesture.take().is_some()
     }
 
+    fn apply_gesture(&mut self, gesture: Gesture, delta: [f64; 2], limits: Limits) {
+        if !matches!(gesture.handle, Handle::Move) {
+            self.resized.insert(gesture.panel);
+        }
+        self.rects.insert(
+            gesture.panel,
+            transform(
+                gesture.rect,
+                gesture.handle,
+                delta,
+                limits,
+                gesture.min_height,
+            ),
+        );
+    }
+
     fn update(&mut self, at: Point<Pixels>, window: &Window) {
         if let Some(gesture) = self.gesture {
             let delta = at - gesture.start;
-            self.rects.insert(
-                gesture.panel,
-                transform(
-                    gesture.rect,
-                    gesture.handle,
-                    [delta.x.into(), delta.y.into()],
-                    Limits::viewport(window),
-                    gesture.min_height,
-                ),
+            self.apply_gesture(
+                gesture,
+                [delta.x.into(), delta.y.into()],
+                Limits::viewport(window),
             );
         }
     }
@@ -396,5 +419,46 @@ mod tests {
         assert_eq!((r.x + r.width, r.y + r.height), (v.right, v.bottom));
         let r2 = transform(r, Handle::Resize(-1, 1), [400., -400.], v, MIN_HEIGHT);
         assert_eq!(r, r2);
+    }
+
+    #[test]
+    fn move_preserves_auto_fit_height_while_explicit_resize_takes_precedence() {
+        use super::{FloatingPanels, Gesture};
+        let limits = Limits::new(1280., 900.);
+        let mut panels = FloatingPanels::default();
+        let initial = Rect { x: 500., y: 60., width: 380., height: 540. };
+        assert_eq!(panels.resolve("grid", initial, limits).height, 540.);
+
+        // Dragging the title bar moves position only; adding guides still grows height.
+        panels.apply_gesture(
+            Gesture {
+                panel: "grid",
+                handle: Handle::Move,
+                start: gpui::point(gpui::px(0.), gpui::px(0.)),
+                rect: initial,
+                min_height: MIN_HEIGHT,
+            },
+            [-120., 40.],
+            limits,
+        );
+        let with_guides = Rect { x: 500., y: 60., width: 380., height: 648. };
+        let after_move = panels.resolve("grid", with_guides, limits);
+        assert_eq!((after_move.x, after_move.y), (380., 100.));
+        assert_eq!(after_move.height, 648.);
+
+        // Explicit resize locks the user's chosen height even when default auto-fit changes.
+        panels.apply_gesture(
+            Gesture {
+                panel: "grid",
+                handle: Handle::Resize(0, 1),
+                start: gpui::point(gpui::px(0.), gpui::px(0.)),
+                rect: after_move,
+                min_height: MIN_HEIGHT,
+            },
+            [0., -200.],
+            limits,
+        );
+        let after_resize = panels.resolve("grid", with_guides, limits);
+        assert_eq!(after_resize.height, 448.);
     }
 }

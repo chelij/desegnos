@@ -113,7 +113,7 @@ fn copy_ids(project: &Project) -> (BTreeSet<Uuid>, BTreeSet<Uuid>) {
     for page in &project.pages {
         for size in &page.sizes {
             collect_ids(&size.elements, &mut used);
-            used.extend(code_ids(size.code.as_ref()));
+            used.extend(code_ids(size.code.as_deref()));
         }
     }
     (fixed, used)
@@ -133,7 +133,7 @@ fn copy_content(
     materialize(
         &mut destination,
         resolve_elements(project, &source.elements),
-        source.code.as_ref(),
+        source.code.as_deref(),
         project.id,
         page_id,
         false,
@@ -229,7 +229,7 @@ fn materialize(
     }
     let code = code.map(|code| rewrite_code(code, &map));
     size.elements = roots.into();
-    size.code = code;
+    size.code = code.map(Into::into);
     map
 }
 
@@ -853,7 +853,7 @@ mod tests {
         collect_ids(&copy.elements, &mut copy_ids);
         assert_eq!(old_ids.len(), copy_ids.len());
         assert!(old_ids.is_disjoint(&copy_ids));
-        assert!(code_ids(old.code.as_ref()).is_disjoint(&code_ids(copy.code.as_ref())));
+        assert!(code_ids(old.code.as_deref()).is_disjoint(&code_ids(copy.code.as_deref())));
         assert!(copy.code.unwrap().html.contains("id=\"heading\""));
     }
 

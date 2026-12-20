@@ -19,11 +19,10 @@ export const floatingPanelTarget = {
   id:randomUUID(), name:'Clipboard target', color:'#e51ba9', rect:{x:84,y:180,width:130,height:245},
 };
 export const floatingPanelCode = {
-  html: `<!doctype html><html><body><main><div id="clipboard-target" data-d="${floatingPanelTarget.id}"></div></main></body></html>`,
+  html: `<!doctype html><html><body><main><button type="button" id="clipboard-target" data-d="${floatingPanelTarget.id}"></button></main></body></html>`,
   css: 'html,body{margin:0;background:#463356}main{height:900px}'
-    + '#clipboard-target,main::after{content:"";position:absolute;display:block}'
-    + '#clipboard-target{background:#e51ba9;left:84px;top:180px;width:130px;height:245px}'
-    + 'main::after{background:#26d5cf;left:220px;top:510px;width:290px;height:89px}',
+    + '#clipboard-target{appearance:none;border:0;padding:0;position:absolute;display:block;background:#e51ba9;left:84px;top:180px;width:130px;height:245px}'
+    + 'main::after{content:"";position:absolute;display:block;background:#26d5cf;left:220px;top:510px;width:290px;height:89px}',
   js: '',
 };
 
@@ -44,10 +43,13 @@ export async function prepareFloatingPanel(project) {
     {role:'user',text:latestPrompt},
     {role:'assistant',text:'The sample is ready.'},
   ];
+  const changed = page.sizes[0].elements?.find(layer=>layer.id===floatingPanelTarget.id);
   await writeFile(join(records, requestId+'.json'), JSON.stringify({
-    projectId:project.id, requestId, source:'inline', createdAt:'2026-12-01T12:00:00Z',
-    status:'message', summary:reply, error:null, pageId:page.id, sizeId:page.sizes[0].id,
+    projectId:project.id, owner:project.requestOwner, requestId, source:'inline', createdAt:'2026-12-01T12:00:00Z',
+    status:changed?'applied':'message', summary:reply, error:null, pageId:page.id, sizeId:page.sizes[0].id,
     elementIds:[], history,
+    ...(changed?{changes:{layers:[{id:changed.id,pageId:page.id,sizeId:page.sizes[0].id,name:changed.name,
+      layout:page.sizes[0].label,change:'changed'}],otherLayers:0,pageCode:false}}:{}),
   }), {mode:0o600});
   const requests = [];
   const server = createServer(async (req, res) => {
@@ -58,7 +60,7 @@ export async function prepareFloatingPanel(project) {
     for await (const chunk of req) chunks.push(chunk);
     requests.push(Buffer.concat(chunks).toString('utf8'));
     res.end(JSON.stringify({choices:[{finish_reason:'stop',
-      message:{role:'assistant',content:'The short panel sent its reply.'}}]}));
+      message:{role:'assistant',content:'Signup form added'}}]}));
   });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
@@ -84,7 +86,7 @@ import sys
 im=Image.open(sys.argv[1]).convert('L').crop(tuple(map(int, sys.argv[2:6])))
 if sys.argv[6]=='true': im=ImageOps.invert(im)
 ImageOps.autocontrast(im).resize((im.width*3, im.height*3), Image.Resampling.LANCZOS).save(sys.argv[1]+'.ocr.png')
-`, path, left, top, right, bottom, invert].map(String));
+`, path, Math.floor(left), Math.floor(top), Math.ceil(right), Math.ceil(bottom), invert].map(String));
   const {stdout:tsv} = await exec('tesseract', [path+'.ocr.png','stdout','--psm',invert?'7':'11','tsv']);
   const rows = tsv.split('\n').map(line => line.split('\t')).filter(c => c[11]);
   return rows.map(c => ({line:c.slice(1,5).join(':'), text:c[11],
@@ -135,7 +137,9 @@ print(json.dumps(dict(left=start-1,top=top-1,right=end+2,bottom=bottom+2)))
   return JSON.parse(stdout);
 }
 
-async function clipboardText() {
+export async function clipboardText() {
+  assert.match(process.env.DISPLAY ?? '',/^:(9\d|[1-9]\d{2,})(\.\d+)?$/);
+  assert.notEqual(process.env.DISPLAY,process.env.DESEGNOS_DESKTOP_DISPLAY);
   const {stdout} = await exec('python3',['-c',`
 import ctypes as c, json
 gtk=c.CDLL('libgtk-3.so.0')
@@ -186,7 +190,7 @@ export async function verifyFloatingPanel({folder,input,shot,key,window,requests
   await click(middle(layer));
   await delay(300);
   await key('c',['Control']);
-  assert.equal(await clipboardText(), floatingPanelTarget.name,
+  assert.equal(await clipboardText(), 'Desegnos authored artwork',
     'Checking panel copy with a real, copyable canvas layer still selected');
   const before = await capture('floating-panel-before');
   await open();
@@ -219,6 +223,7 @@ export async function verifyFloatingPanel({folder,input,shot,key,window,requests
 
   const record = await find('floating-panel-history-row',r,latestPrompt);
   await click(middle(record));
+  await find('floating-panel-edited-layer',r,'Clipboard target');
   const copyWord = async (label, expected) => {
     const word = await find('floating-panel-'+label,r,label);
     const start = middle(word);
@@ -229,6 +234,7 @@ export async function verifyFloatingPanel({folder,input,shot,key,window,requests
     assert.match(text ?? '',expected,`Ctrl+C must copy selected ${label} from the panel, got ${JSON.stringify(text)}`);
   };
   await copyWord('quartz',/quartz/i);
+  await input({action:'wheel',point:{x:r.left+130,y:r.top+157},direction:'down',count:2});
   await copyWord('summit',/summit/i);
   const selected = await bounds('floating-panel-text-selected');
   assert.deepEqual(selected,r,'Dragging message text must not drag or resize the card');
@@ -280,20 +286,31 @@ print(json.dumps(results))
     {...content,left:r.left+11,right:r.right-11,top:r.bottom-51,bottom:r.bottom-10},
     'Send reply',true);
   // The label sits above the multiline editor, rather than inside its input.
-  await click({x:field.left+40,y:field.top+field.height+22});
+  await click({x:r.right-37,y:field.top+field.height+22});
   await input({action:'text',text:followUp});
   await find('floating-panel-short-reply-entered',content,followUp);
   await click(middle(send));
   for(let i=0;i<60 && !requests.length;i++) await delay(100);
   assert.equal(requests.length,1,'Send reply remains actionable after scrolling the short panel');
   assert.ok(requests[0].includes(followUp),'The loopback provider received the entered follow-up');
+  assert.doesNotMatch(requests[0],/Amber quartz|Violet summit|Finish the sample/,
+    'The archived record can anchor a new request but cannot feed its prior messages to the AI');
   assert.equal((await input({action:'inspect'})).window.title,'Floating panel fixture — Desegnos');
+  await click({x:r.right-15,y:r.top+18});
+  await input({action:'resize',width:editor.right-editor.left,height:editor.bottom-editor.top});
+  await delay(400);
+  window = (await input({action:'inspect'})).window;
+  const canvas = {left:window.x+72, top:window.y+45,
+    right:window.x+window.width, bottom:window.y+window.height-24};
+  await find('floating-panel-false-completion',canvas,'Signup form added');
+  await find('floating-panel-no-change-outcome',canvas,'No changes made');
   await writeFile(join(folder,'result.json'), JSON.stringify({completed:true, checks:[
     'header drag and corner/edge resizing',
     'keeping panel in the viewport during main-window shrink',
     'drag-select and X11 clipboard copy for prompt and AI reply',
     'no canvas movement or changes during panel interaction',
     'scrolling to Reply and sending it through the real UI on a short window',
+    'actual no-change status is separate from a model that claims it made an edit',
   ]},null,2));
   console.log('Verified floating Request history geometry, text selection, and reachable reply.');
 }

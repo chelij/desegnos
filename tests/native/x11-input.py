@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-3.0-only
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
 
 import ctypes as c
 import ctypes.util
@@ -272,6 +272,11 @@ def main():
             if action != "drag" or source_pid is not None or not isinstance(path, list) or not 3 <= len(path) <= 500:
                 raise RuntimeError("A drawn path needs 3 to 500 points in the owned test window")
             positions = [point(value) for value in path]
+        release_at = None
+        if "releaseAt" in request:
+            if action != "drag" or source_pid is not None:
+                raise RuntimeError("A release point requires an owned-window drag")
+            release_at = point(request["releaseAt"])
         if request.get("preserveFocus"):
             if action != "key":
                 raise RuntimeError("Preserving focus is only supported for keyboard input")
@@ -354,6 +359,24 @@ def main():
         probe_cursor = request.get("cursorProbe", False)
         if type(probe_cursor) is not bool or probe_cursor and action not in ("move", "drag"):
             raise RuntimeError("Cursor sampling is restricted to owned pointer tests")
+        probe_cursor_paint = request.get("cursorPaint", False)
+        if type(probe_cursor_paint) is not bool or probe_cursor_paint and not probe_cursor:
+            raise RuntimeError("Painted cursor sampling needs an owned cursor probe")
+        if probe_cursor_paint:
+            from PIL import ImageGrab
+
+            def cursor_paint(point):
+                px, py = point
+                pixels = ImageGrab.grab(
+                    bbox=(px - 13, py - 13, px + 13, py + 13), xdisplay=display_name
+                ).convert("RGB").getdata()
+                ink = [i for i, color in enumerate(pixels) if max(color) <= 28]
+                return {
+                    "ink": len(ink),
+                    "offset": [sum(i % 26 - 13 + 0.5 for i in ink) / max(len(ink), 1),
+                               sum(i // 26 - 13 + 0.5 for i in ink) / max(len(ink), 1)],
+                    "halo": sum(min(pixel) >= 245 for pixel in pixels),
+                }
         if probe_cursor:
             library = ctypes.util.find_library("Xfixes")
             if not library:
@@ -377,16 +400,34 @@ def main():
 
             time.sleep(0.15)
             result["hoverCursor"] = cursor_signature()
+            if probe_cursor_paint:
+                result["hoverCursorPaint"] = cursor_paint(positions[0])
 
         down_pixel = request.get("mouseDownPixel")
         if down_pixel is not None:
             if action != "click":
                 raise RuntimeError("Mouse-down sampling needs an owned window click")
             down_pixel = point(down_pixel)
+        release_pixels = request.get("mouseReleasePixels")
+        if release_pixels is not None:
+            if action != "drag" or source_pid is not None or not isinstance(release_pixels, list) or not 2 <= len(release_pixels) <= 32:
+                raise RuntimeError("Release sampling needs 2–32 points in an owned canvas drag")
+            release_pixels = [point(pixel) for pixel in release_pixels]
+        if down_pixel is not None or release_pixels is not None:
             get_image = bind(x, "XGetImage", pointer,
                 [pointer, window, integer, integer, c.c_uint, c.c_uint, ulong, integer])
             get_pixel = bind(x, "XGetPixel", ulong, [pointer, integer, integer])
             destroy_image = bind(x, "XDestroyImage", integer, [pointer])
+
+        def sample_pixel(position):
+            picture = get_image(display, root, *position, 1, 1, 0xffffffff, 2)
+            if not picture:
+                raise RuntimeError("Could not read the owned window pixel")
+            try:
+                rgb = get_pixel(picture, 0, 0)
+                return [(rgb >> shift) & 255 for shift in (16, 8, 0)]
+            finally:
+                destroy_image(picture)
 
         if action in ("click", "drag"):
             count = request.get("count", 1) if action == "click" else 1
@@ -407,14 +448,7 @@ def main():
                     raise RuntimeError("Invalid pointer press duration")
                 time.sleep(press_ms / 1000)
                 if down_pixel is not None:
-                    picture = get_image(display, root, *down_pixel, 1, 1, 0xffffffff, 2)
-                    if not picture:
-                        raise RuntimeError("Could not read the owned mouse-down pixel")
-                    try:
-                        rgb = get_pixel(picture, 0, 0)
-                        result["mouseDownPixel"] = [(rgb >> shift) & 255 for shift in (16, 8, 0)]
-                    finally:
-                        destroy_image(picture)
+                    result["mouseDownPixel"] = sample_pixel(down_pixel)
                 if action == "drag":
                     if sample_pan is not None:
                         sample_pan()
@@ -440,10 +474,23 @@ def main():
                     if probe_cursor:
                         time.sleep(0.15)
                         result["dragCursor"] = cursor_signature()
+                    if probe_cursor_paint:
+                        result["dragCursorPaint"] = cursor_paint(positions[-1])
 
+                if release_pixels is not None:
+                    result["beforeRelease"] = [sample_pixel(p) for p in release_pixels]
+                if release_at is not None and not motion(display, screen, *release_at, 0):
+                    raise RuntimeError("XTEST refused the final drag motion")
                 button(display, pressed_button, 0, 0)
                 pressed = False
                 sync(display, 0)
+                if release_pixels is not None:
+                    samples = result["afterRelease"] = []
+                    # Sample more often than CEF presents, starting at mouse-up.
+                    deadline = time.monotonic() + 0.4
+                    while time.monotonic() < deadline:
+                        samples.append([sample_pixel(p) for p in release_pixels])
+                        time.sleep(0.002)
                 if index_click + 1 < count:
                     time.sleep(0.06)
         if action == "wheel":

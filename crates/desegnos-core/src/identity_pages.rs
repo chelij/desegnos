@@ -1,5 +1,6 @@
 use crate::{identity::SourcePage, identity::SourcePageRef};
 use dom_query::Document;
+use std::collections::HashSet;
 use url::Url;
 
 pub fn source_page_kind(path: &str, title: &str) -> String {
@@ -235,37 +236,60 @@ fn readable_route_title(path: &str) -> String {
         .join(" ")
 }
 
-pub fn page_references_image(file: &str, text: &str, image: &str) -> bool {
-    let crawl = text
-        .strip_prefix("<!-- Source URL: ")
-        .and_then(|rest| rest.split_once(" -->"))
-        .and_then(|(url, _)| Url::parse(url).ok());
-    let base = crawl.unwrap_or_else(|| {
-        Url::parse(&format!("https://source.invalid/{file}")).expect("local base")
-    });
-    let target = image
-        .strip_prefix("public/")
-        .or_else(|| image.strip_prefix("static/"))
-        .unwrap_or(image);
-    let doc = Document::from(text);
-    let mut references: Vec<String> = doc
-        .select("img[src]")
-        .nodes()
-        .iter()
-        .filter_map(|node| node.attr("src").map(|value| value.to_string()))
-        .collect();
-    references.extend(
-        text.split([
+#[derive(Debug, Clone, Default)]
+pub struct PageImageIndex {
+    paths: HashSet<String>,
+}
+
+impl PageImageIndex {
+    pub fn new(file: &str, text: &str) -> Self {
+        let crawl = text
+            .strip_prefix("<!-- Source URL: ")
+            .and_then(|rest| rest.split_once(" -->"))
+            .and_then(|(url, _)| Url::parse(url).ok());
+        let base = crawl.unwrap_or_else(|| {
+            Url::parse(&format!("https://source.invalid/{file}")).expect("local base")
+        });
+        let base_host = base.host_str();
+        let mut paths = HashSet::new();
+        let mut record = |token: &str| {
+            if token.is_empty() {
+                return;
+            }
+            if let Ok(url) = base.join(token)
+                && url.host_str() == base_host
+            {
+                let path = url.path().trim_start_matches('/');
+                if !paths.contains(path) {
+                    paths.insert(path.to_owned());
+                }
+            }
+        };
+        let doc = Document::from(text);
+        for node in doc.select("img[src]").nodes() {
+            if let Some(src) = node.attr("src").as_deref() {
+                record(src);
+            }
+        }
+        for token in text.split([
             '\'', '"', '(', ')', '<', '>', ' ', '\n', '\r', '\t', '`', ',',
-        ])
-        .map(str::to_owned),
-    );
-    references.iter().any(|token| {
-        base.join(token).is_ok_and(|url| {
-            url.host_str() == base.host_str()
-                && [image, target].contains(&url.path().trim_start_matches('/'))
-        })
-    })
+        ]) {
+            record(token);
+        }
+        Self { paths }
+    }
+
+    pub fn references_image(&self, image: &str) -> bool {
+        let target = image
+            .strip_prefix("public/")
+            .or_else(|| image.strip_prefix("static/"))
+            .unwrap_or(image);
+        self.paths.contains(image) || (target != image && self.paths.contains(target))
+    }
+}
+
+pub fn page_references_image(file: &str, text: &str, image: &str) -> bool {
+    PageImageIndex::new(file, text).references_image(image)
 }
 
 pub fn validate_source_page_ref(page: &SourcePageRef) -> crate::Result<()> {
@@ -280,4 +304,35 @@ pub fn validate_source_page_ref(page: &SourcePageRef) -> crate::Result<()> {
             .is_none_or(|url| crate::limits::valid_http_url(url)),
         "A source page has an invalid URL.",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PageImageIndex, page_references_image};
+
+    #[test]
+    fn page_image_index_resolves_relative_css_and_crawled_urls_once() {
+        let html = r#"<html><head><style>.hero { background: url("../images/banner.jpg"); }</style></head>
+            <body><img src="./gallery/photo.png?w=800" /><img src="https://cdn.other.test/images/banner.jpg" /></body></html>"#;
+        let index = PageImageIndex::new("pages/about.html", html);
+        assert!(index.references_image("pages/gallery/photo.png"));
+        assert!(index.references_image("public/pages/gallery/photo.png"));
+        assert!(index.references_image("images/banner.jpg"));
+        assert!(index.references_image("static/images/banner.jpg"));
+        assert!(!index.references_image("images/missing.jpg"));
+        assert_eq!(
+            index.references_image("images/banner.jpg"),
+            page_references_image("pages/about.html", html, "images/banner.jpg")
+        );
+
+        let crawled = "<!-- Source URL: https://example.com/blog/post -->\n<img src=\"/media/hero.webp\" /><img src=\"https://other.com/media/offsite.webp\" />";
+        let crawled_index = PageImageIndex::new("crawl/post.html", crawled);
+        assert!(crawled_index.references_image("media/hero.webp"));
+        assert!(crawled_index.references_image("public/media/hero.webp"));
+        assert!(!crawled_index.references_image("media/offsite.webp"));
+        assert_eq!(
+            crawled_index.references_image("media/hero.webp"),
+            page_references_image("crawl/post.html", crawled, "media/hero.webp")
+        );
+    }
 }

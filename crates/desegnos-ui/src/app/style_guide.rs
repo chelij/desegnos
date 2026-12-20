@@ -1,7 +1,7 @@
 use super::*;
 use crate::widgets::ChoiceOption;
 use desegnos_core::{Decision, Element, Scope};
-use gpui_component::select::{Select, SelectEvent};
+use gpui_component::select::SelectEvent;
 
 const COLOUR_ROLES: [&str; 4] = [
     "Primary colour",
@@ -10,15 +10,6 @@ const COLOUR_ROLES: [&str; 4] = [
     "Background colour",
 ];
 const FONT_ROLES: [&str; 2] = ["Heading font", "Body font"];
-const FONT_CHOICES: [&str; 7] = [
-    "system-ui, sans-serif",
-    "Georgia, serif",
-    "\"Helvetica Neue\", Arial, sans-serif",
-    "\"Trebuchet MS\", sans-serif",
-    "\"Palatino Linotype\", Palatino, serif",
-    "\"Courier New\", monospace",
-    "Verdana, sans-serif",
-];
 
 struct SiteStyles {
     colours: Vec<String>,
@@ -40,100 +31,23 @@ impl AppView {
             let rule = rule_value(&project, topic);
             let value = rule.and_then(|decision| normal_colour(&decision.value));
             let key = format!("sg-colour-{index}");
-            let _ = self.fields.input(
-                &key,
-                "",
-                value.clone().unwrap_or_default(),
-                FieldMode::Single,
-                window,
-                cx,
-            );
-            let state = self.fields.state(
-                &key,
-                value.clone().unwrap_or_default(),
-                FieldMode::Single,
-                window,
-                cx,
-            );
-            let current = value.clone();
             let label = topic.to_string();
-            let set = self.panel_button(
-                &format!("sg-colour-set-{index}"),
-                "Use",
+            colours = colours.child(self.colour_field_preview(
+                &key,
+                topic,
+                value.as_deref(),
                 false,
-                false,
-                move |s, _, cx| {
-                    let typed = s.fields.value(&key, cx);
-                    let Some(colour) = normal_colour(&typed) else {
-                        s.error = Some("Enter a colour such as #1f2937.".into());
-                        cx.notify();
-                        return;
-                    };
-                    s.set_project_rule(&label, &colour, cx);
+                "#1f2937",
+                true,
+                "style-guide",
+                move |s, chosen, _, cx| match chosen {
+                    Some(colour) => s.set_project_rule(&label, &colour, cx),
+                    None => s.clear_project_rule(&label, cx),
                 },
+                |_, _| None,
+                window,
                 cx,
-            );
-            let clear = self.panel_button(
-                &format!("sg-colour-clear-{index}"),
-                "Clear",
-                false,
-                current.is_none(),
-                {
-                    let topic = topic.to_string();
-                    move |s, _, cx| s.clear_project_rule(&topic, cx)
-                },
-                cx,
-            );
-            colours = colours.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .child(
-                        div()
-                            .w(px(32.))
-                            .h(px(32.))
-                            .flex_shrink_0()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(chrome_color(0xd4d4d4, cx))
-                            .bg(match &value {
-                                Some(colour) => color(colour),
-                                None => chrome_color(0xf5f5f5, cx).into(),
-                            })
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(16.))
-                            .text_color(muted)
-                            .child(if value.is_none() { "+" } else { "" }),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                        div()
-                            .text_size(px(crate::theme::TEXT_SM))
-                            .font_weight(crate::theme::WEIGHT_SEMIBOLD)
-                            .child(topic.to_string()),
-                    )
-                            .child(
-                                div()
-                                    .text_size(px(11.))
-                                    .text_color(muted)
-                                    .child(value.clone().unwrap_or_else(|| "Not set".into())),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .w(px(140.))
-                            .child(gpui_component::input::Input::new(&state).w_full()),
-                    )
-                    .child(set)
-                    .child(clear),
-            );
+            ));
         }
         content = content
             .child(crate::ui::h3("Colours", cx))
@@ -207,32 +121,15 @@ impl AppView {
                 )
                 .child(list);
         }
+        let available_fonts = super::property_font::canvas_fonts(
+            self.cache.get("list_canvas_fonts").unwrap_or(&Value::Null),
+        );
         let mut fonts = div().flex().flex_col().gap_3();
         for (index, topic) in FONT_ROLES.iter().enumerate() {
             let current = rule_value(&project, topic)
                 .map(|decision| decision.value.clone())
                 .unwrap_or_default();
-            let mut choices = vec![ChoiceOption {
-                label: "Not set: let the AI choose".into(),
-                value: String::new(),
-            }];
-            let mut seen = BTreeSet::new();
-            for choice in std::iter::once(current.clone())
-                .chain(found.fonts.iter().cloned())
-                .chain(FONT_CHOICES.iter().map(|choice| choice.to_string()))
-            {
-                if !seen.insert(choice.clone()) {
-                    continue;
-                }
-                let mut label = family(&choice);
-                if found.fonts.contains(&choice) {
-                    label.push_str(" · used in boundaries");
-                }
-                choices.push(ChoiceOption {
-                    label,
-                    value: choice,
-                });
-            }
+            let choices = style_guide_font_choices(&current, &found.fonts, &available_fonts);
             let key = format!("sg-font-{index}");
             let (state, fresh) = self
                 .fields
@@ -276,7 +173,7 @@ impl AppView {
                             .font_weight(crate::theme::WEIGHT_SEMIBOLD)
                             .child(topic.to_string()),
                     )
-                    .child(Select::new(&state).w_full())
+                    .child(crate::ui::select(&state, None).w_full())
                     .child(sample),
             );
         }
@@ -495,6 +392,42 @@ fn normal_colour(value: &str) -> Option<String> {
     Some(colour)
 }
 
+fn style_guide_font_choices(
+    current: &str,
+    found_fonts: &[String],
+    canvas_fonts: &[String],
+) -> Vec<ChoiceOption> {
+    let mut choices = vec![ChoiceOption {
+        label: "Not set: let the AI choose".into(),
+        value: String::new(),
+    }];
+    let mut seen = BTreeSet::new();
+    let current_trimmed = current.trim();
+    for choice in (!current_trimmed.is_empty())
+        .then(|| current_trimmed.to_owned())
+        .into_iter()
+        .chain(found_fonts.iter().cloned())
+        .chain(canvas_fonts.iter().cloned())
+    {
+        let key = choice.to_ascii_lowercase();
+        if key.is_empty() || !seen.insert(key) {
+            continue;
+        }
+        let mut label = family(&choice);
+        if found_fonts
+            .iter()
+            .any(|used| used.eq_ignore_ascii_case(&choice))
+        {
+            label.push_str(" · used in boundaries");
+        }
+        choices.push(ChoiceOption {
+            label,
+            value: choice,
+        });
+    }
+    choices
+}
+
 fn family(value: &str) -> String {
     value
         .split(',')
@@ -513,7 +446,7 @@ fn rule_value<'a>(project: &'a Project, topic: &str) -> Option<&'a Decision> {
 
 #[cfg(test)]
 mod tests {
-    use super::normal_colour;
+    use super::{normal_colour, style_guide_font_choices};
 
     #[test]
     fn colours_normalise_to_hex() {
@@ -529,5 +462,16 @@ mod tests {
         );
         assert_eq!(normal_colour("rebeccapurple"), None);
         assert_eq!(normal_colour(""), None);
+    }
+
+    #[test]
+    fn style_guide_font_choices_use_canvas_fonts_and_deduplicate() {
+        let found = vec!["Inter".to_owned()];
+        let canvas = vec!["Archivo".to_owned(), "Inter".to_owned(), "Space Grotesk".to_owned()];
+        let choices = style_guide_font_choices("", &found, &canvas);
+        let values: Vec<&str> = choices.iter().map(|c| c.value.as_str()).collect();
+        assert_eq!(values, vec!["", "Inter", "Archivo", "Space Grotesk"]);
+        assert_eq!(choices[1].label, "Inter · used in boundaries");
+        assert_eq!(choices[2].label, "Archivo");
     }
 }

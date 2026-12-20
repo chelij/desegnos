@@ -1,9 +1,9 @@
 // Run through the real launcher: node tests/native/gpui-editor.mjs --entry --cef-lifecycle [--dark] [--hardware]
 import assert from 'node:assert/strict';
 import {execFile} from 'node:child_process';
-import {readFileSync, readlinkSync, readdirSync} from 'node:fs';
-import {readdir, writeFile} from 'node:fs/promises';
-import {join} from 'node:path';
+import {existsSync, readFileSync, readlinkSync, readdirSync} from 'node:fs';
+import {readdir, stat, writeFile} from 'node:fs/promises';
+import {dirname, join} from 'node:path';
 import {promisify} from 'node:util';
 import {setTimeout as delay} from 'node:timers/promises';
 
@@ -99,6 +99,7 @@ async function waitFor(read, message, timeout=6000) {
 
 export async function verifyCefLifecycle({folder,child,editorPid,input,shot,key,window:{x,y,width,height},stderr}) {
   const tmp = process.env.TMPDIR;
+  assert.ok(Buffer.byteLength(tmp)>107,'Use an inherited TMPDIR longer than the Linux Unix-socket path budget');
   const theme = process.env.GPUI_EDITOR_THEME ?? 'light';
   const renderer = process.env.DESEGNOS_HARDWARE_RENDERING==='1' ? 'hardware' : 'software';
   const memory = {}, maps = {};
@@ -109,7 +110,7 @@ export async function verifyCefLifecycle({folder,child,editorPid,input,shot,key,
     console.log(`CEF lifecycle: ${name}`);
   };
   const stageAt = offset => stages.findLast(s=>s.offset<=offset)?.name ?? 'startup';
-  const seen = new Map(), abnormal = new Map();
+  const seen = new Map(), abnormal = new Map(), workerRoots = new Set();
   const scan = () => {
     const rows = processTree(child.pid);
     for (const known of seen.values()) {
@@ -118,6 +119,7 @@ export async function verifyCefLifecycle({folder,child,editorPid,input,shot,key,
       if (row?.identity===known.identity) rows.push(row);
     }
     for (const row of rows) if (row.role) {
+      if (row.runTemp?.endsWith('/.cef-profile')) workerRoots.add(dirname(row.runTemp));
       const role = row.role === 'unknown' ? seen.get(row.identity)?.role ?? row.role : row.role;
       const previous = seen.get(row.identity);
       seen.set(row.identity, {...row,role,utility:row.utility ?? previous?.utility,
@@ -129,8 +131,11 @@ export async function verifyCefLifecycle({folder,child,editorPid,input,shot,key,
     return rows;
   };
   const monitor = setInterval(scan, 20).unref();
-  const roots = () => readdir(tmp).then(entries => entries.filter(name=>
-    /^(desegnos-osr-|\.?org\.chromium\.Chromium\.)/.test(name)));
+  const roots = async () => {
+    const inherited = (await readdir(tmp)).filter(name=>
+      /^(desegnos-osr-|\.?org\.chromium\.Chromium\.)/.test(name)).map(name=>join(tmp,name));
+    return [...new Set([...inherited,...[...workerRoots].filter(path=>existsSync(path))])];
+  };
   const workerRows = () => scan().filter(row=>row.role);
   const strayWorkers = () => {
     const actual = [];
@@ -143,7 +148,7 @@ export async function verifyCefLifecycle({folder,child,editorPid,input,shot,key,
         continue;
       }
       const row = processRow(Number(entry));
-      if (row?.runTemp?.startsWith(tmp+'/')) actual.push(row);
+      if (row?.runTemp && (row.runTemp.startsWith(tmp+'/') || workerRoots.has(dirname(row.runTemp)))) actual.push(row);
     }
     return actual;
   };
@@ -160,7 +165,7 @@ export async function verifyCefLifecycle({folder,child,editorPid,input,shot,key,
     const allSignals = signals();
     const known = new Map([...seen.values()].map(row=>[row.pid,row]));
     const browsers = new Set(allWaits.filter(row=>row.process==='worker').map(row=>row.child));
-    const closing = new Set(['Selecting initial page','Switching page','Return Home',
+    const closing = new Set(['Selecting initial page','Switching page','Return Home','Close last project',
       'Selecting reopened page','Quit via window protocol']);
     const waitObserved = allWaits.filter(row=>row.code||row.signal);
     const expectedKind = new Set(['gpu-process','renderer','utility']);
@@ -275,7 +280,10 @@ print(json.dumps([{'x':(a[0]+a[2])//2,'y':(a[1]+a[3])//2,'width':a[2]-a[0]}
   const open = async name => {
     await click(await ui(name,/^Lifecycle$/,[x+105,y+305,x+830,y+615]));
     await waitFor(async()=>/Lifecycle probe/.test((await input({action:'inspect'})).window.title),'Fixture did not open');
-    await waitFor(()=>workerRows().some(row=>row.role==='browser'&&row.state!=='Z'),'CEF did not start');
+    await waitFor(()=>{
+      assert.doesNotMatch(stderr(),/Socket path too long/,'A long inherited TMPDIR must not crash CEF');
+      return workerRows().some(row=>row.role==='browser'&&row.state!=='Z');
+    },'CEF did not start');
   };
   const selectPage = async (name,word,color) => {
     const row = await ui(name,word,[x+width-262,y+Math.floor(height*.65),x+width-5,y+height-28]);
@@ -311,6 +319,12 @@ print(json.dumps([{'x':(a[0]+a[2])//2,'y':(a[1]+a[3])//2,'width':a[2]-a[0]}
       return {browser:readlinkSync(`/proc/${browser.pid}/exe`),
         renderer:{pid:renderer.pid,nsPids:renderer.nsPids,seccomp:renderer.seccomp,noNewPrivileges:renderer.noNewPrivileges}};
     },'Live CEF renderer did not enter a sandboxed PID namespace');
+    const privateRoot = await waitFor(()=>[...workerRoots].find(path=>existsSync(path)),
+      'No private worker directory was observed');
+    assert.ok(!privateRoot.startsWith(tmp+'/'),'CEF still used the oversized temp path');
+    const permissions = await stat(privateRoot);
+    assert.equal(permissions.uid,process.getuid());
+    assert.equal(permissions.mode & 0o777,0o700,'The short fallback must keep worker files private');
     await sampleMemory('openProject');
     mark('Pan and zoom');
     await click({x:x+49,y:y+396}); // Hand tool.
@@ -354,6 +368,18 @@ print(json.dumps([{'x':(a[0]+a[2])//2,'y':(a[1]+a[3])//2,'width':a[2]-a[0]}
     await selectPage('reopened-page-one',/^Desktop$/,edited);
     assert.ok(workerRows().some(row=>row.role==='browser' && !retired.has(row.identity)),
       'Reopening must start a new CEF process');
+    mark('Close last project');
+    // Close the actual tab (not the Home command, which intentionally keeps it open).
+    await click(await ui('last-project-menu',/^Menu$/,[x,y,x+width,y+50]));
+    await delay(260);
+    await click(await ui('last-project-close',/^Close$/,[x,y+45,x+width,y+460]));
+    await waitFor(async()=> (await input({action:'inspect'})).window.title==='Desegnos','Last tab did not close');
+    await clean('Close last project');
+    await sampleMemory('closedLastProject');
+    mark('Reopen fixture');
+    await open('home-after-last-close');
+    mark('Selecting reopened page');
+    await selectPage('reopened-after-last-close',/^Desktop$/,edited);
     mark('Quit via window protocol');
     await input({action:'close'});
     result = await waitFor(()=>Promise.race([ended,delay(60,false)]),'Launcher did not quit normally');
@@ -377,6 +403,7 @@ print(json.dumps([{'x':(a[0]+a[2])//2,'y':(a[1]+a[3])//2,'width':a[2]-a[0]}
     const remaining = workerRows(), directories = await roots();
     await writeFile(join(folder,'cef-lifecycle.json'),JSON.stringify({
       passed,theme,renderer,memory,maps,sandbox,exit:result,observedCef:[...seen.values()],abnormal:[...abnormal.values()],
+      inheritedTempBytes:Buffer.byteLength(tmp),workerRoots:[...workerRoots],
       remaining,directories,waits:waits(),signals:signals(),...assessExit(),strayWorkers:strayWorkers(),stderrWarnings:stderr().match(fatalStderr) ?? [],
     },null,2));
   }

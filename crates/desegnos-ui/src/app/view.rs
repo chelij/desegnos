@@ -1,18 +1,20 @@
 use super::*;
 
-pub(super) const RULER: f32 = 20.;
+pub(super) const RULER: f32 = 28.;
 
 const MINIMAP_WIDTH: f64 = 180.;
 const MINIMAP_HEIGHT: f64 = 120.;
 const MINIMAP_PADDING: f64 = 8.;
 const MINIMAP_FIT_TOLERANCE: f64 = 1.;
 const MIN_ZOOM: f64 = 0.001;
-const MAX_ZOOM: f64 = 4.;
+const MAX_ZOOM: f64 = 10.;
 pub(super) const FIT_PADDING: f64 = 48.;
 pub(super) const FIT_MAX_ZOOM: f64 = 1.;
 const FIT_LEFT: f64 = crate::theme::SPACE_4 as f64 + 44. + crate::theme::SPACE_3 as f64;
 
-pub(super) const ZOOM_LEVELS: [f64; 10] = [0.1, 0.25, 0.5, 0.75, 1., 1.25, 1.5, 2., 3., 4.];
+pub(super) const ZOOM_LEVELS: [f64; 13] = [
+    0.1, 0.25, 0.5, 0.75, 1., 1.25, 1.5, 2., 3., 4., 6., 8., 10.,
+];
 
 pub(super) fn zoom_level(before: f64, up: bool, fallback: f64) -> f64 {
     let mut it = ZOOM_LEVELS.into_iter();
@@ -118,6 +120,43 @@ pub(super) fn scale_camera_for_resize(
         new_cy - world_cy * new_zoom,
         new_zoom,
     ]
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct StatusButtonColors {
+    bg: gpui::Rgba,
+    border: gpui::Rgba,
+    text: gpui::Rgba,
+    hover_bg: gpui::Rgba,
+    hover_text: gpui::Rgba,
+}
+
+fn status_button_colors(
+    active: bool,
+    selected: gpui::Rgba,
+    accent_ink: gpui::Rgba,
+    accent_border: gpui::Rgba,
+    muted: gpui::Rgba,
+    text: gpui::Rgba,
+    surface_muted: gpui::Rgba,
+) -> StatusButtonColors {
+    if active {
+        StatusButtonColors {
+            bg: selected,
+            border: accent_border,
+            text: accent_ink,
+            hover_bg: selected,
+            hover_text: accent_ink,
+        }
+    } else {
+        StatusButtonColors {
+            bg: rgba(0x00000000),
+            border: rgba(0x00000000),
+            text: muted,
+            hover_bg: surface_muted,
+            hover_text: text,
+        }
+    }
 }
 
 impl AppView {
@@ -254,7 +293,7 @@ impl AppView {
     }
     pub(super) fn key_up(&mut self, event: &KeyUpEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.cef_key(&event.keystroke, true, window);
-        match event.keystroke.key.as_str() {
+        match actions::normalized(event.keystroke.key.as_str()).as_str() {
             "space" => self.hold_pan = false,
             "z" => self.hold_zoom = false,
             _ => {}
@@ -322,57 +361,6 @@ impl AppView {
         );
     }
 
-    pub(super) fn views_panel(
-        &mut self,
-        mut content: Stateful<Div>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        for view in self.session.project().views.clone() {
-            let id = view.id;
-            content = content
-                .child(self.fields.input(
-                    &format!("view-name-{id}"),
-                    "Name",
-                    view.name,
-                    FieldMode::Single,
-                    window,
-                    cx,
-                ))
-                .child(self.button(
-                    &format!("view-go-{id}"),
-                    "Go to view",
-                    move |s, _, cx| {
-                        s.camera = [view.x + LEFT, view.y + TOP, view.zoom];
-                        s.panel = None;
-                        cx.notify();
-                    },
-                    cx,
-                ))
-                .child(self.button(
-                    &format!("view-rename-{id}"),
-                    "Rename",
-                    move |s, _, cx| {
-                        let name = s.fields.value(&format!("view-name-{id}"), cx);
-                        s.rename_saved_view(id, name, cx);
-                    },
-                    cx,
-                ))
-                .child(self.button(
-                    &format!("view-remove-{id}"),
-                    "Delete",
-                    move |s, _, cx| s.execute(Command::RemoveNamedView { view_id: id }, cx),
-                    cx,
-                ));
-        }
-        content.child(self.button(
-            "save-current-view",
-            "Save current view",
-            |s, _, cx| s.save_view("", cx),
-            cx,
-        ))
-    }
-
     fn clash_pointers(&self) -> Vec<Uuid> {
         self.workspace["pointerStates"]
             .as_array()
@@ -433,10 +421,20 @@ impl AppView {
         label: String,
         width: Option<f32>,
         align_end: bool,
+        active: bool,
         action: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         let t = crate::theme::tokens(cx);
+        let colors = status_button_colors(
+            active,
+            t.selected,
+            t.accent_ink,
+            t.accent_border,
+            t.muted,
+            t.text,
+            t.surface_muted,
+        );
         let mut button = div()
             .id(id)
             .h(px(20.))
@@ -447,14 +445,18 @@ impl AppView {
             .px(px(crate::theme::SPACE_2))
             .rounded(px(crate::theme::RADIUS_SM))
             .border_1()
-            .border_color(rgba(0x00000000))
-            .bg(rgba(0x00000000))
+            .border_color(colors.border)
+            .bg(colors.bg)
             .text_size(px(crate::theme::TEXT_XS))
-            .font_weight(FontWeight::NORMAL)
-            .text_color(t.muted)
+            .font_weight(if active {
+                crate::theme::WEIGHT_MEDIUM
+            } else {
+                FontWeight::NORMAL
+            })
+            .text_color(colors.text)
             .whitespace_nowrap()
             .cursor_pointer()
-            .hover(move |d| d.bg(t.surface_muted).text_color(t.text))
+            .hover(move |d| d.bg(colors.hover_bg).text_color(colors.hover_text))
             .active(move |d| d.bg(t.surface_sunken))
             .child(label)
             .on_click(cx.listener(move |s, _, w, cx| action(s, w, cx)));
@@ -517,24 +519,32 @@ impl AppView {
                     .flex()
                     .items_baseline()
                     .gap(px(crate::theme::SPACE_4))
+                    .font_family(crate::theme::FONT_MONO)
                     .text_color(t.text)
-                    .child(format!(
-                        "{} × {}",
-                        bounds.width.round() as i64,
-                        bounds.height.round() as i64
-                    ))
-                    .child(div().text_color(t.muted).child(format!(
-                        "X {} · Y {}",
-                        bounds.x.round() as i64,
-                        bounds.y.round() as i64
-                    ))),
+                    .child(
+                        div()
+                            .min_w(px(84.))
+                            .child(format!(
+                                "{} × {}",
+                                bounds.width.round() as i64,
+                                bounds.height.round() as i64
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_baseline()
+                            .gap(px(crate::theme::SPACE_3))
+                            .text_color(t.muted)
+                            .child(format!("X {}", bounds.x.round() as i64))
+                            .child(format!("Y {}", bounds.y.round() as i64)),
+                    ),
             );
         }
         let mut actions = div()
             .flex()
             .items_center()
             .flex_shrink_0()
-            .flex_wrap()
             .gap(px(crate::theme::SPACE_2))
             .ml_auto();
         let clashes = self.clash_pointers();
@@ -583,9 +593,22 @@ impl AppView {
                 })
                 .on_drag_move::<ZoomDrag>(cx.listener(
                     |s, e: &DragMoveEvent<ZoomDrag>, window, cx| {
+                        if !e.event.dragging()
+                            || !window.is_window_active()
+                            || crate::platform::x11_primary_button_down() == Some(false)
+                        {
+                            cx.stop_active_drag(window);
+                            return;
+                        }
                         let fraction = zoom_rail_fraction(e.event.position, e.bounds);
                         s.zoom_to(zoom_from_slider(f64::from(fraction) * 1000.), window);
                         cx.notify();
+                        if super::property_fields::pointer_at_window_edge(
+                            e.event.position,
+                            window.viewport_size(),
+                        ) {
+                            cx.stop_active_drag(window);
+                        }
                     },
                 ))
                 .child(
@@ -609,7 +632,7 @@ impl AppView {
                         .w_full()
                         .h(px(ZOOM_TRACK_HEIGHT))
                         .rounded_full()
-                        .bg(Hsla::from(t.accent).opacity(0.2)),
+                        .bg(t.border),
                 )
                 .child(
                     div()
@@ -628,9 +651,7 @@ impl AppView {
                         .left(px(travel))
                         .size(px(ZOOM_THUMB))
                         .rounded_full()
-                        .border_1()
-                        .border_color(t.border)
-                        .bg(rgb(0xffffff)),
+                        .bg(t.accent),
                 )
         };
         let zoom_group = div()
@@ -643,6 +664,7 @@ impl AppView {
                     "status-fit",
                     "Fit".into(),
                     None,
+                    false,
                     false,
                     |s, w, cx| {
                         s.fit(w);
@@ -660,14 +682,16 @@ impl AppView {
                 self.status_button(
                     "status-zoom",
                     format!("{}%", (zoom * 100.).round()),
-                    Some(44.),
+                    Some(52.),
                     true,
+                    false,
                     |s, w, cx| {
                         s.zoom_step("zoomReset", w);
                         cx.notify();
                     },
                     cx,
                 )
+                .font_family(crate::theme::FONT_MONO)
                 .tooltip(crate::ui::tip(format!(
                     "Zoom to 100% · {}",
                     super::actions::shortcut_label("zoomReset")
@@ -688,9 +712,10 @@ impl AppView {
         actions = actions.child(
             self.status_button(
                 "status-code",
-                if self.code.open { "Code ●".into() } else { "Code".into() },
+                "Code".into(),
                 None,
                 false,
+                self.code.open,
                 Self::toggle_code_pane,
                 cx,
             )
@@ -701,6 +726,7 @@ impl AppView {
                 "status-grid",
                 grid_label,
                 None,
+                false,
                 false,
                 |s, _, cx| s.show_panel("grid", cx),
                 cx,
@@ -718,14 +744,20 @@ impl AppView {
         };
         let saving = self.pending.iter().any(|p| saving_command(&p.command))
             || self.native_queue.iter().any(|(cmd, _, _)| saving_command(cmd));
-        let (tone, label) = if saving {
-            (3, "Saving locally…")
+        if saving {
+            actions = actions.child(self.status_chip("status-save", 3, "Saving…".into(), cx));
         } else if self.workspace["dirty"] == true {
-            (1, "Unsaved")
+            actions = actions.child(self.status_chip("status-save", 1, "Unsaved".into(), cx));
         } else {
-            (2, "Saved")
-        };
-        actions = actions.child(self.status_chip("status-save", tone, label.into(), cx));
+            actions = actions.child(
+                div()
+                    .id("status-save")
+                    .px(px(crate::theme::SPACE_2))
+                    .text_size(px(crate::theme::TEXT_XS))
+                    .text_color(t.muted)
+                    .child("Saved"),
+            );
+        }
         div()
             .absolute()
             .bottom_0()
@@ -796,6 +828,9 @@ impl AppView {
             && content.y + content.height <= viewport.y + viewport.height + MINIMAP_FIT_TOLERANCE
     }
     pub(super) fn minimap_visible(&self, window: &Window) -> bool {
+        if self.web.is_some() || self.preview_cef.is_some() {
+            return false;
+        }
         let (view_width, view_height) = self.canvas_view(window);
         view_width >= 1.
             && match self.minimap_preference {
@@ -898,7 +933,7 @@ impl AppView {
                     .w(px(width.max(2.)))
                     .h(px(height.max(2.)))
                     .rounded(px(1.))
-                    .bg(t.accent_mix_14)
+                    .bg(t.accent_fill_subtle)
                     .border(px(1.25))
                     .border_color(t.accent),
             )
@@ -911,6 +946,11 @@ impl AppView {
             )
             .on_mouse_move(cx.listener(move |s, e: &MouseMoveEvent, w, cx| {
                 if !s.minimap_drag {
+                    return;
+                }
+                if !e.dragging() {
+                    s.minimap_drag = false;
+                    cx.notify();
                     return;
                 }
                 move_pointer(s, e.position, w, cx);
@@ -950,15 +990,7 @@ impl AppView {
     ) -> Stateful<Div> {
         let [cam_x, cam_y, zoom] = self.camera;
         let t = crate::theme::tokens(cx);
-        let step = if zoom >= 2.0 {
-            50.0
-        } else if zoom >= 0.8 {
-            100.0
-        } else if zoom >= 0.35 {
-            200.0
-        } else {
-            500.0
-        };
+        let step = ruler_step(zoom);
         let guide_color = rgba(0x0ea5e9cc);
 
         let (origin_x, origin_y) = self
@@ -971,76 +1003,159 @@ impl AppView {
             })
             .unwrap_or((0., 0.));
 
-        for guide in &self.user_guides {
-            let id = guide.id;
-            let horizontal = guide.horizontal;
-            let (camera, origin, extent) = if horizontal {
-                (cam_y - TOP, origin_y, canvas_height)
-            } else {
-                (cam_x - LEFT, origin_x, canvas_width)
-            };
-            let screen = camera + guide.position * zoom;
-            if screen < f64::from(RULER) || screen > extent {
-                continue;
-            }
-            let screen = screen as f32;
-            let hit = div()
-                .id(SharedString::from(format!("guide-{id}")))
-                .absolute()
-                .flex()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |s, e: &MouseDownEvent, _, cx| {
-                        s.grab_guide(id, horizontal, e.click_count);
-                        cx.stop_propagation();
-                        cx.notify();
-                    }),
-                );
-            let line = div().bg(guide_color);
-            canvas = canvas.child(if horizontal {
-                hit.left(px(RULER))
-                    .right_0()
-                    .top(px(screen - 3.))
-                    .h(px(7.))
-                    .items_center()
-                    .cursor_row_resize()
-                    .child(line.w_full().h(px(1.)))
-            } else {
-                hit.top(px(RULER))
-                    .bottom_0()
-                    .left(px(screen - 3.))
-                    .w(px(7.))
-                    .justify_center()
-                    .cursor_col_resize()
-                    .child(line.h_full().w(px(1.)))
-            });
-            if self.guide_drag[usize::from(horizontal)] == Some(id) {
-                let coordinate = (guide.position - origin).round() as i64;
-                let label = div()
-                    .absolute()
-                    .px(px(4.))
-                    .h(px(16.))
-                    .flex()
-                    .items_center()
-                    .bg(t.surface)
-                    .text_color(t.text)
-                    .text_size(px(11.))
-                    .child(format!("{coordinate} px"));
-                canvas = canvas.child(if horizontal {
-                    label.right(px(8.)).top(px(if screen >= RULER + 16. {
-                        screen - 16.
-                    } else {
-                        screen + 1.
-                    }))
+        let ruler_inset = if self.show_rulers { RULER } else { 0. };
+        let guides_locked = self.guides_locked();
+        let selection = self.selection_bounds();
+        let mut guide_grips = Vec::new();
+        if self.show_guides {
+            for guide in self.ruler_guides() {
+                let id = guide.id;
+                let horizontal = guide.horizontal;
+                let (camera, origin, extent, cross_camera, cross_extent) = if horizontal {
+                    (cam_y - TOP, origin_y, canvas_height, cam_x - LEFT, canvas_width)
                 } else {
-                    let label = label.top(px(RULER + 8.));
-                    if screen + 100. < canvas_width as f32 {
-                        label.left(px(screen + 1.))
-                    } else {
-                        label.right(px(canvas_width as f32 - screen))
-                    }
+                    (cam_x - LEFT, origin_x, canvas_width, cam_y - TOP, canvas_height)
+                };
+                let pos = super::canvas_edit::snap_guide_position(origin, guide.position, 1.);
+                let screen = (camera + pos * zoom).round();
+                if screen < f64::from(ruler_inset) || screen > extent {
+                    continue;
+                }
+                let screen = screen as f32;
+                let segments = guide_line_segments(
+                    f64::from(ruler_inset),
+                    cross_extent,
+                    horizontal,
+                    pos,
+                    selection,
+                    cross_camera,
+                    zoom,
+                );
+                let hit = div()
+                    .id(SharedString::from(format!("guide-{id}")))
+                    .absolute()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |s, e: &MouseDownEvent, _, cx| {
+                            if s.can_grab_canvas_guide(e.position) {
+                                s.grab_guide(id, horizontal, e.click_count, cx);
+                                cx.stop_propagation();
+                                cx.notify();
+                            }
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|s, e: &MouseDownEvent, window, cx| {
+                            s.open_ruler_menu(e.position, window, cx);
+                        }),
+                    );
+                canvas = canvas.child(if horizontal {
+                    hit.left(px(ruler_inset))
+                        .right_0()
+                        .top(px(screen - 3.))
+                        .h(px(7.))
+                        .when(self.guide_hover == Some(true), |d| d.cursor_row_resize())
+                } else {
+                    hit.top(px(ruler_inset))
+                        .bottom_0()
+                        .left(px(screen - 3.))
+                        .w(px(7.))
+                        .when(self.guide_hover == Some(false), |d| d.cursor_col_resize())
                 });
+                for (seg_start, seg_end) in segments {
+                    let len = (seg_end - seg_start) as f32;
+                    if len <= 0. {
+                        continue;
+                    }
+                    let line = div().absolute().bg(guide_color);
+                    canvas = canvas.child(if horizontal {
+                        line.left(px(seg_start as f32))
+                            .top(px(screen))
+                            .w(px(len))
+                            .h(px(1.))
+                    } else {
+                        line.left(px(screen))
+                            .top(px(seg_start as f32))
+                            .w(px(1.))
+                            .h(px(len))
+                    });
+                }
+                if self.show_rulers {
+                    // Every guide remains reachable from its ruler even when the
+                    // artboard fills the entire viewport.
+                    let grip = div()
+                        .id(SharedString::from(format!("guide-grip-{id}")))
+                        .absolute()
+                        .flex()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |s, e: &MouseDownEvent, _, cx| {
+                                if !s.guides_locked() {
+                                    s.grab_guide(id, horizontal, e.click_count, cx);
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }
+                            }),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(|s, e: &MouseDownEvent, window, cx| {
+                                s.open_ruler_menu(e.position, window, cx);
+                            }),
+                        )
+                        .on_scroll_wheel(|_, _, cx| cx.stop_propagation());
+                    let tick = div().bg(guide_color);
+                    guide_grips.push(if horizontal {
+                        grip.left_0()
+                            .top(px(screen - 3.))
+                            .w(px(RULER))
+                            .h(px(7.))
+                            .items_center()
+                            .when(!guides_locked, |d| d.cursor_row_resize())
+                            .child(tick.w_full().h(px(1.)))
+                    } else {
+                        grip.top_0()
+                            .left(px(screen - 3.))
+                            .w(px(7.))
+                            .h(px(RULER))
+                            .justify_center()
+                            .when(!guides_locked, |d| d.cursor_col_resize())
+                            .child(tick.h_full().w(px(1.)))
+                    });
+                }
+                if self.guide_drag[usize::from(horizontal)].is_some_and(|guide| guide.id == id) {
+                    let coordinate = (guide.position - origin).round() as i64;
+                    let label = div()
+                        .absolute()
+                        .px(px(4.))
+                        .h(px(16.))
+                        .flex()
+                        .items_center()
+                        .bg(t.surface)
+                        .text_color(t.text)
+                        .text_size(px(11.))
+                        .child(format!("{coordinate} px"));
+                    canvas = canvas.child(if horizontal {
+                        label.right(px(8.)).top(px(if screen >= ruler_inset + 16. {
+                            screen - 16.
+                        } else {
+                            screen + 1.
+                        }))
+                    } else {
+                        let label = label.top(px(ruler_inset + 8.));
+                        if screen + 100. < canvas_width as f32 {
+                            label.left(px(screen + 1.))
+                        } else {
+                            label.right(px(canvas_width as f32 - screen))
+                        }
+                    });
+                }
             }
+        }
+
+        if !self.show_rulers {
+            return canvas;
         }
 
         // Top horizontal ruler (drag down to create horizontal guide)
@@ -1064,6 +1179,12 @@ impl AppView {
                     cx.notify();
                 }),
             )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|s, e: &MouseDownEvent, window, cx| {
+                    s.open_ruler_menu(e.position, window, cx);
+                }),
+            )
             .on_scroll_wheel(|_, _, cx| cx.stop_propagation());
         let rel_x0 = (f64::from(RULER) - (cam_x - LEFT)) / zoom - origin_x;
         let rel_x1 = (canvas_width - (cam_x - LEFT)) / zoom - origin_x;
@@ -1083,11 +1204,12 @@ impl AppView {
                         .child(div().w(px(1.)).h(px(7.)).bg(t.border))
                         .child(
                             div()
-                                .pl(px(3.))
-                                .pb(px(3.))
+                                .pl(px(crate::theme::SPACE_2))
+                                .pb(px(crate::theme::SPACE_1))
+                                .whitespace_nowrap()
                                 .text_size(px(9.))
                                 .text_color(t.muted)
-                                .child(format!("{:.0}", if rx.abs() < 0.5 { 0. } else { rx })),
+                                .child(format_ruler_tick(rx, step)),
                         ),
                 );
             }
@@ -1116,6 +1238,12 @@ impl AppView {
                     cx.notify();
                 }),
             )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|s, e: &MouseDownEvent, window, cx| {
+                    s.open_ruler_menu(e.position, window, cx);
+                }),
+            )
             .on_scroll_wheel(|_, _, cx| cx.stop_propagation());
         let rel_y0 = (f64::from(RULER) - (cam_y - TOP)) / zoom - origin_y;
         let rel_y1 = (canvas_height - (cam_y - TOP)) / zoom - origin_y;
@@ -1138,9 +1266,10 @@ impl AppView {
                             div()
                                 .pr(px(2.))
                                 .pt(px(1.))
+                                .whitespace_nowrap()
                                 .text_size(px(8.))
                                 .text_color(t.muted)
-                                .child(format!("{:.0}", if ry.abs() < 0.5 { 0. } else { ry })),
+                                .child(format_ruler_tick(ry, step)),
                         ),
                 );
             }
@@ -1148,7 +1277,7 @@ impl AppView {
             vticks += 1;
         }
 
-        let has_guides = !self.user_guides.is_empty();
+        let has_guides = self.ruler_guides().next().is_some();
         let corner = div()
             .id("ruler-corner")
             .absolute()
@@ -1183,8 +1312,7 @@ impl AppView {
                 c.on_mouse_down(
                     MouseButton::Right,
                     cx.listener(|s, _, _, cx| {
-                        s.user_guides.clear();
-                        s.guide_drag = [None; 2];
+                        s.clear_ruler_guides(cx);
                         cx.stop_propagation();
                         cx.notify();
                     }),
@@ -1192,7 +1320,7 @@ impl AppView {
             })
             .on_scroll_wheel(|_, _, cx| cx.stop_propagation());
 
-        canvas.child(top_ruler).child(left_ruler).child(corner)
+        canvas.child(top_ruler).child(left_ruler).children(guide_grips).child(corner)
     }
 }
 
@@ -1231,7 +1359,7 @@ mod tests {
     fn bad_wheel_values_and_zoom_limit_cannot_move_the_camera() {
         use super::{point, px, zoom_camera_for_wheel};
 
-        let original = [0.625, -0.125, 4.];
+        let original = [0.625, -0.125, 10.];
         let mut camera = original;
         let focus = point(px(311.25), px(188.5));
         assert!(!zoom_camera_for_wheel(&mut camera, focus, px(1200.)));
@@ -1289,13 +1417,155 @@ mod tests {
     #[test]
     fn the_zoom_slider_maps_the_camera_zoom_logarithmically() {
         assert_eq!(zoom_from_slider(0.), 0.001);
-        assert_eq!(zoom_from_slider(1000.), 4.);
-        assert!((zoom_from_slider(500.) - 0.063246).abs() < 1e-6);
-        assert_eq!(slider_from_zoom(1.), 833.);
-        assert_eq!(slider_from_zoom(4.), 1000.);
+        assert_eq!(zoom_from_slider(1000.), 10.);
+        assert!((zoom_from_slider(500.) - 0.1).abs() < 1e-6);
+        assert_eq!(slider_from_zoom(1.), 750.);
+        assert_eq!(slider_from_zoom(10.), 1000.);
         for value in [0., 250., 500., 700., 1000.] {
             let round_trip = slider_from_zoom(zoom_from_slider(value));
             assert!((round_trip - value as f32).abs() <= 1.5);
         }
+    }
+
+    #[test]
+    fn status_button_active_and_inactive_styles_are_distinct() {
+        use super::{rgba, status_button_colors};
+
+        let t = &crate::theme::LIGHT;
+        let selected = t.selected;
+        let accent_ink = t.accent_ink;
+        let accent_border = t.accent_border;
+        let muted = t.muted;
+        let text = t.text;
+        let surface_muted = t.surface_muted;
+
+        let inactive = status_button_colors(
+            false,
+            selected,
+            accent_ink,
+            accent_border,
+            muted,
+            text,
+            surface_muted,
+        );
+        let active = status_button_colors(
+            true,
+            selected,
+            accent_ink,
+            accent_border,
+            muted,
+            text,
+            surface_muted,
+        );
+
+        assert_ne!(active, inactive);
+        assert_eq!(inactive.bg, rgba(0x00000000));
+        assert_eq!(inactive.border, rgba(0x00000000));
+        assert_eq!(inactive.text, muted);
+        assert_eq!(active.bg, selected);
+        assert_eq!(active.border, accent_border);
+        assert_eq!(active.text, accent_ink);
+    }
+
+    #[test]
+    fn ruler_step_scales_cleanly_at_extreme_zoom() {
+        for zoom in [0.005, 0.02, 0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 8.0] {
+            let step = super::ruler_step(zoom);
+            let px_spacing = step * zoom;
+            assert!(
+                px_spacing >= 64.0,
+                "zoom={zoom} step={step} produced cramped {px_spacing}px tick spacing"
+            );
+            assert!(
+                px_spacing <= 200.0,
+                "zoom={zoom} step={step} produced overly sparse {px_spacing}px tick spacing"
+            );
+        }
+        assert_eq!(super::format_ruler_tick(0.0, 10000.0), "0");
+        assert_eq!(super::format_ruler_tick(-20000.0, 10000.0), "-20k");
+        assert_eq!(super::format_ruler_tick(500.0, 500.0), "500");
+    }
+
+    #[test]
+    fn guide_line_segments_omits_exact_selected_edge_overlap_only() {
+        let sel = Rect {
+            x: 100.,
+            y: 200.,
+            width: 300.,
+            height: 150.,
+        };
+        // Vertical guide matching selection left edge splits into above & below segments.
+        let segs = super::guide_line_segments(20., 800., false, 100., Some(sel), 50., 1.25);
+        assert_eq!(segs, vec![(20., 300.), (488., 800.)]);
+        // Vertical guide matching selection right edge also splits cleanly.
+        let right = super::guide_line_segments(20., 800., false, 400., Some(sel), 50., 1.25);
+        assert_eq!(right, vec![(20., 300.), (488., 800.)]);
+        // Horizontal guide matching selection top edge splits left & right.
+        let horiz = super::guide_line_segments(20., 900., true, 200., Some(sel), 40., 1.0);
+        assert_eq!(horiz, vec![(20., 140.), (440., 900.)]);
+        // Genuinely offset guide (1px away) keeps full unbroken line.
+        let offset = super::guide_line_segments(20., 800., false, 101., Some(sel), 50., 1.25);
+        assert_eq!(offset, vec![(20., 800.)]);
+        // Deselected keeps full unbroken line.
+        let none = super::guide_line_segments(20., 800., false, 100., None, 50., 1.25);
+        assert_eq!(none, vec![(20., 800.)]);
+    }
+}
+
+fn guide_line_segments(
+    start: f64,
+    end: f64,
+    horizontal: bool,
+    guide_world: f64,
+    selection: Option<Rect>,
+    cross_camera: f64,
+    zoom: f64,
+) -> Vec<(f64, f64)> {
+    if end <= start {
+        return Vec::new();
+    }
+    let Some(bounds) = selection else {
+        return vec![(start, end)];
+    };
+    let (edge_a, edge_b, span_start, span_end) = if horizontal {
+        (bounds.y, bounds.y + bounds.height, bounds.x, bounds.x + bounds.width)
+    } else {
+        (bounds.x, bounds.x + bounds.width, bounds.y, bounds.y + bounds.height)
+    };
+    if (guide_world - edge_a).abs() > 1e-4 && (guide_world - edge_b).abs() > 1e-4 {
+        return vec![(start, end)];
+    }
+    let cut_a = (cross_camera + span_start * zoom).floor().clamp(start, end);
+    let cut_b = (cross_camera + span_end * zoom).ceil().clamp(start, end);
+    let mut out = Vec::with_capacity(2);
+    if cut_a > start {
+        out.push((start, cut_a));
+    }
+    if end > cut_b {
+        out.push((cut_b, end));
+    }
+    out
+}
+
+fn ruler_step(zoom: f64) -> f64 {
+    let zoom = zoom.max(1e-4);
+    let min_world = 64.0 / zoom;
+    let exp = min_world.log10().floor();
+    let base = 10f64.powf(exp);
+    for mult in [1.0, 2.0, 5.0, 10.0] {
+        let candidate = base * mult;
+        if candidate >= min_world {
+            return candidate.max(1.0);
+        }
+    }
+    (base * 10.0).max(1.0)
+}
+
+fn format_ruler_tick(value: f64, step: f64) -> String {
+    let value = if value.abs() < 0.5 { 0.0 } else { value };
+    if step >= 10_000.0 && value != 0.0 && (value.abs() % 1000.0) < 0.5 {
+        format!("{:.0}k", value / 1000.0)
+    } else {
+        format!("{value:.0}")
     }
 }

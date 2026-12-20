@@ -93,6 +93,11 @@
         "key": "z",
         "mod": true,
         "shift": true
+      },
+      {
+        "key": "y",
+        "mod": true,
+        "shift": false
       }
     ],
     "display": "Ctrl/Cmd+Shift+Z"
@@ -259,6 +264,21 @@
       }
     ],
     "display": "F2"
+  },
+  {
+    "action": "projectFindReplace",
+    "repeat": false,
+    "label": "Find and replace across project",
+    "group": "Edit",
+    "keys": [
+      {
+        "key": "f",
+        "mod": true,
+        "shift": true
+      }
+    ],
+    "inText": true,
+    "display": "Ctrl/Cmd+Shift+F"
   },
   {
     "action": "bold",
@@ -493,6 +513,27 @@
       }
     ],
     "display": "Ctrl/Cmd+Alt+Shift+A"
+  },
+  {
+    "action": "adaptToSlide",
+    "label": "Adapt boundary to Slide (16:9)",
+    "group": "Arrange",
+    "keys": [],
+    "display": ""
+  },
+  {
+    "action": "adaptToSocial",
+    "label": "Adapt boundary to Social post (1080×1080)",
+    "group": "Arrange",
+    "keys": [],
+    "display": ""
+  },
+  {
+    "action": "adaptToStory",
+    "label": "Adapt boundary to Social story (1080×1920)",
+    "group": "Arrange",
+    "keys": [],
+    "display": ""
   },
   {
     "action": "alignLeft",
@@ -731,6 +772,18 @@
     "display": "Ctrl/Cmd+Shift+G"
   },
   {
+    "action": "wrapInStack",
+    "label": "Wrap in Stack",
+    "group": "Arrange",
+    "keys": [
+      {
+        "key": "a",
+        "shift": true
+      }
+    ],
+    "display": "Shift+A"
+  },
+  {
     "action": "selectAll",
     "label": "Select all",
     "group": "Selection",
@@ -935,6 +988,32 @@
       }
     ],
     "display": "L"
+  },
+  {
+    "action": "penTool",
+    "tool": "pen",
+    "label": "Pen tool",
+    "group": "Tools",
+    "keys": [
+      {
+        "key": "d",
+        "shift": false
+      }
+    ],
+    "display": "D"
+  },
+  {
+    "action": "pointEditorTool",
+    "tool": "points",
+    "label": "Point editor tool",
+    "group": "Tools",
+    "keys": [
+      {
+        "key": "a",
+        "shift": false
+      }
+    ],
+    "display": "A"
   },
   {
     "action": "imageTool",
@@ -1246,6 +1325,43 @@
     "display": "Ctrl/Cmd+\\"
   },
   {
+    "action": "toggleRulers",
+    "label": "Toggle rulers",
+    "group": "View",
+    "keys": [
+      {
+        "key": "r",
+        "shift": true
+      }
+    ],
+    "display": "Shift+R"
+  },
+  {
+    "action": "toggleGuides",
+    "label": "Toggle guides",
+    "group": "View",
+    "keys": [
+      {
+        "key": ";",
+        "mod": true,
+        "shift": false
+      },
+      {
+        "code": "Semicolon",
+        "mod": true,
+        "shift": false
+      }
+    ],
+    "display": "Ctrl/Cmd+;"
+  },
+  {
+    "action": "toggleLockGuides",
+    "label": "Lock guides",
+    "group": "View",
+    "keys": [],
+    "display": ""
+  },
+  {
     "action": "play",
     "label": "Play",
     "group": "Run",
@@ -1400,6 +1516,20 @@
     "scope": "presentation",
     "palette": false,
     "display": "Left / Up / PageUp"
+  },
+  {
+    "action": "togglePresenterNotes",
+    "label": "Toggle presenter notes",
+    "group": "Run",
+    "keys": [
+      {
+        "key": "n",
+        "shift": false
+      }
+    ],
+    "scope": "presentation",
+    "palette": false,
+    "display": "N"
   },
   {
     "action": "exitPresentation",

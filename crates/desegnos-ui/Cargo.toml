@@ -3,7 +3,7 @@ name = "desegnos-ui"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+license-file.workspace = true
 
 [[bin]]
 name = "desegnos-gpui"
@@ -11,19 +11,21 @@ path = "src/main.rs"
 
 [dependencies]
 desegnos-core = { path = "../desegnos-core" }
+desegnos-desktop = { path = "../desegnos-desktop" }
 markup_fmt = "=0.28.0"
 malva = "=0.16.2"
 swc_common = { version = "=26.0.0", default-features = false }
 swc_ecma_ast = { version = "=29.0.2", default-features = false }
 swc_ecma_parser = { version = "=46.1.1", default-features = false, features = ["stacker"] }
 swc_ecma_codegen = "=32.0.5"
-arboard = { version = "3.7", default-features = false, features = ["wayland-data-control"] }
+arboard = { version = "3.7", default-features = false, features = ["wayland-data-control", "image-data"] }
 serde.workspace = true
 serde_json.workspace = true
 uuid.workspace = true
 gpui = { version = "=0.2.2", default-features = false, features = ["x11", "wayland"] }
 gpui-component = "=0.5.1"
 gpui-component-assets = "=0.5.1"
+lsp-types = "=0.97.0"
 tree-sitter = "=0.25.10"
 tree-sitter-html = "=0.23.2"
 tree-sitter-css = "=0.25.0"

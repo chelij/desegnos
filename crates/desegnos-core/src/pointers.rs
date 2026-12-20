@@ -6,20 +6,20 @@ use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use uuid::Uuid;
 
-pub(crate) fn layer_trees<'a>(
-    page: &'a Page,
+pub(crate) fn layer_trees(
+    page: &Page,
     size_id: Option<Uuid>,
-) -> impl Iterator<Item = &'a [crate::Element]> {
+) -> impl Iterator<Item = &[crate::Element]> {
     page.sizes.iter()
         .filter(move |size| size_id.is_none_or(|id| id == size.id))
         .map(|size| size.elements.as_slice())
 }
 
-pub(crate) fn layer_on_page<'a>(
-    page: &'a Page,
+pub(crate) fn layer_on_page(
+    page: &Page,
     size_id: Option<Uuid>,
     id: Uuid,
-) -> Option<&'a crate::Element> {
+) -> Option<&crate::Element> {
     layer_trees(page, size_id).find_map(|roots| crate::elements::find_element(roots, id))
 }
 

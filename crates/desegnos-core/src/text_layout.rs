@@ -10,7 +10,75 @@ use fontdb::{Database, Family, Query, Stretch, Style, Weight};
 use std::collections::{BTreeMap, HashMap};
 use ttf_parser::{Face, GlyphId, OutlineBuilder};
 const ARCHIVO: &[u8] = include_bytes!("../assets/Archivo-variable.ttf");
+#[derive(Default)]
+pub(crate) struct AutoSizeCache {
+    entries: HashMap<uuid::Uuid, Vec<(u64, u64, u64, f64, f64)>>,
+    #[cfg(test)]
+    pub(crate) hits: usize,
+    #[cfg(test)]
+    pub(crate) misses: usize,
+}
+
+impl AutoSizeCache {
+    fn f64_key(value: f64) -> u64 {
+        if value == 0.0 {
+            0.0_f64.to_bits()
+        } else {
+            value.to_bits()
+        }
+    }
+
+    fn get(&mut self, id: uuid::Uuid, at: Rect, available_width: f64) -> Option<(f64, f64)> {
+        let w = Self::f64_key(at.width);
+        let h = Self::f64_key(at.height);
+        let avail = Self::f64_key(available_width);
+        let found = self.entries.get(&id).and_then(|list| {
+            list.iter()
+                .find(|(kw, kh, ka, _, _)| *kw == w && *kh == h && *ka == avail)
+                .map(|(_, _, _, rw, rh)| (*rw, *rh))
+        });
+        #[cfg(test)]
+        if found.is_some() {
+            self.hits += 1;
+        } else {
+            self.misses += 1;
+        }
+        found
+    }
+
+    fn insert(&mut self, id: uuid::Uuid, at: Rect, available_width: f64, width: f64, height: f64) {
+        let w = Self::f64_key(at.width);
+        let h = Self::f64_key(at.height);
+        let avail = Self::f64_key(available_width);
+        let list = self.entries.entry(id).or_default();
+        if let Some(entry) = list
+            .iter_mut()
+            .find(|(kw, kh, ka, _, _)| *kw == w && *kh == h && *ka == avail)
+        {
+            entry.3 = width;
+            entry.4 = height;
+        } else {
+            list.push((w, h, avail, width, height));
+        }
+    }
+
+    pub(crate) fn invalidate(&mut self, id: uuid::Uuid) {
+        self.entries.remove(&id);
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn sized_in(fonts: &mut FontSet, element: &Element, parent: Rect) -> Rect {
+    let mut cache = AutoSizeCache::default();
+    sized_in_cached(fonts, &mut cache, element, parent)
+}
+
+pub(crate) fn sized_in_cached(
+    fonts: &mut FontSet,
+    cache: &mut AutoSizeCache,
+    element: &Element,
+    parent: Rect,
+) -> Rect {
     let mut rect = element.rect;
     if element.style.sizing.width == crate::elements::SizingMode::Fill {
         rect.width = (parent.width - rect.x).max(0.0);
@@ -18,7 +86,7 @@ pub(crate) fn sized_in(fonts: &mut FontSet, element: &Element, parent: Rect) -> 
     if element.style.sizing.height == crate::elements::SizingMode::Fill {
         rect.height = (parent.height - rect.y).max(0.0);
     }
-    resolve_auto_size(fonts, element, rect, (parent.width - rect.x).max(0.0))
+    resolve_auto_size_cached(fonts, cache, element, rect, (parent.width - rect.x).max(0.0))
 }
 
 pub(crate) fn offset(content: Rect, rect: Rect) -> Rect {
@@ -124,12 +192,97 @@ fn text_height(fonts: &mut FontSet, element: &Element, width: f64) -> f64 {
     natural_extent(element, content, padding.top, padding.bottom)
 }
 
+pub(crate) fn hugs_picture(element: &Element) -> bool {
+    use crate::elements::SizingMode::Fit;
+    element.kind == ElementKind::Image
+        && (element.style.sizing.width == Fit || element.style.sizing.height == Fit)
+}
+
+pub(crate) fn fit_picture(element: &mut Element, (width, height): (u32, u32)) {
+    use crate::elements::SizingMode::{Fit, Fixed};
+
+    let sizing = &element.style.sizing;
+    let natural = (f64::from(width), f64::from(height));
+    let ratio = natural.0 / natural.1;
+    let (fixed_width, fixed_height) = sizing.constrain(element.rect.width, element.rect.height);
+    let wanted_width = if sizing.height == Fixed && fixed_height > 0.0 {
+        fixed_height * ratio
+    } else {
+        natural.0
+    };
+    let wanted_height = if sizing.width == Fixed && fixed_width > 0.0 {
+        fixed_width / ratio
+    } else {
+        natural.1
+    };
+    let (width, height) = sizing.constrain(wanted_width, wanted_height);
+    if sizing.width == Fit {
+        element.rect.width = if width.is_finite() { width } else { natural.0 };
+    }
+    if sizing.height == Fit {
+        element.rect.height = if height.is_finite() { height } else { natural.1 };
+    }
+}
+
+pub(crate) fn refit_text_element_rect(element: &mut Element, available_width: f64) {
+    if element.kind != ElementKind::Text {
+        return;
+    }
+    let sizing = &element.style.sizing;
+    let fit_width = sizing.width != crate::elements::SizingMode::Fill && !sizing.fixed_text_width;
+    let fit_height = sizing.height != crate::elements::SizingMode::Fill && !sizing.fixed_text_height;
+    if !fit_width && !fit_height {
+        return;
+    }
+    let mut fonts = FontSet::new();
+    let mut width = element.rect.width;
+    if fit_width || width <= 0.0 {
+        width = natural_text_width(&mut fonts, element);
+        width = sizing.constrain(width, element.rect.height).0;
+        if available_width > 0.0 {
+            width = width.min(available_width);
+        }
+    }
+    let mut height = element.rect.height;
+    if fit_height || height <= 0.0 {
+        height = text_height(&mut fonts, element, width);
+        height = sizing.constrain(width, height).1;
+    }
+    if fit_width && width.is_finite() && width > 0.0 {
+        element.rect.width = width;
+    }
+    if fit_height && height.is_finite() && height > 0.0 {
+        element.rect.height = height;
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn resolve_auto_size(
     fonts: &mut FontSet,
+    element: &Element,
+    at: Rect,
+    available_width: f64,
+) -> Rect {
+    let mut cache = AutoSizeCache::default();
+    resolve_auto_size_cached(fonts, &mut cache, element, at, available_width)
+}
+
+pub(crate) fn resolve_auto_size_cached(
+    fonts: &mut FontSet,
+    cache: &mut AutoSizeCache,
     element: &Element,
     mut at: Rect,
     available_width: f64,
 ) -> Rect {
+    if let Some((width, height)) = cache.get(element.id, at, available_width) {
+        return Rect {
+            x: at.x,
+            y: at.y,
+            width,
+            height,
+        };
+    }
+    let input = at;
     let sizing = &element.style.sizing;
     let fit_width = sizing.width == crate::elements::SizingMode::Fit;
     let fit_height = sizing.height == crate::elements::SizingMode::Fit;
@@ -144,7 +297,7 @@ pub(crate) fn resolve_auto_size(
         if at.height <= 0.0 || fit_height {
             at.height = text_height(fonts, element, at.width);
         }
-    } else if fit_width || fit_height {
+    } else if element.kind != ElementKind::Image && (fit_width || fit_height) {
         let offered = if fit_width {
             Rect {
                 width: sizing
@@ -166,7 +319,7 @@ pub(crate) fn resolve_auto_size(
                 } else {
                     0.0
                 };
-                resolve_auto_size(fonts, c, c.rect, (inner.width - offset).max(0.0))
+                resolve_auto_size_cached(fonts, cache, c, c.rect, (inner.width - offset).max(0.0))
             })
             .collect();
         let (width, height) = match &element.layout {
@@ -230,6 +383,7 @@ pub(crate) fn resolve_auto_size(
     if fit_width && text_of(element).is_some() {
         at.width = at.width.min(available_width.max(0.0));
     }
+    cache.insert(element.id, input, available_width, at.width, at.height);
     at
 }
 
@@ -254,29 +408,64 @@ pub(crate) fn sync_layout_fit_rects(before: &Project, project: &mut Project) -> 
         })
     }
 
-    fn measure_tree(fonts: &mut FontSet, elements: &mut [Element], parent: Rect, flow: bool) {
+    fn measure_tree(
+        project: &Project,
+        fonts: &mut FontSet,
+        pictures: &mut HashMap<uuid::Uuid, Option<(u32, u32)>>,
+        auto_size: &mut AutoSizeCache,
+        elements: &mut [Element],
+        parent: Rect,
+        flow: bool,
+    ) -> bool {
+        let mut any_changed = false;
         for element in elements {
+            let before_rect = element.rect;
+            if hugs_picture(element)
+                && let Some(id) = element.image
+                && let Some(size) = *pictures.entry(id).or_insert_with(|| {
+                    project.picture_data(id).and_then(|pic| {
+                        Project::picture_dimensions_from_bytes(pic.mime(), pic.bytes()).ok()
+                    })
+                })
+            {
+                fit_picture(element, size);
+                if element.rect != before_rect {
+                    auto_size.invalidate(element.id);
+                }
+            }
             let available = (parent.width - if flow { 0.0 } else { element.rect.x }).max(0.0);
             let mut rect = if flow {
-                resolve_auto_size(fonts, element, element.rect, available)
+                resolve_auto_size_cached(fonts, auto_size, element, element.rect, available)
             } else {
-                sized_in(fonts, element, parent)
+                sized_in_cached(fonts, auto_size, element, parent)
             };
             let inner = child_content_rect(element, rect);
-            measure_tree(
+            let children_changed = measure_tree(
+                project,
                 fonts,
+                pictures,
+                auto_size,
                 &mut element.children,
                 inner,
                 !element.layout.is_free(),
             );
-            rect = resolve_auto_size(fonts, element, rect, available);
-            if element.style.sizing.width == crate::elements::SizingMode::Fit {
+            if children_changed {
+                auto_size.invalidate(element.id);
+            }
+            rect = resolve_auto_size_cached(fonts, auto_size, element, rect, available);
+            if element.style.sizing.width == Fit {
                 element.rect.width = rect.width;
             }
-            if element.style.sizing.height == crate::elements::SizingMode::Fit {
+            if element.style.sizing.height == Fit {
                 element.rect.height = rect.height;
             }
+            if element.rect != before_rect {
+                auto_size.invalidate(element.id);
+                any_changed = true;
+            }
+            any_changed |= children_changed;
         }
+        any_changed
     }
 
     fn write_tree(stored: &mut [Element], measured: &[Element]) -> bool {
@@ -300,12 +489,10 @@ pub(crate) fn sync_layout_fit_rects(before: &Project, project: &mut Project) -> 
         changed
     }
 
-    thread_local! {
-        static FONTS: std::cell::RefCell<FontSet> = std::cell::RefCell::new(FontSet::new());
-    }
-    FONTS.with_borrow_mut(|fonts| {
+    with_render_fonts(|fonts| {
         let mut changed = false;
         let styles_changed = before.styles != project.styles;
+        let mut pictures = HashMap::new();
         let definitions: Vec<_> = project
             .linked
             .iter()
@@ -321,8 +508,12 @@ pub(crate) fn sync_layout_fit_rects(before: &Project, project: &mut Project) -> 
                     return None;
                 }
                 crate::elements::resolve_shared_styles(project, &mut elements);
+                let mut auto_size = AutoSizeCache::default();
                 measure_tree(
+                    project,
                     fonts,
+                    &mut pictures,
+                    &mut auto_size,
                     &mut elements,
                     Rect {
                         x: 0.0,
@@ -366,8 +557,12 @@ pub(crate) fn sync_layout_fit_rects(before: &Project, project: &mut Project) -> 
                 if !has_fit(&resolved) {
                     continue;
                 }
+                let mut auto_size = AutoSizeCache::default();
                 measure_tree(
+                    project,
                     fonts,
+                    &mut pictures,
+                    &mut auto_size,
                     &mut resolved,
                     Rect {
                         x: 0.,
@@ -515,13 +710,84 @@ pub struct ResolvedFont {
     pub italic: bool,
 }
 
+fn system_database() -> &'static std::sync::Mutex<(Database, BTreeMap<fontdb::ID, ResolvedFont>)> {
+    use std::sync::{Mutex, OnceLock};
+    static DATABASE: OnceLock<Mutex<(Database, BTreeMap<fontdb::ID, ResolvedFont>)>> =
+        OnceLock::new();
+    DATABASE.get_or_init(|| Mutex::new((system_fonts(), BTreeMap::new())))
+}
+
+fn make_resolved_font(bytes: &[u8], index: u32) -> ResolvedFont {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(bytes);
+    hash.update(index.to_be_bytes());
+    ResolvedFont {
+        id: format!("{:x}", hash.finalize()),
+        bytes: std::sync::Arc::new(bytes.to_vec()),
+        index,
+        bundled: false,
+        fell_back: false,
+        italic: Face::parse(bytes, index).is_ok_and(|face| face.is_italic()),
+    }
+}
+
+const MAX_CACHED_FACES: usize = 32;
+const MAX_WEIGHTED_FACES: usize = 64;
+const MAX_CACHED_FAMILIES: usize = 128;
+const MAX_CACHED_FALLBACKS: usize = 512;
+const MAX_CACHED_METRICS: usize = 4096;
+const MAX_INTERNED_FACES: usize = 8;
+const MAX_INTERNED_BYTES: usize = 4 * 1024 * 1024;
+const MAX_RESOLVED_FONT_REQUESTS: usize = 256;
+const MAX_SYSTEM_RESOLVED_FACES: usize = 64;
+
+fn intern_face_data(id: &str, bytes: &std::sync::Arc<Vec<u8>>, index: u32) -> FaceData {
+    if id == BUNDLED_FONT_ID {
+        return FaceData {
+            bytes: FaceBytes::Static(ARCHIVO),
+            index: 0,
+        };
+    }
+    use std::sync::{Mutex, OnceLock};
+    static FACE_BYTES: OnceLock<Mutex<(HashMap<String, (&'static [u8], u32)>, usize)>> =
+        OnceLock::new();
+    let mut state = FACE_BYTES
+        .get_or_init(|| Mutex::new((HashMap::new(), 0)))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(&(static_bytes, stored_index)) = state.0.get(id) {
+        return FaceData {
+            bytes: FaceBytes::Static(static_bytes),
+            index: stored_index,
+        };
+    }
+    if state.0.len() < MAX_INTERNED_FACES
+        && state.1.saturating_add(bytes.len()) <= MAX_INTERNED_BYTES
+    {
+        let leaked: &'static [u8] = Box::leak(bytes.as_slice().to_vec().into_boxed_slice());
+        state.1 += leaked.len();
+        state.0.insert(id.to_owned(), (leaked, index));
+        return FaceData {
+            bytes: FaceBytes::Static(leaked),
+            index,
+        };
+    }
+    FaceData {
+        bytes: FaceBytes::Shared(std::sync::Arc::clone(bytes)),
+        index,
+    }
+}
+
 pub fn font_families() -> Vec<String> {
     use std::sync::{Mutex, OnceLock};
     static FAMILIES: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
     let families = FAMILIES.get_or_init(|| {
-        let mut database = Database::new();
-        database.load_system_fonts();
+        let database = system_database()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut names: Vec<String> = database
+            .0
             .faces()
             .flat_map(|face| face.families.iter().map(|(name, _)| name.clone()))
             .filter(|name| {
@@ -529,6 +795,7 @@ pub fn font_families() -> Vec<String> {
                 !name.is_empty() && !name.eq_ignore_ascii_case("Archivo")
             })
             .collect();
+        drop(database);
         names.sort_by_key(|name| name.to_lowercase());
         names.dedup_by(|first, second| first.eq_ignore_ascii_case(second));
         let mut result = vec!["Archivo".to_string()];
@@ -541,27 +808,31 @@ pub fn font_families() -> Vec<String> {
         .clone()
 }
 
-pub fn resolve_font(family: &str, weight: u16, italic: bool) -> ResolvedFont {
+fn resolved_font_requests() -> &'static std::sync::Mutex<BTreeMap<(String, u16, bool), ResolvedFont>> {
     use std::sync::{Mutex, OnceLock};
     type Requests = BTreeMap<(String, u16, bool), ResolvedFont>;
     static REQUESTS: OnceLock<Mutex<Requests>> = OnceLock::new();
-    let mut requests = REQUESTS
-        .get_or_init(|| Mutex::new(BTreeMap::new()))
+    REQUESTS.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+pub fn resolve_font(family: &str, weight: u16, italic: bool) -> ResolvedFont {
+    let mut requests = resolved_font_requests()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    requests
-        .entry((family.to_owned(), weight, italic))
-        .or_insert_with(|| resolve_font_uncached(family, weight, italic))
-        .clone()
+    let key = (family.to_owned(), weight, italic);
+    if let Some(found) = requests.get(&key) {
+        return found.clone();
+    }
+    if requests.len() >= MAX_RESOLVED_FONT_REQUESTS {
+        requests.clear();
+    }
+    let resolved = resolve_font_uncached(family, weight, italic);
+    requests.insert(key, resolved.clone());
+    resolved
 }
 
 fn resolve_font_uncached(family: &str, weight: u16, italic: bool) -> ResolvedFont {
-    use sha2::{Digest, Sha256};
-    use std::sync::{Mutex, OnceLock};
-    static DATABASE: OnceLock<Mutex<(Database, BTreeMap<fontdb::ID, ResolvedFont>)>> =
-        OnceLock::new();
-    let mut database = DATABASE
-        .get_or_init(|| Mutex::new((system_fonts(), BTreeMap::new())))
+    let mut database = system_database()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let inferred = crate::element_style::generic_fallback(family);
@@ -588,19 +859,10 @@ fn resolve_font_uncached(family: &str, weight: u16, italic: bool) -> ResolvedFon
         if let Some(face) = database.1.get(&id) {
             return face.clone();
         }
-        if let Some(face) = database.0.with_face_data(id, |bytes, index| {
-            let mut hash = Sha256::new();
-            hash.update(bytes);
-            hash.update(index.to_be_bytes());
-            ResolvedFont {
-                id: format!("{:x}", hash.finalize()),
-                bytes: std::sync::Arc::new(bytes.to_vec()),
-                index,
-                bundled: false,
-                fell_back: false,
-                italic: Face::parse(bytes, index).is_ok_and(|face| face.is_italic()),
+        if let Some(face) = database.0.with_face_data(id, make_resolved_font) {
+            if database.1.len() >= MAX_SYSTEM_RESOLVED_FACES {
+                database.1.clear();
             }
-        }) {
             database.1.insert(id, face.clone());
             return face;
         }
@@ -707,8 +969,24 @@ pub fn standalone_face(bytes: &[u8], index: u32) -> Option<Vec<u8>> {
     Some(result)
 }
 
+#[derive(Clone)]
+enum FaceBytes {
+    Static(&'static [u8]),
+    Shared(std::sync::Arc<Vec<u8>>),
+}
+
+impl FaceBytes {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Static(bytes) => bytes,
+            Self::Shared(bytes) => bytes,
+        }
+    }
+}
+
+#[derive(Clone)]
 struct FaceData {
-    bytes: Vec<u8>,
+    bytes: FaceBytes,
     index: u32,
 }
 
@@ -768,21 +1046,56 @@ impl GlyphMetrics {
 
 pub(crate) struct FontSet {
     faces: Vec<FaceData>,
-    database: Option<Database>,
+    next_evict: usize,
+    weighted_faces: HashMap<(usize, u16), Face<'static>>,
     families: BTreeMap<(String, u16, bool), usize>,
     resolved: BTreeMap<String, usize>,
     fallbacks: BTreeMap<(usize, char), usize>,
     metrics: Option<HashMap<(usize, u16, char), GlyphMetrics>>,
 }
 
+thread_local! {
+    static RENDER_FONTS: std::cell::RefCell<FontSet> =
+        std::cell::RefCell::new(FontSet::for_render());
+}
+
+pub(crate) fn with_render_fonts<R>(f: impl FnOnce(&mut FontSet) -> R) -> R {
+    RENDER_FONTS.with(|cell| {
+        if let Ok(mut fonts) = cell.try_borrow_mut() {
+            f(&mut fonts)
+        } else {
+            let mut fonts = FontSet::for_render();
+            f(&mut fonts)
+        }
+    })
+}
+
+/// Release cached render font faces, metrics, and resolved font handles on the
+/// current thread (as well as global resolved-font request caches).
+#[allow(dead_code)]
+pub fn clear_render_font_cache() {
+    RENDER_FONTS.with(|cell| {
+        if let Ok(mut fonts) = cell.try_borrow_mut() {
+            fonts.reset_to_bundled();
+        }
+    });
+    if let Ok(mut requests) = resolved_font_requests().lock() {
+        requests.clear();
+    }
+    if let Ok(mut database) = system_database().lock() {
+        database.1.clear();
+    }
+}
+
 impl FontSet {
     pub(crate) fn new() -> Self {
         Self {
             faces: vec![FaceData {
-                bytes: ARCHIVO.to_vec(),
+                bytes: FaceBytes::Static(ARCHIVO),
                 index: 0,
             }],
-            database: None,
+            next_evict: 1,
+            weighted_faces: HashMap::new(),
             families: BTreeMap::new(),
             resolved: BTreeMap::from([(BUNDLED_FONT_ID.into(), 0)]),
             fallbacks: BTreeMap::new(),
@@ -797,12 +1110,82 @@ impl FontSet {
         }
     }
 
-    fn database(&mut self) -> &Database {
-        self.database.get_or_insert_with(|| {
-            let mut database = Database::new();
-            database.load_system_fonts();
-            database
-        })
+    fn reset_to_bundled(&mut self) {
+        self.faces.clear();
+        self.faces.push(FaceData {
+            bytes: FaceBytes::Static(ARCHIVO),
+            index: 0,
+        });
+        self.next_evict = 1;
+        self.weighted_faces.clear();
+        self.families.clear();
+        self.resolved.clear();
+        self.resolved.insert(BUNDLED_FONT_ID.into(), 0);
+        self.fallbacks.clear();
+        if let Some(metrics) = &mut self.metrics {
+            metrics.clear();
+        }
+    }
+
+    fn evict_face_slot(&mut self, protected: usize) -> Option<usize> {
+        let len = self.faces.len();
+        if len <= 1 {
+            return None;
+        }
+        let start = self.next_evict.clamp(1, len - 1);
+        for offset in 0..(len - 1) {
+            let slot = 1 + ((start - 1 + offset) % (len - 1));
+            if slot != protected {
+                self.next_evict = 1 + (slot % (len - 1));
+                self.weighted_faces
+                    .retain(|&(face_idx, _), _| face_idx != slot);
+                self.resolved.retain(|_, &mut face_idx| face_idx != slot);
+                self.families.retain(|_, &mut face_idx| face_idx != slot);
+                self.fallbacks
+                    .retain(|&(prim, _), &mut face_idx| prim != slot && face_idx != slot);
+                if let Some(metrics) = &mut self.metrics {
+                    metrics.retain(|&(prim, _, _), m| prim != slot && m.face != slot);
+                }
+                return Some(slot);
+            }
+        }
+        None
+    }
+
+    fn with_weighted_face<R>(
+        &mut self,
+        face_index: usize,
+        weight: u16,
+        f: impl FnOnce(&Face<'_>) -> R,
+    ) -> R {
+        match &self.faces[face_index] {
+            FaceData {
+                bytes: FaceBytes::Static(bytes),
+                index,
+            } => {
+                let (bytes, index) = (*bytes, *index);
+                let key = (face_index, weight);
+                if !self.weighted_faces.contains_key(&key) {
+                    if self.weighted_faces.len() >= MAX_WEIGHTED_FACES {
+                        self.weighted_faces.clear();
+                    }
+                    self.weighted_faces
+                        .insert(key, parse_weighted_face(bytes, index, weight));
+                }
+                let face = self
+                    .weighted_faces
+                    .get(&key)
+                    .expect("weighted face just inserted");
+                f(face)
+            }
+            FaceData {
+                bytes: FaceBytes::Shared(bytes),
+                index,
+            } => {
+                let face = parse_weighted_face(bytes.as_slice(), *index, weight);
+                f(&face)
+            }
+        }
     }
 
     pub(crate) fn primary(&mut self, family: &str, weight: u16, italic: bool) -> usize {
@@ -814,57 +1197,119 @@ impl FontSet {
         let index = if let Some(index) = self.resolved.get(&resolved.id) {
             *index
         } else {
-            self.faces.push(FaceData {
-                bytes: resolved.bytes.as_ref().clone(),
-                index: resolved.index,
-            });
-            let index = self.faces.len() - 1;
-            self.resolved.insert(resolved.id, index);
-            index
+            let data = intern_face_data(&resolved.id, &resolved.bytes, resolved.index);
+            if self.faces.len() < MAX_CACHED_FACES {
+                self.faces.push(data);
+                let index = self.faces.len() - 1;
+                self.resolved.insert(resolved.id, index);
+                index
+            } else if let Some(slot) = self.evict_face_slot(0) {
+                self.faces[slot] = data;
+                self.resolved.insert(resolved.id, slot);
+                slot
+            } else {
+                self.reset_to_bundled();
+                self.faces.push(data);
+                let index = self.faces.len() - 1;
+                self.resolved.insert(resolved.id, index);
+                index
+            }
         };
+        if self.families.len() >= MAX_CACHED_FAMILIES {
+            self.families.clear();
+        }
         self.families.insert(key, index);
         index
     }
 
-    fn face_for(&mut self, character: char, primary: usize) -> usize {
+    fn face_for(&mut self, character: char, primary: usize, weight: u16) -> usize {
         if let Some(index) = self.fallbacks.get(&(primary, character)) {
             return *index;
         }
-        if covers(&self.faces[primary], character) {
+        if self.with_weighted_face(primary, weight, |face| {
+            face.glyph_index(character).is_some()
+        }) {
             return primary;
         }
-        let database = self.database();
-        for family in [
-            Family::SansSerif,
-            Family::Serif,
-            Family::Monospace,
-            Family::Cursive,
-            Family::Fantasy,
-        ] {
-            let query = Query {
-                families: &[family],
-                weight: Weight::NORMAL,
-                stretch: Stretch::Normal,
-                style: Style::Normal,
-            };
-            let Some(id) = database.query(&query) else {
-                continue;
-            };
-            let found = database
-                .with_face_data(id, |bytes, index| {
-                    let candidate = FaceData {
-                        bytes: bytes.to_vec(),
-                        index,
-                    };
-                    covers(&candidate, character).then_some(candidate)
-                })
-                .flatten();
-            if let Some(face) = found {
-                self.faces.push(face);
-                let index = self.faces.len() - 1;
-                self.fallbacks.insert((primary, character), index);
-                return index;
+        let found = {
+            let mut database = system_database()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut matched = None;
+            for family in [
+                Family::SansSerif,
+                Family::Serif,
+                Family::Monospace,
+                Family::Cursive,
+                Family::Fantasy,
+            ] {
+                let query = Query {
+                    families: &[family],
+                    weight: Weight::NORMAL,
+                    stretch: Stretch::Normal,
+                    style: Style::Normal,
+                };
+                let Some(id) = database.0.query(&query) else {
+                    continue;
+                };
+                if let Some(resolved) = database.1.get(&id) {
+                    let data = intern_face_data(&resolved.id, &resolved.bytes, resolved.index);
+                    if Face::parse(data.bytes.as_slice(), data.index)
+                        .is_ok_and(|face| face.glyph_index(character).is_some())
+                    {
+                        matched = Some((resolved.id.clone(), data));
+                        break;
+                    }
+                    continue;
+                }
+                let loaded = database
+                    .0
+                    .with_face_data(id, |bytes, index| {
+                        Face::parse(bytes, index)
+                            .is_ok_and(|face| face.glyph_index(character).is_some())
+                            .then(|| {
+                                let resolved = make_resolved_font(bytes, index);
+                                let data =
+                                    intern_face_data(&resolved.id, &resolved.bytes, index);
+                                (resolved, data)
+                            })
+                    })
+                    .flatten();
+                if let Some((resolved, data)) = loaded {
+                    let resolved_id = resolved.id.clone();
+                    if database.1.len() >= MAX_SYSTEM_RESOLVED_FACES {
+                        database.1.clear();
+                    }
+                    database.1.insert(id, resolved);
+                    matched = Some((resolved_id, data));
+                    break;
+                }
             }
+            matched
+        };
+        if let Some((resolved_id, data)) = found {
+            let index = if let Some(&existing) = self.resolved.get(&resolved_id) {
+                existing
+            } else if self.faces.len() < MAX_CACHED_FACES {
+                self.faces.push(data);
+                let idx = self.faces.len() - 1;
+                self.resolved.insert(resolved_id, idx);
+                idx
+            } else if let Some(slot) = self.evict_face_slot(primary) {
+                self.faces[slot] = data;
+                self.resolved.insert(resolved_id, slot);
+                slot
+            } else {
+                primary
+            };
+            if self.fallbacks.len() >= MAX_CACHED_FALLBACKS {
+                self.fallbacks.clear();
+            }
+            self.fallbacks.insert((primary, character), index);
+            return index;
+        }
+        if self.fallbacks.len() >= MAX_CACHED_FALLBACKS {
+            self.fallbacks.clear();
         }
         self.fallbacks.insert((primary, character), primary);
         primary
@@ -872,12 +1317,12 @@ impl FontSet {
 
     pub(crate) fn line_metrics(&mut self, run: Run<'_>) -> (f64, f64) {
         let primary = self.primary(run.family, run.weight, run.italic);
-        let data = &self.faces[primary];
-        let face = weighted_face(data, run.weight);
-        let units = f64::from(face.units_per_em().max(1));
-        let ascent = f64::from(face.ascender()) / units * run.size;
-        let descent = f64::from(face.descender()) / units * run.size;
-        (ascent, (ascent - descent).max(run.size * 0.5))
+        self.with_weighted_face(primary, run.weight, |face| {
+            let units = f64::from(face.units_per_em().max(1));
+            let ascent = f64::from(face.ascender()) / units * run.size;
+            let descent = f64::from(face.descender()) / units * run.size;
+            (ascent, (ascent - descent).max(run.size * 0.5))
+        })
     }
 
     pub(crate) fn advance(&mut self, run: Run<'_>, character: char) -> f64 {
@@ -886,12 +1331,14 @@ impl FontSet {
         if let Some(metrics) = self.metrics.as_ref().and_then(|cache| cache.get(&key)) {
             return metrics.advance / metrics.units * run.size;
         }
-        let index = self.face_for(character, primary);
-        let face = weighted_face(&self.faces[index], run.weight);
-        let metrics = GlyphMetrics::read(&face, index, character);
-        if let Some(cache) = &mut self.metrics
-            && cache.len() < 4096
-        {
+        let index = self.face_for(character, primary, run.weight);
+        let metrics = self.with_weighted_face(index, run.weight, |face| {
+            GlyphMetrics::read(face, index, character)
+        });
+        if let Some(cache) = &mut self.metrics {
+            if cache.len() >= MAX_CACHED_METRICS {
+                cache.clear();
+            }
             cache.insert(key, metrics);
         }
         metrics.advance / metrics.units * run.size
@@ -905,33 +1352,52 @@ impl FontSet {
         baseline: f64,
     ) -> (f64, Option<Path>) {
         let primary = self.primary(run.family, run.weight, run.italic);
+        let key = (primary, run.weight, character);
         let cached = self
             .metrics
             .as_ref()
-            .and_then(|cache| cache.get(&(primary, run.weight, character)))
+            .and_then(|cache| cache.get(&key))
             .copied();
-        let face_index =
-            cached.map_or_else(|| self.face_for(character, primary), |metrics| metrics.face);
-        let face = weighted_face(&self.faces[face_index], run.weight);
-        let metrics = cached.unwrap_or_else(|| GlyphMetrics::read(&face, face_index, character));
-        let Some(glyph) = metrics.id else {
+        let face_index = cached.map_or_else(
+            || self.face_for(character, primary, run.weight),
+            |metrics| metrics.face,
+        );
+        let (metrics, outline) = self.with_weighted_face(face_index, run.weight, |face| {
+            let metrics =
+                cached.unwrap_or_else(|| GlyphMetrics::read(face, face_index, character));
+            let italic = run.italic && !face.is_italic();
+            let outline = metrics.id.map(|glyph| {
+                let mut builder = PathBuilder {
+                    path: Path::default(),
+                    pen,
+                    baseline,
+                    scale: run.size / metrics.units,
+                    italic,
+                };
+                face.outline_glyph(glyph, &mut builder)
+                    .is_some()
+                    .then_some(builder.path)
+            });
+            (metrics, outline)
+        });
+        if cached.is_none()
+            && let Some(cache) = &mut self.metrics
+        {
+            if cache.len() >= MAX_CACHED_METRICS {
+                cache.clear();
+            }
+            cache.insert(key, metrics);
+        }
+        let Some(outline) = outline else {
             return (run.size * 0.5, None);
         };
         let advance = metrics.advance / metrics.units * run.size;
-        let mut builder = PathBuilder {
-            path: Path::default(),
-            pen,
-            baseline,
-            scale: run.size / metrics.units,
-            italic: run.italic && !face.is_italic(),
-        };
-        let outline = face.outline_glyph(glyph, &mut builder).is_some();
-        (advance, if outline { Some(builder.path) } else { None })
+        (advance, outline)
     }
 }
 
-fn weighted_face(data: &FaceData, weight: u16) -> Face<'_> {
-    let mut face = Face::parse(&data.bytes, data.index)
+fn parse_weighted_face<'a>(bytes: &'a [u8], index: u32, weight: u16) -> Face<'a> {
+    let mut face = Face::parse(bytes, index)
         .unwrap_or_else(|_| Face::parse(ARCHIVO, 0).expect("bundled Archivo face"));
     let tag = ttf_parser::Tag::from_bytes(b"wght");
     if face
@@ -945,10 +1411,6 @@ fn weighted_face(data: &FaceData, weight: u16) -> Face<'_> {
             .expect("bundled Archivo weight axis");
     }
     face
-}
-
-fn covers(face: &FaceData, character: char) -> bool {
-    Face::parse(&face.bytes, face.index).is_ok_and(|face| face.glyph_index(character).is_some())
 }
 
 struct PathBuilder {
@@ -1051,5 +1513,343 @@ mod glyph_metric_cache_tests {
         assert!(cached.metrics.as_ref().unwrap().len() > 72);
         assert!(FontSet::for_render().metrics.as_ref().unwrap().is_empty());
         assert!(plain.metrics.is_none());
+    }
+
+    #[test]
+    fn weighted_face_cache_reuses_parsed_variations_per_face_and_weight() {
+        let mut fonts = FontSet::for_render();
+        let light = ElementTextStyle {
+            font_family: "Archivo".into(),
+            weight: 200,
+            size: 24.0,
+            ..Default::default()
+        };
+        let bold = ElementTextStyle {
+            font_family: "Archivo".into(),
+            weight: 800,
+            size: 24.0,
+            ..Default::default()
+        };
+        let light_run = Run::of(&light);
+        let bold_run = Run::of(&bold);
+
+        let light_outline = fonts.glyph(light_run, 'A', 0.0, 20.0).1.unwrap().svg_data();
+        assert_eq!(fonts.weighted_faces.len(), 1);
+        for ch in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz".chars() {
+            let _ = fonts.advance(light_run, ch);
+            let _ = fonts.glyph(light_run, ch, 0.0, 20.0);
+        }
+        let _ = fonts.line_metrics(light_run);
+        assert_eq!(
+            fonts.weighted_faces.len(),
+            1,
+            "same (face_index, weight) should reuse one cached Face"
+        );
+
+        let bold_outline = fonts.glyph(bold_run, 'A', 0.0, 20.0).1.unwrap().svg_data();
+        assert_eq!(fonts.weighted_faces.len(), 2);
+        assert_ne!(
+            light_outline, bold_outline,
+            "distinct weights must preserve distinct variable font outlines"
+        );
+    }
+
+    #[test]
+    fn resolve_auto_size_memoization_avoids_exponential_recomputation() {
+        use crate::elements::{ElementPadding, SizingMode, StackDirection};
+
+        let mut leaf = crate::element_edit::empty_element(
+            ElementKind::Text,
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 0.0,
+                height: 0.0,
+            },
+        );
+        leaf.text = "Nested fit content".into();
+        leaf.style.sizing.width = SizingMode::Fit;
+        leaf.style.sizing.height = SizingMode::Fit;
+
+        let depth = 14usize;
+        let mut current = leaf;
+        for level in 0..depth {
+            let mut container = crate::element_edit::empty_element(
+                ElementKind::Box,
+                Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 0.0,
+                    height: 0.0,
+                },
+            );
+            container.style.sizing.width = SizingMode::Fit;
+            container.style.sizing.height = SizingMode::Fit;
+            container.layout = if level % 2 == 0 {
+                ElementLayout::Stack {
+                    direction: StackDirection::Column,
+                    gap: 4.0,
+                    padding: 2.0,
+                    align: crate::elements::StackAlign::Start,
+                    justify: crate::elements::StackJustify::Start,
+                    wrap: false,
+                }
+            } else {
+                ElementLayout::Grid {
+                    columns: 1,
+                    gap: 4.0,
+                    padding: 2.0,
+                }
+            };
+            container.style.padding = Some(ElementPadding {
+                top: 2.0,
+                right: 2.0,
+                bottom: 2.0,
+                left: 2.0,
+            });
+            container.children.push(current);
+            current = container;
+        }
+
+        let mut fonts = FontSet::for_render();
+        let mut cache = AutoSizeCache::default();
+        let first = resolve_auto_size_cached(&mut fonts, &mut cache, &current, current.rect, 400.0);
+        assert_eq!(cache.misses, depth + 1, "each node measured once on first pass");
+        assert_eq!(cache.hits, 0);
+
+        let second = resolve_auto_size_cached(&mut fonts, &mut cache, &current, current.rect, 400.0);
+        assert_eq!(first, second);
+        assert_eq!(cache.misses, depth + 1, "second pass should incur zero misses");
+        assert_eq!(cache.hits, 1);
+
+        let mut child_ref = &current;
+        for _ in 0..depth {
+            child_ref = &child_ref.children[0];
+        }
+        let leaf_cached = resolve_auto_size_cached(
+            &mut fonts,
+            &mut cache,
+            child_ref,
+            child_ref.rect,
+            (400.0 - 4.0 * depth as f64).max(0.0),
+        );
+        let leaf_fresh = resolve_auto_size(
+            &mut fonts,
+            child_ref,
+            child_ref.rect,
+            (400.0 - 4.0 * depth as f64).max(0.0),
+        );
+        assert_eq!(leaf_cached, leaf_fresh);
+        assert!(cache.hits >= 2, "descendant queries reuse cached measurements");
+    }
+
+    #[test]
+    fn sync_layout_fit_rects_uses_metrics_cache_and_updates_nested_fit() {
+        use crate::elements::SizingMode;
+
+        let mut project = Project::new(
+            "FitCache".into(),
+            crate::model::Viewport {
+                width: 800,
+                height: 600,
+            },
+            crate::model::Appearance::Dark,
+        )
+        .unwrap();
+        let before = project.clone();
+
+        let mut text = crate::element_edit::empty_element(
+            ElementKind::Text,
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 0.0,
+                height: 0.0,
+            },
+        );
+        text.text = "Cached fit measurement".into();
+        text.style.sizing.width = SizingMode::Fit;
+        text.style.sizing.height = SizingMode::Fit;
+
+        let mut wrapper = crate::element_edit::empty_element(
+            ElementKind::Box,
+            Rect {
+                x: 10.0,
+                y: 12.0,
+                width: 0.0,
+                height: 0.0,
+            },
+        );
+        wrapper.style.sizing.width = SizingMode::Fit;
+        wrapper.style.sizing.height = SizingMode::Fit;
+        wrapper.children.push(text);
+        project.pages[0].sizes[0].elements.push(wrapper);
+
+        let changed = sync_layout_fit_rects(&before, &mut project);
+        assert!(changed);
+        let measured = &project.pages[0].sizes[0].elements[0];
+        assert!(measured.rect.width > 0.0);
+        assert!(measured.rect.height > 0.0);
+        assert_eq!(measured.rect.width, measured.children[0].rect.width);
+        assert_eq!(measured.rect.height, measured.children[0].rect.height);
+
+        let metrics_enabled = with_render_fonts(|fonts| {
+            fonts
+                .metrics
+                .as_ref()
+                .is_some_and(|cache| !cache.is_empty())
+        });
+        assert!(
+            metrics_enabled,
+            "sync_layout_fit_rects must populate the render font metrics cache"
+        );
+    }
+
+    #[test]
+    fn render_font_cache_enforces_caps_and_reclaims_on_clear() {
+        clear_render_font_cache();
+        with_render_fonts(|fonts| {
+            // Exercise more distinct weights and synthetic family queries than the cache caps.
+            for i in 0..(MAX_WEIGHTED_FACES + 20) {
+                let weight = 100 + (i as u16) * 10;
+                let family = format!("SyntheticMissingFont-{i}");
+                let _ = fonts.advance(
+                    Run {
+                        family: &family,
+                        weight,
+                        italic: false,
+                        size: 16.0,
+                    },
+                    'A',
+                );
+            }
+            assert!(
+                fonts.weighted_faces.len() <= MAX_WEIGHTED_FACES,
+                "weighted_faces exceeded cap: {}",
+                fonts.weighted_faces.len()
+            );
+            assert!(
+                fonts.families.len() <= MAX_CACHED_FAMILIES,
+                "families exceeded cap: {}",
+                fonts.families.len()
+            );
+            assert!(
+                fonts.faces.len() <= MAX_CACHED_FACES,
+                "faces exceeded cap: {}",
+                fonts.faces.len()
+            );
+            assert!(
+                fonts
+                    .metrics
+                    .as_ref()
+                    .is_some_and(|m| !m.is_empty() && m.len() <= MAX_CACHED_METRICS)
+            );
+        });
+
+        clear_render_font_cache();
+        with_render_fonts(|fonts| {
+            assert_eq!(fonts.faces.len(), 1);
+            assert!(fonts.weighted_faces.is_empty());
+            assert!(fonts.families.is_empty());
+            assert!(fonts.fallbacks.is_empty());
+            assert!(fonts.metrics.as_ref().is_some_and(HashMap::is_empty));
+        });
+    }
+
+    #[test]
+    fn legacy_zero_size_fit_image_measures_from_raw_bytes_without_base64() {
+        use crate::elements::SizingMode;
+        use crate::project_assets::PictureData;
+
+        let mut project = Project::new(
+            "LegacyFitImage".into(),
+            crate::model::Viewport {
+                width: 800,
+                height: 600,
+            },
+            crate::model::Appearance::Light,
+        )
+        .unwrap();
+        // 3x2 GIF89a header
+        let gif = b"GIF89a\x03\x00\x02\x00\x00\x00\x00;".to_vec();
+        let picture = PictureData::from_bytes("image/gif", gif).unwrap();
+        let pic_id = picture.content_id();
+        project.pictures.insert(pic_id, picture);
+
+        let mut img = crate::element_edit::empty_element(
+            ElementKind::Image,
+            Rect {
+                x: 10.0,
+                y: 20.0,
+                width: 0.0,
+                height: 0.0,
+            },
+        );
+        img.image = Some(pic_id);
+        img.style.sizing.width = SizingMode::Fit;
+        img.style.sizing.height = SizingMode::Fit;
+        project.pages[0].sizes[0].elements.push(img);
+
+        let page = &project.pages[0];
+        let size_id = page.sizes[0].id;
+        let resolved = crate::elements::resolve_layout_elements(&project, page, size_id);
+        assert_eq!(resolved[0].rect.width, 3.0);
+        assert_eq!(resolved[0].rect.height, 2.0);
+        assert!(
+            !project.pictures[&pic_id].has_cached_data_uri(),
+            "legacy zero-size Fit image resolution must not lazily base64-encode picture bytes"
+        );
+    }
+
+    #[test]
+    fn fallback_glyph_matches_cold_font_set_when_face_cache_is_full() {
+        let run = Run {
+            family: "Archivo",
+            weight: 400,
+            italic: false,
+            size: 36.0,
+        };
+        // Pick a character not in bundled Archivo that resolves to a system fallback face.
+        let candidates = ['א', 'あ', '漢', 'Ω', '★'];
+        let mut cold = FontSet::new();
+        let (ch, (cold_adv, cold_outline)) = candidates
+            .into_iter()
+            .find_map(|c| {
+                let res = cold.glyph(run, c, 0.0, 36.0);
+                res.1.is_some().then_some((c, res))
+            })
+            .expect("at least one fallback character should have an outline in system fonts");
+
+        // Fill a render FontSet to MAX_CACHED_FACES with distinct entries before requesting the fallback.
+        let mut full = FontSet::for_render();
+        while full.faces.len() < MAX_CACHED_FACES {
+            let idx = full.faces.len();
+            full.faces.push(FaceData {
+                bytes: FaceBytes::Static(ARCHIVO),
+                index: 0,
+            });
+            full.resolved.insert(format!("synthetic-face-{idx}"), idx);
+        }
+        assert_eq!(full.faces.len(), MAX_CACHED_FACES);
+
+        let (full_adv, full_outline) = full.glyph(run, ch, 0.0, 36.0);
+        assert_eq!(
+            full_adv, cold_adv,
+            "full face cache must not alter fallback glyph advance for '{ch}'"
+        );
+        assert_eq!(
+            full_outline.as_ref().map(Path::svg_data),
+            cold_outline.as_ref().map(Path::svg_data),
+            "full face cache must not alter fallback glyph outline for '{ch}'"
+        );
+        assert_eq!(
+            full.advance(run, ch),
+            cold_adv,
+            "cached advance must match cold FontSet after eviction"
+        );
+        assert!(
+            full.faces.len() <= MAX_CACHED_FACES,
+            "face cache must remain bounded after evicting for fallback"
+        );
     }
 }

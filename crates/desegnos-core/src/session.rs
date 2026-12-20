@@ -41,7 +41,7 @@ impl Project {
 
 #[derive(Debug, Clone)]
 enum HistoryStep {
-    Snapshot(Project, Option<uuid::Uuid>),
+    Snapshot(Box<Project>, Option<uuid::Uuid>),
     LayoutRects(LayoutRects),
 }
 
@@ -65,8 +65,48 @@ fn rect_bits(rect: crate::Rect) -> [u64; 4] {
     [rect.x, rect.y, rect.width, rect.height].map(f64::to_bits)
 }
 
+#[derive(Debug, Default)]
+struct LayoutRectsCache {
+    pictures_clean_revision: Option<u64>,
+    html_hooks: Option<CachedHtmlHooks>,
+    #[cfg(test)]
+    picture_scans: usize,
+    #[cfg(test)]
+    html_parses: usize,
+}
+
+impl LayoutRectsCache {
+    fn clear(&mut self) {
+        self.pictures_clean_revision = None;
+        self.html_hooks = None;
+    }
+
+    fn advance_revision(&mut self, previous_revision: u64, next_revision: u64) {
+        if self.pictures_clean_revision == Some(previous_revision) {
+            self.pictures_clean_revision = Some(next_revision);
+        }
+        if let Some(hooks) = &mut self.html_hooks
+            && hooks.revision == previous_revision
+        {
+            hooks.revision = next_revision;
+        }
+    }
+}
+
+#[derive(Debug)]
+struct CachedHtmlHooks {
+    page: uuid::Uuid,
+    size: uuid::Uuid,
+    revision: u64,
+    authored_or_duplicate: std::collections::HashSet<uuid::Uuid>,
+}
+
 impl LayoutRects {
-    fn plan(project: &Project, command: &Command) -> Option<Self> {
+    fn plan(
+        project: &Project,
+        command: &Command,
+        cache: &mut LayoutRectsCache,
+    ) -> Option<Self> {
         use crate::{Element, SizingMode};
         use std::collections::{BTreeMap, BTreeSet};
         let (page, target, edits, move_index) =
@@ -126,24 +166,61 @@ impl LayoutRects {
         if !size.elements.iter().all(simple) {
             return None;
         }
-        if !project.pictures.is_empty() || project.imported_identity.is_some() {
-            let used = project.referenced_picture_ids();
-            if !project.pictures.keys().all(|id| used.contains(id))
-                || project.imported_identity.as_ref().is_some_and(|identity| {
-                    identity
-                        .assets
-                        .iter()
-                        .any(|asset| !used.contains(&asset.id))
-                        || identity
-                            .photos
+        if cache.pictures_clean_revision != Some(project.revision) {
+            if !project.pictures.is_empty() || project.imported_identity.is_some() {
+                #[cfg(test)]
+                {
+                    cache.picture_scans += 1;
+                }
+                let used = project.referenced_picture_ids();
+                if !project.pictures.keys().all(|id| used.contains(id))
+                    || project.imported_identity.as_ref().is_some_and(|identity| {
+                        identity
+                            .assets
                             .iter()
-                            .any(|photo| !used.contains(&photo.id))
-                })
-            {
+                            .any(|asset| !used.contains(&asset.id))
+                            || identity
+                                .photos
+                                .iter()
+                                .any(|photo| !used.contains(&photo.id))
+                    })
+                {
+                    return None;
+                }
+            }
+            cache.pictures_clean_revision = Some(project.revision);
+        }
+        let wanted = edits.iter().map(|(id, _, _)| *id).collect::<BTreeSet<_>>();
+        // The full command also moves authored DOM artwork and rejects duplicate
+        // HTML hooks (including duplicate `<template data-desegnos-model>` hooks).
+        if let Some(code) = size
+            .code
+            .as_ref()
+            .filter(|code| !code.html.trim().is_empty())
+        {
+            let hit = cache.html_hooks.as_ref().is_some_and(|hooks| {
+                hooks.page == page && hooks.size == target && hooks.revision == project.revision
+            });
+            if !hit {
+                #[cfg(test)]
+                {
+                    cache.html_parses += 1;
+                }
+                cache.html_hooks = Some(CachedHtmlHooks {
+                    page,
+                    size: target,
+                    revision: project.revision,
+                    authored_or_duplicate: collect_authored_or_duplicate_hooks(&code.html),
+                });
+            }
+            if cache.html_hooks.as_ref().is_some_and(|hooks| {
+                wanted
+                    .iter()
+                    .any(|id| hooks.authored_or_duplicate.contains(id))
+            }) {
                 return None;
             }
         }
-        let wanted = edits.iter().map(|(id, _, _)| *id).collect::<BTreeSet<_>>();
         if wanted.len() != edits.len() {
             return None;
         }
@@ -239,6 +316,8 @@ pub struct Session {
     version_labels: Vec<String>,
     checkpoint: Option<(u64, String)>,
     last_work: ExecutionWork,
+    request_lock: std::sync::Weak<crate::RequestLayerLock>,
+    layout_rects_cache: LayoutRectsCache,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -283,10 +362,38 @@ impl Session {
             version_labels: vec![],
             checkpoint: None,
             last_work: ExecutionWork::default(),
+            request_lock: std::sync::Weak::new(),
+            layout_rects_cache: LayoutRectsCache::default(),
         })
     }
     pub fn project(&self) -> &Project {
         &self.project
+    }
+
+    pub fn protect_request_layers(&mut self, lock: &std::sync::Arc<crate::RequestLayerLock>) {
+        self.request_lock = std::sync::Arc::downgrade(lock);
+    }
+
+    pub fn clear_request_layer_protection(&mut self) {
+        self.request_lock = std::sync::Weak::new();
+    }
+
+    fn check_request_edit(&self, candidate: &Project) -> Result<()> {
+        if let Some(lock) = self.request_lock.upgrade() {
+            lock.check_project(&self.project, candidate)?;
+        }
+        Ok(())
+    }
+
+    fn check_request_rects(&self, change: &LayoutRects) -> Result<()> {
+        if let Some(lock) = self.request_lock.upgrade()
+            && let Some(size) = self.project.page(change.page)?.size(change.size)
+        {
+            lock.check_rects(change.page, change.size, change.roots.iter()
+                .filter(|change| rect_bits(change.before) != rect_bits(change.after))
+                .filter_map(|change| size.elements.get(change.index)))?;
+        }
+        Ok(())
     }
     pub fn last_work(&self) -> ExecutionWork {
         self.last_work
@@ -332,9 +439,13 @@ impl Session {
             }
             command => command,
         };
+        if let Some(lock) = self.request_lock.upgrade() {
+            lock.check_command(&command)?;
+        }
         let policy = command.history(&self.project);
         if policy.burst.is_none()
-            && let Some(change) = LayoutRects::plan(&self.project, &command)
+            && let Some(change) =
+                LayoutRects::plan(&self.project, &command, &mut self.layout_rects_cache)
         {
             return self.execute_layout_rects(change, delta_page, policy.label);
         }
@@ -345,6 +456,7 @@ impl Session {
         if candidate.revision == self.project.revision {
             return Ok(None);
         }
+        self.check_request_edit(&candidate)?;
         let delta = delta_page
             .and_then(|page| crate::GeometryDelta::between(page, &self.project, &candidate));
         if tagged_geometry && let Some(receipt) = delta.as_ref() {
@@ -366,15 +478,22 @@ impl Session {
         delta_page: Option<uuid::Uuid>,
         label: &str,
     ) -> Result<Option<crate::GeometryDelta>> {
+        self.check_request_rects(&change)?;
         let previous_revision = self.project.revision;
         let revision = next_revision(previous_revision)?;
         change.apply(&mut self.project, true)?;
         self.project.revision = revision;
-        if let Err(error) = self.project.validate() {
+        let edited_indices: Vec<usize> = change.roots.iter().map(|r| r.index).collect();
+        if let Err(error) =
+            self.project
+                .validate_layout_rects(change.page, change.size, &edited_indices)
+        {
             self.project.revision = previous_revision;
             let _ = change.apply(&mut self.project, false);
             return Err(error);
         }
+        self.layout_rects_cache
+            .advance_revision(previous_revision, revision);
         let delta = (delta_page == Some(change.page))
             .then(|| change.delta(&self.project, previous_revision, true));
         self.last_work.changed_layers = change
@@ -388,6 +507,7 @@ impl Session {
 
     pub fn apply_geometry_delta(&mut self, delta: crate::GeometryDelta) -> Result<()> {
         delta.apply(&mut self.project)?;
+        self.layout_rects_cache.clear();
         self.set_user_floor(self.project.revision);
         Ok(())
     }
@@ -405,6 +525,10 @@ impl Session {
 
     pub fn take_version_labels(&mut self) -> Vec<String> {
         std::mem::take(&mut self.version_labels)
+    }
+
+    pub fn version_labels(&self) -> &[String] {
+        &self.version_labels
     }
 
     pub fn record_behaviours(&mut self, mut record: ExportRecord) -> Result<()> {
@@ -487,6 +611,7 @@ impl Session {
         }
 
         let label = "AI updated layers";
+        self.check_request_edit(&next)?;
         checkpoint(&next, label)?;
         self.commit(next, label);
         Ok(())
@@ -512,6 +637,7 @@ impl Session {
         next.revision = next_revision(revision)?;
         next.prune_picture_store()?;
         next.validate()?;
+        self.check_request_edit(&next)?;
         // Do not announce a completed edit or mutate undo if checkpointing fails.
         checkpoint(&next, label)?;
         // A user command can be in flight while an external edit commits.
@@ -534,6 +660,7 @@ impl Session {
         if candidate.revision == self.project.revision {
             return Ok(());
         }
+        self.check_request_edit(&candidate)?;
         self.commit(candidate, "Imported brand");
         Ok(())
     }
@@ -646,7 +773,7 @@ impl Session {
         self.record_history_step(label);
         self.set_user_floor(candidate.revision);
         self.undo.push(HistoryStep::Snapshot(
-            std::mem::replace(&mut self.project, candidate),
+            Box::new(std::mem::replace(&mut self.project, candidate)),
             geometry_page,
         ));
         self.record_checkpoint(label);
@@ -716,14 +843,16 @@ impl Session {
                 candidate.revision = next_revision(self.project.revision)?;
                 candidate.carry_metadata(&self.project, transition);
                 candidate.validate()?;
+                self.check_request_edit(&candidate)?;
                 if include_delta && let Some(page_id) = geometry_page {
                     delta = crate::GeometryDelta::between(page_id, &self.project, &candidate);
                 }
                 self.finish_history_move(undo, candidate.revision);
-                let previous = std::mem::replace(&mut self.project, candidate);
-                HistoryStep::Snapshot(previous, geometry_page)
+                std::mem::swap(&mut self.project, &mut *candidate);
+                HistoryStep::Snapshot(candidate, geometry_page)
             }
             HistoryStep::LayoutRects(change) => {
+                self.check_request_rects(&change)?;
                 let previous_revision = self.project.revision;
                 let revision = next_revision(previous_revision)?;
                 let has_generation_metadata = self.project.latest_generation.is_some()
@@ -738,7 +867,12 @@ impl Session {
                 } else {
                     change.apply(&mut self.project, !undo)?;
                     self.project.revision = revision;
-                    if let Err(error) = self.project.validate() {
+                    let edited_indices: Vec<usize> =
+                        change.roots.iter().map(|r| r.index).collect();
+                    if let Err(error) =
+                        self.project
+                            .validate_layout_rects(change.page, change.size, &edited_indices)
+                    {
                         self.project.revision = previous_revision;
                         let _ = change.apply(&mut self.project, undo);
                         return Err(error);
@@ -775,6 +909,7 @@ impl Session {
     }
 
     pub fn restore(&mut self, project: Project) -> Result<()> {
+        self.check_restore_allowed()?;
         let mut candidate = project;
         candidate.keep_one_request_per_layer();
         candidate.revision = crate::session::next_revision(self.project.revision)?;
@@ -782,6 +917,15 @@ impl Session {
         candidate.validate()?;
         self.commit(candidate, "Restored a version");
         Ok(())
+    }
+
+    /// A stored restore changes the file before installing its Session
+    /// snapshot, so the caller must also check this before writing the file.
+    pub fn check_restore_allowed(&self) -> Result<()> {
+        ensure(
+            self.request_lock.upgrade().is_none(),
+            "Finish or cancel the AI request before restoring a version.",
+        )
     }
 
     pub fn assert_revision(&self, revision: u64) -> Result<()> {
@@ -795,6 +939,13 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compact_history_entries_do_not_reserve_space_for_a_project() {
+        use std::mem::size_of;
+
+        assert!(size_of::<HistoryStep>() <= size_of::<LayoutRects>() + size_of::<usize>());
+    }
 
     fn session() -> Session {
         Session::new(
@@ -1290,7 +1441,8 @@ mod tests {
             .unwrap()
             .base_size()
             .code
-            .clone()
+            .as_deref()
+            .cloned()
             .unwrap();
         let before_undo = session.undo.len();
 
@@ -1339,7 +1491,7 @@ mod tests {
                 .unwrap()
                 .base_size()
                 .code
-                .as_ref(),
+                .as_deref(),
             Some(&before_code),
             "Ctrl+Z restores exact prior HTML/CSS bytes"
         );
@@ -1369,11 +1521,11 @@ mod tests {
             );
             sizes[i] = size.id;
             layers[i] = element.id;
-            size.code = Some(crate::PageCode {
+            size.code = Some((crate::PageCode {
                 html: format!("<main data-d=\"{}\">Layout {i}</main>", element.id),
                 css: format!("[data-d=\"{}\"] {{ color: red; }}", element.id),
                 js: format!("document.querySelector('[data-d=\"{}\"]');", element.id),
-            });
+            }).into());
             size.elements.push(element);
         }
         project.validate().unwrap();
@@ -1381,8 +1533,47 @@ mod tests {
     }
 
     #[test]
+    fn a_request_lock_preserves_authored_art_without_blocking_another_layer() {
+        let (mut project, page, [desktop, _], [target, _]) = independent_fixture();
+        let other = uuid::Uuid::new_v4();
+        let code = project.pages[0].size_mut(desktop).unwrap().code.as_mut().unwrap();
+        code.html.push_str(&format!("<aside data-d=\"{other}\">Other artwork</aside>"));
+        let mut session = Session::adopt(project).unwrap();
+        let lease = std::sync::Arc::new(crate::RequestLayerLock::new(page, desktop));
+        assert_eq!(lease.add(session.project(), &[target]), vec![target]);
+        session.protect_request_layers(&lease);
+        let style = |id: uuid::Uuid| Command::PatchLayoutCss {
+            page_id: page, size_id: desktop, selector_id: id.to_string(),
+            breakpoint_max_width: None,
+            declarations: [("color".into(), Some("blue".into()))].into(),
+        };
+        let before = session.project().clone();
+        assert!(session.execute(before.revision, style(target)).is_err());
+        assert_eq!(session.project(), &before);
+        session.execute(before.revision, style(other)).unwrap();
+        session.undo().unwrap();
+        assert_eq!(session.project().pages, before.pages);
+        let mut raw = before.pages[0].size(desktop).unwrap().code.as_deref().cloned().unwrap();
+        raw.css.push_str("main { opacity: 0; }");
+        let command = Command::SetLayoutCode { page_id: page, size_id: desktop, code: raw };
+        assert!(session.execute(session.project().revision, command.clone()).is_err());
+        drop(lease);
+        session.execute(session.project().revision, command).unwrap();
+    }
+
+    #[test]
     fn layout_geometry_receipt_is_local_atomic_and_reversible() {
-        let (project, page, [desktop, phone], [hero, _]) = independent_fixture();
+        let (mut project, page, [desktop, phone], [hero, _]) = independent_fixture();
+        // A model slot takes its geometry from the model; unlike an authored
+        // DOM hook it can round-trip through a rectangle-only receipt.
+        project.pages[0]
+            .size_mut(desktop)
+            .unwrap()
+            .code
+            .as_mut()
+            .unwrap()
+            .html =
+            format!(r#"<main><template data-desegnos-model data-d="{hero}"></template></main>"#);
         let phone_bytes =
             serde_json::to_vec(project.page(page).unwrap().size(phone).unwrap()).unwrap();
         let bytes_at = |project: &Project, size| {
@@ -1443,6 +1634,49 @@ mod tests {
             .unwrap();
         assert_eq!(mirror.project(), session.project());
         assert_eq!(bytes_at(session.project(), phone), phone_bytes);
+    }
+
+    #[test]
+    fn moving_authored_hook_requires_a_full_receipt_and_undo_restores_its_css() {
+        let (project, page, [desktop, phone], [hero, _]) = independent_fixture();
+        let command = Command::UpdateElements {
+            page_id: page,
+            patches: vec![crate::ElementPatch {
+                id: hero,
+                size_id: Some(desktop),
+                rect: Some(crate::Rect {
+                    x: 30.,
+                    ..project.element(hero).unwrap().1.rect
+                }),
+                ..Default::default()
+            }],
+        };
+        let mut session = Session::new(project.clone()).unwrap();
+        let expected = project.apply(project.revision, command.clone()).unwrap();
+        assert!(
+            session
+                .execute_with_geometry_delta(project.revision, command, Some(page))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(session.project(), &expected);
+        let before = project.page(page).unwrap();
+        let after = session.project().page(page).unwrap();
+        assert_eq!(after.size(phone), before.size(phone));
+        let before_css = &before.size(desktop).unwrap().code.as_ref().unwrap().css;
+        let after_css = &after.size(desktop).unwrap().code.as_ref().unwrap().css;
+        assert!(
+            (after_css.starts_with(before_css) || after_css.contains(&hero.to_string()))
+                && (after_css.contains("translate:30px 0px")
+                    || after_css.contains("translate: 30px 0px"))
+        );
+        session.undo().unwrap();
+        assert_eq!(session.project().page(page).unwrap(), before);
+        session.redo().unwrap();
+        assert_eq!(
+            session.project().page(page).unwrap(),
+            expected.page(page).unwrap()
+        );
     }
 
     #[test]
@@ -1557,7 +1791,8 @@ mod tests {
             .size(desktop)
             .unwrap()
             .code
-            .clone()
+            .as_deref()
+            .cloned()
             .unwrap();
         code.css.push_str("p { display: block; }");
         execute(
@@ -1632,7 +1867,20 @@ mod tests {
 
     #[test]
     fn a_deliberate_cross_layout_move_requires_the_destination_layout() {
-        let (project, page, [desktop, phone], [hero, phone_hero]) = independent_fixture();
+        let (mut project, page, [desktop, phone], [hero, phone_hero]) = independent_fixture();
+        *project.pages[0]
+            .size_mut(desktop)
+            .unwrap()
+            .code
+            .as_mut()
+            .unwrap() = crate::PageCode {
+            html: format!(
+                r#"<main><template data-desegnos-model data-d="{hero}"></template></main>"#
+            ),
+            css: String::new(),
+            js: String::new(),
+        }
+        .into();
         let mut session = Session::new(project.clone()).unwrap();
         let rect = project.element(hero).unwrap().1.rect;
         let command = |size_id| Command::MoveElements {
@@ -1676,10 +1924,214 @@ mod tests {
                 .id,
             phone
         );
+        let page_after = session.project().page(page).unwrap();
+        assert!(
+            !page_after
+                .size(desktop)
+                .unwrap()
+                .code
+                .as_ref()
+                .unwrap()
+                .html
+                .contains(&hero.to_string())
+        );
+        assert!(
+            page_after
+                .size(phone)
+                .unwrap()
+                .code
+                .as_ref()
+                .unwrap()
+                .html
+                .contains(&hero.to_string())
+        );
         session.undo().unwrap();
         assert_eq!(
             session.project().page(page).unwrap().sizes,
             project.page(page).unwrap().sizes
         );
     }
+
+    #[test]
+    fn moving_authored_markup_to_another_layout_refuses_without_mutation() {
+        let (project, page, [_, phone], [hero, _]) = independent_fixture();
+        let mut session = Session::new(project.clone()).unwrap();
+        let error = session
+            .execute(
+                project.revision,
+                Command::MoveElements {
+                    moves: vec![crate::ElementMove {
+                        id: hero,
+                        to_page_id: page,
+                        to_parent_id: None,
+                        size_id: Some(phone),
+                        index: 1,
+                        rect: project.element(hero).unwrap().1.rect,
+                    }],
+                },
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("authored markup or code"));
+        assert_eq!(session.project(), &project);
+        assert_eq!(session.history().position, 0);
+    }
+
+    #[test]
+    fn duplicate_model_template_hooks_reject_on_compact_rect_edit_without_advancing_revision() {
+        let mut project = Project::untitled(
+            "DupHooks".into(),
+            crate::Appearance::Light,
+            crate::CanvasTemplate::Website,
+        )
+        .unwrap();
+        let page_id = project.home_page_id;
+        let size_id = project.page(page_id).unwrap().base_size_id();
+        let el = crate::empty_element(
+            crate::ElementKind::Box,
+            crate::Rect {
+                x: 20.0,
+                y: 20.0,
+                width: 100.0,
+                height: 60.0,
+            },
+        );
+        let id = el.id;
+        project.pages[0].sizes[0].elements.push(el);
+        project.pages[0].sizes[0].code = Some((crate::PageCode {
+            html: format!(
+                "<div class=\"desegnos-page\">\
+                 <template data-desegnos-model data-d=\"{id}\"></template>\
+                 <template data-desegnos-model data-d=\"{id}\"></template>\
+                 </div>"
+            ),
+            css: String::new(),
+            js: String::new(),
+        }).into());
+
+        let mut session = Session::new(project.clone()).unwrap();
+        let start_rev = session.project().revision;
+        let next_rect = crate::Rect {
+            x: 80.0,
+            y: 40.0,
+            width: 100.0,
+            height: 60.0,
+        };
+        let err = session
+            .execute(
+                start_rev,
+                Command::UpdateElements {
+                    page_id,
+                    patches: vec![crate::ElementPatch {
+                        id,
+                        size_id: Some(size_id),
+                        rect: Some(next_rect),
+                        ..Default::default()
+                    }],
+                },
+            )
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("more than one HTML element"),
+            "expected duplicate hook error, got: {err}"
+        );
+        assert_eq!(session.project().revision, start_rev);
+        assert_eq!(session.project(), &project);
+    }
+
+    #[test]
+    fn layout_rects_drag_caches_picture_scan_and_html_hook_parse_across_frames() {
+        let mut project = Project::new(
+            "CachedDrag".into(),
+            crate::Viewport {
+                width: 1280,
+                height: 720,
+            },
+            crate::Appearance::Light,
+        )
+        .unwrap();
+        let page_id = project.pages[0].id;
+        let size_id = project.pages[0].sizes[0].id;
+
+        let pic_id = uuid::Uuid::new_v4();
+        let pic_data = crate::PictureData::from_bytes(
+            "image/svg+xml",
+            b"<svg xmlns='http://www.w3.org/2000/svg' width='10' height='10'/>".to_vec(),
+        )
+        .unwrap();
+        project.pictures.insert(pic_id, pic_data);
+
+        let mut img = crate::empty_element(
+            crate::ElementKind::Image,
+            crate::Rect {
+                x: 20.0,
+                y: 20.0,
+                width: 100.0,
+                height: 60.0,
+            },
+        );
+        img.image = Some(pic_id);
+        let id = img.id;
+        project.pages[0].sizes[0].elements.push(img);
+        project.pages[0].sizes[0].code = Some((crate::PageCode {
+            html: format!(
+                "<main><template data-d=\"{id}\" {}></template></main>",
+                crate::code_index::MODEL_SLOT
+            ),
+            css: String::new(),
+            js: String::new(),
+        }).into());
+
+        let mut session = Session::adopt(project).unwrap();
+        for step in 1..=5 {
+            let rev = session.project().revision;
+            session
+                .execute(
+                    rev,
+                    Command::UpdateElements {
+                        page_id,
+                        patches: vec![crate::ElementPatch {
+                            id,
+                            size_id: Some(size_id),
+                            rect: Some(crate::Rect {
+                                x: 20.0 + f64::from(step) * 10.0,
+                                y: 20.0,
+                                width: 100.0,
+                                height: 60.0,
+                            }),
+                            ..Default::default()
+                        }],
+                    },
+                )
+                .unwrap();
+            assert_eq!(session.last_work().project_clones, 0);
+        }
+        assert_eq!(session.layout_rects_cache.picture_scans, 1);
+        assert_eq!(session.layout_rects_cache.html_parses, 1);
+    }
+}
+
+fn collect_authored_or_duplicate_hooks(html: &str) -> std::collections::HashSet<uuid::Uuid> {
+    let doc = dom_query::Document::from(html);
+    let mut seen_model = std::collections::HashSet::new();
+    let mut authored_or_duplicate = std::collections::HashSet::new();
+    for node in doc.select("[data-d], [data-desegnos-id]").nodes() {
+        let is_model_slot = node.node_name().as_deref() == Some("template")
+            && node.attr(crate::code_index::MODEL_SLOT).is_some();
+        let mut matched = [None, None];
+        let mut count = 0;
+        for attr in ["data-d", "data-desegnos-id"] {
+            if let Some(id) = node.attr(attr).and_then(|raw| uuid::Uuid::parse_str(&raw).ok())
+                && !matched[..count].contains(&Some(id))
+            {
+                matched[count] = Some(id);
+                count += 1;
+            }
+        }
+        for id in matched.into_iter().take(count).flatten() {
+            if !is_model_slot || !seen_model.insert(id) {
+                authored_or_duplicate.insert(id);
+            }
+        }
+    }
+    authored_or_duplicate
 }

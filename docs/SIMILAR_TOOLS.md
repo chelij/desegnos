@@ -1,6 +1,6 @@
 # Similar tools and what Desegnos can adapt
 
-Reviewed 2026-10-27 for the visual canvas. Scope: tools close to Desegnos's loop (place elements, describe a frame, AI fills it in, export ordinary files), for non-technical users. Platform features (CMS, translations, site search, publishing) are in [FEATURE_RESEARCH.md](../FEATURE_RESEARCH.md).
+Reviewed 2026-10-27 for the visual canvas. Scope: tools close to Desegnos's loop (place elements, describe a frame, AI fills it in, export ordinary files), for non-technical users.
 
 | Tool | Why it is close | Idea worth taking |
 | --- | --- | --- |

@@ -15,13 +15,21 @@ export const mobileCodePaneFixture = {
   js:'// Mobile source\n',
 };
 
+export const codePaneTarget = {
+  id:'f9f0ee0b-e843-4676-ac4d-890742c7d911',name:'Jump source target',color:'#168de3',
+  rect:{x:943,y:370,width:54,height:46},
+};
+const padding = comment => '\n'+Array.from({length:65},(_,i)=>comment(i)).join('\n')+'\n';
 export const codePaneFixture = {
-  html: '<!doctype html><html><body>\n<code-card class="code-card"></code-card>\n<code-card class="code-card"></code-card>\n<div id="code-third"></div>\n</body></html>',
+  html: '<!doctype html><html><body>\n<code-card class="code-card"></code-card>\n<code-card class="code-card"></code-card>'
+    + padding(i=>`<!-- Spacer ${i} -->`) + `<div id="code-third" title="SourceAnchor" data-d="${codePaneTarget.id}"></div>\n</body></html>`,
   css: '/* Code pane fixture */ .code-card:hover, #code-third::before { color: #222; }'
+    + '\n:root{--test-swatch: #e92781;--SearchNeedleFirst:0}'
     + 'html,body{margin:0;background:#424257}'
     + 'code-card,#code-third{position:absolute;left:755px;top:370px;width:54px;height:46px;display:block;background:#14c775}'
     + 'code-card + code-card{left:849px;background:#7334d8}'
-    + '#code-third{left:943px;background:#168de3}',
+    + '#code-third{left:943px;background:#168de3}'
+    + padding(i=>`/* Spacer ${i} */`) + ':root{--SearchNeedleLast:0}',
   js: 'const cards = document.querySelectorAll(".code-card"); if (cards.length > 0) console.log("ready");',
 };
 
@@ -66,12 +74,14 @@ for r in rects[:3]:
     aligned.append(horizontal(range(t-3,t+4)) and horizontal(range(b-3,b+4))
         and vertical(range(l-3,l+4)) and vertical(range(right-3,right+4)))
 hues={}
+swatch = 0
 for r,g,b in image.crop((edge+28,y+85, min(edge+450,x+w-266),y+450)).getdata():
+    if abs(r-233)<=1 and abs(g-39)<=1 and abs(b-129)<=1: swatch+=1
     hue,sat,value=colorsys.rgb_to_hsv(r/255,g/255,b/255)
     if sat>.22 and .16<value<.98:
         bucket=round(hue*12)%12
         hues[bucket]=hues.get(bucket,0)+1
-print(json.dumps({'rects':rects,'aligned':aligned,'syntaxHues':[k for k,v in hues.items() if v>5]}))
+print(json.dumps({'rects':rects,'aligned':aligned,'syntaxHues':[k for k,v in hues.items() if v>5],'swatch':swatch}))
 `;
 
 export async function verifyCodePane({folder,input,shot,key:sendKey,window:{x,y,width,height}}) {
@@ -127,9 +137,11 @@ bar.resize((w*3,75), Image.Resampling.LANCZOS).save(sys.argv[6])
   const start = async () => {await key('Home',['Control']); await delay(120);};
   const selectLine = async (source, marker) => {
     const row = source.split('\n').findIndex(line=>line.includes(marker));
-    assert.ok(row>=0 && row<20, `Can't find ${marker} in ${source}`);
+    assert.ok(row>=0, `Can't find ${marker} in ${source}`);
     await start();
-    if (row) await input({action:'key',key:'Down',count:row});
+    for (let step=0;step<row;step+=20) {
+      await input({action:'key',key:'Down',count:Math.min(20,row-step)});
+    }
     await key('Home'); await key('End',['Shift']);
   };
   const align = async expected => {
@@ -144,8 +156,17 @@ bar.resize((w*3,75), Image.Resampling.LANCZOS).save(sys.argv[6])
     const {syntaxHues} = await pixels();
     assert.ok(syntaxHues.length>=2,`${tab} should show at least two syntax colors: ${syntaxHues}`);
   };
+  const seesCode = async (label, top = 120) => {
+    await shot('code-navigation');
+    const code = await words(join(folder,'code-navigation.png'), {
+      left:edge+22,top:y+top,right:x+width-269,bottom:y+height-32,
+    });
+    return code.some(word=>word.text.toLowerCase().includes(label.toLowerCase()));
+  };
 
   await syntax('css');
+  await wait(async()=> (await pixels()).swatch>=32,
+    'The CSS hex literal should show its actual pink color inside the code editor');
   const css = await readBuffer();
   await selectLine(css,'.code-card:hover');
   await shot("code-css-rule-selected");
@@ -153,11 +174,34 @@ bar.resize((w*3,75), Image.Resampling.LANCZOS).save(sys.argv[6])
   await shot('code-css-selector-highlights');
   await click(x+280,y+300);
   await align([false,false,false]);
+  await key('f',['Control']);
+  await text('SearchNeedle');
+  await wait(()=>seesCode('SearchNeedleFirst'),'Typing a query reveals its first result');
+  await key('Return');
+  await wait(()=>seesCode('SearchNeedleLast'),
+    'Ctrl+F must open Find from the canvas and jump to an offscreen match');
+  await key('Return');
+  await wait(()=>seesCode('SearchNeedleFirst'),'Next wraps to the earlier offscreen result');
+  await key('Return',['Shift']);
+  await wait(()=>seesCode('SearchNeedleLast'),'Previous wraps to the later offscreen result');
+  await key('Escape');
+  assert.equal(await readBuffer(),css,'Searching must not change the code');
 
+  const target = center(reference.rects[2]);
+  await click(target.x,target.y);
+  await wait(()=>seesCode('SourceAnchor',84),'Selecting the tagged canvas layer must reveal its HTML when CSS has no direct rule');
   await click(edge+30,y+64);
   await delay(250);
   await syntax('html');
   const html = await readBuffer();
+  assert.ok(html.includes(codePaneTarget.id));
+  await start();
+  assert.equal(await seesCode('SourceAnchor',84),false,'Starting at the top should hide the lower source');
+  await click(x+280,y+300);
+  await click(target.x,target.y);
+  await wait(()=>seesCode('SourceAnchor',84),'Selecting the tagged canvas layer must reveal its HTML');
+  await click(x+280,y+300);
+  await click(edge+30,y+64);
   await selectLine(html,'id="code-third"');
   await align([false,false,true]);
   await shot('code-html-highlight');
@@ -206,8 +250,7 @@ bar.resize((w*3,75), Image.Resampling.LANCZOS).save(sys.argv[6])
   await wait(async()=> (await readBuffer())===expected, 'Ctrl+Z undoes code text, not the canvas');
   await key('z',['Control','Shift']);
   await wait(async()=> (await readBuffer())===edited, 'Ctrl+Shift+Z redoes code text');
-  assert.equal((await input({action:'inspect'})).window.title,'Code pane fixture — Desegnos',
-    'Code edits and undo must not mutate the project until Apply');
+  assert.equal((await pixels()).rects[3],null,'Code edits and undo must not change the canvas until Apply');
 
   await key('Return',['Control']);
   await wait(async()=> (await pixels()).rects[3] !== null,'Ctrl+Enter must update the running CEF canvas');
@@ -225,6 +268,10 @@ bar.resize((w*3,75), Image.Resampling.LANCZOS).save(sys.argv[6])
   // Change only editor-local text, then switch to another layout of the same
   // page. Neither the CEF document nor the draft may stick to the page ID.
   await click(edge+111,y+64);
+  await key('s',['Control']);
+  const savedTitle = 'Code pane fixture — Desegnos';
+  await wait(async()=> (await input({action:'inspect'})).window.title === savedTitle,
+    'Save the applied JS before testing unapplied drafts');
   await key('End',['Control']);
   const desktopDraft = edited+' // Desktop-only draft';
   await text(' // Desktop-only draft');
@@ -235,7 +282,7 @@ bar.resize((w*3,75), Image.Resampling.LANCZOS).save(sys.argv[6])
     const sidebar = await words(join(folder,name+'.png'),{
       left:x+width-260,top:y+Math.round(height*.65),right:x+width-5,bottom:y+height-29,
     });
-    const row = sidebar.find(word=>word.text===label);
+    const row = sidebar.find(word=>word.text.toLowerCase().endsWith(label.toLowerCase()));
     assert.ok(row,`Layers must expose the separate ${label} artboard`);
     await input({action:'click',count:2,point:{x:Math.round(row.left+row.width/2),y:Math.round(row.top+row.height/2)}});
   };
@@ -251,14 +298,53 @@ print(json.dumps(sum(1 for pixel in im.getdata() if pixel==(r,g,b))>300))
   await wait(()=>canvasHas([146,85,161]),'CEF did not load the Phone HTML/CSS for the same page');
   await click(edge+111,y+64);
   assert.equal(await readBuffer(),mobileCodePaneFixture.js,'Desktop draft must be absent from the Phone editor');
+  await key('End',['Control']);
+  const phoneMarker = 'const phoneDraftOnly = true;';
+  await text(phoneMarker);
+  const phoneJs = mobileCodePaneFixture.js+phoneMarker;
+  assert.equal(await readBuffer(),phoneJs);
+  await click(edge+69,y+64);
+  await key('End',['Control']);
+  await key('Return');
+  const phoneCss = 'body { background: #c43265 }';
+  await text(phoneCss);
+  assert.ok((await readBuffer()).includes(phoneCss));
   await chooseLayout('Desktop');
   await wait(()=>canvasHas([66,66,87]),'CEF did not restore the Desktop HTML/CSS');
   await click(edge+111,y+64);
   assert.equal(await readBuffer(),desktopDraft,'Returning to Desktop did not restore its unapplied draft');
   await shot('code-desktop-draft-restored');
+
+  // Closing a project with no applied edits must still protect unapplied Code.
+  await input({action:'close'});
+  await delay(400);
+  await shot('code-quit-protects-draft');
+  // Isolate the modal's first body line so the dimmed editor behind it
+  // doesn't wash out or confuse OCR in the dark theme.
+  const quitBody = {
+    left:x+width/2-207,top:y+height/2-23,right:x+width/2+209,bottom:y+height/2-5,
+  };
+  const modalText = await words(join(folder,'code-quit-protects-draft.png'),quitBody,dark);
+  assert.ok(modalText.some(word=>word.text.includes('unapplied')),'Quit must explain why Code drafts need saving');
+  await key('Escape');
+  await shot('code-quit-cancelled');
+  const afterEscape = await words(join(folder,'code-quit-cancelled.png'),quitBody,dark);
+  assert.ok(!afterEscape.some(word=>word.text.includes('unapplied')),
+    'Escape must dismiss the Quit confirmation even if the Code editor was focused');
+  await click(edge+111,y+64);
+  await key('s',['Control']);
+  await wait(async()=> {
+    const title = (await input({action:'inspect'})).window.title;
+    if (title === savedTitle) return true;
+    await shot('code-save-not-finished');
+    return title;
+  },
+    'Ctrl+S must apply all Code drafts, then save the project');
   await writeFile(join(folder,'result.json'),JSON.stringify({completed:true,theme:dark?'dark':'light',checks:[
     'HTML/CSS/JS syntax colors','CSS and JS selector list geometry','HTML cursor geometry','focus loss clears highlight',
-    'Ctrl+F search, Tab, Shift+Tab, auto-indent and local Undo/Redo','Ctrl+Enter updates CEF','split width persistence','same-page CEF layout and draft isolation',
+    'Canvas selection reveals HTML, actual hex swatch, Ctrl+F finds an offscreen match', 'Tab, Shift+Tab, auto-indent and local Undo/Redo','Ctrl+Enter updates CEF','split width persistence','same-page CEF layout and draft isolation',
+    'Quit protects unapplied Code drafts','Ctrl+S saves dirty tabs on both layouts',
   ]},null,2));
   console.log(`Verified split Code pane and live CEF highlighting in ${dark?'dark':'light'} theme.`);
+  return {desktopDraft, phoneJs, phoneCss};
 }

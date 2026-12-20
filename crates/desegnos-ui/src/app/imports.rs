@@ -386,6 +386,7 @@ addEventListener('DOMContentLoaded',async()=>{{let captures=[],warnings=[];for(l
         if row["event"] == "preview-escape" && self.cache.get("preview-token") == row.get("token") {
             self.cache.remove("playing-preview");
             self.web = None;
+            self.close_preview_cef();
             self.preview_url = None;
             self.invoke("close_preview", json!({}), cx);
             return;

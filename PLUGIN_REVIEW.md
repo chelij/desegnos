@@ -1,6 +1,6 @@
 # Desegnos plugin boundaries
 
-Reviewed 2026-10-27 against [RELEASE_PLAN.md](RELEASE_PLAN.md) and [FEATURE_RESEARCH.md](FEATURE_RESEARCH.md).
+Reviewed 2026-10-27 against [RELEASE_PLAN.md](RELEASE_PLAN.md).
 
 Desegnos has no installable plugin host today. First-party modules compiled with the app are not plugins. Do not advertise internal modules as an installable plugin system until a host with packaging, permissions, migrations and recovery exists.
 

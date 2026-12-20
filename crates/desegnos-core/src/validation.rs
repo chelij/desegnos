@@ -72,3 +72,61 @@ pub(crate) fn validate_text(
         format!("{label} cannot contain null characters.")
     })
 }
+
+pub fn valid_link_url(url: &str) -> bool {
+    let url = url.trim();
+    if url.is_empty() || url.len() > crate::limits::MAX_HTTP_URL_BYTES {
+        return false;
+    }
+    if url.chars().any(|c| c == '\0' || c.is_control()) {
+        return false;
+    }
+    if let Some(fragment) = url.strip_prefix('#') {
+        return !fragment.is_empty() && !fragment.chars().any(char::is_whitespace);
+    }
+    if url.len() > 7 && url[..7].eq_ignore_ascii_case("mailto:") {
+        let rest = &url[7..];
+        return !rest.is_empty() && !rest.chars().any(char::is_whitespace);
+    }
+    if url.len() > 4 && url[..4].eq_ignore_ascii_case("tel:") {
+        let rest = &url[4..];
+        return !rest.is_empty() && rest.chars().any(|c| c.is_ascii_digit());
+    }
+    if url.starts_with('/') {
+        return crate::model::validate_path(url).is_ok();
+    }
+    crate::limits::valid_http_url(url)
+}
+
+pub(crate) fn validate_link_url(url: &str) -> Result<()> {
+    ensure(
+        valid_link_url(url),
+        "Enter an http(s) address, /path, #anchor, mailto:, or tel: link.",
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::valid_link_url;
+
+    #[test]
+    fn link_url_validation_accepts_anchors_mailto_tel_paths_and_http() {
+        assert!(valid_link_url("https://example.com/a?b=1"));
+        assert!(valid_link_url("http://example.com"));
+        assert!(valid_link_url("/pricing"));
+        assert!(valid_link_url("#features"));
+        assert!(valid_link_url("mailto:hello@example.com"));
+        assert!(valid_link_url("MAILTO:team@example.com?subject=Hi"));
+        assert!(valid_link_url("tel:+1-555-0100"));
+
+        assert!(!valid_link_url(""));
+        assert!(!valid_link_url("#"));
+        assert!(!valid_link_url("#bad anchor"));
+        assert!(!valid_link_url("mailto:"));
+        assert!(!valid_link_url("tel:"));
+        assert!(!valid_link_url("tel:abc"));
+        assert!(!valid_link_url("javascript:alert(1)"));
+        assert!(!valid_link_url("//example.com"));
+        assert!(!valid_link_url("https://user:secret@example.com"));
+    }
+}

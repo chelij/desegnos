@@ -358,7 +358,7 @@ impl AppView {
                 .bottom_0()
                 .w(px(6.))
                 .cursor(CursorStyle::ResizeLeftRight)
-                .hover(move |d| d.bg(t.accent_mix_45))
+                .hover(move |d| d.bg(t.accent_hover_tint))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|s, _, _, cx| {

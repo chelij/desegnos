@@ -3,13 +3,13 @@ use gtk::prelude::{GtkWindowExt, WidgetExt};
 use serde_json::Value;
 #[cfg(target_os = "linux")]
 use serde_json::json;
-#[cfg(target_os = "linux")]
-use std::cell::Cell;
-use std::{cell::RefCell, rc::Rc};
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 
 pub(super) struct BrowserView {
     web: Option<wry::WebView>,
     host: Host,
+    last_bounds: Cell<Option<(i32, i32, u32, u32)>>,
     #[cfg(target_os = "linux")]
     visible: Cell<bool>,
     #[cfg(target_os = "linux")]
@@ -41,6 +41,7 @@ impl BrowserView {
         Self {
             web: Some(web),
             host: Host::Embedded,
+            last_bounds: Cell::new(None),
             #[cfg(target_os = "linux")]
             visible: Cell::new(true),
             #[cfg(target_os = "linux")]
@@ -56,7 +57,16 @@ impl BrowserView {
 
     pub(super) fn set_bounds(&self, bounds: wry::Rect) -> wry::Result<()> {
         match &self.host {
-            Host::Embedded => self.web().set_bounds(bounds),
+            Host::Embedded => {
+                let pos = bounds.position.to_physical::<i32>(1.0);
+                let size = bounds.size.to_physical::<u32>(1.0);
+                let key = (pos.x, pos.y, size.width, size.height);
+                if self.last_bounds.get() == Some(key) {
+                    return Ok(());
+                }
+                self.last_bounds.set(Some(key));
+                self.web().set_bounds(bounds)
+            }
             #[cfg(target_os = "linux")]
             Host::Background { .. } => Ok(()),
             #[cfg(target_os = "linux")]
@@ -290,6 +300,7 @@ impl BrowserHost {
             Ok(BrowserView {
                 web: Some(web),
                 host,
+                last_bounds: Cell::new(None),
                 visible: Cell::new(false),
                 requested_size: Cell::new(None),
             })

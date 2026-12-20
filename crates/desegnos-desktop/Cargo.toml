@@ -1,0 +1,63 @@
+[package]
+name = "desegnos-desktop"
+default-run = "desegnos"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+
+[lib]
+name = "desegnos_desktop"
+path = "src/lib.rs"
+
+[[bin]]
+name = "desegnos"
+path = "src/main.rs"
+
+[build-dependencies]
+syn = { version = "2", features = ["full"] }
+quote = "1"
+
+[features]
+default = ["portal-dialogs"]
+portal-dialogs = ["dep:zbus"]
+gtk-dialogs = []
+native-tests = ["desegnos-ai/test-support"]
+
+[dependencies]
+desegnos-core = { path = "../desegnos-core" }
+desegnos-storage = { path = "../desegnos-storage" }
+desegnos-ai = { path = "../desegnos-ai" }
+serde.workspace = true
+serde_json.workspace = true
+diffy = "=0.5.2"
+uuid.workspace = true
+base64 = { version = "=0.23.1", default-features = false, features = ["std"] }
+arboard = { version = "3.7", default-features = false, features = ["wayland-data-control"] }
+dirs = "7"
+rfd = "0.16.0"
+url = "2"
+open = { version = "=5.4.4", features = ["shellexecute-on-windows"] }
+reqwest = { version = "=0.13.5", default-features = false, features = ["rustls", "json"] }
+http-body-util = "=0.1.5"
+hyper = { version = "=1.12.0", features = ["http1", "server"] }
+hyper-util = { version = "=0.1.21", features = ["tokio"] }
+tokio = { version = "=1.53.3", features = ["net", "rt", "rt-multi-thread", "sync", "time", "signal", "macros"] }
+time = { version = "=0.3.55", features = ["formatting"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+async-signal = "0.2"
+futures-lite = "2"
+nix = { version = "0.31", default-features = false, features = ["signal"] }
+webkit2gtk = "=2.0.2"
+gtk = "0.18"
+wry = "=0.57.0"
+cairo-rs = { version = "0.18", features = ["png", "pdf"] }
+# Asking the session bus whether the desktop portal is there. Same version as ashpd's.
+zbus = { version = "5", optional = true }
+
+[dev-dependencies]
+desegnos-ai = { path = "../desegnos-ai", features = ["test-support"] }
+
+[lints]
+workspace = true

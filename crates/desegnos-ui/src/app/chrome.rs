@@ -134,23 +134,6 @@ impl AppView {
         self.cache.get("generation").cloned().unwrap_or(Value::Null)
     }
 
-    fn generation_working(&self) -> bool {
-        matches!(
-            self.generation_job()["status"].as_str(),
-            Some("generating" | "ready" | "blocked" | "applying")
-        ) || self.pending.iter().any(|p| {
-            matches!(
-                p.command.as_str(),
-                "prepare_generation"
-                    | "start_generation"
-                    | "retry_generation"
-                    | "apply_generation"
-                    | "discard_generation"
-                    | "cancel_generation"
-            )
-        })
-    }
-
     pub(super) fn nothing_to_generate(&self) -> bool {
         !(self.workspace["canGenerateFromBrief"] == true
             || self
@@ -161,7 +144,7 @@ impl AppView {
                 .any(|r| !r.text.trim().is_empty()))
     }
 
-    fn toggle_panel(&mut self, panel: &'static str, cx: &mut Context<Self>) {
+    pub(super) fn toggle_panel(&mut self, panel: &'static str, cx: &mut Context<Self>) {
         if self.panel == Some(panel) {
             self.panel = None;
             cx.notify();
@@ -231,7 +214,7 @@ impl AppView {
                 let id = tab["id"].as_str().unwrap_or_default().to_owned();
                 let name = tab["name"].as_str().unwrap_or("Untitled").to_owned();
                 let active = tab["active"] == true;
-                let dirty = tab["dirty"] == true;
+                let dirty = tab["dirty"] == true || self.has_code_drafts_for(&tab["id"]);
                 let group = SharedString::from(format!("project-tab-{id}"));
                 let switch = id.clone();
                 let close = id.clone();
@@ -356,24 +339,22 @@ impl AppView {
             .gap(px(theme::SPACE_1))
             .ml_auto();
         let dark = gpui_component::Theme::global(cx).is_dark();
-        if on_start || !project_open {
-            actions = actions.child(
-                ui::tinted_icon_button(
-                    "bar-theme",
-                    if dark { "sun" } else { "moon" },
-                    t.muted,
+        actions = actions.child(
+            ui::tinted_icon_button(
+                "bar-theme",
+                if dark { "sun" } else { "moon" },
+                t.muted,
+                cx,
+            )
+            .tooltip(ui::tip(if dark { "Light mode" } else { "Dark mode" }))
+            .on_click(cx.listener(move |s, _, _, cx| {
+                s.invoke(
+                    "set_editor_theme",
+                    json!({"value":if dark {"light"} else {"dark"}}),
                     cx,
-                )
-                    .tooltip(ui::tip(if dark { "Light mode" } else { "Dark mode" }))
-                    .on_click(cx.listener(move |s, _, _, cx| {
-                        s.invoke(
-                            "set_editor_theme",
-                            json!({"value":if dark {"light"} else {"dark"}}),
-                            cx,
-                        );
-                    })),
-            );
-        }
+                );
+            })),
+        );
         let ai_connected = self.ai_connected();
         if project_open {
             let import = ui::labeled_icon("bar-import", "folder", "Import", compact, cx);
@@ -411,18 +392,24 @@ impl AppView {
             } else {
                 redo
             };
-            let history = ui::icon_button("bar-history", "history", cx)
-                .tooltip(ui::tip("History and alternatives"));
-            let history = if self.panel == Some("history") {
-                ui::active(history, cx)
+            let (pause_icon, pause_label, pause_tip) = if self.canvas_paused {
+                ("play", "Resume", "Resume live canvas")
             } else {
-                history
+                ("pause", "Pause", "Pause live canvas")
+            };
+            let pause = ui::labeled_icon("bar-pause", pause_icon, pause_label, compact, cx)
+                .when(!compact, |d| d.min_w(px(78.)).justify_center())
+                .tooltip(ui::tip(pause_tip));
+            let pause = if self.canvas_paused {
+                ui::active(pause, cx)
+            } else {
+                pause
             };
             actions = actions
                 .child(undo)
                 .child(redo)
-                .child(history.on_click(
-                    cx.listener(|s, _, _, cx| s.toggle_panel("history", cx)),
+                .child(pause.on_click(
+                    cx.listener(|s, _, _, cx| s.toggle_canvas_pause(cx)),
                 ));
             let preview_open = self.preview_open();
             let playing = self.play.is_some();
@@ -460,9 +447,10 @@ impl AppView {
                 actions.child(export.on_click(cx.listener(|s, _, _, cx| s.show_panel("export", cx))));
         }
         if !ai_connected && !self.showing_settings(SettingsSection::Ai) {
+            let compact_ai = compact
+                || (!on_start && project_open && f32::from(window.viewport_size().width) <= 1360.);
             actions = actions.child(
-                ui::button("bar-connect-ai", "Connect AI", cx)
-                    .px(px(theme::SPACE_4))
+                ui::labeled_icon("bar-connect-ai", "tool-request", "Connect AI", compact_ai, cx)
                     .border_color(rgba(0x00000000))
                     .tooltip(ui::tip("Connect AI to generate"))
                     .on_click(cx.listener(|s, _, _, cx| s.open_settings(SettingsSection::Ai, cx))),
@@ -476,7 +464,6 @@ impl AppView {
         let project = self.workspace["project"].is_object();
         let can_edit = project && !on_start;
         let recovery = self.recoveries();
-        let working = self.generation_working();
         let recent = self
             .cache
             .get("get_recent_projects")
@@ -603,26 +590,7 @@ impl AppView {
         }
         items.push(separator("ai-divider"));
         items.push(menu_item("request-history", "Request history", MenuAction::RequestHistory, !can_edit));
-        let mode = self.session.project().generation_mode;
-        let mut style = menu_item("ai-style", "AI style", MenuAction::Home, !can_edit || working);
-        style.action = None;
-        style.children = vec![
-            checked_menu_item(
-                "generation-mode-fuzzy",
-                "Flexible",
-                MenuAction::SetMode(desegnos_core::GenerationMode::Fuzzy),
-                !can_edit || working,
-                mode == desegnos_core::GenerationMode::Fuzzy,
-            ),
-            checked_menu_item(
-                "generation-mode-strict",
-                "Precise",
-                MenuAction::SetMode(desegnos_core::GenerationMode::Strict),
-                !can_edit || working,
-                mode == desegnos_core::GenerationMode::Strict,
-            ),
-        ];
-        items.push(style);
+        items.push(menu_item("version-history", "Version history", MenuAction::VersionHistory, !can_edit));
         items.push(menu_item(
             "style-guide",
             "Style guide",
@@ -672,6 +640,7 @@ impl AppView {
             MenuAction::Home | MenuAction::New => {
                 self.flush_properties(cx);
                 self.web = None;
+                self.close_preview_cef();
                 self.preview_url = None;
                 self.play = None;
                 self.hold_pan = false;
@@ -711,7 +680,6 @@ impl AppView {
                 self.invoke("open_in_browser", json!({"projectId":self.session.project().id}), cx)
             }
             MenuAction::Settings(section) => self.open_settings(section, cx),
-            MenuAction::SetMode(mode) => self.execute(Command::SetGenerationMode { mode }, cx),
             MenuAction::StyleGuide => self.show_panel("style", cx),
             MenuAction::ImportContext => self.show_panel("import", cx),
             MenuAction::ProjectBrief => self.show_panel("project", cx),
@@ -719,6 +687,7 @@ impl AppView {
                 self.clear_request_history_selection();
                 self.show_panel("generation", cx);
             }
+            MenuAction::VersionHistory => self.show_panel("history", cx),
             MenuAction::CheckUpdates => {
                 self.invoke("check_for_updates", json!({}), cx);
                 self.show_panel("updates", cx);
@@ -1120,11 +1089,11 @@ pub(super) enum MenuAction {
     Export,
     OpenInBrowser,
     Settings(SettingsSection),
-    SetMode(desegnos_core::GenerationMode),
     StyleGuide,
     ImportContext,
     ProjectBrief,
     RequestHistory,
+    VersionHistory,
     CheckUpdates,
     Help,
 }
@@ -1159,18 +1128,6 @@ fn menu_item(id: &str, label: &str, action: MenuAction, disabled: bool) -> MenuE
         checked: false,
         separator: false,
         children: vec![],
-    }
-}
-fn checked_menu_item(
-    id: &str,
-    label: &str,
-    action: MenuAction,
-    disabled: bool,
-    checked: bool,
-) -> MenuEntry {
-    MenuEntry {
-        checked,
-        ..menu_item(id, label, action, disabled)
     }
 }
 fn menu_rows(entries: &[MenuEntry], inline: bool) -> Vec<MenuEntry> {
