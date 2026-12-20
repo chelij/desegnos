@@ -625,6 +625,7 @@ impl ChatgptManager {
             reconnect_required: true,
             refresh_pending: None,
             last_plan_enabled: None,
+            _legacy_welcomed: false,
         };
         metadata.registrations.push(registration.clone());
         self.inner.store.write(&metadata)?;

@@ -1,9 +1,8 @@
-//! Generation reply validation and application.
 use desegnos_core::{
     Appearance, BoundaryKind, Command, Element, ElementKind, ElementOperation, GenerationCandidate,
     GenerationCapabilities, PageSize, PendingRequest, PlayAction, Pointer, PointerSource,
-    PointerTarget, Project, Rect, ReferenceItem, ReferenceKind, RequestTarget, Session, Viewport,
-    apply_generation_output, empty_element,
+    PointerTarget, Project, Rect, ReferenceItem, ReferenceKind, RequestTarget, Session,
+    ValidationEventKind, Viewport, apply_generation_output, empty_element,
 };
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -167,7 +166,7 @@ fn apply_generation_assigns_ids_records_history_clears_pending_and_classifies_pl
     assert!(!child.id.is_nil());
     assert_eq!(child.text, "Hello");
     assert_ne!(child.id, target);
-    assert_ne!(child.id, project.pages[0].elements[1].id);
+    assert_ne!(child.id, project.pages[0].base_size().elements[1].id);
     assert_eq!(target_element.meta.requests.len(), 1);
     assert_eq!(
         target_element.meta.requests[0].prompt,
@@ -199,8 +198,51 @@ fn apply_generation_assigns_ids_records_history_clears_pending_and_classifies_pl
 }
 
 #[test]
+fn a_reviewed_choice_of_a_verified_cc0_candidate_imports_only_the_chosen_picture() {
+    use image::ImageFormat;
+
+    let (project, page, target, _) = setup();
+    let pointer = project.pointers[0].id;
+    let mut snapshot = project.prepare_requirements().unwrap();
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(24, 18)
+        .write_to(&mut png, ImageFormat::Png)
+        .unwrap();
+    let uri = desegnos_core::limits::image_data_uri("image/png", png.get_ref());
+    let (id, uri) = Project::prepare_picture(&uri, 1440).unwrap();
+    let chosen = desegnos_core::LicensedImageCandidate {
+        id,
+        title: "Black and white study".into(),
+        creator: "A Maker".into(),
+        license: desegnos_core::LICENSED_IMAGE_LICENSE.into(),
+        source: "https://www.metmuseum.org/art/collection/search/1".into(),
+        data_uri: uri.clone(),
+    };
+    snapshot.set_licensed_images(vec![chosen]).unwrap();
+
+    let mut reply = candidate(&snapshot, target, page, pointer);
+    reply.requests[0].operations = vec![
+        serde_json::from_value(json!({
+            "kind": "replaceChildren",
+            "children": [{
+                "kind": "image",
+                "rect": rect(10.0, 10.0, 200.0, 120.0),
+                "image": id
+            }]
+        }))
+        .unwrap(),
+    ];
+    reply.validate(&snapshot, &project).unwrap();
+    let applied =
+        apply_generation_output(&project, &snapshot, &reply, &[], &BTreeMap::new()).unwrap();
+    assert!(applied.picture_uri(id).is_some());
+    assert_eq!(applied.pictures.len(), 1);
+}
+
+#[test]
 fn candidate_validation_rejects_scope_escape_duplicates_and_wrong_identity() {
-    let (project, page, target, outsider) = setup();
+    let (mut project, page, target, outsider) = setup();
+    project.generation_mode = desegnos_core::GenerationMode::Element;
     let pointer = project.pointers[0].id;
     let snapshot = project.prepare_requirements().unwrap();
 
@@ -276,9 +318,6 @@ fn applying_a_generation_reply_is_one_undo_step() {
     );
 }
 
-/// OpenAI Structured Outputs strict mode rejects `oneOf` and any object that does not require
-/// every property. Walk the whole reply schema, including `$defs`, so a future branch cannot
-/// reintroduce a construct the provider refuses.
 fn assert_strict_schema(schema: &serde_json::Value, path: &str) {
     let object = schema
         .as_object()
@@ -434,7 +473,6 @@ fn strict_schema_nulls_read_as_omitted_optional_fields() {
         other => panic!("unexpected operation: {other:?}"),
     }
 
-    // An update patch whose fields all arrive as null changes nothing at all.
     let mut no_change = reply.clone();
     no_change["requests"][0]["operations"] = json!([{
         "kind": "update",
@@ -456,6 +494,34 @@ fn strict_schema_nulls_read_as_omitted_optional_fields() {
 }
 
 #[test]
+fn a_behaviour_is_a_self_pointer_in_exactly_one_layout() {
+    let (project, page, target, other) = setup();
+    let desktop = project.page(page).unwrap().base_size_id();
+    let mobile = Uuid::new_v4();
+    let mut pointer = project.pointers[0].clone();
+    pointer.kind = desegnos_core::PointerKind::Change;
+    for (source_size, target_size, expected) in [
+        (None, None, true),
+        (Some(desktop), Some(desktop), true),
+        (Some(mobile), Some(mobile), true),
+        (Some(desktop), Some(mobile), false),
+        (Some(desktop), None, false),
+        (None, Some(desktop), false),
+    ] {
+        pointer.from = PointerSource::Element { page_id: page, element_id: target, size_id: source_size };
+        pointer.to = PointerTarget::Element { page_id: page, element_id: target, size_id: target_size };
+        assert_eq!(pointer.is_behaviour(), expected);
+        pointer.to = PointerTarget::Element { page_id: page, element_id: other, size_id: target_size };
+        assert!(!pointer.is_behaviour());
+        pointer.from = PointerSource::Boundary { page_id: page, size_id: source_size };
+        pointer.to = PointerTarget::Boundary { page_id: page, size_id: target_size };
+        assert_eq!(pointer.is_behaviour(), expected);
+        pointer.to = PointerTarget::Boundary { page_id: Uuid::new_v4(), size_id: target_size };
+        assert!(!pointer.is_behaviour());
+    }
+}
+
+#[test]
 fn set_behaviour_validates_scope_and_creates_updates_removes_in_one_undo_step() {
     for destination in ["layer", "subtree", "boundary"] {
         let (mut project, page, target, outsider) = setup();
@@ -465,7 +531,7 @@ fn set_behaviour_validates_scope_and_creates_updates_removes_in_one_undo_step() 
             rect(0.0, 0.0, 20.0, 20.0),
         );
         let child_id = child.id;
-        project.pages[0].elements[0].children.push(child);
+        project.element_mut(target).unwrap().children.push(child);
         let behaviour_target = match destination {
             "boundary" => None,
             "subtree" => Some(child_id),
@@ -491,9 +557,14 @@ fn set_behaviour_validates_scope_and_creates_updates_removes_in_one_undo_step() 
                 element_id: Some(outsider),
                 behaviour: "Move".into(),
             }];
-            // A pre-existing Change pointer to the boundary grants its layers, just as for Update.
             if destination != "boundary" || words == "Follow the mouse" {
-                assert!(escaped.validate(&snapshot, &project).is_err());
+                let mut strict_project = project.clone();
+                strict_project.generation_mode = desegnos_core::GenerationMode::Element;
+                let strict_snapshot = strict_project.prepare_requirements().unwrap();
+                let mut strict_escaped = escaped.clone();
+                strict_escaped.job_id = strict_snapshot.job_id;
+                strict_escaped.requirements_sha256 = strict_snapshot.sha256.clone();
+                assert!(strict_escaped.validate(&strict_snapshot, &strict_project).is_err());
             }
             let mut session = Session::new(project.clone()).unwrap();
             let before = session.history().position;
@@ -522,7 +593,6 @@ fn set_behaviour_validates_scope_and_creates_updates_removes_in_one_undo_step() 
                 pointer_id = Some(own[0].id);
             }
             project = applied;
-            // Keep the same request active for the next edit.
             project.requests = session.project().requests.clone();
         }
     }
@@ -664,8 +734,6 @@ fn add_request(project: &Project, text: &str, targets: Vec<RequestTarget>) -> Pr
     )
 }
 
-// A drawn request area over an empty page has only a boundary target: no layer exists to scope
-// it to, so the whole pending request must still reach generation.
 #[test]
 fn a_boundary_only_request_on_an_empty_page_prepares_one_request_and_page() {
     let start = Project::new(
@@ -704,6 +772,8 @@ fn a_layer_request_and_a_boundary_request_on_a_blank_page_both_travel() {
             name: "About".into(),
             path: "/about".into(),
             size: PageSize {
+                elements: Default::default(),
+                code: None,
                 id: about,
                 label: "Desktop".into(),
                 width: 800,
@@ -718,7 +788,7 @@ fn a_layer_request_and_a_boundary_request_on_a_blank_page_both_travel() {
     );
     let blank_page = project.pages.last().unwrap().id;
     assert_eq!(blank_page, project.pages[1].id);
-    assert!(project.page(blank_page).unwrap().elements.is_empty());
+    assert!(project.page(blank_page).unwrap().base_size().elements.is_empty());
     let project = add_request(
         &project,
         "Build this page from the project brief.",
@@ -733,7 +803,6 @@ fn a_layer_request_and_a_boundary_request_on_a_blank_page_both_travel() {
     assert_eq!(snapshot.page_count, 2);
     snapshot.validate_current(&project).unwrap();
 
-    // The targeted path stays scoped to the layers it was asked about.
     let targeted = project
         .prepare_targeted_requirements(GenerationCapabilities::default(), &[target], &[])
         .unwrap();
@@ -741,7 +810,6 @@ fn a_layer_request_and_a_boundary_request_on_a_blank_page_both_travel() {
     assert_eq!(targeted.page_count, 1);
 }
 
-/// A reply to a boundary-only request: the page an area or a blank boundary asked for.
 fn boundary_candidate(
     snapshot: &desegnos_core::RequirementsSnapshot,
     request_id: Uuid,
@@ -766,7 +834,6 @@ fn boundary_candidate(
     .unwrap()
 }
 
-/// One layer inserted straight into a boundary, below its current height.
 fn below_the_fold(page: Uuid, y: f64, height: f64, text: &str) -> serde_json::Value {
     json!({
         "kind": "insertInBoundary",
@@ -812,7 +879,6 @@ fn blank_page_request(output: Option<desegnos_core::OutputType>) -> (Project, Uu
 fn a_website_page_grows_downward_to_fit_inserted_layers() {
     let (project, page, request) = blank_page_request(None);
     let snapshot = project.prepare_requirements().unwrap();
-    // The second layer sits below the first, so the boundary keeps the lowest edge.
     let reply = boundary_candidate(
         &snapshot,
         request,
@@ -827,10 +893,9 @@ fn a_website_page_grows_downward_to_fit_inserted_layers() {
     let size = applied.page(page).unwrap().base_size();
     assert_eq!(size.height, 1291);
     assert_eq!(size.width, 800);
-    assert_eq!(applied.page(page).unwrap().elements.len(), 2);
+    assert_eq!(applied.page(page).unwrap().base_size().elements.len(), 2);
     assert_eq!(applied.revision, project.revision + 1);
 
-    // Growing the boundary is part of the same undo step as the new layers.
     let mut session = Session::new(project.clone()).unwrap();
     session
         .apply_generation(&snapshot, &reply, &[], &BTreeMap::new())
@@ -844,7 +909,7 @@ fn a_website_page_grows_downward_to_fit_inserted_layers() {
         session.project().page(page).unwrap().base_size().height,
         600
     );
-    assert!(session.project().page(page).unwrap().elements.is_empty());
+    assert!(session.project().page(page).unwrap().base_size().elements.is_empty());
     session.redo().unwrap();
     assert_eq!(
         session.project().page(page).unwrap().base_size().height,
@@ -852,8 +917,6 @@ fn a_website_page_grows_downward_to_fit_inserted_layers() {
     );
 }
 
-// A model can echo the boundary's page id as the layer a request anchors on. A page is not a
-// layer, so a boundary-only request drops that anchor instead of rejecting a complete reply.
 #[test]
 fn a_boundary_request_answered_with_its_page_id_as_the_layer_is_normalized_and_applied() {
     let (project, page, request) = blank_page_request(None);
@@ -871,7 +934,7 @@ fn a_boundary_request_answered_with_its_page_id_as_the_layer_is_normalized_and_a
     let applied =
         apply_generation_output(&project, &snapshot, &reply, &[], &BTreeMap::new()).unwrap();
     assert_eq!(applied.page(page).unwrap().base_size().height, 720);
-    assert_eq!(applied.page(page).unwrap().elements.len(), 1);
+    assert_eq!(applied.page(page).unwrap().base_size().elements.len(), 1);
 }
 
 #[test]
@@ -907,8 +970,6 @@ fn a_boundary_request_answered_with_an_unrelated_layer_is_still_rejected() {
     assert!(error.contains("a layer it does not target"), "{error}");
 }
 
-// A model can also reach for `insert` and name the page it may fill as the parent. A page is
-// not a layer, so that insert becomes a boundary insert instead of rejecting a complete reply.
 #[test]
 fn a_boundary_request_answered_with_insert_on_its_page_id_becomes_a_boundary_insert() {
     let (project, page, request) = blank_page_request(None);
@@ -933,7 +994,6 @@ fn a_boundary_request_answered_with_insert_on_its_page_id_becomes_a_boundary_ins
             .iter()
             .all(|operation| matches!(operation, ElementOperation::Insert { .. }))
     );
-    // Validation reads the reply the way apply does, so it accepts the page-id insert too.
     reply.validate(&snapshot, &project).unwrap();
 
     reply.normalize_boundary_anchors(&project);
@@ -954,13 +1014,12 @@ fn a_boundary_request_answered_with_insert_on_its_page_id_becomes_a_boundary_ins
     let applied =
         apply_generation_output(&project, &snapshot, &reply, &[], &BTreeMap::new()).unwrap();
     assert_eq!(applied.page(page).unwrap().base_size().height, 760);
-    assert_eq!(applied.page(page).unwrap().elements.len(), 2);
+    assert_eq!(applied.page(page).unwrap().base_size().elements.len(), 2);
 }
 
 #[test]
 fn a_boundary_request_answered_with_insert_on_an_unrelated_layer_is_still_rejected() {
     let (project, page, request) = blank_page_request(None);
-    // A layer that is not in this boundary's scope is not what the request may fill.
     let unrelated = Uuid::new_v4();
     let snapshot = project.prepare_requirements().unwrap();
     let mut reply = boundary_candidate(
@@ -979,16 +1038,13 @@ fn a_boundary_request_answered_with_insert_on_an_unrelated_layer_is_still_reject
 
     let error = reply.validate(&snapshot, &project).unwrap_err().to_string();
     assert!(error.contains("inserted outside its request"), "{error}");
-    assert!(project.page(page).unwrap().elements.is_empty());
+    assert!(project.page(page).unwrap().base_size().elements.is_empty());
 }
 
-// A real reply built the Nightfall home page as four boundary inserts and described the whole
-// page's interaction in one boundary behaviour. Applying it must turn that behaviour into a
-// pointer the export plan asks for, or Preview reports 0 pointers and no script ships.
 #[test]
 fn a_boundary_behaviour_from_a_generation_reply_is_planned_for_export() {
-    let mut project: Project =
-        serde_json::from_str(include_str!("fixtures/nightfall/project.json")).unwrap();
+    let legacy = serde_json::from_str(include_str!("fixtures/nightfall/project.json")).unwrap();
+    let mut project = desegnos_core::migrate_v14_json(legacy).unwrap();
     let page = project.pages[0].clone();
     let request = Uuid::new_v4();
     project.requests.push(PendingRequest {
@@ -1039,8 +1095,6 @@ fn a_boundary_behaviour_from_a_generation_reply_is_planned_for_export() {
     assert_eq!(plan.pointers[0].comment, behaviour);
 }
 
-// The model can echo the boundary's page id where null means the request boundary. A page is
-// not a layer, so it means the same page-wide behaviour instead of rejecting the reply.
 #[test]
 fn a_boundary_behaviour_that_names_its_page_id_targets_the_boundary() {
     let (project, page, request) = blank_page_request(None);
@@ -1069,7 +1123,11 @@ fn a_boundary_behaviour_that_names_its_page_id_targets_the_boundary() {
         .find(|pointer| pointer.is_behaviour())
         .expect("the boundary behaviour became a pointer");
     assert_eq!(pointer.comment, "Tick every second");
-    assert!(matches!(pointer.from, PointerSource::Boundary { .. }));
+    assert!(matches!(
+        pointer.from,
+        PointerSource::Boundary { page_id, size_id: Some(size) }
+            if page_id == page && size == project.page(page).unwrap().base_size_id()
+    ));
     assert_eq!(
         desegnos_core::plan_export(&applied, &[], Uuid::new_v4())
             .unwrap()
@@ -1097,14 +1155,13 @@ fn a_slide_or_image_boundary_still_rejects_a_layer_below_its_height() {
             error.contains("must stay inside its boundary"),
             "{output:?}: {error}"
         );
-        // The message names the layer, its rect and the boundary it left.
         assert!(
             error.contains("Text at 0,620 sized 800x100"),
             "{output:?}: {error}"
         );
         assert!(error.contains("800x600"), "{output:?}: {error}");
         assert_eq!(project.page(page).unwrap().base_size().height, 600);
-        assert!(project.page(page).unwrap().elements.is_empty());
+        assert!(project.page(page).unwrap().base_size().elements.is_empty());
     }
 }
 
@@ -1172,10 +1229,12 @@ fn the_requirements_tell_the_model_a_webpage_boundary_grows_downward() {
     let (project, ..) = blank_page_request(None);
     let snapshot = project.prepare_requirements().unwrap();
     assert!(
-        snapshot
-            .markdown
-            .contains("A webpage boundary grows downward"),
-        "the requirements must say a webpage boundary grows"
+        snapshot.markdown.contains("A webpage layout can grow downward"),
+        "the requirements must say the named webpage layout can grow"
+    );
+    assert!(
+        snapshot.markdown.contains("changes to one layout do not propagate to its siblings"),
+        "the requirements must not imply growth of sibling layouts"
     );
 }
 
@@ -1183,7 +1242,6 @@ fn the_requirements_tell_the_model_a_webpage_boundary_grows_downward() {
 fn raw_control_characters_inside_reply_strings_are_repaired() {
     let job_id = Uuid::new_v4();
     let digest = "a".repeat(64);
-    // Models emit literal newlines and tabs inside generated HTML text; strict JSON forbids them.
     let reply = format!(
         "{{\"jobId\":\"{job_id}\",\"requirementsSha256\":\"{digest}\",\
          \"summary\":\"Filled the box\",\
@@ -1195,7 +1253,6 @@ fn raw_control_characters_inside_reply_strings_are_repaired() {
     let candidate = GenerationCandidate::from_json(&reply).unwrap();
     assert_eq!(candidate.requests[0].explanation, "Wrote\n\t<div>hi</div>");
 
-    // A reply that is still invalid reports the original strict error.
     let broken = reply.replacen("\"operations\":[]", "\"operations\":[,]", 1);
     let error = GenerationCandidate::from_json(&broken)
         .unwrap_err()
@@ -1206,7 +1263,6 @@ fn raw_control_characters_inside_reply_strings_are_repaired() {
     );
 }
 
-// Without an enforced schema a model can copy `insert`'s index onto a boundary insert.
 #[test]
 fn a_boundary_insert_with_a_stray_index_still_parses() {
     let (project, page, request) = blank_page_request(None);
@@ -1227,7 +1283,6 @@ fn a_boundary_insert_with_a_stray_index_still_parses() {
     candidate.validate(&snapshot, &project).unwrap();
 }
 
-// A reply describes each interaction as its own boundary behaviour; all of them must reach export.
 #[test]
 fn several_boundary_behaviours_in_one_reply_all_survive() {
     let (project, _page, request) = blank_page_request(None);
@@ -1260,7 +1315,6 @@ fn several_boundary_behaviours_in_one_reply_all_survive() {
             .contains("Open one FAQ answer at a time.")
     );
 
-    // A later generation still replaces the page's behaviour rather than piling onto it.
     let mut next = applied.clone();
     next.requests.push(PendingRequest {
         boundary_retry_order: Vec::new(),
@@ -1351,6 +1405,8 @@ fn multiple_blank_boundaries() -> (Project, Vec<Uuid>, Uuid) {
                 name: (*name).into(),
                 path: format!("/{name}"),
                 size: PageSize {
+                    elements: Default::default(),
+                    code: None,
                     id: Uuid::new_v4(),
                     label: "Desktop".into(),
                     width: 800,
@@ -1428,9 +1484,100 @@ fn one_invalid_operation_is_dropped_while_other_operations_apply() {
     let applied =
         apply_generation_output(&project, &snapshot, &reply, &[], &BTreeMap::new()).unwrap();
     for page_id in pages {
-        assert_eq!(applied.page(page_id).unwrap().elements.len(), 1);
+        assert_eq!(applied.page(page_id).unwrap().base_size().elements.len(), 1);
     }
     assert!(applied.requests.is_empty());
+}
+
+#[test]
+fn a_boundary_reply_keeps_valid_edits_when_advisory_feedback_names_an_unrequested_layer() {
+    let (project, pages, request) = multiple_blank_boundaries();
+    let project = apply(&project, Command::AddCanvasPage {
+        name: "Context only".into(),
+        path: "/context-only".into(),
+        size: PageSize {
+            elements: Default::default(),
+            code: None,
+            id: Uuid::new_v4(), label: "Desktop".into(), width: 800, height: 600,
+            kind: BoundaryKind::Page, x: 0.0, y: 3000.0,
+        },
+        moves: vec![],
+        reference: vec![],
+    });
+    let outside_page = project.pages.last().unwrap().id;
+    let outside_layer = Uuid::new_v4();
+    let project = apply(&project, Command::InsertElements {
+        page_id: outside_page,
+        parent_id: None,
+        index: 0,
+        elements: vec![element(outside_layer, ElementKind::Box, rect(0.0, 0.0, 100.0, 50.0))],
+        picture_data_uri: None,
+        size_id: None,
+    });
+    let snapshot = project.prepare_requirements().unwrap();
+    let mut reply = boundary_candidate(
+        &snapshot,
+        request,
+        json!([
+            below_the_fold(pages[0], 0.0, 40.0, "Background"),
+            {"kind":"remove", "elementId":outside_layer}
+        ]),
+    );
+    reply.criticism = serde_json::from_value(json!([
+        {"elementId":outside_layer, "message":"Outside layer.", "suggestion":"Change it."},
+        {"elementId":pages[0], "message":"The page id is not a layer id.", "suggestion":"Use null."},
+        {"elementId":null, "message":"General feedback.", "suggestion":"Review the layout."}
+    ])).unwrap();
+
+    let mut events = vec![];
+    reply.retain_valid_operations(&snapshot, &project, &mut events).unwrap();
+    assert_eq!(reply.criticism.len(), 1);
+    assert!(reply.criticism[0].element_id.is_none());
+    assert_eq!(reply.requests[0].operations.len(), 1);
+    let offers = events
+        .iter()
+        .filter(|event| event.kind == ValidationEventKind::OutsideRequestSuggestion)
+        .collect::<Vec<_>>();
+    assert_eq!(offers.len(), 3);
+    assert_eq!(offers.iter().filter(|event| event.disposition == "offered").count(), 2);
+    assert!(offers.iter().any(|event| event.message.contains("Change it.")));
+    assert!(offers.iter().any(|event| event.message.contains("Remove the layer")
+        && event.element_id == Some(outside_layer)));
+    let applied = apply_generation_output(&project, &snapshot, &reply, &[], &BTreeMap::new()).unwrap();
+    assert_eq!(applied.page(pages[0]).unwrap().base_size().elements.len(), 1);
+    assert!(applied.element(outside_layer).is_some());
+}
+
+#[test]
+fn partial_updates_keep_authorized_patches_and_discard_unused_image_requests() {
+    let (mut project, pages, request) = multiple_blank_boundaries();
+    let in_scope = Uuid::new_v4();
+    project.pages[0].sizes[0].elements.push(element(
+        in_scope, ElementKind::Text, rect(0.0, 0.0, 100.0, 50.0),
+    ));
+    let unknown = Uuid::new_v4();
+    let snapshot = project.prepare_requirements().unwrap();
+    let mut reply = boundary_candidate(
+        &snapshot,
+        request,
+        json!([{"kind":"update","patches":[
+            {"elementId":in_scope, "text":"Kept"},
+            {"elementId":unknown, "text":"Not applied"}
+        ]}]),
+    );
+    reply.images.push(desegnos_core::GeneratedImage {
+        key: "unused".into(),
+        prompt: "An image not used by any retained operation.".into(),
+        width: 128,
+        height: 128,
+    });
+    let mut events = vec![];
+    reply.retain_valid_operations(&snapshot, &project, &mut events).unwrap();
+    assert!(reply.images.is_empty());
+    assert!(events.iter().any(|event| event.kind == ValidationEventKind::OutsideRequestSuggestion
+        && event.element_id == Some(unknown)));
+    let applied = apply_generation_output(&project, &snapshot, &reply, &[], &BTreeMap::new()).unwrap();
+    assert_eq!(applied.page(pages[0]).unwrap().base_size().elements[0].text, "Kept");
 }
 
 #[test]
@@ -1467,7 +1614,6 @@ fn untouched_boundaries_get_one_narrowed_follow_up_then_stop_on_an_empty_answer(
             },
         ]
     );
-    // The retry marker and original page numbering survive saving and reopening.
     let next: Project = serde_json::from_str(&serde_json::to_string(&next).unwrap()).unwrap();
     let retry_snapshot = next.prepare_requirements().unwrap();
     assert!(retry_snapshot.markdown.contains("boundaryOrder"));
@@ -1484,9 +1630,9 @@ fn untouched_boundaries_get_one_narrowed_follow_up_then_stop_on_an_empty_answer(
     let applied =
         apply_generation_output(&next, &retry_snapshot, &empty, &[], &BTreeMap::new()).unwrap();
     assert!(applied.requests.is_empty());
-    assert_eq!(applied.page(pages[0]).unwrap().elements.len(), 1);
-    assert!(applied.page(pages[1]).unwrap().elements.is_empty());
-    assert!(applied.page(pages[2]).unwrap().elements.is_empty());
+    assert_eq!(applied.page(pages[0]).unwrap().base_size().elements.len(), 1);
+    assert!(applied.page(pages[1]).unwrap().base_size().elements.is_empty());
+    assert!(applied.page(pages[2]).unwrap().base_size().elements.is_empty());
 }
 
 #[test]
@@ -1521,18 +1667,20 @@ fn a_follow_up_cannot_duplicate_content_on_an_already_completed_boundary() {
         1
     );
     let applied = apply_generation_output(&next, &snapshot, &reply, &[], &BTreeMap::new()).unwrap();
-    assert_eq!(applied.page(pages[0]).unwrap().elements.len(), 1);
+    assert_eq!(applied.page(pages[0]).unwrap().base_size().elements.len(), 1);
     assert!(applied.requests.is_empty());
 }
 
 #[test]
 fn a_failed_multi_patch_update_rolls_back_all_its_patches() {
-    // Use an existing scoped layer and a separate unknown patch target.
-    let (project_with_layer, page, target, outsider) = setup();
+    let (project_with_layer, page, target, _) = setup();
     let snapshot = project_with_layer.prepare_requirements().unwrap();
     let mut reply = candidate(&snapshot, target, page, project_with_layer.pointers[0].id);
     reply.requests[0].operations = serde_json::from_value(json!([
-        {"kind":"update", "patches":[{"elementId":target,"text":"Must roll back"},{"elementId":outsider,"text":"Out of scope"}]},
+        {"kind":"update", "patches":[
+            {"elementId":target,"text":"Must roll back"},
+            {"elementId":target,"rect":rect(0.0, 0.0, 100_000.0, 50.0)}
+        ]},
         {"kind":"setBehaviour", "elementId":target,"behaviour":"Animate"}
     ])).unwrap();
     let mut events = vec![];
@@ -1603,7 +1751,7 @@ fn operations_depending_on_a_missing_parent_are_dropped_without_losing_other_con
     let applied =
         apply_generation_output(&project, &snapshot, &reply, &[], &BTreeMap::new()).unwrap();
     assert!(applied.element(parent).is_none());
-    assert_eq!(applied.page(pages[1]).unwrap().elements.len(), 1);
+    assert_eq!(applied.page(pages[1]).unwrap().base_size().elements.len(), 1);
 }
 
 #[test]
@@ -1668,7 +1816,7 @@ fn operation_bounds_errors_reach_recovery_instead_of_rejecting_during_json_parsi
     );
     let applied =
         apply_generation_output(&project, &snapshot, &reply, &[], &BTreeMap::new()).unwrap();
-    assert_eq!(applied.page(pages[1]).unwrap().elements.len(), 1);
+    assert_eq!(applied.page(pages[1]).unwrap().base_size().elements.len(), 1);
 }
 
 fn set_page(
@@ -1786,7 +1934,6 @@ fn an_explicit_home_route_request_can_change_the_home_path() {
 fn a_minimal_page_fill_patch_is_repaired_before_typed_style_parsing() {
     let (project, page, request) = blank_page_request(None);
     let snapshot = project.prepare_requirements().unwrap();
-    // The discarded fields deliberately cannot deserialize as layer fields.
     let text=json!({"requests":[{"requestId":request,"status":"implemented","operations":[
         {"kind":"update","patches":[{"elementId":page,"style":{"fill":"#05060b"},"rect":"not a layer rectangle","text":"ignore this"}]}
     ]}]}).to_string();
@@ -1813,7 +1960,7 @@ fn a_minimal_page_fill_patch_is_repaired_before_typed_style_parsing() {
     let applied =
         apply_generation_output(&project, &snapshot, &reply, &[], &BTreeMap::new()).unwrap();
     assert_eq!(applied.page(page).unwrap().background, "#05060b");
-    assert!(applied.page(page).unwrap().elements.is_empty());
+    assert!(applied.page(page).unwrap().base_size().elements.is_empty());
 }
 
 #[test]
@@ -1873,7 +2020,7 @@ fn page_links_resolve_after_page_edits_even_in_a_later_request() {
         .unwrap();
     let applied =
         apply_generation_output(&project, &snapshot, &reply, &[], &BTreeMap::new()).unwrap();
-    let nav = &applied.page(pages[0]).unwrap().elements[0];
+    let nav = &applied.page(pages[0]).unwrap().base_size().elements[0];
     for element in &nav.children {
         assert_eq!(element.url.as_deref(), Some("/artists"));
     }
@@ -1955,7 +2102,7 @@ fn page_patch_repair_does_not_bypass_scope_or_accept_non_colour_fills() {
         applied.page(pages[1]).unwrap(),
         project.page(pages[1]).unwrap()
     );
-    assert_eq!(applied.page(pages[0]).unwrap().elements.len(), 1);
+    assert_eq!(applied.page(pages[0]).unwrap().base_size().elements.len(), 1);
 }
 
 #[test]
@@ -2022,40 +2169,47 @@ fn page_names_resolve_in_updates_inserts_and_replacement_children() {
 }
 
 #[test]
-fn generated_children_are_adapted_in_the_generation_undo_step() {
+fn generation_updates_only_the_requested_layout_and_undo_restores_it_once() {
     let (mut project, page, target, _) = setup();
+    let desktop = project.page(page).unwrap().base_size_id();
     let phone = Uuid::new_v4();
-    let mut size = project.pages[0].base_size().clone();
+    project.requests[0].targets[0] = RequestTarget::Element {
+        page,
+        size: Some(desktop),
+        id: target,
+    };
+    let mut size = project.page(page).unwrap().base_size().clone();
     size.id = phone;
+    size.label = "Mobile".into();
     size.width = 390;
-    project.pages[0].sizes.push(size);
+    size.x = 1000.0;
+    project = apply(
+        &project,
+        Command::DuplicatePageSize {
+            page_id: page,
+            source_size_id: desktop,
+            size,
+            moves: vec![],
+            reference: vec![],
+        },
+    );
+    let mobile_bytes = serde_json::to_vec(project.page(page).unwrap().size(phone).unwrap()).unwrap();
     let snapshot = project.prepare_requirements().unwrap();
     let reply = candidate(&snapshot, target, page, project.pointers[0].id);
     let mut session = Session::new(project.clone()).unwrap();
+    let before = session.history().position;
     session
         .apply_generation(&snapshot, &reply, &[], &BTreeMap::new())
         .unwrap();
-    let child = &session.project().element(target).unwrap().1.children[0];
-    assert!(child.overrides[&phone].automatic);
-    assert!(
-        child.overrides[&phone]
-            .style
-            .as_ref()
-            .unwrap()
-            .text_style
-            .size
-            >= 14.0
+
+    assert_eq!(session.history().position, before + 1);
+    assert_eq!(session.project().element(target).unwrap().1.children[0].text, "Hello");
+    assert_eq!(
+        serde_json::to_vec(session.project().page(page).unwrap().size(phone).unwrap()).unwrap(),
+        mobile_bytes,
     );
     session.undo().unwrap();
-    assert!(
-        session
-            .project()
-            .element(target)
-            .unwrap()
-            .1
-            .children
-            .is_empty()
-    );
+    assert_eq!(session.history().position, before);
     assert_eq!(session.project().pages, project.pages);
 }
 

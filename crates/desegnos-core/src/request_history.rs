@@ -1,4 +1,3 @@
-//! Text-only project-local history, derived from frozen job requests and outcomes.
 use crate::limits::{MAX_RECORDS_PER_LAYER, REQUEST_HISTORY_CHARS};
 use crate::{
     Result, generation::RequestOutcome, generation::RequestStatus, model::Project, model::Rect,
@@ -27,12 +26,11 @@ pub struct EarlierRequest {
     #[serde(default)]
     pub rejection_kind: RejectionKind,
     pub summary: String,
-    /// The complete original scope of the job-wide summary.
     #[serde(default)]
     pub summary_targets: Vec<(Uuid, Uuid)>,
 }
 
-#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct FrozenLayerRequest {
     pub page_id: Uuid,
@@ -119,13 +117,12 @@ pub fn earlier_requests(
         .collect()
 }
 
+fn newest_first(record: &EarlierRequest) -> (std::cmp::Reverse<i64>, std::cmp::Reverse<Uuid>) {
+    (std::cmp::Reverse(record.requested_at), std::cmp::Reverse(record.job_id))
+}
+
 pub fn compact_request_history(records: &mut Vec<EarlierRequest>) {
-    records.sort_by_key(|r| {
-        (
-            std::cmp::Reverse(r.requested_at),
-            std::cmp::Reverse(r.job_id),
-        )
-    });
+    records.sort_by_key(newest_first);
     let mut counts = std::collections::BTreeMap::new();
     let mut seen = std::collections::BTreeSet::new();
     records.retain(|r| {
@@ -213,8 +210,8 @@ impl RequirementsSnapshot {
         let ids = self.target_ids()?;
         let mut targets = Vec::new();
         for (page_id, element_id) in &ids {
-            if let Ok(page) = project.page(*page_id)
-                && let Some(element) = crate::elements::find_element(&page.elements, *element_id)
+            if let Some((page, element)) = project.element(*element_id)
+                && page.id == *page_id
             {
                 targets.push((page, element));
             }
@@ -223,15 +220,7 @@ impl RequirementsSnapshot {
             .iter()
             .filter(|r| r.project_id == project.id && r.job_id != self.job_id)
             .collect();
-        records.sort_by_key(|r| {
-            (
-                std::cmp::Reverse(r.requested_at),
-                std::cmp::Reverse(r.job_id),
-                r.element_id,
-            )
-        });
-        // Exact layer identity, never proximity: a nearby layer's failure is not this retry's.
-        // Reserve separate bounded space so five older records cannot crowd out a rejection.
+        records.sort_by_key(|r| (newest_first(r), r.element_id));
         let mut retry = String::new();
         for (page, element) in &targets {
             if let Some(record) = records
@@ -282,9 +271,6 @@ impl RequirementsSnapshot {
             if matched.is_empty() || !seen.insert((r.job_id, r.element_id)) {
                 continue;
             }
-            // JSON quoting keeps exact user text as data, including line breaks and fences.
-            // A per-layer record still carries a job-wide summary. Never expose it to a
-            // narrower request or one whose summary scope is not established.
             let summary = (!r.summary_targets.is_empty()
                 && r.summary_targets.iter().all(|target| ids.contains(target)))
             .then(|| clip(&r.summary, 200));

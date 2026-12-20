@@ -16,14 +16,22 @@ pub(crate) fn padding(element: &Element) -> ElementPadding {
 pub(crate) fn clips_content(kind: &ElementKind) -> bool {
     !matches!(
         kind,
-        ElementKind::Box | ElementKind::Group | ElementKind::Line
+        ElementKind::Box | ElementKind::Group | ElementKind::Line | ElementKind::Path { .. }
     )
 }
-pub(crate) fn draws_border(kind: &ElementKind) -> bool {
-    !matches!(kind, ElementKind::Line | ElementKind::Group)
+pub(crate) fn element_clips_content(element: &Element) -> bool {
+    if element.kind.holds_children() {
+        element.style.overflow.clips()
+    } else {
+        clips_content(&element.kind)
+    }
 }
-/// The generic family a font list falls back to when nothing in it is installed. Serif and
-/// monospace names keep their look; everything else ends as the browser's sans-serif.
+pub(crate) fn draws_border(kind: &ElementKind) -> bool {
+    !matches!(
+        kind,
+        ElementKind::Line | ElementKind::Group | ElementKind::Path { .. }
+    )
+}
 pub(crate) fn generic_fallback(family: &str) -> &'static str {
     let lower = family.to_ascii_lowercase();
     let without_sans = lower
@@ -58,6 +66,9 @@ pub(crate) fn border_width(element: &Element) -> f64 {
 }
 pub(crate) fn visible_colour(value: &str) -> Option<crate::geometry::Rgba> {
     crate::geometry::Rgba::parse(value).filter(|colour| colour.a > 0.0)
+}
+pub(crate) fn visible_paint(value: &str) -> bool {
+    visible_colour(value).is_some() || crate::elements::CssGradient::parse(value).is_some()
 }
 
 pub(crate) fn text_of(element: &Element) -> Option<&str> {
@@ -113,7 +124,7 @@ pub(crate) fn line_width(width: f64) -> f64 {
     if width > 0.0 { width } else { 1.0 }
 }
 pub(crate) fn transformed(element: &Element) -> bool {
-    (element.rotation % 360.0).abs() > 0.000_001 || element.style.flip_x || element.style.flip_y
+    (element.rotation % 360.0).abs() > 0.000_001 || element.style.flip_x || element.style.flip_y || element.style.artwork_transform.is_some()
 }
 pub(crate) fn input_type_name(kind: &crate::elements::InputType) -> &'static str {
     use crate::elements::InputType::*;

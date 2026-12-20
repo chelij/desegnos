@@ -10,7 +10,7 @@ Story 2, refined. Left of the tall line, the D's stem is a dashed outline: a req
 
 No background tile. The D fills a square canvas top to bottom on a transparent background.
 
-- `desegnos-dark.svg`: light D for dark backgrounds, used as the app icon (`src-tauri/icons/icon.svg` and `icon.png`)
+- `desegnos-dark.svg`: light D for dark backgrounds, used as the app icon (`crates/desegnos-desktop/icons/icon.svg` and `icon.png`)
 - `desegnos-light.svg`: dark D for light backgrounds
 - `desegnos-auto.svg`: switches with `prefers-color-scheme`, for web and favicon use
 - `drafts/`: every earlier concept and variant, including the versions on a rounded tile

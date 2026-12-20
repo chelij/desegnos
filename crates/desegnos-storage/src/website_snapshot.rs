@@ -1,5 +1,3 @@
-//! Read a local website folder or ZIP into a bounded set of files that can be served read-only
-//! for rendering. Nothing here writes outside the returned list or follows symlinks.
 use crate::io;
 use crate::source_files::{
     SourcePurpose, excessive_expansion, excluded as source_excluded, extension, is_download,
@@ -7,12 +5,16 @@ use crate::source_files::{
 };
 use desegnos_core::{Error, Result};
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet, VecDeque},
     fs,
     path::{Path, PathBuf},
 };
 use zip::ZipArchive;
 
+use dom_query::Document;
+
+const MAX_SHARED_HTML_BYTES: usize = 1024 * 1024;
 const MAX_ENTRIES: usize = 50_000;
 const MAX_FILES: usize = 1_500;
 const MAX_FILE_BYTES: u64 = desegnos_core::limits::MAX_WEBSITE_FILE_BYTES as u64;
@@ -28,10 +30,8 @@ pub struct WebsiteSnapshot {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WebsitePage {
-    /// The URL path the page is served at, e.g. `/` or `/about`.
     pub route: String,
     pub title: String,
-    /// Exact relative file name, including its original case and extension.
     pub file: String,
 }
 
@@ -62,14 +62,13 @@ fn page_route(name: &str) -> Option<String> {
     Some(format!("/{}", name.rsplit_once('.')?.0))
 }
 
-pub fn decode_html(bytes: &[u8]) -> String {
+fn decode_html_with_preview(bytes: &[u8]) -> (Cow<'_, str>, Option<Document>) {
     use encoding_rs::{Encoding, WINDOWS_1252};
     if let Some((encoding, length)) = Encoding::for_bom(bytes) {
-        return encoding.decode(&bytes[length..]).0.into_owned();
+        return (encoding.decode(&bytes[length..]).0, None);
     }
-    // Charset declarations are ASCII even when the surrounding document is not UTF-8.
     let preview = String::from_utf8_lossy(bytes);
-    let doc = dom_query::Document::from(preview.as_ref());
+    let doc = Document::from(preview.as_ref());
     for node in doc.select("meta").nodes().iter() {
         let label = node
             .attr("charset")
@@ -97,16 +96,31 @@ pub fn decode_html(bytes: &[u8]) -> String {
             });
         if let Some(encoding) = label.and_then(|label| Encoding::for_label(label.trim().as_bytes()))
         {
-            return encoding.decode(bytes).0.into_owned();
+            let decoded = encoding.decode(bytes).0;
+            let same = decoded == preview;
+            return (decoded, same.then_some(doc));
         }
     }
-    std::str::from_utf8(bytes)
-        .map(str::to_owned)
-        .unwrap_or_else(|_| WINDOWS_1252.decode(bytes).0.into_owned())
+    match preview {
+        Cow::Borrowed(_) => (preview, Some(doc)),
+        Cow::Owned(_) => (WINDOWS_1252.decode(bytes).0, None),
+    }
+}
+
+pub fn decode_html(bytes: &[u8]) -> String {
+    decode_html_with_preview(bytes).0.into_owned()
+}
+
+fn html_document(bytes: &[u8]) -> Document {
+    let (text, preview) = decode_html_with_preview(bytes);
+    preview.unwrap_or_else(|| Document::from(text.as_ref()))
 }
 
 pub fn page_title(name: &str, html: &str) -> String {
-    let doc = dom_query::Document::from(html);
+    document_title(name, &Document::from(html))
+}
+
+fn document_title(name: &str, doc: &Document) -> String {
     let title = doc.select("title").first().text().trim().to_owned();
     if !title.is_empty() {
         return title;
@@ -183,7 +197,10 @@ fn resolve_link(from: &str, target: &str, files: &BTreeMap<String, String>) -> O
     None
 }
 
-fn snapshot_pages(files: &[(String, Vec<u8>)]) -> Vec<WebsitePage> {
+fn snapshot_pages(
+    files: &[(String, Vec<u8>)],
+    mut observe: impl FnMut(&str, &Document),
+) -> Vec<WebsitePage> {
     let names = files
         .iter()
         .filter(|(name, _)| priority(name) == Some(0))
@@ -193,8 +210,8 @@ fn snapshot_pages(files: &[(String, Vec<u8>)]) -> Vec<WebsitePage> {
     let mut links = BTreeMap::new();
     let mut frames = BTreeMap::new();
     for (name, bytes) in files.iter().filter(|(name, _)| priority(name) == Some(0)) {
-        let text = decode_html(bytes);
-        let doc = dom_query::Document::from(text.as_str());
+        let doc = html_document(bytes);
+        observe(name, &doc);
         let targets = doc
             .select("a[href], frame[src], iframe[src]")
             .nodes()
@@ -230,7 +247,7 @@ fn snapshot_pages(files: &[(String, Vec<u8>)]) -> Vec<WebsitePage> {
                         Some(route) => route,
                         None => continue,
                     },
-                    title: page_title(name, &text),
+                    title: document_title(name, &doc),
                     file: name.clone(),
                 },
             );
@@ -273,7 +290,6 @@ fn snapshot_pages(files: &[(String, Vec<u8>)]) -> Vec<WebsitePage> {
     let mut unreachable = pages.into_values().collect::<Vec<_>>();
     unreachable.sort_by_key(|page| (page.file.to_ascii_lowercase(), page.file.clone()));
     ordered.extend(unreachable);
-    // The promoted frame is home even if another frame appears first in the document.
     ordered.sort_by_key(|page| page.route != "/");
     let mut routes = BTreeSet::new();
     ordered.retain(|page| routes.insert(page.route.to_ascii_lowercase()));
@@ -293,18 +309,9 @@ impl<T> Candidate<T> {
     }
 }
 
-// Scan CSS tokens without treating URLs in comments or ordinary strings as dependencies.
 use desegnos_core::css_urls as css_references;
 
-fn render_references(name: &str, bytes: &[u8]) -> Vec<String> {
-    if priority(name) == Some(1) {
-        return css_references(&decode_html(bytes));
-    }
-    if priority(name) != Some(0) {
-        return Vec::new();
-    }
-    let text = decode_html(bytes);
-    let doc = dom_query::Document::from(text.as_str());
+fn render_references(doc: &Document) -> Vec<String> {
     let mut references = Vec::new();
     for node in doc.select("img, script, frame, iframe").nodes().iter() {
         if let Some(src) = node.attr("src") {
@@ -340,11 +347,13 @@ fn render_references(name: &str, bytes: &[u8]) -> Vec<String> {
     references
 }
 
+type SelectedFiles = (Vec<(String, Vec<u8>)>, Vec<WebsitePage>);
+
 fn select_files<T>(
     mut candidates: Vec<Candidate<T>>,
     skipped: &mut Vec<String>,
     mut read: impl FnMut(&Candidate<T>) -> Result<Vec<u8>>,
-) -> Result<Vec<(String, Vec<u8>)>> {
+) -> Result<SelectedFiles> {
     let downloads = candidates
         .iter()
         .filter(|file| is_download(&file.name) && priority(&file.name).is_none())
@@ -377,7 +386,6 @@ fn select_files<T>(
     let mut files = Vec::new();
     let mut selected = BTreeSet::new();
     let mut rejected = BTreeSet::new();
-    // HTML and CSS must be available for discovery, but share all final snapshot limits.
     for file in candidates
         .iter()
         .filter(|c| matches!(priority(&c.name), Some(0 | 1)))
@@ -399,10 +407,24 @@ fn select_files<T>(
         .enumerate()
         .map(|(i, (name, _))| (name.clone(), i))
         .collect::<BTreeMap<_, _>>();
-    let mut queue = snapshot_pages(&files)
-        .into_iter()
+    let (html_count, html_bytes) = files
+        .iter()
+        .filter(|(name, _)| priority(name) == Some(0))
+        .fold((0, 0), |(count, total), (_, bytes)| {
+            (count + 1, total + bytes.len())
+        });
+    let share = html_count <= desegnos_core::limits::MAX_IMPORT_PAGES
+        && html_bytes <= MAX_SHARED_HTML_BYTES;
+    let mut references = BTreeMap::new();
+    let pages = snapshot_pages(&files, |name, doc| {
+        if share {
+            references.insert(name.to_owned(), render_references(doc));
+        }
+    });
+    let mut queue = pages
+        .iter()
         .take(desegnos_core::limits::MAX_IMPORT_PAGES)
-        .map(|page| page.file)
+        .map(|page| page.file.clone())
         .collect::<VecDeque<_>>();
     let mut needed = BTreeSet::new();
     while let Some(name) = queue.pop_front() {
@@ -410,7 +432,15 @@ fn select_files<T>(
             continue;
         }
         if let Some(index) = cached.get(&name) {
-            for reference in render_references(&name, &files[*index].1) {
+            let bytes = &files[*index].1;
+            let assets = match priority(&name) {
+                Some(0) => references
+                    .remove(&name)
+                    .unwrap_or_else(|| render_references(&html_document(bytes))),
+                Some(1) => css_references(&decode_html(bytes)),
+                _ => Vec::new(),
+            };
+            for reference in assets {
                 if let Some(target) = resolve_link(&name, &reference, &normalized) {
                     queue.push_back(target);
                 }
@@ -446,7 +476,7 @@ fn select_files<T>(
     if !rejected.is_empty() {
         skipped.push(format!("Left out {} rendering files to keep the snapshot within {MAX_FILES} files, {} MiB total and {} MiB per file.", rejected.len(), MAX_TOTAL_BYTES / 1024 / 1024, MAX_FILE_BYTES / 1024 / 1024));
     }
-    Ok(files)
+    Ok((files, pages))
 }
 
 fn inventory_folder(
@@ -510,11 +540,11 @@ pub fn collect_import_snapshot(path: &Path) -> Result<WebsiteSnapshot> {
         .take(120)
         .collect();
     let mut skipped = Vec::new();
-    let mut files;
+    let (mut files, pages);
     if metadata.is_dir() {
         let mut candidates = Vec::new();
         inventory_folder(path, path, &mut candidates, &mut skipped, &mut 0)?;
-        files = select_files(candidates, &mut skipped, |file| {
+        (files, pages) = select_files(candidates, &mut skipped, |file| {
             let mut input = open_unchanged(&path.join(&file.name), &file.source)?;
             read_exact_bounded(&mut input, file.size, MAX_FILE_BYTES as usize)
         })?;
@@ -558,7 +588,7 @@ pub fn collect_import_snapshot(path: &Path) -> Result<WebsiteSnapshot> {
                 source: index,
             });
         }
-        files = select_files(candidates, &mut skipped, |file| {
+        (files, pages) = select_files(candidates, &mut skipped, |file| {
             let mut entry = archive.by_index(file.source).map_err(io)?;
             read_exact_bounded(&mut entry, file.size, MAX_FILE_BYTES as usize)
         })?;
@@ -567,7 +597,6 @@ pub fn collect_import_snapshot(path: &Path) -> Result<WebsiteSnapshot> {
             "Choose a website folder or a .zip website archive.".into(),
         ));
     }
-    let pages = snapshot_pages(&files);
     files.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(WebsiteSnapshot {
         name,
@@ -577,7 +606,6 @@ pub fn collect_import_snapshot(path: &Path) -> Result<WebsiteSnapshot> {
     })
 }
 
-/// Read only native-dialog-selected HTML files, with the normal snapshot limits.
 pub fn collect_import_html(paths: &[PathBuf]) -> Result<WebsiteSnapshot> {
     if paths.is_empty() || paths.len() > MAX_FILES {
         return Err(Error(format!(
@@ -617,13 +645,13 @@ pub fn collect_import_html(paths: &[PathBuf]) -> Result<WebsiteSnapshot> {
         });
     }
     let mut skipped = Vec::new();
-    let files = select_files(candidates, &mut skipped, |file| {
+    let (files, pages) = select_files(candidates, &mut skipped, |file| {
         let mut input = open_unchanged(&file.source.0, &file.source.1)?;
         read_exact_bounded(&mut input, file.size, MAX_FILE_BYTES as usize)
     })?;
     Ok(WebsiteSnapshot {
         name: "Selected HTML files".into(),
-        pages: snapshot_pages(&files),
+        pages,
         files,
         skipped,
     })
@@ -670,11 +698,11 @@ fn strip_site_root(files: &mut Vec<(String, Vec<u8>)>) -> String {
     prefix
 }
 
-/// Write the snapshot into a private temporary folder for the local static server.
 pub fn write_website_snapshot(folder: &Path, snapshot: &WebsiteSnapshot) -> Result<()> {
     let root = folder
         .canonicalize()
         .map_err(|error| Error(format!("The import folder could not be opened: {error}")))?;
+    let mut ready = PathBuf::new();
     for (name, bytes) in &snapshot.files {
         let Some(name) = safe_archive_name(name) else {
             return Err(Error("An imported file has an unsafe name.".into()));
@@ -683,15 +711,19 @@ pub fn write_website_snapshot(folder: &Path, snapshot: &WebsiteSnapshot) -> Resu
         for part in name.split('/') {
             path.push(part);
         }
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = path
+            .parent()
+            .filter(|parent| parent.as_os_str() != ready.as_os_str())
+        {
             fs::create_dir_all(parent).map_err(io)?;
+            ready.clear();
+            ready.push(parent);
         }
         fs::write(&path, bytes).map_err(io)?;
     }
     Ok(())
 }
 
-/// A private folder for one import; the caller removes it when another source is chosen.
 pub fn new_import_folder() -> Result<PathBuf> {
     let folder =
         std::env::temp_dir().join(format!("desegnos-website-import-{}", uuid::Uuid::new_v4()));
@@ -728,6 +760,67 @@ mod tests {
     impl Drop for Fixture {
         fn drop(&mut self) {
             fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    #[test]
+    fn website_snapshot_stages_nested_paths_in_order_and_revalidates_names() {
+        let parent = Fixture::new();
+        let stage = parent.0.join("stage");
+        fs::create_dir(&stage).unwrap();
+        let snapshot = WebsiteSnapshot {
+            files: [
+                ("Top.html", b"home".as_slice()),
+                ("assets/deep/font.css", b"one"),
+                ("assets/logo.svg", b"two"),
+                ("assets/deep/font.css/", b"replacement"),
+                ("assets/../../outside.html", b"blocked"),
+                ("later.html", b"unwritten"),
+            ]
+            .map(|(name, bytes)| (name.into(), bytes.to_vec()))
+            .to_vec(),
+            ..Default::default()
+        };
+        assert_eq!(
+            write_website_snapshot(&stage, &snapshot).unwrap_err().0,
+            "An imported file has an unsafe name."
+        );
+        assert_eq!(fs::read(stage.join("Top.html")).unwrap(), b"home");
+        assert_eq!(fs::read(stage.join("assets/logo.svg")).unwrap(), b"two");
+        assert_eq!(
+            fs::read(stage.join("assets/deep/font.css")).unwrap(),
+            b"replacement"
+        );
+        assert!(!parent.0.join("outside.html").exists());
+        assert!(!stage.join("later.html").exists());
+        fs::remove_dir_all(&stage).unwrap();
+
+        let other = parent.0.join("other");
+        fs::create_dir(&other).unwrap();
+        let snapshot = WebsiteSnapshot {
+            files: vec![snapshot.files[1].clone()],
+            ..Default::default()
+        };
+        write_website_snapshot(&other, &snapshot).unwrap();
+        assert_eq!(
+            fs::read(other.join("assets/deep/font.css")).unwrap(),
+            b"one"
+        );
+    }
+
+    #[test]
+    fn website_snapshot_staging_file_directory_conflicts_remain_errors() {
+        for names in [["assets", "assets/logo.svg"], ["assets/logo.svg", "assets"]] {
+            let stage = Fixture::new();
+            let snapshot = WebsiteSnapshot {
+                files: names
+                    .into_iter()
+                    .map(|name| (name.into(), b"first".to_vec()))
+                    .collect(),
+                ..Default::default()
+            };
+            assert!(write_website_snapshot(&stage.0, &snapshot).is_err());
+            assert_eq!(fs::read(stage.0.join(names[0])).unwrap(), b"first");
         }
     }
 
@@ -899,7 +992,7 @@ mod tests {
             });
         }
         let mut skipped = Vec::new();
-        let selected = select_files(candidates, &mut skipped, |file| {
+        let (selected, _) = select_files(candidates, &mut skipped, |file| {
             Ok(vec![0; file.size as usize])
         })
         .unwrap();
@@ -919,7 +1012,6 @@ mod tests {
     fn website_snapshot_folder_and_zip_inventory_before_reading() {
         let site = Fixture::new();
         site.add("INDEX.HTM", b"<title>Home</title>");
-        // More than the old 4,000-entry limit, with more than 1,500 rendering files.
         for index in 0..1800 {
             site.add(&format!("a{index:04}.GIF"), b"gif");
         }
@@ -1059,6 +1151,60 @@ mod tests {
     }
 
     #[test]
+    fn website_snapshot_shared_html_observation_keeps_decoded_links_and_assets() {
+        let mut contents = [
+            (
+                "old/INDEX.HTM",
+                b"<frameset><frame src='nav.htm'><frame name='CONTENT' src='caf%E9.htm'><frame src='caf%c3%a9.htm'></frameset>".to_vec(),
+            ),
+            (
+                "old/café.htm",
+                b"<meta charset='windows-1252'><title>Caf\xe9 &amp; news</title><img src='caf\xe9.gif'><a href='next.htm'>Next</a>".to_vec(),
+            ),
+            (
+                "old/next.htm",
+                [vec![0xff, 0xfe], "<title>Next page</title><img src='zzz.gif'>".encode_utf16().flat_map(u16::to_le_bytes).collect()].concat(),
+            ),
+            ("old/nav.htm", b"<title>Nav</title>".to_vec()),
+            ("old/café.gif", b"gif 1".to_vec()),
+            ("old/zzz.gif", b"gif 2".to_vec()),
+        ].into_iter().map(|(name, bytes)| (name.to_owned(), bytes)).collect::<Vec<_>>();
+        contents.extend((0..MAX_FILES).map(|i| (format!("old/a{i:04}.gif"), b"gif".to_vec())));
+        let candidates = contents
+            .iter()
+            .enumerate()
+            .map(|(i, (name, bytes))| Candidate {
+                name: name.clone(),
+                size: bytes.len() as u64,
+                source: i,
+            })
+            .collect();
+        let (files, pages) = select_files(candidates, &mut Vec::new(), |file| {
+            Ok(contents[file.source].1.clone())
+        })
+        .unwrap();
+        assert_eq!(files.len(), MAX_FILES);
+        assert_eq!(
+            pages
+                .iter()
+                .map(|p| (p.file.as_str(), p.title.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("nav.htm", "Nav"),
+                ("café.htm", "Café & news"),
+                ("next.htm", "Next page")
+            ],
+        );
+        assert_eq!(
+            &files[4..6],
+            &[
+                ("café.gif".into(), b"gif 1".to_vec()),
+                ("zzz.gif".into(), b"gif 2".to_vec())
+            ]
+        );
+    }
+
+    #[test]
     fn website_snapshot_reads_each_selected_file_once() {
         let contents = [
             (
@@ -1082,7 +1228,7 @@ mod tests {
             })
             .collect();
         let mut reads = BTreeSet::new();
-        let files = select_files(candidates, &mut Vec::new(), |file| {
+        let (files, _) = select_files(candidates, &mut Vec::new(), |file| {
             assert!(reads.insert(file.name.clone()), "read twice: {}", file.name);
             Ok(contents[file.source].1.as_bytes().to_vec())
         })

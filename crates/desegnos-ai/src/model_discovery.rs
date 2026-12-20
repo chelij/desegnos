@@ -1,4 +1,3 @@
-//! Account model discovery. Metadata is not permission to change endpoints or prices.
 use crate::net::{ERROR_BODY_LIMIT, IDLE, MODELS_BODY_LIMIT, PROBE_IDLE, bounded_body};
 use crate::transport::{authorization, check_status};
 use crate::{AuthenticationMethod, ChatgptModel};
@@ -55,6 +54,13 @@ pub(crate) const STANDARD_DISCOVERY: DiscoveryProfile = DiscoveryProfile {
     context_field: "context_window",
     output_field: "max_output_tokens",
     pricing: DiscoveryPricing::Catalogue,
+};
+pub(crate) const OPENCODE_GO_DISCOVERY: DiscoveryProfile = DiscoveryProfile {
+    path: "v1/models",
+    name_field: "name",
+    context_field: "context",
+    output_field: "output",
+    ..STANDARD_DISCOVERY
 };
 pub(crate) const OPENROUTER_DISCOVERY: DiscoveryProfile = DiscoveryProfile {
     path: "models/user",
@@ -145,6 +151,22 @@ pub(crate) async fn list_models(
             if ids.len() >= MAX_MODELS {
                 return Err(failure(ErrorKind::OutputLimit));
             }
+            if provider == ProviderId::OpencodeGo
+                && entry.get("type").is_some_and(|kind| kind != "chat")
+            {
+                continue;
+            }
+            if let Some(method) = profile.generation_method {
+                match entry.get("supportedGenerationMethods") {
+                    None | Some(Value::Null) => continue,
+                    Some(Value::Array(methods)) => {
+                        if !methods.iter().any(|value| value.as_str() == Some(method)) {
+                            continue;
+                        }
+                    }
+                    _ => return Err(failure(ErrorKind::Malformed)),
+                }
+            }
             let mut model = parse_model(provider, entry)?;
             if !ids.insert(model.id.clone())
                 || key.appears_in(&model.id)
@@ -156,17 +178,8 @@ pub(crate) async fn list_models(
             {
                 return Err(failure(ErrorKind::Malformed));
             }
-            // Gemini publishes embedding-only models through this same endpoint.
-            if let Some(method) = profile.generation_method {
-                let methods = entry["supportedGenerationMethods"]
-                    .as_array()
-                    .ok_or_else(|| failure(ErrorKind::Malformed))?;
-                if !methods.iter().any(|value| value.as_str() == Some(method)) {
-                    continue;
-                }
-                if entry["thinking"] == false {
-                    model.reasoning_efforts = vec![ReasoningEffort::Other("none".into())];
-                }
+            if profile.generation_method.is_some() && entry["thinking"] == false {
+                model.reasoning_efforts = vec![ReasoningEffort::Other("none".into())];
             }
             result.push(model);
         }
@@ -294,6 +307,32 @@ pub(crate) fn authorize(
     })
 }
 
+fn supports_image_output(id: &str, name: &str, entry: &Value) -> bool {
+    for path in ["/architecture/output_modalities", "/outputModalities", "/output_modalities"] {
+        if let Some(modalities) = entry.pointer(path).and_then(Value::as_array) {
+            return modalities
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|m| m.eq_ignore_ascii_case("image"));
+        }
+    }
+    let id_lower = id.to_ascii_lowercase();
+    let name_lower = name.to_ascii_lowercase();
+    let matches_image = |s: &str| {
+        s.contains("image")
+            || s.contains("imagen")
+            || s.contains("dall-e")
+            || s.contains("nano-banana")
+            || s.contains("banana")
+            || s.contains("flux")
+            || s.contains("sdxl")
+            || s.contains("stable-diffusion")
+            || s.contains("recraft")
+            || s.contains("ideogram")
+    };
+    matches_image(&id_lower) || matches_image(&name_lower)
+}
+
 fn parse_model(provider: ProviderId, entry: &Value) -> Result<ModelInfo> {
     let profile = provider.spec().discovery;
     let raw = entry[profile.id_field]
@@ -306,6 +345,9 @@ fn parse_model(provider: ProviderId, entry: &Value) -> Result<ModelInfo> {
         None => raw,
     };
     let name = match entry.get(profile.name_field) {
+        Some(Value::String(name)) if provider == ProviderId::Google && name.trim().is_empty() => {
+            None
+        }
         Some(Value::String(name)) => Some(name.as_str()),
         None | Some(Value::Null) => None,
         _ => return Err(failure(ErrorKind::Malformed)),
@@ -325,31 +367,30 @@ fn parse_model(provider: ProviderId, entry: &Value) -> Result<ModelInfo> {
         .unwrap_or_else(|| ModelInfo {
             id: id.into(),
             name: id.into(),
-            reasoning_efforts: vec![ReasoningEffort::Other("none".into())],
-            context_window_tokens: crate::CONTEXT_WINDOW_TOKENS,
-            max_output_tokens: MAX_OUTPUT_TOKENS,
-            input_usd_per_million: 0.0,
-            output_usd_per_million: 0.0,
-            long_context_input_usd_per_million: 0.0,
-            long_context_output_usd_per_million: 0.0,
-            verified_at: String::new(),
-            source_url: String::new(),
             pricing_required: true,
-            default_pricing: None,
+            ..Default::default()
         });
-    // Discovery names replace the catalogue name only when the provider publishes one.
     if let Some(name) = name {
         model.name = name.into();
     }
-    if let Some(limit) = positive_limit(entry, profile.context_field)? {
+    if supports_image_output(&model.id, &model.name, entry) {
+        model.image_output = true;
+    }
+    let limits = if provider == ProviderId::OpencodeGo {
+        &entry["limit"]
+    } else {
+        entry
+    };
+    let allow_zero_limit = provider == ProviderId::Google;
+    if let Some(limit) = positive_limit(limits, profile.context_field, allow_zero_limit)? {
         model.context_window_tokens = limit.min(crate::CONTEXT_WINDOW_TOKENS);
     }
-    if let Some(limit) = positive_limit(entry, profile.output_field)? {
+    if let Some(limit) = positive_limit(limits, profile.output_field, allow_zero_limit)? {
         model.max_output_tokens = u32::try_from(limit.min(u64::from(MAX_OUTPUT_TOKENS))).unwrap();
     }
     if profile.pricing == DiscoveryPricing::Openrouter {
         if let Some(top) = entry.get("top_provider")
-            && let Some(limit) = positive_limit(top, "max_completion_tokens")?
+            && let Some(limit) = positive_limit(top, "max_completion_tokens", false)?
         {
             model.max_output_tokens =
                 u32::try_from(limit.min(u64::from(MAX_OUTPUT_TOKENS))).unwrap();
@@ -398,6 +439,14 @@ fn parse_model(provider: ProviderId, entry: &Value) -> Result<ModelInfo> {
                     .map_err(|_| failure(ErrorKind::Malformed))
             })
             .collect::<Result<Vec<_>>>()?;
+    } else if provider == ProviderId::OpencodeGo
+        && let Some(reasoning) = entry
+            .pointer("/capabilities/reasoning")
+            .filter(|value| !value.is_null())
+    {
+        if let Some(efforts) = parse_reasoning_capability(reasoning)? {
+            model.reasoning_efforts = efforts;
+        }
     } else if let Some(effort) = entry
         .pointer("/capabilities/effort")
         .filter(|value| !value.is_null())
@@ -430,14 +479,48 @@ fn parse_model(provider: ProviderId, entry: &Value) -> Result<ModelInfo> {
     Ok(model)
 }
 
-fn positive_limit(entry: &Value, field: &str) -> Result<Option<u64>> {
+fn parse_reasoning_capability(reasoning: &Value) -> Result<Option<Vec<ReasoningEffort>>> {
+    let reasoning = reasoning
+        .as_object()
+        .ok_or_else(|| failure(ErrorKind::Malformed))?;
+    if let Some(supported) = reasoning.get("supported") {
+        match supported.as_bool() {
+            Some(false) => return Ok(Some(vec![ReasoningEffort::Other("none".into())])),
+            Some(true) => {}
+            None => return Err(failure(ErrorKind::Malformed)),
+        }
+    }
+    let Some(effort) = reasoning.get("effort").filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    let effort = effort
+        .as_array()
+        .ok_or_else(|| failure(ErrorKind::Malformed))?;
+    let mut efforts = Vec::new();
+    for level in effort {
+        let level = level
+            .as_str()
+            .ok_or_else(|| failure(ErrorKind::Malformed))?;
+        let level = ReasoningEffort::try_from(level.to_owned())
+            .map_err(|_| failure(ErrorKind::Malformed))?;
+        if !efforts.contains(&level) {
+            efforts.push(level);
+        }
+        if efforts.len() > 32 {
+            return Err(failure(ErrorKind::Malformed));
+        }
+    }
+    Ok(Some(efforts))
+}
+
+fn positive_limit(entry: &Value, field: &str, allow_zero: bool) -> Result<Option<u64>> {
     match entry.get(field) {
         None | Some(Value::Null) => Ok(None),
-        Some(value) => value
-            .as_u64()
-            .filter(|value| *value > 0)
-            .map(Some)
-            .ok_or_else(|| failure(ErrorKind::Malformed)),
+        Some(value) => match value.as_u64() {
+            Some(0) if allow_zero => Ok(None),
+            Some(v) if v > 0 => Ok(Some(v)),
+            _ => Err(failure(ErrorKind::Malformed)),
+        },
     }
 }
 
@@ -466,43 +549,64 @@ mod tests {
     use crate::{AuthenticationMethod, ModelPricing, ProviderSettings, SubmissionOutcome};
     use desegnos_core::GenerationMode;
     use serde_json::json;
-    use std::sync::{Arc, Mutex};
-    use tokio::{
-        io::{AsyncReadExt, AsyncWriteExt},
-        net::TcpListener,
-    };
 
-    async fn server(
-        replies: Vec<(u16, Value)>,
-    ) -> (String, Arc<Mutex<Vec<String>>>, tokio::task::JoinHandle<()>) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
-        let requests = Arc::new(Mutex::new(Vec::new()));
-        let captured = requests.clone();
-        let task = tokio::spawn(async move {
-            for (status, body) in replies {
-                let (mut socket, _) = listener.accept().await.unwrap();
-                let mut request = Vec::new();
-                let mut chunk = [0; 1024];
-                while !request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
-                    let read = socket.read(&mut chunk).await.unwrap();
-                    if read == 0 {
-                        return;
-                    }
-                    request.extend_from_slice(&chunk[..read]);
-                    assert!(request.len() < 16_384);
-                }
-                captured
-                    .lock()
-                    .unwrap()
-                    .push(String::from_utf8(request).unwrap());
-                let body = body.to_string();
-                let _ = socket.write_all(format!("HTTP/1.1 {status} Fixture\r\ncontent-type: application/json\r\nretry-after: 0\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
-            }
-        });
-        (endpoint, requests, task)
+    #[tokio::test]
+    async fn opencode_go_catalogue_uses_the_workspace_key_and_lists_chat_models() {
+        let server = start_server(vec![(
+            200,
+            json!({"object":"list","data":[
+                {"id":"kimi-k3","name":"Kimi K3","type":"chat","limit":{"context":64000,"output":16000},
+                 "capabilities":{"reasoning":{"supported":true,"effort":["max"]}}},
+                {"id":"text-embedding-3-small","type":"embedding"},
+                {"id":"jev-1.14","type":"decision"},
+                {"id":"glm-5.3","object":"model"}
+            ]}),
+        )])
+        .await;
+        let endpoint = server.endpoint.strip_suffix("/v1").unwrap();
+        let models = list_models(
+            ProviderId::OpencodeGo,
+            &client(),
+            &format!("{endpoint}/inference/go"),
+            &key(),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].name, "Kimi K3");
+        assert_eq!(models[0].context_window_tokens, 64000);
+        assert_eq!(models[0].max_output_tokens, 16000);
+        assert!(models[0].pricing_required);
+        assert_eq!(
+            models[0].reasoning_efforts,
+            vec![ReasoningEffort::Other("max".into())]
+        );
+        assert_eq!(models[1].id, "glm-5.3");
+        assert_eq!(
+            models[1].reasoning_efforts,
+            vec![ReasoningEffort::Other("none".into())]
+        );
+        let requests = server.requests();
+        assert_eq!(requests[0].method, "GET");
+        assert!(requests[0].path.starts_with("/inference/go/v1/models"));
+        assert!(
+            requests[0]
+                .headers
+                .to_ascii_lowercase()
+                .contains(&format!("authorization: bearer {}", key().expose()))
+        );
     }
 
+    async fn start_server(replies: Vec<(u16, Value)>) -> crate::tests::Server {
+        crate::tests::Server::start_sequence(
+            replies
+                .into_iter()
+                .map(|(status, body)| crate::tests::Reply::json(status, body))
+                .collect(),
+        )
+        .await
+    }
     fn client() -> Client {
         Client::builder()
             .redirect(reqwest::redirect::Policy::none())
@@ -516,13 +620,16 @@ mod tests {
 
     #[tokio::test]
     async fn custom_catalogue_uses_configured_base_url_and_requires_prices() {
-        let (endpoint, requests, task) = server(vec![(
+        let server = start_server(vec![(
             200,
             serde_json::json!({"data":[{"id":"hf:deepseek-ai/DeepSeek-V4.1-Flash-1017"}]}),
         )])
         .await;
         let settings = crate::ProviderSettings {
-            endpoint: Some(format!("{}/openai/v1/", endpoint.trim_end_matches("/v1"))),
+            endpoint: Some(format!(
+                "{}/openai/v1/",
+                server.endpoint.trim_end_matches("/v1")
+            )),
             ..ProviderId::Custom.defaults()
         };
         let adapter = crate::ProviderClient::with_settings(
@@ -535,17 +642,50 @@ mod tests {
             .list_api_models(&key(), &CancellationToken::new())
             .await
             .unwrap();
-        task.await.unwrap();
         assert_eq!(models[0].id, "hf:deepseek-ai/DeepSeek-V4.1-Flash-1017");
         assert!(models[0].pricing_required);
         assert!(models[0].default_pricing.is_none());
-        let requests = requests.lock().unwrap();
-        assert!(requests[0].starts_with("GET /openai/v1/models "));
+        let requests = server.requests();
+        assert_eq!(requests[0].method, "GET");
+        assert!(requests[0].path.starts_with("/openai/v1/models"));
         assert!(
             requests[0]
+                .headers
                 .to_ascii_lowercase()
                 .contains("authorization: bearer synthetic-model-discovery-key")
         );
+    }
+
+    #[tokio::test]
+    async fn google_discovery_skips_non_generate_models_with_zero_limits_or_omitted_methods() {
+        let server = start_server(vec![(
+            200,
+            json!({
+                "models": [
+                    {"name": "models/imagen-3.0-generate-002", "displayName": "Imagen 3", "inputTokenLimit": 480, "outputTokenLimit": 0, "supportedGenerationMethods": ["predict"]},
+                    {"name": "models/veo-2.0-generate-001", "inputTokenLimit": 0, "outputTokenLimit": 0},
+                    {"name": "models/gemini-2.5-flash", "displayName": "", "inputTokenLimit": 1_048_576, "outputTokenLimit": 0, "supportedGenerationMethods": ["generateContent"]},
+                    {"name": "models/gemini-2.5-pro", "displayName": "Gemini 2.5 Pro", "inputTokenLimit": 1_048_576, "outputTokenLimit": 65_536, "supportedGenerationMethods": ["generateContent", "countTokens"]}
+                ]
+            }),
+        )])
+        .await;
+        let models = list_models(
+            ProviderId::Google,
+            &client(),
+            &server.endpoint,
+            &key(),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            ["gemini-2.5-flash", "gemini-2.5-pro"]
+        );
+        assert_eq!(models[0].name, "gemini-2.5-flash");
+        assert_eq!(models[1].name, "Gemini 2.5 Pro");
+        assert_eq!(models[1].max_output_tokens, 65_536);
     }
 
     #[tokio::test]
@@ -569,18 +709,16 @@ mod tests {
                 ],
             };
             let count = pages.len();
-            let (endpoint, requests, task) =
-                server(pages.into_iter().map(|page| (200, page)).collect()).await;
+            let server = start_server(pages.into_iter().map(|page| (200, page)).collect()).await;
             let models = list_models(
                 provider,
                 &client(),
-                &endpoint,
+                &server.endpoint,
                 &key(),
                 &CancellationToken::new(),
             )
             .await
             .unwrap();
-            task.await.unwrap();
             assert_eq!(models.len(), 2);
             assert!(models[0].pricing_required);
             assert!(models[0].verified_at.is_empty());
@@ -603,7 +741,7 @@ mod tests {
             if provider == ProviderId::Google {
                 assert_eq!(models[0].max_output_tokens, 2048);
             }
-            let captured = requests.lock().unwrap();
+            let captured = server.requests();
             assert_eq!(captured.len(), count);
             let auth_header = match provider {
                 ProviderId::Openai => "authorization: bearer ",
@@ -611,12 +749,13 @@ mod tests {
                 _ => "x-goog-api-key: ",
             };
             for request in captured.iter() {
-                assert!(request.starts_with("GET /v1/models"));
-                assert!(request.to_ascii_lowercase().contains(auth_header));
-                assert!(!request.lines().next().unwrap().contains(key().expose()));
+                assert_eq!(request.method, "GET");
+                assert!(request.path.starts_with("/v1/models"));
+                assert!(request.headers.to_ascii_lowercase().contains(auth_header));
+                assert!(!request.path.contains(key().expose()));
             }
             if count == 2 {
-                let path = captured[1].split_whitespace().nth(1).unwrap();
+                let path = captured[1].path.as_str();
                 let url = reqwest::Url::parse(&format!("http://localhost{path}")).unwrap();
                 assert_eq!(
                     url.query_pairs().next().unwrap().1,
@@ -630,10 +769,111 @@ mod tests {
         }
     }
 
+    #[test]
+    fn opencode_go_reasoning_capability_is_validated_and_deduplicated() {
+        let model = |capabilities: Value| {
+            parse_model(
+                ProviderId::OpencodeGo,
+                &json!({
+                    "id":"deepseek-v4.1-flash",
+                    "name":"DeepSeek V4.1 Flash",
+                    "type":"chat",
+                    "limit":{"context":1_000_000,"output":32_768},
+                    "capabilities":{"reasoning":capabilities}
+                }),
+            )
+        };
+        assert_eq!(
+            model(json!({"supported":true,"effort":["low","high","max","high"]}))
+                .unwrap()
+                .reasoning_efforts,
+            vec![
+                ReasoningEffort::Low,
+                ReasoningEffort::High,
+                ReasoningEffort::Other("max".into())
+            ]
+        );
+        assert_eq!(
+            model(json!({"supported":false,"effort":["low"]}))
+                .unwrap()
+                .reasoning_efforts,
+            vec![ReasoningEffort::Other("none".into())]
+        );
+        assert_eq!(
+            model(json!({"supported":true}))
+                .unwrap()
+                .reasoning_efforts,
+            vec![ReasoningEffort::Other("none".into())]
+        );
+        assert_eq!(
+            model(json!({"supported":true,"effort":["low","bad level"]}))
+                .unwrap_err()
+                .kind,
+            ErrorKind::Malformed
+        );
+        assert_eq!(
+            model(json!({"supported":"yes","effort":["low"]}))
+                .unwrap_err()
+                .kind,
+            ErrorKind::Malformed
+        );
+    }
+
+    #[test]
+    fn zero_prices_allow_a_zero_budget_for_opencode_go_subscriptions() {
+        let model = parse_model(
+            ProviderId::OpencodeGo,
+            &json!({
+                "id":"deepseek-v4.1-flash",
+                "name":"DeepSeek V4.1 Flash",
+                "type":"chat",
+                "limit":{"context":1_000_000,"output":32_768}
+            }),
+        )
+        .unwrap();
+        assert!(model.pricing_required);
+        let mut settings = ProviderSettings {
+            model: model.id.clone(),
+            max_output_tokens: model.max_output_tokens,
+            reasoning_effort: model.reasoning_efforts[0].clone(),
+            spending_limit_usd: 0.0,
+            pricing: Some(ModelPricing {
+                model: model.id.clone(),
+                ..Default::default()
+            }),
+            ..ProviderSettings::default()
+        };
+        model.validate_api_settings(&settings).unwrap();
+        let client =
+            crate::ProviderClient::new(ProviderId::OpencodeGo, crate::OpenAiClient::new().unwrap())
+                .unwrap();
+        let estimate = client
+            .estimate(
+                AuthenticationMethod::ApiKey,
+                &crate::tests::snapshot(GenerationMode::Element),
+                GenerationMode::Element,
+                &desegnos_core::candidate_schema(),
+                &settings,
+            )
+            .unwrap();
+        assert_eq!(estimate.estimate_usd, 0.0);
+
+        settings.pricing.as_mut().unwrap().output_usd_per_million = 1.0;
+        assert_eq!(
+            model.validate_api_settings(&settings).unwrap_err().kind,
+            ErrorKind::InvalidSettings
+        );
+        settings.pricing = None;
+        assert_eq!(
+            model.validate_api_settings(&settings).unwrap_err().kind,
+            ErrorKind::InvalidSettings
+        );
+    }
+
     #[tokio::test]
     async fn openrouter_uses_account_catalogue_pagination_and_prices() {
         let records: Vec<_> = (0..100).map(|i| json!({"id":format!("vendor/future-{i}:free"),"name":format!("Future {i}"),"context_length":100_000,"top_provider":{"max_completion_tokens":4096},"pricing":{"prompt":"0.000002","completion":"0.000008","request":"0.01","image":"0.02"}})).collect();
-        let (endpoint, requests, task) = server(vec![
+        let server = start_server(vec![
             (200, json!({"data":records})),
             (
                 200,
@@ -644,13 +884,12 @@ mod tests {
         let models = list_models(
             ProviderId::Openrouter,
             &client(),
-            &endpoint,
+            &server.endpoint,
             &key(),
             &CancellationToken::new(),
         )
         .await
         .unwrap();
-        task.await.unwrap();
         assert_eq!(models.len(), 101);
         let quoted = &models[0];
         assert_eq!(quoted.id, "vendor/future-0:free");
@@ -678,11 +917,16 @@ mod tests {
         settings.pricing.as_mut().unwrap().request_usd = 0.0;
         assert!(quoted.validate_api_settings(&settings).is_err());
         assert!(models[100].pricing_required && models[100].default_pricing.is_none());
-        let requests = requests.lock().unwrap();
-        assert!(requests[0].starts_with("GET /v1/models/user?limit=100 "));
-        assert!(requests[1].starts_with("GET /v1/models/user?limit=100&offset=100 "));
+        let requests = server.requests();
+        assert_eq!(requests[0].method, "GET");
+        assert_eq!(requests[0].path, "/v1/models/user?limit=100");
+        assert_eq!(
+            requests[1].path,
+            "/v1/models/user?limit=100&offset=100"
+        );
         assert!(
             requests[0]
+                .headers
                 .to_ascii_lowercase()
                 .contains("authorization: bearer ")
         );
@@ -690,17 +934,16 @@ mod tests {
 
     #[tokio::test]
     async fn local_discovery_needs_no_key_and_preserves_server_model_identifiers() {
-        let (endpoint,requests,task)=server(vec![(200,json!({"data":[{"id":"org/model:latest","context_window":100_000,"max_output_tokens":4096}]}))]).await;
+        let server = start_server(vec![(200,json!({"data":[{"id":"org/model:latest","context_window":100_000,"max_output_tokens":4096}]}))]).await;
         let models = list_models(
             ProviderId::Local,
             &client(),
-            &endpoint,
+            &server.endpoint,
             &ApiKey::local_anonymous(),
             &CancellationToken::new(),
         )
         .await
         .unwrap();
-        task.await.unwrap();
         assert_eq!(models[0].id, "org/model:latest");
         assert_eq!(
             models[0]
@@ -711,9 +954,10 @@ mod tests {
             0.0
         );
         assert!(models[0].pricing_required);
-        let requests = requests.lock().unwrap();
-        assert!(requests[0].starts_with("GET /v1/models "));
-        assert!(!requests[0].to_ascii_lowercase().contains("authorization:"));
+        let requests = server.requests();
+        assert_eq!(requests[0].method, "GET");
+        assert_eq!(requests[0].path, "/v1/models");
+        assert!(!requests[0].headers.to_ascii_lowercase().contains("authorization:"));
     }
 
     #[tokio::test]
@@ -728,28 +972,27 @@ mod tests {
             json!({"data":[{"id":"future","supported_reasoning_levels":[{"effort":"low"},{"effort":"low"}]}]}),
             json!({"wrong":[]}),
         ] {
-            let (endpoint, requests, task) = server(vec![(200, body)]).await;
+            let server = start_server(vec![(200, body)]).await;
             let error = list_models(
                 ProviderId::Openai,
                 &client(),
-                &endpoint,
+                &server.endpoint,
                 &key(),
                 &CancellationToken::new(),
             )
             .await
             .unwrap_err();
-            task.await.unwrap();
             assert_eq!(error.kind, ErrorKind::Malformed);
             assert_eq!(error.outcome, SubmissionOutcome::NotSubmitted);
             assert!(!error.to_string().contains(key().expose()));
-            assert_eq!(requests.lock().unwrap().len(), 1);
+            assert_eq!(server.requests().len(), 1);
         }
-        let (endpoint, _, task) = server(vec![(429, json!({"error":key().expose()})); 3]).await;
+        let server = start_server(vec![(429, json!({"error":key().expose()})); 3]).await;
         assert_eq!(
             list_models(
                 ProviderId::Openai,
                 &client(),
-                &endpoint,
+                &server.endpoint,
                 &key(),
                 &CancellationToken::new()
             )
@@ -758,14 +1001,13 @@ mod tests {
             .kind,
             ErrorKind::RateLimited
         );
-        task.await.unwrap();
         let cancellation = CancellationToken::new();
         cancellation.cancel();
         assert_eq!(
             list_models(
                 ProviderId::Openai,
                 &client(),
-                &endpoint,
+                &server.endpoint,
                 &key(),
                 &cancellation
             )
@@ -774,7 +1016,7 @@ mod tests {
             .kind,
             ErrorKind::Cancelled
         );
-        let (endpoint, _, task) = server(vec![(
+        let server = start_server(vec![(
             200,
             json!({"data":[],"padding":"x".repeat(1024*1024)}),
         )])
@@ -782,7 +1024,7 @@ mod tests {
         let error = list_models(
             ProviderId::Openai,
             &client(),
-            &endpoint,
+            &server.endpoint,
             &key(),
             &CancellationToken::new(),
         )
@@ -790,7 +1032,6 @@ mod tests {
         .unwrap_err();
         assert_eq!(error.kind, ErrorKind::OutputLimit);
         assert_eq!(error.outcome, SubmissionOutcome::NotSubmitted);
-        task.await.unwrap();
         let pages = vec![
             (
                 200,
@@ -801,12 +1042,12 @@ mod tests {
                 json!({"data":[{"id":"two"}],"has_more":true,"last_id":"cursor"}),
             ),
         ];
-        let (endpoint, _, task) = server(pages).await;
+        let server = start_server(pages).await;
         assert_eq!(
             list_models(
                 ProviderId::Anthropic,
                 &client(),
-                &endpoint,
+                &server.endpoint,
                 &key(),
                 &CancellationToken::new()
             )
@@ -815,7 +1056,6 @@ mod tests {
             .kind,
             ErrorKind::Malformed
         );
-        task.await.unwrap();
     }
 
     #[test]
@@ -844,8 +1084,6 @@ mod tests {
             }
             .validate()
             .unwrap();
-            // A limit beyond the API-key ceiling is advertised as the ceiling itself, so the
-            // highest setting the UI offers is still one validation accepts.
             let model = parse_model(provider, &entry(provider, 200_000)).unwrap();
             assert_eq!(model.max_output_tokens, MAX_OUTPUT_TOKENS, "{provider:?}");
             ProviderSettings {
@@ -862,7 +1100,7 @@ mod tests {
 
     #[test]
     fn new_api_models_use_explicit_prices_and_keep_budget_and_token_checks() {
-        let snapshot = crate::tests::snapshot(GenerationMode::Strict);
+        let snapshot = crate::tests::snapshot(GenerationMode::Element);
         let schema = desegnos_core::candidate_schema();
         for provider in [
             ProviderId::Openai,
@@ -901,7 +1139,7 @@ mod tests {
                 .estimate(
                     AuthenticationMethod::ApiKey,
                     &snapshot,
-                    GenerationMode::Strict,
+                    GenerationMode::Element,
                     &schema,
                     &saved,
                 )
@@ -922,7 +1160,7 @@ mod tests {
                     .estimate(
                         AuthenticationMethod::ApiKey,
                         &snapshot,
-                        GenerationMode::Strict,
+                        GenerationMode::Element,
                         &schema,
                         &settings
                     )
@@ -942,7 +1180,7 @@ mod tests {
     }
     #[tokio::test]
     async fn model_listing_retries_transient_status_without_duplicating_models() {
-        let (endpoint, requests, task) = server(vec![
+        let server = start_server(vec![
             (500, json!({"code":"internal_error"})),
             (200, json!({"data":[{"id":crate::MODEL_ID}]})),
         ])
@@ -950,15 +1188,14 @@ mod tests {
         let models = list_models(
             ProviderId::Openai,
             &client(),
-            &endpoint,
+            &server.endpoint,
             &key(),
             &CancellationToken::new(),
         )
         .await
         .unwrap();
-        task.await.unwrap();
         assert_eq!(models.len(), 1);
-        let requests = requests.lock().unwrap();
+        let requests = server.requests();
         assert_eq!(requests.len(), 2);
         assert_eq!(requests[0], requests[1]);
     }

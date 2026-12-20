@@ -19,12 +19,12 @@ use uuid::Uuid;
 
 const KEY: &str = "sk-test-loopback-only-never-an-OpenAI-credential";
 
-#[derive(Debug, Clone)]
-struct Captured {
-    method: String,
-    path: String,
-    headers: String,
-    body: Vec<u8>,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Captured {
+    pub(crate) method: String,
+    pub(crate) path: String,
+    pub(crate) headers: String,
+    pub(crate) body: Vec<u8>,
 }
 
 #[derive(Clone)]
@@ -64,6 +64,21 @@ impl Reply {
             declared_length: None,
             drop_before_headers: false,
         }
+    }
+    pub(crate) fn sse_bytes(bytes: Vec<u8>) -> Self {
+        Self {
+            status: 200,
+            content_type: Some("text/event-stream"),
+            headers: String::new(),
+            chunks: bytes.into_iter().map(|byte| vec![byte]).collect(),
+            delay: Duration::ZERO,
+            declared_length: None,
+            drop_before_headers: false,
+        }
+    }
+    pub(crate) fn delayed(mut self, delay: Duration) -> Self {
+        self.delay = delay;
+        self
     }
 }
 
@@ -147,16 +162,25 @@ impl Server {
         }
     }
 
-    fn client(&self) -> OpenAiClient {
+    pub(crate) fn client(&self) -> OpenAiClient {
         OpenAiClient::for_loopback(&self.endpoint).unwrap()
     }
-    fn request(&self) -> Captured {
+    pub(crate) fn request(&self) -> Captured {
         self.captured
             .lock()
             .unwrap()
             .first()
             .expect("server received a request")
             .clone()
+    }
+    pub(crate) fn requests(&self) -> Vec<Captured> {
+        self.captured.lock().unwrap().clone()
+    }
+}
+
+impl Captured {
+    pub(crate) fn raw(&self) -> String {
+        format!("{}{}", self.headers, String::from_utf8_lossy(&self.body))
     }
 }
 
@@ -223,12 +247,16 @@ pub(super) fn snapshot(mode: GenerationMode) -> RequirementsSnapshot {
         dependencies: BTreeMap::new(),
         dossier_context: None,
         request_history: String::new(),
+        clarification_history: String::new(),
+        search_sources: vec![],
+        licensed_images: vec![],
         capabilities: Some(desegnos_core::GenerationCapabilities {
             web_search: false,
             image_downloads: 0,
             image_generation: None,
         }),
         images: vec![],
+        clarification_images: vec![],
         layer_requests: vec![],
     }
 }
@@ -391,7 +419,7 @@ fn finalized_answer_events(snapshot: &RequirementsSnapshot, phase: Option<&str>)
 
 #[tokio::test]
 async fn finalized_single_part_answer_survives_an_empty_terminal_output_list() {
-    let frozen = snapshot(GenerationMode::Strict);
+    let frozen = snapshot(GenerationMode::Element);
     for authentication in [AuthenticationMethod::ApiKey, AuthenticationMethod::Chatgpt] {
         for phase in [None, Some("final_answer")] {
             let response = generate_events(
@@ -410,7 +438,7 @@ async fn finalized_single_part_answer_survives_an_empty_terminal_output_list() {
 
 #[tokio::test]
 async fn finalized_answers_merged_with_terminal_items_still_require_one_consistent_answer() {
-    let frozen = snapshot(GenerationMode::Strict);
+    let frozen = snapshot(GenerationMode::Element);
     let original = finalized_answer_events(&frozen, None);
     let mut cases = vec![];
     let mut two_answers = original.clone();
@@ -562,7 +590,7 @@ async fn finalized_answers_merged_with_terminal_items_still_require_one_consiste
 
 #[tokio::test]
 async fn sparse_wire_indices_correlate_with_compact_completed_messages_by_identity() {
-    let frozen = snapshot(GenerationMode::Strict);
+    let frozen = snapshot(GenerationMode::Element);
     for authentication in [AuthenticationMethod::ApiKey, AuthenticationMethod::Chatgpt] {
         let bytes: Vec<u8> = sparse_stream_events(&frozen)
             .into_iter()
@@ -577,7 +605,7 @@ async fn sparse_wire_indices_correlate_with_compact_completed_messages_by_identi
                 crate::GenerationRequest {
                     authentication,
                     snapshot: &frozen,
-                    mode: GenerationMode::Strict,
+                    mode: GenerationMode::Element,
                     schema: &schema(),
                     settings: &ProviderSettings::default(),
                     key: &ApiKey::new(KEY.into()).unwrap(),
@@ -607,7 +635,7 @@ async fn generate_events(
             crate::GenerationRequest {
                 authentication,
                 snapshot,
-                mode: GenerationMode::Strict,
+                mode: GenerationMode::Element,
                 schema: &schema(),
                 settings: &ProviderSettings::default(),
                 key: &ApiKey::new(KEY.into()).unwrap(),
@@ -622,7 +650,7 @@ async fn generate_events(
 
 #[tokio::test]
 async fn completed_items_match_by_identity_when_reordered_compacted_or_omitted() {
-    let frozen = snapshot(GenerationMode::Strict);
+    let frozen = snapshot(GenerationMode::Element);
     let original = sparse_stream_events(&frozen);
     let mut cases = vec![];
     for positions in [vec![2, 1, 0], vec![1, 2], vec![2], vec![0], vec![]] {
@@ -679,7 +707,7 @@ async fn completed_items_match_by_identity_when_reordered_compacted_or_omitted()
 
 #[tokio::test]
 async fn finalized_item_correlations_reject_missing_changed_duplicate_and_unfinished_content() {
-    let frozen = snapshot(GenerationMode::Strict);
+    let frozen = snapshot(GenerationMode::Element);
     let original = sparse_stream_events(&frozen);
     let mut cases = vec![];
     let mut empty = original.clone();
@@ -856,7 +884,7 @@ async fn finalized_item_correlations_reject_missing_changed_duplicate_and_unfini
 
 #[tokio::test]
 async fn finalized_items_never_replace_a_successful_terminal_event() {
-    let frozen = snapshot(GenerationMode::Strict);
+    let frozen = snapshot(GenerationMode::Element);
     let mut events = sparse_stream_events(&frozen);
     events.pop();
     for authentication in [AuthenticationMethod::ApiKey, AuthenticationMethod::Chatgpt] {
@@ -870,7 +898,7 @@ async fn finalized_items_never_replace_a_successful_terminal_event() {
 
 #[tokio::test]
 async fn identityless_legacy_text_requires_one_unambiguous_completed_part() {
-    let frozen = snapshot(GenerationMode::Strict);
+    let frozen = snapshot(GenerationMode::Element);
     let text = candidate(&frozen);
     let mut complete = completed(&text);
     complete["response"]["output"][1]
@@ -939,7 +967,7 @@ async fn identityless_legacy_text_requires_one_unambiguous_completed_part() {
 
 #[tokio::test]
 async fn completed_commentary_and_split_final_answer_select_only_the_verified_candidate() {
-    let frozen = snapshot(GenerationMode::Strict);
+    let frozen = snapshot(GenerationMode::Element);
     for with_deltas in [false, true] {
         let server = Server::start(Reply::sse(phased_stream(&frozen, with_deltas))).await;
         let response = generate(&server, &frozen).await.unwrap();
@@ -951,7 +979,7 @@ async fn completed_commentary_and_split_final_answer_select_only_the_verified_ca
 
 #[tokio::test]
 async fn completion_rejections_identify_the_failed_check_without_retaining_output() {
-    let frozen = snapshot(GenerationMode::Strict);
+    let frozen = snapshot(GenerationMode::Element);
     let valid = completed(&candidate(&frozen));
     let mut cases = vec![];
     for (field, value, reason) in [
@@ -1042,7 +1070,7 @@ async fn completion_rejections_identify_the_failed_check_without_retaining_outpu
                     crate::GenerationRequest {
                         authentication,
                         snapshot: &frozen,
-                        mode: GenerationMode::Strict,
+                        mode: GenerationMode::Element,
                         schema: &schema(),
                         settings: &ProviderSettings::default(),
                         key: &ApiKey::new(KEY.into()).unwrap(),
@@ -1077,7 +1105,7 @@ async fn completion_rejections_identify_the_failed_check_without_retaining_outpu
 
 #[tokio::test]
 async fn tracked_parts_validate_independently_including_intermediate_commentary() {
-    let frozen = snapshot(GenerationMode::Strict);
+    let frozen = snapshot(GenerationMode::Element);
     let frames = crate::sse::SseDecoder::default()
         .push(&phased_stream(&frozen, true))
         .unwrap();
@@ -1130,7 +1158,7 @@ async fn tracked_parts_validate_independently_including_intermediate_commentary(
 
 #[tokio::test]
 async fn commentary_and_final_parts_share_the_existing_output_bound() {
-    let frozen = snapshot(GenerationMode::Strict);
+    let frozen = snapshot(GenerationMode::Element);
     let mut value = completed(&candidate(&frozen));
     let message = value["response"]["output"][1].clone();
     let mut commentary = message.clone();
@@ -1155,7 +1183,7 @@ async fn commentary_and_final_parts_share_the_existing_output_bound() {
 
 #[tokio::test]
 async fn credentials_split_between_final_text_parts_are_still_rejected() {
-    let frozen = snapshot(GenerationMode::Strict);
+    let frozen = snapshot(GenerationMode::Element);
     let mut candidate_value: Value = serde_json::from_str(&candidate(&frozen)).unwrap();
     candidate_value["summary"] = json!(format!("Never disclose {KEY}"));
     let text = serde_json::to_string(&candidate_value).unwrap();
@@ -1174,7 +1202,7 @@ async fn credentials_split_between_final_text_parts_are_still_rejected() {
                 crate::GenerationRequest {
                     authentication,
                     snapshot: &frozen,
-                    mode: GenerationMode::Strict,
+                    mode: GenerationMode::Element,
                     schema: &schema(),
                     settings: &ProviderSettings::default(),
                     key: &ApiKey::new(KEY.into()).unwrap(),
@@ -1200,7 +1228,7 @@ async fn generate(server: &Server, snapshot: &RequirementsSnapshot) -> Result<Pr
             crate::GenerationRequest {
                 authentication: AuthenticationMethod::ApiKey,
                 snapshot,
-                mode: GenerationMode::Strict,
+                mode: GenerationMode::Element,
                 schema: &schema(),
                 settings: &ProviderSettings::default(),
                 key: &ApiKey::new(KEY.into()).unwrap(),
@@ -1213,7 +1241,7 @@ async fn generate(server: &Server, snapshot: &RequirementsSnapshot) -> Result<Pr
 
 #[tokio::test]
 async fn responses_adapter_contract_through_a_real_loopback_http_server() {
-    for mode in [GenerationMode::Fuzzy, GenerationMode::Strict] {
+    for mode in [GenerationMode::Page, GenerationMode::Element] {
         let frozen = snapshot(mode);
         let server = Server::start(Reply::sse(stream(&frozen))).await;
         let progress = Mutex::new(vec![]);
@@ -1304,7 +1332,7 @@ async fn responses_adapter_contract_through_a_real_loopback_http_server() {
 
 #[tokio::test]
 async fn refusal_and_incomplete_responses_never_become_candidates_and_keep_usage() {
-    let frozen = snapshot(GenerationMode::Strict);
+    let frozen = snapshot(GenerationMode::Element);
     let mut refusal = completed(&candidate(&frozen));
     refusal["response"]["output"] = json!([{"type":"message","role":"assistant","content":[{"type":"refusal","refusal":format!("Private {KEY} must never appear in diagnostics")}]}]);
     let incomplete = json!({"type":"response.incomplete","response":{"id":"resp_test_123","status":"incomplete",
@@ -1325,7 +1353,7 @@ async fn refusal_and_incomplete_responses_never_become_candidates_and_keep_usage
 
 #[tokio::test]
 async fn malformed_json_mismatched_stream_job_hash_and_usage_are_rejected() {
-    let frozen = snapshot(GenerationMode::Strict);
+    let frozen = snapshot(GenerationMode::Element);
     let mut wrong_usage = completed(&candidate(&frozen));
     wrong_usage["response"]["usage"]["total_tokens"] = json!(299);
     let mut excess_usage = completed(&candidate(&frozen));
@@ -1364,7 +1392,7 @@ async fn malformed_json_mismatched_stream_job_hash_and_usage_are_rejected() {
 
 #[tokio::test]
 async fn authentication_quota_rate_model_and_server_failures_have_redacted_typed_errors() {
-    let frozen = snapshot(GenerationMode::Strict);
+    let frozen = snapshot(GenerationMode::Element);
     for (status, code, kind, outcome) in [
         (
             401,
@@ -1433,7 +1461,7 @@ async fn authentication_quota_rate_model_and_server_failures_have_redacted_typed
 
 #[tokio::test]
 async fn json_error_before_a_stream_keeps_its_actual_code_and_request_id() {
-    let frozen = snapshot(GenerationMode::Strict);
+    let frozen = snapshot(GenerationMode::Element);
     let mut reply = Reply::json(
         200,
         json!({"error":{"code":"subscription_sharing_unsupported_capability","param":"text.format","message":KEY}}),
@@ -1471,7 +1499,7 @@ async fn json_error_before_a_stream_keeps_its_actual_code_and_request_id() {
 
 #[tokio::test]
 async fn streaming_media_type_is_case_insensitive() {
-    let frozen = snapshot(GenerationMode::Strict);
+    let frozen = snapshot(GenerationMode::Element);
     let mut reply = Reply::sse(stream(&frozen));
     reply.content_type = Some("Text/Event-Stream; charset=UTF-8");
     let server = Server::start(reply).await;
@@ -1484,7 +1512,7 @@ async fn streaming_media_type_is_case_insensitive() {
 
 #[tokio::test]
 async fn a_large_valid_stream_without_a_content_type_reaches_the_site_reader() {
-    let frozen = snapshot(GenerationMode::Strict);
+    let frozen = snapshot(GenerationMode::Element);
     let mut value: Value = serde_json::from_str(&candidate(&frozen)).unwrap();
     value["summary"] = json!("Controlled large stream. ".repeat(4_000));
     let text = value.to_string();
@@ -1509,7 +1537,7 @@ async fn a_large_valid_stream_without_a_content_type_reaches_the_site_reader() {
                     crate::GenerationRequest {
                         authentication,
                         snapshot: &frozen,
-                        mode: GenerationMode::Strict,
+                        mode: GenerationMode::Element,
                         schema: &schema(),
                         settings: &ProviderSettings::default(),
                         key: &ApiKey::new(KEY.into()).unwrap(),
@@ -1528,7 +1556,7 @@ async fn a_large_valid_stream_without_a_content_type_reaches_the_site_reader() {
 
 #[tokio::test]
 async fn fragmented_unlabeled_streams_accept_standard_prefixes_and_keep_validation() {
-    let frozen = snapshot(GenerationMode::Strict);
+    let frozen = snapshot(GenerationMode::Element);
     let text = candidate(&frozen);
     for mut bytes in [
         b"\xef\xbb\xbf".to_vec(),
@@ -1580,7 +1608,7 @@ async fn fragmented_unlabeled_streams_accept_standard_prefixes_and_keep_validati
 
 #[tokio::test]
 async fn non_stream_bodies_are_bounded_diagnostics_and_never_candidates() {
-    let frozen = snapshot(GenerationMode::Strict);
+    let frozen = snapshot(GenerationMode::Element);
     let cases = [
         (
             "application/json",
@@ -1679,7 +1707,7 @@ async fn non_stream_bodies_are_bounded_diagnostics_and_never_candidates() {
 
 #[tokio::test]
 async fn provider_explanations_without_codes_are_useful_bounded_and_credential_safe() {
-    let frozen = snapshot(GenerationMode::Strict);
+    let frozen = snapshot(GenerationMode::Element);
     for (status, body, explanation) in [
         (
             200,
@@ -1807,7 +1835,7 @@ fn a_rejected_reply_schema_is_reported_as_a_desegnos_bug() {
 
 #[tokio::test]
 async fn streamed_errors_and_truncated_streams_never_trigger_an_automatic_retry() {
-    let frozen = snapshot(GenerationMode::Strict);
+    let frozen = snapshot(GenerationMode::Element);
     let created = frame(json!({"type":"response.created","response":{"id":"resp_test_123"}}));
     let mut quota = created.clone();
     quota.extend(frame(
@@ -1832,7 +1860,7 @@ async fn streamed_errors_and_truncated_streams_never_trigger_an_automatic_retry(
 
 #[tokio::test]
 async fn redirects_are_refused_without_forwarding_authorization() {
-    let frozen = snapshot(GenerationMode::Strict);
+    let frozen = snapshot(GenerationMode::Element);
     let target = Server::start(Reply::sse(stream(&frozen))).await;
     let mut reply = Reply::json(307, json!({}));
     reply.headers = format!("Location: {}/responses\r\n", target.endpoint);
@@ -1844,7 +1872,7 @@ async fn redirects_are_refused_without_forwarding_authorization() {
 
 #[tokio::test]
 async fn request_digest_mode_size_context_and_spending_fail_before_connecting() {
-    let frozen = snapshot(GenerationMode::Strict);
+    let frozen = snapshot(GenerationMode::Element);
     let server = Server::start(Reply::sse(stream(&frozen))).await;
     let key = ApiKey::new(KEY.into()).unwrap();
     let run = |snapshot: RequirementsSnapshot, mode, settings: ProviderSettings, schema: Value| {
@@ -1873,7 +1901,7 @@ async fn request_digest_mode_size_context_and_spending_fail_before_connecting() 
     assert_eq!(
         run(
             wrong,
-            GenerationMode::Strict,
+            GenerationMode::Element,
             ProviderSettings::default(),
             schema()
         )
@@ -1884,7 +1912,7 @@ async fn request_digest_mode_size_context_and_spending_fail_before_connecting() 
     assert_eq!(
         run(
             frozen.clone(),
-            GenerationMode::Fuzzy,
+            GenerationMode::Page,
             ProviderSettings::default(),
             schema()
         )
@@ -1898,7 +1926,7 @@ async fn request_digest_mode_size_context_and_spending_fail_before_connecting() 
     assert_eq!(
         run(
             huge,
-            GenerationMode::Strict,
+            GenerationMode::Element,
             ProviderSettings::default(),
             schema()
         )
@@ -1914,7 +1942,7 @@ async fn request_digest_mode_size_context_and_spending_fail_before_connecting() 
         ..ProviderSettings::default()
     };
     assert_eq!(
-        run(long, GenerationMode::Strict, rich, schema()).await.kind,
+        run(long, GenerationMode::Element, rich, schema()).await.kind,
         ErrorKind::ContextLimit
     );
     let poor = ProviderSettings {
@@ -1922,7 +1950,7 @@ async fn request_digest_mode_size_context_and_spending_fail_before_connecting() 
         ..ProviderSettings::default()
     };
     assert_eq!(
-        run(frozen.clone(), GenerationMode::Strict, poor, schema())
+        run(frozen.clone(), GenerationMode::Element, poor, schema())
             .await
             .kind,
         ErrorKind::SpendingLimit
@@ -1930,7 +1958,7 @@ async fn request_digest_mode_size_context_and_spending_fail_before_connecting() 
     assert_eq!(
         run(
             frozen,
-            GenerationMode::Strict,
+            GenerationMode::Element,
             ProviderSettings::default(),
             json!({})
         )
@@ -1943,7 +1971,7 @@ async fn request_digest_mode_size_context_and_spending_fail_before_connecting() 
 
 #[tokio::test]
 async fn cancellation_before_and_during_streaming_prevents_a_candidate() {
-    let frozen = snapshot(GenerationMode::Strict);
+    let frozen = snapshot(GenerationMode::Element);
     let mut reply = Reply::sse(stream(&frozen));
     reply.delay = Duration::from_millis(10);
     let server = Server::start(reply).await;
@@ -1956,7 +1984,7 @@ async fn cancellation_before_and_during_streaming_prevents_a_candidate() {
             crate::GenerationRequest {
                 authentication: AuthenticationMethod::ApiKey,
                 snapshot: &frozen,
-                mode: GenerationMode::Strict,
+                mode: GenerationMode::Element,
                 schema: &schema(),
                 settings: &ProviderSettings::default(),
                 key: &key,
@@ -1977,7 +2005,7 @@ async fn cancellation_before_and_during_streaming_prevents_a_candidate() {
             crate::GenerationRequest {
                 authentication: AuthenticationMethod::ApiKey,
                 snapshot: &frozen,
-                mode: GenerationMode::Strict,
+                mode: GenerationMode::Element,
                 schema: &schema(),
                 settings: &ProviderSettings::default(),
                 key: &key,
@@ -2014,7 +2042,7 @@ async fn cancellation_before_and_during_streaming_prevents_a_candidate() {
             crate::GenerationRequest {
                 authentication: AuthenticationMethod::ApiKey,
                 snapshot: &frozen,
-                mode: GenerationMode::Strict,
+                mode: GenerationMode::Element,
                 schema: &schema(),
                 settings: &ProviderSettings::default(),
                 key: &key,
@@ -2035,7 +2063,7 @@ async fn cancellation_before_and_during_streaming_prevents_a_candidate() {
 
 #[tokio::test]
 async fn a_deadline_during_a_live_request_records_uncertainty_and_never_retries() {
-    let frozen = snapshot(GenerationMode::Strict);
+    let frozen = snapshot(GenerationMode::Element);
     let mut reply = Reply::sse(stream(&frozen));
     reply.delay = Duration::from_secs(1);
     let server = Server::start(reply).await;
@@ -2046,7 +2074,7 @@ async fn a_deadline_during_a_live_request_records_uncertainty_and_never_retries(
             crate::GenerationRequest {
                 authentication: AuthenticationMethod::ApiKey,
                 snapshot: &frozen,
-                mode: GenerationMode::Strict,
+                mode: GenerationMode::Element,
                 schema: &schema(),
                 settings: &ProviderSettings::default(),
                 key: &ApiKey::new(KEY.into()).unwrap(),
@@ -2063,7 +2091,7 @@ async fn a_deadline_during_a_live_request_records_uncertainty_and_never_retries(
 
 #[tokio::test]
 async fn a_silent_provider_times_out_long_before_the_overall_deadline() {
-    let frozen = snapshot(GenerationMode::Strict);
+    let frozen = snapshot(GenerationMode::Element);
     let mut reply = Reply::sse(stream(&frozen));
     reply.delay = Duration::from_secs(1);
     let server = Server::start(reply).await;
@@ -2076,7 +2104,7 @@ async fn a_silent_provider_times_out_long_before_the_overall_deadline() {
             crate::GenerationRequest {
                 authentication: AuthenticationMethod::ApiKey,
                 snapshot: &frozen,
-                mode: GenerationMode::Strict,
+                mode: GenerationMode::Element,
                 schema: &schema(),
                 settings: &ProviderSettings::default(),
                 key: &ApiKey::new(KEY.into()).unwrap(),
@@ -2091,7 +2119,6 @@ async fn a_silent_provider_times_out_long_before_the_overall_deadline() {
         .await
         .unwrap_err();
     assert_eq!(error.kind, ErrorKind::Deadline);
-    // Idle timeouts of 30 ms, then the test-scaled 20 ms and 80 ms backoffs.
     assert!(started.elapsed() >= Duration::from_millis(100));
     assert!(started.elapsed() < Duration::from_secs(5));
     assert_eq!(*attempts.lock().unwrap(), [2, 3]);
@@ -2099,7 +2126,7 @@ async fn a_silent_provider_times_out_long_before_the_overall_deadline() {
 
 #[tokio::test]
 async fn stream_body_and_candidate_size_limits_are_enforced_without_truncation() {
-    let frozen = snapshot(GenerationMode::Strict);
+    let frozen = snapshot(GenerationMode::Element);
     let mut reply = Reply::sse(vec![]);
     reply.declared_length = Some(sse::MAX_STREAM_BYTES + 1);
     let server = Server::start(reply).await;
@@ -2158,7 +2185,7 @@ async fn model_access_test_is_an_authenticated_get_with_no_generation_or_input_f
 
 #[tokio::test]
 async fn keys_in_provider_text_or_ids_cannot_enter_results_progress_or_errors() {
-    let frozen = snapshot(GenerationMode::Strict);
+    let frozen = snapshot(GenerationMode::Element);
     let mut text: Value = serde_json::from_str(&candidate(&frozen)).unwrap();
     text["summary"] = json!(KEY);
     let mut id = completed(&candidate(&frozen));
@@ -2172,7 +2199,7 @@ async fn keys_in_provider_text_or_ids_cannot_enter_results_progress_or_errors() 
                 crate::GenerationRequest {
                     authentication: AuthenticationMethod::ApiKey,
                     snapshot: &frozen,
-                    mode: GenerationMode::Strict,
+                    mode: GenerationMode::Element,
                     schema: &schema(),
                     settings: &ProviderSettings::default(),
                     key: &ApiKey::new(KEY.into()).unwrap(),
@@ -2224,11 +2251,11 @@ fn settings_catalogue_cost_and_loopback_gate_are_explicit_and_bounded() {
             ErrorKind::InvalidSettings
         );
     }
-    let frozen = snapshot(GenerationMode::Strict);
+    let frozen = snapshot(GenerationMode::Element);
     let estimate = estimate_for_auth(
         AuthenticationMethod::ApiKey,
         &frozen,
-        GenerationMode::Strict,
+        GenerationMode::Element,
         &schema(),
         &settings,
     )
@@ -2250,7 +2277,7 @@ fn settings_catalogue_cost_and_loopback_gate_are_explicit_and_bounded() {
 
 #[tokio::test]
 async fn event_stream_accepts_multiline_data_and_cr_lines_split_at_every_byte() {
-    let frozen = snapshot(GenerationMode::Strict);
+    let frozen = snapshot(GenerationMode::Element);
     let mut payload = String::from("event: response.completed\r");
     for line in serde_json::to_string_pretty(&completed(&candidate(&frozen)))
         .unwrap()
@@ -2286,7 +2313,7 @@ async fn generate_plan(
             crate::GenerationRequest {
                 authentication: AuthenticationMethod::Chatgpt,
                 snapshot,
-                mode: GenerationMode::Strict,
+                mode: GenerationMode::Element,
                 schema: &schema(),
                 settings,
                 key: &ApiKey::from_chatgpt_token(KEY.into()).unwrap(),
@@ -2320,13 +2347,10 @@ fn authentication_and_current_errors_preserve_serialization_and_secret_bounds() 
         serde_json::from_value(serde_json::to_value(&current).unwrap()).unwrap();
     assert_eq!(reopened, current);
     let settings = serde_json::to_value(ProviderSettings::default()).unwrap();
+    let mut setting_keys = settings.as_object().unwrap().keys().map(String::as_str).collect::<Vec<_>>();
+    setting_keys.sort_unstable();
     assert_eq!(
-        settings
-            .as_object()
-            .unwrap()
-            .keys()
-            .map(String::as_str)
-            .collect::<Vec<_>>(),
+        setting_keys,
         [
             "imageGeneration",
             "maxOutputTokens",
@@ -2354,7 +2378,7 @@ fn authentication_and_current_errors_preserve_serialization_and_secret_bounds() 
 
 #[tokio::test]
 async fn chatgpt_exact_file_and_global_modes_omit_api_only_fields_and_cost_caps() {
-    for mode in [GenerationMode::Fuzzy, GenerationMode::Strict] {
+    for mode in [GenerationMode::Page, GenerationMode::Element] {
         let frozen = snapshot(mode);
         let server = Server::start(Reply::sse(stream(&frozen))).await;
         let settings = ProviderSettings {
@@ -2404,12 +2428,10 @@ async fn chatgpt_exact_file_and_global_modes_omit_api_only_fields_and_cost_caps(
                 .contains(&format!("authorization: bearer {}", KEY.to_lowercase()))
         );
         let body: Value = serde_json::from_slice(&captured.body).unwrap();
+        let mut body_keys = body.as_object().unwrap().keys().map(String::as_str).collect::<Vec<_>>();
+        body_keys.sort_unstable();
         assert_eq!(
-            body.as_object()
-                .unwrap()
-                .keys()
-                .map(String::as_str)
-                .collect::<Vec<_>>(),
+            body_keys,
             [
                 "input",
                 "instructions",
@@ -2452,7 +2474,7 @@ async fn chatgpt_exact_file_and_global_modes_omit_api_only_fields_and_cost_caps(
 
 #[tokio::test]
 async fn chatgpt_preflight_preserves_scope_and_reserves_model_output_capacity() {
-    let frozen = snapshot(GenerationMode::Strict);
+    let frozen = snapshot(GenerationMode::Element);
     let server = Server::start(Reply::sse(stream(&frozen))).await;
     let settings = ProviderSettings {
         max_output_tokens: 1,
@@ -2462,7 +2484,7 @@ async fn chatgpt_preflight_preserves_scope_and_reserves_model_output_capacity() 
     let plan_body = crate::request::prepare_body(
         AuthenticationMethod::Chatgpt,
         &frozen,
-        GenerationMode::Strict,
+        GenerationMode::Element,
         &schema(),
         &settings,
     )
@@ -2476,7 +2498,7 @@ async fn chatgpt_preflight_preserves_scope_and_reserves_model_output_capacity() 
         estimate_for_auth(
             AuthenticationMethod::ApiKey,
             &capacity,
-            GenerationMode::Strict,
+            GenerationMode::Element,
             &schema(),
             &settings
         )
@@ -2498,7 +2520,7 @@ async fn chatgpt_preflight_preserves_scope_and_reserves_model_output_capacity() 
             .kind,
         ErrorKind::InvalidRequirements
     );
-    let mut wrong_mode = snapshot(GenerationMode::Fuzzy);
+    let mut wrong_mode = snapshot(GenerationMode::Page);
     assert_eq!(
         generate_plan(&server, &wrong_mode, &settings)
             .await
@@ -2533,7 +2555,7 @@ async fn chatgpt_preflight_preserves_scope_and_reserves_model_output_capacity() 
 
 #[tokio::test]
 async fn chatgpt_accepts_verified_model_output_capacity_without_using_the_api_cap() {
-    let frozen = snapshot(GenerationMode::Strict);
+    let frozen = snapshot(GenerationMode::Element);
     let settings = ProviderSettings {
         max_output_tokens: 1,
         spending_limit_usd: 0.0,
@@ -2566,7 +2588,7 @@ async fn chatgpt_accepts_verified_model_output_capacity_without_using_the_api_ca
 
 #[tokio::test]
 async fn chatgpt_context_reserves_full_verified_model_output_capacity() {
-    let frozen = snapshot(GenerationMode::Strict);
+    let frozen = snapshot(GenerationMode::Element);
     let settings = ProviderSettings {
         max_output_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
         spending_limit_usd: 10_000.0,
@@ -2575,7 +2597,7 @@ async fn chatgpt_context_reserves_full_verified_model_output_capacity() {
     let base = estimate_for_auth(
         AuthenticationMethod::Chatgpt,
         &frozen,
-        GenerationMode::Strict,
+        GenerationMode::Element,
         &schema(),
         &settings,
     )
@@ -2587,7 +2609,7 @@ async fn chatgpt_context_reserves_full_verified_model_output_capacity() {
     let api = estimate_for_auth(
         AuthenticationMethod::ApiKey,
         &capacity,
-        GenerationMode::Strict,
+        GenerationMode::Element,
         &schema(),
         &settings,
     )
@@ -2638,7 +2660,7 @@ async fn available_openai_models_remain_selectable_and_reach_the_requested_trans
         "unverified-account-model"
     );
 
-    let frozen = snapshot(GenerationMode::Strict);
+    let frozen = snapshot(GenerationMode::Element);
     for model in model_catalogue() {
         let settings = ProviderSettings {
             model: model.id.clone(),
@@ -2656,7 +2678,7 @@ async fn available_openai_models_remain_selectable_and_reach_the_requested_trans
                     crate::GenerationRequest {
                         authentication: auth,
                         snapshot: &frozen,
-                        mode: GenerationMode::Strict,
+                        mode: GenerationMode::Element,
                         schema: &schema(),
                         settings: &saved,
                         key: &ApiKey::new(KEY.into()).unwrap(),
@@ -2673,7 +2695,7 @@ async fn available_openai_models_remain_selectable_and_reach_the_requested_trans
         let estimate = estimate_for_auth(
             AuthenticationMethod::ApiKey,
             &frozen,
-            GenerationMode::Strict,
+            GenerationMode::Element,
             &schema(),
             &saved,
         )
@@ -2695,7 +2717,7 @@ async fn available_openai_models_remain_selectable_and_reach_the_requested_trans
             estimate_for_auth(
                 AuthenticationMethod::ApiKey,
                 &frozen,
-                GenerationMode::Strict,
+                GenerationMode::Element,
                 &schema(),
                 &denied
             )
@@ -2755,7 +2777,7 @@ async fn newly_discovered_chatgpt_models_need_no_local_catalogue_entry() {
         storage_repair_required: false,
     });
     view.models = models;
-    let frozen = snapshot(GenerationMode::Strict);
+    let frozen = snapshot(GenerationMode::Element);
     for model in &catalogue {
         let settings = ProviderSettings {
             model: model.id.clone(),
@@ -2771,7 +2793,7 @@ async fn newly_discovered_chatgpt_models_need_no_local_catalogue_entry() {
             estimate_for_auth(
                 AuthenticationMethod::ApiKey,
                 &frozen,
-                GenerationMode::Strict,
+                GenerationMode::Element,
                 &schema(),
                 &saved
             )
@@ -2783,7 +2805,7 @@ async fn newly_discovered_chatgpt_models_need_no_local_catalogue_entry() {
         let estimate = estimate_for_auth(
             AuthenticationMethod::Chatgpt,
             &frozen,
-            GenerationMode::Strict,
+            GenerationMode::Element,
             &schema(),
             &saved,
         )
@@ -2839,7 +2861,7 @@ async fn newly_discovered_chatgpt_models_need_no_local_catalogue_entry() {
 
 #[tokio::test]
 async fn new_openai_api_model_uses_its_selected_id_and_explicit_prices() {
-    let frozen = snapshot(GenerationMode::Strict);
+    let frozen = snapshot(GenerationMode::Element);
     let model = format!("ft:future-model:account:{}", Uuid::new_v4());
     let settings = ProviderSettings {
         model: model.clone(),
@@ -2861,7 +2883,7 @@ async fn new_openai_api_model_uses_its_selected_id_and_explicit_prices() {
             crate::GenerationRequest {
                 authentication: AuthenticationMethod::ApiKey,
                 snapshot: &frozen,
-                mode: GenerationMode::Strict,
+                mode: GenerationMode::Element,
                 schema: &schema(),
                 settings: &settings,
                 key: &ApiKey::new(KEY.into()).unwrap(),
@@ -2886,7 +2908,7 @@ async fn new_openai_api_model_uses_its_selected_id_and_explicit_prices() {
                 crate::GenerationRequest {
                     authentication: AuthenticationMethod::ApiKey,
                     snapshot: &frozen,
-                    mode: GenerationMode::Strict,
+                    mode: GenerationMode::Element,
                     schema: &schema(),
                     settings: &no_price,
                     key: &ApiKey::new(KEY.into()).unwrap(),
@@ -3046,7 +3068,7 @@ async fn chatgpt_catalogue_rejects_malformed_duplicate_unsafe_and_oversized_data
 
 #[tokio::test]
 async fn chatgpt_structured_admission_failures_keep_safe_metadata_after_bounded_retries() {
-    let frozen = snapshot(GenerationMode::Strict);
+    let frozen = snapshot(GenerationMode::Element);
     for (status, code, kind) in [
         (
             403,
@@ -3126,7 +3148,7 @@ async fn chatgpt_structured_admission_failures_keep_safe_metadata_after_bounded_
 
 #[tokio::test]
 async fn chatgpt_admission_detail_is_not_a_machine_code_and_metadata_cannot_echo_credentials() {
-    let frozen = snapshot(GenerationMode::Strict);
+    let frozen = snapshot(GenerationMode::Element);
     for (status, kind) in [
         (401, ErrorKind::Authentication),
         (403, ErrorKind::Authentication),
@@ -3175,7 +3197,7 @@ async fn chatgpt_admission_detail_is_not_a_machine_code_and_metadata_cannot_echo
 
 #[tokio::test]
 async fn chatgpt_failed_terminal_event_after_partial_output_never_becomes_a_candidate() {
-    let frozen = snapshot(GenerationMode::Strict);
+    let frozen = snapshot(GenerationMode::Element);
     for (code, kind) in [
         (
             "subscription_sharing_usage_limit_exceeded",
@@ -3224,7 +3246,7 @@ async fn chatgpt_failed_terminal_event_after_partial_output_never_becomes_a_cand
 
 #[tokio::test]
 async fn chatgpt_refusal_incomplete_interruption_and_explicit_errors_keep_terminal_semantics() {
-    let frozen = snapshot(GenerationMode::Strict);
+    let frozen = snapshot(GenerationMode::Element);
     let mut refusal = completed(&candidate(&frozen));
     refusal["response"]["output"] =
         json!([{"type":"message","role":"assistant","content":[{"type":"refusal","refusal":KEY}]}]);
@@ -3282,7 +3304,7 @@ async fn chatgpt_refusal_incomplete_interruption_and_explicit_errors_keep_termin
 
 #[tokio::test]
 async fn chatgpt_cancel_deadline_and_redirect_preserve_authentication_without_retry() {
-    let frozen = snapshot(GenerationMode::Strict);
+    let frozen = snapshot(GenerationMode::Element);
     let key = ApiKey::from_chatgpt_token(KEY.into()).unwrap();
     let mut reply = Reply::sse(stream(&frozen));
     reply.delay = Duration::from_millis(10);
@@ -3295,7 +3317,7 @@ async fn chatgpt_cancel_deadline_and_redirect_preserve_authentication_without_re
             crate::GenerationRequest {
                 authentication: AuthenticationMethod::Chatgpt,
                 snapshot: &frozen,
-                mode: GenerationMode::Strict,
+                mode: GenerationMode::Element,
                 schema: &schema(),
                 settings: &ProviderSettings::default(),
                 key: &key,
@@ -3317,7 +3339,7 @@ async fn chatgpt_cancel_deadline_and_redirect_preserve_authentication_without_re
             crate::GenerationRequest {
                 authentication: AuthenticationMethod::Chatgpt,
                 snapshot: &frozen,
-                mode: GenerationMode::Strict,
+                mode: GenerationMode::Element,
                 schema: &schema(),
                 settings: &ProviderSettings::default(),
                 key: &key,
@@ -3345,7 +3367,7 @@ async fn chatgpt_cancel_deadline_and_redirect_preserve_authentication_without_re
             crate::GenerationRequest {
                 authentication: AuthenticationMethod::Chatgpt,
                 snapshot: &frozen,
-                mode: GenerationMode::Strict,
+                mode: GenerationMode::Element,
                 schema: &schema(),
                 settings: &ProviderSettings::default(),
                 key: &key,
@@ -3375,7 +3397,7 @@ async fn chatgpt_cancel_deadline_and_redirect_preserve_authentication_without_re
 
 #[tokio::test]
 async fn chatgpt_candidates_still_require_matching_identity_bounded_usage_and_no_credential_echo() {
-    let frozen = snapshot(GenerationMode::Strict);
+    let frozen = snapshot(GenerationMode::Element);
     let mut wrong: Value = serde_json::from_str(&candidate(&frozen)).unwrap();
     wrong["jobId"] = json!(Uuid::new_v4());
     let mut token_text: Value = serde_json::from_str(&candidate(&frozen)).unwrap();
@@ -3410,7 +3432,7 @@ async fn chatgpt_candidates_still_require_matching_identity_bounded_usage_and_no
                 crate::GenerationRequest {
                     authentication: AuthenticationMethod::Chatgpt,
                     snapshot: &frozen,
-                    mode: GenerationMode::Strict,
+                    mode: GenerationMode::Element,
                     schema: &schema(),
                     settings: &ProviderSettings::default(),
                     key: &ApiKey::from_chatgpt_token(KEY.into()).unwrap(),
@@ -3459,7 +3481,7 @@ mod identity_contracts;
 
 #[tokio::test]
 async fn web_search_events_preserve_the_single_structured_answer_and_reject_tool_text() {
-    let frozen = snapshot(GenerationMode::Strict);
+    let frozen = snapshot(GenerationMode::Element);
     let mut events = finalized_answer_events(&frozen, Some("final_answer"));
     let item = json!({"id":"ws_fixture","type":"web_search_call","status":"completed","action":{"type":"search","query":"requested image"}});
     events.insert(
@@ -3484,7 +3506,7 @@ async fn web_search_events_preserve_the_single_structured_answer_and_reject_tool
 
 #[tokio::test]
 async fn citation_annotations_do_not_modify_the_structured_json_answer() {
-    let frozen = snapshot(GenerationMode::Strict);
+    let frozen = snapshot(GenerationMode::Element);
     let mut events = finalized_answer_events(&frozen, Some("final_answer"));
     let done = events
         .iter_mut()
@@ -3563,12 +3585,12 @@ fn a_picture_attachment_is_frozen_as_a_preview_and_sent_to_the_provider() {
 
 #[test]
 fn attachment_previews_are_sent_as_low_detail_images_and_estimated_per_image() {
-    let mut frozen = snapshot(GenerationMode::Strict);
+    let mut frozen = snapshot(GenerationMode::Element);
     let settings = ProviderSettings::default();
     let plain = estimate_for_auth(
         AuthenticationMethod::ApiKey,
         &frozen,
-        GenerationMode::Strict,
+        GenerationMode::Element,
         &schema(),
         &settings,
     )
@@ -3585,7 +3607,7 @@ fn attachment_previews_are_sent_as_low_detail_images_and_estimated_per_image() {
         &crate::request::prepare_body(
             AuthenticationMethod::ApiKey,
             &frozen,
-            GenerationMode::Strict,
+            GenerationMode::Element,
             &schema(),
             &settings,
         )
@@ -3599,7 +3621,7 @@ fn attachment_previews_are_sent_as_low_detail_images_and_estimated_per_image() {
     let with_image = estimate_for_auth(
         AuthenticationMethod::ApiKey,
         &frozen,
-        GenerationMode::Strict,
+        GenerationMode::Element,
         &schema(),
         &settings,
     )
@@ -3609,6 +3631,88 @@ fn attachment_previews_are_sent_as_low_detail_images_and_estimated_per_image() {
         desegnos_core::limits::AI_PREVIEW_TOKEN_RESERVE,
         "a preview costs a fixed reserve, not one token per Base64 byte"
     );
+}
+
+#[test]
+fn licensed_candidate_previews_are_paired_with_exact_ids_and_never_send_full_bytes() {
+    use desegnos_core::{
+        LICENSED_IMAGE_LICENSE, LicensedImageCandidate, Project,
+    };
+    use image::{ImageFormat, Rgb, RgbImage};
+
+    fn candidate(colour: [u8; 3]) -> LicensedImageCandidate {
+        let mut picture = RgbImage::from_pixel(80, 60, Rgb(colour));
+        for (x, y, pixel) in picture.enumerate_pixels_mut() {
+            *pixel = Rgb([
+                colour[0].wrapping_add((x % 32) as u8),
+                colour[1].wrapping_add((y % 24) as u8),
+                colour[2] ^ ((x + y) as u8),
+            ]);
+        }
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(picture)
+            .write_to(&mut png, ImageFormat::Png)
+            .unwrap();
+        let source = desegnos_core::limits::image_data_uri("image/png", png.get_ref());
+        let (id, data_uri) = Project::prepare_picture(&source, 1440).unwrap();
+        LicensedImageCandidate {
+            id,
+            title: "Fixture candidate".into(),
+            creator: "Test maker".into(),
+            license: LICENSED_IMAGE_LICENSE.into(),
+            source: "https://www.metmuseum.org/art/collection/search/1".into(),
+            data_uri,
+        }
+    }
+
+    let candidates = vec![candidate([230, 20, 10]), candidate([10, 30, 220])];
+    let previews: Vec<_> = candidates
+        .iter()
+        .map(|candidate| candidate.preview_data_uri().unwrap())
+        .collect();
+    for (candidate, preview) in candidates.iter().zip(&previews) {
+        assert_ne!(preview, &candidate.data_uri);
+        assert!(preview.starts_with("data:image/") || preview.starts_with("data:image/jpeg"));
+    }
+
+    let mut frozen = snapshot(GenerationMode::Element);
+    frozen.markdown.push_str("\n## Reference items\n\nNo reference items.\n");
+    frozen
+        .set_licensed_images(candidates.clone())
+        .unwrap();
+    let (counted, reserve) = crate::request::without_previews(&frozen);
+    assert_eq!(
+        reserve,
+        candidates.len() as u64 * desegnos_core::limits::AI_PREVIEW_TOKEN_RESERVE
+    );
+    assert!(counted.licensed_images.is_empty());
+
+    let body_bytes = crate::request::prepare_body(
+        AuthenticationMethod::ApiKey,
+        &frozen,
+        GenerationMode::Element,
+        &schema(),
+        &ProviderSettings::default(),
+    )
+    .unwrap();
+    let body: Value = serde_json::from_slice(&body_bytes).unwrap();
+    let content = body["input"][0]["content"].as_array().unwrap();
+    assert_eq!(content.len(), 2 + candidates.len() * 2);
+    let wire = String::from_utf8(body_bytes).unwrap();
+    for (index, (candidate, preview)) in candidates.iter().zip(&previews).enumerate() {
+        let label = content[2 + index * 2].as_object().unwrap();
+        assert_eq!(label["type"], "input_text");
+        assert!(label["text"].as_str().unwrap().contains(&candidate.id.to_string()));
+        let image = content[3 + index * 2].as_object().unwrap();
+        assert_eq!(image["type"], "input_image");
+        assert_eq!(image["image_url"], preview.as_str());
+        assert_eq!(image["detail"], "low");
+        let full_base64 = candidate.data_uri.split_once(',').unwrap().1;
+        assert!(
+            !wire.contains(full_base64),
+            "the request must carry only the bounded preview, never the full candidate bytes"
+        );
+    }
 }
 
 #[tokio::test]
@@ -3697,7 +3801,7 @@ async fn image_probe_uses_invalid_size_and_classifies_access_without_generating(
 #[tokio::test]
 async fn image_probe_shares_text_authorization_and_transport() {
     for auth in [AuthenticationMethod::ApiKey, AuthenticationMethod::Chatgpt] {
-        let frozen = snapshot(GenerationMode::Strict);
+        let frozen = snapshot(GenerationMode::Element);
         let settings = ProviderSettings::default();
         let key = ApiKey::from_chatgpt_token(KEY.into()).unwrap();
         let server = Server::start_sequence(vec![
@@ -3714,7 +3818,7 @@ async fn image_probe_shares_text_authorization_and_transport() {
                 crate::GenerationRequest {
                     authentication: auth,
                     snapshot: &frozen,
-                    mode: GenerationMode::Strict,
+                    mode: GenerationMode::Element,
                     schema: &schema(),
                     settings: &settings,
                     key: &key,
@@ -3866,7 +3970,7 @@ fn image_cache_expiry_and_capabilities_apply_equally_to_both_authentication_meth
 
 #[tokio::test]
 async fn runaway_replies_stop_before_the_provider_closes_the_stream() {
-    let frozen = snapshot(GenerationMode::Strict);
+    let frozen = snapshot(GenerationMode::Element);
     let delta = |text: String| json!({"type":"response.output_text.delta","delta":text});
     for authentication in [AuthenticationMethod::ApiKey, AuthenticationMethod::Chatgpt] {
         let blank = vec![
@@ -3892,7 +3996,6 @@ async fn runaway_replies_stop_before_the_provider_closes_the_stream() {
             "separate whitespace runs are not runaway"
         );
     }
-    // Varied text, so only the size limit applies and not the loop check.
     let varied = (0..100_000).map(|i| format!("{i},")).collect::<String>();
     let long = || {
         vec![delta(
@@ -3919,7 +4022,7 @@ async fn runaway_replies_stop_before_the_provider_closes_the_stream() {
 
 #[tokio::test]
 async fn a_reply_that_loops_on_the_same_operations_is_stopped() {
-    let frozen = snapshot(GenerationMode::Strict);
+    let frozen = snapshot(GenerationMode::Element);
     let delta = |text: String| json!({"type":"response.output_text.delta","delta":text});
     let operation = |field: &str| {
         format!(
@@ -4028,17 +4131,15 @@ fn deepseek_requests_use_system_role_and_effort_names() {
         let effort = ReasoningEffort::try_from(effort.to_string()).unwrap();
         assert_eq!(deepseek_reasoning_effort(&effort), expected, "{effort:?}");
     }
-    let snapshot = snapshot(GenerationMode::Strict);
+    let snapshot = snapshot(GenerationMode::Element);
     let mut packet =
-        crate::request::request_content(&snapshot, GenerationMode::Strict, &schema()).unwrap();
+        crate::request::request_content(&snapshot, GenerationMode::Element, &schema()).unwrap();
     packet.web_search = false;
     let settings = ProviderSettings {
         reasoning_effort: ReasoningEffort::Medium,
         ..ProviderId::Deepseek.defaults()
     };
     let body = crate::providers::foreign_body(ProviderId::Deepseek, &packet, &settings).unwrap();
-    // DeepSeek's chat API has no json_schema response format, so the schema is prompt text and
-    // local validation enforces it.
     assert_eq!(body["response_format"], json!({"type":"json_object"}));
     let system = body["messages"][0]["content"].as_str().unwrap();
     assert!(system.starts_with(packet.instructions));
@@ -4067,7 +4168,6 @@ fn deepseek_requests_use_system_role_and_effort_names() {
     assert_eq!(ProviderId::Deepseek.service(), "io.desegnos.deepseek");
     assert_eq!(ProviderId::Deepseek.defaults().model, "deepseek-flash");
     assert_eq!(ProviderId::Deepseek.defaults().endpoint, None);
-    // Thinking counts toward max_tokens, and the ceiling still fits the default budget.
     assert_eq!(
         ProviderId::Deepseek.defaults().max_output_tokens,
         MAX_OUTPUT_TOKENS
@@ -4086,6 +4186,7 @@ fn deepseek_requests_use_system_role_and_effort_names() {
             (ProviderId::Google, "Google"),
             (ProviderId::Openrouter, "OpenRouter"),
             (ProviderId::Deepseek, "DeepSeek"),
+            (ProviderId::OpencodeGo, "OpenCode Go"),
             (ProviderId::Custom, "Custom API"),
             (ProviderId::Local, "Local"),
         ]
@@ -4160,8 +4261,6 @@ async fn local_discovery_authentication_failure_asks_for_a_key() {
     );
 }
 
-// A generated website page with `layers` layers over three connected sizes, plus one behaviour
-// pointer per section: the shape of a real, large export page.
 fn large_export_page(layers: usize) -> (desegnos_core::Project, Vec<Uuid>) {
     use desegnos_core::{
         Appearance, BoundaryKind, Command, Element, ElementKind, PageSize, Pointer, PointerKind,
@@ -4185,6 +4284,8 @@ fn large_export_page(layers: usize) -> (desegnos_core::Project, Vec<Uuid>) {
                 Command::AddPageSize {
                     page_id: page,
                     size: PageSize {
+                        elements: Default::default(),
+                        code: None,
                         id: Uuid::new_v4(),
                         label: label.into(),
                         width,
@@ -4250,7 +4351,7 @@ fn large_export_page(layers: usize) -> (desegnos_core::Project, Vec<Uuid>) {
                 index: 0,
                 elements: top,
                 picture_data_uri: None,
-                size_id: None,
+                size_id: Some(project.pages[0].base_size_id()),
             },
         )
         .unwrap();
@@ -4305,11 +4406,12 @@ fn large_export_page(layers: usize) -> (desegnos_core::Project, Vec<Uuid>) {
 
 #[test]
 fn large_export_behaviour_request_fits_a_million_token_context_window() {
-    let (project, page_ids) = large_export_page(450);
+    // Layout-local packets repeat less responsive metadata. Use enough real
+    // layers to keep exercising the output clamp against the same window.
+    let (project, page_ids) = large_export_page(936);
     let plan = desegnos_core::plan_export(&project, &page_ids, Uuid::new_v4()).unwrap();
     assert_eq!(plan.pointers.len(), 9, "every section keeps its behaviour");
     let snapshot = desegnos_core::plan_snapshot(&project, &plan);
-    // DeepSeek Flash: a 1,000,000-token window and the 128,000-token output ceiling.
     let settings = ProviderId::Deepseek.defaults();
     let client = ProviderClient::with_settings(
         ProviderId::Deepseek,
@@ -4326,8 +4428,6 @@ fn large_export_behaviour_request_fits_a_million_token_context_window() {
             &settings,
         )
         .expect("a page of hundreds of layers fits a 1M-token model");
-    // The byte-per-token cost bound is larger than the window, so a pre-flight that counted every
-    // wire byte as a token refused this request. It fits once bytes are bounded as tokens.
     assert!(
         estimate.input_token_upper_bound + u64::from(settings.max_output_tokens) > 1_000_000,
         "the request still exercises the window bound: {}",
@@ -4353,7 +4453,7 @@ fn large_export_behaviour_request_fits_a_million_token_context_window() {
 
 #[tokio::test]
 async fn stream_accepts_absent_host_echoes_but_rejects_present_nulls() {
-    let frozen = snapshot(GenerationMode::Strict);
+    let frozen = snapshot(GenerationMode::Element);
     let mut reply: Value = serde_json::from_str(&candidate(&frozen)).unwrap();
     reply.as_object_mut().unwrap().remove("jobId");
     reply.as_object_mut().unwrap().remove("requirementsSha256");
@@ -4369,7 +4469,7 @@ async fn stream_accepts_absent_host_echoes_but_rejects_present_nulls() {
 
 #[tokio::test]
 async fn http_error_statuses_are_definite_rejections_after_only_transient_retries() {
-    let frozen = snapshot(GenerationMode::Strict);
+    let frozen = snapshot(GenerationMode::Element);
     for status in [400, 401, 402, 403, 408, 429, 500, 502, 503, 504] {
         let server = Server::start(Reply::json(
             status,
@@ -4391,7 +4491,7 @@ async fn http_error_statuses_are_definite_rejections_after_only_transient_retrie
 
 #[tokio::test]
 async fn an_interrupted_http_error_body_does_not_make_the_generation_outcome_unknown() {
-    let frozen = snapshot(GenerationMode::Strict);
+    let frozen = snapshot(GenerationMode::Element);
     let mut reply = Reply::json(500, json!({"code":"internal_error"}));
     reply.declared_length = Some(10_000);
     let server = Server::start(reply).await;
@@ -4404,7 +4504,7 @@ async fn an_interrupted_http_error_body_does_not_make_the_generation_outcome_unk
 
 #[tokio::test]
 async fn transient_http_retries_reuse_the_frozen_request_and_count_only_returned_usage() {
-    let frozen = snapshot(GenerationMode::Strict);
+    let frozen = snapshot(GenerationMode::Element);
     for (status, failures) in [(500, 1), (500, 2), (429, 1), (429, 2)] {
         let mut replies = vec![Reply::json(status, json!({"code":"internal_error"})); failures];
         replies.push(Reply::sse(stream(&frozen)));
@@ -4416,7 +4516,7 @@ async fn transient_http_retries_reuse_the_frozen_request_and_count_only_returned
                 crate::GenerationRequest {
                     authentication: AuthenticationMethod::ApiKey,
                     snapshot: &frozen,
-                    mode: GenerationMode::Strict,
+                    mode: GenerationMode::Element,
                     schema: &schema(),
                     settings: &ProviderSettings::default(),
                     key: &ApiKey::new(KEY.into()).unwrap(),
@@ -4461,7 +4561,7 @@ async fn transient_http_retries_reuse_the_frozen_request_and_count_only_returned
 
 #[tokio::test]
 async fn three_http_500s_produce_one_definite_failure_without_usage() {
-    let frozen = snapshot(GenerationMode::Strict);
+    let frozen = snapshot(GenerationMode::Element);
     let server = Server::start(Reply::json(500, json!({"code":"internal_error"}))).await;
     let error = generate(&server, &frozen).await.unwrap_err();
     assert_eq!(server.count.load(Ordering::SeqCst), 3);
@@ -4473,7 +4573,7 @@ async fn three_http_500s_produce_one_definite_failure_without_usage() {
 
 #[tokio::test]
 async fn output_then_transport_error_never_resends_even_when_the_next_request_would_succeed() {
-    let frozen = snapshot(GenerationMode::Strict);
+    let frozen = snapshot(GenerationMode::Element);
     let mut partial = Reply::sse(frame(
         json!({"type":"response.output_text.delta","delta":"partial"}),
     ));
@@ -4489,9 +4589,9 @@ async fn output_then_transport_error_never_resends_even_when_the_next_request_wo
 
 #[tokio::test]
 async fn cancelling_during_backoff_never_submits_the_next_attempt() {
-    let frozen = snapshot(GenerationMode::Strict);
+    let frozen = snapshot(GenerationMode::Element);
     let mut failed = Reply::json(500, json!({"code":"internal_error"}));
-    failed.headers.clear(); // Exercise the real backoff, not Retry-After: 0.
+    failed.headers.clear();
     let server = Server::start_sequence(vec![failed, Reply::sse(stream(&frozen))]).await;
     let cancel = CancellationToken::new();
     let started = tokio::time::Instant::now();
@@ -4501,7 +4601,7 @@ async fn cancelling_during_backoff_never_submits_the_next_attempt() {
             crate::GenerationRequest {
                 authentication: AuthenticationMethod::ApiKey,
                 snapshot: &frozen,
-                mode: GenerationMode::Strict,
+                mode: GenerationMode::Element,
                 schema: &schema(),
                 settings: &ProviderSettings::default(),
                 key: &ApiKey::new(KEY.into()).unwrap(),
@@ -4523,7 +4623,7 @@ async fn cancelling_during_backoff_never_submits_the_next_attempt() {
 
 #[tokio::test]
 async fn retry_after_wait_is_honoured_and_long_waits_are_not_shortened() {
-    let frozen = snapshot(GenerationMode::Strict);
+    let frozen = snapshot(GenerationMode::Element);
     let mut limited = Reply::json(429, json!({"code":"rate_limit_exceeded"}));
     limited.headers = "Retry-After: 1\r\n".into();
     let server = Server::start_sequence(vec![limited, Reply::sse(stream(&frozen))]).await;
@@ -4543,8 +4643,7 @@ async fn retry_after_wait_is_honoured_and_long_waits_are_not_shortened() {
 
 #[tokio::test]
 async fn reset_before_headers_or_first_body_byte_retries_but_4xx_never_do() {
-    let frozen = snapshot(GenerationMode::Strict);
-    // The initial successful response's socket closes without its promised first byte.
+    let frozen = snapshot(GenerationMode::Element);
     let mut reset = Reply::sse(vec![]);
     reset.declared_length = Some(100);
     let server = Server::start_sequence(vec![reset, Reply::sse(stream(&frozen))]).await;
@@ -4592,14 +4691,13 @@ async fn read_only_preflight_network_failures_do_not_claim_an_unknown_generation
 
 #[tokio::test]
 async fn an_unreachable_provider_fails_at_once_instead_of_retrying() {
-    // Bind and drop a listener so the port is closed: the connection is refused immediately.
     let port = std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
         .unwrap()
         .port();
     let client = OpenAiClient::for_loopback(&format!("http://127.0.0.1:{port}/v1")).unwrap();
-    let frozen = snapshot(GenerationMode::Strict);
+    let frozen = snapshot(GenerationMode::Element);
     let updates = Mutex::new(vec![]);
     let started = std::time::Instant::now();
     let error = client
@@ -4607,7 +4705,7 @@ async fn an_unreachable_provider_fails_at_once_instead_of_retrying() {
             crate::GenerationRequest {
                 authentication: AuthenticationMethod::ApiKey,
                 snapshot: &frozen,
-                mode: GenerationMode::Strict,
+                mode: GenerationMode::Element,
                 schema: &schema(),
                 settings: &ProviderSettings::default(),
                 key: &ApiKey::new(KEY.into()).unwrap(),

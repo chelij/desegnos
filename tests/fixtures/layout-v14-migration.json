@@ -1,0 +1,1223 @@
+{
+  "legacyDatabaseSha256": "a796a9c7385015683fbd008266563e9276c63f7a79e5e2b89e8c4564217461b0",
+  "project": {
+    "appearance": "light",
+    "appliedJobIds": [],
+    "brief": {
+      "audience": "",
+      "brandName": "",
+      "purpose": "",
+      "tone": ""
+    },
+    "decisions": [],
+    "exceptions": [],
+    "generationMode": "fuzzy",
+    "gridSettings": {
+      "kind": "dots",
+      "snap": true,
+      "snapElements": true,
+      "snapGrid": true,
+      "snapGuides": true,
+      "snapPage": true,
+      "spacing": 8.0,
+      "unit": "pixels"
+    },
+    "homePageId": "00000000-0000-0000-0000-000000000100",
+    "id": "70000000-0000-4000-8000-000000000001",
+    "latestGeneration": null,
+    "linked": {
+      "00000000-0000-0000-0000-000000000400": {
+        "id": "00000000-0000-0000-0000-000000000400",
+        "master": {
+          "children": [
+            {
+              "children": [],
+              "id": "00000000-0000-0000-0000-000000000011",
+              "image": null,
+              "kind": "text",
+              "layout": {
+                "kind": "free"
+              },
+              "locked": false,
+              "meta": {
+                "context": [],
+                "requests": []
+              },
+              "name": "Badge label",
+              "overrides": {},
+              "rect": {
+                "height": 20.0,
+                "width": 80.0,
+                "x": 8.0,
+                "y": 8.0
+              },
+              "rotation": 0.0,
+              "style": {
+                "fill": null,
+                "flipX": false,
+                "flipY": false,
+                "opacity": 1.0,
+                "radius": 0.0,
+                "references": {
+                  "fill": null,
+                  "stroke": null,
+                  "text": null,
+                  "textColour": null
+                },
+                "shadow": {
+                  "blur": 0.0,
+                  "color": null,
+                  "x": 0.0,
+                  "y": 0.0
+                },
+                "sizing": {
+                  "height": "fixed",
+                  "maxHeight": null,
+                  "maxWidth": null,
+                  "minHeight": null,
+                  "minWidth": null,
+                  "width": "fixed"
+                },
+                "stroke": {
+                  "color": null,
+                  "width": 0.0
+                },
+                "textStyle": {
+                  "align": "left",
+                  "color": "#1a1a1a",
+                  "fontFamily": "system-ui",
+                  "italic": false,
+                  "letterSpacing": 0.0,
+                  "lineHeight": 1.4,
+                  "size": 16.0,
+                  "weight": 400
+                }
+              },
+              "text": "Shared",
+              "url": null,
+              "visible": true
+            }
+          ],
+          "id": "00000000-0000-0000-0000-000000000010",
+          "image": null,
+          "kind": "box",
+          "layout": {
+            "kind": "free"
+          },
+          "locked": false,
+          "meta": {
+            "context": [],
+            "requests": []
+          },
+          "name": "Master",
+          "overrides": {},
+          "rect": {
+            "height": 80.0,
+            "width": 120.0,
+            "x": 0.0,
+            "y": 0.0
+          },
+          "rotation": 0.0,
+          "style": {
+            "fill": "#d9d9d9",
+            "flipX": false,
+            "flipY": false,
+            "opacity": 1.0,
+            "radius": 0.0,
+            "references": {
+              "fill": "00000000-0000-0000-0000-000000000300",
+              "stroke": null,
+              "text": null,
+              "textColour": null
+            },
+            "shadow": {
+              "blur": 0.0,
+              "color": null,
+              "x": 0.0,
+              "y": 0.0
+            },
+            "sizing": {
+              "height": "fixed",
+              "maxHeight": null,
+              "maxWidth": null,
+              "minHeight": null,
+              "minWidth": null,
+              "width": "fixed"
+            },
+            "stroke": {
+              "color": null,
+              "width": 0.0
+            },
+            "textStyle": {
+              "align": "left",
+              "color": "#1a1a1a",
+              "fontFamily": "system-ui",
+              "italic": false,
+              "letterSpacing": 0.0,
+              "lineHeight": 1.4,
+              "size": 16.0,
+              "weight": 400
+            }
+          },
+          "text": "",
+          "url": null,
+          "visible": true
+        },
+        "name": "Badge"
+      }
+    },
+    "name": "Independent layout migration",
+    "pages": [
+      {
+        "background": "#f4f5f6",
+        "code": {
+          "css": "html, body { margin: 0; padding: 0; background: #f4f5f6; }\n#fixture { position: relative; min-height: 100vh; }\n#heading, #card, #note, #badge, #badge-label, #code-only { position: absolute; margin: 0; }\n.d-00000000000000000000000000000001 { left: 8px; top: 12px; width: 172px; height: 44px; color: #445566; font: 36px Georgia; }\n[data-desegnos-id='00000000-0000-0000-0000-000000000002'] { left: 16px; top: 90px; width: 248px; height: 112px; background: #112233; }\n[data-d=\"00000000-0000-0000-0000-000000000003\"] { display: none; left: 4px; top: 4px; width: 100px; height: 20px; color: #eeeeee; }\n[data-desegnos-id=\"00000000-0000-0000-0000-000000000020\"] { left: 18px; top: 245px; width: 92px; height: 64px; background: #112233; }\n[data-d=\"00000000-0000-0000-0000-00003e44d4c0\"] { left: 8px; top: 8px; width: 80px; height: 20px; color: #eeeeee; }\n#code-only { left: 16px; top: 360px; width: 102px; height: 26px; }\n@media (min-width: 820px) {\n  .d-00000000000000000000000000000001 { left: 5px; top: 6px; width: 200px; height: 50px; }\n  [data-desegnos-id='00000000-0000-0000-0000-000000000002'] { left: 22px; top: 110px; width: 320px; height: 150px; background: #357857; }\n  [data-d=\"00000000-0000-0000-0000-000000000003\"] { display: block; }\n  [data-desegnos-id=\"00000000-0000-0000-0000-000000000020\"] { left: 50px; top: 384px; width: 110px; height: 84px; }\n}\n@media (min-width: 1440px) {\n  .d-00000000000000000000000000000001 { left: 10px; top: 20px; width: 300px; height: 60px; }\n  [data-desegnos-id='00000000-0000-0000-0000-000000000002'] { left: 18px; top: 100px; width: 350px; height: 160px; background: #112233; }\n  [data-desegnos-id=\"00000000-0000-0000-0000-000000000020\"] { left: 30px; top: 400px; width: 120px; height: 80px; }\n}\n",
+          "html": "<!doctype html>\n<html lang=\"en\">\n<head>\n  <meta charset=\"utf-8\">\n  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n  <title>Migration parity</title>\n  <style>\n    [data-d=\"70000000-0000-4000-8000-000000000004\"] { background: #d36d30; }\n  </style>\n</head>\n<body>\n  <main id=\"fixture\">\n    <h1 id=\"heading\" data-d=\"00000000-0000-0000-0000-000000000001\" class=\"d-00000000000000000000000000000001\">Heading</h1>\n    <div id=\"card\" data-desegnos-id=\"00000000-0000-0000-0000-000000000002\">\n      <span id=\"note\" data-d=\"00000000-0000-0000-0000-000000000003\">Note</span>\n    </div>\n    <div id=\"badge\" data-desegnos-id=\"00000000-0000-0000-0000-000000000020\">\n      <span id=\"badge-label\" data-d=\"00000000-0000-0000-0000-00003e44d4c0\">Shared</span>\n    </div>\n    <div id=\"code-only\" data-d=\"70000000-0000-4000-8000-000000000004\">Authored only</div>\n  </main>\n</body>\n</html>\n",
+          "js": "(() => {\n  const heading = document.querySelector('.d-00000000000000000000000000000001');\n  const card = document.querySelector('[data-desegnos-id=\"00000000-0000-0000-0000-000000000002\"]');\n  const badgeLabel = document.querySelector('[data-d=\"00000000-0000-0000-0000-00003e44d4c0\"]');\n  const authored = document.querySelector('[data-d=\"70000000-0000-4000-8000-000000000004\"]');\n  if (heading && card && badgeLabel && authored) {\n    authored.dataset.script = 'bound';\n    badgeLabel.style.color = '#f2c643';\n  }\n})();\n"
+        },
+        "elements": [
+          {
+            "children": [],
+            "id": "00000000-0000-0000-0000-000000000001",
+            "image": null,
+            "kind": "text",
+            "layout": {
+              "kind": "free"
+            },
+            "locked": false,
+            "meta": {
+              "context": [],
+              "requests": []
+            },
+            "name": "Heading",
+            "overrides": {
+              "00000000-0000-0000-0000-000000000201": {
+                "automatic": false,
+                "dismissed": false,
+                "hidden": false,
+                "rect": {
+                  "height": 50.0,
+                  "width": 200.0,
+                  "x": 5.0,
+                  "y": 6.0
+                }
+              },
+              "00000000-0000-0000-0000-000000000202": {
+                "rect": {
+                  "height": 44,
+                  "width": 172,
+                  "x": 8,
+                  "y": 12
+                },
+                "text": "Mobile heading"
+              }
+            },
+            "rect": {
+              "height": 60.0,
+              "width": 300.0,
+              "x": 10.0,
+              "y": 20.0
+            },
+            "rotation": 0.0,
+            "style": {
+              "fill": null,
+              "flipX": false,
+              "flipY": false,
+              "opacity": 1.0,
+              "radius": 0.0,
+              "references": {
+                "fill": null,
+                "stroke": null,
+                "text": "00000000-0000-0000-0000-000000000310",
+                "textColour": "00000000-0000-0000-0000-000000000301"
+              },
+              "shadow": {
+                "blur": 0.0,
+                "color": null,
+                "x": 0.0,
+                "y": 0.0
+              },
+              "sizing": {
+                "height": "fixed",
+                "maxHeight": null,
+                "maxWidth": null,
+                "minHeight": null,
+                "minWidth": null,
+                "width": "fixed"
+              },
+              "stroke": {
+                "color": null,
+                "width": 0.0
+              },
+              "textStyle": {
+                "align": "left",
+                "color": "#1a1a1a",
+                "fontFamily": "system-ui",
+                "italic": false,
+                "letterSpacing": 0.0,
+                "lineHeight": 1.4,
+                "size": 16.0,
+                "weight": 400
+              }
+            },
+            "text": "Heading",
+            "url": null,
+            "visible": true
+          },
+          {
+            "children": [
+              {
+                "children": [],
+                "id": "00000000-0000-0000-0000-000000000003",
+                "image": null,
+                "kind": "text",
+                "layout": {
+                  "kind": "free"
+                },
+                "locked": false,
+                "meta": {
+                  "context": [],
+                  "requests": []
+                },
+                "name": "Card note",
+                "overrides": {
+                  "00000000-0000-0000-0000-000000000202": {
+                    "automatic": false,
+                    "dismissed": false,
+                    "hidden": true
+                  }
+                },
+                "rect": {
+                  "height": 20.0,
+                  "width": 100.0,
+                  "x": 4.0,
+                  "y": 4.0
+                },
+                "rotation": 0.0,
+                "style": {
+                  "fill": null,
+                  "flipX": false,
+                  "flipY": false,
+                  "opacity": 1.0,
+                  "radius": 0.0,
+                  "references": {
+                    "fill": null,
+                    "stroke": null,
+                    "text": null,
+                    "textColour": null
+                  },
+                  "shadow": {
+                    "blur": 0.0,
+                    "color": null,
+                    "x": 0.0,
+                    "y": 0.0
+                  },
+                  "sizing": {
+                    "height": "fixed",
+                    "maxHeight": null,
+                    "maxWidth": null,
+                    "minHeight": null,
+                    "minWidth": null,
+                    "width": "fixed"
+                  },
+                  "stroke": {
+                    "color": null,
+                    "width": 0.0
+                  },
+                  "textStyle": {
+                    "align": "left",
+                    "color": "#1a1a1a",
+                    "fontFamily": "system-ui",
+                    "italic": false,
+                    "letterSpacing": 0.0,
+                    "lineHeight": 1.4,
+                    "size": 16.0,
+                    "weight": 400
+                  }
+                },
+                "text": "Note",
+                "url": null,
+                "visible": true
+              }
+            ],
+            "id": "00000000-0000-0000-0000-000000000002",
+            "image": null,
+            "kind": "box",
+            "layout": {
+              "kind": "free"
+            },
+            "locked": false,
+            "meta": {
+              "context": [],
+              "requests": []
+            },
+            "name": "Card",
+            "overrides": {
+              "00000000-0000-0000-0000-000000000201": {
+                "automatic": false,
+                "dismissed": false,
+                "hidden": false,
+                "layout": {
+                  "columns": 2,
+                  "gap": 8.0,
+                  "kind": "grid",
+                  "padding": 24.0
+                },
+                "rect": {
+                  "height": 150,
+                  "width": 320,
+                  "x": 22,
+                  "y": 110
+                },
+                "style": {
+                  "fill": "#357857",
+                  "flipX": false,
+                  "flipY": false,
+                  "opacity": 1.0,
+                  "radius": 12.0,
+                  "references": {
+                    "fill": null,
+                    "stroke": "00000000-0000-0000-0000-000000000301",
+                    "text": null,
+                    "textColour": null
+                  },
+                  "shadow": {
+                    "blur": 0.0,
+                    "color": null,
+                    "x": 0.0,
+                    "y": 0.0
+                  },
+                  "sizing": {
+                    "height": "fixed",
+                    "maxHeight": null,
+                    "maxWidth": null,
+                    "minHeight": null,
+                    "minWidth": null,
+                    "width": "fixed"
+                  },
+                  "stroke": {
+                    "color": null,
+                    "width": 0.0
+                  },
+                  "textStyle": {
+                    "align": "left",
+                    "color": "#1a1a1a",
+                    "fontFamily": "system-ui",
+                    "italic": false,
+                    "letterSpacing": 0.0,
+                    "lineHeight": 1.4,
+                    "size": 16.0,
+                    "weight": 400
+                  }
+                }
+              },
+              "00000000-0000-0000-0000-000000000202": {
+                "rect": {
+                  "height": 112,
+                  "width": 248,
+                  "x": 16,
+                  "y": 90
+                }
+              }
+            },
+            "rect": {
+              "height": 160,
+              "width": 350,
+              "x": 18,
+              "y": 100
+            },
+            "rotation": 0.0,
+            "style": {
+              "fill": "#d9d9d9",
+              "flipX": false,
+              "flipY": false,
+              "opacity": 1.0,
+              "radius": 0.0,
+              "references": {
+                "fill": "00000000-0000-0000-0000-000000000300",
+                "stroke": "00000000-0000-0000-0000-000000000301",
+                "text": null,
+                "textColour": null
+              },
+              "shadow": {
+                "blur": 0.0,
+                "color": null,
+                "x": 0.0,
+                "y": 0.0
+              },
+              "sizing": {
+                "height": "fixed",
+                "maxHeight": null,
+                "maxWidth": null,
+                "minHeight": null,
+                "minWidth": null,
+                "width": "fixed"
+              },
+              "stroke": {
+                "color": null,
+                "width": 0.0
+              },
+              "textStyle": {
+                "align": "left",
+                "color": "#1a1a1a",
+                "fontFamily": "system-ui",
+                "italic": false,
+                "letterSpacing": 0.0,
+                "lineHeight": 1.4,
+                "size": 16.0,
+                "weight": 400
+              }
+            },
+            "text": "",
+            "url": null,
+            "visible": true
+          },
+          {
+            "children": [],
+            "id": "00000000-0000-0000-0000-000000000020",
+            "image": null,
+            "kind": "box",
+            "layout": {
+              "kind": "free"
+            },
+            "link": "00000000-0000-0000-0000-000000000400",
+            "locked": false,
+            "meta": {
+              "context": [],
+              "requests": []
+            },
+            "name": "Badge",
+            "overrides": {
+              "00000000-0000-0000-0000-000000000201": {
+                "rect": {
+                  "height": 84,
+                  "width": 110,
+                  "x": 50,
+                  "y": 384
+                }
+              },
+              "00000000-0000-0000-0000-000000000202": {
+                "automatic": true,
+                "rect": {
+                  "height": 64,
+                  "width": 92,
+                  "x": 18,
+                  "y": 245
+                }
+              }
+            },
+            "rect": {
+              "height": 10.0,
+              "width": 10.0,
+              "x": 30.0,
+              "y": 400.0
+            },
+            "rotation": 0.0,
+            "style": {
+              "fill": "#d9d9d9",
+              "flipX": false,
+              "flipY": false,
+              "opacity": 1.0,
+              "radius": 0.0,
+              "references": {
+                "fill": null,
+                "stroke": null,
+                "text": null,
+                "textColour": null
+              },
+              "shadow": {
+                "blur": 0.0,
+                "color": null,
+                "x": 0.0,
+                "y": 0.0
+              },
+              "sizing": {
+                "height": "fixed",
+                "maxHeight": null,
+                "maxWidth": null,
+                "minHeight": null,
+                "minWidth": null,
+                "width": "fixed"
+              },
+              "stroke": {
+                "color": null,
+                "width": 0.0
+              },
+              "textStyle": {
+                "align": "left",
+                "color": "#1a1a1a",
+                "fontFamily": "system-ui",
+                "italic": false,
+                "letterSpacing": 0.0,
+                "lineHeight": 1.4,
+                "size": 16.0,
+                "weight": 400
+              }
+            },
+            "text": "",
+            "url": null,
+            "visible": true
+          }
+        ],
+        "id": "00000000-0000-0000-0000-000000000100",
+        "included": true,
+        "name": "Migration parity",
+        "output": "webpage",
+        "path": "/",
+        "sizes": [
+          {
+            "height": 900,
+            "id": "00000000-0000-0000-0000-000000000200",
+            "kind": "page",
+            "label": "Desktop",
+            "width": 1440,
+            "x": 0.0,
+            "y": 0.0
+          },
+          {
+            "height": 1180,
+            "id": "00000000-0000-0000-0000-000000000201",
+            "kind": "page",
+            "label": "Tablet",
+            "width": 820,
+            "x": 1600.0,
+            "y": 0.0
+          },
+          {
+            "height": 844,
+            "id": "00000000-0000-0000-0000-000000000202",
+            "kind": "page",
+            "label": "Mobile",
+            "width": 390,
+            "x": 2580.0,
+            "y": 0.0
+          }
+        ]
+      }
+    ],
+    "pictures": {},
+    "pointers": [
+      {
+        "comment": "Related card in the Mobile layout",
+        "from": {
+          "elementId": "00000000-0000-0000-0000-000000000001",
+          "kind": "element",
+          "pageId": "00000000-0000-0000-0000-000000000100",
+          "sizeId": "00000000-0000-0000-0000-000000000201"
+        },
+        "id": "70000000-0000-4000-8000-000000000003",
+        "kind": "reference",
+        "to": {
+          "elementId": "00000000-0000-0000-0000-000000000002",
+          "kind": "element",
+          "pageId": "00000000-0000-0000-0000-000000000100",
+          "sizeId": "00000000-0000-0000-0000-000000000202"
+        }
+      }
+    ],
+    "reference": [],
+    "requests": [
+      {
+        "id": "70000000-0000-4000-8000-000000000002",
+        "requestedAt": "2026-12-12T00:00:00Z",
+        "targets": [
+          {
+            "id": "00000000-0000-0000-0000-000000000002",
+            "kind": "element",
+            "page": "00000000-0000-0000-0000-000000000100",
+            "size": "00000000-0000-0000-0000-000000000202"
+          }
+        ],
+        "text": "Keep the Mobile card easy to scan."
+      }
+    ],
+    "revision": 7,
+    "schemaVersion": 14,
+    "showGrid": true,
+    "styles": {
+      "colours": [
+        {
+          "id": "00000000-0000-0000-0000-000000000300",
+          "name": "Brand",
+          "value": "#112233"
+        },
+        {
+          "id": "00000000-0000-0000-0000-000000000301",
+          "name": "Ink",
+          "value": "#445566"
+        }
+      ],
+      "text": [
+        {
+          "fontFamily": "Georgia",
+          "id": "00000000-0000-0000-0000-000000000310",
+          "italic": true,
+          "letterSpacing": 0.5,
+          "lineHeight": 1.1,
+          "name": "Heading",
+          "size": 40.0,
+          "weight": 700
+        }
+      ]
+    },
+    "template": "website",
+    "views": []
+  },
+  "layouts": [
+    {
+      "sizeId": "00000000-0000-0000-0000-000000000200",
+      "label": "Desktop",
+      "viewport": [
+        1440,
+        900
+      ],
+      "resolvedRoots": [
+        {
+          "id": "00000000-0000-0000-0000-000000000001",
+          "kind": "text",
+          "name": "Heading",
+          "rect": [
+            10.0,
+            20.0,
+            300.0,
+            60.0
+          ],
+          "visible": true,
+          "layout": {
+            "kind": "free"
+          },
+          "fill": null,
+          "text": "Heading",
+          "textColor": "#445566",
+          "children": []
+        },
+        {
+          "id": "00000000-0000-0000-0000-000000000002",
+          "kind": "box",
+          "name": "Card",
+          "rect": [
+            18.0,
+            100.0,
+            350.0,
+            160.0
+          ],
+          "visible": true,
+          "layout": {
+            "kind": "free"
+          },
+          "fill": "#112233",
+          "text": "",
+          "textColor": "#1a1a1a",
+          "children": [
+            {
+              "id": "00000000-0000-0000-0000-000000000003",
+              "kind": "text",
+              "name": "Card note",
+              "rect": [
+                4.0,
+                4.0,
+                100.0,
+                20.0
+              ],
+              "visible": true,
+              "layout": {
+                "kind": "free"
+              },
+              "fill": null,
+              "text": "Note",
+              "textColor": "#1a1a1a",
+              "children": []
+            }
+          ]
+        },
+        {
+          "id": "00000000-0000-0000-0000-000000000020",
+          "kind": "box",
+          "name": "Badge",
+          "rect": [
+            30.0,
+            400.0,
+            120.0,
+            80.0
+          ],
+          "visible": true,
+          "layout": {
+            "kind": "free"
+          },
+          "fill": "#112233",
+          "text": "",
+          "textColor": "#1a1a1a",
+          "children": [
+            {
+              "id": "00000000-0000-0000-0000-00003e44d4c0",
+              "kind": "text",
+              "name": "Badge label",
+              "rect": [
+                8.0,
+                8.0,
+                80.0,
+                20.0
+              ],
+              "visible": true,
+              "layout": {
+                "kind": "free"
+              },
+              "fill": null,
+              "text": "Shared",
+              "textColor": "#1a1a1a",
+              "children": []
+            }
+          ]
+        }
+      ],
+      "browser": {
+        "authoredScript": "bound",
+        "elements": {
+          "heading": {
+            "rect": [
+              10,
+              20,
+              300,
+              60
+            ],
+            "background": "rgba(0, 0, 0, 0)",
+            "color": "rgb(68, 85, 102)",
+            "display": "block",
+            "text": "Heading"
+          },
+          "card": {
+            "rect": [
+              18,
+              100,
+              350,
+              160
+            ],
+            "background": "rgb(17, 34, 51)",
+            "color": "rgb(0, 0, 0)",
+            "display": "block",
+            "text": "Note"
+          },
+          "note": {
+            "rect": [
+              22,
+              104,
+              100,
+              20
+            ],
+            "background": "rgba(0, 0, 0, 0)",
+            "color": "rgb(238, 238, 238)",
+            "display": "block",
+            "text": "Note"
+          },
+          "badge": {
+            "rect": [
+              30,
+              400,
+              120,
+              80
+            ],
+            "background": "rgb(17, 34, 51)",
+            "color": "rgb(0, 0, 0)",
+            "display": "block",
+            "text": "Shared"
+          },
+          "badge-label": {
+            "rect": [
+              38,
+              408,
+              80,
+              20
+            ],
+            "background": "rgba(0, 0, 0, 0)",
+            "color": "rgb(242, 198, 67)",
+            "display": "block",
+            "text": "Shared"
+          },
+          "code-only": {
+            "rect": [
+              16,
+              360,
+              102,
+              26
+            ],
+            "background": "rgb(211, 109, 48)",
+            "color": "rgb(0, 0, 0)",
+            "display": "block",
+            "text": "Authored only"
+          }
+        }
+      }
+    },
+    {
+      "sizeId": "00000000-0000-0000-0000-000000000201",
+      "label": "Tablet",
+      "viewport": [
+        820,
+        1180
+      ],
+      "resolvedRoots": [
+        {
+          "id": "00000000-0000-0000-0000-000000000001",
+          "kind": "text",
+          "name": "Heading",
+          "rect": [
+            5.0,
+            6.0,
+            200.0,
+            50.0
+          ],
+          "visible": true,
+          "layout": {
+            "kind": "free"
+          },
+          "fill": null,
+          "text": "Heading",
+          "textColor": "#445566",
+          "children": []
+        },
+        {
+          "id": "00000000-0000-0000-0000-000000000002",
+          "kind": "box",
+          "name": "Card",
+          "rect": [
+            22.0,
+            110.0,
+            320.0,
+            150.0
+          ],
+          "visible": true,
+          "layout": {
+            "kind": "grid",
+            "columns": 2,
+            "gap": 8.0,
+            "padding": 24.0
+          },
+          "fill": "#357857",
+          "text": "",
+          "textColor": "#1a1a1a",
+          "children": [
+            {
+              "id": "00000000-0000-0000-0000-000000000003",
+              "kind": "text",
+              "name": "Card note",
+              "rect": [
+                4.0,
+                4.0,
+                100.0,
+                20.0
+              ],
+              "visible": true,
+              "layout": {
+                "kind": "free"
+              },
+              "fill": null,
+              "text": "Note",
+              "textColor": "#1a1a1a",
+              "children": []
+            }
+          ]
+        },
+        {
+          "id": "00000000-0000-0000-0000-000000000020",
+          "kind": "box",
+          "name": "Badge",
+          "rect": [
+            50.0,
+            384.0,
+            110.0,
+            84.0
+          ],
+          "visible": true,
+          "layout": {
+            "kind": "free"
+          },
+          "fill": "#112233",
+          "text": "",
+          "textColor": "#1a1a1a",
+          "children": [
+            {
+              "id": "00000000-0000-0000-0000-00003e44d4c0",
+              "kind": "text",
+              "name": "Badge label",
+              "rect": [
+                8.0,
+                8.0,
+                80.0,
+                20.0
+              ],
+              "visible": true,
+              "layout": {
+                "kind": "free"
+              },
+              "fill": null,
+              "text": "Shared",
+              "textColor": "#1a1a1a",
+              "children": []
+            }
+          ]
+        }
+      ],
+      "browser": {
+        "authoredScript": "bound",
+        "elements": {
+          "heading": {
+            "rect": [
+              5,
+              6,
+              200,
+              50
+            ],
+            "background": "rgba(0, 0, 0, 0)",
+            "color": "rgb(68, 85, 102)",
+            "display": "block",
+            "text": "Heading"
+          },
+          "card": {
+            "rect": [
+              22,
+              110,
+              320,
+              150
+            ],
+            "background": "rgb(53, 120, 87)",
+            "color": "rgb(0, 0, 0)",
+            "display": "block",
+            "text": "Note"
+          },
+          "note": {
+            "rect": [
+              26,
+              114,
+              100,
+              20
+            ],
+            "background": "rgba(0, 0, 0, 0)",
+            "color": "rgb(238, 238, 238)",
+            "display": "block",
+            "text": "Note"
+          },
+          "badge": {
+            "rect": [
+              50,
+              384,
+              110,
+              84
+            ],
+            "background": "rgb(17, 34, 51)",
+            "color": "rgb(0, 0, 0)",
+            "display": "block",
+            "text": "Shared"
+          },
+          "badge-label": {
+            "rect": [
+              58,
+              392,
+              80,
+              20
+            ],
+            "background": "rgba(0, 0, 0, 0)",
+            "color": "rgb(242, 198, 67)",
+            "display": "block",
+            "text": "Shared"
+          },
+          "code-only": {
+            "rect": [
+              16,
+              360,
+              102,
+              26
+            ],
+            "background": "rgb(211, 109, 48)",
+            "color": "rgb(0, 0, 0)",
+            "display": "block",
+            "text": "Authored only"
+          }
+        }
+      }
+    },
+    {
+      "sizeId": "00000000-0000-0000-0000-000000000202",
+      "label": "Mobile",
+      "viewport": [
+        390,
+        844
+      ],
+      "resolvedRoots": [
+        {
+          "id": "00000000-0000-0000-0000-000000000001",
+          "kind": "text",
+          "name": "Heading",
+          "rect": [
+            8.0,
+            12.0,
+            172.0,
+            44.0
+          ],
+          "visible": true,
+          "layout": {
+            "kind": "free"
+          },
+          "fill": null,
+          "text": "Mobile heading",
+          "textColor": "#445566",
+          "children": []
+        },
+        {
+          "id": "00000000-0000-0000-0000-000000000002",
+          "kind": "box",
+          "name": "Card",
+          "rect": [
+            16.0,
+            90.0,
+            248.0,
+            112.0
+          ],
+          "visible": true,
+          "layout": {
+            "kind": "free"
+          },
+          "fill": "#112233",
+          "text": "",
+          "textColor": "#1a1a1a",
+          "children": [
+            {
+              "id": "00000000-0000-0000-0000-000000000003",
+              "kind": "text",
+              "name": "Card note",
+              "rect": [
+                4.0,
+                4.0,
+                100.0,
+                20.0
+              ],
+              "visible": false,
+              "layout": {
+                "kind": "free"
+              },
+              "fill": null,
+              "text": "Note",
+              "textColor": "#1a1a1a",
+              "children": []
+            }
+          ]
+        },
+        {
+          "id": "00000000-0000-0000-0000-000000000020",
+          "kind": "box",
+          "name": "Badge",
+          "rect": [
+            18.0,
+            245.0,
+            92.0,
+            64.0
+          ],
+          "visible": true,
+          "layout": {
+            "kind": "free"
+          },
+          "fill": "#112233",
+          "text": "",
+          "textColor": "#1a1a1a",
+          "children": [
+            {
+              "id": "00000000-0000-0000-0000-00003e44d4c0",
+              "kind": "text",
+              "name": "Badge label",
+              "rect": [
+                8.0,
+                8.0,
+                80.0,
+                20.0
+              ],
+              "visible": true,
+              "layout": {
+                "kind": "free"
+              },
+              "fill": null,
+              "text": "Shared",
+              "textColor": "#1a1a1a",
+              "children": []
+            }
+          ]
+        }
+      ],
+      "browser": {
+        "authoredScript": "bound",
+        "elements": {
+          "heading": {
+            "rect": [
+              8,
+              12,
+              172,
+              44
+            ],
+            "background": "rgba(0, 0, 0, 0)",
+            "color": "rgb(68, 85, 102)",
+            "display": "block",
+            "text": "Heading"
+          },
+          "card": {
+            "rect": [
+              16,
+              90,
+              248,
+              112
+            ],
+            "background": "rgb(17, 34, 51)",
+            "color": "rgb(0, 0, 0)",
+            "display": "block",
+            "text": "Note"
+          },
+          "note": {
+            "rect": [
+              0,
+              0,
+              0,
+              0
+            ],
+            "background": "rgba(0, 0, 0, 0)",
+            "color": "rgb(238, 238, 238)",
+            "display": "none",
+            "text": "Note"
+          },
+          "badge": {
+            "rect": [
+              18,
+              245,
+              92,
+              64
+            ],
+            "background": "rgb(17, 34, 51)",
+            "color": "rgb(0, 0, 0)",
+            "display": "block",
+            "text": "Shared"
+          },
+          "badge-label": {
+            "rect": [
+              26,
+              253,
+              80,
+              20
+            ],
+            "background": "rgba(0, 0, 0, 0)",
+            "color": "rgb(242, 198, 67)",
+            "display": "block",
+            "text": "Shared"
+          },
+          "code-only": {
+            "rect": [
+              16,
+              360,
+              102,
+              26
+            ],
+            "background": "rgb(211, 109, 48)",
+            "color": "rgb(0, 0, 0)",
+            "display": "block",
+            "text": "Authored only"
+          }
+        }
+      }
+    }
+  ]
+}

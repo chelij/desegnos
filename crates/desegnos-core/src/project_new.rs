@@ -22,13 +22,10 @@ impl Project {
         Ok(project)
     }
 
-    /// A new untitled canvas: no boundaries yet, so the first one becomes the entry boundary.
     pub fn blank(name: String, appearance: Appearance) -> Result<Self> {
         Self::untitled(name, appearance, CanvasTemplate::Blank)
     }
 
-    /// A new untitled canvas with the starter boundaries of a template. The boundaries are
-    /// the project's initial state, not an undoable change.
     pub fn untitled(
         name: String,
         appearance: Appearance,
@@ -48,9 +45,10 @@ impl Project {
             appearance,
             show_grid: true,
             grid_settings: GridSettings::default(),
-            generation_mode: GenerationMode::Fuzzy,
+            ruler_guides: vec![],
+            generation_mode: GenerationMode::Page,
             home_page_id,
-            pages,
+            pages: pages.into(),
             brief: Brief::default(),
             imported_identity: None,
             pictures: BTreeMap::new(),

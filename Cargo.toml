@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/desegnos-core", "crates/desegnos-storage", "crates/desegnos-ai", "src-tauri"]
+members = ["crates/desegnos-core", "crates/desegnos-storage", "crates/desegnos-ai", "crates/desegnos-desktop", "crates/desegnos-ui"]
 default-members = ["crates/desegnos-core", "crates/desegnos-storage", "crates/desegnos-ai"]
 resolver = "3"
 
@@ -7,53 +7,28 @@ resolver = "3"
 version = "0.2.2"
 edition = "2024"
 rust-version = "1.99"
-license = "GPL-3.0-only"
+license-file = "LICENSE"
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["raw_value", "float_roundtrip"] }
 sha2 = "0.10"
 uuid = { version = "1", features = ["v4", "serde"] }
-ts-rs = { version = "=12.0.1", default-features = false, features = ["serde-compat", "no-serde-warnings", "uuid-impl", "serde-json-impl"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
 
-# Picture decoding, scaling and previews are far too slow unoptimised; keep them fast in
-# debug builds and native tests too.
+# `npm run desktop` and the native checks run a debug build, and an editor frame is only
+# as fast as its unoptimised dependencies: layout, tessellation, text shaping, SVG
+# rasterisation and image decoding all live in third-party crates. Optimise every
+# dependency; keep this workspace at level 1 for fast incremental rebuilds.
 # Backtraces keep file and line numbers; dropping full variable info makes dev and test
 # binaries several times smaller and faster to link.
 [profile.dev]
+opt-level = 1
 debug = "line-tables-only"
 
-[profile.dev.package.image]
-opt-level = 3
-
-[profile.dev.package.zune-jpeg]
-opt-level = 3
-
-[profile.dev.package.zune-core]
-opt-level = 3
-
-[profile.dev.package.png]
-opt-level = 3
-
-[profile.dev.package.fdeflate]
-opt-level = 3
-
-[profile.dev.package.image-webp]
-opt-level = 3
-
-[profile.dev.package.miniz_oxide]
-opt-level = 3
-
-[profile.dev.package.crc32fast]
-opt-level = 3
-
-[profile.dev.package.adler2]
-opt-level = 3
-
-[profile.dev.package.simd-adler32]
+[profile.dev.package."*"]
 opt-level = 3
 
 [profile.release]
@@ -69,3 +44,8 @@ overflow-checks = false
 strip = false
 debug = "line-tables-only"
 
+
+[patch.crates-io]
+gpui = { path = ".tools/gpui-prototype/gpui" }
+gpui-component = { path = ".tools/gpui-prototype/gpui-component" }
+xattr = { path = "crates/desegnos-ui/vendor/xattr" }

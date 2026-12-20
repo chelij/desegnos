@@ -1,7 +1,7 @@
 name: Release
 
-# Pushing a vX.Y.Z tag builds installers for macOS, Windows and Linux, signs the update
-# files, and publishes a GitHub release whose latest.json the in-app updater reads.
+# Pushing a vX.Y.Z tag builds native installers for macOS, Windows and Linux, signs the update
+# files with minisign, and publishes a GitHub release whose latest.json the in-app updater reads.
 # The release stays a draft until every platform has uploaded, so the updater never
 # sees a partial release. macOS and Windows builds are not code-signed yet.
 on:
@@ -43,16 +43,31 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Linux build dependencies
+      - name: Linux build and packaging dependencies
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libdbus-1-dev pkg-config
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libdbus-1-dev pkg-config libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcb-randr0-dev libxcb-render0-dev libxcb-xinput-dev libvulkan-dev rpm minisign file libfuse2
+          curl -fsSL -o /tmp/appimagetool https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x /tmp/appimagetool
+          sudo mv /tmp/appimagetool /usr/local/bin/appimagetool
+
+      - name: macOS signing tool
+        if: runner.os == 'macOS'
+        run: brew install minisign
+
+      - name: Windows packaging and signing tools
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          choco install minisign -y
+          foreach ($dir in @('C:\Program Files (x86)\NSIS', "$env:WIX\bin", 'C:\Program Files (x86)\WiX Toolset v3.11\bin')) {
+            if ($dir -and (Test-Path $dir)) { Add-Content -Path $env:GITHUB_PATH -Value $dir }
+          }
 
       - uses: actions/setup-node@v4
         with:
           node-version: lts/*
-          cache: npm
 
       # rust-toolchain.toml pins the compiler; this installs it plus the build target.
       - name: Rust toolchain
@@ -65,19 +80,33 @@ jobs:
         with:
           key: ${{ matrix.target }}
 
-      - run: npm ci
-
-      - uses: tauri-apps/tauri-action@v0
+      - name: Provision pinned CEF SDK
         env:
-          GITHUB_TOKEN: ${{ github.token }}
+          CARGO_BUILD_TARGET: ${{ matrix.target }}
+        run: npm run prepare:cef -- --fetch
+
+      - name: Build, package, and sign native release artifacts
+        id: package
+        shell: bash
+        env:
+          CARGO_BUILD_TARGET: ${{ matrix.target }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        with:
-          releaseId: ${{ needs.draft.outputs.id }}
-          tauriScript: npx tauri
-          args: --target ${{ matrix.target }}
-          # The publish job writes latest.json once; parallel jobs editing it raced.
-          includeUpdaterJson: false
+        run: |
+          node scripts/package-release.mjs --target "${{ matrix.target }}" --all-formats --sign --artifacts-out artifacts.txt
+          test -s artifacts.txt
+          while IFS= read -r artifact; do
+            test -f "$artifact" || { echo "::error::Missing listed artifact: $artifact"; exit 1; }
+          done < artifacts.txt
+
+      - name: Upload release artifacts
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          mapfile -t files < artifacts.txt
+          gh release upload "$TAG" "${files[@]}" --repo "$GITHUB_REPOSITORY" --clobber
 
   publish:
     needs: [draft, build]

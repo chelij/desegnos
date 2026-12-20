@@ -83,8 +83,6 @@ impl Path {
                 .close();
             return path;
         }
-        // Each corner is one quadratic curve through the sharp corner, matching the canvas's
-        // CSS corner radius closely enough for exported output.
         path.move_to(Point { x: x + radius, y })
             .line_to(Point {
                 x: x + width - radius,
@@ -210,8 +208,7 @@ impl Rgba {
         a: 1.0,
     };
 
-    /// `#rgb`, `#rrggbb`, `#rrggbbaa` or `transparent`; the editor validates the same forms.
-    pub(crate) fn parse(value: &str) -> Option<Self> {
+    pub fn parse(value: &str) -> Option<Self> {
         if value.eq_ignore_ascii_case("transparent") {
             return Some(Self {
                 a: 0.0,

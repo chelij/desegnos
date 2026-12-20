@@ -33,11 +33,9 @@ fn default_style() -> ElementStyle {
     .style
 }
 
-/// A new element the AI wants in a layer. The core assigns its id.
-#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ElementDraft {
-    /// Flat kind and its kind-specific fields, matching the editor's element type.
     #[serde(flatten)]
     pub kind: ElementKind,
     pub rect: crate::model::Rect,
@@ -53,10 +51,8 @@ pub struct ElementDraft {
     pub style: ElementStyle,
     #[serde(default)]
     pub text: String,
-    /// An existing picture in the project, used when duplicating a layer.
     #[serde(default)]
     pub image: Option<Uuid>,
-    /// A key from the reply's `images` list. The picture is made when the provider supports it.
     #[serde(default)]
     pub image_request: Option<String>,
     #[serde(default)]
@@ -71,8 +67,7 @@ fn default_true() -> bool {
     true
 }
 
-/// A patch to one existing element in a requested layer's subtree.
-#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ElementUpdate {
     pub element_id: Uuid,
@@ -102,7 +97,6 @@ pub struct ElementUpdate {
     pub language: Option<String>,
     #[serde(default)]
     pub source: Option<String>,
-    /// Change only this linked size, leaving the other sizes as they are.
     #[serde(default)]
     pub size_id: Option<Uuid>,
 }
@@ -126,15 +120,15 @@ impl ElementUpdate {
             options: self.options,
             language: self.language,
             source: self.source,
+            path: None,
             picture_data_uri: None,
+            image_source: None,
             size_id: self.size_id,
-            all_sizes: false,
-            dismissed: None,
         }
     }
 }
 
-#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(
     tag = "kind",
     rename_all = "camelCase",
@@ -142,54 +136,44 @@ impl ElementUpdate {
     deny_unknown_fields
 )]
 pub enum ElementOperation {
-    /// Edit a scoped boundary; null leaves a property unchanged.
     SetPage {
         page_id: Uuid,
         name: Option<String>,
         path: Option<String>,
         background: Option<String>,
     },
-    /// Replace the requested layer's children with a new element tree.
     ReplaceChildren { children: Vec<ElementDraft> },
-    /// Plain-language behaviour compiled to JavaScript at export; null targets the request boundary.
     SetBehaviour {
         element_id: Option<Uuid>,
         behaviour: String,
     },
-    /// Change existing elements in the layer's subtree.
     Update { patches: Vec<ElementUpdate> },
-    /// Add one new element under an existing box in the layer's subtree.
     Insert {
         parent_id: Uuid,
         #[serde(default)]
         index: Option<usize>,
         element: Box<ElementDraft>,
     },
-    /// Remove one element from the layer's subtree.
     Remove { element_id: Uuid },
-    /// Add a new layer at the root of a target boundary, inside the request's area when it has
-    /// one. This is how an area over empty space inside a boundary fills it.
     InsertInBoundary {
         page_id: Uuid,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         size_id: Option<Uuid>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        behind: Option<bool>,
         element: Box<ElementDraft>,
     },
-    /// Add a reference item outside every boundary, inside the request's area when it has one.
     AddReference { item: ReferenceDraft },
 }
 
-/// A reference item the AI may add outside every boundary.
-#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ReferenceDraft {
     pub rect: crate::model::Rect,
     pub kind: crate::model::ReferenceKind,
 }
 
-/// A picture the AI asks for. Generated when the provider supports it; otherwise a Box
-/// placeholder carries the prompt as its text.
-#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct GeneratedImage {
     pub key: String,
@@ -204,21 +188,18 @@ fn default_image_size() -> u32 {
     1024
 }
 
-#[derive(ts_rs::TS, Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum RequestStatus {
     Implemented,
     Conflict,
 }
 
-#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RequestOutcome {
-    /// The request this outcome answers. Absent on older replies, which name only a layer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_id: Option<Uuid>,
-    /// The layer this outcome anchors on. Absent for a request that only targets boundaries,
-    /// reference items, pointers or an empty area.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub element_id: Option<Uuid>,
     pub status: RequestStatus,
@@ -227,9 +208,7 @@ pub struct RequestOutcome {
     pub operations: Vec<ElementOperation>,
 }
 
-/// The simple action the AI found in a pointer comment. `exportOnly` is stored as no Play
-/// action; everything else runs visually in Play.
-#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(
     tag = "kind",
     rename_all = "camelCase",
@@ -266,7 +245,7 @@ impl ClassifiedAction {
     }
 }
 
-#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PointerClassification {
     pub pointer_id: Uuid,
@@ -274,7 +253,6 @@ pub struct PointerClassification {
     pub action: ClassifiedAction,
 }
 
-/// Text checks shared by an AI reply and the generation notes stored from it.
 pub(crate) fn validate_summary_and_notes(
     summary: &str,
     proposals: &[DecisionProposal],
@@ -308,7 +286,7 @@ pub(crate) fn validate_summary_and_notes(
     Ok(())
 }
 
-#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DecisionProposal {
     pub topic: String,
@@ -317,7 +295,7 @@ pub struct DecisionProposal {
     pub rationale: String,
 }
 
-#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DesignCriticism {
     #[serde(default, deserialize_with = "crate::validation::required_nullable")]
@@ -326,7 +304,7 @@ pub struct DesignCriticism {
     pub suggestion: String,
 }
 
-#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct GenerationCandidate {
     pub job_id: Uuid,
@@ -355,8 +333,6 @@ impl GenerationCandidate {
         Self::ingest(source, None, &mut Vec::new())
     }
 
-    /// Repair page-targeted layer patches before typed style parsing, which otherwise requires
-    /// a complete layer style even when the model supplied only a page background fill.
     pub fn from_json_for_project(
         source: &str,
         snapshot: &RequirementsSnapshot,
@@ -406,10 +382,6 @@ impl GenerationCandidate {
         Ok(candidate)
     }
 
-    /// Drop what a reply echoed from a boundary target. A boundary is named by its page, but a
-    /// page is not a layer: a model that answers a boundary-only request with that page id still
-    /// answered the request, so an anchor on the page becomes absent and an insert whose parent
-    /// is the page becomes a boundary insert before validation and apply read them.
     pub fn normalize_boundary_anchors(&mut self, project: &Project) {
         for outcome in &mut self.requests {
             let boundary_pages: BTreeSet<Uuid> = outcome
@@ -437,8 +409,6 @@ impl GenerationCandidate {
             {
                 outcome.element_id = None;
             }
-            // `insert` names a parent layer, and a page is not one, so an insert into the
-            // request's own boundary is what the model meant.
             outcome.operations = std::mem::take(&mut outcome.operations)
                 .into_iter()
                 .map(|operation| match operation {
@@ -448,6 +418,7 @@ impl GenerationCandidate {
                         ElementOperation::InsertInBoundary {
                             page_id: parent_id,
                             size_id: None,
+                            behind: None,
                             element,
                         }
                     }
@@ -587,8 +558,6 @@ impl GenerationCandidate {
         Ok(())
     }
 
-    /// Validate page edits first, then keep other valid operations in order, rolling back each
-    /// failed operation atomically. Links resolve against the accepted page routes.
     pub fn retain_valid_operations(
         &mut self,
         snapshot: &RequirementsSnapshot,
@@ -596,6 +565,30 @@ impl GenerationCandidate {
         events: &mut Vec<ValidationEvent>,
     ) -> GenerationResult<()> {
         self.validate_reply_bounds()?;
+        self.validate_identity(snapshot)?;
+        let target_elements: BTreeSet<_> = snapshot
+            .target_ids()?
+            .into_iter()
+            .map(|(_, element_id)| element_id)
+            .collect();
+        self.criticism.retain(|note| {
+            let Some(id) = note.element_id else {
+                return true;
+            };
+            if target_elements.contains(&id) {
+                return true;
+            }
+            events.push(scope_suggestion(
+                Some(id),
+                format!(
+                    "{}: {}\n{}",
+                    scope_target_label(project, Some(id)),
+                    note.message,
+                    note.suggestion,
+                ),
+            ));
+            false
+        });
         let initial_events = events.len();
         self.normalize(project, events)?;
         let source: Vec<_> = self
@@ -608,6 +601,7 @@ impl GenerationCandidate {
         for outcome in &mut envelope.requests {
             outcome.operations.clear();
         }
+        envelope.images.clear();
         envelope.validate(snapshot, project)?;
         let image_keys = self
             .images
@@ -615,7 +609,7 @@ impl GenerationCandidate {
             .map(|image| image.key.to_lowercase())
             .collect();
         let mut copy = project.clone();
-        copy.store_request_pictures(&snapshot.request_ids()?)?;
+        copy.store_snapshot_pictures(snapshot)?;
         let mut retained_count = 0;
         let fulfilled: BTreeSet<_> = self
             .requests
@@ -640,6 +634,27 @@ impl GenerationCandidate {
                         matches!(operation, ElementOperation::SetPage { .. }) == page_phase
                     })
                 {
+                    let scoped_update;
+                    let operation = if let ElementOperation::Update { patches } = operation
+                        && patches.iter().any(|patch| !scope.allowed.contains(&patch.element_id))
+                    {
+                        let mut kept = Vec::new();
+                        for patch in patches {
+                            let id = patch.element_id;
+                            if scope.allowed.contains(&id) {
+                                kept.push(patch.clone());
+                            } else {
+                                events.push(operation_suggestion(project, operation, Some(id)));
+                            }
+                        }
+                        if kept.is_empty() {
+                            continue;
+                        }
+                        scoped_update = ElementOperation::Update { patches: kept };
+                        &scoped_update
+                    } else {
+                        operation
+                    };
                     let mut trial = copy.clone();
                     let mut trial_sources = sources.clone();
                     let result = validate_operations(std::slice::from_ref(operation), &image_keys)
@@ -658,8 +673,6 @@ impl GenerationCandidate {
                             )
                         })
                         .and_then(|_| {
-                            // Applying the candidate consumes these requests. Their old targets must
-                            // not make an otherwise valid remove look like a broken project.
                             let requests = std::mem::take(&mut trial.requests);
                             trial.requests = requests
                                 .iter()
@@ -683,6 +696,9 @@ impl GenerationCandidate {
                             accepted[index].push(operation.clone());
                             retained_count += 1;
                         }
+                        Err(error) if error.kind == ValidationEventKind::OutsideRequestSuggestion => {
+                            events.push(operation_suggestion(project, operation, error.element_id));
+                        }
                         Err(error) => events.push(ValidationEvent {
                             kind: ValidationEventKind::Operation,
                             disposition: "dropped".into(),
@@ -698,9 +714,17 @@ impl GenerationCandidate {
                 }
             }
         }
-        for (outcome, operations) in self.requests.iter_mut().zip(accepted) {
+        for (index, (outcome, operations)) in self.requests.iter_mut().zip(accepted).enumerate() {
+            if outcome.status == RequestStatus::Implemented
+                && !source[index].is_empty() && operations.is_empty()
+            {
+                outcome.status = RequestStatus::Conflict;
+                outcome.explanation = "None of the proposed changes could be applied to this request.".into();
+            }
             outcome.operations = operations;
         }
+        let used_images = image_keys_in_operations(&self.requests);
+        self.images.retain(|image| used_images.contains(&image.key.to_lowercase()));
         ensure(
             events.len() == initial_events
                 || retained_count > 0
@@ -708,8 +732,9 @@ impl GenerationCandidate {
                 || !self.decision_proposals.is_empty(),
             format!(
                 "No valid operations remain. {}",
-                events
+                events[initial_events..]
                     .iter()
+                    .filter(|event| event.kind != ValidationEventKind::OutsideRequestSuggestion)
                     .map(|event| event.message.as_str())
                     .collect::<Vec<_>>()
                     .join(" ")
@@ -734,8 +759,6 @@ impl GenerationCandidate {
         Ok(())
     }
 
-    /// Check the reply against the frozen request: identity, coverage, operation scope,
-    /// pointer coverage and bounded text.
     pub fn validate(
         &self,
         snapshot: &RequirementsSnapshot,
@@ -756,7 +779,6 @@ impl GenerationCandidate {
             .collect();
         let mut classified = BTreeSet::new();
         for classification in &self.pointer_classifications {
-            // Restating a pointer already classified for its comment changes nothing; apply skips it.
             if !classifying.contains(&classification.pointer_id)
                 && project.pointers.iter().any(|pointer| {
                     pointer.id == classification.pointer_id
@@ -843,7 +865,6 @@ impl GenerationCandidate {
                 )?;
             }
         }
-        // An element target is answered either directly or by the request that names it.
         for element_id in &target_elements {
             let covered = answered_elements.contains(element_id)
                 || project.requests.iter().any(|request| {
@@ -890,10 +911,8 @@ impl GenerationCandidate {
                 element_id: None,
                 message: error.0,
             })?;
-        // Run the operations on a copy so in-scope edits, ids, images and positions are checked
-        // by the same code that later applies them.
         let mut copy = project.clone();
-        copy.store_request_pictures(&request_ids)?;
+        copy.store_snapshot_pictures(snapshot)?;
         let generated = BTreeMap::new();
         apply_page_operations(&mut copy, project, self)?;
         for outcome in &self.requests {
@@ -1103,6 +1122,83 @@ fn validate_classified_action(project: &Project, action: &ClassifiedAction) -> R
     }
 }
 
+pub(crate) fn out_of_scope(
+    target: Option<Uuid>,
+    message: &str,
+) -> GenerationValidationError {
+    GenerationValidationError {
+        kind: ValidationEventKind::OutsideRequestSuggestion,
+        element_id: target,
+        message: message.into(),
+    }
+}
+
+fn scope_suggestion(target: Option<Uuid>, message: String) -> ValidationEvent {
+    ValidationEvent {
+        kind: ValidationEventKind::OutsideRequestSuggestion,
+        disposition: "offered".into(),
+        element_id: target,
+        message,
+    }
+}
+
+fn scope_target_label(project: &Project, target: Option<Uuid>) -> String {
+    target.and_then(|id| {
+        project.element(id).map(|(_, element)| element.label())
+            .or_else(|| project.page(id).ok().map(|page| page.name.clone()))
+    }).unwrap_or_else(|| "an unrequested or unknown target".into())
+}
+
+fn operation_suggestion(
+    project: &Project,
+    operation: &ElementOperation,
+    target: Option<Uuid>,
+) -> ValidationEvent {
+    let label = scope_target_label(project, target);
+    let message = match operation {
+        ElementOperation::SetPage { .. } => format!("Change the boundary “{label}”."),
+        ElementOperation::ReplaceChildren { .. } => format!("Replace the contents of “{label}”."),
+        ElementOperation::SetBehaviour { .. } => format!("Change the behaviour of “{label}”."),
+        ElementOperation::Update { .. } => format!("Update the layer “{label}”."),
+        ElementOperation::Insert { .. } => format!("Add a layer inside “{label}”."),
+        ElementOperation::Remove { .. } => format!("Remove the layer “{label}”."),
+        ElementOperation::InsertInBoundary { .. } => format!("Add a layer to the boundary “{label}”."),
+        ElementOperation::AddReference { .. } => "Add a reference outside the requested area.".into(),
+    };
+    ValidationEvent {
+        disposition: "dropped".into(),
+        ..scope_suggestion(target, format!("Not applied: {message}"))
+    }
+}
+
+fn image_keys_in_operations(outcomes: &[RequestOutcome]) -> BTreeSet<String> {
+    fn visit(element: &ElementDraft, keys: &mut BTreeSet<String>) {
+        if let Some(key) = &element.image_request {
+            keys.insert(key.to_lowercase());
+        }
+        for child in &element.children {
+            visit(child, keys);
+        }
+    }
+    let mut keys = BTreeSet::new();
+    for outcome in outcomes.iter().filter(|outcome| outcome.status == RequestStatus::Implemented) {
+        for operation in &outcome.operations {
+            match operation {
+                ElementOperation::ReplaceChildren { children } => {
+                    for child in children {
+                        visit(child, &mut keys);
+                    }
+                }
+                ElementOperation::Insert { element, .. } | ElementOperation::InsertInBoundary { element, .. } => {
+                    visit(element, &mut keys);
+                }
+                _ => {}
+            }
+        }
+    }
+    keys
+}
+
 pub(crate) fn reject(element_id: Option<Uuid>, message: String) -> GenerationValidationError {
     GenerationValidationError {
         kind: ValidationEventKind::Element,
@@ -1111,11 +1207,12 @@ pub(crate) fn reject(element_id: Option<Uuid>, message: String) -> GenerationVal
     }
 }
 
-#[derive(ts_rs::TS, Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum ValidationEventKind {
     Operation,
     BoundaryCoverage,
+    OutsideRequestSuggestion,
     PagePatch,
     UnreadableReply,
     TelemetryStorage,
@@ -1130,6 +1227,7 @@ impl ValidationEventKind {
         match self {
             Self::Operation => "operation",
             Self::BoundaryCoverage => "boundaryCoverage",
+            Self::OutsideRequestSuggestion => "outsideRequestSuggestion",
             Self::PagePatch => "pagePatch",
             Self::UnreadableReply => "unreadableReply",
             Self::TelemetryStorage => "telemetryStorage",
@@ -1147,10 +1245,7 @@ impl std::fmt::Display for ValidationEventKind {
     }
 }
 
-/// One observation about a reply: normalised, repaired or conflicted. Labels are fixed
-/// vocabulary, never user text or selectors.
-#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[ts(rename = "GenerationValidationEvent")]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ValidationEvent {
     pub kind: ValidationEventKind,

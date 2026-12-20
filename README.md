@@ -1,56 +1,73 @@
 # Desegnos
 
-A visual canvas with AI. Place elements exactly where you want them on an infinite canvas, by hand or by describing them in a request. Everything stays visual while you work; export compiles website and app-screen HTML/CSS from the design, AI can supply missing pointer behaviour, and slides and images render directly.
+A native, local-first visual creative suite with spatial AI. Place elements where you want them on an infinite canvas, describe changes in place, edit visually in Properties or directly in the split Code drawer, and export ordinary files you own with zero vendor lock-in.
 
-Desegnos is a Tauri desktop app: React 19 and TypeScript for the editor, Rust for the project model, storage, AI providers and export.
+Built in Rust with **GPUI** for the native editor, an embedded **CEF** engine for live canvas rendering and export, a headless native host for project/AI/export services, and single-file **SQLite** (`.desegnos`) versioned storage.
 
+## Download & v0.1 status
+
+Download installers from [GitHub Releases](https://github.com/chelij/desegnos/releases) and follow [Install and build your first site](docs/INSTALL_AND_FIRST_SITE.md).
+
+- **Bring your own key (BYOK):** Connect OpenAI, Anthropic, Google, OpenRouter, OpenCode Go, or any local OpenAI-compatible server in **Settings → AI**.
+- **Outputs:** Websites, App screens, Slide decks, and Social images are all included. **Websites** is the verified v0.1 release gate; Slides, Social images, and App screens ship as early preview.
+- **Platforms:**
+  - **Linux:** Tested (AppImage and `.deb`).
+  - **Windows:** Tested, **unsigned** (click **More info → Run anyway** on the SmartScreen prompt).
+  - **macOS:** **Unsigned and untested** — expect Gatekeeper prompts (`xattr -cr /Applications/Desegnos.app`); see the [install guide](docs/INSTALL_AND_FIRST_SITE.md#macos-unsigned-untested) before trying.
+
+### Documentation
+
+- [Install and first site](docs/INSTALL_AND_FIRST_SITE.md)
 - [Product direction](PRODUCT.md)
+- [Release plan (v0.1 → v1.0)](RELEASE_PLAN.md)
 - [Canvas concept](CANVAS.md)
 - [Editor design](DESIGN.md)
 - [Glossary](GLOSSARY.md)
 - [Project map](docs/PROJECT_MAP.md)
+- [Snags](docs/SNAGS.md)
 
 ## What the app does
 
-**One canvas per project.** Boundaries are the outputs: a page, slide or image. Pages cover websites and app layouts, with growing or fixed heights; Website and App screen remain starter templates. Everything inside a boundary ships at export. Everything outside every boundary is reference for the AI and never ships. Boundaries sit side by side, never overlap, and linked sizes (phone, tablet, desktop) share their elements with per-size overrides.
+**One canvas per project.** Boundaries define what ships: a page, slide, or image. Everything inside a boundary ships at export; everything outside every boundary is reference material for the AI and never ships. Phone, tablet, and desktop layouts sit side by side and remain independent — editing one leaves the others intact.
 
-**Elements, layers and requests.** Boxes, text, shapes, lines, images, buttons, links, form controls, video, embeds and code blocks are visual elements. A box can lay its children out freely, in a stack or in a grid. A layer is one element or a group, with its own AI request history and context. A request picks targets or covers an area; the AI returns editable elements.
+**Visual editing + real HTML, CSS, and JavaScript.** Every web layout owns its element tree and editable HTML, CSS, and JavaScript, rendered live through the embedded CEF engine. Select, move, resize, edit text inline, adjust typography/layout/styles in Properties, or toggle the split **Code** drawer for direct code edits with bidirectional sync.
 
-**Pointers.** A pointer is a line from a layer or boundary to its target. Its comment is the instruction. A reference pointer grants read-only context; a change pointer permits changes to its target within the project. Simple pointers run visually in Play; the rest compile at export.
+**Spatial AI requests (`F` / `Ctrl+K`).** Pick target elements or draw a request area on the canvas and describe what you want. Inline AI edits update layout-local HTML, CSS, and JavaScript directly with atomic checkpoints, multi-provider BYOK (including separate LLM and image models), and explicit cost/budget controls.
 
-**Play and Preview.** Play makes a boundary clickable and runs simple pointers on the canvas. Preview export builds the real page in the background and runs it over the boundary in a sandbox. Escape returns to the design.
+**Pointers, Play, and Preview.** Draw a pointer from a layer or boundary to its target with a plain-language comment (reference pointers grant read-only context; change pointers permit edits). **Play** (`Shift+Space`) tests simple interactions on the canvas; **Preview** (`Ctrl/Cmd+Enter`) runs the real exported page in place.
 
-**Import.** Import context reads a website, folder or ZIP as untrusted brand evidence. **Import website…** renders a site's pages in a hidden, script-disabled frame and converts them into elements: containers become boxes, text becomes text, images join the project picture store, controls become their kinds, and links between imported pages draw automatic link lines. Scripts become reference notes and recognisable behaviours become pointers with comments, left unclassified.
+**Website import.** **Import website…** captures a URL, folder, or ZIP in a script-disabled frame and converts pages into editable boundaries, layers, pictures, and reference notes (undoable in one step).
 
-**Projects and history.** Several projects can be open as project tabs. A project is one `.desegnos` SQLite file holding the design and its version history. Saves create labelled versions; History restores one as a single undo step; Alternatives are named branches. Exports stay ordinary folders outside the project.
+**Local-first projects and history.** A project is a single `.desegnos` SQLite file containing the design and its content-addressed version history. Saves create labelled versions automatically, **Version history** restores any version in one undo step, and **Alternatives** let you branch designs locally. Exports write ordinary folders (`index.html`, CSS, JS, assets, PDF, PNG, SVG) with no Desegnos runtime.
 
-**Keyboard.** Every tool and action has a shortcut from one keymap in [src/shortcuts.ts](src/shortcuts.ts). The tool strip tooltips, the menu and **Menu → Keyboard shortcuts** read the same table. Shortcuts stay out of text fields except where saving and preview still make sense.
+**Keyboard-driven.** Every tool and action shares one keymap in [keymap.json](crates/desegnos-ui/assets/keymap.json), mirrored in tooltips and **Menu → Keyboard shortcuts**.
 
-The next milestone is [three finished examples](CANVAS.md#next-milestone-three-finished-examples): a social image, a short slide deck and a responsive two-page website that preserve their intended appearance through editing, export and reopening. Current [capability status](CANVAS.md#capability-status) records implementation and limited test evidence separately; finished-output quality remains unverified. App screens export as web files, not native packages.
+## Build from source
 
-## Run it
-
-Requirements: Node.js, a Rust toolchain, and the desktop dependencies for Tauri (WebKitGTK 4.1, a desktop portal and a Secret Service provider on Linux).
+Requirements: Node.js, the pinned Rust toolchain (`rust-toolchain.toml`), GPUI graphics dependencies, a desktop portal, a Secret Service provider on Linux, and WebKitGTK 4.1 for the Linux native host. The build scripts provision the pinned CEF SDK and GPUI fixes automatically.
 
 ```sh
 npm install
-npm run dev        # Vite frontend at 127.0.0.1:1420
-npm run desktop    # Tauri desktop app
+npm run dev        # Native GPUI editor, painted on the GPU through Vulkan
+npm run desktop    # Same native editor
+npm run gpui       # Explicit native editor command
 ```
+
+On a machine without a usable Vulkan device, the editor retries with software rendering automatically. Pass `--software` (`npm run desktop -- --software`) to force software rendering up front.
 
 Checks:
 
 ```sh
-npm run typecheck
-npm run build
-node scripts/run.mjs cargo check --workspace --all-targets
+npm run check:rust   # Clippy, all targets, warnings denied
+npm test             # Cargo workspace tests
+npm run test:editor  # Node tests for release orchestration and the launcher
 ```
 
-Build a local release with `npm run release:local`. Linux is the tested platform; Windows and macOS builds are unsigned previews.
+Build both native executables with `npm run build`, or use `npm run release:local` for a local release build and isolated Linux check. Keep `desegnos` and `desegnos-gpui` together when running unpackaged builds; release bundles package GPUI and CEF together.
 
 ## Custom AI providers
 
-In AI settings, choose **Custom API**, enter the provider's OpenAI-compatible base URL,
+In **Settings → AI**, choose **Custom API**, enter the provider's OpenAI-compatible base URL,
 then click **Connect**. For Synthetic, use `https://api.synthetic.new/openai/v1`.
 Connect your API key, select a discovered model, enter its input/output price ceilings,
 and save. Use the provider's published rates (or zero for a subscription with no extra charges).
@@ -58,18 +75,45 @@ Custom APIs must support `/models`, streaming `/chat/completions`, and JSON-obje
 HTTPS is required except for loopback servers. Keys are stored separately for each base URL;
 changing the URL resets the selected model and its pricing. Existing providers keep their settings.
 
+## OpenCode Go
+
+Create a personal API key for your Go workspace in the [OpenCode Console](https://opencode.ai/docs/console/harnesses/#get-an-api-key).
+In Desegnos, open **Settings → AI**, choose **OpenCode Go**, connect the key, and choose a model.
+Enter the model's input and output price ceilings and save. You can use zero for both if your subscription covers the requests and Extra Usage is off.
+
+## Website design references
+
+Select a canvas request and choose **Edit request & references**. Under **Website design
+reference**, paste a public HTTPS URL and choose **Use URL**, or search for a site and choose
+**Use as design reference** on the matching result. Save the request before generating.
+The attachment records the source and a short sample of static layout and styles. It does
+not run page scripts, copy assets, or reproduce the rendered site. For a site that needs
+JavaScript to render, an attached screenshot makes a better visual reference.
+
+Choose **Menu → Settings → Web Search** and save a Firecrawl API key (kept in your system credential vault), your own SearXNG URL, or temporary SearXNG. **Automatic** uses these launch environment variables in order:
+
+1. `DESEGNOS_SEARXNG_URL`: an existing SearXNG instance with JSON results enabled.
+2. `FIRECRAWL_API_KEY`: [Firecrawl Search](https://docs.firecrawl.dev/api-reference/endpoint/search), without scraping.
+3. If both are unset, Desegnos uses rootless Podman on Linux to start a temporary SearXNG
+   instance for the search. The first download asks for approval; the image stays cached,
+   but the container is removed after the search. It is bound to loopback and has a hard
+   runtime limit even if the app exits unexpectedly.
+
+Search sends only the phrase you enter, not your request or project. A configured backend
+that returns no results or an error does not trigger a fallback. **Use URL** bypasses search
+and needs no API key or Podman. The AI provider stays the same.
+
 ## Project layout
 
 ```text
 crates/desegnos-core/     Project model, canvas elements, generation, export plans, website import.
 crates/desegnos-storage/  .desegnos SQLite project, versions, safe writing, import snapshots.
 crates/desegnos-ai/       Providers, credentials, ChatGPT, image APIs, safe website fetching.
-src-tauri/                Desktop commands, workspace, generation, export, local static server.
-src/                      React editor: canvas, dock, menus, dialogs, import, keyboard map.
-src/projectCanvas/        Boundaries, elements, requests, reference, pointers and canvas helpers.
+crates/desegnos-ui/       Native GPUI editor, controls, canvas, browser preview and service client.
+crates/desegnos-desktop/  Native services, workspace, generation, export and thin desktop launcher.
 docs/                     Contracts, guides and the project map.
 ```
 
 Only current project formats are supported. Keys, sign-in tokens and crash reports stay separate from project files. See [SECURITY.md](SECURITY.md) for reporting a vulnerability.
 
-Desegnos is licensed under GPL-3.0-only; see [LICENSE](LICENSE).
+Desegnos is licensed under MIT + NO CLAUDE License (MITNC-1.0, `LicenseRef-MITNC-1.0`); see [LICENSE](LICENSE). This is a source-available license derived from MIT that excludes Anthropic, PBC and its affiliates.

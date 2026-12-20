@@ -1,0 +1,734 @@
+use super::*;
+use desegnos_core::{PendingRequest, ReferenceItem, ReferenceKind, RequestShape, RequestTarget};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PasteMode {
+    Linked,
+    Unlinked,
+}
+
+impl PasteMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            PasteMode::Linked => "linked",
+            PasteMode::Unlinked => "unlinked",
+        }
+    }
+}
+
+fn parse_paste_mode(value: &Value) -> Option<PasteMode> {
+    match value.as_str()? {
+        "linked" => Some(PasteMode::Linked),
+        "unlinked" => Some(PasteMode::Unlinked),
+        _ => None,
+    }
+}
+
+pub(super) fn clipboard_origins(data: &Value) -> Vec<Option<(f64, f64)>> {
+    data.get("origins")
+        .and_then(Value::as_array)
+        .map(|origins| {
+            origins
+                .iter()
+                .map(|origin| -> Option<(f64, f64)> {
+                    let pair = origin.as_array()?;
+                    Some((pair.first()?.as_f64()?, pair.get(1)?.as_f64()?))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn encode_uri_component(text: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut encoded = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&byte) {
+            encoded.push(char::from(byte));
+        } else {
+            encoded.push('%');
+            encoded.push(char::from(HEX[usize::from(byte >> 4)]));
+            encoded.push(char::from(HEX[usize::from(byte & 0x0f)]));
+        }
+    }
+    encoded
+}
+
+fn decode_uri_component(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let hex = std::str::from_utf8(bytes.get(index + 1..index + 3)?).ok()?;
+            decoded.push(u8::from_str_radix(hex, 16).ok()?);
+            index += 3;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(decoded).ok()
+}
+
+pub(super) fn clipboard_html(value: &Value, text: &str) -> String {
+    let escaped = text
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    format!(
+        "<div data-desegnos-clipboard=\"{}\">{escaped}</div>",
+        encode_uri_component(&value.to_string())
+    )
+}
+
+pub(super) fn read_canvas_clipboard(html: &str) -> Option<Value> {
+    const ATTRIBUTE: &str = "data-desegnos-clipboard=\"";
+    fn rect(item: &Value) -> bool {
+        ["x", "y", "width", "height"].iter().all(|key| {
+            item.get(*key)
+                .and_then(Value::as_f64)
+                .is_some_and(f64::is_finite)
+        })
+    }
+    if html.len() > 64 * 1024 * 1024 {
+        return None;
+    }
+    let start = html.find(ATTRIBUTE)? + ATTRIBUTE.len();
+    let end = start + html[start..].find('"')?;
+    let encoded = decode_uri_component(html.get(start..end)?)?;
+    let value = serde_json::from_str::<Value>(&encoded).ok()?;
+    if value["format"] != "desegnos-canvas"
+        || value["version"] != 1
+        || !value["projectId"].is_string()
+        || !value["layers"].is_array()
+        || !value["reference"].is_array()
+        || !value["requests"].is_array()
+        || !value["pictures"].is_object()
+    {
+        return None;
+    }
+    if value["layers"].as_array()?.iter().any(|layer| {
+        !layer["element"].is_object()
+            || !layer["element"]["children"].is_array()
+            || !rect(&layer["rect"])
+            || !rect(&layer["world"])
+    }) {
+        return None;
+    }
+    if value["reference"]
+        .as_array()?
+        .iter()
+        .any(|item| item["kind"].is_null() || !rect(&item["rect"]))
+    {
+        return None;
+    }
+    if value["requests"]
+        .as_array()?
+        .iter()
+        .any(|request| !request["text"].is_string() || !request["targets"].is_array())
+    {
+        return None;
+    }
+    Some(value)
+}
+
+pub(super) fn canvas_data(mut value: Value) -> Option<Value> {
+    let layers = value.get_mut("layers")?.as_array_mut()?;
+    let mut elements = Vec::with_capacity(layers.len());
+    let mut origins = Vec::with_capacity(layers.len());
+    for layer in layers {
+        let mut element = serde_json::from_value::<Element>(layer.get_mut("element")?.take()).ok()?;
+        element.link = None;
+        element.rect.x = layer["world"]["x"].as_f64()?;
+        element.rect.y = layer["world"]["y"].as_f64()?;
+        origins.push(
+            match (
+                layer["boundaryOrigin"]["x"].as_f64(),
+                layer["boundaryOrigin"]["y"].as_f64(),
+            ) {
+                (Some(x), Some(y)) => json!([x, y]),
+                _ => Value::Null,
+            },
+        );
+        elements.push(element);
+    }
+    let sources = elements
+        .iter()
+        .map(|element| json!(element.id))
+        .collect::<Vec<_>>();
+    let mut data = json!({
+        "format": "desegnos-native-canvas",
+        "version": 1,
+        "elements": elements,
+        "origins": origins,
+        "sources": sources,
+    });
+    for key in ["marker", "reference", "requests", "pictures", "projectId", "authoredCopy"] {
+        data[key] = value.get_mut(key).map(Value::take).unwrap_or_default();
+    }
+    Some(data)
+}
+
+pub(super) struct PasteChoice {
+    pub(super) at: Point<Pixels>,
+    pub(super) linked: bool,
+    pub(super) use_default: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct PasteTarget {
+    pub(super) page: Uuid,
+    pub(super) size: Uuid,
+    pub(super) parent: Option<Uuid>,
+    pub(super) origin: (f64, f64),
+    pub(super) cursor_world: Option<(f64, f64)>,
+}
+
+impl AppView {
+    pub(super) fn load_paste_default(&mut self, value: &Value) {
+        self.paste_default = value.get("pasteMode").and_then(parse_paste_mode);
+    }
+
+    fn save_paste_default(&mut self, cx: &mut Context<Self>) {
+        let value = self
+            .paste_default
+            .map_or(Value::Null, |mode| json!(mode.as_str()));
+        self.invoke("set_paste_mode", json!({"value":value}), cx);
+    }
+
+    pub(super) fn pastes_linked_by_default(&self) -> bool {
+        self.paste_default == Some(PasteMode::Linked)
+    }
+
+    pub(super) fn clipboard_can_link(&self, data: &Value, target: PasteTarget) -> bool {
+        let project = self.session.project();
+        !self.pending_cut_matches(data)
+            && data["authoredCopy"].is_null()
+            && data["projectId"] == json!(project.id)
+            && data["sources"].as_array().is_some_and(|sources| {
+                !sources.is_empty()
+                    && sources.iter().all(|value| {
+                        let Ok(id) = serde_json::from_value::<Uuid>(value.clone()) else {
+                            return false;
+                        };
+                        project.element_with_size(id).is_some_and(|(page, layout, _)| {
+                            (page.id, layout.id) == (target.page, target.size)
+                        })
+                    })
+            })
+    }
+
+    pub(super) fn open_paste_choice(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let linked = self.pastes_linked_by_default()
+            && self.paste_target(window).is_some_and(|target| {
+                self.cache.get("clipboard")
+                    .is_some_and(|data| self.clipboard_can_link(data, target))
+            });
+        self.paste_choice = Some(PasteChoice {
+            at: window.mouse_position(),
+            linked,
+            use_default: false,
+        });
+        cx.notify();
+    }
+
+    pub(super) fn confirm_paste_choice(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let Some(choice) = self.paste_choice.take() else {
+            return;
+        };
+        if choice.use_default {
+            self.paste_default = Some(if choice.linked {
+                PasteMode::Linked
+            } else {
+                PasteMode::Unlinked
+            });
+            self.save_paste_default(cx);
+        }
+        if choice.linked {
+            let Some(data) = self.cache.get("clipboard").cloned() else {
+                return;
+            };
+            let target = self.paste_target(window);
+            self.paste_linked(data, target, cx);
+        } else {
+            self.paste_with_link_preference(false, false, window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn render_paste_choice(&self, window: &Window, cx: &Context<Self>) -> AnyElement {
+        let Some(choice) = self.paste_choice.as_ref() else {
+            return div().into_any_element();
+        };
+        let t = crate::theme::tokens(cx);
+        let left = f32::from(choice.at.x)
+            .clamp(8., (f32::from(window.viewport_size().width) - 300.).max(8.));
+        let top = f32::from(choice.at.y).max(8.);
+        let button = |id: &'static str| {
+            div()
+                .id(id)
+                .flex()
+                .flex_col()
+                .gap(px(1.))
+                .min_h(px(26.))
+                .py(px(3.))
+                .px(px(crate::theme::SPACE_2))
+                .rounded(px(crate::theme::RADIUS_SM))
+                .text_size(px(crate::theme::TEXT_SM))
+                .cursor_pointer()
+        };
+        let mut row = div()
+            .id("paste-choice")
+            .absolute()
+            .left(px(left))
+            .top(px(top))
+            .max_w(px(288.))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(crate::theme::SPACE_2))
+            .p(px(crate::theme::POPUP_PADDING))
+            .rounded(px(crate::theme::RADIUS_LG))
+            .border_1()
+            .border_color(t.border)
+            .bg(t.surface_raised)
+            .text_size(px(crate::theme::TEXT_SM))
+            .text_color(t.text)
+            .shadow(t.shadow_2())
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+            .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .px(px(crate::theme::SPACE_2))
+                    .text_size(px(crate::theme::TEXT_XS))
+                    .font_weight(crate::theme::WEIGHT_MEDIUM)
+                    .text_color(t.muted)
+                    .child("Paste"),
+            );
+        for (linked, label) in [(true, "Linked"), (false, "Unlinked")] {
+            let active = choice.linked == linked;
+            row = row.child(
+                button(if linked {
+                    "paste-choice-linked"
+                } else {
+                    "paste-choice-unlinked"
+                })
+                .border(px(if active { 2. } else { 1. }))
+                .border_color(if active { t.accent } else { t.border_soft })
+                .bg(t.surface)
+                .text_color(t.text)
+                .hover(move |d| d.bg(t.surface_muted))
+                .on_click(cx.listener(move |s, _, _, cx| {
+                    if let Some(choice) = &mut s.paste_choice {
+                        choice.linked = linked;
+                    }
+                    cx.notify();
+                }))
+                .child(label),
+            );
+        }
+        row.child(
+            div()
+                .id("paste-choice-default")
+                .flex()
+                .items_center()
+                .gap(px(crate::theme::SPACE_1))
+                .px(px(crate::theme::SPACE_1))
+                .text_size(px(crate::theme::TEXT_XS))
+                .text_color(t.muted)
+                .cursor_pointer()
+                .on_click(cx.listener(|s, _, _, cx| {
+                    if let Some(choice) = &mut s.paste_choice {
+                        choice.use_default = !choice.use_default;
+                    }
+                    cx.notify();
+                }))
+                .child(crate::ui::checkbox(choice.use_default, cx))
+                .child("Use as default"),
+        )
+        .child(
+            button("paste-choice-confirm")
+                .border_1()
+                .border_color(t.accent_strong)
+                .bg(t.accent_strong)
+                .text_color(t.accent_on)
+                .on_click(cx.listener(|s, _, w, cx| s.confirm_paste_choice(w, cx)))
+                .child("Paste"),
+        )
+        .into_any_element()
+    }
+}
+
+impl AppView {
+    pub(super) fn paste_offset(&mut self) -> f64 {
+        self.paste_count += 1;
+        16. * self.paste_count as f64
+    }
+
+    pub(super) fn paste_target(&self, window: &Window) -> Option<PasteTarget> {
+        let project = self.session.project();
+        let has = |page: Uuid, size: Uuid| {
+            project
+                .page(page)
+                .ok()
+                .is_some_and(|page| page.size(size).is_some())
+        };
+        let [x, y, zoom] = self.camera;
+        let mouse = window.mouse_position();
+        let (left, top, right, bottom) = self.canvas_bounds.get();
+        let (mx, my) = (f64::from(mouse.x), f64::from(mouse.y));
+        let cursor_world = ((left..right).contains(&mx) && (top..bottom).contains(&my))
+            .then_some(((mx - x) / zoom, (my - y) / zoom));
+        if let Some((wx, wy)) = cursor_world
+            && let Some((page, size)) = self.boundary_at(wx, wy)
+        {
+            return Some(PasteTarget {
+                page,
+                size: size.id,
+                parent: None,
+                origin: (0., 0.),
+                cursor_world: Some((wx, wy)),
+            });
+        }
+        let selected = self.hits.iter().filter(|hit| {
+            let target = (hit.page, hit.element.id, hit.size);
+            self.selected == Some(target) || self.additional.contains(&target)
+        });
+        if let Some(hit) = selected
+            .clone()
+            .find(|hit| self.selected == Some((hit.page, hit.element.id, hit.size)))
+            .or_else(|| selected.clone().next())
+        {
+            let parent = hit.parent.filter(|parent| {
+                selected.clone().all(|other| {
+                    other.page == hit.page && other.size == hit.size && other.parent == Some(*parent)
+                })
+            });
+            if let Some(mut target) = self.paste_sibling_target(hit, parent) {
+                target.cursor_world = cursor_world;
+                return Some(target);
+            }
+        }
+        if let Some((page, size)) = self.boundary.filter(|&(page, size)| has(page, size)) {
+            return Some(PasteTarget {
+                page,
+                size,
+                parent: None,
+                origin: (0., 0.),
+                cursor_world,
+            });
+        }
+        project.pages.first().and_then(|page| {
+            page.sizes.first().map(|size| PasteTarget {
+                page: page.id,
+                size: size.id,
+                parent: None,
+                origin: (0., 0.),
+                cursor_world,
+            })
+        })
+    }
+
+    fn duplicate_target(&self, source: Uuid, origin: Option<(f64, f64)>) -> Option<PasteTarget> {
+        let project = self.session.project();
+        let matches = self.hits.iter().filter(|hit| hit.element.id == source);
+        let hit = matches
+            .clone()
+            .find(|hit| {
+                origin.is_some_and(|origin| {
+                    project
+                        .page(hit.page)
+                        .ok()
+                        .and_then(|page| page.size(hit.size))
+                        .is_some_and(|size| (size.x, size.y) == origin)
+                })
+            })
+            .or_else(|| matches.into_iter().next())?;
+        self.paste_sibling_target(hit, hit.parent)
+    }
+
+    fn paste_sibling_target(&self, hit: &Hit, parent: Option<Uuid>) -> Option<PasteTarget> {
+        let project = self.session.project();
+        let size = project.page(hit.page).ok()?.size(hit.size)?;
+        let parent = parent.filter(|parent| {
+            desegnos_core::link_location(project, *parent)
+                .is_none_or(|location| location.path.is_empty())
+        });
+        let origin = parent
+            .and_then(|parent| {
+                self.hits.iter().find(|parent_hit| {
+                    parent_hit.page == hit.page
+                        && parent_hit.size == hit.size
+                        && parent_hit.element.id == parent
+                })
+            })
+            .map_or((0., 0.), |parent| {
+                (parent.rect.x - size.x, parent.rect.y - size.y)
+            });
+        Some(PasteTarget {
+            page: hit.page,
+            size: hit.size,
+            parent,
+            origin,
+            cursor_world: None,
+        })
+    }
+
+    pub(super) fn paste_canvas_data(
+        &mut self,
+        mut data: Value,
+        duplicate: bool,
+        target: Option<PasteTarget>,
+        cx: &mut Context<Self>,
+    ) {
+        if !data["authoredCopy"].is_null() {
+            self.paste_authored_copy(&data, duplicate, target, cx);
+            return;
+        }
+        let parsed = (|| -> Result<_, serde_json::Error> {
+            Ok((
+                serde_json::from_value::<Vec<Element>>(
+                    data.get_mut("elements").map(Value::take).unwrap_or_default(),
+                )?,
+                serde_json::from_value::<Vec<ReferenceItem>>(
+                    data.get_mut("reference")
+                        .map(Value::take)
+                        .unwrap_or_else(|| json!([])),
+                )?,
+                serde_json::from_value::<Vec<PendingRequest>>(
+                    data.get_mut("requests")
+                        .map(Value::take)
+                        .unwrap_or_else(|| json!([])),
+                )?,
+                serde_json::from_value::<BTreeMap<Uuid, String>>(
+                    data.get_mut("pictures").map(Value::take).unwrap_or_default(),
+                )?,
+            ))
+        })();
+        let (mut elements, mut reference, mut requests, pictures) = match parsed {
+            Ok(value) => value,
+            Err(_) => {
+                self.error = Some("The copied canvas items could not be read.".into());
+                cx.notify();
+                return;
+            }
+        };
+        if !elements.is_empty() && target.is_none() {
+            self.error = Some("Add a boundary before pasting layers.".into());
+            cx.notify();
+            return;
+        }
+        let boundary = target
+            .and_then(|t| self.session.project().page(t.page).ok()?.size(t.size))
+            .cloned();
+        let fallback = target.map(|t| {
+            let parent = if duplicate { None } else { t.parent };
+            PasteTarget {
+                page: t.page,
+                size: t.size,
+                parent,
+                origin: if parent.is_some() { t.origin } else { (0., 0.) },
+                cursor_world: if duplicate { None } else { t.cursor_world },
+            }
+        });
+        let cursor_world = (!duplicate)
+            .then(|| target.and_then(|t| t.cursor_world))
+            .flatten();
+        let cursor_element_delta = cursor_world.and_then(|(wx, wy)| {
+            let target_size = boundary.as_ref()?;
+            let (min_x, min_y, max_x, max_y) = elements.iter().fold(
+                (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY),
+                |(min_x, min_y, max_x, max_y), el| {
+                    (
+                        min_x.min(el.rect.x),
+                        min_y.min(el.rect.y),
+                        max_x.max(el.rect.x + el.rect.width),
+                        max_y.max(el.rect.y + el.rect.height),
+                    )
+                },
+            );
+            if !min_x.is_finite() {
+                return None;
+            }
+            let cx = (min_x + max_x) * 0.5;
+            let cy = (min_y + max_y) * 0.5;
+            Some((wx - target_size.x - cx, wy - target_size.y - cy))
+        });
+        let step = if cursor_element_delta.is_some() {
+            0.
+        } else if duplicate || elements.is_empty() {
+            16.
+        } else {
+            self.paste_offset()
+        };
+        let extras = 16.;
+        let cross_project = data["projectId"] != json!(self.session.project().id);
+        let origins = clipboard_origins(&data);
+        let sources = data["sources"].as_array().map(Vec::as_slice).unwrap_or_default();
+        let mut ids = BTreeMap::new();
+        fn renew(element: &mut Element, ids: &mut BTreeMap<Uuid, Uuid>, cross_project: bool) {
+            let source = element.id;
+            element.id = Uuid::new_v4();
+            ids.insert(source, element.id);
+            if cross_project {
+                element.style.references = Default::default();
+            }
+            for child in &mut element.children {
+                renew(child, ids, cross_project);
+            }
+        }
+        for element in &mut elements {
+            renew(element, &mut ids, cross_project);
+        }
+        let mut selected = BTreeSet::new();
+        let mut groups: BTreeMap<(Uuid, Uuid, Option<Uuid>), Vec<Element>> = BTreeMap::new();
+        for (index, mut element) in elements.into_iter().enumerate() {
+            let origin = origins.get(index).copied().flatten();
+            let destination = if duplicate {
+                sources
+                    .get(index)
+                    .and_then(|source| serde_json::from_value::<Uuid>(source.clone()).ok())
+                    .and_then(|source| self.duplicate_target(source, origin))
+                    .or(fallback)
+            } else {
+                fallback
+            };
+            let source = origin
+                .or_else(|| boundary.as_ref().map(|size| (size.x, size.y)))
+                .unwrap_or((0., 0.));
+            let parent_origin = destination.map_or((0., 0.), |destination| destination.origin);
+            if let Some((dx, dy)) = cursor_element_delta {
+                element.rect.x += dx - parent_origin.0;
+                element.rect.y += dy - parent_origin.1;
+            } else {
+                element.rect.x += step - source.0 - parent_origin.0;
+                element.rect.y += step - source.1 - parent_origin.1;
+            }
+            let Some(destination) = destination else {
+                continue;
+            };
+            selected.insert((destination.page, element.id, destination.size));
+            groups
+                .entry((destination.page, destination.size, destination.parent))
+                .or_default()
+                .push(element);
+        }
+        let mut items = BTreeSet::new();
+        for item in &mut reference {
+            let source = item.id;
+            item.id = Uuid::new_v4();
+            ids.insert(source, item.id);
+            item.rect.x += extras;
+            item.rect.y += extras;
+            if let ReferenceKind::Element { element } = &mut item.kind {
+                renew(element, &mut ids, cross_project);
+            }
+            items.insert(CanvasItem::Reference(item.id));
+        }
+        for request in &mut requests {
+            request.id = Uuid::new_v4();
+            request.boundary_retry_order.clear();
+            request.targets = request
+                .targets
+                .iter()
+                .filter_map(|source| match source {
+                    RequestTarget::Element { id, .. } if ids.contains_key(id) => {
+                        target.map(|t| RequestTarget::Element {
+                            page: t.page,
+                            size: Some(t.size),
+                            id: ids[id],
+                        })
+                    }
+                    RequestTarget::Reference { id } if ids.contains_key(id) => {
+                        Some(RequestTarget::Reference { id: ids[id] })
+                    }
+                    RequestTarget::Boundary { .. } if cross_project => {
+                        target.map(|t| RequestTarget::Boundary {
+                            page: t.page,
+                            size: Some(t.size),
+                        })
+                    }
+                    _ if !cross_project => Some(source.clone()),
+                    _ => None,
+                })
+                .collect();
+            if let Some(area) = &mut request.area {
+                match &mut area.shape {
+                    RequestShape::Rect { rect } | RequestShape::Ellipse { rect } => {
+                        rect.x += extras;
+                        rect.y += extras;
+                    }
+                    RequestShape::Polygon { points } | RequestShape::Freehand { points } => {
+                        for point in points {
+                            point.x += extras;
+                            point.y += extras;
+                        }
+                    }
+                }
+                if cross_project {
+                    area.page = target.map(|t| t.page);
+                    area.size = target.map(|t| t.size);
+                }
+            }
+            items.insert(CanvasItem::Request(request.id));
+        }
+        let insertions = {
+            let project = self.session.project();
+            groups
+                .into_iter()
+                .filter_map(|((page_id, size_id, parent), elements)| {
+                    let layout = project.page(page_id).ok()?.size(size_id)?;
+                    let index = match parent {
+                        Some(id) => super::project_panels::find_element(&layout.elements, id)
+                            .map(|element| element.children.len())
+                            .unwrap_or_default(),
+                        None => layout.elements.len(),
+                    };
+                    Some(desegnos_core::CanvasInsertion {
+                        page_id,
+                        size_id: Some(size_id),
+                        parent_id: parent,
+                        index,
+                        elements,
+                    })
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut commands = vec![Command::PasteCanvas {
+            insertions,
+            reference,
+            requests,
+            pictures,
+        }];
+        let pending_delete = (!duplicate)
+            .then(|| self.pending_cut_delete_command(&data))
+            .flatten();
+        let consumed_cut = pending_delete.is_some();
+        if let Some(delete) = pending_delete {
+            commands.push(delete);
+        }
+        if commands.len() > 1 {
+            if !self.execute_edit_commands(commands, cx) {
+                return;
+            }
+        } else {
+            self.execute(commands.pop().unwrap(), cx);
+        }
+        if consumed_cut {
+            self.clear_pending_cut();
+        }
+        self.selected = selected.pop_first();
+        self.additional = selected;
+        self.reference = items.iter().find_map(|item| {
+            if let CanvasItem::Reference(id) = item {
+                Some(*id)
+            } else {
+                None
+            }
+        });
+        self.pointer = None;
+        self.selected_items = items;
+    }
+}

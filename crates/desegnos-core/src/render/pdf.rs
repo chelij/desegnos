@@ -1,31 +1,18 @@
-//! A minimal PDF writer for slide decks: vector paths, strokes, clipped pictures and shadows.
-//!
-//! Every scene is one page, drawn in canvas order. Glyphs are already outlines, so the PDF
-//! embeds no font program and needs no font installed. Pictures are decoded to raw RGB and
-//! deflated, so reading the PDF needs no image codec.
-//!
-//! Opacity is multiplied down the tree and carried by graphics states, including a fill's
-//! own alpha. Blurred shadows use tiny-skia silhouettes and Gaussian alpha masks (sigma =
-//! blur / 2), padded by three sigma and embedded as RGB image XObjects with soft masks.
-//! Masks use two pixels per PDF point unless the four-megapixel limit requires downsampling.
-//! Identical shadows share an XObject across pages; sharp shadows remain vector paths.
 use super::{
     Clip, Group, Item, LayerTransform, Path, Picture, Point, Rgba, Scene, Segment, Shadow,
     ShadowShape, Shape,
 };
 use flate2::{Compression, write::ZlibEncoder};
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io::{Cursor, Write as _};
 
-/// PDF points per canvas pixel (96 dpi pixels to 72 dpi points).
 const SCALE: f64 = 0.75;
 use crate::limits::MAX_PDF_SHADOW_PIXELS;
 
 pub(super) fn deck(scenes: &[Scene]) -> crate::Result<Vec<u8>> {
-    // Content comes first: it is what discovers the pictures and the opacity states the
-    // resources dictionary has to hold.
     let mut alphas = Alphas::default();
-    let mut pictures: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut pictures = Pictures::default();
     let mut shadows = Vec::new();
     let mut streams: Vec<String> = Vec::new();
     for scene in scenes {
@@ -51,10 +38,9 @@ pub(super) fn deck(scenes: &[Scene]) -> crate::Result<Vec<u8>> {
         streams.push(page.stream);
     }
 
-    // 1 catalog, 2 pages, 3 resources, then one page and one content object per scene.
     let first_page = 4;
     let first_picture = first_page + scenes.len() * 2;
-    let first_shadow = first_picture + pictures.len() * 2;
+    let first_shadow = first_picture + pictures.entries.len() * 2;
     let first_state = first_shadow + shadows.len() * 2;
 
     let mut writer = Writer::default();
@@ -70,7 +56,7 @@ pub(super) fn deck(scenes: &[Scene]) -> crate::Result<Vec<u8>> {
             scenes.len()
         ),
     );
-    let mut xobjects: Vec<String> = (0..pictures.len())
+    let mut xobjects: Vec<String> = (0..pictures.entries.len())
         .map(|index| format!("/Im{index} {} 0 R", first_picture + index * 2))
         .collect();
     xobjects.extend(
@@ -100,9 +86,9 @@ pub(super) fn deck(scenes: &[Scene]) -> crate::Result<Vec<u8>> {
         );
         writer.stream(page_id + 1, stream.into_bytes(), false);
     }
-    for (index, (mime, bytes)) in pictures.iter().enumerate() {
+    for (index, picture) in pictures.entries.iter().enumerate() {
         let id = first_picture + index * 2;
-        let (image, mask) = image_stream(mime, bytes, id + 1)?;
+        let (image, mask) = image_stream(picture.data.mime(), picture.data.bytes(), id + 1)?;
         writer.stream(id, image, true);
         if let Some(mask) = mask {
             writer.stream(id + 1, mask, true);
@@ -138,7 +124,6 @@ pub(super) fn deck(scenes: &[Scene]) -> crate::Result<Vec<u8>> {
     Ok(writer.finish())
 }
 
-/// The opacity states one deck needs, rounded so the same product reuses one state.
 #[derive(Default)]
 struct Alphas {
     values: Vec<f64>,
@@ -163,16 +148,44 @@ impl Alphas {
     }
 }
 
-/// One page's content stream, with everything it needs to keep its own state.
+struct PictureResource {
+    data: crate::PictureData,
+    dimensions: Option<(f64, f64)>,
+}
+
+#[derive(Default)]
+struct Pictures {
+    entries: Vec<PictureResource>,
+    projected: Vec<Picture>,
+    indices: HashMap<([u8; 32], std::sync::Arc<str>), usize>,
+}
+
+impl Pictures {
+    fn register(&mut self, picture: &Picture) -> Option<(usize, Option<(f64, f64)>)> {
+        let key = (*picture.data.hash(), picture.data.mime_arc());
+        let index = if let Some(&index) = self.indices.get(&key) {
+            index
+        } else {
+            let dimensions = picture_dimensions(picture.data.mime(), picture.data.bytes());
+            let index = self.entries.len();
+            self.entries.push(PictureResource {
+                data: picture.data.clone(),
+                dimensions,
+            });
+            self.indices.insert(key, index);
+            index
+        };
+        Some((index, self.entries[index].dimensions))
+    }
+}
+
 struct Page<'a> {
     scene: &'a Scene,
     stream: String,
-    /// The opacity the tree has multiplied down to here.
     opacity: f64,
-    /// The alpha the graphics state currently paints with, which `q`/`Q` save and restore.
     current: f64,
     alphas: &'a mut Alphas,
-    pictures: &'a mut Vec<(String, Vec<u8>)>,
+    pictures: &'a mut Pictures,
     shadows: &'a mut Vec<ShadowImage>,
 }
 
@@ -209,15 +222,22 @@ impl Page<'_> {
     }
 
     fn picture(&mut self, picture: &Picture) {
-        // A preceding shape's fill opacity must not leak into this image.
         self.paint_alpha(1.0);
-        let index = self.pictures.len();
-        self.pictures
-            .push((picture.mime.clone(), picture.bytes.clone()));
-        // `object-fit: cover`: scale to fill the box, centre it and let the clip crop it.
-        let (intrinsic_width, intrinsic_height) = picture_dimensions(&picture.mime, &picture.bytes)
-            .unwrap_or((picture.width, picture.height));
-        let scale = (picture.width / intrinsic_width).max(picture.height / intrinsic_height);
+        let Some((index, dimensions)) = self.pictures.register(picture) else {
+            return;
+        };
+        let (intrinsic_width, intrinsic_height) = if picture.exact {
+            (picture.width, picture.height)
+        } else {
+            dimensions.unwrap_or((picture.width, picture.height))
+        };
+        let scale_x = picture.width / intrinsic_width;
+        let scale_y = picture.height / intrinsic_height;
+        let scale = if picture.fits_inside() {
+            scale_x.min(scale_y)
+        } else {
+            scale_x.max(scale_y)
+        };
         let width = intrinsic_width * scale;
         let height = intrinsic_height * scale;
         let x = picture.x - (width - picture.width) / 2.0;
@@ -240,7 +260,6 @@ impl Page<'_> {
     fn shadow(&mut self, shadow: &Shadow) {
         let scene = self.scene;
         let (parent_opacity, parent_current) = (self.opacity, self.current);
-        // Keep the inherited transform (including rotation), clipping and group opacity.
         self.stream.push_str("q\n");
         self.paint_alpha(shadow.fill.a);
         if shadow.blur <= 0.0 {
@@ -284,7 +303,7 @@ impl Page<'_> {
         let scene = self.scene;
         let (parent_opacity, parent_current) = (self.opacity, self.current);
         self.stream.push_str("q\n");
-        if let Some(transform) = group.transform {
+        if let Some(transform) = group.transform.filter(|t| t.projection.is_none()) {
             write_transform(&mut self.stream, scene, &transform);
         }
         if let Some(clip) = group.clip {
@@ -293,14 +312,19 @@ impl Page<'_> {
             self.stream.push_str("W n\n");
         }
         self.opacity = parent_opacity * group.alpha;
-        self.items(&group.items);
+        if let Some((matrix, rect)) = group.transform.and_then(|t| t.projection)
+            && let Some(image) = super::projected_picture(scene, &group.items, matrix, rect)
+        {
+            self.picture(&image);
+            self.pictures.projected.push(image);
+        } else {
+            self.items(&group.items);
+        }
         self.stream.push_str("Q\n");
         self.opacity = parent_opacity;
         self.current = parent_current;
     }
 
-    /// Selects the opacity one paint operation needs, writing it only when the graphics state
-    /// does not already paint with it.
     fn paint_alpha(&mut self, colour_alpha: f64) {
         let value = Alphas::round(self.opacity * colour_alpha);
         if (value - self.current).abs() < 0.005 {
@@ -316,11 +340,11 @@ fn clip_path(clip: Clip) -> Path {
     Path::rect(clip.rect, clip.radius)
 }
 
-/// The same silhouette used by the SVG/PNG renderer, in canvas coordinates.
 fn shadow_path(shape: ShadowShape) -> Path {
     match shape {
         ShadowShape::Rect { rect, radius } => Path::rect(rect, radius),
         ShadowShape::Ellipse(rect) => Path::ellipse(rect),
+        ShadowShape::Path { rect, .. } => Path::rect(rect, 0.0),
     }
 }
 
@@ -334,12 +358,12 @@ struct ShadowImage {
 }
 
 impl ShadowImage {
-    // Position and the current transform do not change the raster silhouette.
     fn key(shadow: &Shadow) -> [u64; 9] {
         let bounds = shadow.shape.bounds();
         let (kind, radius) = match shadow.shape {
             ShadowShape::Rect { radius, .. } => (0, radius),
             ShadowShape::Ellipse(_) => (1, 0.0),
+            ShadowShape::Path { path_ref, .. } => (2 + path_ref as u64, 0.0),
         };
         [
             kind,
@@ -363,8 +387,6 @@ impl ShadowImage {
         if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
             return None;
         }
-        // Work in canvas units: one canvas pixel is SCALE PDF points. Reserve room for
-        // rounding so even extremely thin masks stay within the pixel budget.
         let limit = f64::from(MAX_PDF_SHADOW_PIXELS);
         let mut scale = (2.0 * SCALE)
             .min((limit / (width * height)).sqrt())
@@ -382,7 +404,6 @@ impl ShadowImage {
             (pixel_width, pixel_height) = dimensions(scale);
         }
         let mut pixmap = tiny_skia::Pixmap::new(pixel_width, pixel_height)?;
-        // Build at the origin so translation never changes the cache or f32 precision.
         let local = super::Rect {
             x: padding,
             y: padding,
@@ -394,6 +415,15 @@ impl ShadowImage {
                 radius,
             },
             ShadowShape::Ellipse(_) => ShadowShape::Ellipse(local),
+            ShadowShape::Path {
+                path_ref,
+                stroke_width,
+                ..
+            } => ShadowShape::Path {
+                rect: local,
+                path_ref,
+                stroke_width,
+            },
         };
         let mut builder = tiny_skia::PathBuilder::new();
         let point = |p: Point| ((p.x * scale) as f32, (p.y * scale) as f32);
@@ -458,18 +488,16 @@ fn set_stroke(stream: &mut String, colour: Rgba) {
     write!(stream, "{r:.3} {g:.3} {b:.3} RG ").expect("writing to an in-memory buffer");
 }
 
-/// The canvas transform about its centre, with PDF's upward Y axis.
 fn write_transform(stream: &mut String, scene: &Scene, transform: &LayerTransform) {
-    let (sin, cos) = transform.degrees.to_radians().sin_cos();
+    use crate::LayerAffine as Affine;
+    let [a, b, c, d, x, y] = Affine::rotate(transform.degrees)
+        .compose(Affine::scale(transform.sx, transform.sy))
+        .compose(transform.extra.unwrap_or(Affine::IDENTITY)).0;
+    let (b, c) = (-b, -c);
     let cx = transform.cx * SCALE;
     let cy = pdf_y(scene, transform.cy);
-    let a = cos * transform.sx;
-    let b = -sin * transform.sx;
-    let c = sin * transform.sy;
-    let d = cos * transform.sy;
-    // The translation stays in layer coordinates; PDF's Y axis points the other way.
-    let e = cx - a * cx - c * cy + transform.tx * SCALE;
-    let f = cy - b * cx - d * cy - transform.ty * SCALE;
+    let e = cx - a * cx - c * cy + (x + transform.tx) * SCALE;
+    let f = cy - b * cx - d * cy - (y + transform.ty) * SCALE;
     writeln!(stream, "{a:.6} {b:.6} {c:.6} {d:.6} {e:.6} {f:.6} cm")
         .expect("writing to an in-memory buffer");
 }
@@ -495,7 +523,6 @@ fn write_path(stream: &mut String, scene: &Scene, path: &Path) {
                 )
                 .expect("writing to an in-memory buffer");
             }
-            // PDF has no quadratic curves; each is raised to an equivalent cubic.
             Segment::Quad(control, point) => {
                 let start = previous_point(path, segment);
                 let start = start.unwrap_or(*control);
@@ -537,7 +564,6 @@ fn write_path(stream: &mut String, scene: &Scene, path: &Path) {
     }
 }
 
-/// The point a segment starts from, used to raise a quadratic curve to a cubic.
 fn previous_point(path: &Path, segment: &Segment) -> Option<Point> {
     let index = path
         .segments
@@ -557,11 +583,9 @@ fn pdf_y(scene: &Scene, y: f64) -> f64 {
     (scene.height - y) * SCALE
 }
 
-/// A picture's pixel size, read from its header; `None` when the bytes cannot be decoded.
 fn picture_dimensions(mime: &str, bytes: &[u8]) -> Option<(f64, f64)> {
     if mime == "image/svg+xml" {
         let mut options = resvg::usvg::Options::default();
-        // Read the SVG's own dimensions without resolving any embedded or external images.
         options.image_href_resolver.resolve_string = Box::new(|_, _| None);
         options.image_href_resolver.resolve_data = Box::new(|_, _, _| None);
         let tree = resvg::usvg::Tree::from_data(bytes, &options).ok()?;
@@ -582,15 +606,12 @@ fn picture_dimensions(mime: &str, bytes: &[u8]) -> Option<(f64, f64)> {
     (width > 0 && height > 0).then_some((f64::from(width), f64::from(height)))
 }
 
-/// A picture as a deflated RGB XObject, with a grayscale soft mask when it has transparency.
 fn image_stream(
     mime: &str,
     bytes: &[u8],
     mask_id: usize,
 ) -> crate::Result<(Vec<u8>, Option<Vec<u8>>)> {
     let decoded = image::load_from_memory(bytes).ok().or_else(|| {
-        // The canvas renderer already supports SVG and GIF via resvg. The image crate's
-        // configured codecs do not, so use that same renderer for these PDF pictures.
         if !matches!(mime, "image/svg+xml" | "image/gif") { return None; }
         let (width, height) = picture_dimensions(mime, bytes)?;
         let svg = format!("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{width}\" height=\"{height}\"><image width=\"100%\" height=\"100%\" href=\"{}\"/></svg>", crate::limits::image_data_uri(mime, bytes));
@@ -627,7 +648,6 @@ fn image_stream(
     ))
 }
 
-/// A deflated image stream; a shadow's RGB image references its grayscale soft mask.
 fn raster_stream(
     width: u32,
     height: u32,
@@ -662,7 +682,6 @@ impl Writer {
         self.objects.insert(id, bytes);
     }
 
-    /// `body` is the complete stream, including its dictionary and `endstream` marker.
     fn stream(&mut self, id: usize, body: Vec<u8>, complete: bool) {
         let mut bytes = format!("{id} 0 obj\n").into_bytes();
         if complete {
@@ -745,7 +764,9 @@ mod tests {
                 ..Rgba::BLACK
             },
             paths: Vec::new(),
+            bounds:Default::default(),
             items,
+            editor_badges: false,
         }
     }
 
@@ -770,12 +791,12 @@ mod tests {
         let pixels = image::RgbaImage::from_raw(2, 1, vec![255, 0, 0, 0, 0, 255, 0, 128]).unwrap();
         pixels.write_to(&mut png, image::ImageFormat::Png).unwrap();
         let picture = Picture {
+            exact: false,
             x: 20.0,
             y: 20.0,
             width: 80.0,
             height: 40.0,
-            mime: "image/png".into(),
-            bytes: png.into_inner(),
+            data: crate::PictureData::from_bytes("image/png", png.into_inner()).unwrap(),
         };
         let mut preceding = shadow(0.0);
         preceding.shape = ShadowShape::Rect {
@@ -796,11 +817,12 @@ mod tests {
                 clip: None,
                 transform: None,
                 alpha: 0.5,
+                color_filter: None,
                 items: vec![Item::Picture(moved)],
             }),
         ]);
         let pdf = deck(&[page]).unwrap();
-        assert_eq!(String::from_utf8_lossy(&pdf).matches("/SMask ").count(), 2);
+        assert_eq!(String::from_utf8_lossy(&pdf).matches("/SMask ").count(), 1);
         let temporary = PdfTemp::new();
         let directory = &temporary.0;
         let path = directory.join("alpha.pdf");
@@ -842,7 +864,6 @@ mod tests {
     fn svg_and_gif_pictures_are_embedded_as_pixels_instead_of_black_placeholders() {
         use std::io::Read;
         let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="2" height="1"><path fill="#ff0000" d="M0 0H2V1H0Z"/></svg>"##;
-        // A 1x1 opaque white GIF89a, including its colour table and first frame.
         let gif = STANDARD
             .decode("R0lGODlhAQABAIAAAP///wAAACH5BAAAAAAALAAAAAABAAEAAAICRAEAOw==")
             .unwrap();
@@ -879,6 +900,8 @@ mod tests {
             &mut stream,
             &page,
             &LayerTransform {
+                extra: None,
+                projection: None,
                 sx: -1.0,
                 sy: 1.0,
                 degrees: 0.0,
@@ -894,6 +917,22 @@ mod tests {
             .map(|value| value.parse().unwrap())
             .collect();
         assert_eq!(matrix, vec![-1.0, 0.0, 0.0, 1.0, 200.0 * SCALE, 0.0]);
+    }
+
+    #[test]
+    fn artwork_shear_and_offset_preserve_svg_coordinates_in_pdf() {
+        let page = scene(vec![]);
+        let mut stream = String::new();
+        write_transform(&mut stream, &page, &LayerTransform {
+            extra: Some(crate::LayerAffine([1., 0., 0.5, 1., 7., 4.])),
+            projection: None,
+            sx: 1., sy: 1., degrees: 0., cx: 10., cy: 20., tx: 0., ty: 0.,
+        });
+        let [a, b, c, d, e, f]: [f64; 6] = stream.split_whitespace().take(6)
+            .map(|s| s.parse().unwrap()).collect::<Vec<_>>().try_into().unwrap();
+        let (x,y) = (10. * SCALE, pdf_y(&page, 30.));
+        assert!((a*x+c*y+e - 22.*SCALE).abs() < 1e-6);
+        assert!((b*x+d*y+f - pdf_y(&page, 34.)).abs() < 1e-6);
     }
 
     #[test]
@@ -913,6 +952,8 @@ mod tests {
             Item::Group(Group {
                 clip: None,
                 transform: Some(LayerTransform {
+                    extra: None,
+                projection: None,
                     sx: 1.0,
                     sy: 1.0,
                     degrees: 30.0,
@@ -922,6 +963,7 @@ mod tests {
                     ty: 0.0,
                 }),
                 alpha: 0.5,
+                color_filter: None,
                 items: vec![Item::Shadow(moved)],
             }),
         ]);
@@ -957,19 +999,29 @@ mod tests {
         let mask = ShadowImage::new(&shadow).unwrap();
         assert_eq!(mask.scale, 2.0 * SCALE);
         assert_eq!((mask.width, mask.height), (210, 210));
-        // Supply the three-sigma filter region explicitly: this isolates the PDF blur
-        // from scene_svg's region calculation while using the production PNG rasteriser.
+        let scene = super::super::Scene {
+            width: 240.0,
+            height: 240.0,
+            background: super::super::Rgba {
+                r: 255,
+                g: 255,
+                b: 255,
+                a: 1.0,
+            },
+            paths: Vec::new(),
+            items: Vec::new(),
+            editor_badges: false,
+            bounds: std::collections::BTreeMap::new(),
+        };
         let svg = format!(
             "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"240\" height=\"240\">\
              <defs><filter id=\"blur0\" filterUnits=\"userSpaceOnUse\" \
              x=\"30\" y=\"30\" width=\"140\" height=\"140\">\
              <feGaussianBlur stdDeviation=\"10\"/></filter></defs>{}</svg>",
-            super::super::shadow_svg(&shadow, Some(0))
+            super::super::shadow_svg(&scene, &shadow, Some(0))
         );
         let png = super::super::rasterize(&svg, 240.0, 240.0).unwrap();
         let png = image::load_from_memory(&png).unwrap().to_rgba8();
-        // At, one sigma outside, and two sigma outside the left edge. These samples
-        // distinguish a Gaussian's tails from the old concentric silhouettes.
         for x in [40, 50, 60, 70, 80] {
             let local_x = ((f64::from(x) + 0.5 - 30.0) * mask.scale) as usize;
             let local_y = ((100.5 - 30.0) * mask.scale) as usize;

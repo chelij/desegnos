@@ -1,8 +1,4 @@
 use crate::generation_schema::candidate_schema;
-/// Strict structured output requires every draft property, so an omitted optional kind field
-/// arrives as null. The flattened element kind cannot tell a null member from an unknown one,
-/// so remove those nulls before deserialising; every other optional field is an `Option` or has
-/// a default, both of which already read null as absent.
 pub(crate) fn drop_null_optional_draft_fields(value: &mut serde_json::Value) {
     const NULL_AS_ABSENT: [&str; 4] = ["inputType", "options", "language", "source"];
     match value {
@@ -27,9 +23,6 @@ pub(crate) fn conform_to_candidate_schema(value: &mut serde_json::Value) {
     conform_to_schema(value, &candidate_schema());
 }
 
-/// Repair provider drift using the request schema: drop forbidden extra properties, replace
-/// null strings where empty is allowed, and fill missing required properties only with an
-/// allowed empty value. Other values remain for deserialisation and validation to reject.
 pub(crate) fn conform_to_schema(value: &mut serde_json::Value, schema: &serde_json::Value) {
     conform_value(value, schema, schema);
 }
@@ -101,14 +94,12 @@ fn conform_value(
     }
 }
 
-/// No objects, numbers, booleans or nonempty enum members can be inferred from omission.
 fn empty_schema_value(
     schema: &serde_json::Value,
     root: &serde_json::Value,
 ) -> Option<serde_json::Value> {
     use serde_json::{Value, json};
     let schema = dereference(schema, root);
-    // Prefer null for nullable properties, including nullable enums and union branches.
     let null = Value::Null;
     if schema_allows_empty(&null, schema, root) {
         return Some(null);
@@ -145,7 +136,6 @@ fn schema_allows_empty(
     {
         return false;
     }
-    // An explicit type or literal constraint must establish that the value is safe.
     if (schema.get("type").is_none()
         && schema.get("enum").is_none()
         && schema.get("const").is_none())
@@ -168,8 +158,6 @@ fn dereference<'a>(
     mut schema: &'a serde_json::Value,
     root: &'a serde_json::Value,
 ) -> &'a serde_json::Value {
-    // The candidate schema only uses flat root-relative definitions, and element drafts refer to
-    // themselves through them, so one lookup per level is enough.
     while let Some(name) = schema
         .get("$ref")
         .and_then(serde_json::Value::as_str)
@@ -192,10 +180,6 @@ fn union_branches(schema: &serde_json::Value) -> Option<&[serde_json::Value]> {
     })
 }
 
-/// Choose the union branch a value belongs to, or none when the choice is ambiguous so the value
-/// is left untouched. A null belongs to a null branch, a value that fits exactly one branch type
-/// belongs to that branch, and object branches are told apart by their single-valued enum or const
-/// discriminator, such as `kind`.
 fn matching_branch<'a>(
     value: &serde_json::Value,
     branches: &'a [serde_json::Value],
@@ -272,8 +256,6 @@ fn value_fits_type(value: &serde_json::Value, schema: &serde_json::Value) -> boo
     }
 }
 
-/// An empty string is only substituted where the schema does not rule it out: a const, an enum
-/// without `""`, a positive minimum length or any pattern can all forbid it.
 fn empty_string_is_allowed(schema: &serde_json::Value) -> bool {
     if schema
         .get("const")

@@ -35,7 +35,6 @@ impl ApiKey {
         Ok(Self(Some(Arc::new(value))))
     }
 
-    /// Non-secret cache identity; never persist the credential itself.
     pub fn image_access_cache_key(&self) -> String {
         format!("apiKey:{}", desegnos_core::digest(self.expose().as_bytes()))
     }
@@ -68,7 +67,7 @@ pub enum CredentialStorage {
     Session,
 }
 
-#[derive(ts_rs::TS, Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CredentialLocation {
     System,
@@ -76,7 +75,7 @@ pub enum CredentialLocation {
     None,
 }
 
-#[derive(ts_rs::TS, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CredentialInfo {
     pub configured: bool,
@@ -142,14 +141,9 @@ impl Vault for SystemVault {
 struct CredentialState {
     session: Option<ApiKey>,
     suppress_system: bool,
-    /// The last system-keyring read. A keyring that is locked, missing or slow to activate can
-    /// take seconds per lookup, and settings, generation and image checks each read the key, so
-    /// one read is reused: keys this app sets or removes update it, and a failed read expires.
-    /// A key changed by another running instance shows after this one restarts.
     system: Option<(std::time::Instant, Result<Option<ApiKey>>)>,
 }
 
-/// How long a failed keyring read is remembered before the keyring is asked again.
 const FAILED_READ_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 
 impl CredentialState {
@@ -177,39 +171,34 @@ impl Default for CredentialManager {
 }
 
 impl CredentialManager {
+    fn with_service(service: String) -> Self {
+        Self {
+            state: Mutex::new(CredentialState::default()),
+            vault: Box::new(SystemVault { service }),
+        }
+    }
+
     pub fn new() -> Self {
         Self::for_provider(crate::ProviderId::Openai)
     }
 
     pub fn for_provider(provider: crate::ProviderId) -> Self {
-        Self {
-            state: Mutex::new(CredentialState::default()),
-            vault: Box::new(SystemVault {
-                service: provider.service().into(),
-            }),
-        }
+        Self::with_service(provider.service().into())
     }
 
-    /// Custom-server keys belong to the exact base URL, so switching hosts cannot forward a key.
     pub fn for_custom_endpoint(endpoint: &str) -> Self {
-        Self {
-            state: Mutex::new(CredentialState::default()),
-            vault: Box::new(SystemVault {
-                service: format!(
-                    "io.desegnos.custom.{}",
-                    desegnos_core::digest(endpoint.as_bytes())
-                ),
-            }),
-        }
+        Self::with_service(format!(
+            "io.desegnos.custom.{}",
+            desegnos_core::digest(endpoint.as_bytes())
+        ))
     }
 
     pub fn for_images() -> Self {
-        Self {
-            state: Mutex::new(CredentialState::default()),
-            vault: Box::new(SystemVault {
-                service: "io.desegnos.openai.images".into(),
-            }),
-        }
+        Self::with_service("io.desegnos.openai.images".into())
+    }
+
+    pub fn for_web_search() -> Self {
+        Self::with_service("io.desegnos.search.firecrawl".into())
     }
 
     pub fn status(&self) -> CredentialInfo {

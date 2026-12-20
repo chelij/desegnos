@@ -1,4 +1,3 @@
-//! Links worth reading from a fetched home page for brand import: stylesheets and logo images.
 use crate::limits::{MAX_LOGOS, MAX_PHOTOS, MAX_STYLESHEETS, MAX_WEBSITE_LINKS};
 use dom_query::Document;
 
@@ -20,25 +19,11 @@ fn push_url(list: &mut Vec<String>, value: Option<&str>, limit: usize, fragments
     }
 }
 
-/// Logo-like images first (by name, alt text, class or id), then icons and the social preview image.
 pub fn website_links(html: &str) -> WebsiteLinks {
     let doc = Document::from(html);
     let mut links = WebsiteLinks::default();
     let push =
         |list: &mut Vec<String>, value: Option<&str>, limit| push_url(list, value, limit, true);
-    for node in doc.select("link[href]").nodes() {
-        let rel = node
-            .attr("rel")
-            .map(|value| value.to_ascii_lowercase())
-            .unwrap_or_default();
-        if rel.split_whitespace().any(|part| part == "stylesheet") {
-            push(
-                &mut links.stylesheets,
-                node.attr("href").as_deref(),
-                MAX_STYLESHEETS,
-            );
-        }
-    }
     for node in doc.select("img[src]").nodes() {
         let hint = ["src", "alt", "class", "id"]
             .iter()
@@ -58,6 +43,13 @@ pub fn website_links(html: &str) -> WebsiteLinks {
             .attr("rel")
             .map(|value| value.to_ascii_lowercase())
             .unwrap_or_default();
+        if rel.split_whitespace().any(|part| part == "stylesheet") {
+            push(
+                &mut links.stylesheets,
+                node.attr("href").as_deref(),
+                MAX_STYLESHEETS,
+            );
+        }
         if rel.contains("apple-touch-icon") || rel.split_whitespace().any(|part| part == "icon") {
             push(&mut links.logos, node.attr("href").as_deref(), MAX_LOGOS);
         }
@@ -78,9 +70,6 @@ pub fn website_links(html: &str) -> WebsiteLinks {
     links
 }
 
-/// Every asset a rendered page needs, in document order: stylesheets, pictures, scripts,
-/// media, frames and inline-style URLs. The website importer downloads these so the page can
-/// be rendered from the local static server with scripts disabled.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WebsiteAssets {
     pub stylesheets: Vec<String>,
@@ -166,8 +155,6 @@ pub fn website_assets(html: &str) -> WebsiteAssets {
     assets
 }
 
-/// The raw `url(...)` targets in a stylesheet, including `@import` strings. Data URIs are kept
-/// out; callers resolve them against the stylesheet URL and fetch only same-site ones.
 pub fn css_urls(css: &str) -> Vec<String> {
     fn string_end(bytes: &[u8], start: usize) -> usize {
         let mut end = start + 1;

@@ -1,0 +1,40 @@
+{
+  "before": {
+    "display": ":0",
+    "files": [
+      {
+        "path": "/tmp/.X11-unix/X0",
+        "exists": true,
+        "dev": 56,
+        "ino": 27
+      },
+      {
+        "path": "/tmp/.X0-lock",
+        "exists": true,
+        "dev": 56,
+        "ino": 25
+      }
+    ],
+    "connected": true
+  },
+  "after": {
+    "display": ":0",
+    "files": [
+      {
+        "path": "/tmp/.X11-unix/X0",
+        "exists": true,
+        "dev": 56,
+        "ino": 27
+      },
+      {
+        "path": "/tmp/.X0-lock",
+        "exists": true,
+        "dev": 56,
+        "ino": 25
+      }
+    ],
+    "connected": true
+  },
+  "resourceIdentity": "passed",
+  "connection": "passed"
+}

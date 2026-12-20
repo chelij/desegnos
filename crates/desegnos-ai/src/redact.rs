@@ -1,8 +1,6 @@
-//! The one list of what counts as a credential, for provider messages, diagnostic replies and crash reports.
 
 pub const TOKEN_PREFIXES: [&str; 5] = ["sk-", "ghp_", "gho_", "github_pat_", "AIza"];
 
-/// Names that introduce a credential: `name=value` or `name value`.
 pub const SECRET_NAMES: [&str; 10] = [
     "bearer",
     "authorization",
@@ -20,12 +18,10 @@ fn is_jwt(word: &str) -> bool {
     word.starts_with("eyJ") && word.matches('.').count() >= 2
 }
 
-/// A whole word that is itself a credential.
 pub fn is_secret_word(word: &str) -> bool {
     TOKEN_PREFIXES.iter().any(|prefix| word.starts_with(prefix)) || is_jwt(word)
 }
 
-/// Text that mentions a credential anywhere, even inside a longer word.
 pub fn contains_secret(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     SECRET_NAMES.iter().any(|name| lower.contains(name))

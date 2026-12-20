@@ -3,7 +3,7 @@ name = "desegnos-ai"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+license-file.workspace = true
 
 [features]
 default = []
@@ -14,6 +14,7 @@ bytes = "=1.12.1"
 httpdate = "=1.0.3"
 desegnos-core = { path = "../desegnos-core" }
 desegnos-storage = { path = "../desegnos-storage" }
+dom_query = "=0.28.0"
 serde.workspace = true
 serde_json.workspace = true
 base64 = { version = "=0.23.1", default-features = false, features = ["std"] }
@@ -25,7 +26,6 @@ zeroize = { version = "=1.8.2", default-features = false, features = ["alloc"] }
 jsonwebtoken = { version = "=11.1.0", default-features = false, features = ["aws_lc_rs"] }
 sha2.workspace = true
 uuid.workspace = true
-ts-rs.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 keyring = { version = "=3.6.3", default-features = false, features = ["sync-secret-service", "crypto-rust"] }

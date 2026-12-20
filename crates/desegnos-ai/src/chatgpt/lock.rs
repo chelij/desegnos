@@ -6,7 +6,6 @@ use std::{
 };
 
 const POLL: Duration = Duration::from_millis(25);
-// Metadata operations are short; refresh leases can cover a network round trip.
 const METADATA_WAIT: Duration = Duration::from_secs(5);
 const LEASE_WAIT: Duration = crate::net::IDLE;
 

@@ -1,4 +1,4 @@
-//! Desegnos storage: the project database, folders, exports and import sources.
+mod checkpoint_queue;
 pub mod identity_source;
 pub mod project_db;
 pub mod project_folder;
@@ -8,15 +8,16 @@ mod source_files;
 pub mod system_tools;
 pub mod website_export;
 pub mod website_snapshot;
+pub use checkpoint_queue::{CheckpointQueue, CheckpointStatus};
 use desegnos_core::{Error, Result};
 pub use identity_source::{
     IdentitySource, IdentitySourceAsset, IdentitySourceFile, SkipReason, SkippedFile,
     collect_identity_source, identity_source_from_files,
 };
 pub use project_db::{
-    AutosaveProject, BranchSummary, CompactReport, FileStamp, LoadedProject, ProjectDatabase,
-    ProjectHistoryView, SaveFailure, SaveFailureKind, VersionSummary, load_project, read_autosave,
-    remove_project_files,
+    AutosaveProject, AutosaveSummary, BranchSummary, CompactReport, FileStamp, LoadedProject,
+    ProjectDatabase, ProjectHistoryView, SaveFailure, SaveFailureKind, VersionSummary,
+    load_project, read_autosave, read_autosave_summary, remove_project_files,
 };
 pub use project_folder::{create_project_folder, project_in_folder, sanitize_project_name};
 use std::{
@@ -62,8 +63,6 @@ fn atomic_write(
     sync_parent(path)
 }
 
-/// `atomic_write` without the directory fsync, so a batch of files in one directory pays for a
-/// single one. The caller must sync the directory before the files are referenced.
 fn atomic_write_unsynced(
     path: &Path,
     write: impl FnOnce(&mut File) -> Result<()>,
@@ -134,7 +133,6 @@ fn sync_parent(path: &Path) -> Result<()> {
 fn sync_directory(directory: &Path) -> Result<()> {
     #[cfg(unix)]
     File::open(directory).map_err(io)?.sync_all().map_err(io)?;
-    // Portable Rust has no directory flush operation on Windows.
     #[cfg(not(unix))]
     let _ = directory;
     Ok(())

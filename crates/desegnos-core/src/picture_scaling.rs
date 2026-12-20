@@ -1,15 +1,25 @@
-//! Picture sizes around generation: a small preview for the AI, and after generation a copy
-//! scaled to the size the page shows it at. GIFs are left as they are (they may be animated).
 use crate::limits::{AI_PREVIEW_BYTES, AI_PREVIEW_EDGE};
 #[cfg(test)]
 use base64::{Engine, engine::general_purpose::STANDARD};
-use image::{DynamicImage, ImageDecoder, ImageReader, imageops::FilterType};
+use image::{
+    DynamicImage, GenericImageView, ImageDecoder, ImageReader, Rgb, RgbImage, imageops::FilterType,
+    metadata::Orientation,
+};
 
-/// Rendered pictures keep twice their CSS size so they stay sharp on high-density screens.
 const DISPLAY_DENSITY: u32 = 2;
 
 fn decode(data_uri: &str) -> crate::Result<DynamicImage> {
     let (mime, bytes) = crate::limits::decode_image_data_uri(data_uri)?;
+    decode_bytes(mime, &bytes)
+}
+
+fn decode_bytes(mime: &str, bytes: &[u8]) -> crate::Result<DynamicImage> {
+    let (mut picture, orientation) = decode_raster(mime, bytes)?;
+    picture.apply_orientation(orientation);
+    Ok(picture)
+}
+
+fn decode_raster(mime: &str, bytes: &[u8]) -> crate::Result<(DynamicImage, Orientation)> {
     crate::validation::ensure(
         matches!(mime, "image/png" | "image/jpeg" | "image/webp"),
         "This image format cannot be scaled.",
@@ -26,14 +36,10 @@ fn decode(data_uri: &str) -> crate::Result<DynamicImage> {
             && u64::from(width) * u64::from(height) <= crate::limits::MAX_IMAGE_PIXELS,
         "The image exceeds the pixel limit.",
     )?;
-    // Browsers show camera pictures upright, so re-encoded copies must too.
-    let orientation = decoder
-        .orientation()
-        .unwrap_or(image::metadata::Orientation::NoTransforms);
-    let mut picture = DynamicImage::from_decoder(decoder)
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    let picture = DynamicImage::from_decoder(decoder)
         .map_err(|error| crate::Error(format!("Cannot decode image: {error}")))?;
-    picture.apply_orientation(orientation);
-    Ok(picture)
+    Ok((picture, orientation))
 }
 
 fn encode(picture: &DynamicImage, jpeg_quality: u8) -> Option<(Vec<u8>, &'static str)> {
@@ -67,7 +73,6 @@ fn flattened(picture: &DynamicImage) -> DynamicImage {
     DynamicImage::ImageRgb8(DynamicImage::ImageRgba8(flat).to_rgb8())
 }
 
-/// Share of pixels with visible transparency (alpha below 250).
 fn transparent_share(picture: &DynamicImage) -> f64 {
     if !picture.color().has_alpha() {
         return 0.0;
@@ -118,7 +123,6 @@ pub(crate) fn picture_for_request(data_uri: &str) -> crate::Result<Option<(Pictu
     Ok(Some((facts, preview)))
 }
 
-/// Optional display preview; request freezing reports decoding failures to the caller.
 #[cfg(test)]
 fn ai_preview(data_uri: &str) -> Option<String> {
     picture_for_request(data_uri)
@@ -144,31 +148,150 @@ fn preview(picture: DynamicImage) -> Option<String> {
         if bytes.len() <= AI_PREVIEW_BYTES {
             return Some(crate::limits::image_data_uri(mime, &bytes));
         }
-        // PNG cannot trade quality for size; keep shrinking until it fits.
         let next = (edge * 3 / 4).max(1);
         picture = picture.resize(next, next, FilterType::Triangle);
     }
 }
 
-/// A copy no wider than `DISPLAY_DENSITY` times the CSS width it is shown at. None when the
-/// original is already that small, cannot be decoded, or the copy would not be smaller.
 pub fn scaled_for_display(data_uri: &str, display_width: u32) -> crate::Result<Option<String>> {
-    let (mime, _) = crate::limits::decode_image_data_uri(data_uri)?;
+    scaled_with(
+        data_uri,
+        display_width.max(1).saturating_mul(DISPLAY_DENSITY),
+        FilterType::CatmullRom,
+    )
+}
+
+pub fn scaled_to_width(data_uri: &str, target: u32) -> crate::Result<Option<String>> {
+    scaled_with(data_uri, target, FilterType::Triangle)
+}
+
+pub(crate) fn scaled_bytes_for_display(
+    mime: &str,
+    bytes: &[u8],
+    display_width: u32,
+) -> crate::Result<Option<(Vec<u8>, &'static str)>> {
+    scaled_bytes(
+        mime,
+        bytes,
+        display_width.max(1).saturating_mul(DISPLAY_DENSITY),
+        FilterType::CatmullRom,
+    )
+}
+
+fn scaled_with(
+    data_uri: &str,
+    target: u32,
+    filter: FilterType,
+) -> crate::Result<Option<String>> {
+    let (mime, bytes) = crate::limits::decode_image_data_uri(data_uri)?;
+    let Some((bytes, mime)) = scaled_bytes(mime, &bytes, target, filter)? else {
+        return Ok(None);
+    };
+    let uri = crate::limits::image_data_uri(mime, &bytes);
+    Ok((uri.len() < data_uri.len()).then_some(uri))
+}
+
+fn scaled_bytes(
+    mime: &str,
+    bytes: &[u8],
+    target: u32,
+    filter: FilterType,
+) -> crate::Result<Option<(Vec<u8>, &'static str)>> {
     if matches!(mime, "image/gif" | "image/svg+xml") {
         return Ok(None);
     }
-    let target = display_width.max(1).saturating_mul(DISPLAY_DENSITY);
-    let picture = decode(data_uri)?;
+    let target = target.max(1);
+    let picture = decode_bytes(mime, bytes)?;
     if picture.width() <= target {
         return Ok(None);
     }
     let height = (u64::from(picture.height()) * u64::from(target) / u64::from(picture.width()))
         .max(1) as u32;
-    let scaled = picture.resize_exact(target, height, FilterType::Lanczos3);
-    let (bytes, mime) = encode(&scaled, 85)
-        .ok_or_else(|| crate::Error("Cannot encode the resized image.".into()))?;
-    let uri = crate::limits::image_data_uri(mime, &bytes);
-    Ok((uri.len() < data_uri.len()).then_some(uri))
+    let scaled = picture.resize_exact(target, height, filter);
+    encode(&scaled, 85)
+        .map(Some)
+        .ok_or_else(|| crate::Error("Cannot encode the resized image.".into()))
+}
+
+pub fn thumbnail_data_uri(data_uri: &str, edge: u32) -> crate::Result<Option<String>> {
+    Ok(thumbnail_bytes(data_uri, edge)?
+        .map(|(mime, bytes)| crate::limits::image_data_uri(mime, &bytes)))
+}
+
+pub fn thumbnail_bytes(
+    data_uri: &str,
+    edge: u32,
+) -> crate::Result<Option<(&'static str, Vec<u8>)>> {
+    let (mime, bytes) = crate::limits::decode_image_data_uri(data_uri)?;
+    if matches!(mime, "image/gif" | "image/svg+xml") {
+        return Ok(None);
+    }
+    let (mut picture, orientation) = decode_raster(mime, &bytes)?;
+    let edge = edge.max(1);
+    if picture.width() <= edge && picture.height() <= edge {
+        return Ok(None);
+    }
+    let thumbnail = if mime == "image/jpeg"
+        && let DynamicImage::ImageRgb8(pixels) = &picture
+        && let Some(rotated) = rotated_jpeg_thumbnail(pixels, orientation, edge)
+    {
+        rotated.into()
+    } else {
+        picture.apply_orientation(orientation);
+        picture.thumbnail(edge, edge)
+    };
+    encode(&thumbnail, 80)
+        .map(|(bytes, mime)| Some((mime, bytes)))
+        .ok_or_else(|| crate::Error("Cannot encode the thumbnail.".into()))
+}
+
+struct TransposedRgb<'a, const REVERSE_X: bool, const REVERSE_Y: bool>(&'a RgbImage);
+
+impl<const REVERSE_X: bool, const REVERSE_Y: bool> GenericImageView
+    for TransposedRgb<'_, REVERSE_X, REVERSE_Y>
+{
+    type Pixel = Rgb<u8>;
+
+    fn dimensions(&self) -> (u32, u32) {
+        (self.0.height(), self.0.width())
+    }
+
+    fn get_pixel(&self, x: u32, y: u32) -> Self::Pixel {
+        let source_x = if REVERSE_X { self.0.width() - 1 - y } else { y };
+        let source_y = if REVERSE_Y {
+            self.0.height() - 1 - x
+        } else {
+            x
+        };
+        *self.0.get_pixel(source_x, source_y)
+    }
+
+    fn buffer_with_dimensions(&self, width: u32, height: u32) -> RgbImage {
+        self.0.buffer_with_dimensions(width, height)
+    }
+}
+
+fn rotated_jpeg_thumbnail(
+    picture: &RgbImage,
+    orientation: Orientation,
+    edge: u32,
+) -> Option<RgbImage> {
+    let (width, height) = (f64::from(picture.height()), f64::from(picture.width()));
+    let scale = (f64::from(edge) / width).min(f64::from(edge) / height);
+    let width = ((width * scale).round() as u32).max(1);
+    let height = ((height * scale).round() as u32).max(1);
+    macro_rules! thumbnail {
+        ($x:literal, $y:literal) => {
+            image::imageops::thumbnail(&TransposedRgb::<$x, $y>(picture), width, height)
+        };
+    }
+    Some(match orientation {
+        Orientation::Rotate90FlipH => thumbnail!(false, false),
+        Orientation::Rotate90 => thumbnail!(false, true),
+        Orientation::Rotate270FlipH => thumbnail!(true, true),
+        Orientation::Rotate270 => thumbnail!(true, false),
+        _ => return None,
+    })
 }
 
 #[cfg(test)]
@@ -196,6 +319,129 @@ mod tests {
         let bytes = STANDARD.decode(uri.split_once(',').unwrap().1).unwrap();
         let picture = image::load_from_memory(&bytes).unwrap();
         (picture.width(), picture.height(), bytes.len())
+    }
+
+    #[test]
+    fn byte_preparation_preserves_uri_output_and_rejections() {
+        let mut picture = image::RgbaImage::new(128, 96);
+        let mut seed = 5_u32;
+        for pixel in picture.pixels_mut() {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            *pixel = image::Rgba(seed.to_le_bytes());
+        }
+        let image = DynamicImage::ImageRgba8(picture);
+        let mut cases = vec![];
+        for (format, mime) in [
+            (image::ImageFormat::Png, "image/png"),
+            (image::ImageFormat::WebP, "image/webp"),
+            (image::ImageFormat::Jpeg, "image/jpeg"),
+        ] {
+            let mut bytes = std::io::Cursor::new(Vec::new());
+            if format == image::ImageFormat::Jpeg {
+                image.to_rgb8().write_to(&mut bytes, format).unwrap();
+            } else {
+                image.write_to(&mut bytes, format).unwrap();
+            }
+            cases.push((mime, bytes.into_inner()));
+        }
+        cases.extend([
+            ("image/gif", STANDARD.decode("R0lGODlhAQABAAAAACw=").unwrap()),
+            (
+                "image/svg+xml",
+                br#"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><rect width="32" height="32"/></svg>"#
+                    .to_vec(),
+            ),
+            ("image/jpeg", cases[0].1.clone()),
+            ("image/png", cases[0].1[..33].to_vec()),
+            ("image/avif", cases[0].1.clone()),
+            ("image/png", Vec::new()),
+        ]);
+        for (mime, bytes) in cases {
+            for width in [0, 19, 64, u32::MAX] {
+                let legacy = crate::Project::prepare_picture(
+                    &crate::limits::image_data_uri(mime, &bytes),
+                    width,
+                );
+                let prepared = crate::Project::prepare_picture_bytes(mime, &bytes, width);
+                assert_eq!(
+                    legacy.map_err(|err| err.to_string()),
+                    prepared.map_err(|err| err.to_string()),
+                    "{mime} at width {width}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn thumbnail_exif_orientation_matches_full_size_transform() {
+        let png_data_uri = png(427, 309);
+        let (jpeg, mime) = encode(&decode(&png_data_uri).unwrap(), 81).unwrap();
+        let raw = image::load_from_memory(&jpeg).unwrap();
+        for (tag, orientation) in [
+            (1, Orientation::NoTransforms),
+            (2, Orientation::FlipHorizontal),
+            (3, Orientation::Rotate180),
+            (4, Orientation::FlipVertical),
+            (5, Orientation::Rotate90FlipH),
+            (6, Orientation::Rotate90),
+            (7, Orientation::Rotate270FlipH),
+            (8, Orientation::Rotate270),
+        ] {
+            let mut with_exif = jpeg[..2].to_vec();
+            with_exif.extend_from_slice(&[
+                0xff, 0xe1, 0, 34, b'E', b'x', b'i', b'f', 0, 0, b'I', b'I', 42, 0, 8, 0, 0, 0, 1,
+                0, 0x12, 1, 3, 0, 1, 0, 0, 0, tag, 0, 0, 0, 0, 0, 0, 0,
+            ]);
+            with_exif.extend_from_slice(&jpeg[2..]);
+            let uri = crate::limits::image_data_uri(mime, &with_exif);
+            let mut oriented = raw.clone();
+            oriented.apply_orientation(orientation);
+            for edge in [0, 1, 67, 309, 320, 426, 427, u32::MAX] {
+                let effective = edge.max(1);
+                let expected = (oriented.width().max(oriented.height()) > effective)
+                    .then(|| encode(&oriented.thumbnail(effective, effective), 80).unwrap())
+                    .map(|(bytes, mime)| (mime, bytes));
+                assert_eq!(
+                    thumbnail_bytes(&uri, edge).unwrap(),
+                    expected,
+                    "EXIF {tag}, {edge}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn thumbnail_fallback_preserves_alpha_and_rejections() {
+        let mut pixels = image::RgbaImage::from_pixel(47, 39, image::Rgba([21, 45, 67, 122]));
+        pixels.put_pixel(0, 0, image::Rgba([5, 7, 9, 0]));
+        let original = DynamicImage::ImageRgba8(pixels);
+        for (format, mime) in [
+            (image::ImageFormat::Png, "image/png"),
+            (image::ImageFormat::WebP, "image/webp"),
+        ] {
+            let mut data = std::io::Cursor::new(Vec::new());
+            original.write_to(&mut data, format).unwrap();
+            let uri = crate::limits::image_data_uri(mime, data.get_ref());
+            let (expected, expected_mime) =
+                encode(&decode(&uri).unwrap().thumbnail(21, 21), 80).unwrap();
+            assert_eq!(expected_mime, "image/png");
+            assert_eq!(
+                thumbnail_bytes(&uri, 21).unwrap(),
+                Some((expected_mime, expected))
+            );
+            assert!(thumbnail_bytes(&uri, 47).unwrap().is_none());
+        }
+        for uri in [
+            "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7",
+            &crate::limits::image_data_uri(
+                "image/svg+xml",
+                br#"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><rect width="32" height="32"/></svg>"#,
+            ),
+        ] {
+            assert!(thumbnail_bytes(uri, 21).unwrap().is_none());
+        }
+        assert!(thumbnail_bytes("data:image/jpeg;base64,abcd", 21).is_err());
+        assert!(thumbnail_bytes("data:image/avif;base64,AAAA", 21).is_err());
     }
 
     #[test]

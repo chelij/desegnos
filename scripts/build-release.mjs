@@ -3,24 +3,82 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { toolchainEnvironment } from './toolchain.mjs';
 import { runCommand } from './run.mjs';
+import { cefWorkerExecutable, prepareCef } from './prepare-cef.mjs';
+import { packageRelease, resolveTargetInfo } from './package-release.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 
-// Local rebuilds skip link-time optimization and use parallel, incremental codegen: about a
-// minute instead of four after a change. --dist keeps the full release profile for publishing.
-export const localProfile = { CARGO_PROFILE_RELEASE_LTO: 'false', CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16', CARGO_PROFILE_RELEASE_INCREMENTAL: 'true' };
+export const localProfile = {
+  CARGO_PROFILE_RELEASE_LTO: 'false',
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16',
+  CARGO_PROFILE_RELEASE_INCREMENTAL: 'true',
+};
 
-export async function buildRelease({ run = (program, args, options) => runCommand(program, args, { ...options, cwd: root }), inspect = stat, env = toolchainEnvironment(), platform = process.platform, dist = false } = {}) {
-  await run(process.execPath, [join(root, 'scripts/run.mjs'), 'tauri', 'build', '--no-bundle', '--features', 'custom-protocol'], { env: dist ? env : { ...env, ...localProfile } });
-  const metadata = JSON.parse(await run('cargo', ['metadata', '--offline', '--no-deps', '--format-version', '1'], { env, capture: true }));
+export async function buildRelease({
+  run = (program, args, options) => runCommand(program, args, { ...options, cwd: options?.cwd ?? root }),
+  inspect = stat,
+  prepareCefFn = prepareCef,
+  packageFn = packageRelease,
+  env = toolchainEnvironment(),
+  platform = process.platform,
+  arch = process.arch,
+  dist = false,
+  bundle = true,
+} = {}) {
+  const buildEnv = dist ? env : { ...env, ...localProfile };
   const target = env.CARGO_BUILD_TARGET;
-  const windows = target ? target.includes('windows') : platform === 'win32';
-  const binary = join(metadata.target_directory, ...(target ? [target] : []), 'release', windows ? 'desegnos.exe' : 'desegnos');
+  const { targetPlatform, targetArch } = resolveTargetInfo(target, platform, arch);
+  const metadata = JSON.parse(await run('cargo', ['metadata', '--offline', '--no-deps', '--format-version', '1'], { env, capture: true }));
+  const output = join(metadata.target_directory, ...(target ? [target] : []), 'release');
+  const windows = targetPlatform === 'win32';
+  const binary = join(output, windows ? 'desegnos.exe' : 'desegnos');
+  const editor = join(output, windows ? 'desegnos-gpui.exe' : 'desegnos-gpui');
+  const cefDir = join(output, 'cef');
+  const cefWorker = join(cefDir, cefWorkerExecutable(targetPlatform));
+
+  await prepareCefFn({
+    destination: cefDir,
+    required: true,
+    env: buildEnv,
+    platform: targetPlatform,
+    arch: targetArch === 'aarch64' ? 'arm64' : 'x64',
+  });
+  await run('cargo', ['build', '--locked', '-p', 'desegnos-ui', '-p', 'desegnos-desktop', '--release', ...(target ? ['--target', target] : [])], { env: buildEnv });
+
+  await inspect(editor);
+  await inspect(cefWorker);
   const information = await inspect(binary);
   console.log(`${binary}: ${information.size} bytes; modified ${information.mtime.toISOString()}`);
-  if (platform === 'linux' && (!target || target.includes('linux'))) {
-    await run(process.execPath, [join(root, 'scripts/startup-test.mjs'), '--binary', binary], { env });
-  } else console.log('Skipping guarded Xvfb startup check: it requires a Linux host and Linux executable.');
+  console.log(`CEF runtime: ${cefWorker}`);
+
+  let artifacts = [];
+  if (bundle && targetPlatform === platform) {
+    const packaged = await packageFn({
+      target,
+      allFormats: false,
+      sign: false,
+      skipBuild: true,
+      env: buildEnv,
+      platform,
+      arch,
+      run,
+      prepareCefFn,
+    });
+    artifacts = packaged.artifacts;
+    for (const artifact of artifacts) {
+      const info = await inspect(artifact);
+      console.log(`Package: ${artifact} (${info.size} bytes)`);
+    }
+  }
+
+  if (platform === 'linux' && targetPlatform === 'linux') {
+    await run(process.execPath, [join(root, 'tests/native/linux-launcher.mjs')], {
+      env: { ...env, DESEGNOS_LAUNCHER_BINARY: binary },
+    });
+  } else {
+    console.log('Skipping Linux launcher verification: it requires a Linux host and Linux executable.');
+  }
+  return { binary, editor, cefWorker, artifacts };
 }
 
 const entry = process.argv[1] && resolve(process.argv[1]);

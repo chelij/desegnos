@@ -1,9 +1,9 @@
 use crate::model::normalized_swatch;
 use crate::model::{attachment_id, reference_picture_name};
 use crate::{
-    Error, Result, limits::MAX_REFERENCE_ITEMS, model::PageSize, model::PendingRequest,
-    model::Project, model::Rect, model::ReferenceItem, model::ReferenceKind,
-    model::ReferencePlacement, model::RequestTarget, validation::ensure,
+    Error, Result, limits::MAX_REFERENCE_ITEMS, model::PendingRequest, model::Project, model::Rect,
+    model::ReferenceItem, model::ReferenceKind, model::ReferencePlacement, model::RequestTarget,
+    validation::ensure,
 };
 use std::collections::BTreeSet;
 use uuid::Uuid;
@@ -35,8 +35,8 @@ impl Project {
         }
         if let ReferenceKind::Image { picture, .. } = &mut item.kind {
             if let Some(uri) = picture_data_uri {
-                let id = crate::project_assets::store_picture_uri(&uri)?;
-                self.pictures.insert(id, std::sync::Arc::from(uri.as_str()));
+                let (id, data) = crate::project_assets::store_picture_data(&uri)?;
+                self.pictures.insert(id, data);
                 *picture = id;
             }
         } else {
@@ -45,19 +45,16 @@ impl Project {
                 "Only a reference picture takes picture bytes.",
             )?;
         }
-        ensure(
-            self.reference.len() < MAX_REFERENCE_ITEMS,
+        crate::validation::admit!(
+            self.reference,
+            item,
+            MAX_REFERENCE_ITEMS,
             format!(
                 "A reference holds at most {} items.",
                 crate::limits::MAX_REFERENCE_ITEMS
             ),
-        )?;
-        ensure(
-            !self.reference.iter().any(|existing| existing.id == item.id),
-            "This reference item already exists.",
-        )?;
-        self.reference.push(item);
-        Ok(())
+            "This reference item already exists."
+        )
     }
 
     pub(crate) fn update_reference_item(
@@ -73,27 +70,10 @@ impl Project {
         let item = self.reference_mut(item_id)?;
         if let Some(rect) = rect {
             if (rect.width != item.rect.width || rect.height != item.rect.height)
-                && let ReferenceKind::Element { element, size } = &mut item.kind
+                && let ReferenceKind::Element { element } = &mut item.kind
             {
-                let resized = Rect {
-                    width: rect.width,
-                    height: rect.height,
-                    ..element.rect
-                };
-                if let Some(size) = size {
-                    let original = element
-                        .overrides
-                        .get(size)
-                        .and_then(|over| over.rect)
-                        .unwrap_or(element.rect);
-                    element.overrides.entry(*size).or_default().rect = Some(Rect {
-                        width: rect.width,
-                        height: rect.height,
-                        ..original
-                    });
-                } else {
-                    element.rect = resized;
-                }
+                element.rect.width = rect.width;
+                element.rect.height = rect.height;
             }
             item.rect = rect;
         }
@@ -143,8 +123,6 @@ impl Project {
         Ok(())
     }
 
-    /// Moving a layer into reference preserves its complete editable tree. Requests follow
-    /// their targets into reference, rather than turning layer names into prompts.
     pub(crate) fn element_to_reference(
         &mut self,
         page_id: Uuid,
@@ -156,13 +134,8 @@ impl Project {
             rect.width >= 0.0 && rect.height >= 0.0,
             "Layer dimensions cannot be negative.",
         )?;
-        let page = self.page_mut(page_id)?;
-        ensure(
-            size_id.is_none_or(|id| page.sizes.iter().any(|size| size.id == id)),
-            "This boundary size no longer exists.",
-        )?;
-        let size_id = size_id.filter(|id| *id != page.base_size_id());
-        let element = crate::elements::remove_element(&mut page.elements, element_id)
+        let roots = self.edit_roots_mut(page_id, size_id, [element_id])?;
+        let element = crate::elements::remove_element(roots, element_id)
             .ok_or_else(|| Error("This layer no longer exists.".into()))?;
         let item_id = Uuid::new_v4();
         fn contains(element: &crate::elements::Element, id: Uuid) -> bool {
@@ -185,7 +158,6 @@ impl Project {
             },
             kind: ReferenceKind::Element {
                 element: Box::new(element),
-                size: size_id,
             },
         });
         Ok(())
@@ -233,7 +205,6 @@ impl Project {
                         None,
                         Some(url.clone()),
                     ),
-                    // Reference pictures travel by name only; their bytes never leave the project.
                     ReferenceKind::Image { picture, name } => (
                         reference_picture_name(*picture, name),
                         crate::attachments::AttachmentKind::Text,
@@ -336,43 +307,7 @@ impl Project {
         let mut request: Option<(String, Vec<crate::attachments::RequestAttachment>)> = None;
         let restored = matches!(&item.kind, ReferenceKind::Element { .. });
         let mut element = match item.kind {
-            ReferenceKind::Element { element, size } => {
-                let mut element = *element;
-                let page = self.page(page_id)?;
-                // On a different page, carry the visible design into the destination rather
-                // than leaving overrides tied to sizes that page does not own.
-                fn rebase(
-                    element: &mut crate::elements::Element,
-                    sizes: &[PageSize],
-                    source: Option<Uuid>,
-                ) {
-                    if element
-                        .overrides
-                        .keys()
-                        .any(|id| !sizes.iter().any(|size| size.id == *id))
-                    {
-                        if let Some(over) = source.and_then(|id| element.overrides.get(&id)) {
-                            if let Some(rect) = over.rect {
-                                element.rect = rect;
-                            }
-                            if let Some(style) = &over.style {
-                                element.style = style.clone();
-                            }
-                            if let Some(layout) = &over.layout {
-                                element.layout = layout.clone();
-                            }
-                        }
-                        element
-                            .overrides
-                            .retain(|id, _| sizes.iter().any(|size| size.id == *id));
-                    }
-                    for child in &mut element.children {
-                        rebase(child, sizes, source);
-                    }
-                }
-                rebase(&mut element, &page.sizes, size);
-                element
-            }
+            ReferenceKind::Element { element } => *element,
             ReferenceKind::Image { picture, .. } => {
                 let mut element =
                     crate::element_edit::empty_element(crate::elements::ElementKind::Image, rect);
@@ -417,40 +352,23 @@ impl Project {
                 element
             }
         };
-        let page = self.page(page_id)?;
-        ensure(
-            size_id.is_none_or(|id| page.sizes.iter().any(|size| size.id == id)),
-            "This boundary size no longer exists.",
-        )?;
         if restored {
-            if let Some(size) = size_id.filter(|id| *id != page.base_size_id()) {
-                let original = element
-                    .overrides
-                    .get(&size)
-                    .and_then(|over| over.rect)
-                    .unwrap_or(element.rect);
-                element.overrides.entry(size).or_default().rect = Some(Rect {
-                    x: rect.x,
-                    y: rect.y,
-                    ..original
-                });
-            } else {
-                element.rect.x = rect.x;
-                element.rect.y = rect.y;
-            }
+            element.rect.x = rect.x;
+            element.rect.y = rect.y;
         } else {
             element.rect = rect;
         }
-        let page = self.page_mut(page_id)?;
-        page.elements.push(element.clone());
-        let target_size = size_id.or(Some(page.base_size_id()));
+        let target_size = self.edit_layout_id(page_id, size_id, [])?;
+        let element_id = element.id;
+        self.edit_roots_mut(page_id, Some(target_size), [])?
+            .push(element);
         for request in &mut self.requests {
             for target in &mut request.targets {
                 if matches!(target, RequestTarget::Reference { id } if *id == item_id) {
                     *target = RequestTarget::Element {
                         page: page_id,
-                        size: target_size,
-                        id: element.id,
+                        size: Some(target_size),
+                        id: element_id,
                     };
                 }
             }
@@ -463,8 +381,8 @@ impl Project {
                 attachments,
                 targets: vec![RequestTarget::Element {
                     page: page_id,
-                    size: target_size,
-                    id: element.id,
+                    size: Some(target_size),
+                    id: element_id,
                 }],
                 area: None,
                 requested_at: "reference".into(),

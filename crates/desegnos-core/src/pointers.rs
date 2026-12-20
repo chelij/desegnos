@@ -1,39 +1,45 @@
-//! Pointers: intent and permission made durable.
-//!
-//! The comment is the specification. A change pointer grants its source request permission to
-//! edit its target layer; a reference pointer only lets the request read it as context. Simple
-//! comments are classified into a Play action by generation.
-//! Clashes are derived from the project alone, so the canvas and the AI conversation agree.
 use crate::{
-    model::Pointer, model::PointerSource, model::PointerTarget, model::Project,
+    model::Page, model::Pointer, model::PointerSource, model::PointerTarget, model::Project,
     model::ReferenceKind,
 };
 use serde::Serialize;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use uuid::Uuid;
 
-#[derive(ts_rs::TS, Debug, Clone, Copy, Serialize, PartialEq, Eq)]
-#[ts(rename = "PointerStateKind")]
+pub(crate) fn layer_trees(
+    page: &Page,
+    size_id: Option<Uuid>,
+) -> impl Iterator<Item = &[crate::Element]> {
+    page.sizes.iter()
+        .filter(move |size| size_id.is_none_or(|id| id == size.id))
+        .map(|size| size.elements.as_slice())
+}
+
+pub(crate) fn layer_on_page(
+    page: &Page,
+    size_id: Option<Uuid>,
+    id: Uuid,
+) -> Option<&crate::Element> {
+    layer_trees(page, size_id).find_map(|roots| crate::elements::find_element(roots, id))
+}
+
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum PointerState {
     Unwired,
     NeedsGenerating,
     NeedsExporting,
     CodeChanged,
-    /// Its generated code still matches the fingerprint recorded with it, or it has been
-    /// classified as a simple Play action.
     Wired,
     Contradicts,
     Broken,
 }
 
-/// One pointer's derived state, recomputed whenever project content changes.
-#[derive(ts_rs::TS, Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct PointerStateView {
     pub id: Uuid,
     pub state: PointerState,
-    /// The other pointers this one contradicts, in project order.
     pub clash_with: Vec<Uuid>,
 }
 
@@ -43,8 +49,6 @@ pub fn pointer_needs_classifying(pointer: &Pointer) -> bool {
         && pointer.play_comment != pointer.comment
 }
 
-/// The comment, endpoints and kind may change without the id, so generation treats them as
-/// context.
 pub fn pointer_context_value(project: &Project, pointer: &Pointer) -> serde_json::Value {
     serde_json::json!({
         "id": pointer.id,
@@ -61,7 +65,6 @@ pub fn pointer_grants_change(pointer: &Pointer) -> bool {
     pointer.kind == crate::model::PointerKind::Change
 }
 
-/// A precise, human-readable description of what a pointer may read or change.
 pub fn pointer_target_description(
     project: &Project,
     target: &PointerTarget,
@@ -75,12 +78,12 @@ pub fn pointer_target_description(
         PointerTarget::Element {
             page_id,
             element_id,
-            ..
+            size_id,
         } => {
             let Some(page) = project.pages.iter().find(|page| page.id == *page_id) else {
                 return "A layer on a page that no longer exists.".into();
             };
-            let Some(element) = crate::elements::find_element(&page.elements, *element_id) else {
+            let Some(element) = layer_on_page(page, *size_id, *element_id) else {
                 return format!(
                     "A layer on {} ({}) that no longer exists.",
                     page.name, page.path
@@ -129,8 +132,7 @@ pub fn pointer_target_value(
             size_id,
         } => {
             let page = project.pages.iter().find(|page| page.id == *page_id);
-            let element =
-                page.and_then(|page| crate::elements::find_element(&page.elements, *element_id));
+            let element = page.and_then(|page| layer_on_page(page, *size_id, *element_id));
             serde_json::json!({
                 "kind": "element",
                 "pageId": page_id,
@@ -200,7 +202,6 @@ fn short(value: &str, limit: usize) -> String {
     short
 }
 
-/// The reference items a pointer reads: its target, or both ends when it points at one.
 pub fn pointed_reference_ids(project: &Project, pointer: &Pointer) -> Vec<Uuid> {
     let mut ids = Vec::new();
     if let PointerTarget::Reference { item_id } = &pointer.to
@@ -211,17 +212,7 @@ pub fn pointed_reference_ids(project: &Project, pointer: &Pointer) -> Vec<Uuid> 
     ids
 }
 
-fn collect_ids(elements: &[crate::elements::Element], ids: &mut BTreeSet<Uuid>) {
-    for element in elements {
-        ids.insert(element.id);
-        collect_ids(&element.children, ids);
-    }
-}
-
 impl Project {
-    /// Element ids a request on this layer may change: its own subtree plus the targets of
-    /// change pointers whose source is this layer or one of its descendants. Reference pointers
-    /// only travel as context and grant nothing here.
     pub fn editable_element_ids(
         &self,
         page_id: Uuid,
@@ -229,17 +220,21 @@ impl Project {
     ) -> (BTreeSet<Uuid>, BTreeSet<Uuid>) {
         let mut elements = self.element_subtree_ids(element_id);
         let mut pages = BTreeSet::new();
+        let layout = self.layout_owner(element_id);
+        let within = |size: Option<Uuid>| {
+            size.is_none_or(|size| layout == Some((page_id, size)))
+        };
         for pointer in &self.pointers {
             let source_matches = match &pointer.from {
                 PointerSource::Element {
                     page_id: source_page_id,
                     element_id: source_element,
-                    ..
-                } => *source_page_id == page_id && elements.contains(source_element),
+                    size_id,
+                } => *source_page_id == page_id && within(*size_id) && elements.contains(source_element),
                 PointerSource::Boundary {
                     page_id: source_page_id,
-                    ..
-                } => *source_page_id == page_id,
+                    size_id,
+                } => *source_page_id == page_id && within(*size_id),
             };
             if !source_matches || !pointer_grants_change(pointer) {
                 continue;
@@ -248,16 +243,27 @@ impl Project {
                 PointerTarget::Element {
                     page_id: target_page,
                     element_id: target_element,
-                    ..
+                    size_id,
                 } => {
+                    if !self.layout_owner(*target_element).is_some_and(|(owner, size)| {
+                            owner == *target_page && size_id.is_none_or(|id| id == size)
+                        })
+                    {
+                        continue;
+                    }
                     elements.extend(self.element_subtree_ids(*target_element));
                     pages.insert(*target_page);
                 }
-                PointerTarget::Boundary { page_id, .. } => {
+                PointerTarget::Boundary { page_id, size_id } => {
                     pages.insert(*page_id);
                     if let Some(page) = self.pages.iter().find(|page| page.id == *page_id) {
-                        for root in &page.elements {
-                            collect_ids(std::slice::from_ref(root), &mut elements);
+                        // An unqualified boundary stays on the source layout on the same
+                        // page; on a different page it refers to its base layout.
+                        let target = Some(size_id
+                            .or_else(|| layout.filter(|(source, _)| source == page_id).map(|(_, size)| size))
+                            .unwrap_or_else(|| page.base_size_id()));
+                        for roots in layer_trees(page, target) {
+                            crate::elements::collect_ids(roots, &mut elements);
                         }
                     }
                 }
@@ -267,9 +273,12 @@ impl Project {
         (elements, pages)
     }
 
-    /// Pointers that touch a requested layer, in project order.
     pub fn pointers_touching(&self, page_id: Uuid, element_id: Uuid) -> Vec<&Pointer> {
         let ids = self.element_subtree_ids(element_id);
+        let layout = self.layout_owner(element_id);
+        let within = |size: Option<Uuid>| {
+            size.is_none_or(|size| layout == Some((page_id, size)))
+        };
         self.pointers
             .iter()
             .filter(|pointer| {
@@ -277,23 +286,23 @@ impl Project {
                     PointerSource::Element {
                         page_id: source_page,
                         element_id: source_element,
-                        ..
-                    } => *source_page == page_id && ids.contains(source_element),
+                        size_id,
+                    } => *source_page == page_id && within(*size_id) && ids.contains(source_element),
                     PointerSource::Boundary {
                         page_id: source_page,
-                        ..
-                    } => *source_page == page_id,
+                        size_id,
+                    } => *source_page == page_id && within(*size_id),
                 };
                 let to_matches = match &pointer.to {
                     PointerTarget::Element {
                         page_id: target_page,
                         element_id: target_element,
-                        ..
-                    } => *target_page == page_id && ids.contains(target_element),
+                        size_id,
+                    } => *target_page == page_id && within(*size_id) && ids.contains(target_element),
                     PointerTarget::Boundary {
                         page_id: target_page,
-                        ..
-                    } => *target_page == page_id,
+                        size_id,
+                    } => *target_page == page_id && within(*size_id),
                     PointerTarget::Reference { .. } | PointerTarget::Url { .. } => false,
                 };
                 from_matches || to_matches
@@ -301,15 +310,10 @@ impl Project {
             .collect()
     }
 
-    /// Derived pointer states. Broken wins, then contradictions between pointers from the same
-    /// source, then code changed outside its pointer, then a comment the last export has not
-    /// built, then a comment that still needs classifying, then a wired pointer.
     pub fn pointer_states(&self) -> Vec<PointerStateView> {
         self.pointer_states_with_fingerprints(&BTreeMap::new())
     }
 
-    /// The same states, with the fingerprints recomputed from the last export's files. A
-    /// pointer whose recomputed fingerprint differs from the recorded one has changed code.
     pub fn pointer_states_with_fingerprints(
         &self,
         current: &BTreeMap<Uuid, String>,
@@ -319,20 +323,44 @@ impl Project {
         }
         let exported = self.last_export.as_ref();
         let mut contradictory: BTreeMap<Uuid, Vec<Uuid>> = BTreeMap::new();
-        for (index, first) in self.pointers.iter().enumerate() {
-            for second in self.pointers.iter().skip(index + 1) {
-                if first.from != second.from
-                    || first.is_behaviour() != second.is_behaviour()
-                    || first.comment.trim().is_empty()
-                    || second.comment.trim().is_empty()
-                    || first.comment.trim() == second.comment.trim()
-                {
+        if self.pointers.len() > 1 {
+            let mut groups = HashMap::<_, Vec<_>>::new();
+            for (index, pointer) in self.pointers.iter().enumerate() {
+                let comment = pointer.comment.trim();
+                if !comment.is_empty() {
+                    groups
+                        .entry((&pointer.from, pointer.is_behaviour()))
+                        .or_default()
+                        .push((index, comment));
+                }
+            }
+            groups.retain(|_, group| group.windows(2).any(|pair| pair[0].1 != pair[1].1));
+            for (index, first) in self.pointers.iter().enumerate() {
+                let comment = first.comment.trim();
+                if comment.is_empty() {
                     continue;
                 }
-                contradictory.entry(first.id).or_default().push(second.id);
-                contradictory.entry(second.id).or_default().push(first.id);
+                let Some(group) = groups.get(&(&first.from, first.is_behaviour())) else {
+                    continue;
+                };
+                let start = group.partition_point(|&(other, _)| other <= index);
+                for &(other, other_comment) in &group[start..] {
+                    if comment == other_comment {
+                        continue;
+                    }
+                    let second = &self.pointers[other];
+                    contradictory.entry(first.id).or_default().push(second.id);
+                    contradictory.entry(second.id).or_default().push(first.id);
+                }
             }
         }
+        let mut endpoints = (self.pointers.len() >= 64
+            && self.pages.iter().any(|page| {
+                layer_trees(page, None).any(|roots| {
+                    roots.len() >= 128 || roots.iter().any(|element| !element.children.is_empty())
+                })
+            }))
+        .then(HashMap::new);
         self.pointers
             .iter()
             .map(|pointer| {
@@ -344,16 +372,23 @@ impl Project {
                 let classified =
                     pointer.play_comment == pointer.comment && !pointer.comment.trim().is_empty();
                 let recorded = exported.and_then(|record| record.pointers.get(&pointer.id));
-                let code_changed = recorded.is_some_and(|recorded| {
-                    current
-                        .get(&pointer.id)
-                        .is_some_and(|fingerprint| fingerprint != &recorded.fingerprint)
-                });
+                let code_changed = exported.is_some_and(|record| !record.destination.is_empty())
+                    && recorded.is_some_and(|recorded| {
+                        current
+                            .get(&pointer.id)
+                            .is_some_and(|fingerprint| fingerprint != &recorded.fingerprint)
+                    });
                 let needs_exporting = (pointer.is_behaviour() || exported.is_some()) && {
                     !pointer.comment.trim().is_empty()
                         && recorded.is_none_or(|recorded| recorded.comment != pointer.comment)
                 };
-                let state = if pointer.is_broken(self) {
+                let broken = match &mut endpoints {
+                    Some(endpoints) => pointer.is_broken_with(self, |page, size, id| {
+                        indexed_element_missing(endpoints, page, size, id)
+                    }),
+                    None => pointer.is_broken(self),
+                };
+                let state = if broken {
                     PointerState::Broken
                 } else if !clash_with.is_empty() {
                     PointerState::Contradicts
@@ -383,11 +418,10 @@ pub fn source_description(project: &Project, source: &PointerSource) -> String {
         PointerSource::Element {
             page_id,
             element_id,
-            ..
+            size_id,
         } => {
             let page = project.pages.iter().find(|page| page.id == *page_id);
-            let element =
-                page.and_then(|page| crate::elements::find_element(&page.elements, *element_id));
+            let element = page.and_then(|page| layer_on_page(page, *size_id, *element_id));
             match (page, element) {
                 (Some(page), Some(element)) => format!(
                     "layer \"{}\" on page {} ({})",
@@ -408,62 +442,105 @@ pub fn source_description(project: &Project, source: &PointerSource) -> String {
     }
 }
 
-fn pointer_source_missing(project: &Project, source: &PointerSource) -> bool {
-    match source {
-        PointerSource::Element {
-            page_id,
-            element_id,
-            size_id,
-        } => project
-            .pages
-            .iter()
-            .find(|page| page.id == *page_id)
-            .is_none_or(|page| {
-                crate::elements::find_element(&page.elements, *element_id).is_none()
-                    || size_id.is_some_and(|size| page.size(size).is_none())
-            }),
-        PointerSource::Boundary { page_id, size_id } => project
-            .pages
-            .iter()
-            .find(|page| page.id == *page_id)
-            .is_none_or(|page| size_id.is_some_and(|size| page.size(size).is_none())),
-    }
+fn endpoint_missing(
+    project: &Project,
+    page_id: Uuid,
+    element_id: Option<Uuid>,
+    size_id: Option<Uuid>,
+    element_missing: impl FnOnce(&Page, Option<Uuid>, Uuid) -> bool,
+) -> bool {
+    project
+        .pages
+        .iter()
+        .find(|page| page.id == page_id)
+        .is_none_or(|page| {
+            size_id.is_some_and(|size| page.size(size).is_none())
+                || element_id.is_some_and(|id| {
+                    element_missing(page, size_id, id)
+                        && (project.linked.is_empty()
+                            || project.layout_owner(id).is_none_or(|(owner, size)| {
+                                owner != page_id || size_id.is_some_and(|id| id != size)
+                            }))
+                })
+        })
 }
 
-fn pointer_target_missing(project: &Project, target: &PointerTarget) -> bool {
-    match target {
-        PointerTarget::Element {
-            page_id,
-            element_id,
-            size_id,
-        } => project
-            .pages
-            .iter()
-            .find(|page| page.id == *page_id)
-            .is_none_or(|page| {
-                crate::elements::find_element(&page.elements, *element_id).is_none()
-                    || size_id.is_some_and(|size| page.size(size).is_none())
-            }),
-        PointerTarget::Boundary { page_id, size_id } => project
-            .pages
-            .iter()
-            .find(|page| page.id == *page_id)
-            .is_none_or(|page| size_id.is_some_and(|size| page.size(size).is_none())),
-        PointerTarget::Reference { item_id } => {
-            !project.reference.iter().any(|item| item.id == *item_id)
-        }
-        // A URL is drawn on its reference card; without that card the line has no target.
-        PointerTarget::Url { url } => !project
-            .reference
-            .iter()
-            .any(|item| matches!(&item.kind, ReferenceKind::Link { url: card, .. } if card == url)),
+#[derive(Default)]
+struct PageEndpoints {
+    slow_lookups: usize,
+    visited: usize,
+    elements: Option<HashSet<Uuid>>,
+}
+
+fn indexed_element_missing(
+    endpoints: &mut HashMap<(Uuid, Option<Uuid>), PageEndpoints>,
+    page: &Page,
+    size: Option<Uuid>,
+    id: Uuid,
+) -> bool {
+    let roots = || layer_trees(page, size);
+    if roots().any(|roots| roots.iter().take(8).any(|element| element.id == id)) {
+        return false;
     }
+    let cached = endpoints.entry((page.id, size)).or_default();
+    if cached.slow_lookups < 8 || cached.visited < 2048 {
+        fn contains(elements: &[crate::Element], id: Uuid, visited: &mut usize) -> bool {
+            elements.iter().any(|element| {
+                *visited += 1;
+                element.id == id || contains(&element.children, id, visited)
+            })
+        }
+        cached.slow_lookups += 1;
+        return !roots().any(|roots| contains(roots, id, &mut cached.visited));
+    }
+    let elements = cached.elements.get_or_insert_with(|| {
+        fn collect(elements: &[crate::Element], ids: &mut HashSet<Uuid>) {
+            for element in elements {
+                ids.insert(element.id);
+                collect(&element.children, ids);
+            }
+        }
+        let mut ids = HashSet::new();
+        for roots in roots() {
+            collect(roots, &mut ids);
+        }
+        ids
+    });
+    !elements.contains(&id)
 }
 
 impl crate::model::Pointer {
-    /// Pointers are never deleted with what they reference, so this decides how they are shown and offered.
     pub fn is_broken(&self, project: &Project) -> bool {
-        pointer_source_missing(project, &self.from) || pointer_target_missing(project, &self.to)
+        self.is_broken_with(project, |page, size_id, id| {
+            layer_on_page(page, size_id, id).is_none()
+        })
+    }
+    fn is_broken_with(
+        &self,
+        project: &Project,
+        mut element_missing: impl FnMut(&Page, Option<Uuid>, Uuid) -> bool,
+    ) -> bool {
+        let mut missing = |page, element, size| {
+            endpoint_missing(project, page, element, size, &mut element_missing)
+        };
+        let source_missing = match &self.from {
+            PointerSource::Element { page_id, element_id, size_id } => {
+                missing(*page_id, Some(*element_id), *size_id)
+            }
+            PointerSource::Boundary { page_id, size_id } => missing(*page_id, None, *size_id),
+        };
+        source_missing || match &self.to {
+            PointerTarget::Element { page_id, element_id, size_id } => {
+                missing(*page_id, Some(*element_id), *size_id)
+            }
+            PointerTarget::Boundary { page_id, size_id } => missing(*page_id, None, *size_id),
+            PointerTarget::Reference { item_id } => {
+                !project.reference.iter().any(|item| item.id == *item_id)
+            }
+            PointerTarget::Url { url } => !project.reference.iter().any(
+                |item| matches!(&item.kind, ReferenceKind::Link { url: card, .. } if card == url),
+            ),
+        }
     }
     pub(crate) fn source_endpoint(&self) -> (Uuid, Option<Uuid>) {
         match self.from {
@@ -492,5 +569,178 @@ impl crate::model::Pointer {
             self.target_endpoint()
                 .map(|(page, element)| element.unwrap_or(page)),
         )
+    }
+}
+
+#[cfg(test)]
+mod conflict_tests {
+    use super::*;
+    use crate::{Appearance, Viewport};
+
+    fn project() -> Project {
+        Project::new(
+            "Pointer conflicts".into(),
+            Viewport { width: 800, height: 600 },
+            Appearance::Light,
+        )
+        .unwrap()
+    }
+
+    fn nested_scan(project: &Project) -> BTreeMap<Uuid, Vec<Uuid>> {
+        let mut clashes = BTreeMap::<_, Vec<_>>::new();
+        for (index, a) in project.pointers.iter().enumerate() {
+            for b in &project.pointers[index + 1..] {
+                if a.from == b.from
+                    && a.is_behaviour() == b.is_behaviour()
+                    && !a.comment.trim().is_empty()
+                    && !b.comment.trim().is_empty()
+                    && a.comment.trim() != b.comment.trim()
+                {
+                    clashes.entry(a.id).or_default().push(b.id);
+                    clashes.entry(b.id).or_default().push(a.id);
+                }
+            }
+        }
+        clashes
+    }
+
+    #[test]
+    fn grouped_conflicts_match_ordered_nested_scan() {
+        let mut project = project();
+        let page_id = project.pages[0].id;
+        let mut seed = 19u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (seed >> 32) as usize
+        };
+        for trial in 0..128usize {
+            project.pointers = (0..trial)
+                .map(|i| {
+                    let page_id = if next() % 5 == 0 { Uuid::nil() } else { page_id };
+                    let size_id = [None, None, Some(Uuid::from_u128(100))][next() % 3];
+                    let from = if next() % 2 == 0 {
+                        PointerSource::Boundary { page_id, size_id }
+                    } else {
+                        PointerSource::Element {
+                            page_id,
+                            size_id,
+                            element_id: Uuid::from_u128((next() % 5) as u128 + 20),
+                        }
+                    };
+                    let to = match &from {
+                        PointerSource::Boundary { page_id, .. } if next() % 2 == 0 =>
+                            PointerTarget::Boundary { page_id: *page_id, size_id: None },
+                        PointerSource::Element { page_id, element_id, .. } if next() % 2 == 0 =>
+                            PointerTarget::Element {
+                                page_id: *page_id, element_id: *element_id, size_id: None
+                            },
+                        _ => PointerTarget::Url { url: "https://example.test/".into() },
+                    };
+                    Pointer {
+                        id: Uuid::from_u128((i + 200) as u128),
+                        from,
+                        to,
+                        comment: ["", "\t", "one", " one ", "two", "three"][next() % 6].into(),
+                        kind: Default::default(),
+                        wiring: None,
+                        play: None,
+                        play_comment: String::new(),
+                    }
+                })
+                .collect();
+            let expected = nested_scan(&project);
+            for state in project.pointer_states() {
+                assert_eq!(state.clash_with, expected.get(&state.id).cloned().unwrap_or_default());
+            }
+        }
+    }
+
+    #[test]
+    fn indexed_pointer_endpoints_follow_the_current_project() {
+        let mut project = project();
+        let page = &mut project.pages[0];
+        let page_id = page.id;
+        let size_id = page.base_size_id();
+        let elements: Vec<_> = (0..260)
+            .map(|i| {
+                let mut element = crate::empty_element(
+                    crate::ElementKind::Box,
+                    crate::Rect { x: 0., y: 0., width: 20., height: 20. },
+                );
+                element.id = Uuid::from_u128(1024 + i);
+                element
+            })
+            .collect();
+        let mut group = crate::empty_element(
+            crate::ElementKind::Box,
+            crate::Rect { x: 0., y: 0., width: 100., height: 100. },
+        );
+        group.children = elements;
+        page.sizes[0].elements = vec![group].into();
+        let item_id = Uuid::from_u128(19);
+        let url = "https://example.test/".to_owned();
+        project.reference.push(crate::model::ReferenceItem {
+            id: item_id,
+            rect: crate::Rect { x: 0., y: 0., width: 20., height: 20. },
+            kind: ReferenceKind::Link { url: url.clone(), title: "Synthetic".into() },
+        });
+        project.pointers = (0..130)
+            .map(|i| Pointer {
+                id: Uuid::from_u128(2000 + i),
+                from: PointerSource::Element {
+                    page_id, element_id: Uuid::from_u128(1154 + i), size_id: None,
+                },
+                to: match i % 3 {
+                    0 => PointerTarget::Boundary { page_id, size_id: Some(size_id) },
+                    1 => PointerTarget::Reference { item_id },
+                    _ => PointerTarget::Url { url: url.clone() },
+                },
+                comment: String::new(), kind: Default::default(), wiring: None,
+                play: None, play_comment: String::new(),
+            })
+            .collect();
+        let check = |project: &Project| {
+            let states = project.pointer_states();
+            for (pointer, state) in project.pointers.iter().zip(&states) {
+                assert_eq!(state.id, pointer.id);
+                assert_eq!(state.state == PointerState::Broken, pointer.is_broken(project));
+            }
+            states.into_iter().filter(|view| view.state == PointerState::Broken).count()
+        };
+        assert_eq!(check(&project), 0);
+        project.pages[0].sizes[0].elements[0].children.pop();
+        assert_eq!(check(&project), 1);
+        project.reference.clear();
+        assert_eq!(check(&project), 87);
+        project.pages[0].sizes.clear();
+        assert_eq!(check(&project), 130);
+    }
+
+    #[test]
+    fn qualified_pointer_endpoints_do_not_resolve_to_a_sibling_layout() {
+        let mut project = Project::untitled(
+            "Independent pointer endpoints".into(),
+            Appearance::Light,
+            crate::CanvasTemplate::Website,
+        ).unwrap();
+        let page = &mut project.pages[0];
+        let (page_id, desktop, mobile) = (page.id, page.sizes[0].id, page.sizes[2].id);
+        let layer = crate::empty_element(crate::ElementKind::Box, crate::Rect {
+            x: 0., y: 0., width: 20., height: 20.,
+        });
+        let id = layer.id;
+        page.sizes[2].elements.push(layer);
+        let mut pointer = Pointer {
+            id: Uuid::new_v4(),
+            from: PointerSource::Boundary { page_id, size_id: Some(mobile) },
+            to: PointerTarget::Element { page_id, element_id: id, size_id: Some(mobile) },
+            comment: "Mobile-only target".into(), kind: Default::default(), wiring: None,
+            play: None, play_comment: String::new(),
+        };
+        assert!(!pointer.is_broken(&project));
+        assert_eq!(pointer_target_value(&project, &pointer.to, pointer.kind)["label"], "Box");
+        pointer.to = PointerTarget::Element { page_id, element_id: id, size_id: Some(desktop) };
+        assert!(pointer.is_broken(&project));
+        assert!(pointer_target_value(&project, &pointer.to, pointer.kind)["label"].is_null());
     }
 }

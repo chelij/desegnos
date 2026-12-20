@@ -1,5 +1,3 @@
-//! Prints the start-page templates as the editor receives them. The Node editor-shell test
-//! feeds this JSON through the real React render path.
 use desegnos_core::{
     Appearance, CanvasTemplate, ElementKind, Project, Rect, ReferenceItem, ReferenceKind,
     empty_element,
@@ -20,7 +18,7 @@ fn main() {
                 Project::untitled(format!("{name} template"), Appearance::Light, template)
                     .expect("the start templates are valid");
             if let Some(page) = project.pages.first_mut() {
-                page.elements.push(empty_element(
+                page.sizes[0].elements.push(empty_element(
                     ElementKind::Box,
                     Rect {
                         x: 24.0,
@@ -29,7 +27,7 @@ fn main() {
                         height: 180.0,
                     },
                 ));
-                page.elements.push(empty_element(
+                page.sizes[0].elements.push(empty_element(
                     ElementKind::Text,
                     Rect {
                         x: 48.0,

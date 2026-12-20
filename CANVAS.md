@@ -1,10 +1,10 @@
 # Desegnos infinite canvas
 
-Date: 2026-10-27. The canvas format starts from scratch: old project files are not supported. Concept for the infinite canvas; [DESIGN.md](DESIGN.md) covers the editor UI and [GLOSSARY.md](GLOSSARY.md) names everything. Where this file and [PRODUCT.md](PRODUCT.md) disagree, PRODUCT.md wins.
+[Product direction](PRODUCT.md) defines the editing rules. See [Design](DESIGN.md) for controls and the [glossary](GLOSSARY.md) for terms. The [project map](docs/PROJECT_MAP.md) covers the current format and migration.
 
 ## Idea
 
-One infinite canvas per project. Everything on it is visual: you place elements by hand or ask the AI to fill a request, and what you see is the design. Code exists only at export: the model compiles into website or app-screen HTML/CSS, and AI can supply missing pointer behaviour. Slides and images export directly. The bounds you draw decide what ships. Placement and control still win over AI convenience.
+One infinite canvas per project. Everything on it is visual: you place elements by hand or ask the AI to fill a request, and what you see is the design. Generate writes and caches behaviour code; export compiles website or app-screen HTML/CSS and writes only behaviour still missing. Slides and images export directly. The bounds you draw decide what ships. Placement and control still win over AI convenience.
 
 ## Primitives
 
@@ -29,14 +29,14 @@ One infinite canvas per project. Everything on it is visual: you place elements 
 ## Elements and layers
 
 - An element is any visual item that can have children: box, text, ellipse, line, image, button, input and other controls, video, embed, and code blocks carried into the export. Boxes hold children and lay them out freely, in a stack (row or column, gap, padding) or in a grid.
-- Elements carry visual properties only: position, size, fill, stroke, radius, shadow, opacity, text style, image, layout. No HTML, CSS or JavaScript lives on the canvas.
-- A layer or boundary can carry a **behaviour**: what it does by itself, in plain words, such as "rotates to point at the mouse" or "text scrolls left forever". It is a change pointer from the layer to itself, drawn as a badge. A request can set it when the canvas cannot show what was asked (motion, timers, hover, data, games). The AI writes it as JavaScript at export; it may change anything on its page.
+- Place and style elements on the canvas. Web pages can also store editable HTML, CSS and JavaScript.
+- A layer or boundary can carry a **behaviour**: what it does by itself, in plain words, such as "rotates to point at the mouse" or "text scrolls left forever". It is a change pointer from the layer to itself, drawn as a badge. A request can set it when the canvas cannot show what was asked (motion, timers, hover, data, games). Requests are its only input. Generate writes and caches its JavaScript in the background within the spending limit; Preview and Export build anything still missing. Properties shows its text and state read-only. It may change anything on its page.
 - A layer is one element or a collection of elements (a group). Each layer carries its AI request history and context (attachments, reference items, pointers touching it), shown in Properties under the layer's own settings.
 - Users add elements by hand; the AI request box is the fallback for anything they would rather describe. Common elements sit in the tool strip; Insert lists every kind.
 - The Request tool works like a pointer by default: the cursor is an arrow, clicking anything targets it (Shift-click adds more, click again removes), and a request box appears beside the targets to type in. Enter sends it to the pending requests; Escape cancels.
-- A request can target anything on the canvas, two ways. **By area** (choose a shape in the tool's flyout): draw a request anywhere, over anything; whatever it covers (layers, part of a boundary, whole boundaries, reference items, pointers) is what the AI may change. A request over empty space inside a boundary makes new content there; over empty space outside every boundary it makes new reference. **By selection:** select any mix of things and press F (or Ctrl/Cmd+K); the request targets exactly the selection.
+- **By area**, draw where the result should go. **By selection**, select layers and press F or Ctrl/Cmd+K. For example, select a card and ask for a separate animated background behind it.
 - A request area can be any shape. The Request tool's flyout offers Pick (the default), then Rectangle, Ellipse, Polygon and Freehand (lasso); coverage uses the real outline, not its bounding box. Any shape already on the canvas can define one: select a shape and press Shift+F to turn its outline into a request area (the shape itself stays).
-- A request's targets are its scope: the AI changes only those, plus what pointers from them grant. Requests show their targets highlighted while selected, and the AI's result replaces the request box with the edited or new layers; the request text moves into those layers' history.
+- See [request scope](PRODUCT.md#what-makes-it-different). Keep editing while a request runs. Apply independent edits together, preserve conflicting manual edits and show what the request proposed.
 
 ## Linked elements
 
@@ -49,11 +49,10 @@ One infinite canvas per project. Everything on it is visual: you place elements 
 ## Pointers
 
 - The comment is the spec. "Clicking a project opens it here" on a shelf → viewer pointer becomes behaviour.
-- **A pointer is intent and permission.** It can target anything: an element, a boundary, a reference item or an external URL. The comment says what is intended. A pointer's kind decides what it may do: **reference** (the default) lets the AI read the target as context only, and **change** (solid line with an arrowhead) lets it read and change the target within the project. Reference pointers draw dashed and thin. External URLs and reference items can only be read. Without a pointer, a request never reaches outside its own layer and boundary. A pointer is not a live copy; linked elements are for that.
+- A **reference** pointer (dashed) gives read-only context. A **change** pointer (solid arrow) lets generation change its target within the project. External URLs and reference items stay read-only. A pointer does not link copies.
 - The kind is a compact toggle in the comment editor; the line shows it, and generation and export read it wherever pointer permission is decided.
 - Simple pointers work visually on the canvas in Play: go to a boundary, show, hide, toggle, swap content. The AI recognises these from the comment. Everything else compiles at export.
 - The comment is written on the line. Zoomed out, it collapses to an icon.
-- Pointers can connect linked sizes of the same page, e.g. phone menu → desktop nav: "collapse this into a hamburger here".
 - Link lines: when a text or button element links to another boundary, a faint line draws itself; nobody draws those by hand.
 
 ## Clashes
@@ -77,16 +76,14 @@ Each export records a fingerprint of the code it made for every pointer. A point
 | Slide | PDF (deck) | Desegnos, directly | Order and transition |
 | Image | PNG or SVG | Desegnos, directly | Variant |
 
-For websites and app screens, export compiles the resolved element tree and linked-size overrides into ordinary HTML/CSS. Missing change-pointer behaviours can be sent as frozen AI requests for marked JavaScript. Existing accepted behaviour can be reused. This path is implemented; responsive appearance and interaction quality still need the finished-example gate below. App-screen output is web files, not a native application package.
+Website and app-screen exports contain ordinary web files. The browser displays the layout for its viewport width. Test appearance and interaction in the [finished examples](#next-milestone-three-finished-examples).
 
 ## Layout and sizes
 
 - One canvas per project, saved in the project file.
-- Element positions and sizes are exact on the canvas. At export the resolved tree and linked sizes supply the HTML/CSS layout.
-- Each screen size is its own boundary (phone, tablet, desktop), linked to the others and laid out side by side. Linked sizes share their elements; each size can override position, size and style.
-- Two editing modes on linked sizes, chosen with the **This size / All sizes** control on the selection bar and in the Properties header while the boundary has more than one linked size. **This size** edits that size only; **All sizes** edits every linked size together. The selection highlights in every size it affects. Double-click still enters a group or edits text.
-- New elements are shared and visible in every linked size. Narrower sizes scale the horizontal position and shrink the width only when needed to fit. This size edits can hide an element in an individual size; hidden elements show a faint dashed placeholder until dismissed.
-- **Page** is the boundary for websites and app layouts. Each linked size has a height setting: **Grow** grows with content; **Fixed** keeps its height and scrolls overflow in web exports. Website and App screen remain starter templates with their existing desktop/tablet/phone sizes. Existing Screen projects keep their names, sizes, content and height behaviour; the editor presents them as Pages.
+- Each layout owns its layers and optional HTML, CSS and JavaScript. Editing Desktop leaves Mobile intact.
+- To reuse a design, ask “Adapt Desktop to Mobile”. The result has its own layer IDs. Undo the adaptation in one step.
+- A **Page** can have several layouts side by side. **Grow** follows content height. **Fixed** scrolls overflowing content in web exports.
 - Boundaries never overlap. Moving or growing one pushes its neighbours aside, so every element belongs to exactly one boundary.
 - Boundary **Background** uses the shared swatch and hex control, with white, off-white, light grey, dark grey, near-black and black presets. New boundaries start at `#ffffff`; new text and lines choose readable defaults from background luminance. The editor theme changes only the editor. Canvas and SVG/PNG/PDF/web exports use the boundary background.
 - The toolbar **Export** panel lists every boundary with Include, name, Page/Slide/Image and Page Preview controls. Click a name to select its boundary; Preview also works for excluded web/app boundaries. Folder and export/send controls follow the list.
@@ -94,9 +91,9 @@ For websites and app screens, export compiles the resolved element tree and link
 
 ## Rendering, Play and Preview export
 
-- The canvas draws elements directly. There are no snapshots of code and no per-page editor; everything is edited on the canvas.
+- The canvas is the design surface. A web page’s stored code is editable in the Code drawer and is used in browser preview.
 - **Play** (Shift+Space on a boundary): the boundary becomes clickable and simple pointers run visually. A web boundary with behaviours or other change pointers opens Preview instead, since only exported code runs them. In slide decks, Play presents one slide at a time, starting from the selected slide or the first; arrows, Space and Page Up/Down navigate. Escape stops.
-- **Preview export**: exports the focused webpage/app-screen boundary in the background. When AI is connected and behaviours are missing, it prepares the AI request and waits for Send, like Export; without AI it names the unbuilt behaviours. It runs the real result in place over the boundary, in a sandbox. It shows the last preview until the design changes; Escape returns to the design.
+- **Preview export**: exports the focused webpage/app-screen boundary in the background. When AI is connected and behaviours are missing, it starts the code job within the spending limit and otherwise waits for Send; without AI it names the unbuilt behaviours. It runs the real result in place over the boundary, in a sandbox. It shows the last preview until the design changes; Escape returns to the design.
 - Web exports set CSS `color-scheme` on `:root` and a matching meta tag. AI behaviour requests judge light/dark suitability from the boundary background and content colours; direct exports and invalid AI values use background luminance.
 - **Open in browser** serves the last export for a final check in a real browser.
 - **Minimap**: a small overview in the bottom-right corner draws every boundary and reference item with the visible viewport on top; click or drag it to move the view. It hides while the whole canvas fits on screen; Shift+M shows or hides it.
@@ -172,7 +169,7 @@ The active tool decides what a click does, as in Photoshop. Each tool has its ow
 
 - Boundary `index` holds layers for the chat background, portrait, project shelf and project viewer.
 - Each project page (solopong, papan, sheets-ribbon…) is its own boundary nearby.
-- Pointer shelf → viewer: "clicking a project opens it here". It works in Play by swapping the viewer's content, and becomes real code at export.
+- Pointer shelf → viewer: "clicking a project opens it here". It works in Play by swapping the viewer's content, and Generate writes and caches its code.
 - Reference beside it: sites and images the AI can draw from.
 
 ## Capability status
@@ -186,13 +183,13 @@ Reviewed 2026-10-28 against the current working tree. **Implemented** means a co
 | Website | Implemented | Implemented | Implemented | Implemented |
 | App screen | Implemented | Implemented | Implemented (web files; native app packaging: Not yet) | Implemented |
 
-Design uses the shared element tree, properties, linked sizes and editing tools. [canvas_templates.rs](crates/desegnos-core/tests/canvas_templates.rs) checks starter geometry in `app_screen_and_social_image_are_single_fixed_screens`, `slide_deck_starts_with_three_slides_side_by_side` and `website_starts_with_linked_desktop_tablet_and_phone_sizes`; these are template checks, not design-quality proof. [elements_and_session.rs](crates/desegnos-core/tests/elements_and_session.rs) checks editing and undo with `insert_update_move_reparent_and_remove_are_one_undo_step_each`.
+[Template tests](crates/desegnos-core/tests/canvas_templates.rs) check starter geometry. [Native layout checks](tests/native/gpui-independent-layouts.mjs) exercise separate layouts and browser navigation. [Request history checks](tests/native/gpui-request-history.mjs) exercise adaptation, Undo and exported behaviour with a scripted provider.
 
 `slides_render_a_valid_pdf_and_images_render_png_and_svg` in [export.rs](crates/desegnos-core/tests/export.rs) asserts PNG signature/chunks, SVG dimensions, and a PDF header, page marker and EOF. These structural assertions do not prove appearance or a usable deck. No passing execution record for the current export changes was identified during this review.
 
-Play implements go-to, show, hide, toggle and swap in [play.ts](src/projectCanvas/play.ts). That shared path does not prove slide presentation, exported interaction fidelity or usable app behaviour. Static PNG/SVG/PDF outputs do not carry Play interactions.
+Play implements go-to, show, hide, toggle and swap in [play.ts](../crates/desegnos-ui/src/app/play.ts). That shared path does not prove slide presentation, exported interaction fidelity or usable app behaviour. Static PNG/SVG/PDF outputs do not carry Play interactions.
 
-Reopen uses the shared `.desegnos` database. `split_and_join_round_trip_and_unchanged_parts_keep_their_hash` in [storage.rs](crates/desegnos-storage/tests/storage.rs) checks model round-trip equality; [canvas-smoke.mjs](tests/native/canvas-smoke.mjs) includes “Reopen the saved project from Home”. Neither establishes intended appearance for each output type. No complete edit → export → reopen appearance evidence for the three finished examples was identified in the reviewed sources.
+Reopen uses the shared `.desegnos` database. `split_and_join_round_trip_and_unchanged_parts_keep_their_hash` in [storage.rs](crates/desegnos-storage/tests/storage.rs) checks model round-trip equality; [gpui-editor.mjs](tests/native/gpui-editor.mjs) includes “Reopen the saved project from Home”. Neither establishes intended appearance for each output type. No complete edit → export → reopen appearance evidence for the three finished examples was identified in the reviewed sources.
 
 ## Next milestone: three finished examples
 
@@ -202,14 +199,14 @@ Deliver three editable `.desegnos` sample projects with their ordinary exported 
 | --- | --- |
 | Social image | One 1080 × 1080 image boundary with final headline, supporting copy, supplied picture/logo and intentional typography, crop, spacing and colour. Edit text and move/resize an element; save and reopen with assets intact. Open PNG and eligible SVG independently; check dimensions, clipping, opacity, text and image appearance against the design. |
 | Short slide deck | Three 1920 × 1080 slides: title, content and closing slide, with consistent type, colours and imagery. Edit copy and layout on one slide without changing the others. Save and reopen all three; open the PDF independently and check slide order, page dimensions, text, images and clipping. Record any unsupported transition rather than presenting it as shipped. |
-| Responsive two-page website | Finished Home and About boundaries with linked desktop/tablet/390 px phone sizes, shared navigation, real copy and packaged assets. Exercise This size / All sizes edits and one pointer interaction; save and reopen with overrides and links intact. Export, open both pages in a browser, check local navigation, keyboard focus, pointer behaviour, content order and overflow at named and intermediate widths, then re-export after reopening. |
+| Responsive two-page website | Design Home and About for desktop, tablet and a 390 px phone with real copy, navigation and local assets. Adapt one layout, then edit it independently. Save, reopen and verify the others stayed intact. Export twice. Check navigation, keyboard focus, pointer behaviour, content order and overflow at named and intermediate widths. |
 
-The [release plan](RELEASE_PLAN.md) uses these examples as the next preview gate. The [generation benchmark](docs/GENERATION_BENCHMARK.md) separately measures provider quality; file validity and build success do not satisfy either appearance gate.
+The [release plan](RELEASE_PLAN.md) uses these examples as the next preview gate; file validity and build success do not satisfy the appearance gate.
 
 ### Sizing and shared styles
 
-Every element has independent width and height modes: Fixed keeps its dimensions, Hug fits text or children, and Fill takes the available space. In a stack, Fill shares the remaining main-axis space and fills the cross axis; in a grid it fills its cell. In free layout it reaches the parent's edge from its offset. Optional minimum and maximum dimensions constrain every mode. These visual settings live in `ElementStyle.sizing`, so linked-size style overrides carry them too. Properties places the mode beside each dimension; Min / max reveals the optional limits.
+Every element has independent width and height modes: Fixed keeps its dimensions, Hug fits text or children, and Fill takes the available space. In a stack, Fill shares the remaining main-axis space and fills the cross axis; in a grid it fills its cell. In free layout it reaches the parent's edge from its offset. Optional minimum and maximum dimensions constrain every mode. These visual settings live in `ElementStyle.sizing`. Properties places the mode beside each dimension; Min / max reveals the optional limits.
 
-A selected linked boundary's Properties panel offers Responsive preview, with a width slider and pixel value between its narrowest and widest named sizes. The nearest named size at or below that width supplies the overrides, matching CSS min-width breakpoints. This preview changes no project data or history. It stays visible after release; Reset, Escape in the control, changing selection, or editing the project returns to the named width.
+Responsive preview uses the widest layout that fits, or the narrowest layout if none fits. Preview leaves saved layouts and history unchanged.
 
-`Project.styles` contains named colour and text styles. A layer can reference colours for its fill, stroke and text, plus one text style for typography. References resolve after size overrides for canvas, image/slide rendering and website CSS. Style edits update every reference; deleting a style preserves each reference's current resolved appearance as local properties. Add, update and remove commands each form one undo step. Properties offers style selection and creation; the dock's Styles section edits names and values and deletes styles.
+`Project.styles` contains named colour and text styles. A layer can reference colours for its fill, stroke and text, plus one text style for typography. References resolve for canvas, image/slide rendering and website CSS. Style edits update every reference; deleting a style preserves each reference's current resolved appearance as local properties. Add, update and remove commands each form one undo step. Properties offers style selection and creation; the dock's Styles section edits names and values and deletes styles.

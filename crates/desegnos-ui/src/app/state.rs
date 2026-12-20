@@ -1,0 +1,2374 @@
+use super::*;
+
+#[derive(PartialEq, Eq)]
+pub(super) struct WorkspaceReplyScope {
+    project: Uuid,
+    session: Uuid,
+    alternative: Option<String>,
+    request_owner: Option<Uuid>,
+}
+
+impl WorkspaceReplyScope {
+    fn current(workspace: &Value) -> Option<Self> {
+        Some(Self {
+            project: Uuid::parse_str(workspace["project"]["id"].as_str()?).ok()?,
+            session: Uuid::parse_str(workspace["history"]["sessionId"].as_str()?).ok()?,
+            alternative: workspace["activeAlternative"].as_str().map(str::to_owned),
+            request_owner: workspace["requestOwner"].as_str().and_then(|id| Uuid::parse_str(id).ok()),
+        })
+    }
+
+    fn tracks(command: &str) -> bool {
+        matches!(command,
+            "prepare_generation" | "start_generation" | "retry_generation" | "get_generation"
+            | "list_generations" | "get_past_generation" | "apply_generation"
+            | "cancel_generation" | "discard_generation" | "get_request_history_entry"
+            | "reply_to_request_history_entry" | "get_inline_edit" | "get_export_job")
+    }
+}
+
+impl AppView {
+    pub(super) fn refresh_version_history(&mut self, cx: &mut Context<Self>) {
+        let project = json!(self.session.project().id);
+        if self.cache.get("version-history-project") != Some(&project)
+            || self.workspace["project"].is_null()
+        {
+            self.cache.remove("get_project_history");
+            self.cache.remove("history-mode");
+        }
+        self.cache
+            .insert("version-history-project".into(), project.clone());
+        self.cache.remove("version-history-query");
+        if self.workspace["project"].is_object() {
+            let query = json!(Uuid::new_v4());
+            self.cache
+                .insert("version-history-query".into(), query.clone());
+            self.invoke(
+                "get_project_history",
+                json!({"projectId": project, "query": query}),
+                cx,
+            );
+        }
+    }
+
+    pub(super) fn invoke(&mut self, command: &str, args: Value, cx: &mut Context<Self>) {
+        if !self.grouping && Self::mutates_history(command) {
+            self.history_group = 0;
+            self.redo_group = 0;
+        }
+        if matches!(command, "open_project" | "open_recent_project") {
+            self.pending_recovery = None;
+            self.recovery_confirm = false;
+        }
+        if matches!(
+            command,
+            "__page" | "edit_project" | "undo_project" | "redo_project"
+        ) && self.width_preview.take().is_some()
+        {
+            self.refresh();
+        }
+        if command.starts_with("get_")
+            && self
+                .pending
+                .iter()
+                .any(|p| p.command == command && p.args == args)
+        {
+            return;
+        }
+        if command == "set_element_request_draft" {
+            self.native_queue.retain(|(queued, value, _)| {
+                queued != command || value["ownerId"] != args["ownerId"]
+                    || value["elementId"] != args["elementId"]
+            });
+        }
+        if Self::ordered(command) {
+            let project = if !matches!(
+                command,
+                "get_workspace"
+                    | "new_untitled_project"
+                    | "open_project"
+                    | "open_recent_project"
+                    | "switch_project"
+                    | "close_project"
+                    | "__close_project"
+                    | "recover_project"
+                    | "set_element_request_draft"
+            ) {
+                Some(self.session.project().id)
+            } else {
+                None
+            };
+            self.native_queue.push_back((command.into(), args, project));
+            self.next_native(cx);
+        } else {
+            self.send_native(command, args, cx);
+        }
+    }
+    fn mutates_history(command: &str) -> bool {
+        matches!(
+            command,
+            "edit_project"
+                | "rename_project"
+                | "undo_project"
+                | "redo_project"
+                | "__page"
+                | "new_untitled_project"
+                | "open_project"
+                | "open_recent_project"
+                | "switch_project"
+                | "close_project"
+                | "import_context"
+                | "apply_generation"
+                | "restore_version"
+                | "switch_alternative"
+                | "create_alternative"
+                | "rename_alternative"
+                | "delete_alternative"
+                | "compact_history"
+                | "recover_project"
+                | "resolve_save_conflict"
+        )
+    }
+    fn ordered(command: &str) -> bool {
+        matches!(
+            command,
+            "__page"
+                | "__close_project"
+                | "get_workspace"
+                | "edit_project"
+                | "set_element_request_draft"
+                | "rename_project"
+                | "undo_project"
+                | "redo_project"
+                | "end_history_step"
+                | "new_untitled_project"
+                | "open_project"
+                | "open_recent_project"
+                | "switch_project"
+                | "close_project"
+                | "save_project_checked"
+                | "save_untitled_project"
+                | "save_project_copy"
+                | "resolve_save_conflict"
+                | "restore_version"
+                | "switch_alternative"
+                | "create_alternative"
+                | "rename_alternative"
+                | "delete_alternative"
+                | "recover_project"
+                | "import_context"
+                | "import_website_pages"
+                | "apply_generation"
+                | "prepare_generation"
+                | "prepare_export"
+                | "start_inline_edit"
+                | "keep_pointer_code"
+                | "compact_history"
+                | "autosave_project"
+                | "close_preview"
+        )
+    }
+    fn send_native(&mut self, command: &str, mut args: Value, cx: &mut Context<Self>) {
+        if matches!(
+            command,
+            "start_generation" | "retry_generation" | "start_export"
+        ) && let Some(id) = args["jobId"]
+            .as_str()
+            .and_then(|id| Uuid::parse_str(id).ok())
+        {
+            self.job_started.insert(id, JobTiming {
+                project: self.session.project().id,
+                started: Instant::now(),
+            });
+        }
+        let preview = (command == "prepare_export" && args["preview"] == true)
+            .then_some(self.preview_epoch);
+        let pending_args = if command == "set_web_search_settings" {
+            json!({})
+        } else {
+            args.clone()
+        };
+        if let Some(object) = args.as_object_mut() {
+            object.remove("_saveAfterCode");
+            object.remove("_codeAlreadyApplied");
+            object.remove("_discardCodeDrafts");
+            object.remove("_selectionRelease");
+            object.remove("_guideEdit");
+            object.remove("_guideOwner");
+        }
+        let wire_command = if command == "edit_project" && args.get("projectId").is_some() {
+            "edit_project_delta"
+        } else if command == "undo_project" && args.get("projectId").is_some() {
+            "undo_project_delta"
+        } else if command == "redo_project" && args.get("projectId").is_some() {
+            "redo_project_delta"
+        } else {
+            command
+        };
+        let reply = if !advertises_picture_cache(wire_command)
+            || !self.workspace["project"].is_object()
+        {
+            self.backend.request(wire_command, args)
+        } else {
+            let project = self.session.project();
+            self.backend.request_with_picture_cache(
+                wire_command, args, project.id, project.pictures.keys().copied(),
+            )
+        };
+        self.pending.push(Pending {
+            command: command.into(),
+            project: matches!(
+                command,
+                "prepare_website_import_url"
+                    | "search_web_reference"
+                    | "inspect_website_reference"
+                    | "pick_website_import_source"
+                    | "prepare_identity_selection"
+                    | "analyze_identity"
+                    | "get_identity_analysis"
+                    | "cancel_identity_analysis"
+                    | "rename_project"
+            )
+            .then(|| self.session.project().id),
+            workspace_scope: WorkspaceReplyScope::tracks(command)
+                .then(|| WorkspaceReplyScope::current(&self.workspace)).flatten(),
+            started: Instant::now(),
+            args: pending_args,
+            preview,
+            reply,
+        });
+        cx.notify();
+    }
+    pub(super) fn request_draft_scope_changing(&self) -> bool {
+        let changes_scope = |name: &str| {
+            replaces_code_scope(name)
+                || matches!(
+                    name,
+                    "__close_project" | "close_project" | "new_untitled_project"
+                        | "open_project" | "open_recent_project" | "switch_project"
+                        | "recover_project" | "rename_alternative" | "save_untitled_project"
+                        | "save_project_checked" | "resolve_save_conflict"
+                )
+        };
+        matches!(self.modal, Some(Modal::DiscardCodeDrafts { .. }))
+            || self.pending.iter().any(|p| changes_scope(&p.command))
+            || self.native_queue.iter().any(|(name, _, _)| changes_scope(name))
+    }
+
+    pub(super) fn code_scope_changing(&self) -> bool {
+        matches!(self.modal, Some(Modal::DiscardCodeDrafts { .. }))
+            || self.pending.iter().any(|p| replaces_code_scope(&p.command))
+    }
+
+    fn next_native(&mut self, cx: &mut Context<Self>) {
+        if self.native_busy {
+            return;
+        }
+        while let Some((mut command, mut args, project)) = self.native_queue.pop_front() {
+            if let Some(owner) = args.get("_guideOwner")
+                && owner != &self.workspace["requestOwner"]
+            {
+                self.finish_guide_edit(&args, cx);
+                continue;
+            }
+            if project.is_some_and(|id| id != self.session.project().id) {
+                self.finish_guide_edit(&args, cx);
+                self.error=Some("The project changed before that operation could run. Select the intended project and try again.".into());
+                continue;
+            }
+            if replaces_code_scope(&command)
+                && args["_discardCodeDrafts"] != true
+                && self.code.has_recoverable_drafts(self.session.project().id)
+            {
+                // The picker changes its visual value optimistically. Recreate it from
+                // authoritative history so Cancel leaves the current alternative shown.
+                self.fields.reset("history-branch");
+                self.modal = Some(Modal::DiscardCodeDrafts {
+                    project: self.session.project().id,
+                    session: self.workspace["history"]["sessionId"].clone(),
+                    command,
+                    args,
+                });
+                cx.notify();
+                continue;
+            }
+            if command == "__close_project" {
+                let id = args["projectId"].clone();
+                if self.has_code_drafts_for(&id) || self.workspace["openProjects"]
+                    .as_array()
+                    .is_some_and(|tabs| {
+                        tabs.iter()
+                            .any(|tab| tab["id"] == id && tab["dirty"] == true)
+                    })
+                {
+                    self.modal = Some(Modal::CloseProject(id.as_str().unwrap_or_default().into()));
+                    cx.notify();
+                    return;
+                }
+                command = "close_project".into();
+                args["discard"] = json!(false);
+            }
+            if matches!(command.as_str(), "save_project_checked" | "save_untitled_project")
+                && args["_codeAlreadyApplied"] != true
+            {
+                let id = self.session.project().id;
+                let layouts = self.code.drafts_to_apply(id, None, cx);
+                if !layouts.is_empty() {
+                    args["_codeAlreadyApplied"] = json!(true);
+                    args = json!({
+                        "command": Command::ApplyCodeDrafts { layouts },
+                        "_saveAfterCode": {"name": command, "args": args},
+                    });
+                    command = "edit_project".into();
+                    self.history_group = 0;
+                    self.redo_group = 0;
+                    if self.width_preview.take().is_some() {
+                        self.refresh();
+                    }
+                }
+            }
+            if command == "__page" {
+                let Some(id) = args["pageId"]
+                    .as_str()
+                    .and_then(|id| Uuid::parse_str(id).ok())
+                else {
+                    continue;
+                };
+                let Ok(page) = self.session.project().page(id) else {
+                    continue;
+                };
+                let values = &args["values"];
+                let edit = Command::UpdatePage {
+                    page_id: id,
+                    name: values["name"].as_str().unwrap_or(&page.name).into(),
+                    path: values["path"].as_str().unwrap_or(&page.path).into(),
+                    background: values["background"]
+                        .as_str()
+                        .unwrap_or(&page.background)
+                        .into(),
+                    included: values["included"].as_bool().unwrap_or(page.included),
+                };
+                command = "edit_project".into();
+                args = json!({"command":edit});
+            }
+            if matches!(
+                command.as_str(),
+                "edit_project"
+                    | "rename_project"
+                    | "import_context"
+                    | "prepare_generation"
+                    | "prepare_export"
+            ) {
+                args["revision"] = json!(self.session.project().revision);
+            }
+            if matches!(command.as_str(), "undo_project" | "redo_project")
+                && self.workspace["project"].is_object()
+                && args.get("revision").is_none()
+            {
+                let project = self.session.project();
+                args["projectId"] = json!(project.id);
+                args["revision"] = json!(project.revision);
+            }
+            self.native_busy = true;
+            self.send_native(&command, args, cx);
+            break;
+        }
+    }
+    fn finish_guide_edit(&mut self, args: &Value, cx: &mut Context<Self>) {
+        if self.guide_edit.as_ref().is_some_and(|edit| args["_guideEdit"] == json!(edit.token)) {
+            self.guide_edit = None;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn poll(&mut self, cx: &mut Context<Self>) {
+        let mut generation_notice = None;
+        let mut inline_edit_notice = false;
+        let mut checkpoint_notice = None;
+        while let Ok((name, value)) = self.backend.events.try_recv() {
+            if name == "shutdown-requested" {
+                cx.quit();
+                return;
+            }
+            if name == "update-progress" {
+                self.cache.insert(name, value);
+                cx.notify();
+            } else if name == "generation-updated"
+                && let (Some(project), Some(job)) = (
+                    value["projectId"].as_str(),
+                    value["jobId"].as_str(),
+                )
+                && project == self.session.project().id.to_string()
+            {
+                generation_notice = Some((project.to_owned(), job.to_owned()));
+            } else if name == "inline-edit-updated"
+                && value["projectId"].as_str() == Some(&self.session.project().id.to_string())
+            {
+                inline_edit_notice = true;
+            } else if name == "project-checkpoint-updated"
+                && value["projectId"] == json!(self.session.project().id)
+            {
+                checkpoint_notice = Some(value);
+            }
+        }
+        let mut complete = vec![];
+        let mut index = 0;
+        while index < self.pending.len() {
+            match self.pending[index].reply.try_recv() {
+                Ok(value) => {
+                    let pending = self.pending.remove(index);
+                    complete.push((
+                        pending.command,
+                        pending.args,
+                        pending.project,
+                        pending.workspace_scope,
+                        pending.started,
+                        pending.preview,
+                        value,
+                    ));
+                }
+                Err(TryRecvError::Empty) => index += 1,
+                Err(TryRecvError::Disconnected) => {
+                    let p = self.pending.remove(index);
+                    complete.push((
+                        p.command,
+                        p.args,
+                        p.project,
+                        p.workspace_scope,
+                        p.started,
+                        p.preview,
+                        Err(json!({"message":"The native operation stopped before returning a result. Your work is kept for recovery."})),
+                    ));
+                }
+            }
+        }
+        for (name, args, project, scope, started, preview, result) in complete {
+            self.finish_guide_edit(&args, cx);
+            if self.released_selection.as_ref().is_some_and(|release| {
+                args["_selectionRelease"] == json!(release.token)
+            }) {
+                // Adopt the authoritative hit regions below in this same update.
+                self.released_selection = None;
+                cx.notify();
+            }
+            if project.is_some_and(|id| id != self.session.project().id)
+                || scope.is_some() && scope != WorkspaceReplyScope::current(&self.workspace)
+                || (name == "get_project_history"
+                    && args.get("query") != self.cache.get("version-history-query"))
+            {
+                if Self::ordered(&name) {
+                    self.native_busy = false;
+                    self.next_native(cx);
+                }
+                continue;
+            }
+            if preview.is_some_and(|epoch| epoch != self.preview_epoch) {
+                if let Ok(reply) = &result
+                    && let Some(id) = reply.metadata().and_then(|value| value["jobId"].as_str())
+                {
+                    self.invoke("cancel_export", json!({"jobId": id}), cx);
+                }
+                if Self::ordered(&name) {
+                    self.native_busy = false;
+                    self.next_native(cx);
+                }
+                continue;
+            }
+            let elapsed = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+            let ok = result.is_ok();
+            let failure = result
+                .as_ref()
+                .err()
+                .map(|error| error["message"].as_str().map(str::to_owned).unwrap_or_else(|| error.to_string()));
+            self.usage.command(
+                &name,
+                &args,
+                elapsed,
+                ok,
+                failure.as_deref(),
+                usage::now_ms(),
+            );
+            let release = if name == "edit_project" {
+                self.released_geometry_preview.take()
+            } else {
+                None
+            };
+            let prior_revision = self.session.project().revision;
+            if release.is_some() {
+                self.display_project = None;
+                self.drag_preview_page = None;
+                self.drag_dirty_rect = None;
+                self.minimap_geometry.borrow_mut().take();
+            }
+            match result {
+                Ok(value) => {
+                    self.receive(&name, args, value, cx);
+                    if let Some(page) = release
+                        && self.session.project().revision == prior_revision
+                    {
+                        self.refresh_geometry_page(page, None);
+                        cx.notify();
+                    }
+                }
+                Err(error) => {
+                    if name == "edit_project" {
+                        self.cef_canvas.clear_live_rects_on_failed_commit();
+                    }
+                    if let Some(page) = release {
+                        self.refresh_geometry_page(page, None);
+                    }
+                    if name == "set_element_request_draft" {
+                        self.cache.remove("exit-after-request-drafts");
+                    }
+                    if name == "get_element_request_drafts"
+                        && let Ok(owner) = serde_json::from_value::<Uuid>(args["ownerId"].clone())
+                        && Some(owner) == self.request_owner_id()
+                    {
+                        self.request_drafts_loaded.insert(owner);
+                    }
+                    if matches!(name.as_str(), "get_web_search_settings" | "set_web_search_settings" | "remove_web_search_key") {
+                        self.cache.insert("web-search-settings-error".into(), json!(
+                            error["message"].as_str().unwrap_or("Could not update Web Search preferences.")
+                        ));
+                        cx.notify();
+                        continue;
+                    }
+                    if matches!(name.as_str(), "search_web_reference" | "inspect_website_reference") {
+                        if self.panel == Some("request")
+                            && self.cache.get("web-reference-context") == args.get("context")
+                        {
+                            self.cache.insert("web-reference-error".into(), json!(
+                                error["message"].as_str().unwrap_or("The website reference could not be prepared.")
+                            ));
+                        }
+                        cx.notify();
+                        continue;
+                    }
+                    if name == "record_usage" {
+                        eprintln!(
+                            "Could not record editor activity: {}",
+                            error["message"]
+                                .as_str()
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| error.to_string())
+                        );
+                        cx.notify();
+                        continue;
+                    }
+                    if name == "install_update" {
+                        self.modal = None;
+                        self.cache.remove("update-version");
+                    }
+                    if name == "import_website_pages" {
+                        self.clear_import_progress();
+                    }
+                    if name == "edit_project" && args["command"]["type"] == "set_grid_settings" {
+                        self.cache.remove("grid-save");
+                    }
+                    if matches!(name.as_str(), "prepare_export" | "start_export")
+                        && self.preview_url.is_none()
+                    {
+                        self.cache.remove("playing-preview");
+                    }
+                    let message = error["message"]
+                        .as_str()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| error.to_string());
+                    if name == "prepare_generation"
+                        && error["code"] == "generationQuestion"
+                        && error["projectId"].is_string()
+                    {
+                        let project_id = error["projectId"].as_str().unwrap_or_default();
+                        self.cache.insert(
+                            format!("generation-question:{project_id}"),
+                            error.clone(),
+                        );
+                        if project_id == self.session.project().id.to_string() {
+                            self.show_panel("generation", cx);
+                        }
+                        self.native_busy = false;
+                        self.next_native(cx);
+                        continue;
+                    }
+                    if name == "prepare_generation"
+                        && error["code"] == "generationSearchNeedsImage"
+                        && args["projectId"] == json!(self.session.project().id)
+                    {
+                        let mut approved = args.clone();
+                        approved["allowImageDownload"] = json!(true);
+                        self.modal = Some(Modal::Confirm {
+                            title: message.clone(),
+                            command: "prepare_generation".into(),
+                            args: approved,
+                        });
+                        self.native_busy = false;
+                        self.next_native(cx);
+                        continue;
+                    }
+                    if name == "prepare_generation"
+                        && error["code"] == "generationReviewPending"
+                        && args["projectId"] == json!(self.session.project().id)
+                    {
+                        self.error = Some(message.clone());
+                        self.error_kind = Some((message, "generationReviewPending".into()));
+                        self.show_panel("generation", cx);
+                        self.native_busy = false;
+                        self.next_native(cx);
+                        continue;
+                    }
+                    if name == "apply_generation" && self.generation_job()["jobId"] == args["jobId"] {
+                        self.cache.insert("generation-apply-error".into(), Value::String(message));
+                        self.show_panel("generation", cx);
+                        self.native_busy = false;
+                        self.next_native(cx);
+                        continue;
+                    }
+                    if matches!(name.as_str(), "get_generation" | "list_generations")
+                        && args["projectId"] == json!(self.session.project().id)
+                    {
+                        self.cache.insert(format!("{name}-error"), Value::String(message));
+                        cx.notify();
+                        continue;
+                    }
+                    if matches!(name.as_str(), "get_request_history_entry" | "reply_to_request_history_entry") {
+                        if self.request_history_matches(&args) {
+                            self.cache.insert(format!("{name}-error"), json!(message));
+                        }
+                        cx.notify();
+                        continue;
+                    }
+                    let export_failure = matches!(
+                        name.as_str(),
+                        "prepare_export"
+                            | "start_export"
+                            | "get_export_job"
+                            | "cancel_export"
+                            | "pick_export_destination"
+                    ) && !(name == "prepare_export" && args["preview"] == true);
+                    if matches!(name.as_str(), "save_untitled_project" | "pick_project_save_path") {
+                        self.cache.insert("save-error".into(), json!(message.clone()));
+                    } else if matches!(name.as_str(), "open_project" | "open_recent_project")
+                        && error["code"] == "pendingRecovery"
+                    {
+                        self.pending_recovery = Some((
+                            error["projectId"].as_str().unwrap_or_default().to_owned(),
+                            error["path"].as_str().unwrap_or_default().to_owned(),
+                        ));
+                        self.recovery_confirm = false;
+                        self.error = None;
+                        self.error_kind = None;
+                    } else if export_failure {
+                        self.cache
+                            .insert("export-error".into(), Value::String(message.clone()));
+                    } else {
+                        self.error = Some(message.clone());
+                        self.error_kind = error["kind"]
+                            .as_str()
+                            .map(|kind| (message.clone(), kind.to_owned()));
+                    }
+                    if matches!(name.as_str(), "open_in_browser" | "open_preview_link")
+                        && let Some(url) = error["url"].as_str()
+                    {
+                        self.open_failure = Some(OpenFailure {
+                            message: message.clone(),
+                            url: url.to_owned(),
+                        });
+                    }
+                    if name == "open_crash_report"
+                        && let Some(url) = error["url"].as_str()
+                    {
+                        self.crash_failure = Some(OpenFailure {
+                            message: message.clone(),
+                            url: url.to_owned(),
+                        });
+                    }
+                    if name == "edit_project" {
+                        // A rejected edit also drops later queued edits for this gesture.
+                        self.released_selection = None;
+                        self.guide_edit = None;
+                        self.code.clear_pending_after_apply();
+                        if args.get("_saveAfterCode").is_some() {
+                            self.cache.remove("close-after-save");
+                            self.cache.remove("quit-save-queue");
+                            if matches!(self.modal, Some(Modal::Save)) {
+                                self.cache.insert("save-error".into(), error["message"].clone());
+                            }
+                        }
+                        self.history_group = 0;
+                        self.redo_group = 0;
+                        self.native_queue
+                            .retain(|(command, _, _)| command != "edit_project");
+                        if args.get("projectId").is_some()
+                            || args["command"]["type"] == "apply_code_drafts"
+                        {
+                            self.resync_workspace();
+                        }
+                        self.refresh();
+                    }
+                    if matches!(name.as_str(), "undo_project" | "redo_project")
+                        && args.get("projectId").is_some()
+                    {
+                        self.history_group = 0;
+                        self.redo_group = 0;
+                        self.native_queue.retain(|(command, _, _)| {
+                            !matches!(command.as_str(), "undo_project" | "redo_project")
+                        });
+                        self.resync_workspace();
+                    }
+                    if error["kind"] == "aiSettings" && name != "get_ai_settings" {
+                        self.open_settings(SettingsSection::Ai, cx);
+                    }
+                    if name == "get_identity_analysis" {
+                        self.cache
+                            .insert("identity-unavailable".into(), json!(true));
+                    }
+                    cx.notify();
+                }
+            }
+            if Self::ordered(&name) {
+                self.native_busy = false;
+                self.next_native(cx);
+            }
+        }
+        if !self.saving_element_requests() && self.cache.remove("exit-after-request-drafts").is_some() {
+            self.finish_exit_or_update(cx);
+            return;
+        }
+        if inline_edit_notice
+            && !self.pending.iter().any(|p| p.command == "get_inline_edit")
+        {
+            self.invoke(
+                "get_inline_edit",
+                json!({"projectId": self.session.project().id}),
+                cx,
+            );
+        }
+        if let Some((project_id, job_id)) = generation_notice
+            && project_id == self.session.project().id.to_string()
+            && !self.cache.get("generation").is_some_and(|value| {
+                value["jobId"] == json!(job_id)
+                    && matches!(value["status"].as_str(), Some("applied" | "discarded"))
+            })
+        {
+            self.poll_generation(cx);
+        }
+        if let Some(value) = checkpoint_notice
+            && value["projectId"] == json!(self.session.project().id)
+        {
+            if self.panel == Some("history") && !self.panels_hidden && value["error"].is_null() {
+                self.refresh_version_history(cx);
+            }
+            let mut error_changed = false;
+            if let Some(workspace) = self.workspace.as_object_mut() {
+                if let Some(error) = value["error"].as_str() {
+                    workspace.insert(
+                        "recoveryError".into(),
+                        json!(format!("Could not checkpoint the edit: {error}")),
+                    );
+                    error_changed = true;
+                } else if workspace
+                    .get("recoveryError")
+                    .and_then(Value::as_str)
+                    .is_some_and(|error| error.starts_with("Could not checkpoint the edit:"))
+                {
+                    workspace.insert("recoveryError".into(), Value::Null);
+                    error_changed = true;
+                }
+            }
+            if error_changed {
+                cx.notify();
+            }
+        }
+        if self
+            .preview_wait
+            .is_some_and(|at| at.elapsed() > Duration::from_secs(15))
+        {
+            self.preview_wait = None;
+            if self.web.is_some() || self.preview_cef.is_some() {
+                self.preview_failed = true;
+                cx.notify();
+            }
+        }
+        if self.workspace["dirty"] == true
+            && self.last_autosave.elapsed()
+                > Duration::from_millis(desegnos_core::limits::AUTOSAVE_INTERVAL_MS)
+        {
+            self.last_autosave = Instant::now();
+            if !self.pending.iter().any(|p| p.command == "autosave_project")
+                && !self
+                    .native_queue
+                    .iter()
+                    .any(|(name, _, _)| name == "autosave_project")
+            {
+                self.invoke("autosave_project", json!({}), cx);
+            }
+        }
+        if self.usage_due() {
+            self.flush_usage(cx);
+        }
+        if self.last_poll.elapsed() > Duration::from_millis(400) {
+            self.last_poll = Instant::now();
+            if self.pending.iter().any(|p| {
+                matches!(
+                    p.command.as_str(),
+                    "prepare_generation" | "start_export" | "start_generation" | "retry_generation"
+                )
+            }) {
+                cx.notify();
+            }
+            if self
+                .cache
+                .get("inline-edit")
+                .is_some_and(|v| v["status"] == "working")
+                && !self.pending.iter().any(|p| p.command == "get_inline_edit")
+            {
+                self.invoke(
+                    "get_inline_edit",
+                    json!({"projectId": self.session.project().id}),
+                    cx,
+                );
+            }
+            let draft_run = self.request_owner_id().map(|id| format!("sent-element-requests:{id}"));
+            if draft_run.as_ref().is_some_and(|key| self.cache.contains_key(key))
+                && !self.cache.contains_key("inline-edit")
+                && !self.pending.iter().any(|p| p.command == "get_inline_edit")
+            {
+                self.invoke("get_inline_edit", json!({"projectId":self.session.project().id}), cx);
+            }
+            let generating = self.cache.get("generation").is_some_and(|v| {
+                matches!(v["status"].as_str(), Some("generating" | "applying"))
+            });
+            if generating {
+                self.poll_generation(cx);
+            }
+            let export_project = self.cache.get("export").and_then(|v| {
+                (v["status"] == "sending").then(|| v["projectId"].clone())
+            });
+            if let Some(project_id) = export_project {
+                self.invoke(
+                    "get_export_job",
+                    json!({"projectId":project_id}),
+                    cx,
+                );
+            }
+            if self.cache.get("identity-analysis").is_some_and(|v| {
+                matches!(
+                    v["status"].as_str(),
+                    Some("reading" | "analyzing" | "sending" | "generating")
+                )
+            }) {
+                self.invoke("get_identity_analysis", json!({}), cx);
+            }
+            if self
+                .cache
+                .get("ai")
+                .is_some_and(|v| v["chatgpt"]["signIn"]["status"] == "awaitingBrowser")
+            {
+                self.invoke("get_ai_settings", json!({"refreshModels":false}), cx);
+            }
+        }
+        self.prune_notices(cx);
+    }
+    fn poll_generation(&mut self, cx: &mut Context<Self>) {
+        if !self.pending.iter().any(|p| p.command == "get_generation") {
+            self.invoke(
+                "get_generation",
+                json!({"projectId":self.session.project().id}),
+                cx,
+            );
+        }
+    }
+
+    fn removal_message(&self, command: &Value) -> Option<String> {
+        let project = self.session.project();
+        let id = |value: &Value| value.as_str().and_then(|id| Uuid::parse_str(id).ok());
+        let count = |key: &str| command[key].as_array().map_or(0, Vec::len);
+        match command["type"].as_str()? {
+            "delete_items" => {
+                if let Some(linked) = id(&command["linked_ids"][0])
+                    .and_then(|id| project.linked.get(&id))
+                {
+                    return Some(format!("Removed {}.", linked.name));
+                }
+                if let Some(page) = id(&command["size_ids"][0][0])
+                    .and_then(|id| project.page(id).ok())
+                {
+                    return Some(match id(&command["size_ids"][0][1])
+                        .and_then(|id| page.size(id))
+                    {
+                        Some(size) => format!("Removed {} · {}.", page.name, size.label),
+                        None => format!("Removed {}.", page.name),
+                    });
+                }
+                if let Some(page) = id(&command["page_ids"][0])
+                    .and_then(|id| project.page(id).ok())
+                {
+                    return Some(format!("Removed {}.", page.name));
+                }
+                let removed = count("elements")
+                    + count("reference_ids")
+                    + count("pointer_ids")
+                    + count("request_ids");
+                (removed > 0).then(|| {
+                    format!(
+                        "{removed} {} deleted.",
+                        if removed == 1 { "item" } else { "items" }
+                    )
+                })
+            }
+            "delete_page" => {
+                let page = project.page(id(&command["page_id"])?).ok()?;
+                Some(format!("Removed {}.", page.name))
+            }
+            "remove_page_size" => {
+                let page = project.page(id(&command["page_id"])?).ok()?;
+                let size = page.size(id(&command["size_id"])?)?;
+                Some(format!("Removed the {} size.", size.label))
+            }
+            "remove_linked_definition" => Some(
+                match id(&command["id"]).and_then(|id| project.linked.get(&id)) {
+                    Some(linked) => format!("Removed {}.", linked.name),
+                    None => "Removed this linked element.".into(),
+                },
+            ),
+            _ => None,
+        }
+    }
+    fn receive(&mut self, name: &str, args: Value, reply: ReplyValue, cx: &mut Context<Self>) {
+        let (mut value, typed_project, typed_picture_ids, saved_workspace) = match reply {
+            ReplyValue::Value(value) => (value, None, None, false),
+            ReplyValue::Workspace(workspace) => (
+                workspace.metadata,
+                Some(workspace.project),
+                workspace.picture_ids,
+                false,
+            ),
+            ReplyValue::Saved(workspace) => (
+                json!({
+                    "status": "saved",
+                    "workspace": workspace.metadata,
+                }),
+                Some(workspace.project),
+                workspace.picture_ids,
+                true,
+            ),
+        };
+        if name == "get_element_request_drafts" {
+            self.receive_element_request_drafts(&args, value);
+            cx.notify();
+            return;
+        }
+        if name == "set_element_request_draft" {
+            return;
+        }
+        if matches!(name, "get_web_search_settings" | "set_web_search_settings" | "remove_web_search_key") {
+            self.cache.remove("web-search-settings-error");
+            self.cache.remove("web-search-provider-draft");
+            self.cache.insert("web-search-settings-view".into(), value);
+            self.fields.reset_prefix("web-search-setting-");
+            if name != "get_web_search_settings" {
+                self.set_notice(if name == "remove_web_search_key" { "Saved Firecrawl key removed." } else { "Web Search preferences saved." }, false, cx);
+            }
+            cx.notify();
+            return;
+        }
+        if matches!(name, "search_web_reference" | "inspect_website_reference") {
+            self.receive_web_reference(name, &args, value, cx);
+            return;
+        }
+
+        if name == "install_update" {
+            self.modal = Some(Modal::UpdateInstalled);
+            self.allow_close = true;
+            self.restart_updated_editor(cx);
+            return;
+        }
+        if name == "copy_text" && self.cache.remove("copy-link").is_some() {
+            self.set_notice("Link copied.", false, cx);
+        }
+        if name == "copy_text" && self.cache.remove("crash-link").is_some() {
+            self.cache.insert("crash-link-copied".into(), json!(true));
+        }
+        if matches!(name, "undo_project" | "redo_project") {
+            self.set_notice(
+                if name == "undo_project" {
+                    "Change undone."
+                } else {
+                    "Change redone."
+                },
+                false,
+                cx,
+            );
+        }
+        if name == "edit_project" {
+            let removal = self.removal_message(&args["command"]);
+            if let Some(message) = removal {
+                self.set_notice(&message, true, cx);
+            }
+        }
+        if (name == "rename_project"
+            || (name == "edit_project" && args["command"]["type"] == "rename_project"))
+            && self.panel == Some("rename")
+        {
+            self.panel = None;
+        }
+        if name == "edit_project"
+            && args["command"]["type"] == "set_grid_settings"
+            && self.cache.remove("grid-save").is_some()
+            && self.panel == Some("grid")
+        {
+            self.panel = None;
+        }
+        let previous_project = self.session.project().id;
+        let previous_scope = WorkspaceReplyScope::current(&self.workspace);
+        let previous_draft_owner = matches!(name, "rename_alternative" | "delete_alternative")
+            .then(|| requests::RequestDraftOwner::new(previous_project, &self.workspace));
+        if matches!(name, "get_generation" | "list_generations" | "get_past_generation")
+            && args["projectId"] != json!(previous_project)
+        {
+            return;
+        }
+        if matches!(name, "list_generations" | "get_request_history_entry" | "reply_to_request_history_entry")
+            && (self.workspace["project"].is_null() || args["projectId"] != json!(previous_project))
+        {
+            return;
+        }
+        if name == "get_request_history_entry" && !self.request_history_matches(&args) {
+            return;
+        }
+        if name == "get_request_history_entry" {
+            self.cache.remove("get_request_history_entry-error");
+        }
+        if matches!(name, "edit_project" | "undo_project" | "redo_project")
+            && value.get("geometryDelta").is_some()
+        {
+            self.accept_geometry_delta(&value);
+        }
+        if name == "rename_project" {
+            self.accept_rename(&value);
+        }
+        if let Some(project) = typed_project {
+            if saved_workspace {
+                if let Some(workspace) = value.get_mut("workspace") {
+                    self.accept_typed_workspace(name, project, typed_picture_ids, workspace, cx);
+                }
+                self.modal = None;
+            } else {
+                self.accept_typed_workspace(name, project, typed_picture_ids, &mut value, cx);
+            }
+        } else if value.get("project").is_some() && value.get("openProjects").is_some() {
+            self.accept_workspace(name, &mut value, cx);
+        } else if value.get("workspace").is_some() {
+            if let Some(workspace) = value.get_mut("workspace") {
+                self.accept_workspace(name, workspace, cx);
+            }
+            if value["status"] == "saved" {
+                self.modal = None;
+            }
+        }
+        if name == "edit_project" && args["command"]["type"] == "apply_code_drafts" {
+            if let Ok(layouts) = serde_json::from_value(args["command"]["layouts"].clone()) {
+                self.code.accept_drafts(previous_project, layouts, cx);
+            }
+            let save = &args["_saveAfterCode"];
+            if let Some(command) = save["name"].as_str() {
+                self.native_queue.push_front((
+                    command.to_owned(),
+                    save["args"].clone(),
+                    Some(previous_project),
+                ));
+            }
+            if let Some(pending) = self.code.take_pending_after_apply(previous_project) {
+                self.dispatch_pending_after_code_apply(pending, cx);
+            }
+        }
+        if let Some(mut owner) = previous_draft_owner {
+            let key = if name == "rename_alternative" { "from" } else { "name" };
+            if let Some(branch) = args[key].as_str() {
+                owner.alternative = Some(branch.to_owned());
+                if let Some(draft) = self.suspended_requests.remove(&owner)
+                    && name == "rename_alternative"
+                {
+                    owner.alternative = args["to"].as_str().map(|to| to.trim().to_owned());
+                    self.suspended_requests.insert(owner, draft);
+                }
+            }
+        }
+        if name == "close_project"
+            && let Some(project) = args["projectId"].as_str().and_then(|id| Uuid::parse_str(id).ok())
+        {
+            self.forget_closed_project(project);
+        }
+        if let (Some(previous), Some(current)) = (
+            previous_scope, WorkspaceReplyScope::current(&self.workspace)
+        ) && previous.project == current.project && previous != current {
+            self.clear_job_view(current.project);
+            self.clear_request_history_selection();
+            self.fields.reset_prefix("request-history-reply:");
+            if self.panel == Some("generation") {
+                self.show_panel("generation", cx);
+            }
+            self.invoke("get_export_job", json!({"projectId":current.project}), cx);
+            self.invoke("get_inline_edit", json!({"projectId":current.project}), cx);
+        }
+        self.cache.insert(name.into(), value.clone());
+        if name == "edit_project"
+            && args["command"]["type"] == "group_elements"
+            && let Some(page) = args["command"]["page_id"]
+                .as_str()
+                .and_then(|id| Uuid::parse_str(id).ok())
+        {
+            self.select_group_after_edit(page, &args["command"]["ids"]);
+        }
+        if previous_project != self.session.project().id && self.workspace["project"].is_object() {
+            self.code.clear_pending_after_apply();
+            let id = self.session.project().id;
+            self.invoke("get_export_job", json!({"projectId":id}), cx);
+            self.invoke("get_inline_edit", json!({"projectId":id}), cx);
+            if self.panel == Some("generation") {
+                self.show_panel("generation", cx);
+            }
+        }
+        if matches!(name, "get_workspace" | "get_app_settings")
+            && !self.cache.contains_key("startup-restored")
+            && self.cache.contains_key("get_workspace")
+            && self.cache.contains_key("get_app_settings")
+        {
+            self.cache.insert("startup-restored".into(), json!(true));
+            if self.workspace["project"].is_null()
+                && self
+                    .cache
+                    .get("get_app_settings")
+                    .is_some_and(|v| v["showStartPage"] == false)
+            {
+                self.new_project(CanvasTemplate::Blank, cx);
+            }
+        }
+        if value["status"] == "conflict" {
+            self.modal = None;
+            self.save_conflict = Some(value["conflict"].clone());
+        }
+        if value.get("catalogue").is_some() && value.get("credential").is_some() {
+            self.cache.insert("ai".into(), value.clone());
+        }
+        if name == "pick_project_save_path"
+            && let Some(path) = value.as_str()
+        {
+            self.cache.insert("save-path".into(), json!(path));
+        }
+        if name == "get_export_job" && value.is_null() {
+            self.cache.remove("export");
+            self.cache.remove(&format!("export:{}", self.session.project().id));
+        }
+        if matches!(name, "get_generation" | "list_generations") {
+            self.cache.remove(&format!("{name}-error"));
+            if name == "get_generation" && value.is_null() {
+                self.cache.remove("generation");
+                self.cache.remove(&format!("generation:{}", self.session.project().id));
+            }
+        }
+        if matches!(name, "apply_generation" | "discard_generation" | "cancel_generation")
+            && self.error_kind.as_ref().is_some_and(|(_, kind)| kind == "generationReviewPending")
+        {
+            self.error = None;
+            self.error_seen = None;
+            self.error_kind = None;
+        }
+        if name == "apply_generation" {
+            self.cache.remove("generation-apply-error");
+            self.invoke("get_generation", json!({"projectId":self.session.project().id}), cx);
+            self.refresh_request_history("generation", &args["jobId"], cx);
+        }
+        if matches!(
+            name,
+            "start_inline_edit" | "get_inline_edit" | "cancel_inline_edit" | "reply_to_request_history_entry"
+        ) && !value.is_null()
+        {
+            self.settle_element_requests(name, &args, &value, cx);
+            if value["projectId"] == json!(self.session.project().id) {
+                let changed = self.cache.get("inline-edit").is_none_or(|run| {
+                    run["runId"] != value["runId"] || run["status"] != value["status"]
+                });
+                if name == "reply_to_request_history_entry" && self.request_history_matches(&args) {
+                    if value["status"] == "failed" {
+                        self.cache.insert("reply_to_request_history_entry-error".into(), value["error"].clone());
+                    } else {
+                        self.fields.reset(&format!("request-history-reply:{}", args["requestId"].as_str().unwrap_or_default()));
+                        self.select_request_history(json!({
+                            "projectId":value["projectId"],"requestId":value["runId"],"source":"inline"
+                        }), cx);
+                    }
+                }
+                if changed {
+                    self.refresh_request_history("inline", &value["runId"], cx);
+                }
+            }
+            let dismissed = format!("inline-dismissed:{}", self.session.project().id);
+            if value["projectId"] == json!(self.session.project().id)
+                && self.cache.get(&dismissed) != Some(&value["runId"])
+            {
+                self.cache.insert("inline-edit".into(), value.clone());
+                let run_id = value["runId"].as_str().unwrap_or_default().to_owned();
+                let already_refreshed = self
+                    .cache
+                    .get("inline-edit-refreshed-run")
+                    .and_then(Value::as_str)
+                    == Some(run_id.as_str());
+                if !run_id.is_empty()
+                    && !already_refreshed
+                    && value["status"] == "applied"
+                    && value["changed"] == true
+                {
+                    self.cache
+                        .insert("inline-edit-refreshed-run".into(), json!(run_id));
+                    self.invoke("get_workspace", json!({}), cx);
+                }
+            }
+        }
+        let generation_reply = matches!(
+            name,
+            "prepare_generation"
+                | "start_generation"
+                | "retry_generation"
+                | "get_generation"
+                | "cancel_generation"
+                | "discard_generation"
+        );
+        if (generation_reply
+            || matches!(
+                name,
+                "prepare_export"
+                    | "keep_pointer_code"
+                    | "start_export"
+                    | "get_export_job"
+                    | "cancel_export"
+            ))
+            && value["projectId"].is_string()
+            && args["preview"] != true
+        {
+            let kind = if name.contains("export") || name == "keep_pointer_code" {
+                "export"
+            } else {
+                "generation"
+            };
+            self.cache.insert(
+                format!("{kind}:{}", value["projectId"].as_str().unwrap()),
+                value.clone(),
+            );
+            if value["projectId"] != json!(self.session.project().id) {
+                cx.notify();
+                return;
+            }
+        }
+        if generation_reply && !value.is_null() {
+            let previous = self.cache.get("generation").cloned().unwrap_or_default();
+            self.cache.insert("generation".into(), value.clone());
+            if previous["jobId"] != value["jobId"] || previous["status"] != value["status"] {
+                self.refresh_request_history("generation", &value["jobId"], cx);
+            }
+            if name != "get_generation" {
+                self.cache.remove("generation-apply-error");
+            }
+            if name == "prepare_generation" {
+                if value["projectId"].is_string() {
+                    self.cache.remove(&format!(
+                        "generation-question:{}",
+                        value["projectId"].as_str().unwrap_or_default()
+                    ));
+                }
+                self.invoke("start_generation", json!({"jobId":value["jobId"]}), cx);
+            }
+            if matches!(name, "start_generation" | "retry_generation") {
+                self.modal = None;
+                if let Some(id) = value["jobId"]
+                    .as_str()
+                    .and_then(|id| Uuid::parse_str(id).ok())
+                {
+                    let started = args["jobId"]
+                        .as_str()
+                        .and_then(|old| Uuid::parse_str(old).ok())
+                        .and_then(|old| self.job_started.get(&old).copied())
+                        .unwrap_or_else(|| JobTiming {
+                            project: self.session.project().id, started: Instant::now(),
+                        });
+                    self.job_started.entry(id).or_insert(started);
+                }
+            }
+            if name == "get_generation"
+                && value["status"] == "ready"
+                && previous["status"] == "generating"
+            {
+                let attempts = value["attempts"].as_array().map_or(0, Vec::len);
+                let key = format!(
+                    "{}:{attempts}",
+                    value["jobId"].as_str().unwrap_or_default()
+                );
+                let mut applied = self
+                    .cache
+                    .get("applied-generations")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                if !applied.contains(&json!(key)) {
+                    applied.push(json!(key));
+                    self.cache
+                        .insert("applied-generations".into(), json!(applied));
+                    self.invoke(
+                        "apply_generation",
+                        json!({"jobId":value["jobId"],"acceptedDecisionIndices":json!([])}),
+                        cx,
+                    );
+                }
+            }
+        }
+        if generation_reply {
+            self.cache.remove("get_past_generation");
+        }
+        if matches!(
+            name,
+            "prepare_export"
+                | "keep_pointer_code"
+                | "start_export"
+                | "get_export_job"
+                | "cancel_export"
+        ) && !value.is_null()
+        {
+            if args["preview"] != true {
+                self.cache.insert("export".into(), value.clone());
+                if matches!(name, "prepare_export" | "start_export") {
+                    self.cache.remove("export-error");
+                }
+                if matches!(name, "start_export" | "cancel_export") {
+                    self.modal = None;
+                }
+                if name == "start_export"
+                    && matches!(value["status"].as_str(), Some("failed" | "cancelled"))
+                    && let Some(message) = value["message"].as_str().filter(|text| !text.is_empty())
+                {
+                    self.cache.insert("export-error".into(), json!(message));
+                }
+            }
+            if value["status"] == "ready" {
+                self.native_queue
+                    .push_front(("get_workspace".into(), json!({}), None));
+            }
+            if let Some(url) = value.pointer("/result/previewUrl").and_then(Value::as_str) {
+                if self.preview_url.as_deref() != Some(url)
+                    || matches!(name, "prepare_export" | "start_export")
+                {
+                    self.web = None;
+        self.close_preview_cef();
+                }
+                self.preview_url = Some(url.into());
+                self.preview_failed = false;
+                if args["preview"] == true {
+                    self.preview_revision = Some(self.session.project().revision);
+                }
+            }
+        }
+        if name == "pick_export_destination"
+            && let Some(path) = value.get("path").and_then(Value::as_str)
+        {
+            self.remember_export_folder(path.to_owned(), cx);
+        }
+        if name == "save_ai_settings" {
+            for key in ["ai-dirty", "ai-image-draft", "ai-reasoning-value"] {
+                self.cache.remove(key);
+            }
+        }
+
+        if name == "edit_project"
+            && matches!(
+                args["command"]["type"].as_str(),
+                Some("add_request" | "update_request")
+            )
+            && self.cache.get("submitted-request").is_some_and(|r| {
+                r["id"] == args["command"]["request"]["id"]
+                    && r["text"] == json!(self.fields.value("request-text", cx))
+            })
+        {
+            self.fields.reset("request-text");
+            for key in [
+                "submitted-request",
+                "editing-request",
+                "request-area",
+                "request-targets",
+                "request-attachments",
+            ] {
+                self.cache.remove(key);
+            }
+        }
+        if matches!(
+            name,
+            "save_project_checked"
+                | "save_untitled_project"
+                | "save_project_copy"
+                | "resolve_save_conflict"
+                | "apply_generation"
+        ) {
+            self.invoke("get_recent_projects", json!({}), cx);
+        }
+        if matches!(name, "set_recent_project_pin" | "forget_recent_project") {
+            self.invoke("get_recent_projects", json!({}), cx);
+        }
+        if self.panel == Some("history")
+            && !self.panels_hidden
+            && (previous_project != self.session.project().id
+                || value["status"] == "saved"
+                || matches!(
+                    name,
+                    "close_project"
+                        | "restore_version"
+                        | "switch_alternative"
+                        | "create_alternative"
+                        | "rename_alternative"
+                        | "delete_alternative"
+                        | "compact_history"
+                ))
+        {
+            self.refresh_version_history(cx);
+        }
+        if name == "autosave_project"
+            && let Some(workspace) = self.workspace.as_object_mut()
+        {
+            workspace.insert("recoveryError".into(), value.clone());
+        }
+        if name == "open_crash_report" {
+            self.crash_failure = None;
+            self.cache.insert("pending_crash_report".into(), Value::Null);
+        }
+        if matches!(name, "open_crash_report" | "dismiss_crash_report") {
+            self.invoke("pending_crash_report", json!({}), cx);
+        }
+        if name == "close_project" {
+            self.modal = None;
+            self.set_notice("Project closed.", false, cx);
+        }
+        if name == "switch_project" && value["project"].is_object() {
+            self.set_notice("Switched project.", false, cx);
+        }
+        if name == "recover_project" || name == "dismiss_recovery" {
+            self.start_discard = None;
+            self.invoke("get_workspace", json!({}), cx);
+        }
+        if name == "recover_project" {
+            self.pending_recovery = None;
+            self.recovery_confirm = false;
+        }
+        if matches!(
+            name,
+            "prepare_website_import_url" | "pick_website_import_source"
+        ) && !value.is_null()
+        {
+            self.import_images.clear();
+            self.cache.retain(|key, _| {
+                !key.starts_with("identity-")
+                    && !key.starts_with("finding-")
+                    && !key.starts_with("import-page-")
+                    && !key.starts_with("review-")
+            });
+            self.cache.insert("website-import".into(), value.clone());
+        }
+        if matches!(
+            name,
+            "analyze_identity" | "get_identity_analysis" | "cancel_identity_analysis"
+        ) {
+            self.cache.insert("identity-analysis".into(), value.clone());
+            if name == "get_identity_analysis" {
+                self.cache.remove("identity-unavailable");
+            }
+        }
+        if name == "import_website_pages" {
+            self.import_web = None;
+            self.import_html = None;
+            self.clear_import_progress();
+            self.panel = None;
+            let pages = value["pages"].as_u64().unwrap_or_default();
+            let layers = value["layers"].as_u64().unwrap_or_default();
+            let left_out = value["warnings"].as_array().map_or(0, Vec::len);
+            let mut message = format!(
+                "Imported {pages} {} with {layers} {}",
+                if pages == 1 { "page" } else { "pages" },
+                if layers == 1 { "layer" } else { "layers" }
+            );
+            if left_out > 0 {
+                message.push_str(&format!(
+                    "; {left_out} item{} left out",
+                    if left_out == 1 { "" } else { "s" }
+                ));
+            }
+            message.push('.');
+            self.set_notice(&message, false, cx);
+        }
+        if name == "prepare_identity_selection" {
+            self.cache
+                .insert("identity-selection".into(), value.clone());
+        }
+        if name == "get_app_settings"
+            && let Some(layout) = value
+                .get("editorLayout")
+                .and_then(|v| serde_json::from_value::<super::dock::Layout>(v.clone()).ok())
+        {
+            self.dock_layout = layout;
+        }
+        if name == "set_paste_mode" {
+            self.load_paste_default(&value);
+        }
+        if name == "get_app_settings" {
+            self.load_recent_commands(&value);
+            self.load_paste_default(&value);
+            self.load_export_folders(&value);
+        }
+        if matches!(
+            name,
+            "set_show_start_page"
+                | "set_request_enter_sends"
+                | "set_editor_theme"
+                | "set_editor_layout"
+        ) {
+            self.invoke("get_app_settings", json!({}), cx);
+        }
+        if name == "set_editor_ui_scale" {
+            if let Some(settings) = self.cache.get_mut("get_app_settings") {
+                settings["editorUiScale"] = value["editorUiScale"].clone();
+            } else {
+                self.cache.insert("get_app_settings".into(), value.clone());
+            }
+        }
+        if name == "set_project_location" || name == "pick_project_location" {
+            self.invoke("get_project_location", json!({}), cx);
+        }
+
+        if name == "switch_project" && self.cache.contains_key("close-after-save") {
+            self.save(cx);
+        }
+        if value["status"] == "saved" && value["workspace"]["recoveryError"].is_null() {
+            self.set_notice("Project saved.", false, cx);
+        }
+        if value["status"] == "saved"
+            && let Some(id) = self.cache.remove("close-after-save")
+        {
+            self.invoke("__close_project", json!({"projectId":id}), cx);
+        }
+        if name == "switch_project" && self.cache.contains_key("quit-save-queue") {
+            self.save(cx);
+        }
+        if name == "get_workspace" && self.cache.remove("quit-after-flush").is_some() {
+            self.finish_exit_or_update(cx);
+        }
+        if name == "get_workspace" && self.cache.remove("quit-save-after-flush").is_some() {
+            let queue = self.workspace["openProjects"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|p| p["dirty"] == true || self.has_code_drafts_for(&p["id"]))
+                .map(|p| p["id"].clone())
+                .collect::<Vec<_>>();
+            self.cache.insert("quit-save-queue".into(), json!(queue));
+            self.continue_quit_saves(cx);
+        }
+        if value["status"] == "saved" && self.cache.contains_key("quit-save-queue") {
+            if let Some(queue) = self
+                .cache
+                .get_mut("quit-save-queue")
+                .and_then(Value::as_array_mut)
+                && !queue.is_empty()
+            {
+                queue.remove(0);
+            }
+            self.continue_quit_saves(cx);
+        }
+        self.next_native(cx);
+        cx.notify();
+    }
+    fn accept_rename(&mut self, view: &Value) {
+        let Some(project_id) = view["projectId"].as_str().and_then(|id| Uuid::parse_str(id).ok())
+        else {
+            return;
+        };
+        let (Some(name), Some(previous), Some(revision)) = (
+            view["name"].as_str(),
+            view["previousRevision"].as_u64(),
+            view["revision"].as_u64(),
+        ) else {
+            return;
+        };
+        if project_id != self.session.project().id {
+            return;
+        }
+        if previous != self.session.project().revision {
+            self.resync_workspace();
+            return;
+        }
+        if self.session.apply_rename(revision, name.to_owned()).is_err() {
+            self.resync_workspace();
+            return;
+        }
+        if view["dirty"] == true {
+            self.last_autosave = Instant::now();
+        }
+        if let Some(project) = self.workspace["project"].as_object_mut() {
+            project.insert("name".into(), json!(name));
+            project.insert("revision".into(), json!(revision));
+        }
+        if let Some(workspace) = self.workspace.as_object_mut() {
+            for key in [
+                "dirty",
+                "canUndo",
+                "canRedo",
+                "history",
+                "openProjects",
+                "anyDirty",
+            ] {
+                if let Some(value) = view.get(key) {
+                    workspace.insert(key.into(), value.clone());
+                }
+            }
+        }
+    }
+
+    fn accept_geometry_delta(&mut self, view: &Value) {
+        let Ok(delta) = serde_json::from_value::<desegnos_core::GeometryDelta>(view["geometryDelta"].clone()) else {
+            self.resync_workspace();
+            return;
+        };
+        let Some(mut metadata) = view["metadata"].as_object().cloned() else {
+            self.resync_workspace();
+            return;
+        };
+        let page = delta.page_id;
+        let size = delta.size_id;
+        let has_changes = delta.has_changes();
+        let before_project = has_changes.then(|| self.session.project().clone());
+        if self.session.apply_geometry_delta(delta).is_err() {
+            self.resync_workspace();
+            return;
+        }
+        if let Some(before_project) = before_project {
+            self.cef_canvas
+                .sync_live_rects_for_transition(&before_project, self.session.project());
+        }
+        if metadata.get("dirty") == Some(&Value::Bool(true)) {
+            self.last_autosave = Instant::now();
+        }
+        let project = self.session.project();
+        metadata.insert("project".into(), json!({
+            "id": project.id,
+            "name": project.name,
+            "revision": project.revision,
+        }));
+        self.workspace = Value::Object(metadata);
+        if has_changes {
+            self.refresh_geometry_page(page, Some(size));
+        }
+    }
+
+    fn resync_workspace(&mut self) {
+        self.native_queue
+            .retain(|(name, _, _)| name != "get_workspace");
+        self.native_queue
+            .push_front(("get_workspace".into(), json!({}), None));
+    }
+
+    fn accept_workspace(&mut self, name: &str, view: &mut Value, cx: &mut Context<Self>) {
+        let project = take_workspace_project(view);
+        if project.is_null() {
+            self.adopt_workspace(name, view, None, None, cx);
+            return;
+        }
+        let omitted = project["picturesOmitted"] == true;
+        let picture_ids = if omitted {
+            match serde_json::from_value::<Vec<Uuid>>(project["pictureIds"].clone()) {
+                Ok(ids) => Some(ids),
+                Err(_) => {
+                    self.resync_workspace();
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        let mut project = project;
+        if omitted
+            && let Some(fields) = project.as_object_mut()
+        {
+            fields.remove("picturesOmitted");
+            fields.remove("pictureIds");
+        }
+        match serde_json::from_value::<Project>(project) {
+            Ok(project) => self.adopt_workspace(name, view, Some(project), picture_ids, cx),
+            Err(error) => {
+                self.error = Some(format!("The native project could not be read: {error}"));
+            }
+        }
+    }
+
+    fn accept_typed_workspace(
+        &mut self,
+        name: &str,
+        project: Project,
+        picture_ids: Option<Vec<Uuid>>,
+        view: &mut Value,
+        cx: &mut Context<Self>,
+    ) {
+        self.adopt_workspace(name, view, Some(project), picture_ids, cx);
+    }
+
+    fn adopt_workspace(
+        &mut self,
+        name: &str,
+        view: &mut Value,
+        project: Option<Project>,
+        picture_ids: Option<Vec<Uuid>>,
+        cx: &mut Context<Self>,
+    ) {
+        let before = self.session.project().id;
+        let revision = self.session.project().revision;
+        let before_pages = self
+            .session
+            .project()
+            .pages
+            .iter()
+            .map(|page| page.id)
+            .collect::<Vec<_>>();
+        let Some(mut project) = project else {
+            self.finish_workspace_adoption(name, view, false, before, revision, before_pages);
+            return;
+        };
+        if view["dirty"] == true && (project.revision != revision || project.id != before) {
+            self.last_autosave = Instant::now();
+        }
+        if let Some(picture_ids) = picture_ids {
+            let current = self.session.project();
+            if project.id != current.id || !picture_ids.iter().eq(current.pictures.keys()) {
+                self.resync_workspace();
+                return;
+            }
+            project.pictures = current.pictures.clone();
+        }
+        let before_project = (project.id == before && !replaces_code_scope(name))
+            .then(|| self.session.project().clone());
+        match Session::adopt(project) {
+            Ok(session) => self.session = session,
+            Err(error) => {
+                self.error = Some(format!("The native project could not be read: {error}"));
+                return;
+            }
+        }
+        if let Some(before_project) = before_project {
+            self.cef_canvas
+                .sync_live_rects_for_transition(&before_project, self.session.project());
+        }
+        if replaces_code_scope(name) {
+            // Alternatives can share layout IDs and even revision numbers. Never reuse
+            // clean buffers or a queued preview from the version we just left.
+            let project = self.session.project().id;
+            self.code.forget_project(project);
+            if self.cache.get("pending-cut").is_some_and(|cut| cut["projectId"] == json!(project)) {
+                self.cache.remove("pending-cut");
+            }
+            self.width_preview = None;
+            self.cef_canvas.invalidate_document();
+        } else if self.code.update_draft_owners(self.session.project()) {
+            self.set_notice("Undo the removal to recover your Code drafts.", true, cx);
+        }
+        self.finish_workspace_adoption(name, view, true, before, revision, before_pages);
+    }
+
+    fn finish_workspace_adoption(
+        &mut self,
+        name: &str,
+        view: &mut Value,
+        has_project: bool,
+        before: Uuid,
+        revision: u64,
+        before_pages: Vec<Uuid>,
+    ) {
+        let previous_owner = self.workspace["project"].is_object()
+            .then(|| requests::RequestDraftOwner::new(before, &self.workspace));
+        let next_owner = has_project
+            .then(|| requests::RequestDraftOwner::new(self.session.project().id, view));
+        let same_session = self.workspace["history"]["sessionId"].is_string()
+            && self.workspace["history"]["sessionId"] == view["history"]["sessionId"];
+        // Renaming the branch or giving the same untitled session its first
+        // filename changes a label, not the artwork the composer belongs to.
+        let follows_owner = has_project && before == self.session.project().id && same_session
+            && (name == "rename_alternative" || self.workspace["untitled"] == true && view["untitled"] == false);
+        let changes_owner = previous_owner != next_owner && !follows_owner;
+        if self.workspace["requestOwner"] != view["requestOwner"] {
+            self.clear_request_owner_view();
+        }
+        let had_project = previous_owner.is_some();
+        if changes_owner && let Some(owner) = previous_owner {
+            self.suspend_request_draft(owner);
+        }
+        if has_project {
+            let after_pages = self
+                .session
+                .project()
+                .pages
+                .iter()
+                .map(|page| page.id)
+                .collect::<Vec<_>>();
+            if after_pages != before_pages {
+                self.cache.remove("export-error");
+            }
+            if before != self.session.project().id {
+                self.import_web = None;
+                self.import_html = None;
+                self.import_images.clear();
+                self.asset_thumbnails.clear();
+                self.asset_loading = 0;
+                self.inline_text = None;
+                self.text_draft = None;
+                self.open_element_request = None;
+                self.fields.reset_prefix("request-element:");
+                self.width_preview = None;
+                self.fields.reset("asset-search");
+                self.cache.remove("asset-page");
+                self.cache.retain(|key, _| {
+                    !key.starts_with("identity-")
+                        && !key.starts_with("finding-")
+                        && !key.starts_with("review-")
+                        && !key.starts_with("import-")
+                        && key != "website-import"
+                });
+                for key in [
+                    "rule-edit",
+                    "rule-scope",
+                    "rule-protected",
+                    "style-edit",
+                    "style-edit-italic",
+                ] {
+                    self.cache.remove(key);
+                }
+                self.fields.reset_prefix("rule-input-");
+                self.fields.reset_prefix("style-edit-");
+                self.fields.reset_prefix("property");
+                self.clear_request_history_selection();
+                self.cache.remove("request-history-limit");
+                self.fields.reset("export-folder");
+                self.cache.remove("export-folder-watch");
+                self.cache.remove("export-error");
+                for key in ["inline-edit", "generation-apply-error", "get_generation-error", "list_generations-error", "list_generations", "get_past_generation", "request-list-first"] {
+                    self.cache.remove(key);
+                }
+                self.property_fields.clear();
+                self.canvas_pictures.clear();
+                self.canvas_picture_jobs.reset();
+                for prefix in [
+                    "canvas-text:",
+                    "request-",
+                    "boundary-",
+                    "layout-",
+                    "project-name",
+                    "brief-",
+                    "view-name-",
+                    "reference-",
+                    "pointer-comment-",
+                ] {
+                    self.fields.reset_prefix(prefix);
+                }
+                for key in [
+                    "editing-request",
+                    "submitted-request",
+                    "request-area",
+                    "request-targets",
+                    "request-attachments",
+                ] {
+                    self.cache.remove(key);
+                }
+                self.play = None;
+                self.cache.remove("playing-preview");
+                for kind in ["generation", "export"] {
+                    let key = format!("{kind}:{}", self.session.project().id);
+                    if let Some(job) = self.cache.get(&key).cloned() {
+                        self.cache.insert(kind.into(), job);
+                    } else {
+                        self.cache.remove(kind);
+                    }
+                }
+                self.selected = None;
+                self.additional.clear();
+                self.selected_items.clear();
+                self.boundary = None;
+                self.reference = None;
+                self.pointer = None;
+                self.pointer_start = None;
+                self.needs_fit = true;
+                self.web = None;
+        self.close_preview_cef();
+                self.preview_url = None;
+            }
+            if changes_owner {
+                if had_project {
+                    self.tab_view_guides
+                        .insert(before, (self.show_rulers, self.show_guides));
+                }
+                let next_id = self.session.project().id;
+                let (rulers, guides) = self
+                    .tab_view_guides
+                    .get(&next_id)
+                    .copied()
+                    .unwrap_or((true, true));
+                self.show_rulers = rulers;
+                self.show_guides = guides;
+                self.reset_grid_draft();
+                self.released_selection = None;
+                self.guide_edit = None;
+                self.guide_drag = [None; 2];
+                self.guide_hover = None;
+                if let Some(owner) = next_owner {
+                    self.restore_request_draft(&owner);
+                }
+            }
+            if matches!(
+                name,
+                "new_untitled_project"
+                    | "open_project"
+                    | "open_recent_project"
+                    | "switch_project"
+                    | "recover_project"
+            ) {
+                self.home = false;
+            }
+            if before != self.session.project().id
+                || revision != self.session.project().revision
+                || replaces_code_scope(name)
+            {
+                self.refresh();
+            }
+        } else {
+            if had_project {
+                self.release_last_project();
+            }
+            self.home = true;
+        }
+        view["project"] = if has_project {
+            json!({
+                "id": self.session.project().id,
+                "name": self.session.project().name,
+                "revision": self.session.project().revision,
+            })
+        } else {
+            Value::Null
+        };
+        self.workspace = view.clone();
+    }
+    fn clear_job_view(&mut self, project: Uuid) {
+        for kind in ["generation", "export", "generation-question", "inline-dismissed"] {
+            self.cache.remove(&format!("{kind}:{project}"));
+        }
+        for key in [
+            "generation", "export", "inline-edit", "inline-edit-refreshed-run",
+            "get_generation", "list_generations", "get_past_generation",
+            "get_generation-error", "list_generations-error", "generation-apply-error",
+            "get_export_job", "export-error", "request-list-first",
+        ] {
+            self.cache.remove(key);
+        }
+    }
+
+    fn forget_closed_project(&mut self, project: Uuid) {
+        self.tab_view_guides.remove(&project);
+        self.code.forget_project(project);
+        self.suspended_requests.retain(|owner, _| owner.project != project);
+        self.forget_closed_request_drafts(project);
+        self.job_started.retain(|_, timing| timing.project != project);
+        for kind in ["generation", "export", "generation-question", "inline-dismissed", "sent-element-requests"] {
+            self.cache.remove(&format!("{kind}:{project}"));
+        }
+        let id = json!(project);
+        // The generic response cache used to retain job histories and authored
+        // clipboard snapshots even after the last tab owning them closed.
+        self.cache.retain(|_, value| value["projectId"] != id);
+    }
+
+    fn release_last_project(&mut self) {
+        let closed = self.session.project().id;
+        self.clear_job_view(closed);
+        self.clear_request_history_selection();
+        if self.panel != Some("settings") {
+            self.panel = None;
+        }
+        self.session = Self::home_session();
+        self.display_project = None;
+        self.released_selection = None;
+        self.guide_edit = None;
+        self.guide_drag = [None; 2];
+        self.fields.reset_prefix("request-");
+        self.fields.reset_prefix("property");
+        self.fields.reset_prefix("canvas-text:");
+        self.fields.reset("inline-followup");
+        self.property_fields.clear();
+        self.selected = None;
+        self.additional.clear();
+        self.selected_items.clear();
+        self.boundary = None;
+        self.reference = None;
+        self.pointer = None;
+        self.pointer_start = None;
+        self.inline_text = None;
+        self.text_draft = None;
+        self.open_element_request = None;
+        self.polygon_points.clear();
+        self.request_cursor = None;
+        self.drag = None;
+        self.artwork_drag = None;
+        self.play = None;
+        self.width_preview = None;
+        self.web = None;
+        self.close_preview_cef();
+        self.preview_url = None;
+        self.preview_wait = None;
+        self.preview_page = None;
+        self.preview_revision = None;
+        self.preview_epoch = self.preview_epoch.wrapping_add(1);
+        self.import_web = None;
+        self.import_html = None;
+        self.import_images.clear();
+        self.asset_thumbnails.clear();
+        self.asset_loading = 0;
+        self.reference_images.clear();
+        self.cache.retain(|key, _| !key.starts_with("import-")
+            && !key.starts_with("identity-") && key != "website-import"
+            && key != "request-attachments");
+        self.needs_fit = true;
+        // The Home renderer retires textures with a live Window. Don't
+        // dispose of those GPUI handles early or skip that renderer pass.
+    }
+
+    pub(super) fn working(&self) -> bool {
+        self.native_busy
+            || !self.native_queue.is_empty()
+            || self.inline_request_busy()
+            || self.pending.iter().any(|p| {
+                matches!(
+                    p.command.as_str(),
+                    "prepare_generation"
+                        | "start_generation"
+                        | "retry_generation"
+                        | "start_export"
+                        | "analyze_identity"
+                )
+            })
+            || self.cache.get("identity-analysis").is_some_and(|v| {
+                matches!(
+                    v["status"].as_str(),
+                    Some("reading" | "analyzing" | "sending" | "generating")
+                )
+            })
+            || self.cache.iter().any(|(key, value)| {
+                (key.starts_with("generation:")
+                    || key.starts_with("export:")
+                    || key == "generation"
+                    || key == "export")
+                    && matches!(
+                        value["status"].as_str(),
+                        Some("generating" | "applying" | "sending")
+                    )
+            })
+    }
+    pub(super) fn save(&mut self, cx: &mut Context<Self>) {
+        self.flush_properties(cx);
+        if self.workspace["project"].is_null() {
+            return;
+        }
+        if self.workspace["untitled"] == true {
+            self.fields.reset("save-name");
+            self.cache.remove("save-path");
+            self.cache.remove("save-error");
+            self.modal = Some(Modal::Save);
+            cx.notify();
+        } else {
+            self.invoke("save_project_checked", json!({"saveAs":false}), cx);
+        }
+    }
+    pub(super) fn has_code_drafts_for(&self, id: &Value) -> bool {
+        id.as_str().and_then(|id| Uuid::parse_str(id).ok())
+            .is_some_and(|id| self.code.has_drafts(Some(id)))
+    }
+    pub(super) fn save_as(&mut self, cx: &mut Context<Self>) {
+        if self.workspace["untitled"] == true || self.workspace["project"].is_null() {
+            self.save(cx);
+            return;
+        }
+        self.flush_properties(cx);
+        self.invoke("save_project_checked", json!({"saveAs":true}), cx);
+    }
+    pub(super) fn save_named(&mut self, cx: &mut Context<Self>) {
+        self.cache.remove("save-error");
+        let name = self.fields.value("save-name", cx);
+        let path = self.cache.get("save-path").cloned().unwrap_or(Value::Null);
+        self.invoke(
+            "save_untitled_project",
+            json!({"name":name,"path":path}),
+            cx,
+        );
+    }
+    pub(super) fn continue_quit_saves(&mut self, cx: &mut Context<Self>) {
+        let next = self
+            .cache
+            .get("quit-save-queue")
+            .and_then(Value::as_array)
+            .and_then(|q| q.first())
+            .cloned();
+        if let Some(id) = next {
+            if self.workspace["project"]["id"] == id {
+                self.save(cx);
+            } else {
+                self.invoke("switch_project", json!({"projectId":id}), cx);
+            }
+        } else {
+            self.cache.remove("quit-save-queue");
+            self.finish_exit_or_update(cx);
+        }
+    }
+    pub(super) fn finish_exit_or_update(&mut self, cx: &mut Context<Self>) {
+        if self.code.has_drafts(None) {
+            self.modal = Some(Modal::Quit);
+            cx.notify();
+            return;
+        }
+        if self.saving_element_requests() {
+            self.cache.insert("exit-after-request-drafts".into(), json!(true));
+            return;
+        }
+        self.web = None;
+        self.close_preview_cef();
+        self.import_web = None;
+        if let Some(version) = self.cache.get("update-version").cloned() {
+            self.cache.remove("update-progress");
+            self.modal = Some(Modal::Quit);
+            self.invoke("install_update", json!({"version":version}), cx);
+        } else if self.cache.remove("restart-interface").is_some() {
+            self.flush_usage(cx);
+            self.restart_updated_editor(cx);
+        } else {
+            self.allow_close = true;
+            cx.quit();
+        }
+    }
+    pub(super) fn restart_updated_editor(&mut self, cx: &mut Context<Self>) {
+        match self.backend.restart() {
+            Ok(()) => {
+                self.allow_close = true;
+                cx.quit();
+            }
+            Err(error) => {
+                self.error = Some(error.to_string());
+                cx.notify();
+            }
+        }
+    }
+    pub(super) fn open_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.preview_cef.is_some() {
+            return;
+        }
+        if self.web.is_some() {
+            let show = self.modal.is_none()
+                && self.panel.is_none()
+                && !self.home
+                && self.preview_wait.is_none()
+                && !self.preview_failed;
+            if let Some(web) = &self.web {
+                let _ = web.set_visible(show);
+            }
+            return;
+        }
+        let Some(url) = self.preview_url.clone() else {
+            return;
+        };
+        let token = Uuid::new_v4().to_string();
+        self.cache.insert("preview-token".into(), json!(token));
+        let limits = self.preview_viewport_limits();
+        if self.try_open_cef_preview(&url, &token, limits, window, cx) {
+            self.preview_wait = Some(Instant::now());
+            cx.notify();
+            return;
+        }
+        self.open_webkit_preview(&url, &token, limits, window, cx);
+    }
+
+    pub(super) fn fallback_preview_to_webkit(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_preview_cef();
+        if self.web.is_some() {
+            return;
+        }
+        let Some(url) = self.preview_url.clone() else {
+            return;
+        };
+        let token = self
+            .cache
+            .get("preview-token")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                let next = Uuid::new_v4().to_string();
+                self.cache.insert("preview-token".into(), json!(next));
+                next
+            });
+        let limits = self.preview_viewport_limits();
+        self.open_webkit_preview(&url, &token, limits, window, cx);
+    }
+
+    fn preview_viewport_limits(&self) -> [u32; 2] {
+        let project = self.session.project();
+        let layout = self
+            .active_layout_in(project)
+            .filter(|(page, _)| self.preview_page.is_none_or(|id| id == page.id))
+            .map(|(_, layout)| layout)
+            .or_else(|| {
+                self.preview_page
+                    .and_then(|id| project.page(id).ok())
+                    .and_then(|page| page.sizes.first())
+            });
+        layout.map_or([1440, 900], |size| [size.width, size.height])
+    }
+
+    fn open_webkit_preview(
+        &mut self,
+        url: &str,
+        token: &str,
+        limits: [u32; 2],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let token = token.to_owned();
+        let theme = crate::theme::tokens(cx);
+        let css_color = |color: gpui::Rgba| {
+            let byte = |value: f32| (value * 255.).round() as u8;
+            format!("#{:02x}{:02x}{:02x}", byte(color.r), byte(color.g), byte(color.b))
+        };
+        let config = json!({
+            "url": url, "token": token, "limits": limits,
+            "background": css_color(theme.surface_sunken),
+            "border": css_color(theme.border),
+            "ink": css_color(theme.muted),
+        }).to_string().replace('<', "\\u003c");
+        let html = include_str!("preview_frame.html").replace("/* preview config */", &config);
+        let messages = self.messages.clone();
+        let popups = self.messages.clone();
+        let host = browser::BrowserHost::preview(self.messages.clone(), token.clone());
+        let builder = wry::WebViewBuilder::new()
+            .with_html(html)
+            .with_new_window_req_handler(move |url, _| {
+                popups
+                    .borrow_mut()
+                    .push(json!({"event":"preview-link","token":token,"url":url}));
+                wry::NewWindowResponse::Deny
+            })
+            .with_bounds(self.preview_bounds(window, host.is_gtk()))
+            .with_ipc_handler(move |r| {
+                if let Ok(value) = serde_json::from_str(r.body()) {
+                    messages.borrow_mut().push(value);
+                }
+            });
+        let built = if host.is_gtk() {
+            host.build(builder)
+        } else {
+            browser::BrowserView::build_embedded(window, builder)
+        };
+        match built {
+            Ok(web) => {
+                let _ = web.set_visible(false);
+                self.web = Some(web);
+                self.preview_wait = Some(Instant::now());
+                cx.notify();
+            }
+            Err(e) => {
+                self.error = Some(format!("Preview could not open: {e}"));
+                self.preview_url = None;
+                cx.notify();
+            }
+        }
+    }
+}
+
+fn replaces_code_scope(command: &str) -> bool {
+    matches!(command, "switch_alternative" | "create_alternative" | "delete_alternative" | "restore_version")
+}
+
+fn advertises_picture_cache(command: &str) -> bool {
+    !matches!(
+        command,
+        "get_workspace"
+            | "get_generation"
+            | "list_generations"
+            | "get_request_history_entry"
+            | "reply_to_request_history_entry"
+            | "get_export_job"
+            | "get_identity_analysis"
+            | "get_app_settings"
+            | "get_ai_settings"
+            | "get_web_search_settings"
+            | "get_project_history"
+            | "set_editor_ui_scale"
+            | "set_editor_layout"
+            | "set_recent_commands"
+            | "record_usage"
+            | "end_history_step"
+            | "autosave_project"
+            | "rename_project"
+    )
+}
+
+fn take_workspace_project(view: &mut Value) -> Value {
+    view.get_mut("project").map(Value::take).unwrap_or(Value::Null)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{advertises_picture_cache, take_workspace_project};
+    use serde_json::json;
+
+    #[test]
+    fn advertises_pictures_for_workspace_replies_and_unknown_commands() {
+        for command in [
+            "edit_project",
+            "edit_project_delta",
+            "undo_project_delta",
+            "redo_project_delta",
+            "save_project_checked",
+            "save_project_copy",
+            "import_context",
+            "import_website_pages",
+            "apply_generation",
+            "keep_pointer_code",
+            "recover_project",
+            "get_future_workspace_reply",
+        ] {
+            assert!(advertises_picture_cache(command), "{command}");
+        }
+        for command in [
+            "get_workspace",
+            "get_app_settings",
+            "get_generation",
+            "get_export_job",
+            "get_identity_analysis",
+            "get_ai_settings",
+            "autosave_project",
+            "rename_project",
+        ] {
+            assert!(!advertises_picture_cache(command), "{command}");
+        }
+    }
+
+    #[test]
+    fn takes_nested_workspace_project_and_keeps_missing_as_null() {
+        let mut view = json!({"status": "saved", "workspace": {"project": {"id": "p"}, "dirty": true}});
+        let project = take_workspace_project(&mut view["workspace"]);
+        assert_eq!(project["id"], "p");
+        assert!(view["workspace"]["project"].is_null());
+        assert_eq!(view["workspace"]["dirty"], true);
+
+        let mut empty = json!({"openProjects": []});
+        assert!(take_workspace_project(&mut empty).is_null());
+        assert!(empty.get("project").is_none());
+    }
+}

@@ -1,4 +1,3 @@
-//! Account-bound catalogue refresh and stale-result checks.
 use super::*;
 
 impl ChatgptManager {

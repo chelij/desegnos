@@ -6,9 +6,9 @@ What each word means in Desegnos, and what it is called in the code. Concept det
 
 | Term | Meaning | In code |
 |---|---|---|
-| **Canvas** | The one infinite surface per project where everything lives. Everything on it is visual. | `ProjectCanvas`, `src/projectCanvas/` |
+| **Canvas** | The one infinite surface per project where everything lives. Everything on it is visual. | `AppView`, `crates/desegnos-ui/src/app/view.rs` |
 | **Boundary** | A rectangle you draw that is one output: a page, slide or image. Its hex background and contents ship when included in the Export panel. Any boundary can be deleted; the first included one is the entry. | `Page` with `Page.sizes` and `Page.background` |
-| **Page boundary** | A website page or app layout with linked sizes. Each size can grow with content or keep a fixed height. | `OutputType::Webpage`; legacy `AppScreen` stays readable without rewriting history |
+| **Page boundary** | A web page or app screen with independent layouts. Each size can grow with content or keep a fixed height. | `OutputType::Webpage`; legacy `AppScreen` stays readable without rewriting history |
 | **Height behaviour** | **Grow** expands with content; **Fixed** keeps the size and scrolls overflow in web exports. | Persisted `BoundaryKind::Page` / `BoundaryKind::Screen` respectively |
 | **Reference** | Everything outside every boundary. Material the AI can read; never shipped. | `Project.reference` |
 | **Reference item** | One piece of reference: note, link card, image, swatch or a preserved element tree. | `ReferenceItem`, `ReferenceKind` |
@@ -17,7 +17,7 @@ What each word means in Desegnos, and what it is called in the code. Concept det
 | **Swatch** | A pasted colour in reference. | `ReferenceKind::Swatch` |
 | **Dot grid** | The spreadsheet-like dots on the canvas bed; snapping follows them. | `dotGrid` |
 | **Zoom rectangle** | Hold Z and drag a box to zoom the canvas to fit it; a Z click zooms one step at the pointer, Alt+Z+click zooms out. | `ZoomDrag`, `useCanvasCamera` |
-| **Minimap** | Bottom-right overview of every boundary and reference item with the visible viewport on top. Click or drag to move the view; hides while everything fits; Shift+M toggles it. | `Minimap`, `src/projectCanvas/minimap.ts` |
+| **Minimap** | Bottom-right overview of every boundary and reference item with the visible viewport on top. Click or drag to move the view; hides while everything fits; Shift+M toggles it. | `Minimap`, `crates/desegnos-ui/src/app/view.rs` |
 | **Named view** | A saved camera position in the project file, listed in Layers. Ctrl/Cmd+Alt+1–9 saves to a slot; Alt+1–9 returns with a short glide. | `NamedView`, `Project.views`, `Command::AddNamedView`, `Command::UpdateNamedView`, `Command::RemoveNamedView` |
 
 ## Elements and layers
@@ -33,12 +33,12 @@ What each word means in Desegnos, and what it is called in the code. Concept det
 | **Name** | A layer's label, never a link. Make linked takes it for the linked name; on a copy it is the linked name every copy shares. | `Element.name`, `ElementPatch.name` |
 | **Linked element** | A layer made linked whose copies are one element: edit one, all change. Each copy keeps its own position. | `Element.link`, `Project.linked`, `LinkedDefinition`, `resolve_element` |
 | **Make linked / Unlink** | Make one layer linked, or join layers under one name / detach a copy (Ctrl/Cmd+Alt+K / B). | `Command::LinkElements` / `UnlinkElements`, `link_elements`, `unlink_elements` |
-| **Paste choice** | Inline Linked / Unlinked choice on paste, with "Use as default". | `Command::PasteLinkedInstances`, `src/projectCanvas/linkedChoices.tsx`, `src/pastePreference.ts` |
+| **Paste choice** | Inline Linked / Unlinked choice on paste, with "Use as default". | `Command::PasteLinkedInstances`, `crates/desegnos-ui/src/app/paste.rs` |
 | **Smart duplicate** | Ctrl/Cmd+D remembers the last copy's offset, so moving the copy and duplicating again repeats that offset until the selection changes. | `duplicateRepeat` in `ProjectCanvas` |
 | **Style** | The visual properties a layer carries: fill, stroke, radius, opacity, shadow and text style. Clipboard and painter copy only these, never position, size or text. | `ElementStyle` |
 | **Sizing mode** | Fixed dimensions, Hug content, or Fill available parent space, independently for width and height, with optional minimum and maximum limits. | `ElementStyle.sizing`, `SizingMode` |
 | **Shared style** | A project-level named colour or text style referenced by layers across all outputs. Deleting it preserves the resolved local appearance. | `Project.styles`, `ElementStyle.references` |
-| **Width scrubber** | A temporary linked-boundary width preview using the nearest smaller named size's overrides; release restores its named width. | `sizeAtWidth`, `ProjectCanvas` |
+| **Width scrubber** | Previews the layout for a chosen viewport width. | [Responsive preview](crates/desegnos-ui/src/app/responsive.rs) |
 | **Format painter** | Copies one layer's style to another: Ctrl/Cmd+Alt+C then Ctrl/Cmd+Alt+V over a selection, or Shift+Ctrl/Cmd+Alt+C to paint the next clicked layer. | `copyStyle`, `pasteStyle`, `paintFormat` |
 
 ## AI
@@ -47,8 +47,8 @@ What each word means in Desegnos, and what it is called in the code. Concept det
 |---|---|---|
 | **Request text** | What you ask the AI to make or change, written in a request box or a layer's request box. | `PendingRequest.text` |
 | **Request box** | Where request text is typed: on a request on the canvas, or under a layer in Properties. | `RequestBoxEditor`, `RequestProperties` |
-| **Request shape** | The outline of a request area: rectangle, ellipse, polygon, freehand, or taken from a shape on the canvas (Shift+F). Coverage uses the real outline. | `RequestShape`, `RequestArea`, `src/projectCanvas/requestGeometry.ts` |
-| **Targets** | What a request may change: what it covers or what was selected. Its scope. | `RequestTarget`, `PendingRequest.targets`, `scope_for` |
+| **Request shape** | The outline of a request area: rectangle, ellipse, polygon, freehand, or taken from a shape on the canvas (Shift+F). Coverage uses the real outline. | `RequestShape`, `RequestArea`, `crates/desegnos-ui/src/app/request_geometry.rs` |
+| **Targets** | The selection or area attached to a request. See [inline request scope](PRODUCT.md#what-makes-it-different). | [Inline target](crates/desegnos-desktop/src/inline_target.rs), [generation scope](crates/desegnos-core/src/generation_scope.rs) |
 | **Request history** | Past requests for one layer, shown in Properties. | `ElementMeta.requests`, `RequestRecord` |
 | **Context** | What travels with a request: attachments, selected reference items, pointers touching it. | `RequestAttachment` |
 | **Generate** | Sends pending requests; the AI answers with elements, not code. | `GenerationCandidate`, `apply_generation_output` |
@@ -63,8 +63,8 @@ What each word means in Desegnos, and what it is called in the code. Concept det
 | **Pointer kind** | `reference` (default) reads the target as context only, drawn dashed and thin; `change` may read and change it, drawn solid with an arrowhead. | `Pointer.kind`, `PointerKind`, `pointer_grants_change` |
 | **Comment** | The pointer's instruction, written on the line. It is the spec. | `Pointer.comment` |
 | **Simple pointer** | Go to, show, hide, toggle or swap; runs visually in Play. | `Pointer.play` (`PlayAction`) |
-| **Behaviour** | What a layer or boundary does by itself, in plain words ("rotates to point at the mouse"). Set in Properties or by a request; the AI writes it as JavaScript at export, and Preview or Play runs it. Drawn as a badge, not a line. | change `Pointer` whose target is its own source, `Pointer::is_behaviour`, `isBehaviour`, `SetBehaviour` |
-| **Wired** | The last export built the pointer and its code still matches. Solid line. | `Pointer.wiring`, `ExportRecord.pointers`, `pointer_states_with_fingerprints` |
+| **Behaviour** | What a layer or boundary does by itself, in plain words ("rotates to point at the mouse"). Set by requests. Generate writes and caches its JavaScript; Preview and Export build only what is missing. Properties shows read-only text and state; Preview or Play runs it. Drawn as a badge, not a line. | change `Pointer` whose target is its own source, `Pointer::is_behaviour`, `isBehaviour`, `SetBehaviour` |
+| **Wired** | Generate or Export built the pointer and its cached code still matches. Solid line. | `Pointer.wiring`, `ExportRecord.pointers`, `pointer_states_with_fingerprints` |
 | **Needs exporting** | Comment is new or changed since the last export. Dashed line. | `PointerState::NeedsExporting`, `ExportRecord.pointers` |
 | **Fingerprint** | Hash of the code an export made for a pointer, used to spot outside changes. | `ExportRecord.pointers`, `pointer_fingerprints`, `wiring.fingerprint` |
 | **Link line** | Faint automatic line where an element links to another boundary. Not stored. | link lines in pointer geometry |
@@ -82,16 +82,14 @@ What each word means in Desegnos, and what it is called in the code. Concept det
 
 | Term | Meaning | In code |
 |---|---|---|
-| **Linked sizes** | Phone, tablet and desktop boundaries of one page, side by side, sharing elements with per-size overrides. | `PageSize`, `Page.sizes`, `ElementOverride`, `Element.overrides`, `resolve_for_size`, `src/projectCanvas/sizes.ts` |
-| **Base size** | The first linked size; its element values are what the other sizes inherit. | `Page::base_size`, `baseSize` |
-| **This size / All sizes** | The selection bar and Properties control that chooses which linked sizes an edit lands in. Double-click enters a group or edits text. | `ElementPatch.size_id` / `all_sizes`, `ElementTarget.sizeId`, `EditScopeChoice` |
-| **Placeholder** | Faint dashed ghost of an element that exists in another size but not this one. | `ElementOverride.hidden` / `dismissed`, `element-placeholder`, `PlaceholderChoiceRow` |
+| **Layout** | An independent version of a page with its own dimensions, layers and optional code. | `PageSize`, `Page.sizes` |
+| **Base size** | The first layout in the page list. | `Page::base_size` |
 
 ## Running and output
 
 | Term | Meaning | In code |
 |---|---|---|
-| **Play** | Makes a boundary clickable and runs simple pointers visually (Shift+Space). | `PlayState`, `playClick`, `src/projectCanvas/play.ts`, `Pointer.play` |
+| **Play** | Makes a boundary clickable and runs simple pointers visually (Shift+Space). | `PlayState`, `playClick`, `crates/desegnos-ui/src/app/play.rs`, `Pointer.play` |
 | **Preview export** | Exports the selected boundary in the background and runs the real result over it (Ctrl/Cmd+Enter). | `prepare_export` with `preview`, `LocalSite`, `preview-overlay` |
 | **Export** | Websites and app screens: the model compiles HTML/CSS, with AI for missing pointer behaviour in JavaScript. Slides: PDF. Images: PNG or eligible SVG. App screens export web files. (Ctrl/Cmd+E) | `ExportPlan`, `plan_export`, `ai_export_bundle`, `website_export.rs`, `ExportRecord` |
 | **Open in browser** | Serves the last export for a final check in a real browser. | `LocalSite::serve`, `export::open_in_browser` |
@@ -103,7 +101,7 @@ What each word means in Desegnos, and what it is called in the code. Concept det
 |---|---|---|
 | **Project file** | One `.desegnos` SQLite file holding the design and its history. | `ProjectDatabase`, `crates/desegnos-storage/src/project_db.rs` |
 | **Version** | A saved state of the project, made automatically on save and labelled from its undo steps. | `versions` table, `VersionSummary`, `project_parts.rs` |
-| **History** | The list of versions; restoring one is a single undo step. | `ProjectHistoryView`, `src/dock/historyPanel.tsx`, `Session::restore` |
+| **History** | The list of versions; restoring one is a single undo step. | `ProjectHistoryView`, `crates/desegnos-ui/src/app/project_panels.rs`, `Session::restore` |
 | **Alternative** | A named branch of versions to switch between. | `branches` table, `BranchSummary`, `create_alternative` |
 
 ## Editor
@@ -125,4 +123,4 @@ What each word means in Desegnos, and what it is called in the code. Concept det
 | **Frame** | Renamed Request. |
 | **Open in editor**, per-page editor | Everything is edited visually on the canvas. |
 | **Snapshot**, live boundary | The canvas draws elements, not code. Play and Preview export replace running in place. |
-| **Design / Split / Code** | No code exists before export. |
+| **Design / Split / Code** | Behaviour code is written and cached at Generate. |

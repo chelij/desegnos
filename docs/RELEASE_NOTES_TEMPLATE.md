@@ -1,14 +1,27 @@
-# Desegnos {{VERSION}} — public preview
+# Desegnos {{VERSION}}
 
 Release date: {{YYYY-MM-DD}}
 
+> **Platform & Preview Notice**
+> - **AI requires BYOK** (OpenAI, Anthropic, Google, OpenRouter, OpenCode Go, or a local OpenAI-compatible server).
+> - **Websites** is the verified release gate; Slide decks, Social images, and App screens are included as early preview.
+> - **Linux** and **Windows** builds are smoke-tested (Windows is unsigned — click **More info → Run anyway** in SmartScreen).
+> - **macOS builds are unsigned and untested** — expect Gatekeeper warnings (`xattr -cr /Applications/Desegnos.app`).
+
 ## Changes
 
-[Summarize user-visible changes since the previous release; link the relevant changelog section.]
+[Summarize user-visible changes since the previous release; link the relevant changelog section and include the blank-to-website demo clip/screenshots.]
 
 ## Downloads and checksums
 
-[List the exact AppImage and .deb asset names and their architectures. List Windows/macOS assets separately as unsigned, untested previews.]
+### Linux (tested)
+[List the exact AppImage and `.deb` asset names and architectures.]
+
+### Windows (tested, unsigned)
+[List the exact Windows installer/archive asset names. Note: SmartScreen will warn on unsigned builds — choose **More info → Run anyway**.]
+
+### macOS (unsigned, untested)
+[List the exact `aarch64` and `x86_64` macOS asset names. Note: untested on real macOS hardware; run `xattr -cr /Applications/Desegnos.app` before launching.]
 
 Checksums file: [{{CHECKSUMS_FILENAME}}](https://github.com/chelij/desegnos/releases/download/{{TAG}}/{{CHECKSUMS_FILENAME}}). Compare your downloaded package's checksum with its entry before installing.
 
@@ -16,7 +29,7 @@ Installation and first site: [guide at this release](https://github.com/chelij/d
 
 ## Exact source and license
 
-Desegnos is licensed **GPL-3.0-only**; see [LICENSE at this release](https://github.com/chelij/desegnos/blob/{{TAG}}/LICENSE).
+Desegnos is licensed **MITNC-1.0** (`LicenseRef-MITNC-1.0`, source-available); see [LICENSE at this release](https://github.com/chelij/desegnos/blob/{{TAG}}/LICENSE).
 
 These binaries were built from this exact source:
 
@@ -30,14 +43,15 @@ GitHub automatically attaches these **Source code (tar.gz/zip)** downloads to th
 
 [Before publishing, replace every placeholder, confirm the tag resolves to the full commit used for all binaries, and verify the source archive and checksums links.]
 
-## Known preview limitations
+## Known limitations
 
-- Linux is the tested platform and requires WebKitGTK 4.1, a desktop portal with a backend, and a Secret Service provider for secure credentials.
-- Windows and macOS builds are unsigned, untested previews. Platform signing and notarization are deferred.
-- Signed updates are checked quietly after launch and through **Menu → Check for updates…**. **Install and restart** confirms unsaved or running work first; unsupported installs offer **Download**.
-- This preview covers canvas requests, generation, Keep/Undo, visual edits, save/reopen and website-folder export. React export, hosted publishing and the remaining 1.0 contract are deferred.
-- External services, forms and remote assets still require their actual services; export warnings describe portability limits.
-- [List release-specific known bugs and remaining limitations. State the actual validation performed and any unverified behavior; do not imply all release-plan gates passed without evidence.]
+- **Linux:** CEF is bundled; desktop sessions still need `xdg-desktop-portal` (with a backend), a running/unlocked Secret Service provider (e.g. GNOME Keyring) for secure API keys, and WebKitGTK 4.1 where required by the native host.
+- **Windows:** Unsigned (SmartScreen prompt on install/launch). In-app update checks open the GitHub Releases page until signing and updater process handoff are completed.
+- **macOS:** Unsigned, unnotarized, and **untested** on real macOS hardware.
+- **Outputs:** Websites are the verified path; Slide decks, Social images, and App screens ship as early preview.
+- **Updates:** Signed in-app **Install and restart** is supported on Linux AppImage; `.deb`, Windows, and macOS offer **Download** to the GitHub Releases page.
+- **External services:** Forms, APIs, and remote assets still require their real backend services; export produces ordinary static HTML/CSS/JS, PDF, PNG, and SVG files.
+- [List any release-specific known bugs and state the exact validation performed on this build.]
 
 ## Reports
 

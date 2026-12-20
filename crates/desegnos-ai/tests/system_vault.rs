@@ -290,8 +290,34 @@ fn private_system_vault_lifecycle() {
         "empty" => verify_missing(&manager),
         _ => panic!("Unknown private vault test phase"),
     }
+    verify_web_search_vault(&phase);
     verify_provider_vaults(&phase);
     verify_chatgpt_vault(&phase);
+}
+
+fn verify_web_search_vault(phase: &str) {
+    const SEARCH_KEY: &str = "fc-desegnos-private-vault-synthetic-F001";
+    let manager = CredentialManager::for_web_search();
+    match phase {
+        "initial" => {
+            verify_missing(&manager);
+            verify_view(
+                &manager.set_key(SEARCH_KEY.into(), CredentialStorage::System).unwrap(),
+                CredentialLocation::System,
+                "F001",
+            );
+        }
+        "replace-session" | "restart-remove" => {
+            verify_view(&manager.status(), CredentialLocation::System, "F001");
+            assert!(manager.key().is_ok());
+            if phase == "restart-remove" {
+                manager.remove_key().unwrap();
+                verify_missing(&CredentialManager::for_web_search());
+            }
+        }
+        "empty" => verify_missing(&manager),
+        _ => unreachable!(),
+    }
 }
 
 fn verify_provider_vaults(phase: &str) {

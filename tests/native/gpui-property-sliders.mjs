@@ -1,0 +1,209 @@
+import assert from 'node:assert/strict';
+import {execFile} from 'node:child_process';
+import {randomUUID} from 'node:crypto';
+import {join} from 'node:path';
+import {setTimeout as delay} from 'node:timers/promises';
+import {promisify} from 'node:util';
+import {clipboardText, phrase, words} from './gpui-floating-panel.mjs';
+
+const exec = promisify(execFile);
+export const propertySlidersFixture = {
+  name:'Property sliders fixture',
+  shape:{id:randomUUID(),name:'Filtered rectangle',color:'#ff0000',
+    rect:{x:170,y:180,width:260,height:180},colorFilter:{kind:'invert',strength:0.25}},
+};
+
+export async function verifyPropertySliders({folder,path,input,shot,key,window,visibleArtboard,withPendingEdit}) {
+  const scale=Number(process.env.GPUI_X11_SCALE_FACTOR)||1;
+  const px=n=>Math.round(n*scale);
+  const pixels = await visibleArtboard([191,64,64],{tolerance:2});
+  await input({action:'click',point:{x:pixels.x+pixels.width/2,y:pixels.y+pixels.height/2}});
+  await delay(450);
+  const right=window.x+window.width;
+  const screenshot=join(folder,'property-sliders.png');
+  const dock={left:right-px(264),right,top:window.y+px(70),bottom:window.y+window.height-px(30)};
+  await shot('property-sliders');
+  const layers=phrase(await words(screenshot,dock),'Layers');
+  assert.ok(layers,'The Layers panel can be collapsed to expose both controls');
+  await input({action:'click',point:{x:right-px(18),y:layers.top+layers.height/2}});
+  await delay(350);
+  await shot('property-sliders');
+  const fields = await words(screenshot,dock);
+  const filterLabel = phrase(fields,'Filter');
+  assert.ok(filterLabel,'The Filter menu trigger is visible');
+  for (const name of ['Fill','Stroke','Round','Opacity','Strength']) {
+    const label=phrase(fields,name);
+    assert.ok(label,`${name} needs a persistent label in Appearance`);
+    assert.ok(Math.abs(label.left-filterLabel.left)<px(4),`${name} and Filter must share a label column`);
+  }
+  for (const [name,value] of [['Width','260'],['Height','180'],['X','170'],['Y','180'],['Rotate']]) {
+    const label=phrase(fields,name);
+    assert.ok(label && Math.abs(label.left-filterLabel.left)<px(4),
+      `${name} must use the same outside label column as Appearance`);
+    if (value !== undefined) {
+      assert.ok(fields.some(word=>word.text===value && word.left>label.left+px(70)
+        && Math.abs(word.top-label.top)<px(6)),
+        `The editable ${name} value must be to the right of its label`);
+    }
+  }
+  const selectedFilter = phrase(fields.filter(word=>Math.abs(word.top-filterLabel.top)<px(5)),'Invert');
+  assert.ok(selectedFilter,'The closed Filter control must show the active filter');
+  // Open the visible value rather than depending on an unlabeled chevron's position.
+  const trigger = {x:selectedFilter.left+selectedFilter.width/2,y:selectedFilter.top+selectedFilter.height/2};
+  await input({action:'click',point:trigger});
+  await delay(300);
+  await shot('property-filter-menu');
+  const popup = await words(join(folder,'property-filter-menu.png'),{
+    left:Math.floor(filterLabel.left),right,top:Math.floor(trigger.y+px(12)),bottom:Math.min(dock.bottom,Math.ceil(trigger.y+px(330))),
+  });
+  for (const label of ['No filter','Black & white','Sepia','Warm','Cool','Invert']) {
+    assert.ok(phrase(popup,label),`The Filter menu must show the entire “${label}” label (${popup.map(word=>word.text).join(' ')})`);
+  }
+  await key('Escape');
+  await delay(210);
+  const opacityText = {
+    left:Math.floor(filterLabel.left+px(76)),right:Math.floor(filterLabel.left+px(134)),
+    top:Math.floor(filterLabel.top-px(43)),bottom:Math.ceil(filterLabel.top-px(13)),
+  };
+  const readOpacity = async () => {
+    await shot('property-opacity-field');
+    return words(join(folder,'property-opacity-field.png'),opacityText);
+  };
+  const fullOpacity = phrase(await readOpacity(),'100');
+  assert.ok(fullOpacity,'The compact percentage field shows all digits at 100%');
+  await input({action:'click',point:{x:fullOpacity.left+fullOpacity.width/2,
+    y:fullOpacity.top+fullOpacity.height/2}});
+  await key('a',['Control']);
+  await input({action:'text',text:'100.00'});
+  await key('Return');
+  await delay(270);
+  await key('a',['Control']);
+  await key('c',['Control']);
+  assert.equal(await clipboardText(),'100',
+    'Confirming the same value must normalize 100.00 to 100 instead of leaving a clipped value');
+  await key('Right'); // Clear the blue text selection before finding blue slider pixels.
+  await input({action:'move',point:{x:window.x+window.width/2,y:window.y+window.height/2}});
+  await delay(330);
+  const sliders=async (both = true) => {
+    await shot('property-sliders');
+    const {stdout}=await exec('python3',['-c',`
+import json,sys
+from PIL import Image
+im=Image.open(sys.argv[1]).convert("RGB")
+l,r,y=map(int,sys.argv[2:5])
+def px(n): return round(n*float(sys.argv[5]))
+def blue(x,y):
+    red,green,b=im.getpixel((x,y))
+    return b>145 and b>red+45 and green>red+15
+def knob(lo,hi):
+    groups=[]
+    for row in range(lo,hi):
+        xs=[x for x in range(l,r) if blue(x,row)]
+        if 2<=len(xs)<=px(17):
+            if not groups or row-groups[-1][-1][0]>1: groups.append([])
+            groups[-1].append((row,xs))
+    best=max(groups,key=len,default=[])
+    if len(best)<5: return None
+    yy,xs=best[len(best)//2]
+    return dict(x=round(sum(xs)/len(xs)),y=yy)
+opacity=knob(y-px(38),y-px(5))
+strength=knob(y+px(13),y+px(49))
+lefts=[]
+if opacity:
+    for row in range(opacity["y"]-px(8),opacity["y"]+px(8)):
+        x=opacity["x"]
+        while x>l and blue(x,row): x-=1
+        lefts.append(x+1)
+span=opacity["x"]-min(lefts) if lefts else None
+print(json.dumps([opacity,strength,span]))
+`,screenshot,String(Math.round(fullOpacity.left+px(42))),String(right-px(12)),
+      String(Math.round(filterLabel.top)),String(scale)]);
+    const tracks=JSON.parse(stdout);
+    assert.ok(tracks[0] && (!both || tracks[1]),`Expected visible slider knobs: ${stdout}`);
+    return tracks;
+  };
+  const saved=async () => {
+    await key('s',['Control']);
+    await delay(650);
+    const {stdout}=await exec('python3',['-c',`
+import json,sqlite3,sys
+from pathlib import Path
+with sqlite3.connect(Path(sys.argv[1]).as_uri()+"?mode=ro",uri=True) as db:
+    manifest=json.loads(db.execute("select v.manifest from head h join versions v on h.version=v.id").fetchone()[0])
+    ref=next(hash for key,hash in manifest.items() if key.startswith("boundary/"))
+    page=json.loads(db.execute("select bytes from blobs where hash=?",(ref,)).fetchone()[0])
+    style=next(e for e in page["sizes"][0]["elements"] if e["id"]==sys.argv[2])["style"]
+    print(json.dumps([style["opacity"],style["colorFilter"]["strength"]]))
+`,path,propertySlidersFixture.shape.id]);
+    return JSON.parse(stdout);
+  };
+  let [opacity,filter,railSpan]=await sliders();
+  assert.ok(railSpan>px(48),'At 100%, the filled Opacity rail extends visibly to the thumb');
+  const middle = {x:opacity.x-Math.round(railSpan*0.42),y:opacity.y};
+  const outside = {x:middle.x,y:filter.y+px(28)};
+  await withPendingEdit(async () => {
+    // Move off the bar while held, then move sideways and release there.
+    const exit = {x:opacity.x,y:outside.y};
+    await input({action:'drag',from:opacity,to:outside,path:[opacity,exit,outside]});
+    await delay(160); // Sample the painted inspector while the backend cannot reply.
+    const [released] = await sliders(false);
+    assert.ok(Math.abs(released.x-middle.x)<px(8),
+      `While held, Opacity must still track outside the bar (expected x=${middle.x}, saw ${released.x})`);
+    await input({action:'move',point:opacity});
+    await input({action:'move',point:{x:middle.x-px(35),y:opacity.y}});
+    const [afterHover] = await sliders(false);
+    assert.deepEqual(afterHover,released,'Moving back over the slider without pressing must not resume the drag');
+  });
+  await delay(300); // Let the resumed backend adopt the edit before starting another gesture.
+  let [value,strength]=await saved();
+  assert.ok(Math.abs(value-0.58)<0.10,`Opacity must track the released position, got ${value} (filter ${strength})`);
+  assert.equal(strength,0.25,'Dragging opacity must not change filter strength');
+  await key('z',['Control']);
+  assert.deepEqual(await saved(),[1,0.25],'One Undo must revert the entire slider gesture');
+  await key('z',['Control','Shift']);
+  assert.deepEqual(await saved(),[value,strength],'Redo must restore the released value');
+  [,filter]=await sliders();
+  const filterEnd={x:filter.x+Math.round(railSpan*0.32),y:filter.y};
+  await input({action:'drag',from:filter,to:filter,releaseAt:filterEnd});
+  const [afterOpacity,afterStrength]=await saved();
+  assert.equal(afterOpacity,value,'Dragging filter strength must not change opacity');
+  assert.ok(Math.abs(afterStrength-0.57)<0.10,`Filter strength must track the released position, got ${afterStrength}`);
+
+  const readEffect = async (label, active, before) => {
+    await shot('property-effects');
+    const capture = join(folder,'property-effects.png');
+    const title = before ?? phrase(await words(capture,dock),label);
+    assert.ok(title,`Properties must label the ${label} control`);
+    const value = await words(capture,{
+      left:title.left+px(77),right:title.left+px(161),
+      top:title.top-px(4),bottom:title.top+title.height+px(5),
+    },true);
+    const selected = phrase(value,active);
+    assert.ok(selected,`The closed ${label} control must show ${active} (saw ${value.map(word=>word.text).join(' ')})`);
+    return {title, selected};
+  };
+  await input({action:'wheel',point:{x:right-px(145),y:dock.bottom-px(130)},direction:'down',count:9});
+  await delay(320);
+  for (const [label, value] of [['Hover','Lift'],['Animation','Float']]) {
+    const {title,selected:none}=await readEffect(label,'None');
+    await input({action:'click',point:{x:none.left+none.width/2,y:none.top+none.height/2}});
+    await input({action:'text',text:value.toLowerCase()});
+    await delay(320);
+    await key('Down');
+    await key('Return');
+    await delay(400);
+    await readEffect(label,value,title);
+  }
+  const {stdout:css} = await exec('python3',['-c',`
+import json,sqlite3,sys
+from pathlib import Path
+with sqlite3.connect(Path(sys.argv[1]).as_uri()+"?mode=ro",uri=True) as db:
+    manifest=json.loads(db.execute("select manifest from versions order by id desc limit 1").fetchone()[0])
+    ref=next(hash for name,hash in manifest.items() if name.startswith("code/") and name.endswith("/styles.css"))
+    print(db.execute("select bytes from blobs where hash=?",(ref,)).fetchone()[0].decode())
+`,path]);
+  assert.ok(css.includes(`[data-d="${propertySlidersFixture.shape.id}"]:hover {\n  transform: translateY(-4px);`),
+    'Selecting Lift must persist the hover style on the selected layer');
+  assert.match(css,/animation:\s*desegnos-float/, 'Selecting Float must persist the actual animation');
+  console.log('Appearance controls show their values; sliders and keyboard selection work.');
+}

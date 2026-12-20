@@ -1,8 +1,3 @@
-/* Desegnos design tokens.
-   Derived from the "Blank to built" logo: monochrome ink on neutral grey,
-   dashed = a request in words, solid = the built page, seam = Generate.
-   Every neutral has equal R, G and B channels. Blue is functional only
-   (selection, focus, primary action) and never appears in the logo. */
 
 @import url("https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap");
 
@@ -27,9 +22,8 @@
 }
 
 :root {
-  /* Neutral scale */
   --grey-0: #ffffff;
-  --grey-50: #f2f2f2;   /* logo ink on dark */
+  --grey-50: #f2f2f2;
   --grey-100: #e8e8e8;
   --grey-150: #dcdcdc;
   --grey-200: #d4d4d4;
@@ -38,11 +32,10 @@
   --grey-500: #626262;
   --grey-600: #4b4b4b;
   --grey-700: #383838;
-  --grey-800: #262626;  /* logo ink on light */
+  --grey-800: #262626;
   --grey-900: #1a1a1a;
   --grey-950: #121212;
 
-  /* Functional blue, shared with the editor */
   --blue-600: #005a9e;
   --blue-500: #0070b8;
   --blue-400: #5291c4;
@@ -51,7 +44,6 @@
   --red-700: #a4262c;
   --red-200: #ffb5b5;
 
-  /* Semantic, light */
   --ink: var(--grey-800);
   --bg: var(--grey-50);
   --surface: var(--grey-0);
@@ -66,26 +58,24 @@
   --focus: var(--blue-600);
   --danger: var(--red-700);
 
-  /* Type */
   --font-display: "Archivo", system-ui, sans-serif;
   --font-text: "Inter", system-ui, -apple-system, "Segoe UI", sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, monospace;
 
-  --text-xs: 0.75rem;    /* 12 */
-  --text-sm: 0.875rem;   /* 14 */
-  --text-md: 1rem;       /* 16 */
-  --text-lg: 1.25rem;    /* 20 */
-  --text-xl: 1.75rem;    /* 28 */
-  --text-2xl: 2.5rem;    /* 40 */
-  --text-3xl: 3.5rem;    /* 56 */
-  --text-4xl: 5rem;      /* 80 */
+  --text-xs: 0.75rem;
+  --text-sm: 0.875rem;
+  --text-md: 1rem;
+  --text-lg: 1.25rem;
+  --text-xl: 1.75rem;
+  --text-2xl: 2.5rem;
+  --text-3xl: 3.5rem;
+  --text-4xl: 5rem;
 
   --leading-tight: 1.05;
   --leading-snug: 1.25;
   --leading-body: 1.55;
   --tracking-display: -0.015em;
 
-  /* Space: 8px grid, 4px half-step */
   --space-1: 4px;
   --space-2: 8px;
   --space-3: 16px;
@@ -96,16 +86,14 @@
   --space-8: 96px;
   --space-9: 128px;
 
-  /* Shape: square frames, small radii on controls only */
   --radius-0: 0;
   --radius-control: 4px;
   --radius-card: 6px;
 
-  /* Strokes taken from the mark (seam = 5/78 of mark height) */
   --stroke-hair: 1px;
   --stroke-line: 2px;
   --stroke-seam: 3px;
-  --dash: 6px;          /* dash and gap length for "request" outlines */
+  --dash: 6px;
 
   --motion-fast: 120ms;
   --motion-base: 180ms;
@@ -150,23 +138,19 @@
   :root { --motion-fast: 0ms; --motion-base: 0ms; }
 }
 
-/* Brand primitives */
 
-/* "Request": dashed outline, something still described in words */
 .ds-request {
   border: var(--stroke-line) dashed var(--line);
   border-radius: var(--radius-0);
   background: transparent;
 }
 
-/* "Built": solid fill, the real result */
 .ds-built {
   background: var(--ink);
   color: var(--bg);
   border-radius: var(--radius-0);
 }
 
-/* "Seam": the Generate line, a vertical divider that overshoots its content */
 .ds-seam {
   width: var(--stroke-seam);
   background: var(--ink);
@@ -174,8 +158,6 @@
   margin-block: calc(var(--space-2) * -1);
 }
 
-/* Wordmark lockup: the mark is the D, followed by "esegnos" in Archivo Bold.
-   The mark's D body (68/78 of its box) matches the font's cap height. */
 .ds-wordmark {
   display: inline-flex;
   align-items: baseline;

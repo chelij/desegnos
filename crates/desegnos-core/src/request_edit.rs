@@ -11,22 +11,13 @@ impl Project {
             self.requests
                 .retain(|existing| existing.sole_layer() != Some(layer));
         }
-        ensure(
-            self.requests.len() < MAX_REQUESTS,
-            format!(
-                "A project holds at most {} pending requests.",
-                crate::limits::MAX_REQUESTS
-            ),
-        )?;
-        ensure(
-            !self
-                .requests
-                .iter()
-                .any(|existing| existing.id == request.id),
-            "This request already exists.",
-        )?;
-        self.requests.push(request);
-        Ok(())
+        crate::validation::admit!(
+            self.requests,
+            request,
+            MAX_REQUESTS,
+            format!("A project holds at most {} pending requests.", crate::limits::MAX_REQUESTS),
+            "This request already exists."
+        )
     }
 
     pub fn keep_one_request_per_layer(&mut self) {

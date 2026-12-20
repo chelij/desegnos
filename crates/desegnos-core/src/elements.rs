@@ -1,5 +1,3 @@
-//! Visual elements: the things drawn on the canvas. Elements hold visual properties only;
-//! code appears at export. Every page boundary owns a back-to-front tree of root elements.
 use crate::limits::{
     LINE_HEIGHT_MAX, MAX_ELEMENT_CODE_CHARS, MAX_ELEMENT_CONTEXT, MAX_ELEMENT_DEPTH,
     MAX_ELEMENT_NAME_CHARS, MAX_ELEMENT_OPTIONS, MAX_ELEMENT_REQUESTS, MAX_ELEMENTS,
@@ -9,13 +7,14 @@ use crate::limits::{
 };
 use crate::{
     Error, Result, attachments::RequestAttachment, limits::MAX_PROMPT_CHARS, model::Page,
-    model::Project, model::Rect, validation::ensure, validation::validate_text,
+    model::Project, model::Rect, validation::ensure, validation::ensure_lazy,
+    validation::validate_text,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
-#[derive(ts_rs::TS, Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum InputType {
     Text,
@@ -32,14 +31,50 @@ pub enum InputType {
     File,
 }
 
-#[derive(ts_rs::TS, Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+impl InputType {
+    pub fn from_html_keyword(value: &str) -> Self {
+        match value {
+            "email" => Self::Email,
+            "password" => Self::Password,
+            "number" => Self::Number,
+            "search" => Self::Search,
+            "tel" => Self::Tel,
+            "url" => Self::Url,
+            "date" => Self::Date,
+            "time" => Self::Time,
+            "color" => Self::Color,
+            "range" => Self::Range,
+            "file" => Self::File,
+            _ => Self::Text,
+        }
+    }
+
+    pub const fn html_keyword(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Email => "email",
+            Self::Password => "password",
+            Self::Number => "number",
+            Self::Search => "search",
+            Self::Tel => "tel",
+            Self::Url => "url",
+            Self::Date => "date",
+            Self::Time => "time",
+            Self::Color => "color",
+            Self::Range => "range",
+            Self::File => "file",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum StackDirection {
     Row,
     Column,
 }
 
-#[derive(ts_rs::TS, Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum StackAlign {
     Start,
@@ -48,7 +83,7 @@ pub enum StackAlign {
     Stretch,
 }
 
-#[derive(ts_rs::TS, Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum StackJustify {
     Start,
@@ -57,7 +92,7 @@ pub enum StackJustify {
     SpaceBetween,
 }
 
-#[derive(ts_rs::TS, Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum TextAlign {
     #[default]
@@ -66,8 +101,22 @@ pub enum TextAlign {
     Right,
 }
 
-/// CSS text decoration, shared by canvas and exports. Missing means undecorated.
-#[derive(ts_rs::TS, Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum VerticalAlign {
+    #[default]
+    Top,
+    Middle,
+    Bottom,
+}
+
+impl VerticalAlign {
+    fn is_top(&self) -> bool {
+        matches!(self, Self::Top)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum TextDecoration {
     None,
@@ -75,9 +124,362 @@ pub enum TextDecoration {
     LineThrough,
 }
 
-/// What a visual element is. Kind-specific settings live on the variant, so an input always
-/// carries its type, a select its options and a code block its language and source.
-#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PathNode {
+    pub x: f64,
+    pub y: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_handle: Option<[f64; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub out_handle: Option<[f64; 2]>,
+}
+
+impl PathNode {
+    pub fn corner(x: f64, y: f64) -> Self {
+        Self {
+            x,
+            y,
+            in_handle: None,
+            out_handle: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct VectorPath {
+    pub nodes: Vec<PathNode>,
+    #[serde(default)]
+    pub closed: bool,
+}
+
+impl VectorPath {
+    pub fn validate(&self) -> Result<()> {
+        ensure(
+            (2..=512).contains(&self.nodes.len()),
+            "A vector path needs between 2 and 512 points.",
+        )?;
+        for node in &self.nodes {
+            ensure(
+                node.x.is_finite()
+                    && node.y.is_finite()
+                    && node.x.abs() <= 100.0
+                    && node.y.abs() <= 100.0,
+                "Path points must use finite normalized coordinates.",
+            )?;
+            for handle in [node.in_handle, node.out_handle].into_iter().flatten() {
+                ensure(
+                    handle[0].is_finite()
+                        && handle[1].is_finite()
+                        && handle[0].abs() <= 100.0
+                        && handle[1].abs() <= 100.0,
+                    "Path handles must use finite normalized coordinates.",
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Builds a tight `Rect` and normalized `VectorPath` (`0.0..=1.0`) from canvas-space nodes.
+    pub fn from_world_nodes(world_nodes: &[PathNode], closed: bool) -> Option<(Rect, Self)> {
+        if world_nodes.len() < 2 {
+            return None;
+        }
+        let mut min_x = f64::INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        let mut include = |x: f64, y: f64| {
+            if x.is_finite() && y.is_finite() {
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x);
+                max_y = max_y.max(y);
+            }
+        };
+        for node in world_nodes {
+            include(node.x, node.y);
+        }
+        let seg_count = if closed {
+            world_nodes.len()
+        } else {
+            world_nodes.len() - 1
+        };
+        for i in 0..seg_count {
+            let a = world_nodes[i];
+            let b = world_nodes[(i + 1) % world_nodes.len()];
+            if a.out_handle.is_some() || b.in_handle.is_some() {
+                let c1 = a.out_handle.unwrap_or([a.x, a.y]);
+                let c2 = b.in_handle.unwrap_or([b.x, b.y]);
+                for step in 1..16 {
+                    let t = f64::from(step) / 16.0;
+                    let mt = 1.0 - t;
+                    let x = mt * mt * mt * a.x
+                        + 3.0 * mt * mt * t * c1[0]
+                        + 3.0 * mt * t * t * c2[0]
+                        + t * t * t * b.x;
+                    let y = mt * mt * mt * a.y
+                        + 3.0 * mt * mt * t * c1[1]
+                        + 3.0 * mt * t * t * c2[1]
+                        + t * t * t * b.y;
+                    include(x, y);
+                }
+            }
+        }
+        if !min_x.is_finite() || !min_y.is_finite() {
+            return None;
+        }
+        let raw_w = max_x - min_x;
+        let raw_h = max_y - min_y;
+        let width = raw_w.max(2.0);
+        let height = raw_h.max(2.0);
+        let ox = if raw_w < 2.0 {
+            min_x - (2.0 - raw_w) * 0.5
+        } else {
+            min_x
+        };
+        let oy = if raw_h < 2.0 {
+            min_y - (2.0 - raw_h) * 0.5
+        } else {
+            min_y
+        };
+        let norm = |x: f64, y: f64| -> [f64; 2] { [(x - ox) / width, (y - oy) / height] };
+        let nodes = world_nodes
+            .iter()
+            .map(|n| {
+                let [nx, ny] = norm(n.x, n.y);
+                PathNode {
+                    x: nx,
+                    y: ny,
+                    in_handle: n.in_handle.map(|h| norm(h[0], h[1])),
+                    out_handle: n.out_handle.map(|h| norm(h[0], h[1])),
+                }
+            })
+            .collect();
+        Some((
+            Rect {
+                x: ox,
+                y: oy,
+                width,
+                height,
+            },
+            Self { nodes, closed },
+        ))
+    }
+
+    /// Converts canvas-space nodes into coordinates normalized to an existing `rect` (for clips).
+    pub fn normalized_to_rect(world_nodes: &[PathNode], rect: Rect, closed: bool) -> Option<Self> {
+        if world_nodes.len() < 2 || rect.width <= 0.0 || rect.height <= 0.0 {
+            return None;
+        }
+        let norm = |x: f64, y: f64| -> [f64; 2] {
+            [(x - rect.x) / rect.width, (y - rect.y) / rect.height]
+        };
+        let nodes = world_nodes
+            .iter()
+            .map(|n| {
+                let [nx, ny] = norm(n.x, n.y);
+                PathNode {
+                    x: nx,
+                    y: ny,
+                    in_handle: n.in_handle.map(|h| norm(h[0], h[1])),
+                    out_handle: n.out_handle.map(|h| norm(h[0], h[1])),
+                }
+            })
+            .collect();
+        Some(Self { nodes, closed })
+    }
+
+    /// Returns a copy of this path with sharp corners rounded by `radii` in `width × height` space.
+    ///
+    /// Curved vertices (those with incoming or outgoing Bézier handles) and open-path endpoints
+    /// are preserved unchanged. Fillet distances are clamped to half of each adjacent segment so
+    /// adjacent corners never overlap.
+    pub fn rounded(&self, width: f64, height: f64, radii: CornerRadii) -> Self {
+        let n = self.nodes.len();
+        if n < 3 || width <= 0.0 || height <= 0.0 || radii.max_radius() <= 0.01 {
+            return self.clone();
+        }
+        let world: Vec<PathNode> = self
+            .nodes
+            .iter()
+            .map(|node| PathNode {
+                x: node.x * width,
+                y: node.y * height,
+                in_handle: node.in_handle.map(|h| [h[0] * width, h[1] * height]),
+                out_handle: node.out_handle.map(|h| [h[0] * width, h[1] * height]),
+            })
+            .collect();
+        let uniform = radii.is_uniform();
+        let mut out: Vec<PathNode> = Vec::with_capacity(n * 2);
+        let mut any_rounded = false;
+
+        for i in 0..n {
+            let curr = world[i];
+            let is_endpoint = !self.closed && (i == 0 || i + 1 == n);
+            let is_sharp = curr.in_handle.is_none() && curr.out_handle.is_none();
+            if is_endpoint || !is_sharp {
+                out.push(curr);
+                continue;
+            }
+            let r = match uniform {
+                Some(u) => u,
+                None => match (curr.x <= width * 0.5, curr.y <= height * 0.5) {
+                    (true, true) => radii.top_left,
+                    (false, true) => radii.top_right,
+                    (false, false) => radii.bottom_right,
+                    (true, false) => radii.bottom_left,
+                },
+            };
+            if r <= 0.01 {
+                out.push(curr);
+                continue;
+            }
+            let prev = world[(i + n - 1) % n];
+            let next = world[(i + 1) % n];
+            let prev_pt = prev.out_handle.unwrap_or([prev.x, prev.y]);
+            let next_pt = next.in_handle.unwrap_or([next.x, next.y]);
+            let vin = [prev_pt[0] - curr.x, prev_pt[1] - curr.y];
+            let vout = [next_pt[0] - curr.x, next_pt[1] - curr.y];
+            let len_in = vin[0].hypot(vin[1]);
+            let len_out = vout[0].hypot(vout[1]);
+            if len_in < 0.5 || len_out < 0.5 {
+                out.push(curr);
+                continue;
+            }
+            let uin = [vin[0] / len_in, vin[1] / len_in];
+            let uout = [vout[0] / len_out, vout[1] / len_out];
+            let dot = (uin[0] * uout[0] + uin[1] * uout[1]).clamp(-0.9999, 0.9999);
+            let theta = dot.acos();
+            if theta <= 0.01 || theta >= std::f64::consts::PI - 0.01 {
+                out.push(curr);
+                continue;
+            }
+            let half_tan = (theta * 0.5).tan();
+            let max_in = if prev.out_handle.is_none() && prev.in_handle.is_none() {
+                len_in * 0.5
+            } else {
+                len_in * 0.45
+            };
+            let max_out = if next.in_handle.is_none() && next.out_handle.is_none() {
+                len_out * 0.5
+            } else {
+                len_out * 0.45
+            };
+            let t_dist = (r / half_tan).min(max_in).min(max_out);
+            if t_dist <= 0.05 {
+                out.push(curr);
+                continue;
+            }
+            let eff_r = t_dist * half_tan;
+            let sweep = std::f64::consts::PI - theta;
+            let k = (4.0 / 3.0) * (sweep * 0.25).tan() * eff_r;
+            let p_before = [curr.x + uin[0] * t_dist, curr.y + uin[1] * t_dist];
+            let p_after = [curr.x + uout[0] * t_dist, curr.y + uout[1] * t_dist];
+            let c1 = [p_before[0] - uin[0] * k, p_before[1] - uin[1] * k];
+            let c2 = [p_after[0] - uout[0] * k, p_after[1] - uout[1] * k];
+            out.push(PathNode {
+                x: p_before[0],
+                y: p_before[1],
+                in_handle: None,
+                out_handle: Some(c1),
+            });
+            out.push(PathNode {
+                x: p_after[0],
+                y: p_after[1],
+                in_handle: Some(c2),
+                out_handle: None,
+            });
+            any_rounded = true;
+        }
+        if !any_rounded {
+            return self.clone();
+        }
+        let nodes = out
+            .into_iter()
+            .map(|node| PathNode {
+                x: node.x / width,
+                y: node.y / height,
+                in_handle: node.in_handle.map(|h| [h[0] / width, h[1] / height]),
+                out_handle: node.out_handle.map(|h| [h[0] / width, h[1] / height]),
+            })
+            .collect();
+        Self {
+            nodes,
+            closed: self.closed,
+        }
+    }
+
+    /// Maps normalized `0.0..=1.0` nodes back into canvas world coordinates for `rect`.
+    pub fn to_world_nodes(&self, rect: Rect) -> Vec<PathNode> {
+        let map = |x: f64, y: f64| -> [f64; 2] {
+            [rect.x + x * rect.width, rect.y + y * rect.height]
+        };
+        self.nodes
+            .iter()
+            .map(|n| {
+                let [wx, wy] = map(n.x, n.y);
+                PathNode {
+                    x: wx,
+                    y: wy,
+                    in_handle: n.in_handle.map(|h| map(h[0], h[1])),
+                    out_handle: n.out_handle.map(|h| map(h[0], h[1])),
+                }
+            })
+            .collect()
+    }
+
+    /// Formats SVG `<path d="...">` data scaled to `(width, height)` with optional `(offset_x, offset_y)`.
+    /// Pass `(1.0, 1.0, 0.0, 0.0)` for `clipPathUnits="objectBoundingBox"`.
+    pub fn to_svg_path_data(&self, width: f64, height: f64, offset_x: f64, offset_y: f64) -> String {
+        use std::fmt::Write as _;
+        if self.nodes.is_empty() {
+            return String::new();
+        }
+        let fmt = |v: f64| -> String {
+            let rounded = (v * 10000.0).round() / 10000.0;
+            let clean = if rounded.abs() < 1e-9 { 0.0 } else { rounded };
+            format!("{clean}")
+        };
+        let map_x = |x: f64| offset_x + x * width;
+        let map_y = |y: f64| offset_y + y * height;
+        let mut d = String::new();
+        let first = self.nodes[0];
+        let _ = write!(d, "M {} {}", fmt(map_x(first.x)), fmt(map_y(first.y)));
+        let seg_count = if self.closed {
+            self.nodes.len()
+        } else {
+            self.nodes.len().saturating_sub(1)
+        };
+        for i in 0..seg_count {
+            let a = self.nodes[i];
+            let b = self.nodes[(i + 1) % self.nodes.len()];
+            if a.out_handle.is_some() || b.in_handle.is_some() {
+                let c1 = a.out_handle.unwrap_or([a.x, a.y]);
+                let c2 = b.in_handle.unwrap_or([b.x, b.y]);
+                let _ = write!(
+                    d,
+                    " C {} {}, {} {}, {} {}",
+                    fmt(map_x(c1[0])),
+                    fmt(map_y(c1[1])),
+                    fmt(map_x(c2[0])),
+                    fmt(map_y(c2[1])),
+                    fmt(map_x(b.x)),
+                    fmt(map_y(b.y)),
+                );
+            } else {
+                let _ = write!(d, " L {} {}", fmt(map_x(b.x)), fmt(map_y(b.y)));
+            }
+        }
+        if self.closed {
+            d.push_str(" Z");
+        }
+        d
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(
     tag = "kind",
     rename_all = "camelCase",
@@ -86,11 +488,13 @@ pub enum TextDecoration {
 )]
 pub enum ElementKind {
     Box,
-    /// A layer made of several elements; it has no visuals of its own and its rect is the union.
     Group,
     Text,
     Ellipse,
     Line,
+    Path {
+        path: VectorPath,
+    },
     Image,
     Button,
     Link,
@@ -112,7 +516,6 @@ pub enum ElementKind {
     },
 }
 
-/// The name new layers of a kind are numbered from; a box reads as a rectangle.
 pub fn default_layer_name_base(kind: &ElementKind) -> &'static str {
     match kind {
         ElementKind::Box => "Rectangle",
@@ -120,7 +523,6 @@ pub fn default_layer_name_base(kind: &ElementKind) -> &'static str {
     }
 }
 
-/// The placeholder text a kind starts with; a layer still showing it reads by its name.
 pub fn default_element_text(kind: &ElementKind) -> &'static str {
     match kind {
         ElementKind::Text => "Text",
@@ -139,6 +541,7 @@ pub fn default_element_size(kind: &ElementKind) -> (u32, u32) {
     match kind {
         ElementKind::Ellipse => (160, 120),
         ElementKind::Line => (160, 0),
+        ElementKind::Path { .. } => (160, 120),
         ElementKind::Button => (160, 44),
         ElementKind::Link => (120, 28),
         ElementKind::Input { .. } | ElementKind::Select { .. } => (240, 40),
@@ -152,7 +555,6 @@ pub fn default_element_size(kind: &ElementKind) -> (u32, u32) {
     }
 }
 
-/// True when a name is the numbered default new layers receive, not one the user chose.
 pub fn is_default_layer_name(element: &Element) -> bool {
     let Some(name) = element.name.as_deref().map(str::trim) else {
         return false;
@@ -174,6 +576,7 @@ impl ElementKind {
             Self::Text => "Text",
             Self::Ellipse => "Ellipse",
             Self::Line => "Line",
+            Self::Path { .. } => "Shape",
             Self::Image => "Image",
             Self::Button => "Button",
             Self::Link => "Link",
@@ -194,25 +597,434 @@ impl ElementKind {
     }
 }
 
-#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ElementStroke {
-    /// `None` draws no stroke.
-    pub color: Option<String>,
-    pub width: f64,
+fn is_zero_f64(value: &f64) -> bool {
+    *value == 0.0
 }
 
-#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum StrokeStyle {
+    #[default]
+    Solid,
+    Dashed,
+    Dotted,
+}
+
+impl StrokeStyle {
+    pub fn is_solid(&self) -> bool {
+        matches!(self, Self::Solid)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Solid => "solid",
+            Self::Dashed => "dashed",
+            Self::Dotted => "dotted",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "solid" => Some(Self::Solid),
+            "dashed" => Some(Self::Dashed),
+            "dotted" => Some(Self::Dotted),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct StrokeSides {
+    pub top: bool,
+    pub right: bool,
+    pub bottom: bool,
+    pub left: bool,
+}
+
+impl Default for StrokeSides {
+    fn default() -> Self {
+        Self::all()
+    }
+}
+
+impl StrokeSides {
+    pub const fn all() -> Self {
+        Self {
+            top: true,
+            right: true,
+            bottom: true,
+            left: true,
+        }
+    }
+
+    pub fn is_all(&self) -> bool {
+        self.top && self.right && self.bottom && self.left
+    }
+
+    pub fn any(&self) -> bool {
+        self.top || self.right || self.bottom || self.left
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ElementStroke {
+    pub color: Option<String>,
+    pub width: f64,
+    #[serde(default, skip_serializing_if = "StrokeStyle::is_solid")]
+    pub style: StrokeStyle,
+    #[serde(default, skip_serializing_if = "StrokeSides::is_all")]
+    pub sides: StrokeSides,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CornerRadii {
+    pub top_left: f64,
+    pub top_right: f64,
+    pub bottom_right: f64,
+    pub bottom_left: f64,
+}
+
+impl CornerRadii {
+    pub const fn uniform(radius: f64) -> Self {
+        Self {
+            top_left: radius,
+            top_right: radius,
+            bottom_right: radius,
+            bottom_left: radius,
+        }
+    }
+
+    pub fn is_uniform(&self) -> Option<f64> {
+        (self.top_left == self.top_right
+            && self.top_right == self.bottom_right
+            && self.bottom_right == self.bottom_left)
+            .then_some(self.top_left)
+    }
+
+    pub fn as_array(&self) -> [f64; 4] {
+        [
+            self.top_left.max(0.0),
+            self.top_right.max(0.0),
+            self.bottom_right.max(0.0),
+            self.bottom_left.max(0.0),
+        ]
+    }
+
+    pub fn max_radius(&self) -> f64 {
+        self.as_array().into_iter().fold(0.0, f64::max)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        ensure(
+            [
+                self.top_left,
+                self.top_right,
+                self.bottom_right,
+                self.bottom_left,
+            ]
+            .iter()
+            .all(|v| v.is_finite() && (0.0..=MAX_RADIUS).contains(v)),
+            "Every corner radius must be between 0 and 4,096 pixels.",
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum BlendMode {
+    #[default]
+    Normal,
+    Multiply,
+    Screen,
+    Overlay,
+    Darken,
+    Lighten,
+    ColorDodge,
+    ColorBurn,
+    HardLight,
+    SoftLight,
+    Difference,
+    Exclusion,
+    Hue,
+    Saturation,
+    Color,
+    Luminosity,
+}
+
+impl BlendMode {
+    pub const ALL: &'static [(Self, &'static str, &'static str)] = &[
+        (Self::Normal, "normal", "Normal"),
+        (Self::Multiply, "multiply", "Multiply"),
+        (Self::Screen, "screen", "Screen"),
+        (Self::Overlay, "overlay", "Overlay"),
+        (Self::Darken, "darken", "Darken"),
+        (Self::Lighten, "lighten", "Lighten"),
+        (Self::ColorDodge, "color-dodge", "Color dodge"),
+        (Self::ColorBurn, "color-burn", "Color burn"),
+        (Self::HardLight, "hard-light", "Hard light"),
+        (Self::SoftLight, "soft-light", "Soft light"),
+        (Self::Difference, "difference", "Difference"),
+        (Self::Exclusion, "exclusion", "Exclusion"),
+        (Self::Hue, "hue", "Hue"),
+        (Self::Saturation, "saturation", "Saturation"),
+        (Self::Color, "color", "Color"),
+        (Self::Luminosity, "luminosity", "Luminosity"),
+    ];
+
+    pub fn is_normal(&self) -> bool {
+        matches!(self, Self::Normal)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        Self::ALL
+            .iter()
+            .find(|(mode, _, _)| *mode == self)
+            .map_or("normal", |(_, css, _)| *css)
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        let lower = value.trim().to_ascii_lowercase();
+        Self::ALL
+            .iter()
+            .find(|(_, css, _)| *css == lower)
+            .map(|(mode, _, _)| *mode)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum Overflow {
+    #[default]
+    Visible,
+    Hidden,
+    Scroll,
+}
+
+impl Overflow {
+    pub fn is_visible(&self) -> bool {
+        matches!(self, Self::Visible)
+    }
+
+    pub fn clips(&self) -> bool {
+        matches!(self, Self::Hidden | Self::Scroll)
+    }
+
+    pub fn as_css(self) -> &'static str {
+        match self {
+            Self::Visible => "visible",
+            Self::Hidden => "hidden",
+            Self::Scroll => "scroll",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "visible" => Some(Self::Visible),
+            "hidden" | "clip" => Some(Self::Hidden),
+            "scroll" | "auto" => Some(Self::Scroll),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum GradientKind {
+    Linear,
+    Radial,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct GradientStop {
+    pub color: String,
+    pub position: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CssGradient {
+    pub kind: GradientKind,
+    pub angle: f64,
+    pub stops: Vec<GradientStop>,
+}
+
+impl CssGradient {
+    pub fn default_linear(start_hex: &str) -> Self {
+        let first = if crate::limits::is_hex_colour(start_hex) {
+            start_hex.to_ascii_lowercase()
+        } else {
+            "#3b82f6".into()
+        };
+        Self {
+            kind: GradientKind::Linear,
+            angle: 135.0,
+            stops: vec![
+                GradientStop {
+                    color: first,
+                    position: 0.0,
+                },
+                GradientStop {
+                    color: "#0ea5e9".into(),
+                    position: 100.0,
+                },
+            ],
+        }
+    }
+
+    pub fn default_radial(start_hex: &str) -> Self {
+        let first = if crate::limits::is_hex_colour(start_hex) {
+            start_hex.to_ascii_lowercase()
+        } else {
+            "#3b82f6".into()
+        };
+        Self {
+            kind: GradientKind::Radial,
+            angle: 135.0,
+            stops: vec![
+                GradientStop {
+                    color: first,
+                    position: 0.0,
+                },
+                GradientStop {
+                    color: "#0ea5e9".into(),
+                    position: 100.0,
+                },
+            ],
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        let trimmed = value.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        let (kind, body) = if lower.starts_with("linear-gradient(") && trimmed.ends_with(')') {
+            (GradientKind::Linear, &trimmed["linear-gradient(".len()..trimmed.len() - 1])
+        } else if lower.starts_with("radial-gradient(") && trimmed.ends_with(')') {
+            (GradientKind::Radial, &trimmed["radial-gradient(".len()..trimmed.len() - 1])
+        } else {
+            return None;
+        };
+        if body.contains(['(', ')', ';', '{', '}']) {
+            return None;
+        }
+        let mut parts: Vec<&str> = body.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
+        if parts.len() < 2 {
+            return None;
+        }
+        let mut angle = 180.0;
+        match kind {
+            GradientKind::Linear => {
+                let first_lower = parts[0].to_ascii_lowercase();
+                if let Some(deg) = first_lower.strip_suffix("deg") {
+                    let parsed = deg.trim().parse::<f64>().ok()?;
+                    if !parsed.is_finite() || parsed.abs() > 3600.0 {
+                        return None;
+                    }
+                    angle = parsed;
+                    parts.remove(0);
+                }
+            }
+            GradientKind::Radial => {
+                let first_lower = parts[0].to_ascii_lowercase();
+                if first_lower == "circle" || first_lower == "ellipse" {
+                    parts.remove(0);
+                }
+            }
+        }
+        if !(2..=16).contains(&parts.len()) {
+            return None;
+        }
+        let count = parts.len();
+        let mut stops = Vec::with_capacity(count);
+        for (index, part) in parts.into_iter().enumerate() {
+            let mut tokens = part.split_whitespace();
+            let color = tokens.next()?;
+            if !crate::limits::is_hex_colour(color) && !color.eq_ignore_ascii_case("transparent") {
+                return None;
+            }
+            let position = match tokens.next() {
+                Some(pos) => {
+                    let pct = pos.strip_suffix('%')?;
+                    let value = pct.parse::<f64>().ok()?;
+                    if !value.is_finite() || !(0.0..=100.0).contains(&value) {
+                        return None;
+                    }
+                    value
+                }
+                None => (index as f64 / (count - 1) as f64) * 100.0,
+            };
+            if tokens.next().is_some() {
+                return None;
+            }
+            stops.push(GradientStop {
+                color: color.to_ascii_lowercase(),
+                position,
+            });
+        }
+        Some(Self { kind, angle, stops })
+    }
+
+    pub fn to_css(&self) -> String {
+        fn fmt_num(v: f64) -> String {
+            let rounded = (v * 10.0).round() / 10.0;
+            if (rounded - rounded.round()).abs() < 1e-6 {
+                format!("{}", rounded.round() as i64)
+            } else {
+                format!("{rounded:.1}")
+            }
+        }
+        let stops = self
+            .stops
+            .iter()
+            .map(|stop| format!("{} {}%", stop.color, fmt_num(stop.position.clamp(0.0, 100.0))))
+            .collect::<Vec<_>>()
+            .join(", ");
+        match self.kind {
+            GradientKind::Linear => format!("linear-gradient({}deg, {stops})", fmt_num(self.angle)),
+            GradientKind::Radial => format!("radial-gradient(circle, {stops})"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ElementShadow {
     pub x: f64,
     pub y: f64,
     pub blur: f64,
-    /// `None` draws no shadow.
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub spread: f64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inset: bool,
     pub color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_style: Option<Uuid>,
 }
 
-#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq)]
+impl ElementShadow {
+    pub(crate) fn validate(&self) -> Result<()> {
+        ensure(
+            [self.x, self.y, self.blur, self.spread]
+                .iter()
+                .all(|value| value.is_finite())
+                && self.blur >= 0.0
+                && self.blur <= MAX_SHADOW_BLUR
+                && self.spread.abs() <= MAX_SHADOW_BLUR
+                && self.x.abs() <= MAX_SHADOW_OFFSET
+                && self.y.abs() <= MAX_SHADOW_OFFSET,
+            "A shadow must use finite offsets and a blur between 0 and 4,096 pixels.",
+        )?;
+        if let Some(colour) = &self.color {
+            validate_colour(colour, "Shadow")?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ElementTextStyle {
     pub font_family: String,
@@ -223,12 +1035,12 @@ pub struct ElementTextStyle {
     pub letter_spacing: f64,
     pub color: String,
     pub align: TextAlign,
+    #[serde(default, skip_serializing_if = "VerticalAlign::is_top")]
+    pub vertical_align: VerticalAlign,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decoration: Option<TextDecoration>,
 }
 
-/// The text style a new layer starts with; exported CSS resets every layer to these values so a
-/// layer only has to state the text properties that differ.
 impl Default for ElementTextStyle {
     fn default() -> Self {
         Self {
@@ -240,12 +1052,13 @@ impl Default for ElementTextStyle {
             letter_spacing: 0.0,
             color: "#1a1a1a".into(),
             align: TextAlign::Left,
+            vertical_align: VerticalAlign::Top,
             decoration: None,
         }
     }
 }
 
-#[derive(ts_rs::TS, Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum SizingMode {
     #[default]
@@ -254,20 +1067,36 @@ pub enum SizingMode {
     Fill,
 }
 
-#[derive(ts_rs::TS, Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
-#[ts(optional_fields = nullable)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ElementSizing {
     #[serde(default)]
     pub width: SizingMode,
     #[serde(default)]
     pub height: SizingMode,
+    // Older text boxes marked Fixed could still follow the browser's natural
+    // dimensions. Record when a size edit explicitly fixes a text axis.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fixed_text_width: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fixed_text_height: bool,
     pub min_width: Option<f64>,
     pub max_width: Option<f64>,
     pub min_height: Option<f64>,
     pub max_height: Option<f64>,
 }
 impl ElementSizing {
+    pub fn fix_text_dimensions(&mut self, width: bool, height: bool) {
+        if width {
+            self.width = SizingMode::Fixed;
+            self.fixed_text_width = true;
+        }
+        if height {
+            self.height = SizingMode::Fixed;
+            self.fixed_text_height = true;
+        }
+    }
+
     pub fn constrain(&self, width: f64, height: f64) -> (f64, f64) {
         (
             width
@@ -298,19 +1127,18 @@ impl ElementSizing {
         Ok(())
     }
 }
-#[derive(ts_rs::TS, Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
-#[ts(optional_fields = nullable)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct StyleReferences {
     pub fill: Option<Uuid>,
     pub stroke: Option<Uuid>,
     pub text_colour: Option<Uuid>,
     pub text: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tint: Option<Uuid>,
 }
 
-/// Content inset for a stack or grid box, one value per side. The layout keeps its own
-/// all-sides `padding` as the fallback for files and renderers that predate per-side insets.
-#[derive(ts_rs::TS, Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ElementPadding {
     pub top: f64,
@@ -330,34 +1158,199 @@ impl ElementPadding {
     }
 }
 
-#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum ColorFilterKind {
+    Grayscale,
+    Sepia,
+    Warm,
+    Cool,
+    Invert,
+    Tint([u8; 4]),
+}
+
+impl ColorFilterKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Grayscale => "grayscale",
+            Self::Sepia => "sepia",
+            Self::Warm => "warm",
+            Self::Cool => "cool",
+            Self::Invert => "invert",
+            Self::Tint(_) => "tint",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "grayscale" | "bw" | "b&w" | "black-and-white" | "monochrome" => Some(Self::Grayscale),
+            "sepia" => Some(Self::Sepia),
+            "warm" => Some(Self::Warm),
+            "cool" => Some(Self::Cool),
+            "invert" => Some(Self::Invert),
+            "tint" => Some(Self::Tint([0x43, 0x85, 0xff, 0xff])),
+            _ => None,
+        }
+    }
+
+    pub fn tint_from_hex(value: &str) -> Option<Self> {
+        let hex = value.trim().strip_prefix('#')?;
+        let expanded;
+        let hex = match hex.len() {
+            3 | 4 => {
+                expanded = hex.chars().flat_map(|ch| [ch, ch]).collect::<String>();
+                expanded.as_str()
+            }
+            6 | 8 => hex,
+            _ => return None,
+        };
+        if !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return None;
+        }
+        let mut rgba = [255; 4];
+        for (index, channel) in rgba.iter_mut().take(hex.len() / 2).enumerate() {
+            *channel = u8::from_str_radix(&hex[2 * index..2 * index + 2], 16).ok()?;
+        }
+        Some(Self::Tint(rgba))
+    }
+
+    pub fn tint_hex(self) -> Option<String> {
+        let Self::Tint([r, g, b, a]) = self else { return None };
+        Some(if a == 255 {
+            format!("#{r:02x}{g:02x}{b:02x}")
+        } else {
+            format!("#{r:02x}{g:02x}{b:02x}{a:02x}")
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ColorFilter {
+    pub kind: ColorFilterKind,
+    pub strength: f64,
+}
+
+impl ColorFilter {
+    pub fn validate(&self) -> Result<()> {
+        ensure(
+            self.strength.is_finite() && (0.0..=1.0).contains(&self.strength),
+            "Filter strength must be between 0 and 1.",
+        )
+    }
+
+    /// 4×5 RGBA color matrix interpolated linearly between identity (`0.0`) and full effect (`1.0`).
+    pub fn matrix(&self) -> [f64; 20] {
+        let mut s = self.strength.clamp(0.0, 1.0);
+        let full: [f64; 20] = match self.kind {
+            ColorFilterKind::Grayscale => [
+                0.2126, 0.7152, 0.0722, 0.0, 0.0,
+                0.2126, 0.7152, 0.0722, 0.0, 0.0,
+                0.2126, 0.7152, 0.0722, 0.0, 0.0,
+                0.0, 0.0, 0.0, 1.0, 0.0,
+            ],
+            ColorFilterKind::Sepia => [
+                0.393, 0.769, 0.189, 0.0, 0.0,
+                0.349, 0.686, 0.168, 0.0, 0.0,
+                0.272, 0.534, 0.131, 0.0, 0.0,
+                0.0, 0.0, 0.0, 1.0, 0.0,
+            ],
+            ColorFilterKind::Warm => [
+                1.14, 0.04, 0.0, 0.0, 0.02,
+                0.02, 1.03, 0.0, 0.0, 0.01,
+                0.0, 0.0, 0.84, 0.0, -0.02,
+                0.0, 0.0, 0.0, 1.0, 0.0,
+            ],
+            ColorFilterKind::Cool => [
+                0.86, 0.0, 0.0, 0.0, -0.02,
+                0.0, 1.01, 0.03, 0.0, 0.0,
+                0.0, 0.04, 1.16, 0.0, 0.03,
+                0.0, 0.0, 0.0, 1.0, 0.0,
+            ],
+            ColorFilterKind::Invert => [
+                -1.0, 0.0, 0.0, 0.0, 1.0,
+                0.0, -1.0, 0.0, 0.0, 1.0,
+                0.0, 0.0, -1.0, 0.0, 1.0,
+                0.0, 0.0, 0.0, 1.0, 0.0,
+            ],
+            ColorFilterKind::Tint([r, g, b, a]) => {
+                // Tint blends RGB without filling transparent pixels or changing their alpha.
+                s *= f64::from(a) / 255.0;
+                [
+                    0.0, 0.0, 0.0, 0.0, f64::from(r) / 255.0,
+                    0.0, 0.0, 0.0, 0.0, f64::from(g) / 255.0,
+                    0.0, 0.0, 0.0, 0.0, f64::from(b) / 255.0,
+                    0.0, 0.0, 0.0, 1.0, 0.0,
+                ]
+            }
+        };
+        let identity: [f64; 20] = [
+            1.0, 0.0, 0.0, 0.0, 0.0,
+            0.0, 1.0, 0.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 0.0, 1.0, 0.0,
+        ];
+        let mut out = [0.0; 20];
+        for i in 0..20 {
+            out[i] = identity[i] + (full[i] - identity[i]) * s;
+        }
+        out
+    }
+
+    pub(crate) fn svg_definition(&self, id: &str) -> String {
+        let values = self.matrix().iter().map(|v| format!("{v:.4}")).collect::<Vec<_>>().join(" ");
+        format!(
+            r#"<filter id="{id}" x="0%" y="0%" width="100%" height="100%" color-interpolation-filters="sRGB"><feColorMatrix type="matrix" values="{values}"/></filter>"#
+        )
+    }
+
+    pub(crate) fn tint_id(&self) -> Option<String> {
+        let ColorFilterKind::Tint([r, g, b, a]) = self.kind else { return None };
+        (self.strength > 0.001)
+            .then(|| format!("desegnos-tint-{r:02x}{g:02x}{b:02x}{a:02x}-{:016x}", self.strength.to_bits()))
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ElementStyle {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artwork_transform: Option<crate::ArtworkTransform>,
     #[serde(default)]
-    #[ts(optional = nullable)]
     pub flip_x: bool,
     #[serde(default)]
-    #[ts(optional = nullable)]
     pub flip_y: bool,
     #[serde(default)]
-    #[ts(optional = nullable)]
     pub sizing: ElementSizing,
-    /// Stack or grid padding per side; `None` uses the layout's all-sides padding.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub padding: Option<ElementPadding>,
     #[serde(default)]
-    #[ts(optional = nullable)]
     pub references: StyleReferences,
-    /// `None` fills nothing.
     pub fill: Option<String>,
     pub stroke: ElementStroke,
     pub radius: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub corner_radii: Option<CornerRadii>,
     pub opacity: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_filter: Option<ColorFilter>,
     pub shadow: ElementShadow,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shadows: Vec<ElementShadow>,
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub layer_blur: f64,
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub backdrop_blur: f64,
+    #[serde(default, skip_serializing_if = "BlendMode::is_normal")]
+    pub blend_mode: BlendMode,
+    #[serde(default, skip_serializing_if = "Overflow::is_visible")]
+    pub overflow: Overflow,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clip_path: Option<VectorPath>,
     pub text_style: ElementTextStyle,
 }
 
-#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(
     tag = "kind",
     rename_all = "camelCase",
@@ -391,43 +1384,29 @@ impl ElementLayout {
     }
 
     pub(crate) fn validate(&self) -> Result<()> {
-        match self {
-            Self::Free => Ok(()),
-            Self::Stack { gap, padding, .. } => {
-                ensure(
-                    gap.is_finite() && (0.0..=MAX_LAYOUT_SPACING).contains(gap),
-                    "A stack gap must be between 0 and 4,096 pixels.",
-                )?;
-                ensure(
-                    padding.is_finite() && (0.0..=MAX_LAYOUT_SPACING).contains(padding),
-                    "Stack padding must be between 0 and 4,096 pixels.",
-                )
-            }
-            Self::Grid {
-                columns,
-                gap,
-                padding,
-            } => {
-                ensure(
-                    (1..=MAX_GRID_COLUMNS).contains(columns),
-                    "A grid needs between 1 and 64 columns.",
-                )?;
-                ensure(
-                    gap.is_finite() && (0.0..=MAX_LAYOUT_SPACING).contains(gap),
-                    "A grid gap must be between 0 and 4,096 pixels.",
-                )?;
-                ensure(
-                    padding.is_finite() && (0.0..=MAX_LAYOUT_SPACING).contains(padding),
-                    "Grid padding must be between 0 and 4,096 pixels.",
-                )
-            }
+        let (gap_kind, padding_label, columns, gap, padding) = match self {
+            Self::Free => return Ok(()),
+            Self::Stack { gap, padding, .. } => ("stack", "Stack", None, gap, padding),
+            Self::Grid { columns, gap, padding } => ("grid", "Grid", Some(columns), gap, padding),
+        };
+        if let Some(columns) = columns {
+            ensure(
+                (1..=MAX_GRID_COLUMNS).contains(columns),
+                "A grid needs between 1 and 64 columns.",
+            )?;
         }
+        ensure_lazy(
+            gap.is_finite() && (0.0..=MAX_LAYOUT_SPACING).contains(gap),
+            || format!("A {gap_kind} gap must be between 0 and 4,096 pixels."),
+        )?;
+        ensure_lazy(
+            padding.is_finite() && (0.0..=MAX_LAYOUT_SPACING).contains(padding),
+            || format!("{padding_label} padding must be between 0 and 4,096 pixels."),
+        )
     }
 }
 
-/// One past request on a layer. Outcome and job arrive with the AI step; until then a manual
-/// Ask AI records the prompt and leaves them empty.
-#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RequestRecord {
     pub id: Uuid,
@@ -474,19 +1453,163 @@ impl RequestRecord {
     }
 }
 
-#[derive(ts_rs::TS, Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub const SEMANTIC_HTML_TAGS: &[&str] = &[
+    "div", "header", "nav", "main", "section", "article", "aside", "footer", "h1", "h2", "h3",
+    "h4", "h5", "h6", "p", "span", "figure",
+];
+
+pub fn valid_semantic_html_tag(tag: &str) -> Option<&'static str> {
+    let trimmed = tag.trim();
+    SEMANTIC_HTML_TAGS
+        .iter()
+        .copied()
+        .find(|allowed| allowed.eq_ignore_ascii_case(trimmed))
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SlotOverride {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fill: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stroke_color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visible: Option<bool>,
+}
+
+impl SlotOverride {
+    pub fn is_empty(&self) -> bool {
+        self.text.is_none()
+            && self.image.is_none()
+            && self.fill.is_none()
+            && self.text_color.is_none()
+            && self.stroke_color.is_none()
+            && self.link.is_none()
+            && self.visible.is_none()
+    }
+
+    pub(crate) fn validate(&self) -> Result<()> {
+        if let Some(text) = &self.text {
+            ensure(
+                text.chars().count() <= MAX_PROMPT_CHARS && !text.contains('\0'),
+                "Element text is limited to 16,384 characters.",
+            )?;
+        }
+        if let Some(fill) = &self.fill {
+            validate_paint(fill, "Override fill")?;
+        }
+        if let Some(color) = &self.text_color {
+            validate_colour(color, "Override text colour")?;
+        }
+        if let Some(color) = &self.stroke_color {
+            validate_colour(color, "Override stroke colour")?;
+        }
+        if let Some(link) = &self.link
+            && !link.trim().is_empty()
+        {
+            ensure(
+                crate::validation::valid_link_url(link),
+                "Override link must be a valid URL or path.",
+            )?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ComponentOverrides {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fill: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stroke_color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visible: Option<bool>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub children: std::collections::BTreeMap<Uuid, SlotOverride>,
+}
+
+impl ComponentOverrides {
+    pub fn is_empty(&self) -> bool {
+        self.text.is_none()
+            && self.image.is_none()
+            && self.fill.is_none()
+            && self.text_color.is_none()
+            && self.stroke_color.is_none()
+            && self.link.is_none()
+            && self.visible.is_none()
+            && self.children.values().all(SlotOverride::is_empty)
+    }
+
+    pub(crate) fn validate(&self) -> Result<()> {
+        if let Some(text) = &self.text {
+            ensure(
+                text.chars().count() <= MAX_PROMPT_CHARS && !text.contains('\0'),
+                "Element text is limited to 16,384 characters.",
+            )?;
+        }
+        if let Some(fill) = &self.fill {
+            validate_paint(fill, "Override fill")?;
+        }
+        if let Some(color) = &self.text_color {
+            validate_colour(color, "Override text colour")?;
+        }
+        if let Some(color) = &self.stroke_color {
+            validate_colour(color, "Override stroke colour")?;
+        }
+        if let Some(link) = &self.link
+            && !link.trim().is_empty()
+        {
+            ensure(
+                crate::validation::valid_link_url(link),
+                "Override link must be a valid URL or path.",
+            )?;
+        }
+        for slot in self.children.values() {
+            slot.validate()?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ElementMeta {
-    /// Newest last on disk; Properties lists them newest first.
     pub requests: Vec<RequestRecord>,
     pub context: Vec<RequestAttachment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_source: Option<String>,
+    #[serde(default, skip_serializing_if = "ComponentOverrides::is_empty")]
+    pub component_overrides: ComponentOverrides,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub html_tag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alt_text: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub link_new_tab: bool,
 }
 
 impl ElementMeta {
     pub(crate) fn validate(&self) -> Result<()> {
-        ensure(
+        ensure_lazy(
             self.requests.len() <= MAX_ELEMENT_REQUESTS,
-            format!("A layer keeps at most {MAX_ELEMENT_REQUESTS} past requests."),
+            || format!("A layer keeps at most {MAX_ELEMENT_REQUESTS} past requests."),
         )?;
         for record in &self.requests {
             record.validate()?;
@@ -498,127 +1621,69 @@ impl ElementMeta {
         for attachment in &self.context {
             attachment.validate()?;
         }
+        self.component_overrides.validate()?;
+        if let Some(tag) = &self.html_tag {
+            ensure(
+                valid_semantic_html_tag(tag).is_some(),
+                "Unsupported semantic HTML tag.",
+            )?;
+        }
+        if let Some(alt) = &self.alt_text {
+            validate_text(alt, "Alt text", MAX_PROMPT_CHARS, false)?;
+        }
         Ok(())
     }
 }
 
-/// What one linked size changes about an element. Missing fields inherit the base values, so a
-/// size only stores what it overrides. `hidden` removes the element from that size and draws a
-/// placeholder where it would go; `dismissed` keeps it hidden without the placeholder.
-#[derive(ts_rs::TS, Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ElementOverride {
-    /// True only for overrides owned by deterministic responsive adaptation.
-    #[serde(default)]
-    #[ts(optional = nullable)]
-    pub automatic: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rect: Option<Rect>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub style: Option<ElementStyle>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub layout: Option<ElementLayout>,
-    #[serde(default)]
-    pub hidden: bool,
-    #[serde(default)]
-    pub dismissed: bool,
-}
-
-impl ElementOverride {
-    pub fn is_empty(&self) -> bool {
-        self.rect.is_none()
-            && self.style.is_none()
-            && self.layout.is_none()
-            && !self.hidden
-            && !self.dismissed
-    }
-
-    pub(crate) fn validate(&self, element: &Element) -> Result<()> {
-        if let Some(rect) = &self.rect {
-            validate_element_rect(rect)?;
-        }
-        if let Some(style) = &self.style {
-            style.validate()?;
-        }
-        if let Some(layout) = &self.layout {
-            ensure(
-                element.kind.holds_children(),
-                "Only a box lays out its children.",
-            )?;
-            layout.validate()?;
-        }
-        ensure(
-            !self.dismissed || self.hidden,
-            "A dismissed element stays hidden in that size.",
-        )
-    }
-
-    pub(crate) fn clear(&mut self, rect: bool, style: bool, layout: bool, visible: bool) {
-        if rect {
-            self.rect = None;
-        }
-        if style {
-            self.style = None;
-        }
-        if layout {
-            self.layout = None;
-        }
-        if visible {
-            self.hidden = false;
-            self.dismissed = false;
-        }
-    }
-}
-
-#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Element {
     pub id: Uuid,
-    /// Flat kind and its kind-specific fields, matching the editor's element type.
     #[serde(flatten)]
     pub kind: ElementKind,
-    /// Set to name a layer.
     #[serde(deserialize_with = "crate::validation::required_nullable")]
     pub name: Option<String>,
-    /// Set on one copy of a linked element; the definition holds everything but position.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link: Option<Uuid>,
-    /// Relative to its parent box; boundary origin for roots.
     pub rect: Rect,
     pub rotation: f64,
     pub visible: bool,
     pub locked: bool,
     pub style: ElementStyle,
     pub text: String,
-    /// A picture in the project store.
     pub image: Option<Uuid>,
-    /// A link, video, audio or embed target.
     pub url: Option<String>,
     pub layout: ElementLayout,
-    /// Per-size changes, keyed by the page size they apply to. Text and kind are never per size.
-    #[serde(default)]
-    #[ts(optional = nullable)]
-    pub overrides: BTreeMap<Uuid, ElementOverride>,
     pub children: Vec<Element>,
     pub meta: ElementMeta,
 }
 
 impl Element {
+    pub fn artwork_base_transform(&self) -> crate::LayerAffine {
+        use crate::LayerAffine as Affine;
+        Affine::rotate(self.rotation).compose(Affine::scale(
+            if self.style.flip_x { -1. } else { 1. },
+            if self.style.flip_y { -1. } else { 1. },
+        ))
+    }
+
+    pub fn artwork_transform(&self) -> crate::ArtworkTransform {
+        use crate::ArtworkTransform as Matrix;
+        Matrix::from(self.artwork_base_transform())
+            .compose(self.style.artwork_transform.unwrap_or(Matrix::IDENTITY))
+    }
+
     pub fn validate(&self, project: &Project) -> Result<()> {
         ensure(!self.id.is_nil(), "An element needs a nonempty identifier.")?;
         validate_element_rect(&self.rect)?;
+        ensure(self.style.artwork_transform.is_none_or(|matrix| matrix.fits(self.rect.width, self.rect.height)),
+            "A layer perspective must keep every corner in front of the camera.")?;
         ensure(
             self.rotation.is_finite() && self.rotation.abs() <= 360_000.0,
             "An element rotation must be finite.",
         )?;
         if let Some(name) = &self.name {
             validate_text(name, "Layer name", MAX_ELEMENT_NAME_CHARS, false)?;
-        }
-        for over in self.overrides.values() {
-            over.validate(self)?;
-            if let Some(style) = &over.style {
-                project.styles.validate_references(&style.references)?;
-            }
         }
         if self.link.is_some() {
             ensure(
@@ -629,6 +1694,21 @@ impl Element {
                 self.children.is_empty(),
                 "A linked layer keeps its content in its linked element.",
             )?;
+            self.meta.validate()?;
+            if let Some(image) = self.meta.component_overrides.image {
+                ensure(
+                    project.has_picture(image),
+                    "A component override uses a picture that is not in this project.",
+                )?;
+            }
+            for slot in self.meta.component_overrides.children.values() {
+                if let Some(image) = slot.image {
+                    ensure(
+                        project.has_picture(image),
+                        "A component slot override uses a picture that is not in this project.",
+                    )?;
+                }
+            }
             return Ok(());
         }
         ensure(
@@ -636,7 +1716,7 @@ impl Element {
             "Element text is limited to 16,384 characters.",
         )?;
         self.style.validate()?;
-        project.styles.validate_references(&self.style.references)?;
+        project.styles.validate_style_references(&self.style)?;
         self.layout.validate()?;
         self.meta.validate()?;
         ensure(
@@ -649,7 +1729,7 @@ impl Element {
                     .image
                     .ok_or_else(|| Error("Choose a picture for this image.".into()))?;
                 ensure(
-                    project.picture_uri(image).is_some(),
+                    project.has_picture(image),
                     "An image uses a picture that is not in this project.",
                 )?;
             }
@@ -658,7 +1738,6 @@ impl Element {
                     .url
                     .as_deref()
                     .ok_or_else(|| Error("This link needs an address.".into()))?;
-                // A link may point at another boundary in this project, stored as its page path.
                 validate_element_url(url)?;
             }
             ElementKind::Video | ElementKind::Audio => {
@@ -672,8 +1751,7 @@ impl Element {
                 let url = self.url.as_deref().ok_or_else(|| {
                     Error("This element needs a web address or page path.".into())
                 })?;
-                // A frame shows an external address or another boundary of this project.
-                validate_element_url(url)?;
+                validate_embed_url(url)?;
             }
             ElementKind::Input { .. }
             | ElementKind::Textarea
@@ -689,9 +1767,12 @@ impl Element {
                     "A code block is limited to 200,000 characters.",
                 )?;
             }
+            ElementKind::Path { path } => {
+                path.validate()?;
+            }
             _ => {}
         }
-        if !matches!(self.kind, ElementKind::Image) {
+        if !matches!(self.kind, ElementKind::Image | ElementKind::Box) {
             ensure(
                 self.image.is_none(),
                 "Only an image element uses a picture.",
@@ -704,9 +1785,9 @@ impl Element {
             validate_element_url(url)?;
         }
         if let ElementKind::Select { options } = &self.kind {
-            ensure(
+            ensure_lazy(
                 (1..=MAX_ELEMENT_OPTIONS).contains(&options.len()),
-                format!("A select needs between 1 and {MAX_ELEMENT_OPTIONS} options."),
+                || format!("A select needs between 1 and {MAX_ELEMENT_OPTIONS} options."),
             )?;
             let mut seen = BTreeSet::new();
             for option in options {
@@ -736,37 +1817,52 @@ impl Element {
         {
             return name.to_string();
         }
-        // A layer still showing its kind's placeholder text reads by its numbered name; once the
-        // text is its own, text layers and controls show that text, as they always have.
         let line = self.text.trim().split('\n').next().unwrap_or("");
+        let line_label = || line.chars().take(crate::limits::MAX_LAYER_LABEL_CHARS).collect();
         if !line.is_empty() && line != default_element_text(&self.kind) {
-            return line
-                .chars()
-                .take(crate::limits::MAX_LAYER_LABEL_CHARS)
-                .collect();
+            return line_label();
         }
         if let ElementKind::Code { language, .. } = &self.kind {
             return format!("{language} code");
         }
         match name {
             Some(name) => name.to_string(),
-            None if !line.is_empty() => line
-                .chars()
-                .take(crate::limits::MAX_LAYER_LABEL_CHARS)
-                .collect(),
+            None if !line.is_empty() => line_label(),
             None => self.kind.label().into(),
         }
     }
 }
 
 impl ElementStyle {
+    pub fn effective_radii(&self) -> CornerRadii {
+        self.corner_radii
+            .unwrap_or_else(|| CornerRadii::uniform(self.radius))
+    }
+
+    pub fn all_shadows(&self) -> Vec<&ElementShadow> {
+        let mut list = Vec::new();
+        if self.shadow.color.as_deref().is_some_and(|c| !c.trim().is_empty()) {
+            list.push(&self.shadow);
+        }
+        for shadow in &self.shadows {
+            if shadow.color.as_deref().is_some_and(|c| !c.trim().is_empty()) {
+                list.push(shadow);
+            }
+        }
+        list
+    }
+
     pub(crate) fn validate(&self) -> Result<()> {
+        ensure(
+            self.artwork_transform.is_none_or(crate::ArtworkTransform::is_valid),
+            "A layer transform must be finite, invertible, and within its size limits.",
+        )?;
         self.sizing.validate()?;
         if let Some(padding) = &self.padding {
             padding.validate()?;
         }
         if let Some(fill) = &self.fill {
-            validate_colour(fill, "Fill")?;
+            validate_paint(fill, "Fill")?;
         }
         if let Some(colour) = &self.stroke.color {
             validate_colour(colour, "Stroke")?;
@@ -779,24 +1875,35 @@ impl ElementStyle {
             self.radius.is_finite() && (0.0..=MAX_RADIUS).contains(&self.radius),
             "A corner radius must not be negative.",
         )?;
+        if let Some(radii) = &self.corner_radii {
+            radii.validate()?;
+        }
         ensure(
             self.opacity.is_finite() && (0.0..=1.0).contains(&self.opacity),
             "Layer opacity must be between 0 and 1.",
         )?;
-        let shadow = &self.shadow;
-        ensure(
-            [shadow.x, shadow.y, shadow.blur]
-                .iter()
-                .all(|value| value.is_finite())
-                && shadow.blur >= 0.0
-                && shadow.blur <= MAX_SHADOW_BLUR
-                && shadow.x.abs() <= MAX_SHADOW_OFFSET
-                && shadow.y.abs() <= MAX_SHADOW_OFFSET,
-            "A shadow must use finite offsets and a blur between 0 and 4,096 pixels.",
-        )?;
-        if let Some(colour) = &shadow.color {
-            validate_colour(colour, "Shadow")?;
+        if let Some(filter) = &self.color_filter {
+            filter.validate()?;
         }
+        if let Some(clip) = &self.clip_path {
+            clip.validate()?;
+        }
+        self.shadow.validate()?;
+        ensure(
+            self.shadows.len() <= 16,
+            "A layer supports at most 16 extra shadows.",
+        )?;
+        for shadow in &self.shadows {
+            shadow.validate()?;
+        }
+        ensure(
+            self.layer_blur.is_finite() && (0.0..=MAX_SHADOW_BLUR).contains(&self.layer_blur),
+            "Layer blur must be between 0 and 4,096 pixels.",
+        )?;
+        ensure(
+            self.backdrop_blur.is_finite() && (0.0..=MAX_SHADOW_BLUR).contains(&self.backdrop_blur),
+            "Backdrop blur must be between 0 and 4,096 pixels.",
+        )?;
         let text = &self.text_style;
         validate_text(
             &text.font_family,
@@ -804,28 +1911,28 @@ impl ElementStyle {
             MAX_FONT_FAMILY_CHARS,
             false,
         )?;
-        ensure(
+        ensure_lazy(
             text.size.is_finite() && (TEXT_SIZE_RANGE.0..=TEXT_SIZE_RANGE.1).contains(&text.size),
-            format!(
+            || format!(
                 "Text size must be between {} and {} pixels.",
                 TEXT_SIZE_RANGE.0, TEXT_SIZE_RANGE.1
             ),
         )?;
-        ensure(
+        ensure_lazy(
             (1..=MAX_FONT_WEIGHT).contains(&text.weight),
-            format!("Text weight must be between 1 and {MAX_FONT_WEIGHT}."),
+            || format!("Text weight must be between 1 and {MAX_FONT_WEIGHT}."),
         )?;
-        ensure(
+        ensure_lazy(
             text.line_height.is_finite() && (0.0..=LINE_HEIGHT_MAX).contains(&text.line_height),
-            format!("Line height must be between 0 and {LINE_HEIGHT_MAX}."),
+            || format!("Line height must be between 0 and {LINE_HEIGHT_MAX}."),
         )?;
-        ensure(
+        ensure_lazy(
             text.letter_spacing.is_finite() && text.letter_spacing.abs() <= MAX_LETTER_SPACING,
-            format!(
+            || format!(
                 "Letter spacing must be between -{MAX_LETTER_SPACING} and {MAX_LETTER_SPACING} pixels."
             ),
         )?;
-        validate_colour(&text.color, "Text colour")?;
+        validate_paint(&text.color, "Text colour")?;
         Ok(())
     }
 }
@@ -847,8 +1954,11 @@ pub(crate) fn validate_element_rect(rect: &Rect) -> Result<()> {
     )
 }
 
-/// A hyperlink target: an external web address, or a path to a boundary in this project.
 pub(crate) fn validate_element_url(url: &str) -> Result<()> {
+    crate::validation::validate_link_url(url)
+}
+
+pub(crate) fn validate_embed_url(url: &str) -> Result<()> {
     if url.starts_with('/') {
         crate::model::validate_path(url)
     } else {
@@ -857,68 +1967,115 @@ pub(crate) fn validate_element_url(url: &str) -> Result<()> {
 }
 
 pub(crate) fn validate_colour(value: &str, label: &str) -> Result<()> {
-    ensure(
+    ensure_lazy(
         crate::limits::is_hex_colour(value) || value.eq_ignore_ascii_case("transparent"),
-        format!("{label} must be a #rgb, #rrggbb or #rrggbbaa colour."),
+        || format!("{label} must be a #rgb, #rrggbb or #rrggbbaa colour."),
     )
 }
 
-/// Validates one page's element forest and records every id in the project set. `sizes` holds
-/// the page's size ids so a per-size override can never name a size the page does not have.
+pub(crate) fn validate_paint(value: &str, label: &str) -> Result<()> {
+    ensure_lazy(
+        crate::limits::is_hex_colour(value)
+            || value.eq_ignore_ascii_case("transparent")
+            || CssGradient::parse(value).is_some(),
+        || format!("{label} must be a #rgb, #rrggbb, #rrggbbaa colour, or a CSS linear/radial gradient."),
+    )
+}
+
 pub(crate) fn validate_elements(
     elements: &[Element],
     project: &Project,
-    sizes: &BTreeSet<Uuid>,
     ids: &mut BTreeSet<Uuid>,
     count: &mut usize,
 ) -> Result<()> {
+    validate_elements_with_limit(elements, project, ids, count, MAX_ELEMENTS)
+}
+
+pub(crate) fn validate_elements_with_limit(
+    elements: &[Element],
+    project: &Project,
+    ids: &mut BTreeSet<Uuid>,
+    count: &mut usize,
+    limit: usize,
+) -> Result<()> {
     for element in elements {
-        validate_element(element, project, sizes, ids, count, 1)?;
+        validate_element(element, project, ids, count, 1, limit)?;
     }
     Ok(())
 }
 
-pub(crate) fn validate_element(
+fn validate_element(
     element: &Element,
     project: &Project,
-    sizes: &BTreeSet<Uuid>,
     ids: &mut BTreeSet<Uuid>,
     count: &mut usize,
     depth: usize,
+    limit: usize,
 ) -> Result<()> {
-    ensure(
+    ensure_lazy(
         depth <= MAX_ELEMENT_DEPTH,
-        format!(
+        || format!(
             "Elements cannot be nested more than {} deep.",
             crate::limits::MAX_ELEMENT_DEPTH
         ),
     )?;
     *count += 1;
-    ensure(
-        *count <= MAX_ELEMENTS,
-        format!(
-            "A project holds at most {} elements.",
-            crate::limits::MAX_ELEMENTS
-        ),
+    ensure_lazy(
+        *count <= limit,
+        || format!("A project holds at most {limit} elements."),
     )?;
     ensure(
         ids.insert(element.id),
         "Element identifiers must be unique.",
     )?;
-    ensure(
-        element.overrides.keys().all(|size| sizes.contains(size)),
-        "A size override names a size this boundary does not have.",
-    )?;
     element.validate(project)?;
     for child in &element.children {
-        validate_element(child, project, sizes, ids, count, depth + 1)?;
+        validate_element(child, project, ids, count, depth + 1, limit)?;
     }
     Ok(())
 }
 
-/// One named element every copy shares. The master holds no position: its root sits at the
-/// origin and children keep rects relative to their parent.
-#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub(crate) fn validate_layout_links(
+    project: &Project,
+    size: Uuid,
+    elements: &[Element],
+    owners: &mut BTreeMap<Uuid, Uuid>,
+    ids: &mut BTreeSet<Uuid>,
+) -> Result<()> {
+    fn register_children(
+        element: &Element,
+        root: Uuid,
+        path: &mut Vec<usize>,
+        ids: &mut BTreeSet<Uuid>,
+    ) -> Result<()> {
+        for (index, child) in element.children.iter().enumerate() {
+            path.push(index);
+            ensure(
+                ids.insert(nested_element_id(root, path)),
+                "Element identifiers must be unique.",
+            )?;
+            register_children(child, root, path, ids)?;
+            path.pop();
+        }
+        Ok(())
+    }
+    for element in elements {
+        if let Some(link) = element.link {
+            ensure(
+                *owners.entry(link).or_insert(size) == size,
+                "A linked component cannot share editable content across layouts.",
+            )?;
+            if let Some(definition) = project.linked.get(&link) {
+                register_children(&definition.master, element.id, &mut Vec::new(), ids)?;
+            }
+        } else {
+            validate_layout_links(project, size, &element.children, owners, ids)?;
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LinkedDefinition {
     pub id: Uuid,
@@ -942,14 +2099,9 @@ impl LinkedDefinition {
         )?;
         let mut ids = BTreeSet::new();
         let mut count = 0;
-        ensure(
-            self.master.overrides.is_empty(),
-            "Per-size overrides live on a copy, not on a linked element.",
-        )?;
         validate_elements(
             std::slice::from_ref(&self.master),
             project,
-            &BTreeSet::new(),
             &mut ids,
             &mut count,
         )
@@ -999,8 +2151,6 @@ pub(crate) fn collect_ids(elements: &[Element], ids: &mut BTreeSet<Uuid>) {
     }
 }
 
-/// A copy's concrete tree: its own id and position, the definition's content. Children get
-/// stable ids derived from the copy, so one path is the same layer in every copy.
 pub fn resolve_element(project: &Project, element: &Element) -> Element {
     match element.link.and_then(|id| project.linked.get(&id)) {
         Some(definition) => resolved_instance(element, definition),
@@ -1022,7 +2172,6 @@ pub(crate) fn resolve_nested_instances(project: &Project, elements: &mut [Elemen
     }
 }
 
-/// Concrete trees for every root layer of a boundary, for drawing, sending to the AI and export.
 pub fn resolve_elements(project: &Project, elements: &[Element]) -> Vec<Element> {
     elements
         .iter()
@@ -1030,16 +2179,33 @@ pub fn resolve_elements(project: &Project, elements: &[Element]) -> Vec<Element>
         .collect()
 }
 
-/// The elements a linked size really shows: linked-element resolution first, then that size's
-/// overrides. Pure, so drawing, hit-testing and the AI all read the same design.
-pub fn resolve_for_size(project: &Project, page: &Page, size_id: Uuid) -> Vec<Element> {
-    let mut elements = resolve_elements(project, &page.elements);
-    apply_size_overrides(&mut elements, size_id);
-    resolve_shared_styles(project, &mut elements);
+pub fn resolve_layout_elements(project: &Project, page: &Page, size_id: Uuid) -> Vec<Element> {
+    let mut elements = page.size(size_id).map_or_else(Vec::new, |size| size.elements.to_vec());
+    project_layout(project, &mut elements);
     elements
 }
 
-/// Resolve tokens after size overrides so all outputs use the same values.
+fn project_layout(project: &Project, elements: &mut [Element]) {
+    for element in elements {
+        if let Some(definition) = element.link.and_then(|id| project.linked.get(&id)) {
+            *element = resolved_instance(element, definition);
+        }
+        project.styles.resolve(&mut element.style);
+        let sizing = &element.style.sizing;
+        // Older builds saved zero for a hugged image, which has no child
+        // layers to measure. Recover its visible size without changing the file.
+        if crate::text_layout::hugs_picture(element)
+            && (sizing.width == SizingMode::Fit && element.rect.width == 0.0 && sizing.max_width != Some(0.0)
+                || sizing.height == SizingMode::Fit && element.rect.height == 0.0 && sizing.max_height != Some(0.0))
+            && let Some(picture) = element.image.and_then(|id| project.picture_data(id))
+            && let Ok(size) = Project::picture_dimensions_from_bytes(picture.mime(), picture.bytes())
+        {
+            crate::text_layout::fit_picture(element, size);
+        }
+        project_layout(project, &mut element.children);
+    }
+}
+
 pub fn resolve_shared_styles(project: &Project, elements: &mut [Element]) {
     for element in elements {
         project.styles.resolve(&mut element.style);
@@ -1047,28 +2213,6 @@ pub fn resolve_shared_styles(project: &Project, elements: &mut [Element]) {
     }
 }
 
-pub(crate) fn apply_size_overrides(elements: &mut [Element], size_id: Uuid) {
-    for element in elements {
-        if let Some(over) = element.overrides.get(&size_id) {
-            if let Some(rect) = &over.rect {
-                element.rect = *rect;
-            }
-            if let Some(style) = &over.style {
-                element.style = style.clone();
-            }
-            if let Some(layout) = &over.layout {
-                element.layout = layout.clone();
-            }
-            if over.hidden {
-                element.visible = false;
-            }
-        }
-        apply_size_overrides(&mut element.children, size_id);
-    }
-}
-
-/// The concrete tree a copy defines, with the copy's own id, position, visibility and
-/// request history, and the definition's content, size and children.
 pub(crate) fn resolved_instance(instance: &Element, definition: &LinkedDefinition) -> Element {
     let mut concrete = definition.master.clone();
     concrete.id = instance.id;
@@ -1077,14 +2221,82 @@ pub(crate) fn resolved_instance(instance: &Element, definition: &LinkedDefinitio
     concrete.visible = instance.visible;
     concrete.locked = instance.locked;
     concrete.meta = instance.meta.clone();
-    // The copy's own size overrides apply after resolution, exactly like a plain layer's.
-    concrete.overrides = instance.overrides.clone();
     concrete.link = None;
-    // The copy keeps its own name; the shared definition names the linked group elsewhere.
     concrete.name = instance.name.clone();
+    let ov = &instance.meta.component_overrides;
+    if let Some(text) = &ov.text {
+        concrete.text = text.clone();
+    }
+    if let Some(image) = ov.image {
+        concrete.image = Some(image);
+    }
+    if let Some(fill) = &ov.fill {
+        concrete.style.fill = Some(fill.clone());
+        concrete.style.references.fill = None;
+    }
+    if let Some(text_color) = &ov.text_color {
+        concrete.style.text_style.color = text_color.clone();
+        concrete.style.references.text_colour = None;
+    }
+    if let Some(stroke_color) = &ov.stroke_color {
+        concrete.style.stroke.color = Some(stroke_color.clone());
+        concrete.style.references.stroke = None;
+    }
+    if let Some(link) = &ov.link {
+        concrete.url = if link.trim().is_empty() {
+            None
+        } else {
+            Some(link.clone())
+        };
+    }
+    if let Some(visible) = ov.visible {
+        concrete.visible = visible;
+    }
+    if !ov.children.is_empty() {
+        apply_child_slot_overrides(&mut concrete.children, &ov.children);
+    }
     let mut path = Vec::new();
     assign_nested_ids(instance.id, &mut concrete, &mut path);
     concrete
+}
+
+fn apply_child_slot_overrides(
+    children: &mut [Element],
+    overrides: &std::collections::BTreeMap<Uuid, SlotOverride>,
+) {
+    for child in children {
+        if let Some(slot) = overrides.get(&child.id) {
+            if let Some(text) = &slot.text {
+                child.text = text.clone();
+            }
+            if let Some(image) = slot.image {
+                child.image = Some(image);
+            }
+            if let Some(fill) = &slot.fill {
+                child.style.fill = Some(fill.clone());
+                child.style.references.fill = None;
+            }
+            if let Some(text_color) = &slot.text_color {
+                child.style.text_style.color = text_color.clone();
+                child.style.references.text_colour = None;
+            }
+            if let Some(stroke_color) = &slot.stroke_color {
+                child.style.stroke.color = Some(stroke_color.clone());
+                child.style.references.stroke = None;
+            }
+            if let Some(link) = &slot.link {
+                child.url = if link.trim().is_empty() {
+                    None
+                } else {
+                    Some(link.clone())
+                };
+            }
+            if let Some(visible) = slot.visible {
+                child.visible = visible;
+            }
+        }
+        apply_child_slot_overrides(&mut child.children, overrides);
+    }
 }
 
 pub(crate) fn assign_nested_ids(root: Uuid, element: &mut Element, path: &mut Vec<usize>) {
@@ -1097,20 +2309,10 @@ pub(crate) fn assign_nested_ids(root: Uuid, element: &mut Element, path: &mut Ve
     }
 }
 
-/// The id of a layer inside one copy, from its path in the definition.
 pub fn nested_element_id(root: Uuid, path: &[usize]) -> Uuid {
-    let hex = root.simple().to_string();
-    let tail = format!("{:08x}", nested_path_hash(path));
-    let body = format!("{}{tail}", &hex[..24]);
-    Uuid::parse_str(&format!(
-        "{}-{}-{}-{}-{}",
-        &body[0..8],
-        &body[8..12],
-        &body[12..16],
-        &body[16..20],
-        &body[20..32]
-    ))
-    .expect("a nested element identifier is a uuid")
+    let mut bytes = root.into_bytes();
+    bytes[12..].copy_from_slice(&nested_path_hash(path).to_be_bytes());
+    Uuid::from_bytes(bytes)
 }
 
 pub(crate) fn nested_path_hash(path: &[usize]) -> u32 {
@@ -1124,7 +2326,6 @@ pub(crate) fn nested_path_hash(path: &[usize]) -> u32 {
     value ^ 0xa5a5_a5a5
 }
 
-/// Where a layer lives when it is part of a linked element: the definition and its path there.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LinkLocation {
     pub definition: Uuid,
@@ -1133,26 +2334,87 @@ pub struct LinkLocation {
     pub path: Vec<usize>,
 }
 
-/// Finds a stored layer's definition, or the definition behind one of a copy's nested layers.
 pub fn link_location(project: &Project, id: Uuid) -> Option<LinkLocation> {
+    if project.linked.is_empty() {
+        return None;
+    }
     for page in &project.pages {
-        if let Some(element) = find_element(&page.elements, id) {
-            let definition = element.link?;
-            return Some(LinkLocation {
-                definition,
-                instance: element.id,
-                page_id: page.id,
-                path: Vec::new(),
-            });
-        }
-        if let Some(location) = nested_link_location(project, &page.elements, page.id, id) {
-            return Some(location);
+        for elements in page.sizes.iter().map(|size| &size.elements) {
+            if let Some(element) = find_element(elements, id) {
+                let definition = element.link?;
+                return Some(LinkLocation {
+                    definition,
+                    instance: element.id,
+                    page_id: page.id,
+                    path: Vec::new(),
+                });
+            }
+            if let Some(location) = nested_link_location(project, elements, page.id, id) {
+                return Some(location);
+            }
         }
     }
     None
 }
 
-/// Finds the copy whose definition holds one of its nested layers, anywhere in a boundary.
+pub(crate) fn link_location_index(
+    project: &Project,
+) -> std::collections::HashMap<Uuid, LinkLocation> {
+    let mut index = std::collections::HashMap::new();
+    if project.linked.is_empty() {
+        return index;
+    }
+    fn index_nested(
+        master: &Element,
+        definition: Uuid,
+        instance: Uuid,
+        page_id: Uuid,
+        path: &mut Vec<usize>,
+        index: &mut std::collections::HashMap<Uuid, LinkLocation>,
+    ) {
+        for (i, child) in master.children.iter().enumerate() {
+            path.push(i);
+            let nested_id = nested_element_id(instance, path);
+            index.entry(nested_id).or_insert_with(|| LinkLocation {
+                definition,
+                instance,
+                page_id,
+                path: path.clone(),
+            });
+            index_nested(child, definition, instance, page_id, path, index);
+            path.pop();
+        }
+    }
+    fn walk(
+        project: &Project,
+        elements: &[Element],
+        page_id: Uuid,
+        index: &mut std::collections::HashMap<Uuid, LinkLocation>,
+    ) {
+        for element in elements {
+            if let Some(definition) = element.link {
+                index.entry(element.id).or_insert_with(|| LinkLocation {
+                    definition,
+                    instance: element.id,
+                    page_id,
+                    path: Vec::new(),
+                });
+                if let Some(master) = project.linked.get(&definition).map(|item| &item.master) {
+                    let mut path = Vec::new();
+                    index_nested(master, definition, element.id, page_id, &mut path, index);
+                }
+            }
+            walk(project, &element.children, page_id, index);
+        }
+    }
+    for page in &project.pages {
+        for size in &page.sizes {
+            walk(project, &size.elements, page.id, &mut index);
+        }
+    }
+    index
+}
+
 pub(crate) fn nested_link_location(
     project: &Project,
     elements: &[Element],
@@ -1193,7 +2455,6 @@ pub(crate) fn path_to_nested_id(master: &Element, root: Uuid, target: Uuid) -> O
     walk(master, root, target, &mut path).then_some(path)
 }
 
-/// Layers that differ only in content can be linked; a different kind or child layout cannot.
 pub(crate) fn same_element_structure(first: &Element, second: &Element) -> bool {
     first.kind.label() == second.kind.label()
         && first.children.len() == second.children.len()
@@ -1204,7 +2465,6 @@ pub(crate) fn same_element_structure(first: &Element, second: &Element) -> bool 
             .all(|(left, right)| same_element_structure(left, right))
 }
 
-/// The shared tree for a new definition: no position, no request history, no link of its own.
 pub(crate) fn definition_master(content: &Element) -> Element {
     let mut master = content.clone();
     master.id = Uuid::new_v4();
@@ -1212,7 +2472,6 @@ pub(crate) fn definition_master(content: &Element) -> Element {
     master.link = None;
     master.rect.x = 0.0;
     master.rect.y = 0.0;
-    master.overrides.clear();
     master.meta = ElementMeta::default();
     master
 }
@@ -1263,8 +2522,7 @@ pub(crate) fn collect_nested_ids(
     }
 }
 
-/// A new copy of a linked element, placed by the caller.
-#[derive(ts_rs::TS, Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LinkedPasteInstance {
     pub id: Uuid,
@@ -1273,4 +2531,302 @@ pub struct LinkedPasteInstance {
     pub parent_id: Option<Uuid>,
     pub index: usize,
     pub rect: Rect,
+}
+
+#[cfg(test)]
+mod projection_tests {
+    use super::Uuid;
+    #[test]
+    fn nested_ids_preserve_existing_uuid_bytes() {
+        for root in [Uuid::nil(), Uuid::from_u128(0x12345678_aabb_4987_8abc_def012345678), Uuid::from_u128(u128::MAX)] {
+            let hex = root.simple().to_string();
+            for path in [&[][..], &[0][..], &[0, 3, 254][..], &[2, 0, 1, i32::MAX as usize][..]] {
+                let expected = Uuid::parse_str(&format!(
+                    "{}{:08x}",
+                    &hex[..24],
+                    super::nested_path_hash(path),
+                ))
+                .unwrap();
+                assert_eq!(super::nested_element_id(root, path), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn component_overrides_apply_on_resolve_and_preserve_master_edits() {
+        let mut project = crate::Project::new(
+            "Components".into(),
+            crate::Viewport {
+                width: 800,
+                height: 600,
+            },
+            crate::Appearance::Light,
+        )
+        .unwrap();
+        let def_id = Uuid::new_v4();
+        let mut master = crate::empty_element(
+            super::ElementKind::Button,
+            crate::Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 160.0,
+                height: 44.0,
+            },
+        );
+        master.text = "Primary".into();
+        master.style.fill = Some("#111111".into());
+        master.style.text_style.color = "#ffffff".into();
+        master.style.stroke.color = Some("#222222".into());
+        project.linked.insert(
+            def_id,
+            super::LinkedDefinition {
+                id: def_id,
+                name: "CTA".into(),
+                master,
+            },
+        );
+
+        let mut instance = crate::empty_element(
+            super::ElementKind::Button,
+            crate::Rect {
+                x: 40.0,
+                y: 80.0,
+                width: 160.0,
+                height: 44.0,
+            },
+        );
+        instance.link = Some(def_id);
+        let instance_id = instance.id;
+        let page_id = project.pages[0].id;
+        let size_id = project.pages[0].base_size_id();
+        project.pages[0].sizes[0].elements = vec![instance].into();
+
+        let overrides = super::ComponentOverrides {
+            text: Some("Sign up".into()),
+            image: None,
+            fill: Some("#0d99ff".into()),
+            text_color: Some("#f8fafc".into()),
+            stroke_color: Some("#0369a1".into()),
+            ..Default::default()
+        };
+        project = project
+            .apply(
+                project.revision,
+                crate::Command::SetComponentOverrides {
+                    page_id,
+                    size_id,
+                    element_id: instance_id,
+                    overrides,
+                    picture_data_uri: None,
+                    slot_id: None,
+                },
+            )
+            .unwrap();
+
+        // Master width edit propagates while overrides remain intact.
+        project.linked.get_mut(&def_id).unwrap().master.rect.width = 220.0;
+        let resolved = super::resolve_layout_elements(&project, &project.pages[0], size_id);
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].rect.width, 220.0);
+        assert_eq!(resolved[0].text, "Sign up");
+        assert_eq!(resolved[0].style.fill.as_deref(), Some("#0d99ff"));
+        assert_eq!(resolved[0].style.text_style.color, "#f8fafc");
+        assert_eq!(resolved[0].style.stroke.color.as_deref(), Some("#0369a1"));
+
+        // Reset restores master values and omits componentOverrides from JSON.
+        project = project
+            .apply(
+                project.revision,
+                crate::Command::ResetComponentOverrides {
+                    page_id,
+                    size_id,
+                    element_id: instance_id,
+                },
+            )
+            .unwrap();
+        let resolved = super::resolve_layout_elements(&project, &project.pages[0], size_id);
+        assert_eq!(resolved[0].text, "Primary");
+        assert_eq!(resolved[0].style.fill.as_deref(), Some("#111111"));
+        let json = serde_json::to_string(&project.pages[0].sizes[0].elements[0].meta).unwrap();
+        assert!(!json.contains("componentOverrides"), "{json}");
+    }
+
+    #[test]
+    fn nested_child_slot_overrides_survive_master_edits_and_reorders() {
+        let mut project = crate::Project::new(
+            "Nested Slots".into(),
+            crate::Viewport {
+                width: 1280,
+                height: 800,
+            },
+            crate::Appearance::Light,
+        )
+        .unwrap();
+        let def_id = Uuid::new_v4();
+        let mut card = crate::empty_element(
+            super::ElementKind::Box,
+            crate::Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 320.0,
+                height: 220.0,
+            },
+        );
+        let mut title = crate::empty_element(
+            super::ElementKind::Text,
+            crate::Rect {
+                x: 16.0,
+                y: 16.0,
+                width: 288.0,
+                height: 32.0,
+            },
+        );
+        title.name = Some("Title".into());
+        title.text = "Default Title".into();
+        let title_id = title.id;
+        let mut cta = crate::empty_element(
+            super::ElementKind::Button,
+            crate::Rect {
+                x: 16.0,
+                y: 160.0,
+                width: 140.0,
+                height: 40.0,
+            },
+        );
+        cta.name = Some("CTA".into());
+        cta.text = "Learn more".into();
+        let cta_id = cta.id;
+        card.children = vec![title, cta];
+        project.linked.insert(
+            def_id,
+            super::LinkedDefinition {
+                id: def_id,
+                name: "Feature Card".into(),
+                master: card,
+            },
+        );
+
+        let mut instance = crate::empty_element(
+            super::ElementKind::Box,
+            crate::Rect {
+                x: 40.0,
+                y: 40.0,
+                width: 320.0,
+                height: 220.0,
+            },
+        );
+        instance.link = Some(def_id);
+        let instance_id = instance.id;
+        let page_id = project.pages[0].id;
+        let size_id = project.pages[0].base_size_id();
+        project.pages[0].sizes[0].elements = vec![instance].into();
+
+        let mut overrides = super::ComponentOverrides::default();
+        overrides.children.insert(
+            title_id,
+            super::SlotOverride {
+                text: Some("Pro Plan".into()),
+                ..Default::default()
+            },
+        );
+        overrides.children.insert(
+            cta_id,
+            super::SlotOverride {
+                text: Some("Upgrade".into()),
+                link: Some("/pricing".into()),
+                visible: Some(false),
+                ..Default::default()
+            },
+        );
+        project = project
+            .apply(
+                project.revision,
+                crate::Command::SetComponentOverrides {
+                    page_id,
+                    size_id,
+                    element_id: instance_id,
+                    overrides,
+                    picture_data_uri: None,
+                    slot_id: None,
+                },
+            )
+            .unwrap();
+
+        // Reorder children in master and update master radius; child slot overrides must survive.
+        let master = &mut project.linked.get_mut(&def_id).unwrap().master;
+        master.style.radius = 16.0;
+        master.children.reverse();
+
+        let resolved = super::resolve_layout_elements(&project, &project.pages[0], size_id);
+        assert_eq!(resolved[0].style.radius, 16.0);
+        assert_eq!(resolved[0].children.len(), 2);
+        // Reversed order: CTA is now index 0, Title is index 1.
+        assert_eq!(resolved[0].children[0].text, "Upgrade");
+        assert_eq!(resolved[0].children[0].url.as_deref(), Some("/pricing"));
+        assert!(!resolved[0].children[0].visible);
+        assert_eq!(resolved[0].children[1].text, "Pro Plan");
+        assert!(resolved[0].children[1].visible);
+    }
+
+    #[test]
+    fn link_location_guards_empty_linked_and_index_matches_lookup() {
+        let mut project = crate::Project::new(
+            "Links".into(),
+            crate::Viewport {
+                width: 1280,
+                height: 720,
+            },
+            crate::Appearance::Light,
+        )
+        .unwrap();
+        let page_id = project.pages[0].id;
+        let size_id = project.pages[0].sizes[0].id;
+
+        let mut box_el = crate::empty_element(
+            crate::ElementKind::Box,
+            crate::Rect {
+                x: 10.0,
+                y: 10.0,
+                width: 200.0,
+                height: 100.0,
+            },
+        );
+        let child = crate::empty_element(
+            crate::ElementKind::Text,
+            crate::Rect {
+                x: 8.0,
+                y: 8.0,
+                width: 80.0,
+                height: 24.0,
+            },
+        );
+        box_el.children.push(child);
+        let root_id = box_el.id;
+        project.pages[0].sizes[0].elements.push(box_el);
+
+        // Empty `linked` map short-circuits immediately.
+        assert!(super::link_location(&project, root_id).is_none());
+        assert!(super::link_location_index(&project).is_empty());
+
+        // Link the box and verify index matches `link_location` for root and nested child.
+        project = project
+            .apply(
+                project.revision,
+                crate::Command::LinkElements {
+                    ids: vec![root_id],
+                    source_id: Some(root_id),
+                },
+            )
+            .unwrap();
+        let nested_id = super::nested_element_id(root_id, &[0]);
+        let index = super::link_location_index(&project);
+        assert_eq!(index.get(&root_id).cloned(), super::link_location(&project, root_id));
+        assert_eq!(
+            index.get(&nested_id).cloned(),
+            super::link_location(&project, nested_id)
+        );
+        assert_eq!(index[&root_id].page_id, page_id);
+        assert_eq!(project.pages[0].sizes[0].id, size_id);
+        assert_eq!(index[&nested_id].path, vec![0]);
+    }
 }

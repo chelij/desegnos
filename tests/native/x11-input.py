@@ -1,7 +1,8 @@
-# SPDX-License-Identifier: GPL-3.0-only
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
 
 import ctypes as c
 import ctypes.util
+import hashlib
 import json
 import math
 import os
@@ -21,6 +22,15 @@ class WindowAttributes(c.Structure):
         ("map_installed", c.c_int), ("map_state", c.c_int), ("all_event_masks", c.c_long),
         ("your_event_mask", c.c_long), ("do_not_propagate_mask", c.c_long),
         ("override_redirect", c.c_int), ("screen", c.c_void_p),
+    ]
+
+
+class CursorImage(c.Structure):
+    _fields_ = [
+        ("x", c.c_short), ("y", c.c_short),
+        ("width", c.c_ushort), ("height", c.c_ushort),
+        ("xhot", c.c_ushort), ("yhot", c.c_ushort),
+        ("serial", c.c_ulong), ("pixels", c.POINTER(c.c_ulong)),
     ]
 
 
@@ -63,9 +73,9 @@ def main():
     if f"DISPLAY={display_name}".encode() not in environment or b"GDK_BACKEND=x11" not in environment:
         raise RuntimeError("The native application is not on the isolated display")
 
-    names = {name: ctypes.util.find_library(name) for name in ("X11", "Xtst")}
+    names = {name: ctypes.util.find_library(name) for name in ("X11", "Xtst", "Xext")}
     if not all(names.values()):
-        raise RuntimeError(f"Physical input needs system libX11 and libXtst: {names}")
+        raise RuntimeError(f"Physical input needs system libX11, libXtst and libXext: {names}")
     x = c.CDLL(names["X11"])
     xt = c.CDLL(names["Xtst"])
     pointer, window, integer, ulong = c.c_void_p, c.c_ulong, c.c_int, c.c_ulong
@@ -95,6 +105,8 @@ def main():
     motion = bind(xt, "XTestFakeMotionEvent", integer, [pointer, integer, integer, integer, ulong])
     button = bind(xt, "XTestFakeButtonEvent", integer, [pointer, c.c_uint, integer, ulong])
     key = bind(xt, "XTestFakeKeyEvent", integer, [pointer, c.c_uint, integer, ulong])
+    shape_extents = bind(c.CDLL(names["Xext"]), "XShapeQueryExtents", integer,
+        [pointer, window] + ([c.POINTER(integer)] * 3 + [c.POINTER(c.c_uint)] * 2) * 2)
     display = open_display(display_name.encode())
     if not display:
         raise RuntimeError("Cannot connect to the isolated Xvfb display")
@@ -155,6 +167,18 @@ def main():
                 "transientFor": transient.value or None, "x": px.value, "y": py.value,
                 "width": attributes.width, "height": attributes.height}
 
+        def visible_child(wid):
+            item = metadata(wid)
+            if item is None:
+                return None
+            item["hostBounds"] = [item[key] for key in ("x", "y", "width", "height")]
+            shaped, sx, sy, sw, sh = integer(), integer(), integer(), c.c_uint(), c.c_uint()
+            clip = (integer(), integer(), integer(), c.c_uint(), c.c_uint())
+            if shape_extents(display, wid, c.byref(shaped), c.byref(sx), c.byref(sy), c.byref(sw),
+                    c.byref(sh), *[c.byref(field) for field in clip]) and shaped.value:
+                item.update(x=item["x"]+sx.value, y=item["y"]+sy.value, width=sw.value, height=sh.value)
+            return item
+
         source_pid = request.get("sourcePid")
         if source_pid is not None:
             source_dir = Path(f"/proc/{source_pid}")
@@ -185,16 +209,34 @@ def main():
         if requested_window is not None and not any(item["id"] == requested_window for item in owned):
             raise RuntimeError("The requested window is not a mapped window owned by the test app")
         target = next(item for item in owned if item["id"] == requested_window) if requested_window is not None else max(owned, key=lambda item: item["width"] * item["height"])
-        result = {"display": display_name, "pid": pid, "window": target, "windows": owned, "libraries": names,
+        result = {"display": display_name, "pid": pid, "window": target, "windows": owned, "children": [item for wid in children(target["id"]) if (item := visible_child(wid)) is not None], "libraries": names,
             "screen": {"width": display_width(display, screen), "height": display_height(display, screen)},
             "xtest": {"major": extension[2].value, "minor": extension[3].value}}
         action = request.get("action", "inspect")
         if action == "inspect":
             print(json.dumps(result))
             return
+        if action == "activate":
+            active = request.get("active")
+            if type(active) is not bool:
+                raise RuntimeError("Activation must be a boolean")
+            set_focus(display, target["id"] if active else root, 2, 0)
+            sync(display, 0)
+            print(json.dumps(result))
+            return
+        if action == "resize":
+            width, height = request.get("width"), request.get("height")
+            if not (
+                type(width) is int and 320 <= width <= result["screen"]["width"] - target["x"]
+                and type(height) is int and 240 <= height <= result["screen"]["height"] - target["y"]
+            ):
+                raise RuntimeError("Resize must stay inside the isolated screen")
+            resize = bind(x, "XResizeWindow", integer, [pointer, window, c.c_uint, c.c_uint])
+            resize(display, target["id"], width, height)
+            sync(display, 0)
+            print(json.dumps(result))
+            return
         if action == "close":
-            # Deliver the same owned-window protocol as its title-bar Close button,
-            # without blurring an unfinished DOM edit or needing a window manager.
             event = XEvent()
             event.client.type = 33
             event.client.display = display
@@ -230,12 +272,42 @@ def main():
             if action != "drag" or source_pid is not None or not isinstance(path, list) or not 3 <= len(path) <= 500:
                 raise RuntimeError("A drawn path needs 3 to 500 points in the owned test window")
             positions = [point(value) for value in path]
-        raise_window(display, target["id"])
-        set_focus(display, target["id"], 2, 0)
+        release_at = None
+        if "releaseAt" in request:
+            if action != "drag" or source_pid is not None:
+                raise RuntimeError("A release point requires an owned-window drag")
+            release_at = point(request["releaseAt"])
+        if request.get("preserveFocus"):
+            if action != "key":
+                raise RuntimeError("Preserving focus is only supported for keyboard input")
+            get_focus = bind(x, "XGetInputFocus", integer, [pointer, c.POINTER(window), c.POINTER(integer)])
+            focused, revert = window(), integer()
+            get_focus(display, c.byref(focused), c.byref(revert))
+            if focused.value != target["id"] and focused.value not in children(target["id"]):
+                raise RuntimeError("Keyboard focus is outside the owned test window")
+        else:
+            raise_window(display, target["id"])
+            set_focus(display, target["id"], 2, 0)
         if source_pid is not None:
             raise_window(display, source_window["id"])
             set_focus(display, source_window["id"], 2, 0)
+        focus_child = request.get("focusChild")
+        if focus_child is not None:
+            child_bounds = next((item for item in result["children"] if item["id"] == focus_child), None)
+            if action != "key" or child_bounds is None or min(child_bounds["width"], child_bounds["height"]) < 80:
+                raise RuntimeError("Only a mapped embedded canvas of the owned window may receive a fixture key")
+            set_focus(display, focus_child, 2, 0)
         sync(display, 0)
+        hold_zoom = request.get("holdZoom", False)
+        if type(hold_zoom) is not bool or hold_zoom and (action != "drag" or source_pid is not None):
+            raise RuntimeError("Holding Z is only supported for an owned canvas drag")
+        if hold_zoom:
+            code = keysym_to_code(display, string_to_keysym(b"z"))
+            if not code or not key(display, code, 1, 0):
+                raise RuntimeError("XTEST refused the zoom key")
+            modifiers_down.append(code)
+            sync(display, 0)
+            time.sleep(0.06)
         if positions:
             if not motion(display, screen, *positions[0], 0):
                 raise RuntimeError("XTEST refused pointer motion")
@@ -249,13 +321,121 @@ def main():
             if not code or not key(display, code, 1, 0):
                 raise RuntimeError("XTEST refused the keyboard modifier")
             modifiers_down.append(code)
+        probe = request.get("panProbe")
+        sample_pan = None
+        if probe is not None:
+            if action != "drag" or source_pid is not None or not isinstance(probe, dict):
+                raise RuntimeError("A pan probe requires an owned canvas drag")
+            canvas_id, scan_y, color = (probe.get(key) for key in ("canvasId", "y", "color"))
+            if (canvas_id not in children(target["id"])
+                    or type(scan_y) is not int or not target["y"] <= scan_y < target["y"] + target["height"]
+                    or type(color) is not int or not 0 <= color <= 0xffffff):
+                raise RuntimeError("Invalid owned canvas scanline")
+            captures = result["panSamples"] = []
+            get_image = bind(x, "XGetImage", pointer,
+                [pointer, window, integer, integer, c.c_uint, c.c_uint, ulong, integer])
+            get_pixel = bind(x, "XGetPixel", ulong, [pointer, integer, integer])
+            destroy_image = bind(x, "XDestroyImage", integer, [pointer])
+
+            def sample_pan():
+                before = visible_child(canvas_id)
+                if before is None or not before["y"] <= scan_y < before["y"] + before["height"]:
+                    return
+                left = max(target["x"], before["x"])
+                right = min(target["x"] + target["width"], before["x"] + before["width"])
+                if right <= left:
+                    return
+                picture = get_image(display, root, left, scan_y, right-left, 1, 0xffffffff, 2)
+                if not picture:
+                    return
+                try:
+                    marker = next((index+left for index in range(right-left)
+                                   if get_pixel(picture, index, 0) & 0xffffff == color), None)
+                finally:
+                    destroy_image(picture)
+                if before == visible_child(canvas_id):
+                    captures.append([before["x"], marker])
+
+        probe_cursor = request.get("cursorProbe", False)
+        if type(probe_cursor) is not bool or probe_cursor and action not in ("move", "drag"):
+            raise RuntimeError("Cursor sampling is restricted to owned pointer tests")
+        probe_cursor_paint = request.get("cursorPaint", False)
+        if type(probe_cursor_paint) is not bool or probe_cursor_paint and not probe_cursor:
+            raise RuntimeError("Painted cursor sampling needs an owned cursor probe")
+        if probe_cursor_paint:
+            from PIL import ImageGrab
+
+            def cursor_paint(point):
+                px, py = point
+                pixels = ImageGrab.grab(
+                    bbox=(px - 13, py - 13, px + 13, py + 13), xdisplay=display_name
+                ).convert("RGB").getdata()
+                ink = [i for i, color in enumerate(pixels) if max(color) <= 28]
+                return {
+                    "ink": len(ink),
+                    "offset": [sum(i % 26 - 13 + 0.5 for i in ink) / max(len(ink), 1),
+                               sum(i // 26 - 13 + 0.5 for i in ink) / max(len(ink), 1)],
+                    "halo": sum(min(pixel) >= 245 for pixel in pixels),
+                }
+        if probe_cursor:
+            library = ctypes.util.find_library("Xfixes")
+            if not library:
+                raise RuntimeError("Cursor sampling needs libXfixes")
+            xfixes = c.CDLL(library)
+            cursor_image = bind(xfixes, "XFixesGetCursorImage", c.POINTER(CursorImage), [pointer])
+
+            def cursor_signature():
+                image = cursor_image(display)
+                if not image:
+                    raise RuntimeError("The isolated display did not report its cursor")
+                try:
+                    im = image.contents
+                    count = im.width * im.height
+                    if not 1 <= count <= 1024 * 1024:
+                        raise RuntimeError("Unexpected cursor size on the isolated display")
+                    pixels = c.string_at(im.pixels, count * c.sizeof(ulong))
+                    return [im.width, im.height, im.xhot, im.yhot, hashlib.sha256(pixels).hexdigest()]
+                finally:
+                    free(image)
+
+            time.sleep(0.15)
+            result["hoverCursor"] = cursor_signature()
+            if probe_cursor_paint:
+                result["hoverCursorPaint"] = cursor_paint(positions[0])
+
+        down_pixel = request.get("mouseDownPixel")
+        if down_pixel is not None:
+            if action != "click":
+                raise RuntimeError("Mouse-down sampling needs an owned window click")
+            down_pixel = point(down_pixel)
+        release_pixels = request.get("mouseReleasePixels")
+        if release_pixels is not None:
+            if action != "drag" or source_pid is not None or not isinstance(release_pixels, list) or not 2 <= len(release_pixels) <= 32:
+                raise RuntimeError("Release sampling needs 2–32 points in an owned canvas drag")
+            release_pixels = [point(pixel) for pixel in release_pixels]
+        if down_pixel is not None or release_pixels is not None:
+            get_image = bind(x, "XGetImage", pointer,
+                [pointer, window, integer, integer, c.c_uint, c.c_uint, ulong, integer])
+            get_pixel = bind(x, "XGetPixel", ulong, [pointer, integer, integer])
+            destroy_image = bind(x, "XDestroyImage", integer, [pointer])
+
+        def sample_pixel(position):
+            picture = get_image(display, root, *position, 1, 1, 0xffffffff, 2)
+            if not picture:
+                raise RuntimeError("Could not read the owned window pixel")
+            try:
+                rgb = get_pixel(picture, 0, 0)
+                return [(rgb >> shift) & 255 for shift in (16, 8, 0)]
+            finally:
+                destroy_image(picture)
+
         if action in ("click", "drag"):
             count = request.get("count", 1) if action == "click" else 1
             if type(count) is not int or not 1 <= count <= 2:
                 raise RuntimeError("Only one click or a bounded double-click is allowed")
             pressed_button = request.get("button", 1)
-            if pressed_button not in (1, 3) or action == "drag" and pressed_button != 1:
-                raise RuntimeError("Only primary dragging or primary/secondary clicks are allowed")
+            if pressed_button not in (1, 2, 3) or action == "drag" and pressed_button != 1:
+                raise RuntimeError("Only primary dragging or three-button clicks are allowed")
             if type(request.get("cancelDrag", False)) is not bool:
                 raise RuntimeError("Invalid drag cancellation flag")
             for index_click in range(count):
@@ -263,8 +443,15 @@ def main():
                     raise RuntimeError("XTEST refused the pointer press")
                 pressed = True
                 sync(display, 0)
-                time.sleep(0.04)
+                press_ms = request.get("pressMs", 40)
+                if type(press_ms) is not int or not 40 <= press_ms <= 250:
+                    raise RuntimeError("Invalid pointer press duration")
+                time.sleep(press_ms / 1000)
+                if down_pixel is not None:
+                    result["mouseDownPixel"] = sample_pixel(down_pixel)
                 if action == "drag":
+                    if sample_pan is not None:
+                        sample_pan()
                     drag_steps = 2 if "path" in request else 24 if source_pid is not None else 8
                     for start, end in zip(positions, positions[1:]):
                         for index in range(1, drag_steps + 1):
@@ -274,6 +461,8 @@ def main():
                                 raise RuntimeError("XTEST refused drag motion")
                             sync(display, 0)
                             time.sleep(0.025 if source_pid is not None else 0.012)
+                            if sample_pan is not None:
+                                sample_pan()
                     if request.get("cancelDrag", False):
                         code = keysym_to_code(display, string_to_keysym(b"Escape"))
                         key(display, code, 1, 0); key(display, code, 0, 0); sync(display, 0)
@@ -282,9 +471,26 @@ def main():
                     if type(hold) is not int or not 0 <= hold <= 2000:
                         raise RuntimeError("Invalid drag hold")
                     time.sleep(hold / 1000)
+                    if probe_cursor:
+                        time.sleep(0.15)
+                        result["dragCursor"] = cursor_signature()
+                    if probe_cursor_paint:
+                        result["dragCursorPaint"] = cursor_paint(positions[-1])
+
+                if release_pixels is not None:
+                    result["beforeRelease"] = [sample_pixel(p) for p in release_pixels]
+                if release_at is not None and not motion(display, screen, *release_at, 0):
+                    raise RuntimeError("XTEST refused the final drag motion")
                 button(display, pressed_button, 0, 0)
                 pressed = False
                 sync(display, 0)
+                if release_pixels is not None:
+                    samples = result["afterRelease"] = []
+                    # Sample more often than CEF presents, starting at mouse-up.
+                    deadline = time.monotonic() + 0.4
+                    while time.monotonic() < deadline:
+                        samples.append([sample_pixel(p) for p in release_pixels])
+                        time.sleep(0.002)
                 if index_click + 1 < count:
                     time.sleep(0.06)
         if action == "wheel":
@@ -299,7 +505,7 @@ def main():
                 time.sleep(0.02)
         if action == "key":
             name, count = request.get("key"), request.get("count", 1)
-            if name not in ("Left", "Right", "Up", "Down", "Home", "End", "Escape", "Return", "Tab", "L", "K", "A", "C", "X", "V", "R", "Z", "Y", "S", "N", "O", "bracketleft", "bracketright", "equal", "minus", "0", "1", "2", "Page_Down", "Page_Up", "F1", "F2", "F10", "space", "Delete", "BackSpace") or type(count) is not int or not 1 <= count <= 20:
+            if name not in ("Left", "Right", "Up", "Down", "Home", "End", "Escape", "Return", "Tab", "L", "K", "A", "C", "D", "F", "I", "J", "T", "X", "V", "R", "Q", "Z", "Y", "S", "N", "O", "bracketleft", "bracketright", "equal", "minus", "slash", "0", "1", "2", "Page_Down", "Page_Up", "F1", "F2", "F10", "space", "Delete", "BackSpace") or type(count) is not int or not 1 <= count <= 20:
                 raise RuntimeError("Only bounded navigation and file-picker key sequences are allowed")
             code = keysym_to_code(display, string_to_keysym(name.encode()))
             if not code:
@@ -332,6 +538,10 @@ def main():
                     key(display, shift, 0, 0)
                     modifiers_down.clear()
         sync(display, 0)
+        if focus_child is not None:
+            time.sleep(0.07)
+            set_focus(display, target["id"], 2, 0)
+            sync(display, 0)
         result["action"] = action
         print(json.dumps(result))
     finally:
