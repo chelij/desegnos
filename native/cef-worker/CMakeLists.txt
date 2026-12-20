@@ -1,5 +1,9 @@
 cmake_minimum_required(VERSION 3.21)
-project(desegnos_cef_worker LANGUAGES C CXX)
+if(APPLE)
+  project(desegnos_cef_worker LANGUAGES C CXX OBJCXX)
+else()
+  project(desegnos_cef_worker LANGUAGES C CXX)
+endif()
 
 if(NOT IS_DIRECTORY "${CEF_ROOT}/cmake")
   message(FATAL_ERROR "Set CEF_ROOT to the extracted pinned CEF SDK")
@@ -30,7 +34,6 @@ function(link_worker target)
 endfunction()
 
 if(OS_MAC)
-  enable_language(OBJCXX)
   set_source_files_properties(worker.cc PROPERTIES LANGUAGE OBJCXX)
   add_executable(${worker} MACOSX_BUNDLE worker.cc)
   SET_EXECUTABLE_TARGET_PROPERTIES(${worker})

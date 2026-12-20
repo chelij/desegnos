@@ -27,7 +27,7 @@ if(!existing.includes(patched)) {
   const registry=join(toolchainEnvironment().CARGO_HOME??join(homedir(),'.cargo'),'registry/src');
   async function find(){for(const index of await readdir(registry)){const candidate=join(registry,index,'gpui-0.2.2');try{await access(candidate);return candidate;}catch{}}}
   let source;try{source=await find();}catch{}
-  if(!source){await runCommand('cargo',['info','gpui@0.2.2'],{cwd:'/tmp'});source=await find();}
+  if(!source){await runCommand('cargo',['info','gpui@0.2.2'],{cwd:tmpdir(),env:toolchainEnvironment()});source=await find();}
   if(!source)throw Error('Could not find the published gpui 0.2.2 source in the Cargo cache');
   const text=await readFile(join(source,'src/platform/linux/x11/window.rs'),'utf8');
   if(!text.includes(original))throw Error('GPUI source changed: refusing to apply an unmatched X11 patch');
@@ -409,7 +409,11 @@ impl ColorPickerState {`],
     fn toggle_picker(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.open = !self.open;
         cx.notify();
-    }`, `    fn emit_hover(&mut self, next: Option<Option<Hsla>>, cx: &mut Context<Self>) {
+    }`, `    pub fn is_open(&self) -> bool {
+        self.open
+    }
+
+    fn emit_hover(&mut self, next: Option<Option<Hsla>>, cx: &mut Context<Self>) {
         if next.is_some() {
             self.preview_active = true;
             cx.emit(ColorPickerEvent::Hover(next));
