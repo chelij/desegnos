@@ -1,4 +1,5 @@
 use super::*;
+use crate::widgets::ChoiceOption;
 use gpui_component::select::SelectEvent;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,6 +65,36 @@ pub(super) fn pricing_fields(provider: &str, pricing_required: bool) -> &'static
     }
 }
 
+pub(super) fn text_model_choices(ai: &Value, selected: &str) -> (Vec<ChoiceOption>, bool) {
+    let mut choices: Vec<ChoiceOption> = ai_catalogue(ai)
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|m| m["id"].as_str())
+        .map(|id| ChoiceOption {
+            label: id.to_owned(),
+            value: id.to_owned(),
+        })
+        .collect();
+    if selected.is_empty() || choices.iter().any(|c| c.value == selected) {
+        return (choices, false);
+    }
+    let unlisted_after_refresh = !choices.is_empty() && ai["modelsError"].is_null();
+    let label = if unlisted_after_refresh {
+        format!("{selected} (not listed)")
+    } else {
+        selected.to_owned()
+    };
+    choices.insert(
+        0,
+        ChoiceOption {
+            label,
+            value: selected.to_owned(),
+        },
+    );
+    (choices, unlisted_after_refresh)
+}
+
 impl AppView {
     pub(super) fn ai_models(
         &mut self,
@@ -73,16 +104,21 @@ impl AppView {
     ) -> Stateful<Div> {
         let ai = self.cache.get("ai").unwrap_or(&Value::Null);
         let catalogue = ai_catalogue(ai);
-        let models = catalogue
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|m| m["id"].as_str().map(str::to_owned))
-            .collect::<Vec<_>>();
-        let selected = self.fields.value("ai-model", cx);
+        let selected = {
+            let current = self.fields.value("ai-model", cx);
+            if current.is_empty() {
+                ai["settings"]["model"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned()
+            } else {
+                current
+            }
+        };
+        let (choices, unlisted_after_refresh) = text_model_choices(ai, &selected);
         let (state, fresh) = self
             .fields
-            .choice("ai-model-picker", models, &selected, window, cx);
+            .labelled_choice("ai-model-picker", choices, &selected, window, cx);
         if fresh {
             cx.subscribe_in(&state, window, |s, _, event, window, cx| {
                 if let SelectEvent::Confirm(Some(model)) = event {
@@ -111,61 +147,145 @@ impl AppView {
         } else {
             crate::ui::disabled(refresh)
         };
-        content = content.child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(crate::theme::SPACE_3))
-                .child(
-                    crate::ui::props_select(&state, None, cx)
-                        .placeholder("Choose a model")
-                        .flex_1()
-                        .min_w(px(0.)),
-                )
-                .child(refresh),
+        let t = crate::theme::tokens(cx);
+        content = content
+            .child(
+                div()
+                    .text_size(px(crate::theme::TEXT_XS))
+                    .text_color(t.muted)
+                    .child("Text model"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(crate::theme::SPACE_2))
+                    .child(
+                        crate::ui::props_select(&state, None, cx)
+                            .placeholder("Choose a model")
+                            .flex_1()
+                            .min_w(px(0.)),
+                    )
+                    .child(refresh),
+            );
+        if unlisted_after_refresh {
+            content = content.child(
+                div()
+                    .text_size(px(crate::theme::TEXT_XS))
+                    .text_color(t.muted)
+                    .child("Saved model is not in the provider’s current list."),
+            );
+        }
+        let selected_image = self
+            .cache
+            .get("ai-image-model")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                ai["settings"]["imageModel"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned()
+            });
+        let mut image_choices = vec![ChoiceOption {
+            label: "Provider default".into(),
+            value: String::new(),
+        }];
+        for item in catalogue.as_array().into_iter().flatten() {
+            let Some(id) = item["id"].as_str() else {
+                continue;
+            };
+            if item["imageOutput"] != true {
+                continue;
+            }
+            let label = item["name"]
+                .as_str()
+                .filter(|name| !name.is_empty() && *name != id)
+                .map(|name| format!("{name} ({id})"))
+                .unwrap_or_else(|| id.to_owned());
+            image_choices.push(ChoiceOption {
+                label,
+                value: id.to_owned(),
+            });
+        }
+        if !selected_image.is_empty()
+            && !image_choices.iter().any(|choice| choice.value == selected_image)
+        {
+            image_choices.push(ChoiceOption {
+                label: selected_image.clone(),
+                value: selected_image.clone(),
+            });
+        }
+        let (image_state, image_fresh) = self.fields.labelled_choice(
+            "ai-image-model-picker",
+            image_choices,
+            &selected_image,
+            window,
+            cx,
         );
+        if image_fresh {
+            cx.subscribe_in(&image_state, window, |s, _, event, _, cx| {
+                if let SelectEvent::Confirm(Some(model)) = event {
+                    s.cache.insert("ai-image-model".into(), json!(model));
+                    s.cache.insert("ai-dirty".into(), json!(true));
+                    cx.notify();
+                }
+            })
+            .detach();
+        }
+        content = content
+            .child(
+                div()
+                    .text_size(px(crate::theme::TEXT_XS))
+                    .text_color(t.muted)
+                    .child("Image model"),
+            )
+            .child(
+                crate::ui::props_select(&image_state, None, cx)
+                    .placeholder("Provider default")
+                    .w_full(),
+            );
         let info = catalogue
             .as_array()
             .and_then(|all| all.iter().find(|m| m["id"] == selected))
             .unwrap_or(&Value::Null);
         if let Some(limit) = info["contextWindowTokens"].as_u64() {
-            content = content.child(format!("Context: {limit} tokens"));
+            content = content.child(
+                div()
+                    .text_size(px(crate::theme::TEXT_XS))
+                    .text_color(t.muted)
+                    .child(format!("Context: {limit} tokens")),
+            );
         }
         if ai["readiness"]["canRefreshModels"] == true
             && let Some(reason) = ai["readiness"]["blockedReason"].as_str()
         {
-            content = content.child(reason.to_owned());
+            content = content.child(
+                div()
+                    .text_size(px(crate::theme::TEXT_XS))
+                    .text_color(t.danger)
+                    .child(reason.to_owned()),
+            );
         }
         if let Some(result) = self
             .cache
             .get("test_ai_access")
             .and_then(|v| v["message"].as_str())
         {
-            content = content.child(result.to_owned());
+            content = content.child(
+                div()
+                    .text_size(px(crate::theme::TEXT_XS))
+                    .text_color(t.muted)
+                    .child(result.to_owned()),
+            );
         }
         if let Some(reason) = ai["imageAccess"]["reason"].as_str() {
-            content = content.child(reason.to_owned());
-        }
-        if ai["authentication"] != "chatgpt"
-            && ai["provider"] != "opencode-go"
-            && info["pricingRequired"] == true
-        {
-            let pricing = &ai["settings"]["pricing"];
-            for field in pricing_fields(ai["provider"].as_str().unwrap_or_default(), true) {
-                let value = if pricing["model"] == selected {
-                    pricing[field.field].as_f64()
-                } else {
-                    None
-                };
-                content = content.child(self.fields.surface_input(
-                    field.key,
-                    field.label,
-                    value.map(|n| n.to_string()).unwrap_or_default(),
-                    FieldMode::Single,
-                    window,
-                    cx,
-                ));
-            }
+            content = content.child(
+                div()
+                    .text_size(px(crate::theme::TEXT_XS))
+                    .text_color(t.muted)
+                    .child(reason.to_owned()),
+            );
         }
         content
     }
@@ -180,18 +300,13 @@ impl AppView {
         }
         let model = settings["model"].as_str().unwrap_or_default();
         let info = ai_catalogue_model(ai, model);
-        let opencode_go = ai["provider"] == "opencode-go";
         let entries = pricing_fields(
             ai["provider"].as_str().unwrap_or_default(),
-            opencode_go || info["pricingRequired"] == true,
+            ai["provider"] == "opencode-go" || info["pricingRequired"] == true,
         );
         let existing = settings["pricing"].clone();
         let read = |key: &str| self.fields.value(key, cx);
-        let collected = if opencode_go {
-            collect_opencode_pricing(model, entries, &existing, read)
-        } else {
-            collect_pricing(model, entries, &existing, read)
-        };
+        let collected = collect_opencode_pricing(model, entries, &existing, read);
         match collected {
             Ok(Some(pricing)) => settings["pricing"] = pricing,
             Ok(None) => {}
@@ -429,5 +544,41 @@ mod tests {
             _ => String::new(),
         });
         assert!(matches!(result, Err(PricingError::InvalidNumber)));
+    }
+
+    #[test]
+    fn saved_text_model_remains_visible_when_catalogue_empty_failed_or_missing_it() {
+        use super::text_model_choices;
+
+        // Loading / empty catalog keeps saved model visible without unlisted warning.
+        let empty = json!({"catalogue": [], "modelsError": null});
+        let (choices, unlisted) = text_model_choices(&empty, "gemini-4-hydrogen");
+        assert!(!unlisted);
+        assert_eq!(choices.len(), 1);
+        assert_eq!(choices[0].value, "gemini-4-hydrogen");
+        assert_eq!(choices[0].label, "gemini-4-hydrogen");
+
+        // Failed catalog refresh keeps saved model visible without unlisted warning.
+        let failed = json!({"catalogue": [{"id": "gemini-2.5-pro"}], "modelsError": "timeout"});
+        let (choices, unlisted) = text_model_choices(&failed, "gemini-4-hydrogen");
+        assert!(!unlisted);
+        assert_eq!(choices[0].value, "gemini-4-hydrogen");
+        assert_eq!(choices[0].label, "gemini-4-hydrogen");
+
+        // Successful refresh that omits saved model keeps exact saved value and flags unlisted state.
+        let refreshed = json!({"catalogue": [{"id": "gemini-2.5-pro"}], "modelsError": null});
+        let (choices, unlisted) = text_model_choices(&refreshed, "gemini-4-hydrogen");
+        assert!(unlisted);
+        assert_eq!(choices[0].value, "gemini-4-hydrogen");
+        assert!(choices[0].label.contains("not listed"));
+        assert_eq!(choices[1].value, "gemini-2.5-pro");
+
+        // Successful refresh that includes saved model lists it normally.
+        let present = json!({"catalogue": [{"id": "gemini-4-hydrogen"}], "modelsError": null});
+        let (choices, unlisted) = text_model_choices(&present, "gemini-4-hydrogen");
+        assert!(!unlisted);
+        assert_eq!(choices.len(), 1);
+        assert_eq!(choices[0].value, "gemini-4-hydrogen");
+        assert_eq!(choices[0].label, "gemini-4-hydrogen");
     }
 }

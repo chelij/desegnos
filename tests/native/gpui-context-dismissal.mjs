@@ -1,4 +1,4 @@
-// Runs via gpui-editor.mjs --canvas-context on its guarded private X11 display.
+// Runs via gpui-editor.mjs --canvas-context or --duplicate-layout on its guarded private X11 display.
 import assert from 'node:assert/strict';
 import {execFile} from 'node:child_process';
 import {join} from 'node:path';
@@ -48,6 +48,10 @@ print(json.dumps([min(p[0] for p in bounds),min(p[1] for p in bounds)]))
     await waitOpen(canvasSample,color);
     assert.deepEqual(await canvasPixel(outside),color,'Canvas menu preserves page artwork outside it');
   };
+  if (process.env.GPUI_EDITOR_DUPLICATE_LAYOUT === '1') {
+    await verifyDuplicateArtboard({folder, input, grab, down, openCanvas, canvas, sidebar});
+    return;
+  }
   await openCanvas();
   await input({action:'key',key:'Escape',preserveFocus:true});
   await waitForCanvasPixel(canvasSample,color,'Escape closes the canvas menu');
@@ -126,4 +130,66 @@ print(json.dumps([dict(x=point[0],y=point[1]),before.getpixel(point)]))
   }
   await assertExportClosed();
   console.log('Verified both right-click menus dismiss on outside mouse-down for all three buttons; outside close still works.');
+}
+
+async function verifyDuplicateArtboard({folder,input,grab,down,openCanvas,canvas,sidebar}) {
+  const readSavedLayouts = async () => JSON.parse((await exec('python3',['-c',`
+import json, sqlite3, sys
+from pathlib import Path
+with sqlite3.connect(Path(sys.argv[1]).as_uri()+'?mode=ro',uri=True) as db:
+    manifest=json.loads(db.execute("SELECT v.manifest FROM versions v JOIN branches b ON b.head=v.id WHERE b.name='Main'").fetchone()[0])
+    def blob(path): return db.execute('SELECT bytes FROM blobs WHERE hash=?',(manifest[path],)).fetchone()[0].decode('utf-8')
+    pages=[json.loads(blob(key)) for key in manifest if key.startswith('boundary/')]
+    for page in pages:
+        for layout in page['sizes']:
+            root = 'code/' + layout['id'] + '/'
+            layout['code'] = {key:blob(root + key) for key in ('index.html','styles.css','script.js') if root + key in manifest}
+    print(json.dumps(pages))
+`,join(folder,'projects','theme.desegnos')])).stdout);
+  const before = await readSavedLayouts();
+  assert.equal(before.length,1);
+  const source = before[0].sizes.find(size=>size.elements?.some(layer=>layer.name==='Context target'));
+  assert.ok(source?.code['index.html'] && source.code['styles.css'],'Fixture has both a model layer and authored code');
+  const save = async () => {
+    await input({action:'key',key:'S',modifiers:['Control'],preserveFocus:true});
+    await delay(650);
+    return readSavedLayouts();
+  };
+  const assertDuplicate = pages => {
+    assert.equal(pages.length,1,'Duplicate artboard must not create a blank new page');
+    const layouts = pages[0].sizes;
+    assert.equal(layouts.length,before[0].sizes.length+1);
+    const copy = layouts.find(size=>!before[0].sizes.some(original=>original.id===size.id));
+    assert.equal(copy.width,source.width);
+    assert.equal(copy.height,source.height);
+    assert.deepEqual(copy.code,source.code,'The copied artboard must keep its authored page');
+    assert.deepEqual(copy.elements.map((layer,i)=>({...layer,id:source.elements[i].id})),source.elements);
+    assert.notEqual(copy.elements[0].id,source.elements[0].id);
+    assert.deepEqual(layouts.find(size=>size.id===source.id),source,'Duplication must not change its source');
+  };
+  await openCanvas();
+  const menuText = await grab('context-duplicate-artboard',{
+    left:canvas.x,top:canvas.y,right:canvas.x+220,bottom:canvas.y+250,
+  });
+  const duplicate = phrase(menuText,'Duplicate');
+  assert.ok(duplicate,'The canvas context menu offers Duplicate for an artboard');
+  await down(center(duplicate));
+  assertDuplicate(await save());
+  await input({action:'key',key:'Z',modifiers:['Control'],preserveFocus:true});
+  assert.deepEqual(await save(),before,'One undo must undo the whole copied layout');
+  const layers = await grab('duplicate-layout-select-in-layers',sidebar);
+  const layersHeading = phrase(layers,'Layers');
+  assert.ok(layersHeading);
+  const desktop = phrase(layers.filter(word=>word.top>layersHeading.top+12),'Desktop');
+  assert.ok(desktop,'Select the artboard in Layers before using its keyboard shortcut');
+  await down(center(desktop));
+  await input({action:'key',key:'D',modifiers:['Control'],preserveFocus:true});
+  assertDuplicate(await save());
+  await input({action:'key',key:'Z',modifiers:['Control'],preserveFocus:true});
+  assert.deepEqual(await save(),before);
+  await openCanvas();
+  await input({action:'key',key:'Down',preserveFocus:true}); // Paste -> Duplicate.
+  await input({action:'key',key:'Return',preserveFocus:true});
+  assertDuplicate(await save());
+  console.log('Verified canvas Duplicate, menu keyboard access, and Ctrl+D deep-copy the focused artboard and its authored code.');
 }

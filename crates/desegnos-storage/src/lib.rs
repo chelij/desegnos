@@ -15,9 +15,9 @@ pub use identity_source::{
     collect_identity_source, identity_source_from_files,
 };
 pub use project_db::{
-    AutosaveProject, BranchSummary, CompactReport, FileStamp, LoadedProject, ProjectDatabase,
-    ProjectHistoryView, SaveFailure, SaveFailureKind, VersionSummary, load_project, read_autosave,
-    remove_project_files,
+    AutosaveProject, AutosaveSummary, BranchSummary, CompactReport, FileStamp, LoadedProject,
+    ProjectDatabase, ProjectHistoryView, SaveFailure, SaveFailureKind, VersionSummary,
+    load_project, read_autosave, read_autosave_summary, remove_project_files,
 };
 pub use project_folder::{create_project_folder, project_in_folder, sanitize_project_name};
 use std::{

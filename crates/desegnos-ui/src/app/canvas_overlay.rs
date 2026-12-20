@@ -9,9 +9,12 @@ pub(super) struct Draft {
     width: Option<f64>,
     height: Option<f64>,
     order: Option<usize>,
-    matrix: Option<[f64; 6]>,
+    matrix: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    children_to_move: Vec<Uuid>,
 }
 
+#[derive(PartialEq, Serialize)]
 pub(super) struct Overlay {
     pub(super) draft: Vec<Draft>,
     pub(super) preview_css: Option<String>,
@@ -19,7 +22,7 @@ pub(super) struct Overlay {
 
 impl AppView {
     pub(super) fn web_overlay(&self, target: (Uuid, Uuid)) -> Overlay {
-        let draft = if self.tool == "transform" {
+        let draft = if self.artwork_drag.is_some() {
             self.artwork_web_draft(target)
                 .into_iter()
                 .map(|(id, matrix)| Draft {
@@ -30,6 +33,21 @@ impl AppView {
                     height: None,
                     order: None,
                     matrix: Some(matrix),
+                    children_to_move: vec![],
+                })
+                .collect()
+        } else if self.cache.contains_key("select-rotate-drag") {
+            self.select_rotate_web_draft(target)
+                .into_iter()
+                .map(|(id, matrix)| Draft {
+                    id,
+                    dx: 0.,
+                    dy: 0.,
+                    width: None,
+                    height: None,
+                    order: None,
+                    matrix: Some(matrix),
+                    children_to_move: vec![],
                 })
                 .collect()
         } else {
@@ -40,12 +58,27 @@ impl AppView {
                 })
                 .map_or_else(Vec::new, |drag| self.web_draft(target, drag))
         };
-        Overlay {
-            draft,
-            preview_css: self.web_preview_css.as_ref()
-                .filter(|(layout, _)| *layout == target)
-                .map(|(_, css)| css.clone()),
+        let mut preview_css = self
+            .web_preview_css
+            .as_ref()
+            .filter(|(layout, _)| *layout == target)
+            .map(|(_, css)| css.clone());
+        if !self.cef_inline_editing()
+            && let Some((page, id, size)) = self.inline_text
+            && (page, size) == target
+        {
+            let hide = format!(
+                "[data-d=\"{id}\"],[data-desegnos-id=\"{id}\"],[data-d=\"{id}\"] *,[data-desegnos-id=\"{id}\"] *{{color:transparent!important;-webkit-text-fill-color:transparent!important;text-shadow:none!important;user-select:none!important;-webkit-user-select:none!important;}}[data-d=\"{id}\"]::selection,[data-desegnos-id=\"{id}\"]::selection,[data-d=\"{id}\"] *::selection,[data-desegnos-id=\"{id}\"] *::selection{{background:transparent!important;color:transparent!important;-webkit-text-fill-color:transparent!important;}}"
+            );
+            match &mut preview_css {
+                Some(css) => {
+                    css.push('\n');
+                    css.push_str(&hide);
+                }
+                None => preview_css = Some(hide),
+            }
         }
+        Overlay { draft, preview_css }
     }
 
     fn web_draft(&self, (page, size): (Uuid, Uuid), drag: &Drag) -> Vec<Draft> {
@@ -79,6 +112,20 @@ impl AppView {
                     .filter_map(|patch| {
                         let rect = patch.rect?;
                         let original = originals.get(&patch.id)?;
+                        // Groups in saved HTML can be flat. Let the live DOM
+                        // decide which of these children inherit the move.
+                        fn child_ids(children: &[Element], ids: &mut Vec<Uuid>) {
+                            for child in children {
+                                ids.push(child.id);
+                                child_ids(&child.children, ids);
+                            }
+                        }
+                        let mut children_to_move = vec![];
+                        if drag.resize.is_none()
+                            && let Some(root) = drag.origins.iter().find(|hit| hit.element.id == patch.id)
+                        {
+                            child_ids(&root.element.children, &mut children_to_move);
+                        }
                         Some(Draft {
                             id: patch.id,
                             dx: rect.x - original.x,
@@ -87,6 +134,7 @@ impl AppView {
                             height: drag.resize.map(|_| rect.height),
                             order: None,
                             matrix: None,
+                            children_to_move,
                         })
                     })
                     .collect()
@@ -121,6 +169,7 @@ impl AppView {
                         height: None,
                         order: Some(index),
                         matrix: None,
+                        children_to_move: vec![],
                     })
                     .collect()
             }

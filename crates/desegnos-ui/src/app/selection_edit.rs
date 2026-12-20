@@ -1,72 +1,66 @@
 use super::*;
 use desegnos_core::{ElementMove, PendingRequest, ReferenceItem, RequestArea};
 
+type SiblingSelection<'a> = ((Uuid, Uuid, Option<Uuid>), &'a [Element], BTreeSet<Uuid>);
+
 impl AppView {
-    pub(super) fn reorder_selection(&mut self, operation: &str, cx: &mut Context<Self>) {
-        let selection = self.selection();
-        let mut groups: BTreeMap<(Uuid, Option<Uuid>, Uuid), Vec<Hit>> = BTreeMap::new();
-        for hit in selection {
+    fn sibling_selection(&self) -> impl Iterator<Item = SiblingSelection<'_>> {
+        let mut groups = BTreeMap::<_, BTreeSet<Uuid>>::new();
+        for hit in self.selection().into_iter().filter(|hit| hit.editable) {
             groups
-                .entry((hit.page, hit.parent, hit.size))
+                .entry((hit.page, hit.size, hit.parent))
                 .or_default()
-                .push(hit);
+                .insert(hit.element.id);
         }
-        let mut moves = vec![];
-        for ((page, parent, size), selected) in groups {
-            let Ok(page_view) = self.session.project().page(page) else {
-                continue;
-            };
-            let resolved = desegnos_core::resolve_layout_elements(self.session.project(), page_view, size);
-            fn children(elements: &[Element], id: Uuid) -> Option<&[Element]> {
-                for e in elements {
-                    if e.id == id {
-                        return Some(&e.children);
-                    }
-                    if let Some(found) = children(&e.children, id) {
-                        return Some(found);
-                    }
-                }
-                None
-            }
+        let project = self.session.project();
+        groups.into_iter().filter_map(move |(key @ (page, size, parent), picked)| {
+            let layout = project.page(page).ok()?.size(size)?;
             let siblings = if let Some(id) = parent {
-                let Some(children) = children(&resolved, id) else {
-                    continue;
-                };
-                children
+                let (_, element) = project.element(id)?;
+                if element.link.is_some() {
+                    return None;
+                }
+                &element.children
             } else {
-                &resolved
+                &layout.elements[..]
             };
-            let picked = selected
-                .iter()
-                .map(|h| h.element.id)
-                .collect::<BTreeSet<_>>();
-            let mut order = siblings.iter().map(|e| e.id).collect::<Vec<_>>();
+            Some((key, siblings, picked))
+        })
+    }
+
+    pub(super) fn reorder_selection(&mut self, operation: &str, cx: &mut Context<Self>) {
+        let mut moves = vec![];
+        for ((page, size, parent), siblings, picked) in self.sibling_selection() {
+            let mut order: Vec<_> = siblings.iter().collect();
             match operation {
-                "front" => order.sort_by_key(|id| picked.contains(id)),
-                "back" => order.sort_by_key(|id| !picked.contains(id)),
+                "front" => order.sort_by_key(|e| picked.contains(&e.id)),
+                "back" => order.sort_by_key(|e| !picked.contains(&e.id)),
                 "forward" => {
                     for i in (0..order.len().saturating_sub(1)).rev() {
-                        if picked.contains(&order[i]) && !picked.contains(&order[i + 1]) {
+                        if picked.contains(&order[i].id) && !picked.contains(&order[i + 1].id) {
                             order.swap(i, i + 1);
                         }
                     }
                 }
                 _ => {
                     for i in 1..order.len() {
-                        if picked.contains(&order[i]) && !picked.contains(&order[i - 1]) {
+                        if picked.contains(&order[i].id) && !picked.contains(&order[i - 1].id) {
                             order.swap(i - 1, i);
                         }
                     }
                 }
             }
-            for (index, id) in order.into_iter().enumerate() {
-                if let Some(hit) = selected.iter().find(|h| h.element.id == id) {
+            if order.iter().zip(siblings).all(|(a, b)| a.id == b.id) {
+                continue;
+            }
+            for (index, element) in order.into_iter().enumerate() {
+                if picked.contains(&element.id) {
                     moves.push(ElementMove {
-                        id,
+                        id: element.id,
                         to_page_id: page,
                         to_parent_id: parent,
                         index,
-                        rect: hit.element.rect,
+                        rect: element.rect,
                         size_id: Some(size),
                     });
                 }
@@ -125,33 +119,6 @@ impl AppView {
         let commands = self.edit_commands(pages, reference, requests);
         self.execute_edit_commands(commands, cx);
     }
-    pub(super) fn delete_focused_boundary(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some((page_id, size_id)) = self.boundary else {
-            return false;
-        };
-        let Ok(page) = self.session.project().page(page_id) else {
-            return false;
-        };
-        let remove_size = page.sizes.first().map(|size| size.id) != Some(size_id);
-        self.execute(
-            Command::DeleteItems {
-                elements: vec![],
-                reference_ids: vec![],
-                pointer_ids: vec![],
-                request_ids: vec![],
-                page_ids: if remove_size { vec![] } else { vec![page_id] },
-                size_ids: if remove_size {
-                    vec![(page_id, size_id)]
-                } else {
-                    vec![]
-                },
-                linked_ids: vec![],
-            },
-            cx,
-        );
-        self.boundary = None;
-        true
-    }
     pub(super) fn delete_selection(&mut self, cx: &mut Context<Self>) {
         let mut items = self.selected_items.clone();
         if let Some(id) = self.reference {
@@ -196,7 +163,9 @@ impl AppView {
             && pointer_ids.is_empty()
             && request_ids.is_empty()
         {
-            self.delete_focused_boundary(cx);
+            if let Some((page, size)) = self.boundary {
+                self.delete_boundary(page, size, cx);
+            }
             return;
         }
         if !ids.is_empty()
@@ -204,6 +173,9 @@ impl AppView {
             || !pointer_ids.is_empty()
             || !request_ids.is_empty()
         {
+            if self.panel == Some("insert") {
+                self.panel = None;
+            }
             self.execute(
                 Command::DeleteItems {
                     elements: ids,
@@ -239,7 +211,9 @@ impl AppView {
             | "alignMiddle"
             | "alignBottom"
             | "distributeHorizontal"
-            | "distributeVertical" => self.arrange_selection(operation, cx),
+            | "distributeVertical"
+            | "matchWidth"
+            | "matchHeight" => self.arrange_selection(operation, cx),
             _ => {
                 let mut pages: BTreeMap<Uuid, Vec<ElementPatch>> = BTreeMap::new();
                 for hit in selection {
@@ -424,6 +398,31 @@ impl AppView {
                     &mut requests,
                 );
             }
+        } else if operation == "matchWidth" || operation == "matchHeight" {
+            let rects = movable.iter().map(|item| item.rect()).collect::<Vec<_>>();
+            let reference_index = self
+                .selected
+                .and_then(|target| {
+                    movable.iter().position(|item| {
+                        matches!(
+                            item,
+                            EditItem::Element(hit)
+                                if (hit.page, hit.element.id, hit.size) == target
+                        )
+                    })
+                })
+                .unwrap_or(0);
+            for (index, target) in
+                transform::matched_size_rects(&rects, reference_index, operation == "matchWidth")
+            {
+                self.apply_edit_item(
+                    movable[index],
+                    target,
+                    &mut pages,
+                    &mut reference,
+                    &mut requests,
+                );
+            }
         } else {
             let bounds = transform::bounds_rects(items.iter().map(EditItem::rect));
             let target = if items.len() == 1 {
@@ -549,16 +548,25 @@ impl AppView {
                 }
                 let dx = target.x - hit.rect.x;
                 let dy = target.y - hit.rect.y;
-                pages.entry(hit.page).or_default().push(ElementPatch {
-                    id: hit.element.id,
-                    rect: Some(Rect {
-                        x: hit.element.rect.x + dx,
-                        y: hit.element.rect.y + dy,
-                        ..hit.element.rect
-                    }),
-                    size_id: Some(hit.size),
-                    ..Default::default()
-                });
+                let dw = target.width - hit.rect.width;
+                let dh = target.height - hit.rect.height;
+                let next = Rect {
+                    x: hit.element.rect.x + dx,
+                    y: hit.element.rect.y + dy,
+                    width: (hit.element.rect.width + dw).max(1.),
+                    height: (hit.element.rect.height + dh).max(1.),
+                };
+                let patch = if dw.abs() > 1e-6 || dh.abs() > 1e-6 {
+                    transform::resized_layer(hit, next)
+                } else {
+                    ElementPatch {
+                        id: hit.element.id,
+                        rect: Some(next),
+                        size_id: Some(hit.size),
+                        ..Default::default()
+                    }
+                };
+                pages.entry(hit.page).or_default().push(patch);
             }
             EditItem::Reference(item) => {
                 if target != item.rect {
@@ -628,20 +636,31 @@ impl AppView {
                 }
             }
         }
+        self.execute_validated_edits(commands, true, None, cx);
+        true
+    }
+
+    pub(super) fn execute_validated_edits(
+        &mut self,
+        commands: Vec<Command>,
+        history_boundary: bool,
+        release: Option<Uuid>,
+        cx: &mut Context<Self>,
+    ) {
         let steps = commands.len();
-        self.invoke("end_history_step", json!({}), cx);
+        if history_boundary {
+            self.invoke("end_history_step", json!({}), cx);
+        }
+        self.grouping = steps > 1;
+        for (index, command) in commands.into_iter().enumerate() {
+            let release = if index + 1 == steps { release } else { None };
+            self.execute_with_release(command, release, cx);
+        }
+        self.grouping = false;
         if steps > 1 {
-            self.grouping = true;
-            for command in commands {
-                self.execute(command, cx);
-            }
-            self.grouping = false;
             self.history_group = steps;
             self.redo_group = 0;
-        } else if let Some(command) = commands.into_iter().next() {
-            self.execute(command, cx);
         }
-        true
     }
 
     pub(super) fn undo(&mut self, cx: &mut Context<Self>) {

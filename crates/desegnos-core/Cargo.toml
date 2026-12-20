@@ -3,7 +3,7 @@ name = "desegnos-core"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+license-file.workspace = true
 
 [dependencies]
 base64 = "=0.22.1"
@@ -16,6 +16,7 @@ sha2.workspace = true
 uuid.workspace = true
 
 lightningcss = { version = "=1.0.0-alpha.72", default-features = false }
+parcel_selectors = "=0.28.3"
 swc_common = { version = "=26.0.0", default-features = false }
 swc_ecma_ast = { version = "=29.0.2", default-features = false, features = ["serde-impl"] }
 swc_ecma_parser = { version = "=46.1.1", default-features = false, features = ["stacker"] }

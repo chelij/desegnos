@@ -151,6 +151,22 @@ pub(crate) async fn list_models(
             if ids.len() >= MAX_MODELS {
                 return Err(failure(ErrorKind::OutputLimit));
             }
+            if provider == ProviderId::OpencodeGo
+                && entry.get("type").is_some_and(|kind| kind != "chat")
+            {
+                continue;
+            }
+            if let Some(method) = profile.generation_method {
+                match entry.get("supportedGenerationMethods") {
+                    None | Some(Value::Null) => continue,
+                    Some(Value::Array(methods)) => {
+                        if !methods.iter().any(|value| value.as_str() == Some(method)) {
+                            continue;
+                        }
+                    }
+                    _ => return Err(failure(ErrorKind::Malformed)),
+                }
+            }
             let mut model = parse_model(provider, entry)?;
             if !ids.insert(model.id.clone())
                 || key.appears_in(&model.id)
@@ -162,21 +178,8 @@ pub(crate) async fn list_models(
             {
                 return Err(failure(ErrorKind::Malformed));
             }
-            if provider == ProviderId::OpencodeGo
-                && entry.get("type").is_some_and(|kind| kind != "chat")
-            {
-                continue;
-            }
-            if let Some(method) = profile.generation_method {
-                let methods = entry["supportedGenerationMethods"]
-                    .as_array()
-                    .ok_or_else(|| failure(ErrorKind::Malformed))?;
-                if !methods.iter().any(|value| value.as_str() == Some(method)) {
-                    continue;
-                }
-                if entry["thinking"] == false {
-                    model.reasoning_efforts = vec![ReasoningEffort::Other("none".into())];
-                }
+            if profile.generation_method.is_some() && entry["thinking"] == false {
+                model.reasoning_efforts = vec![ReasoningEffort::Other("none".into())];
             }
             result.push(model);
         }
@@ -304,6 +307,32 @@ pub(crate) fn authorize(
     })
 }
 
+fn supports_image_output(id: &str, name: &str, entry: &Value) -> bool {
+    for path in ["/architecture/output_modalities", "/outputModalities", "/output_modalities"] {
+        if let Some(modalities) = entry.pointer(path).and_then(Value::as_array) {
+            return modalities
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|m| m.eq_ignore_ascii_case("image"));
+        }
+    }
+    let id_lower = id.to_ascii_lowercase();
+    let name_lower = name.to_ascii_lowercase();
+    let matches_image = |s: &str| {
+        s.contains("image")
+            || s.contains("imagen")
+            || s.contains("dall-e")
+            || s.contains("nano-banana")
+            || s.contains("banana")
+            || s.contains("flux")
+            || s.contains("sdxl")
+            || s.contains("stable-diffusion")
+            || s.contains("recraft")
+            || s.contains("ideogram")
+    };
+    matches_image(&id_lower) || matches_image(&name_lower)
+}
+
 fn parse_model(provider: ProviderId, entry: &Value) -> Result<ModelInfo> {
     let profile = provider.spec().discovery;
     let raw = entry[profile.id_field]
@@ -316,6 +345,9 @@ fn parse_model(provider: ProviderId, entry: &Value) -> Result<ModelInfo> {
         None => raw,
     };
     let name = match entry.get(profile.name_field) {
+        Some(Value::String(name)) if provider == ProviderId::Google && name.trim().is_empty() => {
+            None
+        }
         Some(Value::String(name)) => Some(name.as_str()),
         None | Some(Value::Null) => None,
         _ => return Err(failure(ErrorKind::Malformed)),
@@ -341,20 +373,24 @@ fn parse_model(provider: ProviderId, entry: &Value) -> Result<ModelInfo> {
     if let Some(name) = name {
         model.name = name.into();
     }
+    if supports_image_output(&model.id, &model.name, entry) {
+        model.image_output = true;
+    }
     let limits = if provider == ProviderId::OpencodeGo {
         &entry["limit"]
     } else {
         entry
     };
-    if let Some(limit) = positive_limit(limits, profile.context_field)? {
+    let allow_zero_limit = provider == ProviderId::Google;
+    if let Some(limit) = positive_limit(limits, profile.context_field, allow_zero_limit)? {
         model.context_window_tokens = limit.min(crate::CONTEXT_WINDOW_TOKENS);
     }
-    if let Some(limit) = positive_limit(limits, profile.output_field)? {
+    if let Some(limit) = positive_limit(limits, profile.output_field, allow_zero_limit)? {
         model.max_output_tokens = u32::try_from(limit.min(u64::from(MAX_OUTPUT_TOKENS))).unwrap();
     }
     if profile.pricing == DiscoveryPricing::Openrouter {
         if let Some(top) = entry.get("top_provider")
-            && let Some(limit) = positive_limit(top, "max_completion_tokens")?
+            && let Some(limit) = positive_limit(top, "max_completion_tokens", false)?
         {
             model.max_output_tokens =
                 u32::try_from(limit.min(u64::from(MAX_OUTPUT_TOKENS))).unwrap();
@@ -477,14 +513,14 @@ fn parse_reasoning_capability(reasoning: &Value) -> Result<Option<Vec<ReasoningE
     Ok(Some(efforts))
 }
 
-fn positive_limit(entry: &Value, field: &str) -> Result<Option<u64>> {
+fn positive_limit(entry: &Value, field: &str, allow_zero: bool) -> Result<Option<u64>> {
     match entry.get(field) {
         None | Some(Value::Null) => Ok(None),
-        Some(value) => value
-            .as_u64()
-            .filter(|value| *value > 0)
-            .map(Some)
-            .ok_or_else(|| failure(ErrorKind::Malformed)),
+        Some(value) => match value.as_u64() {
+            Some(0) if allow_zero => Ok(None),
+            Some(v) if v > 0 => Ok(Some(v)),
+            _ => Err(failure(ErrorKind::Malformed)),
+        },
     }
 }
 
@@ -618,6 +654,38 @@ mod tests {
                 .to_ascii_lowercase()
                 .contains("authorization: bearer synthetic-model-discovery-key")
         );
+    }
+
+    #[tokio::test]
+    async fn google_discovery_skips_non_generate_models_with_zero_limits_or_omitted_methods() {
+        let server = start_server(vec![(
+            200,
+            json!({
+                "models": [
+                    {"name": "models/imagen-3.0-generate-002", "displayName": "Imagen 3", "inputTokenLimit": 480, "outputTokenLimit": 0, "supportedGenerationMethods": ["predict"]},
+                    {"name": "models/veo-2.0-generate-001", "inputTokenLimit": 0, "outputTokenLimit": 0},
+                    {"name": "models/gemini-2.5-flash", "displayName": "", "inputTokenLimit": 1_048_576, "outputTokenLimit": 0, "supportedGenerationMethods": ["generateContent"]},
+                    {"name": "models/gemini-2.5-pro", "displayName": "Gemini 2.5 Pro", "inputTokenLimit": 1_048_576, "outputTokenLimit": 65_536, "supportedGenerationMethods": ["generateContent", "countTokens"]}
+                ]
+            }),
+        )])
+        .await;
+        let models = list_models(
+            ProviderId::Google,
+            &client(),
+            &server.endpoint,
+            &key(),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            ["gemini-2.5-flash", "gemini-2.5-pro"]
+        );
+        assert_eq!(models[0].name, "gemini-2.5-flash");
+        assert_eq!(models[1].name, "Gemini 2.5 Pro");
+        assert_eq!(models[1].max_output_tokens, 65_536);
     }
 
     #[tokio::test]
@@ -782,8 +850,8 @@ mod tests {
         let estimate = client
             .estimate(
                 AuthenticationMethod::ApiKey,
-                &crate::tests::snapshot(GenerationMode::Strict),
-                GenerationMode::Strict,
+                &crate::tests::snapshot(GenerationMode::Element),
+                GenerationMode::Element,
                 &desegnos_core::candidate_schema(),
                 &settings,
             )
@@ -1032,7 +1100,7 @@ mod tests {
 
     #[test]
     fn new_api_models_use_explicit_prices_and_keep_budget_and_token_checks() {
-        let snapshot = crate::tests::snapshot(GenerationMode::Strict);
+        let snapshot = crate::tests::snapshot(GenerationMode::Element);
         let schema = desegnos_core::candidate_schema();
         for provider in [
             ProviderId::Openai,
@@ -1071,7 +1139,7 @@ mod tests {
                 .estimate(
                     AuthenticationMethod::ApiKey,
                     &snapshot,
-                    GenerationMode::Strict,
+                    GenerationMode::Element,
                     &schema,
                     &saved,
                 )
@@ -1092,7 +1160,7 @@ mod tests {
                     .estimate(
                         AuthenticationMethod::ApiKey,
                         &snapshot,
-                        GenerationMode::Strict,
+                        GenerationMode::Element,
                         &schema,
                         &settings
                     )

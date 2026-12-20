@@ -1,6 +1,78 @@
 use super::*;
 use gpui_component::input::{Input, InputEvent};
 
+const GOOGLE_FONTS: &[&str] = &[
+    "Anton",
+    "Archivo Black",
+    "Arvo",
+    "Barlow",
+    "Bebas Neue",
+    "Bitter",
+    "Bricolage Grotesque",
+    "Cabin",
+    "Cormorant Garamond",
+    "Crimson Pro",
+    "DM Mono",
+    "DM Sans",
+    "DM Serif Display",
+    "EB Garamond",
+    "Fira Code",
+    "Fira Sans",
+    "Fraunces",
+    "Geist",
+    "IBM Plex Mono",
+    "IBM Plex Sans",
+    "IBM Plex Serif",
+    "Inconsolata",
+    "Instrument Sans",
+    "Instrument Serif",
+    "Inter",
+    "JetBrains Mono",
+    "Karla",
+    "Lato",
+    "Libre Baskerville",
+    "Lora",
+    "Manrope",
+    "Merriweather",
+    "Montserrat",
+    "Mulish",
+    "Nunito",
+    "Open Sans",
+    "Oswald",
+    "Outfit",
+    "Playfair Display",
+    "Plus Jakarta Sans",
+    "Poppins",
+    "Quicksand",
+    "Raleway",
+    "Roboto",
+    "Roboto Mono",
+    "Rubik",
+    "Sora",
+    "Source Code Pro",
+    "Source Sans 3",
+    "Source Serif 4",
+    "Space Grotesk",
+    "Space Mono",
+    "Syne",
+    "Ubuntu",
+    "Work Sans",
+];
+
+pub(super) fn is_google_font(family: &str) -> bool {
+    let primary = family
+        .split(',')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .trim_matches(['"', '\''])
+        .trim();
+    !primary.is_empty()
+        && GOOGLE_FONTS
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(primary))
+}
+
 pub(super) fn canvas_fonts(fonts: &Value) -> Vec<String> {
     let mut families = fonts
         .as_array()
@@ -132,9 +204,7 @@ impl AppView {
             .and_then(Value::as_bool)
             .unwrap_or(false);
         let t = crate::theme::tokens(cx);
-        let column = field_column()
-            .min_w(px(0.))
-            .child(field_label("Font", cx));
+        let column = field_column().min_w(px(0.));
         let row = div()
             .w_full()
             .min_w(px(0.))
@@ -258,6 +328,11 @@ impl AppView {
             }
             let mut fonts =
                 canvas_fonts(self.cache.get("list_canvas_fonts").unwrap_or(&Value::Null));
+            for &google in GOOGLE_FONTS {
+                if !fonts.iter().any(|existing| existing.eq_ignore_ascii_case(google)) {
+                    fonts.push(google.to_owned());
+                }
+            }
             fonts.sort_by(|a, b| {
                 let a_used = project_fonts.iter().any(|f| f.eq_ignore_ascii_case(a));
                 let b_used = project_fonts.iter().any(|f| f.eq_ignore_ascii_case(b));
@@ -356,19 +431,28 @@ impl AppView {
             let nav_state = state.clone();
             let nav_open_key = open_key.clone();
             let nav_index_key = index_key.clone();
+            let out_open_key = open_key.clone();
+            let out_index_key = index_key.clone();
             let popover = div()
                 .w_full()
                 .min_w(px(0.))
                 .flex()
                 .flex_col()
-                .gap(px(crate::theme::SPACE_1))
-                .p(px(crate::theme::SPACE_1))
+                .gap(px(crate::theme::SPACE_2))
+                .p(px(crate::theme::POPUP_PADDING))
                 .rounded(px(crate::theme::RADIUS_SM))
                 .border_1()
                 .border_color(t.border)
                 .bg(t.surface_raised)
                 .shadow(t.shadow_2())
+                .on_mouse_down_out(cx.listener(move |s, _, _, cx| {
+                    if s.dismiss_font_popover(&out_open_key, &out_index_key) {
+                        cx.notify();
+                    }
+                }))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                 .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
                 .on_key_down(cx.listener(move |s, e: &KeyDownEvent, window, cx| {
                     let key_name = e.keystroke.key.as_str();
@@ -417,11 +501,7 @@ impl AppView {
                             cx.notify();
                         }
                         "escape" => {
-                            s.cache.insert(nav_open_key.clone(), json!(false));
-                            s.cache.remove(&nav_index_key);
-                            if s.cache.remove("property-hover-preview").is_some() {
-                                s.refresh();
-                            }
+                            s.dismiss_font_popover(&nav_open_key, &nav_index_key);
                             window.focus(&s.focus);
                             cx.stop_propagation();
                             cx.notify();
@@ -445,27 +525,231 @@ impl AppView {
         column
     }
 
+    fn dismiss_font_popover(&mut self, open_key: &str, index_key: &str) -> bool {
+        let (closed, cleared_preview) =
+            close_font_popover_cache(&mut self.cache, open_key, index_key);
+        if cleared_preview {
+            self.refresh();
+        }
+        closed
+    }
+
     pub(super) fn font_notice(&self, family: &str, cx: &Context<Self>) -> Option<Div> {
-        if family.trim().is_empty() {
+        let family = family.trim();
+        if family.is_empty() {
             return None;
         }
         let fonts = self.cache.get("list_canvas_fonts")?;
-        if font_installed(fonts, family.trim()) {
+        if font_installed(fonts, family) {
             return None;
         }
+        let message = if is_google_font(family) {
+            "Google Font — loads on export"
+        } else {
+            "Not installed — using Archivo"
+        };
         Some(
             div()
                 .text_size(px(crate::theme::TEXT_XS))
                 .text_color(crate::theme::tokens(cx).muted)
-                .child("Not installed — using Archivo"),
+                .child(message),
         )
     }
+
+    /// Compact text-transform (`Aa / AA / aa`), list toggle, and text-shadow controls
+    /// for Text Properties (DES-126).
+    pub(super) fn text_format_extras(
+        &mut self,
+        hits: &[Hit],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let mut body = div().w_full().flex().flex_col().gap(px(crate::theme::PROPS_ROW));
+        let Some(first) = hits.first() else {
+            return body;
+        };
+        let page_id = first.page;
+        let size_id = first.size;
+        let current_css = self
+            .session
+            .project()
+            .page(page_id)
+            .ok()
+            .and_then(|page| page.size(size_id))
+            .and_then(|size| size.code.as_ref())
+            .map(|code| code.css.as_str())
+            .unwrap_or("");
+        let decls = desegnos_core::read_managed_css(
+            current_css,
+            &first.element.id.to_string(),
+            None,
+        );
+        let current_case = match decls
+            .get("text-transform")
+            .map(|v| v.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("uppercase") => "uppercase",
+            Some("lowercase") => "lowercase",
+            Some("capitalize") => "capitalize",
+            _ => "none",
+        };
+        let current_list = match decls
+            .get("list-style-type")
+            .map(|v| v.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("disc") => "disc",
+            Some("decimal") => "decimal",
+            _ => "none",
+        };
+        let current_shadow = match decls.get("text-shadow").map(|v| v.trim()) {
+            Some("0 1px 2px rgba(0, 0, 0, 0.25)") => "subtle",
+            Some("0 2px 8px rgba(0, 0, 0, 0.35)") => "soft",
+            Some("2px 2px 0 rgba(0, 0, 0, 0.45)") => "hard",
+            Some(v) if !v.is_empty() && !v.eq_ignore_ascii_case("none") => "soft",
+            _ => "none",
+        };
+        let targets: Vec<Uuid> = hits.iter().map(|hit| hit.element.id).collect();
+
+        let case_choice = self.field_choice(
+            "property-text-transform",
+            "Case",
+            Some(current_case),
+            &[
+                ("none", "—"),
+                ("uppercase", "AA"),
+                ("lowercase", "aa"),
+                ("capitalize", "Aa"),
+            ],
+            {
+                let targets = targets.clone();
+                move |s, value, cx| {
+                    let mut code = s.code_for_layout(page_id, size_id);
+                    let next = (value != "none").then(|| value.to_owned());
+                    for id in &targets {
+                        let mut patch = BTreeMap::new();
+                        patch.insert("text-transform".into(), next.clone());
+                        code.css = desegnos_core::patch_managed_css(
+                            &code.css,
+                            &id.to_string(),
+                            None,
+                            &patch,
+                        );
+                    }
+                    s.execute(Command::SetLayoutCode { page_id, size_id, code }, cx);
+                }
+            },
+            cx,
+        );
+
+        let list_choice = self.field_choice(
+            "property-text-list",
+            "List",
+            Some(current_list),
+            &[("none", "None"), ("disc", "Bulleted"), ("decimal", "Numbered")],
+            {
+                let targets = targets.clone();
+                move |s, value, cx| {
+                    let mut code = s.code_for_layout(page_id, size_id);
+                    for id in &targets {
+                        let mut patch = BTreeMap::new();
+                        match value {
+                            "disc" | "decimal" => {
+                                patch.insert("display".into(), Some("list-item".into()));
+                                patch.insert("list-style-type".into(), Some(value.to_owned()));
+                                patch.insert("list-style-position".into(), Some("inside".into()));
+                            }
+                            _ => {
+                                patch.insert("display".into(), None);
+                                patch.insert("list-style-type".into(), None);
+                                patch.insert("list-style-position".into(), None);
+                            }
+                        }
+                        code.css = desegnos_core::patch_managed_css(
+                            &code.css,
+                            &id.to_string(),
+                            None,
+                            &patch,
+                        );
+                    }
+                    s.execute(Command::SetLayoutCode { page_id, size_id, code }, cx);
+                }
+            },
+            cx,
+        );
+
+        let shadow_select = self.field_select(
+            property_fields::LabeledText {
+                key: "property-text-shadow",
+                label: "Text shadow",
+                value: Some(current_shadow),
+                placeholder: "None",
+            },
+            &[
+                ("none", "None"),
+                ("subtle", "Subtle"),
+                ("soft", "Soft"),
+                ("hard", "Hard"),
+            ],
+            {
+                let targets = targets.clone();
+                move |s, value, cx| {
+                    let mut code = s.code_for_layout(page_id, size_id);
+                    let next = match value {
+                        "subtle" => Some("0 1px 2px rgba(0, 0, 0, 0.25)".to_owned()),
+                        "soft" => Some("0 2px 8px rgba(0, 0, 0, 0.35)".to_owned()),
+                        "hard" => Some("2px 2px 0 rgba(0, 0, 0, 0.45)".to_owned()),
+                        _ => None,
+                    };
+                    for id in &targets {
+                        let mut patch = BTreeMap::new();
+                        patch.insert("text-shadow".into(), next.clone());
+                        code.css = desegnos_core::patch_managed_css(
+                            &code.css,
+                            &id.to_string(),
+                            None,
+                            &patch,
+                        );
+                    }
+                    s.execute(Command::SetLayoutCode { page_id, size_id, code }, cx);
+                }
+            },
+            window,
+            cx,
+        );
+
+        body = body
+            .child(case_choice)
+            .child(list_choice)
+            .child(shadow_select);
+        body
+    }
+}
+
+fn close_font_popover_cache(
+    cache: &mut BTreeMap<String, Value>,
+    open_key: &str,
+    index_key: &str,
+) -> (bool, bool) {
+    let was_open = cache
+        .get(open_key)
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if !was_open {
+        return (false, false);
+    }
+    cache.insert(open_key.to_owned(), json!(false));
+    cache.remove(index_key);
+    let cleared_preview = cache.remove("property-hover-preview").is_some();
+    (true, cleared_preview)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{canvas_fonts, font_installed};
-    use serde_json::json;
+    use super::{canvas_fonts, close_font_popover_cache, font_installed};
+    use serde_json::{Value, json};
+    use std::collections::BTreeMap;
 
     #[test]
     fn fonts_list_the_bundled_face_first() {
@@ -489,5 +773,34 @@ mod tests {
         assert!(font_installed(&fonts, "\"Liberation Sans\", sans-serif"));
         assert!(!font_installed(&fonts, "Missing Face"));
         assert!(!font_installed(&fonts, ""));
+    }
+
+    #[test]
+    fn dismissing_font_popover_closes_and_clears_transient_state() {
+        let mut cache: BTreeMap<String, Value> = BTreeMap::new();
+        cache.insert("text:font-open".into(), json!(true));
+        cache.insert("text:font-index".into(), json!(2));
+        cache.insert("property-hover-preview".into(), json!("kbd-font:Archivo"));
+
+        let (closed, cleared_preview) =
+            close_font_popover_cache(&mut cache, "text:font-open", "text:font-index");
+        assert!(closed);
+        assert!(cleared_preview);
+        assert_eq!(cache.get("text:font-open"), Some(&json!(false)));
+        assert!(!cache.contains_key("text:font-index"));
+        assert!(!cache.contains_key("property-hover-preview"));
+
+        let (closed_again, cleared_again) =
+            close_font_popover_cache(&mut cache, "text:font-open", "text:font-index");
+        assert!(!closed_again);
+        assert!(!cleared_again);
+    }
+
+    #[test]
+    fn recognizes_google_font_catalog_entries() {
+        assert!(super::is_google_font("Inter"));
+        assert!(super::is_google_font("\"Playfair Display\", serif"));
+        assert!(!super::is_google_font("Unknown Local Face"));
+        assert!(!super::is_google_font(""));
     }
 }

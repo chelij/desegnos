@@ -36,11 +36,11 @@ fn fixture() -> (Project, Uuid, [Uuid; 3], [Uuid; 3]) {
         root.children.push(child);
         let id = root.id;
         layout.elements.push(root);
-        layout.code = Some(PageCode {
+        layout.code = Some((PageCode {
             html: format!(r#"<section data-d="{id}">Layout {i}</section>"#),
             css: format!(r#"[data-d="{id}"] {{ color: red; }}"#),
             js: format!(r#"document.querySelector('[data-d="{id}"]');"#),
-        });
+        }).into());
         id
     });
     (project, page, sizes, ids)

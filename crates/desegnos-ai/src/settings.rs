@@ -136,6 +136,8 @@ pub struct ProviderSettings {
     pub spending_limit_usd: f64,
     pub image_generation: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pricing: Option<ModelPricing>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub endpoint: Option<String>,
@@ -194,6 +196,7 @@ impl Default for ProviderSettings {
             reasoning_effort: ReasoningEffort::Medium,
             spending_limit_usd: 2.0,
             image_generation: true,
+            image_model: None,
             pricing: None,
             endpoint: None,
             local_authentication: false,
@@ -232,7 +235,12 @@ impl ProviderSettings {
     }
 
     pub fn validate_for_auth(&self, authentication: AuthenticationMethod) -> Result<()> {
-        if !valid_model_id(&self.model) {
+        if !valid_model_id(&self.model)
+            || self
+                .image_model
+                .as_deref()
+                .is_some_and(|model| !valid_model_id(model))
+        {
             return Err(ProviderError::before(ErrorKind::InvalidSettings)
                 .with_authentication(authentication));
         }
@@ -282,6 +290,8 @@ pub struct ModelInfo {
     pub pricing_required: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_pricing: Option<ModelPricing>,
+    #[serde(default)]
+    pub image_output: bool,
 }
 
 impl Default for ModelInfo {
@@ -300,6 +310,7 @@ impl Default for ModelInfo {
             long_context_output_usd_per_million: 0.0,
             pricing_required: false,
             default_pricing: None,
+            image_output: false,
         }
     }
 }

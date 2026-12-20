@@ -537,13 +537,14 @@ fn project_with_phone() -> (Project, Uuid, Uuid, Uuid) {
 
 fn add_page(project: &mut Project, path: &str, sizes: Vec<PageSize>) -> Uuid {
     let id = Uuid::new_v4();
+    let next_num = project.pages.len() + 1;
     project.pages.push(Page {
         id,
-        name: format!("Page {}", project.pages.len() + 1),
+        name: format!("Page {next_num}"),
         path: path.into(),
         included: true,
         output: OutputType::Webpage,
-        sizes,
+        sizes: sizes.into(),
         background: "#ffffff".into(),
         appearance: None,
     });
@@ -871,7 +872,10 @@ fn reference_round_trip_preserves_shapes_text_children_pictures_and_history() {
     ] {
         let mut project = project();
         let (picture, uri) = Project::prepare_picture(&uri, 2).unwrap();
-        project.pictures.insert(picture, uri.into());
+        project.pictures.insert(
+            picture,
+            desegnos_core::PictureData::from_data_uri(&uri).unwrap(),
+        );
         let page = page_id(&project);
         let mut original = element(
             Uuid::new_v4(),

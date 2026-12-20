@@ -146,18 +146,20 @@ pub(super) fn boundary_rects(project: &Project) -> Vec<(Uuid, Rect)> {
         .collect()
 }
 
-pub(super) struct BoundarySnap {
+pub(super) struct BoundarySnap<'a> {
     pub(super) exclude: Option<Uuid>,
     pub(super) fallback: Rect,
     pub(super) corner: Option<(bool, bool)>,
     pub(super) from_centre: bool,
+    pub(super) x_guides: &'a [f64],
+    pub(super) y_guides: &'a [f64],
 }
 
 pub(super) fn snap_boundary_rect(
     rect: Rect,
     boundaries: &[(Uuid, Rect)],
     threshold: f64,
-    options: BoundarySnap,
+    options: BoundarySnap<'_>,
 ) -> Rect {
     let mut result = options.fallback;
     for axis in 0..2 {
@@ -178,7 +180,7 @@ pub(super) fn snap_boundary_rect(
         } else {
             vec![if direction > 0. { 1. } else { 0. }]
         };
-        let mut best: Option<f64> = None;
+        let mut best: Option<(f64, f64)> = None;
         for (id, boundary) in boundaries {
             if options.exclude == Some(*id) {
                 continue;
@@ -197,14 +199,33 @@ pub(super) fn snap_boundary_rect(
                         continue;
                     }
                     if offset.abs() <= threshold
-                        && best.is_none_or(|best| offset.abs() < best.abs())
+                        && best.is_none_or(|(best_off, _)| offset.abs() < best_off.abs())
                     {
-                        best = Some(offset);
+                        best = Some((offset, value - length * moving_edge));
                     }
                 }
             }
         }
-        let Some(offset) = best else {
+        let guides = if axis == 0 {
+            options.x_guides
+        } else {
+            options.y_guides
+        };
+        for &value in guides {
+            for moving_edge in &moving {
+                let offset = value - start - length * moving_edge;
+                let growth = offset * direction * if options.from_centre { 2. } else { 1. };
+                if length + growth < 1. {
+                    continue;
+                }
+                if offset.abs() <= threshold
+                    && best.is_none_or(|(best_off, _)| offset.abs() < best_off.abs())
+                {
+                    best = Some((offset, value - length * moving_edge));
+                }
+            }
+        }
+        let Some((offset, exact_start)) = best else {
             continue;
         };
         if axis == 0 {
@@ -216,9 +237,9 @@ pub(super) fn snap_boundary_rect(
         }
         if direction == 0. {
             if axis == 0 {
-                result.x += offset;
+                result.x = exact_start;
             } else {
-                result.y += offset;
+                result.y = exact_start;
             }
             continue;
         }
@@ -427,4 +448,34 @@ pub(super) fn place(
         }
     }
     (placements, reference)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BoundarySnap, snap_boundary_rect};
+    use desegnos_core::Rect;
+
+    #[test]
+    fn boundary_bottom_snaps_precisely_to_ruler_guide_before_grid_fallback() {
+        let raw = Rect {
+            x: 0.,
+            y: -5.78,
+            width: 1440.,
+            height: 900.,
+        };
+        let snapped = snap_boundary_rect(
+            raw,
+            &[],
+            6.,
+            BoundarySnap {
+                exclude: None,
+                fallback: Rect { y: -8., ..raw },
+                corner: None,
+                from_centre: false,
+                x_guides: &[],
+                y_guides: &[900.],
+            },
+        );
+        assert_eq!(snapped.y, 0.);
+    }
 }

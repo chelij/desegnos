@@ -1,74 +1,290 @@
 use super::*;
 use desegnos_core::InputType;
 
+const INSERT_POPOVER_LEFT: f32 = 78.;
+
+fn insert_popover_origin(
+    scroll_offset_y: f32,
+    popover_height: f32,
+    viewport_height: f32,
+) -> (f32, f32) {
+    let base_top = TOP as f32 + 20. + crate::theme::SPACE_4 + crate::theme::SPACE_2 + 34. * 8.;
+    (
+        LEFT as f32 + INSERT_POPOVER_LEFT,
+        super::tool_flyout_top(base_top, scroll_offset_y, popover_height, viewport_height),
+    )
+}
+
+fn armed_tool(kind: &str) -> &'static str {
+    match kind {
+        "text" => "text",
+        "line" => "line",
+        _ => "insert",
+    }
+}
+
 impl AppView {
-    pub(super) fn insert_panel(
+    pub(super) fn render_insert_popover(
         &mut self,
-        mut content: Stateful<Div>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        content = content.child(self.button(
-            "project-pictures",
-            "Project pictures",
-            |s, _, cx| s.show_panel("assets", cx),
-            cx,
-        ));
-        for (kind, label) in [
-            ("box", "Rectangle"),
-            ("text", "Text"),
-            ("ellipse", "Ellipse"),
-            ("line", "Line"),
-            ("image", "Image…"),
-            ("button", "Button"),
-            ("link", "Link"),
-            ("input", "Input"),
-            ("textarea", "Textarea"),
-            ("select", "Select"),
-            ("checkbox", "Checkbox"),
-            ("radio", "Radio"),
-            ("video", "Video"),
-            ("audio", "Audio"),
-            ("embed", "Embed"),
-            ("code", "Code"),
-        ] {
-            content = content.child(self.button(
-                &format!("insert-{kind}"),
-                &format!(
-                    "{label}{}",
-                    if self.cache.get("insert-kind") == Some(&json!(kind)) {
-                        " ✓"
-                    } else {
-                        ""
-                    }
-                ),
-                move |s, _, cx| {
-                    if kind == "image" {
-                        s.pick_image(cx);
-                    } else {
-                        s.cache.insert("insert-kind".into(), json!(kind));
-                        cx.notify();
-                    }
-                },
-                cx,
-            ));
-        }
-        let kind = self
+    ) -> AnyElement {
+        let t = crate::theme::tokens(cx);
+        let tab = self
+            .cache
+            .get("insert-tab")
+            .and_then(Value::as_str)
+            .unwrap_or("elements")
+            .to_owned();
+        let selected = self
             .cache
             .get("insert-kind")
             .and_then(Value::as_str)
-            .unwrap_or("box");
-        if matches!(kind, "link" | "video" | "audio" | "embed") {
-            content = content.child(self.fields.surface_input(
-                "insert-url",
-                "Address",
-                "",
-                FieldMode::Single,
-                window,
-                cx,
-            ));
+            .unwrap_or_default()
+            .to_owned();
+        let mut tab_bar = crate::ui::segmented_track(cx).w_full();
+        for (key, label) in [("elements", "Elements"), ("blocks", "Blocks")] {
+            tab_bar = tab_bar.child(
+                crate::ui::segmented_button(
+                    format!("insert-tab-{key}"),
+                    label,
+                    tab == key,
+                    crate::theme::CONTROL_SM,
+                    cx,
+                )
+                .on_click(cx.listener(move |s, _, _, cx| {
+                    s.cache.insert("insert-tab".into(), json!(key));
+                    s.cache.remove("insert-sub");
+                    if key == "blocks" {
+                        s.cache.remove("insert-kind");
+                    }
+                    cx.notify();
+                })),
+            );
         }
-        if kind == "code" {
+        let mut content = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(crate::theme::SPACE_3))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(crate::ui::section_label("Insert", cx))
+                    .child(
+                        crate::ui::dock_link_action("project-pictures", "Project pictures", cx)
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                s.cache.remove("insert-kind");
+                                s.show_panel("assets", cx);
+                            })),
+                    ),
+            )
+            .child(tab_bar);
+        if tab == "blocks" {
+            let mut list = div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(crate::theme::SPACE_1));
+            for block in super::starter_blocks::STARTER_BLOCKS {
+                let block_id = block.id;
+                let row = div()
+                    .id(SharedString::from(format!("insert-block-{block_id}")))
+                    .w_full()
+                    .px(px(crate::theme::SPACE_3))
+                    .py(px(crate::theme::SPACE_2))
+                    .rounded(px(crate::theme::RADIUS_SM))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(crate::theme::SPACE_2))
+                    .bg(t.surface_raised)
+                    .border_1()
+                    .border_color(t.border_soft)
+                    .cursor_pointer()
+                    .hover(move |d| d.bg(t.surface_muted))
+                    .child(
+                        div()
+                            .text_size(px(crate::theme::TEXT_SM))
+                            .text_color(t.text)
+                            .child(block.label),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(crate::theme::TEXT_XS))
+                            .text_color(t.muted)
+                            .child(block.summary),
+                    )
+                    .on_click(cx.listener(move |s, _, window, cx| {
+                        s.insert_starter_block(block_id, window, cx);
+                    }));
+                list = list.child(row);
+            }
+            content = content.child(list);
+        } else if self
+            .cache
+            .get("insert-sub")
+            .and_then(Value::as_str)
+            == Some("shape")
+        {
+            let back = div()
+                .id("insert-shape-back")
+                .w_full()
+                .h(px(26.))
+                .px(px(crate::theme::SPACE_2))
+                .rounded(px(crate::theme::RADIUS_SM))
+                .flex()
+                .items_center()
+                .gap(px(crate::theme::SPACE_2))
+                .text_size(px(crate::theme::TEXT_XS))
+                .font_weight(crate::theme::WEIGHT_MEDIUM)
+                .text_color(t.muted)
+                .cursor_pointer()
+                .hover(move |d| d.bg(t.surface_muted))
+                .child(icon("chevron-left", 10., t.muted))
+                .child("Shape")
+                .on_click(cx.listener(|s, _, _, cx| {
+                    s.cache.remove("insert-sub");
+                    cx.notify();
+                }));
+            let mut shape_grid = div()
+                .w_full()
+                .grid()
+                .grid_cols(2)
+                .gap(px(crate::theme::SPACE_2));
+            for (kind, label) in [
+                ("box", "Rectangle"),
+                ("ellipse", "Ellipse"),
+                ("line", "Line"),
+                ("pen", "Pen"),
+                ("clip-shape", "Clip Shape"),
+            ] {
+                let item = div()
+                    .id(SharedString::from(format!("insert-shape-{kind}")))
+                    .h(px(28.))
+                    .px(px(crate::theme::SPACE_3))
+                    .rounded(px(crate::theme::RADIUS_SM))
+                    .flex()
+                    .items_center()
+                    .text_size(px(crate::theme::TEXT_SM))
+                    .text_color(t.text)
+                    .bg(t.surface_raised)
+                    .border_1()
+                    .border_color(t.border_soft)
+                    .cursor_pointer()
+                    .hover(move |d| d.bg(t.surface_muted))
+                    .child(label)
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        s.cache.remove("insert-sub");
+                        match kind {
+                            "pen" => s.begin_pen_tool(cx),
+                            "clip-shape" => s.begin_clip_shape_tool(cx),
+                            _ => s.arm_insert(kind, cx),
+                        }
+                    }));
+                shape_grid = shape_grid.child(item);
+            }
+            content = content.child(back).child(shape_grid);
+        } else {
+        let mut grid = div()
+            .w_full()
+            .grid()
+            .grid_cols(2)
+            .gap(px(crate::theme::SPACE_2));
+        for (kind, label, needs_input) in [
+            ("shape", "Shape", false),
+            ("text", "Text", false),
+            ("image", "Image…", false),
+            ("logos", "Logos…", false),
+            ("button", "Button", false),
+            ("input", "Input", false),
+            ("textarea", "Textarea", false),
+            ("select", "Select", false),
+            ("checkbox", "Checkbox", false),
+            ("radio", "Radio", false),
+            ("link", "Link", true),
+            ("video", "Video", true),
+            ("audio", "Audio", true),
+            ("embed", "Embed", true),
+            ("code", "Code", true),
+        ] {
+            let active = needs_input && selected == kind;
+            let mut item = div()
+                .id(SharedString::from(format!("insert-{kind}")))
+                .h(px(28.))
+                .px(px(crate::theme::SPACE_3))
+                .rounded(px(crate::theme::RADIUS_SM))
+                .flex()
+                .items_center()
+                .justify_between()
+                .text_size(px(crate::theme::TEXT_SM))
+                .text_color(if active { t.accent_ink } else { t.text })
+                .bg(if active {
+                    t.selected
+                } else {
+                    t.surface_raised
+                })
+                .border_1()
+                .border_color(if active { t.accent } else { t.border_soft })
+                .cursor_pointer()
+                .hover(move |d| d.bg(t.surface_muted))
+                .child(label);
+            if kind == "shape" {
+                item = item.child(icon("chevron-right", 10., t.muted));
+            }
+            item = item.on_click(cx.listener(move |s, _, _, cx| {
+                if kind == "shape" {
+                    s.cache.insert("insert-sub".into(), json!("shape"));
+                    cx.notify();
+                } else if kind == "image" {
+                    s.panel = None;
+                    s.cache.remove("insert-kind");
+                    s.pick_image(cx);
+                } else if kind == "logos" {
+                    s.cache.remove("insert-kind");
+                    s.cache.insert("asset-category".into(), json!("logos"));
+                    s.cache.remove("asset-page");
+                    s.panel = Some("assets");
+                    cx.notify();
+                } else if needs_input {
+                    s.cache.insert("insert-kind".into(), json!(kind));
+                    cx.notify();
+                } else {
+                    s.arm_insert(kind, cx);
+                }
+            }));
+            grid = grid.child(item);
+        }
+        content = content.child(grid);
+        if matches!(selected.as_str(), "link" | "video" | "audio" | "embed") {
+            content = content
+                .child(self.fields.surface_input(
+                    "insert-url",
+                    "Address",
+                    "",
+                    FieldMode::Single,
+                    window,
+                    cx,
+                ))
+                .child(
+                    div().w_full().flex().justify_end().child(
+                        crate::ui::primary_button("place-element", "Place", cx).on_click(
+                            cx.listener(|s, _, _, cx| {
+                                if let Some(kind) = s
+                                    .cache
+                                    .get("insert-kind")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_owned)
+                                {
+                                    s.arm_insert(&kind, cx);
+                                }
+                            }),
+                        ),
+                    ),
+                );
+        } else if selected == "code" {
             content = content
                 .child(self.fields.surface_input(
                     "insert-language",
@@ -85,22 +301,89 @@ impl AppView {
                     FieldMode::Multiline,
                     window,
                     cx,
-                ));
+                ))
+                .child(
+                    div().w_full().flex().justify_end().child(
+                        crate::ui::primary_button("place-element", "Place", cx).on_click(
+                            cx.listener(|s, _, _, cx| {
+                                if let Some(kind) = s
+                                    .cache
+                                    .get("insert-kind")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_owned)
+                                {
+                                    s.arm_insert(&kind, cx);
+                                }
+                            }),
+                        ),
+                    ),
+                );
         }
-        content.child(self.button(
-            "place-element",
-            "Insert",
-            |s, _, cx| s.place_element(cx),
-            cx,
-        ))
+        }
+        let popover_height = if tab == "blocks" { 260. } else { 360. };
+        let viewport_height = f32::from(window.viewport_size().height);
+        let scroll_offset_y = f32::from(self.tool_strip_scroll.offset().y);
+        let (left, top) = insert_popover_origin(scroll_offset_y, popover_height, viewport_height);
+        let max_height =
+            (viewport_height - TOP as f32 - crate::theme::STATUS_BAR_HEIGHT - 16.).max(120.);
+        let frame = div()
+            .id("insert-popover")
+            .absolute()
+            .left(px(left))
+            .top(px(top))
+            .w(px(268.))
+            .max_h(px(max_height))
+            .overflow_y_scroll()
+            .p(px(crate::theme::POPUP_PADDING))
+            .child(content);
+        super::canvas_edit::popup_surface(frame, crate::theme::RADIUS_LG, cx)
+            .on_mouse_down_out(cx.listener(|s, _, _, cx| {
+                if s.panel == Some("insert") {
+                    s.panel = None;
+                    s.cache.remove("insert-kind");
+                    s.cache.remove("insert-sub");
+                    cx.notify();
+                }
+            }))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+            .into_any_element()
     }
-    fn place_element(&mut self, cx: &mut Context<Self>) {
-        let kind = match self
+    fn arm_insert(&mut self, kind: &str, cx: &mut Context<Self>) {
+        let tool = armed_tool(kind);
+        if tool == "insert" {
+            self.cache.insert("insert-kind".into(), json!(kind));
+        } else {
+            self.cache.remove("insert-kind");
+        }
+        self.panel = None;
+        self.set_tool(tool);
+        cx.notify();
+    }
+
+    pub(super) fn place_armed_element(
+        &mut self,
+        mut rect: Rect,
+        click: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let kind_key = self
             .cache
-            .get("insert-kind")
-            .and_then(Value::as_str)
-            .unwrap_or("box")
+            .remove("insert-kind")
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .unwrap_or_else(|| "box".to_owned());
+        self.tool = "select";
+        if kind_key == "text"
+            && let Some((page, size)) = self.boundary_at(rect.x, rect.y)
         {
+            self.begin_text_draft(page, size, rect, click, cx);
+            self.panel = None;
+            return;
+        }
+        let kind = match kind_key.as_str() {
             "text" => ElementKind::Text,
             "ellipse" => ElementKind::Ellipse,
             "line" => ElementKind::Line,
@@ -124,22 +407,27 @@ impl AppView {
             },
             _ => ElementKind::Box,
         };
-        let target = self.placement_target();
-        let Some((page, size)) = target else {
+        let target_at = self.boundary_at(rect.x, rect.y);
+        let Some((page, size_id, origin_x, origin_y)) = target_at
+            .map(|(page, size)| (page, size.id, size.x, size.y))
+            .or_else(|| {
+                let (page, size_id) = self.placement_target()?;
+                let size = self.session.project().page(page).ok()?.size(size_id)?;
+                Some((page, size_id, size.x, size.y))
+            })
+        else {
             self.error = Some("Draw a boundary first.".into());
             cx.notify();
             return;
         };
-        let (width, height) = desegnos_core::default_element_size(&kind);
-        let mut element = empty_element(
-            kind,
-            Rect {
-                x: 40.,
-                y: 40.,
-                width: width as f64,
-                height: height as f64,
-            },
-        );
+        if click {
+            let (width, height) = desegnos_core::default_element_size(&kind);
+            rect.width = width as f64;
+            rect.height = (height as f64).max(1.);
+        }
+        rect.x -= origin_x;
+        rect.y -= origin_y;
+        let mut element = empty_element(kind, rect);
         if element.kind == ElementKind::Text {
             let output = self
                 .session
@@ -148,6 +436,8 @@ impl AppView {
                 .map(|p| p.output)
                 .unwrap_or_default();
             element.style.text_style.size = new_text_size(output);
+        } else if element.kind == ElementKind::Line {
+            element.style.stroke.width = 2.;
         }
         if matches!(
             element.kind,
@@ -155,37 +445,64 @@ impl AppView {
         ) {
             element.url = Some(self.fields.value("insert-url", cx));
         }
-        let container = self.hit().filter(|h| h.element.kind.holds_children());
-        let surface = container
-            .and_then(|h| h.element.style.fill.clone())
-            .or_else(|| {
-                self.session
-                    .project()
-                    .page(page)
-                    .ok()
-                    .map(|p| p.background.clone())
-            });
+        let surface = self
+            .session
+            .project()
+            .page(page)
+            .ok()
+            .map(|p| p.background.clone());
         let element = Self::for_background(element, self.session.project().page(page).ok());
         let element = self.with_picked_colours(element, surface.as_deref());
         let id = element.id;
-        let parent = container.map(|h| h.element.id);
-        let index = self
-            .hit()
-            .filter(|_| parent.is_some())
-            .map(|h| h.element.children.len())
-            .unwrap_or_else(|| self.insertion_index(page, size));
+        let index = self.insertion_index(page, size_id);
         self.execute(
             Command::InsertElements {
                 page_id: page,
-                parent_id: parent,
+                parent_id: None,
                 index,
                 elements: vec![element],
                 picture_data_uri: None,
-                size_id: Some(size),
+                size_id: Some(size_id),
             },
             cx,
         );
-        self.set_selected_element((page, id, size));
+        self.fields.reset("insert-url");
+        self.fields.reset("insert-language");
+        self.fields.reset("insert-source");
+        self.set_selected_element((page, id, size_id));
+        self.boundary = Some((page, size_id));
         self.panel = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{TOP, armed_tool, insert_popover_origin};
+
+    #[test]
+    fn insert_text_and_line_route_to_native_tools() {
+        assert_eq!(armed_tool("text"), "text");
+        assert_eq!(armed_tool("line"), "line");
+        assert_eq!(armed_tool("box"), "insert");
+        assert_eq!(armed_tool("link"), "insert");
+        assert_eq!(armed_tool("code"), "insert");
+    }
+
+    #[test]
+    fn insert_popover_clears_tool_strip_and_top_ruler() {
+        let (left, top) = insert_popover_origin(0., 320., 900.);
+        let tool_strip_right = 20. + crate::theme::SPACE_4 + 44.;
+        let ruler_bottom = TOP as f32 + 20.;
+        assert_eq!(left, 78.);
+        assert!(left > tool_strip_right);
+        assert!(top >= ruler_bottom);
+
+        let (_, scrolled_top) = insert_popover_origin(-80., 320., 900.);
+        assert_eq!(scrolled_top, top - 80.);
+
+        let (_, clamped_short) = insert_popover_origin(0., 320., 420.);
+        let min_top = TOP as f32 + 8.;
+        let max_top = (420. - 320. - crate::theme::STATUS_BAR_HEIGHT - 8.).max(min_top);
+        assert_eq!(clamped_short, max_top);
     }
 }

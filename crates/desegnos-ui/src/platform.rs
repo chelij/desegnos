@@ -17,11 +17,28 @@ pub fn supports_interface_size() -> bool {
     }
 }
 
+/// The live button state from X11, independent of an individual motion event.
+/// Other backends use their own event state.
+pub fn x11_primary_button_down() -> Option<bool> {
+    #[cfg(target_os = "linux")]
+    {
+        use gtk::gdk::prelude::SeatExt as _;
+        if supports_interface_size() {
+            let display = gtk::gdk::Display::default()?;
+            let pointer = display.default_seat()?.pointer()?;
+            let root = display.default_screen().root_window()?;
+            let (_, _, _, state) = root.device_position(&pointer);
+            return Some(state.contains(gtk::gdk::ModifierType::BUTTON1_MASK));
+        }
+    }
+    None
+}
+
 pub fn pump_browser() -> bool {
     #[cfg(target_os = "linux")]
     {
         use std::time::{Duration, Instant};
-        let deadline = Instant::now() + Duration::from_millis(2);
+        let deadline = Instant::now() + Duration::from_millis(8);
         // Leave a turn for GPUI even if GTK keeps receiving events.
         for _ in 0..128 {
             if !gtk::events_pending() {

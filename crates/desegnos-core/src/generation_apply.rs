@@ -1002,9 +1002,8 @@ pub fn apply_generation_output(
         let Some(uri) = generated_pictures.get(&image.key.to_lowercase()) else {
             continue;
         };
-        let picture = crate::project_assets::store_picture_uri(uri)?;
-        next.pictures
-            .insert(picture, std::sync::Arc::from(uri.as_str()));
+        let (picture, data) = crate::project_assets::store_picture_data(uri)?;
+        next.pictures.insert(picture, data);
         generated.insert(image.key.to_lowercase(), picture);
     }
     apply_page_operations(&mut next, project, candidate)?;

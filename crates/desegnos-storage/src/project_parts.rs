@@ -1,12 +1,17 @@
 use crate::ensure;
-use base64::{Engine, engine::general_purpose::STANDARD};
-use desegnos_core::{Error, LEGACY_LAYOUT_SCHEMA_VERSION, Page, PageCode, Project, Result};
-use serde_json::{Map, Value};
-use std::{borrow::Cow, collections::BTreeMap, sync::Arc};
+use desegnos_core::{
+    Appearance, BoundaryKind, CanvasTemplate, Decision, DesignException, Error, ExportRecord,
+    GenerationMode, GridSettings, LEGACY_LAYOUT_SCHEMA_VERSION, LinkedDefinition, NamedView,
+    OutputType, Page, PageCode, PageSize, PendingRequest, PictureData, Project, ProjectStyles,
+    Result, RootElements,
+};
+use serde_json::Value;
+use std::collections::BTreeMap;
 use uuid::Uuid;
 
 pub const SETTINGS: &str = "settings";
 pub const REFERENCE: &str = "reference";
+const RULER_GUIDES: &str = "ruler-guides";
 pub const POINTERS: &str = "pointers";
 pub const BRIEF: &str = "brief";
 pub const IDENTITY: &str = "identity";
@@ -20,14 +25,14 @@ const CODE: &str = "code";
 pub enum PartData {
     Json(Vec<u8>),
     Code(Vec<u8>),
-    Picture { uri: Arc<str> },
+    Picture(PictureData),
 }
 
 impl PartData {
     pub fn json(&self) -> Option<&[u8]> {
         match self {
             Self::Json(bytes) => Some(bytes),
-            Self::Code(_) | Self::Picture { .. } => None,
+            Self::Code(_) | Self::Picture(_) => None,
         }
     }
 }
@@ -81,39 +86,124 @@ pub fn canonical_json_owned(mut value: Value) -> Vec<u8> {
     serde_json::to_vec(&value).expect("serializing a JSON value is infallible")
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PageSizeWithoutCode<'a> {
+    id: Uuid,
+    label: &'a str,
+    width: u32,
+    height: u32,
+    kind: &'a BoundaryKind,
+    x: f64,
+    y: f64,
+    #[serde(skip_serializing_if = "RootElements::is_empty")]
+    elements: &'a RootElements,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PageWithoutCode<'a> {
+    id: Uuid,
+    name: &'a str,
+    path: &'a str,
+    included: bool,
+    output: &'a OutputType,
+    sizes: Vec<PageSizeWithoutCode<'a>>,
+    background: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    appearance: Option<&'a Appearance>,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ProjectSettings<'a> {
+    styles: &'a ProjectStyles,
+    schema_version: u32,
+    template: &'a CanvasTemplate,
+    id: Uuid,
+    name: &'a str,
+    revision: u64,
+    appearance: &'a Appearance,
+    show_grid: bool,
+    grid_settings: &'a GridSettings,
+    generation_mode: &'a GenerationMode,
+    home_page_id: Uuid,
+    linked: &'a BTreeMap<Uuid, LinkedDefinition>,
+    requests: &'a [PendingRequest],
+    views: &'a [NamedView],
+    decisions: &'a [Decision],
+    exceptions: &'a [DesignException],
+    applied_job_ids: &'a [Uuid],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_export: Option<&'a ExportRecord>,
+}
+
+fn canonical_part<T: serde::Serialize>(value: &T) -> Result<PartData> {
+    Ok(PartData::Json(canonical_json_owned(
+        serde_json::to_value(value).map_err(json)?,
+    )))
+}
+
+pub(crate) fn page_without_code(page: &Page) -> PageWithoutCode<'_> {
+    let Page {
+        id,
+        name,
+        path,
+        included,
+        output,
+        sizes,
+        background,
+        appearance,
+    } = page;
+    PageWithoutCode {
+        id: *id,
+        name,
+        path,
+        included: *included,
+        output,
+        sizes: sizes
+            .iter()
+            .map(|size| {
+                let PageSize {
+                    id,
+                    label,
+                    width,
+                    height,
+                    kind,
+                    x,
+                    y,
+                    elements,
+                    code: _,
+                } = size;
+                PageSizeWithoutCode {
+                    id: *id,
+                    label,
+                    width: *width,
+                    height: *height,
+                    kind,
+                    x: *x,
+                    y: *y,
+                    elements,
+                }
+            })
+            .collect(),
+        background,
+        appearance: appearance.as_ref(),
+    }
+}
+
 pub fn split_project(project: &Project) -> Result<BTreeMap<String, PartData>> {
     project.validate()?;
-    let value = serde_json::to_value(project).map_err(json)?;
-    let mut root = match value {
-        Value::Object(map) => map,
-        _ => return Err(Error("The project did not serialize as an object.".into())),
-    };
     let mut parts = BTreeMap::new();
-
-    let pages = root.remove("pages").unwrap_or_else(|| Value::Array(vec![]));
-    let pages = match pages {
-        Value::Array(pages) => pages,
-        _ => return Err(Error("The project boundaries are not a list.".into())),
-    };
-    for (index, mut page) in pages.into_iter().enumerate() {
-        let id = page
-            .get("id")
-            .and_then(Value::as_str)
-            .and_then(|id| Uuid::parse_str(id).ok())
-            .ok_or_else(|| Error("A boundary in the project has no valid id.".into()))?;
-        if let Some(sizes) = page.get_mut("sizes").and_then(Value::as_array_mut) {
-            for size in sizes.iter_mut().filter_map(Value::as_object_mut) {
-                size.remove("code");
-            }
-        }
+    for (index, page) in project.pages.iter().enumerate() {
         parts.insert(
-            boundary_part(index, id),
-            PartData::Json(canonical_json_owned(page)),
+            boundary_part(index, page.id),
+            canonical_part(&page_without_code(page))?,
         );
     }
 
     add_code_parts(project, &mut parts);
-    split_header(project, root, &mut parts)?;
+    split_header(project, &mut parts)?;
     Ok(parts)
 }
 
@@ -139,54 +229,82 @@ pub(crate) fn add_code_parts(project: &Project, parts: &mut BTreeMap<String, Par
     }
 }
 
-pub(crate) fn boundary_without_code(page: &Page) -> Cow<'_, Page> {
-    if page.sizes.iter().all(|size| size.code.is_none()) {
-        return Cow::Borrowed(page);
-    }
-    let mut boundary = page.clone();
-    for size in &mut boundary.sizes {
-        size.code = None;
-    }
-    Cow::Owned(boundary)
-}
-
 pub(crate) fn split_project_header(project: &Project) -> Result<BTreeMap<String, PartData>> {
-    let mut header = project.clone();
-    header.pages.clear();
-    header.pictures.clear();
-    let Value::Object(mut root) = serde_json::to_value(&header).map_err(json)? else {
-        return Err(Error("The project did not serialize as an object.".into()));
-    };
-    root.remove("pages");
     let mut parts = BTreeMap::new();
-    split_header(project, root, &mut parts)?;
+    split_header(project, &mut parts)?;
     Ok(parts)
 }
 
 fn split_header(
     project: &Project,
-    mut root: Map<String, Value>,
     parts: &mut BTreeMap<String, PartData>,
 ) -> Result<()> {
-    for (key, name, empty) in [
-        ("reference", REFERENCE, Value::Array(vec![])),
-        ("pointers", POINTERS, Value::Array(vec![])),
-        ("brief", BRIEF, Value::Null),
-        ("importedIdentity", IDENTITY, Value::Null),
-        ("latestGeneration", DOSSIER, Value::Null),
-    ] {
-        let part = root.remove(key).unwrap_or(empty);
-        parts.insert(name.to_owned(), PartData::Json(canonical_json_owned(part)));
+    let Project {
+        styles,
+        schema_version,
+        template,
+        id,
+        name,
+        revision,
+        appearance,
+        show_grid,
+        grid_settings,
+        ruler_guides,
+        generation_mode,
+        home_page_id,
+        pages: _,
+        brief,
+        imported_identity,
+        pictures,
+        reference,
+        pointers,
+        linked,
+        requests,
+        views,
+        decisions,
+        exceptions,
+        applied_job_ids,
+        latest_generation,
+        last_export,
+    } = project;
+
+    parts.insert(REFERENCE.to_owned(), canonical_part(reference)?);
+    parts.insert(POINTERS.to_owned(), canonical_part(pointers)?);
+    parts.insert(BRIEF.to_owned(), canonical_part(brief)?);
+    parts.insert(IDENTITY.to_owned(), canonical_part(imported_identity)?);
+    parts.insert(DOSSIER.to_owned(), canonical_part(latest_generation)?);
+
+    // Optional editor metadata: old readers can still open the artwork, and
+    // projects with no guides keep their existing canonical settings bytes.
+    if !ruler_guides.is_empty() {
+        parts.insert(RULER_GUIDES.to_owned(), canonical_part(ruler_guides)?);
     }
 
-    root.remove("pictures");
-    parts.insert(
-        SETTINGS.to_owned(),
-        PartData::Json(canonical_json_owned(Value::Object(root))),
-    );
-    for (id, uri) in &project.pictures {
-        ensure_picture_uri(uri)?;
-        parts.insert(picture_part(*id), PartData::Picture { uri: uri.clone() });
+    let settings = ProjectSettings {
+        styles,
+        schema_version: *schema_version,
+        template,
+        id: *id,
+        name,
+        revision: *revision,
+        appearance,
+        show_grid: *show_grid,
+        grid_settings,
+        generation_mode,
+        home_page_id: *home_page_id,
+        linked,
+        requests,
+        views,
+        decisions,
+        exceptions,
+        applied_job_ids,
+        last_export: last_export.as_ref(),
+    };
+    parts.insert(SETTINGS.to_owned(), canonical_part(&settings)?);
+
+    for (id, picture) in pictures {
+        picture.validate()?;
+        parts.insert(picture_part(*id), PartData::Picture(picture.clone()));
     }
     Ok(())
 }
@@ -216,8 +334,7 @@ pub(crate) fn join_project_with_schema(
 
     let mut pages = Vec::new();
     let mut pictures = BTreeMap::new();
-    let mut code_parts: BTreeMap<Uuid, (Option<String>, Option<String>, Option<String>)> =
-        BTreeMap::new();
+    let mut code_parts = BTreeMap::<Uuid, PageCode>::new();
     for (name, part) in parts {
         if let Some(index) = boundary_index(name) {
             pages.push((index, name.as_str(), part));
@@ -229,17 +346,16 @@ pub(crate) fn join_project_with_schema(
                 .map_err(|err| Error(format!("The code part {name} is not valid UTF-8: {err}")))?;
             let entry = code_parts.entry(id).or_default();
             match file {
-                "index.html" => entry.0 = Some(text),
-                "styles.css" => entry.1 = Some(text),
-                "script.js" => entry.2 = Some(text),
+                "index.html" => entry.html = text,
+                "styles.css" => entry.css = text,
+                "script.js" => entry.js = text,
                 _ => unreachable!("parse_code_part checks file names"),
             }
         } else if let Some(id) = picture_id(name) {
-            let PartData::Picture { uri } = part else {
+            let PartData::Picture(picture) = part else {
                 return Err(Error(format!("The picture part {name} holds JSON.")));
             };
-            ensure_picture_uri(uri)?;
-            pictures.insert(id, Arc::clone(uri));
+            pictures.insert(id, picture.clone());
         }
     }
     pages.sort_by_key(|(index, _, _)| *index);
@@ -249,15 +365,12 @@ pub(crate) fn join_project_with_schema(
             "The saved project is missing a boundary.",
         )?;
     }
-    let mut take_code = |id| {
-        code_parts.remove(&id).map(|(html, css, js)| PageCode {
-            html: html.unwrap_or_default(),
-            css: css.unwrap_or_default(),
-            js: js.unwrap_or_default(),
-        })
-    };
+    let mut take_code = |id| code_parts.remove(&id);
     root.insert("reference".into(), list(read(parts, REFERENCE)?)?);
     root.insert("pointers".into(), list(read(parts, POINTERS)?)?);
+    if let Some(guides) = parts.get(RULER_GUIDES) {
+        root.insert("rulerGuides".into(), parse(RULER_GUIDES, guides)?);
+    }
     root.insert("brief".into(), read(parts, BRIEF)?);
     let identity = read(parts, IDENTITY)?;
     if !identity.is_null() {
@@ -309,7 +422,7 @@ pub(crate) fn join_project_with_schema(
             let mut page = read_v15_boundary(name, part)?;
             for size in &mut page.sizes {
                 if let Some(code) = take_code(size.id) {
-                    size.code = Some(code);
+                    size.code = Some(code.into());
                 }
             }
             typed.push(page);
@@ -325,10 +438,13 @@ pub(crate) fn join_project_with_schema(
         let mut header = Value::Object(root);
         desegnos_core::normalize_v15_header(&mut header)?;
         let mut project: Project = serde_json::from_value(header).map_err(json)?;
-        project.pages = typed;
+        project.pages = typed.into();
         project
     };
     if !pictures.is_empty() {
+        for picture in pictures.values() {
+            picture.validate()?;
+        }
         project.pictures = pictures;
     }
     if !legacy {
@@ -372,34 +488,8 @@ fn parse(name: &str, part: &PartData) -> Result<Value> {
             serde_json::from_slice(bytes).map_err(|error| Error(format!("{name}: {error}")))
         }
         PartData::Code(_) => Err(Error(format!("The {name} part holds code."))),
-        PartData::Picture { .. } => Err(Error(format!("The {name} part holds a picture."))),
+        PartData::Picture(_) => Err(Error(format!("The {name} part holds a picture."))),
     }
-}
-
-fn ensure_picture_uri(uri: &str) -> Result<()> {
-    let (mime, encoded) = desegnos_core::limits::split_image_data_uri(uri)?;
-    ensure(
-        mime.starts_with("image/") && !encoded.is_empty(),
-        "A project picture is not an embedded image.",
-    )
-}
-
-pub(crate) fn decode_picture(uri: &Arc<str>) -> Result<(String, Vec<u8>)> {
-    let rest = uri
-        .strip_prefix("data:")
-        .ok_or_else(|| Error("A project picture is not a data URI.".into()))?;
-    let (mime, encoded) = rest
-        .split_once(";base64,")
-        .ok_or_else(|| Error("A project picture is not embedded base64.".into()))?;
-    ensure(
-        mime.starts_with("image/"),
-        "A project picture has no image media type.".to_string(),
-    )?;
-    let bytes = STANDARD
-        .decode(encoded)
-        .map_err(|_| Error("A project picture holds invalid base64.".into()))?;
-    ensure(!bytes.is_empty(), "A project picture is empty.".to_string())?;
-    Ok((mime.to_owned(), bytes))
 }
 
 fn json(error: serde_json::Error) -> Error {
@@ -427,12 +517,14 @@ mod tests {
     fn join_reuses_picture_storage_and_preserves_legacy_header_pictures() {
         let mut project = sample_project();
         let id = Uuid::from_u128(1);
-        let uri: Arc<str> = Arc::from("data:image/gif;base64,R0lGODlhAQABAAAAOw==");
-        project.pictures.insert(id, uri.clone());
+        let gif = b"GIF89a\x01\x00\x01\x00\x00\x00\x00;".to_vec();
+        let picture = PictureData::from_bytes("image/gif", gif).unwrap();
+        let uri = picture.data_uri();
+        project.pictures.insert(id, picture.clone());
         let mut parts = split_project(&project).unwrap();
         let joined = join_project(&parts).unwrap();
         assert_eq!(joined, project);
-        assert!(Arc::ptr_eq(&joined.pictures[&id], &uri));
+        assert!(joined.pictures[&id].ptr_eq(&picture));
 
         let mut header = read(&parts, SETTINGS).unwrap();
         header["pictures"] = serde_json::json!({ "not a UUID": "ignored legacy data" });
@@ -451,18 +543,7 @@ mod tests {
         );
         assert_eq!(join_project(&parts).unwrap(), project);
 
-        parts.insert(
-            picture_part(id),
-            PartData::Picture {
-                uri: Arc::from("not a data URI"),
-            },
-        );
-        assert!(
-            join_project(&parts)
-                .unwrap_err()
-                .to_string()
-                .contains("base64 data URI")
-        );
+        assert!(PictureData::from_data_uri("not a data URI").is_err());
     }
 
     #[test]
@@ -504,5 +585,57 @@ mod tests {
         let expected = r#"{"a":["é",{"p":9007199254740993,"q":-0.0},"\u0007\n\"\\/"],"m":{"nested":{"a":null,"b":true}},"z":{"a":{"x":1e+100,"y":[{"c":3,"d":4}]},"b":2}}"#.as_bytes();
         assert_eq!(canonical_json_owned(input.clone()), expected);
         assert_eq!(canonical_json(&input), expected);
+    }
+
+    #[test]
+    fn empty_png_picture_is_rejected_on_load_and_save_while_missing_parts_keep_precedence() {
+        let mut project = sample_project();
+        let empty_png = PictureData::from_raw_parts("image/png", Vec::new());
+        let id = empty_png.content_id();
+
+        let mut img = desegnos_core::empty_element(
+            desegnos_core::ElementKind::Image,
+            desegnos_core::Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 64.0,
+                height: 64.0,
+            },
+        );
+        img.image = Some(id);
+        project.pages[0].sizes[0].elements.push(img);
+        project.pictures.insert(id, empty_png.clone());
+
+        // Save (split_project) must reject an empty image/png blob.
+        assert!(
+            split_project(&project).is_err(),
+            "split_project must reject invalid empty image/png picture"
+        );
+
+        // Build a valid parts map, then swap in the invalid empty image/png blob.
+        let mut valid_project = sample_project();
+        let valid_gif = PictureData::from_bytes(
+            "image/gif",
+            b"GIF89a\x01\x00\x01\x00\x00\x00\x00;".to_vec(),
+        )
+        .unwrap();
+        let valid_id = valid_gif.content_id();
+        valid_project.pictures.insert(valid_id, valid_gif);
+        let mut parts = split_project(&valid_project).unwrap();
+        parts.insert(picture_part(id), PartData::Picture(empty_png));
+
+        // Load (join_project) must reject the invalid empty image/png blob.
+        assert!(
+            join_project(&parts).is_err(),
+            "join_project must reject invalid empty image/png picture"
+        );
+
+        // When a required part is also missing, the missing-part error must take precedence.
+        parts.remove(REFERENCE);
+        let err = join_project(&parts).unwrap_err().to_string();
+        assert!(
+            err.contains(REFERENCE) && err.contains("missing"),
+            "missing-part error should take precedence over invalid picture content, got: {err}"
+        );
     }
 }

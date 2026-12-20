@@ -91,6 +91,79 @@ impl AppView {
             cx.notify();
         }
     }
+
+    pub(super) fn copy_selection_as_css(&mut self, cx: &mut Context<Self>) {
+        let Some(hit) = self.hit() else {
+            return;
+        };
+        match desegnos_core::element_css_snippet(
+            self.session.project(),
+            hit.page,
+            hit.size,
+            hit.element.id,
+        ) {
+            Ok(css) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(css));
+                self.set_notice("CSS copied.", false, cx);
+            }
+            Err(err) => self.set_notice(&err.to_string(), true, cx),
+        }
+    }
+
+    pub(super) fn copy_selection_as_svg(&mut self, cx: &mut Context<Self>) {
+        let Some(hit) = self.hit() else {
+            return;
+        };
+        match desegnos_core::element_svg(
+            self.session.project(),
+            hit.page,
+            hit.size,
+            hit.element.id,
+        ) {
+            Ok(svg) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(svg));
+                self.set_notice("SVG copied.", false, cx);
+            }
+            Err(err) => self.set_notice(&err.to_string(), true, cx),
+        }
+    }
+
+    pub(super) fn copy_selection_as_png(&mut self, cx: &mut Context<Self>) {
+        let Some(hit) = self.hit() else {
+            return;
+        };
+        match desegnos_core::element_png(
+            self.session.project(),
+            hit.page,
+            hit.size,
+            hit.element.id,
+            2,
+        ) {
+            Ok(bytes) => {
+                let image = Image::from_bytes(ImageFormat::Png, bytes.clone());
+                cx.write_to_clipboard(ClipboardItem::new_image(&image));
+                let sys_ok = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
+                    .ok()
+                    .and_then(|decoded| {
+                        let rgba = decoded.to_rgba8();
+                        let (width, height) = (rgba.width() as usize, rgba.height() as usize);
+                        let data = arboard::ImageData {
+                            width,
+                            height,
+                            bytes: std::borrow::Cow::Owned(rgba.into_raw()),
+                        };
+                        with_system_clipboard(|cb| cb.set_image(data).is_ok())
+                    })
+                    .unwrap_or(false);
+                if sys_ok || !cfg!(target_os = "linux") {
+                    self.set_notice("PNG copied.", false, cx);
+                } else {
+                    self.set_notice("Could not write PNG to clipboard.", true, cx);
+                }
+            }
+            Err(err) => self.set_notice(&err.to_string(), true, cx),
+        }
+    }
     pub(super) fn paste_style(&mut self, cx: &mut Context<Self>) {
         let Some(data) = self.cache.get("style-clipboard").cloned() else {
             return;
@@ -235,6 +308,58 @@ impl AppView {
                 (element, (h.page, h.parent, h.index, local), origin)
             })
             .collect::<Vec<_>>();
+        if roots.iter().any(|(element, _, _)|
+            self.session.project().copy_has_authored_markup(element.id))
+        {
+            if !reference.is_empty() || !requests.is_empty() || self.pointer.is_some()
+                || self.selected_items.iter().any(|item| matches!(item, CanvasItem::Pointer(_)))
+            {
+                self.error = Some(if cut {
+                    "Cut authored layers without other canvas items.".into()
+                } else {
+                    "Copy authored layers without other canvas items.".into()
+                });
+                cx.notify();
+                return;
+            }
+            if self.request_draft_scope_changing() {
+                self.error = Some(if cut {
+                    "Wait for the project to finish switching before cutting artwork.".into()
+                } else {
+                    "Wait for the project to finish switching before copying artwork.".into()
+                });
+                cx.notify();
+                return;
+            }
+            let targets: Vec<(Uuid, Uuid, Uuid)> = roots
+                .iter()
+                .filter_map(|(element, _, _)| {
+                    self.session
+                        .project()
+                        .element_with_size(element.id)
+                        .map(|(page, size, _)| (page.id, size.id, element.id))
+                })
+                .collect();
+            match self.session.project().capture_authored_copy(&targets) {
+                Ok(Some(bundle)) => {
+                    let cut_elements = cut.then(|| {
+                        hits.iter()
+                            .map(|h| (h.page, h.element.id))
+                            .collect::<BTreeSet<_>>()
+                            .into_iter()
+                            .collect::<Vec<_>>()
+                    });
+                    self.copy_authored_bundle(bundle, cut_elements, cx);
+                    return;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    self.error = Some(error.to_string());
+                    cx.notify();
+                    return;
+                }
+            }
+        }
         let origins = roots
             .iter()
             .map(|(_, _, origin)| json!([origin.0, origin.1]))
@@ -320,8 +445,9 @@ impl AppView {
             })
             .collect::<Vec<_>>();
         let data = json!({"format":"desegnos-native-canvas","version":1,"marker":marker,"elements":elements,"origins":origins,"reference":reference,"requests":requests,"pictures":pictures,"projectId":self.session.project().id,"sources":elements.iter().map(|h|h.id).collect::<Vec<_>>()});
+        self.cache.remove("authored-copy");
         self.cache.insert("clipboard".into(), data.clone());
-        let value = json!({"format":"desegnos-canvas","version":1,"projectId":self.session.project().id,"layers":layers,"reference":reference,"requests":requests,"pictures":pictures});
+        let value = json!({"format":"desegnos-canvas","version":1,"marker":marker,"projectId":self.session.project().id,"layers":layers,"reference":reference,"requests":requests,"pictures":pictures});
         let written = with_system_clipboard(|clipboard| {
             clipboard
                 .set_html(
@@ -334,9 +460,243 @@ impl AppView {
             cx.write_to_clipboard(ClipboardItem::new_string_with_json_metadata(text, data));
         }
         if cut {
-            self.delete_selection(cx);
+            let cut_elements = hits
+                .iter()
+                .map(|h| (h.page, h.element.id))
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>();
+            let cut_references = reference.iter().map(|r| r.id).collect::<Vec<_>>();
+            let cut_requests = requests.iter().map(|r| r.id).collect::<Vec<_>>();
+            self.record_pending_cut(&marker, cut_elements, cut_references, vec![], cut_requests);
+            self.set_notice("Cut to clipboard. Paste to move.", false, cx);
+        } else {
+            self.cache.remove("pending-cut");
         }
     }
+    fn record_pending_cut(
+        &mut self,
+        marker: &str,
+        elements: Vec<(Uuid, Uuid)>,
+        reference_ids: Vec<Uuid>,
+        pointer_ids: Vec<Uuid>,
+        request_ids: Vec<Uuid>,
+    ) {
+        self.cache.insert(
+            "pending-cut".into(),
+            json!({
+                "marker": marker,
+                "projectId": self.session.project().id,
+                "sessionId": self.workspace["history"]["sessionId"],
+                "elements": elements,
+                "referenceIds": reference_ids,
+                "pointerIds": pointer_ids,
+                "requestIds": request_ids,
+            }),
+        );
+    }
+
+    pub(super) fn pending_cut_matches(&self, data: &Value) -> bool {
+        let Some(entry) = self.cache.get("pending-cut") else {
+            return false;
+        };
+        pending_cut_entry_matches(
+            entry,
+            data,
+            self.session.project().id,
+            &self.workspace["history"]["sessionId"],
+        )
+    }
+
+    pub(super) fn pending_cut_delete_command(&self, data: &Value) -> Option<Command> {
+        let entry = self.cache.get("pending-cut")?;
+        build_pending_cut_delete(
+            entry,
+            data,
+            self.session.project(),
+            &self.workspace["history"]["sessionId"],
+        )
+    }
+
+    pub(super) fn clear_pending_cut(&mut self) {
+        self.cache.remove("pending-cut");
+    }
+
+    fn copy_authored_bundle(
+        &mut self,
+        bundle: Value,
+        cut_elements: Option<Vec<(Uuid, Uuid)>>,
+        cx: &mut Context<Self>,
+    ) {
+        let marker = format!("{PREFIX}{}", Uuid::new_v4());
+        let project = self.session.project().id;
+        let portable = json!({
+            "format":"desegnos-canvas","version":1,"projectId":project,
+            "authoredCopy":marker,"layers":[],"reference":[],"requests":[],"pictures":{},
+        });
+        let mut native = super::paste::canvas_data(portable.clone()).expect("authored clipboard");
+        native["marker"] = json!(marker);
+        // Leave only an opaque token on the system clipboard. The source code
+        // and model snapshot stay in this editor instance, not in another app.
+        self.cache.insert("authored-copy".into(), json!({
+            "marker":marker,"projectId":project,"bundle":bundle,
+            "sessionId":self.workspace["history"]["sessionId"],
+            "alternative":self.workspace["activeAlternative"],"path":self.workspace["path"],
+        }));
+        self.cache.insert("clipboard".into(), native.clone());
+        let text = "Desegnos authored artwork";
+        let written = with_system_clipboard(|clipboard| {
+            clipboard.set_html(super::paste::clipboard_html(&portable, text), Some(text.into())).is_ok()
+        }) == Some(true);
+        if !written {
+            cx.write_to_clipboard(ClipboardItem::new_string_with_json_metadata(text.into(), native));
+        }
+        if let Some(elements) = cut_elements {
+            self.record_pending_cut(&marker, elements, vec![], vec![], vec![]);
+            self.set_notice("Cut to clipboard. Paste to move.", false, cx);
+        } else {
+            self.cache.remove("pending-cut");
+        }
+    }
+
+    pub(super) fn paste_authored_copy(
+        &mut self, data: &Value, duplicate: bool, target: Option<PasteTarget>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.request_draft_scope_changing() {
+            self.error = Some("Wait for the project to finish switching before pasting artwork.".into());
+            cx.notify();
+            return;
+        }
+        let snapshot = self.cache.get("authored-copy").filter(|snapshot| {
+            data["authoredCopy"].is_string()
+                && snapshot["marker"] == data["authoredCopy"]
+                && snapshot["projectId"] == json!(self.session.project().id)
+                && snapshot["sessionId"].is_string()
+                && snapshot["sessionId"] == self.workspace["history"]["sessionId"]
+                && snapshot["alternative"] == self.workspace["activeAlternative"]
+                && snapshot["path"] == self.workspace["path"]
+        });
+        let Some(snapshot) = snapshot.cloned() else {
+            self.error = Some("Paste this artwork in the original project and alternative, or copy it again.".into());
+            cx.notify();
+            return;
+        };
+        let Some(target) = target else {
+            self.error = Some("Add a boundary before pasting artwork.".into());
+            cx.notify();
+            return;
+        };
+        let offset = if duplicate {
+            16.
+        } else if target.cursor_world.is_some() {
+            0.
+        } else {
+            self.paste_offset()
+        };
+        let (mut commands, pasted_ids) = match self.session.project().plan_authored_paste(
+            &snapshot["bundle"],
+            target.page,
+            target.size,
+            target.parent,
+            offset,
+        ) {
+            Ok(planned) => planned,
+            Err(error) => {
+                self.error = Some(error.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        if !duplicate
+            && let Some((wx, wy)) = target.cursor_world
+            && !pasted_ids.is_empty()
+        {
+            let mut preview = self.session.project().clone();
+            let ok = commands.iter().all(|command| {
+                match preview.apply(preview.revision, command.clone()) {
+                    Ok(next) => {
+                        preview = next;
+                        true
+                    }
+                    Err(_) => false,
+                }
+            });
+            if ok
+                && let Some(size) = preview
+                    .page(target.page)
+                    .ok()
+                    .and_then(|page| page.size(target.size))
+            {
+                let mut pasted_rects = Vec::new();
+                for &id in &pasted_ids {
+                    if let Some(el) = super::project_panels::find_element(&size.elements, id) {
+                        pasted_rects.push((id, el.rect));
+                    }
+                }
+                if !pasted_rects.is_empty() {
+                    let (min_x, min_y, max_x, max_y) = pasted_rects.iter().fold(
+                        (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY),
+                        |(min_x, min_y, max_x, max_y), (_, r)| {
+                            (
+                                min_x.min(r.x),
+                                min_y.min(r.y),
+                                max_x.max(r.x + r.width),
+                                max_y.max(r.y + r.height),
+                            )
+                        },
+                    );
+                    let cx = (min_x + max_x) * 0.5;
+                    let cy = (min_y + max_y) * 0.5;
+                    let dx = (wx - size.x - cx).round();
+                    let dy = (wy - size.y - cy).round();
+                    if dx != 0. || dy != 0. {
+                        let patches = pasted_rects
+                            .into_iter()
+                            .map(|(id, rect)| desegnos_core::ElementPatch {
+                                id,
+                                rect: Some(Rect {
+                                    x: rect.x + dx,
+                                    y: rect.y + dy,
+                                    ..rect
+                                }),
+                                size_id: Some(target.size),
+                                ..Default::default()
+                            })
+                            .collect();
+                        commands.push(Command::UpdateElements {
+                            page_id: target.page,
+                            patches,
+                        });
+                    }
+                }
+            }
+        }
+        let pending_delete = (!duplicate)
+            .then(|| self.pending_cut_delete_command(data))
+            .flatten();
+        let consumed_cut = pending_delete.is_some();
+        if let Some(delete) = pending_delete {
+            commands.push(delete);
+        }
+        if !self.execute_edit_commands(commands, cx) {
+            return;
+        }
+        if consumed_cut {
+            self.clear_pending_cut();
+        }
+        let mut selected: BTreeSet<_> = pasted_ids
+            .into_iter()
+            .map(|id| (target.page, id, target.size))
+            .collect();
+        self.selected = selected.pop_first();
+        self.additional = selected;
+        self.reference = None;
+        self.pointer = None;
+        self.selected_items.clear();
+        self.boundary = Some((target.page, target.size));
+    }
+
     pub(super) fn paste(&mut self, duplicate: bool, window: &Window, cx: &mut Context<Self>) {
         self.paste_with_link_preference(duplicate, self.pastes_linked_by_default(), window, cx);
     }
@@ -349,7 +709,12 @@ impl AppView {
         cx: &mut Context<Self>,
     ) {
         if duplicate {
+            let prior = self.cache.get("clipboard").map(|value| value["marker"].clone());
             self.copy_selection(false, cx);
+            let updated = self.cache.get("clipboard").map(|value| value["marker"].clone());
+            if updated.is_none() || updated == prior {
+                return; // A refused copy cannot duplicate a previous clipboard entry.
+            }
         }
         let clipboard = cx.read_from_clipboard();
         let text = clipboard.as_ref().and_then(|clipboard| clipboard.text());
@@ -389,6 +754,7 @@ impl AppView {
             let target = self.paste_target(window);
             if !duplicate
                 && prefer_linked
+                && !self.pending_cut_matches(&data)
                 && target.is_some_and(|target| self.clipboard_can_link(&data, target))
             {
                 self.paste_linked(data, target, cx);
@@ -411,10 +777,19 @@ impl AppView {
                     desegnos_core::limits::image_data_uri(image.format.mime_type(), &image.bytes),
                     width,
                     height,
+                    None,
                     cx,
                 );
                 return;
             }
+        }
+        if let Some((uri, width, height)) = text
+            .as_deref()
+            .and_then(parse_pasted_svg)
+            .or_else(|| html.as_deref().and_then(parse_pasted_svg))
+        {
+            self.place_image(uri, width, height, None, cx);
+            return;
         }
         if let Some(text) = text.filter(|text| !text.trim().is_empty()) {
             let id = Uuid::new_v4();
@@ -440,6 +815,124 @@ impl AppView {
     }
 }
 
+fn parse_pasted_svg(raw: &str) -> Option<(String, u32, u32)> {
+    let mut s = raw.trim().trim_start_matches('\u{feff}').trim();
+    loop {
+        if let Some(rest) = s.strip_prefix("<?xml") {
+            let end = rest.find("?>")?;
+            s = rest[end + 2..].trim_start();
+        } else if let Some(rest) = s.strip_prefix("<!--") {
+            let end = rest.find("-->")?;
+            s = rest[end + 3..].trim_start();
+        } else if s.len() >= 9 && s[..9].eq_ignore_ascii_case("<!doctype") {
+            let end = s.find('>')?;
+            s = s[end + 1..].trim_start();
+        } else {
+            break;
+        }
+    }
+    if s.len() < 5 || !s[..4].eq_ignore_ascii_case("<svg") {
+        return None;
+    }
+    let after_tag = s.as_bytes().get(4).copied()?;
+    if !after_tag.is_ascii_whitespace() && after_tag != b'>' && after_tag != b'/' {
+        return None;
+    }
+    let s = s.trim_end();
+    let ends_svg = (s.len() >= 6 && s[s.len() - 6..].eq_ignore_ascii_case("</svg>"))
+        || s.ends_with("/>");
+    if !ends_svg {
+        return None;
+    }
+    let open_end = s.find('>')?;
+    let open_tag = &s[..open_end];
+    let normalized = if open_tag.to_ascii_lowercase().contains("xmlns=") {
+        s.to_owned()
+    } else {
+        format!(
+            "{} xmlns=\"http://www.w3.org/2000/svg\"{}",
+            &s[..4],
+            &s[4..]
+        )
+    };
+    let uri = desegnos_core::limits::image_data_uri("image/svg+xml", normalized.as_bytes());
+    let (width, height) = Project::picture_dimensions(&uri).ok()?;
+    Some((uri, width, height))
+}
+
+fn pending_cut_entry_matches(
+    entry: &Value,
+    data: &Value,
+    project_id: Uuid,
+    session_id: &Value,
+) -> bool {
+    let Some(entry_marker) = entry["marker"].as_str() else {
+        return false;
+    };
+    let data_marker = data["marker"]
+        .as_str()
+        .or_else(|| data["authoredCopy"].as_str());
+    data_marker == Some(entry_marker)
+        && entry["projectId"] == json!(project_id)
+        && entry["sessionId"].is_string()
+        && &entry["sessionId"] == session_id
+}
+
+fn build_pending_cut_delete(
+    entry: &Value,
+    data: &Value,
+    project: &Project,
+    session_id: &Value,
+) -> Option<Command> {
+    if !pending_cut_entry_matches(entry, data, project.id, session_id) {
+        return None;
+    }
+    let elements: Vec<(Uuid, Uuid)> =
+        serde_json::from_value::<Vec<(Uuid, Uuid)>>(entry["elements"].clone())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(page_id, id)| {
+                project
+                    .element_with_size(*id)
+                    .is_some_and(|(page, _, _)| page.id == *page_id)
+            })
+            .collect();
+    let reference_ids: Vec<Uuid> =
+        serde_json::from_value::<Vec<Uuid>>(entry["referenceIds"].clone())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|id| project.reference.iter().any(|r| r.id == *id))
+            .collect();
+    let pointer_ids: Vec<Uuid> =
+        serde_json::from_value::<Vec<Uuid>>(entry["pointerIds"].clone())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|id| project.pointers.iter().any(|p| p.id == *id))
+            .collect();
+    let request_ids: Vec<Uuid> =
+        serde_json::from_value::<Vec<Uuid>>(entry["requestIds"].clone())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|id| project.requests.iter().any(|r| r.id == *id))
+            .collect();
+    if elements.is_empty()
+        && reference_ids.is_empty()
+        && pointer_ids.is_empty()
+        && request_ids.is_empty()
+    {
+        return None;
+    }
+    Some(Command::DeleteItems {
+        elements,
+        reference_ids,
+        pointer_ids,
+        request_ids,
+        page_ids: vec![],
+        size_ids: vec![],
+        linked_ids: vec![],
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::ClipboardPictures;
@@ -461,23 +954,23 @@ mod tests {
             page: Uuid, size: Uuid, forest: Vec<Element>, offset: f64,
         ) -> Vec<Hit> {
             fn walk(
-                page: Uuid, size: Uuid, forest: &Arc<Vec<Element>>, nodes: &[Element],
+                artboard: (Uuid, Uuid), forest: &Arc<Vec<Element>>, nodes: &[Element],
                 path: &mut Vec<usize>, origin: f64, parent: Option<Uuid>, out: &mut Vec<Hit>,
             ) {
                 for (index, node) in nodes.iter().enumerate() {
                     path.push(index);
                     let rect = Rect { x: origin + node.rect.x, ..node.rect };
                     out.push(Hit {
-                        page, size, element: ElementHandle::shared(forest.clone(), path, node.id),
+                        page: artboard.0, size: artboard.1, element: ElementHandle::shared(forest.clone(), path, node.id),
                         rect, parent, index, painted: node.visible, editable: !node.locked, visual: None,
                     });
-                    walk(page, size, forest, &node.children, path, rect.x, Some(node.id), out);
+                    walk(artboard, forest, &node.children, path, rect.x, Some(node.id), out);
                     path.pop();
                 }
             }
             let forest = Arc::new(forest);
             let mut out = Vec::new();
-            walk(page, size, &forest, &forest, &mut Vec::new(), offset, None, &mut out);
+            walk((page, size), &forest, &forest, &mut Vec::new(), offset, None, &mut out);
             out
         }
 
@@ -561,7 +1054,10 @@ mod tests {
                 .unwrap();
             let uri = desegnos_core::limits::image_data_uri("image/png", &bytes.into_inner());
             let (source, original) = Project::prepare_picture(&uri, 192).unwrap();
-            project.pictures.insert(source, original.into());
+            project.pictures.insert(
+                source,
+                desegnos_core::PictureData::from_data_uri(&original).unwrap(),
+            );
             let mut ids = Vec::new();
             for width in [40.2_f64, 41., 41.2, 200., 201.] {
                 let (id, uri) = Project::prepare_picture(&uri, width.ceil() as u32).unwrap();
@@ -577,5 +1073,83 @@ mod tests {
         assert_eq!(prepared.ids.len(), 8);
         assert_eq!(prepared.files, expected);
         assert_eq!(prepared.prepare(&project, Uuid::nil(), 30.).unwrap(), None);
+    }
+
+    #[test]
+    fn parse_pasted_svg_accepts_valid_svg_and_rejects_unsafe_or_plain_text() {
+        use super::parse_pasted_svg;
+
+        // Standard Lucide/Figma SVG without xmlns attribute.
+        let icon = r#"<svg width="24" height="24" viewBox="0 0 24 24" fill="none"><path d="M5 12h14" stroke="currentColor"/></svg>"#;
+        let (uri, w, h) = parse_pasted_svg(icon).expect("valid svg without xmlns");
+        assert!(uri.starts_with("data:image/svg+xml;base64,"));
+        assert_eq!((w, h), (24, 24));
+
+        // SVG with XML declaration and viewBox-only sizing.
+        let with_xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!-- icon -->\n<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 48 32\"><rect width=\"48\" height=\"32\" fill=\"#123\"/></svg>";
+        let (_, w2, h2) = parse_pasted_svg(with_xml).expect("valid svg with xml preamble");
+        assert_eq!((w2, h2), (48, 32));
+
+        // Unsafe SVG with <script> is rejected by SVG validation.
+        let unsafe_svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><script>alert(1)</script></svg>"#;
+        assert!(parse_pasted_svg(unsafe_svg).is_none());
+
+        // Plain text and non-SVG HTML are rejected so they remain notes.
+        assert!(parse_pasted_svg("Hello world").is_none());
+        assert!(parse_pasted_svg("<div>not an svg</div>").is_none());
+    }
+
+    #[test]
+    fn pending_cut_deletes_only_matching_existing_items_on_paste() {
+        use super::{build_pending_cut_delete, pending_cut_entry_matches};
+        use serde_json::json;
+
+        let mut project = Project::new(
+            "Deferred cut".into(),
+            desegnos_core::Viewport { width: 1280, height: 800 },
+            desegnos_core::Appearance::Light,
+        )
+        .unwrap();
+        let page_id = project.pages[0].id;
+        let existing = desegnos_core::empty_element(
+            desegnos_core::ElementKind::Box,
+            desegnos_core::Rect { x: 10., y: 20., width: 100., height: 60. },
+        );
+        let existing_id = existing.id;
+        let missing_id = Uuid::new_v4();
+        project.pages[0].sizes[0].elements.push(existing);
+
+        let session_id = json!("session-1");
+        let entry = json!({
+            "marker": "desegnos:cut-1",
+            "projectId": project.id,
+            "sessionId": session_id,
+            "elements": [[page_id, existing_id], [page_id, missing_id]],
+            "referenceIds": [],
+            "pointerIds": [],
+            "requestIds": [],
+        });
+
+        let matching = json!({"marker": "desegnos:cut-1", "projectId": project.id});
+        assert!(pending_cut_entry_matches(&entry, &matching, project.id, &session_id));
+        let cmd = build_pending_cut_delete(&entry, &matching, &project, &session_id)
+            .expect("matching paste should produce a deferred delete");
+        match cmd {
+            desegnos_core::Command::DeleteItems { elements, .. } => {
+                assert_eq!(elements, vec![(page_id, existing_id)]);
+            }
+            other => panic!("expected DeleteItems, got {other:?}"),
+        }
+
+        // Authored-copy marker also matches.
+        let authored_matching = json!({"authoredCopy": "desegnos:cut-1", "projectId": project.id});
+        assert!(pending_cut_entry_matches(&entry, &authored_matching, project.id, &session_id));
+
+        // Different marker, project, or session must not delete.
+        let other_marker = json!({"marker": "desegnos:copy-2", "projectId": project.id});
+        assert!(!pending_cut_entry_matches(&entry, &other_marker, project.id, &session_id));
+        assert!(build_pending_cut_delete(&entry, &other_marker, &project, &session_id).is_none());
+        assert!(!pending_cut_entry_matches(&entry, &matching, Uuid::new_v4(), &session_id));
+        assert!(!pending_cut_entry_matches(&entry, &matching, project.id, &json!("session-2")));
     }
 }

@@ -460,22 +460,36 @@ fn element_style(styles: &WebStyles, text: bool, colours: &Colours) -> ElementSt
             ElementStroke {
                 color: None,
                 width: 0.0,
+                style: Default::default(),
+                sides: Default::default(),
             }
         } else {
             ElementStroke {
                 color: colours.colour(&styles.border_color).filter(|_| styles.border_width >= 0.5),
                 width: styles.border_width.clamp(0.0, MAX_STROKE_WIDTH),
+                style: Default::default(),
+                sides: Default::default(),
             }
         },
         radius,
+        corner_radii: None,
         opacity: styles.opacity.clamp(0.0, 1.0),
         color_filter: None,
         shadow: ElementShadow {
             x: styles.shadow_x.clamp(-MAX_SHADOW_OFFSET, MAX_SHADOW_OFFSET),
             y: styles.shadow_y.clamp(-MAX_SHADOW_OFFSET, MAX_SHADOW_OFFSET),
             blur: styles.shadow_blur.clamp(0.0, MAX_SHADOW_BLUR),
+            spread: 0.0,
+            inset: false,
             color: colours.colour(&styles.shadow_color),
+            color_style: None,
         },
+        shadows: Vec::new(),
+        layer_blur: 0.0,
+        backdrop_blur: 0.0,
+        blend_mode: Default::default(),
+        overflow: Default::default(),
+        clip_path: None,
         text_style: text_style(styles, colours),
     }
 }
@@ -1452,7 +1466,7 @@ pub fn import_website(
             path: plan.path.clone(),
             included: true,
             output: OutputType::Webpage,
-            sizes,
+            sizes: sizes.into(),
             background: "#ffffff".into(),
             appearance: None,
         };

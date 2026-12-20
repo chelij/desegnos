@@ -283,16 +283,10 @@ impl PictureJobs {
 
 pub(super) struct BrowserImage {
     pub image: Arc<RenderImage>,
+    pub patches: Vec<super::canvas_worker::DirtyPatch>,
+    pub dimensions: [usize; 2],
     pub artwork: Rect,
     pub crop: Rect,
-}
-
-pub(super) fn paint_canvas_tiles(
-    tiles: Vec<(Arc<RenderImage>, Rect)>,
-    offset: [f64; 2],
-    zoom: f64,
-) -> impl IntoElement {
-    paint_canvas_layers(tiles, [None, None], None, offset, zoom)
 }
 
 pub(super) fn paint_canvas_layers(
@@ -337,6 +331,34 @@ pub(super) fn paint_canvas_layers(
                 );
                 window.with_content_mask(Some(gpui::ContentMask { bounds: clip }), |window| {
                     let _ = window.paint_image(target, Corners::default(), browser.image, 0, false);
+                    let [fw, fh] = browser.dimensions;
+                    if fw > 0 && fh > 0 {
+                        for patch in browser.patches {
+                            let [px_i, py_i, pw_i, ph_i] = patch.rect;
+                            if pw_i == 0 || ph_i == 0 {
+                                continue;
+                            }
+                            let patch_rect = Rect {
+                                x: rect.x + rect.width * (px_i as f64 / fw as f64),
+                                y: rect.y + rect.height * (py_i as f64 / fh as f64),
+                                width: rect.width * (pw_i as f64 / fw as f64),
+                                height: rect.height * (ph_i as f64 / fh as f64),
+                            };
+                            let (pl, pw) =
+                                browser_patch_axis(x, patch_rect.x, patch_rect.width, zoom, scale);
+                            let (pt, ph) =
+                                browser_patch_axis(y, patch_rect.y, patch_rect.height, zoom, scale);
+                            let patch_target =
+                                Bounds::new(point(px(pl), px(pt)), size(px(pw), px(ph)));
+                            let _ = window.paint_image(
+                                patch_target,
+                                Corners::default(),
+                                patch.image,
+                                0,
+                                false,
+                            );
+                        }
+                    }
                 });
             }
             if let Some((image, rect)) = foreground {
@@ -358,6 +380,13 @@ fn browser_axis(origin: f64, start: f64, extent: f64, zoom: f64, scale: f64) -> 
     // device pixels. Tiny interior offsets only protect those two roundings.
     (last > first).then(|| (((first + 0.125) / scale) as f32,
                              ((last - first - 0.001) / scale) as f32))
+}
+
+fn browser_patch_axis(origin: f64, start: f64, extent: f64, zoom: f64, scale: f64) -> (f32, f32) {
+    let edge = |v: f64| ((origin + v * zoom) * scale).round();
+    let first = edge(start);
+    let last = edge(start + extent).max(first + 1.);
+    (((first + 0.125) / scale) as f32, ((last - first - 0.001) / scale) as f32)
 }
 
 fn tile_axis(origin: f64, start: f64, extent: f64, zoom: f64, scale: f64) -> Option<(f32, f32)> {
@@ -408,44 +437,68 @@ fn take_margin_bytes(budget: &mut usize, image: &RenderImage) -> bool {
     true
 }
 
-impl AppView {
-    pub(super) fn sample_canvas_hex(&self, world_x: f64, world_y: f64) -> Option<String> {
-        let surface = self.surfaces.iter().find(|s| {
-            let r = s.rect;
-            world_x >= r.x
-                && world_y >= r.y
-                && world_x < r.x + r.width
-                && world_y < r.y + r.height
-        })?;
-        let sample_image = |image: &RenderImage, rect: Rect| -> Option<String> {
-            let bytes = image.as_bytes(0)?;
-            let size = image.size(0);
-            let w = size.width.0.max(0) as usize;
-            let h = size.height.0.max(0) as usize;
-            if w == 0 || h == 0 || bytes.len() < w * h * 4 {
-                return None;
-            }
-            let u = ((world_x - rect.x) / rect.width.max(1.)).clamp(0., 0.999_999);
-            let v = ((world_y - rect.y) / rect.height.max(1.)).clamp(0., 0.999_999);
-            let px = (u * w as f64) as usize;
-            let py = (v * h as f64) as usize;
-            let idx = (py * w + px) * 4;
-            let b = bytes[idx];
-            let g = bytes[idx + 1];
-            let r = bytes[idx + 2];
-            let a = bytes[idx + 3];
-            let (r, g, b) = if a > 0 && a < 255 {
-                let a16 = u16::from(a);
-                (
-                    ((u16::from(r) * 255) / a16).min(255) as u8,
-                    ((u16::from(g) * 255) / a16).min(255) as u8,
-                    ((u16::from(b) * 255) / a16).min(255) as u8,
-                )
+fn sample_bgra(image: &RenderImage, rect: Rect, x: f64, y: f64) -> Option<[u8; 4]> {
+    if !contains_point(rect, x, y) {
+        return None;
+    }
+    let bytes = image.as_bytes(0)?;
+    let size = image.size(0);
+    let w = usize::try_from(size.width.0).ok()?;
+    let h = usize::try_from(size.height.0).ok()?;
+    let px = (((x - rect.x) / rect.width * w as f64) as usize).min(w.checked_sub(1)?);
+    let py = (((y - rect.y) / rect.height * h as f64) as usize).min(h.checked_sub(1)?);
+    let offset = py.checked_mul(w)?.checked_add(px)?.checked_mul(4)?;
+    bytes.get(offset..)?.first_chunk().copied()
+}
+
+fn bgra_hex([b, g, r, _]: [u8; 4]) -> String {
+    format!("#{r:02x}{g:02x}{b:02x}")
+}
+
+fn sample_browser_hex(frames: [Option<BrowserImage>; 2], x: f64, y: f64) -> Option<String> {
+    // Sample in reverse paint order: the high-density crop sits above the
+    // overview, and neither contributes pixels outside the artboard clip.
+    frames.into_iter().rev().flatten().find_map(|frame| {
+        if !contains_point(frame.artwork, x, y) {
+            return None;
+        }
+        let sample = {
+            let [fw, fh] = frame.dimensions;
+            let from_patch = if fw > 0 && fh > 0 {
+                frame.patches.iter().rev().find_map(|patch| {
+                    let [px_i, py_i, pw_i, ph_i] = patch.rect;
+                    let patch_rect = Rect {
+                        x: frame.crop.x + frame.crop.width * (px_i as f64 / fw as f64),
+                        y: frame.crop.y + frame.crop.height * (py_i as f64 / fh as f64),
+                        width: frame.crop.width * (pw_i as f64 / fw as f64),
+                        height: frame.crop.height * (ph_i as f64 / fh as f64),
+                    };
+                    sample_bgra(&patch.image, patch_rect, x, y)
+                })
             } else {
-                (r, g, b)
+                None
             };
-            Some(format!("#{r:02x}{g:02x}{b:02x}"))
+            from_patch.or_else(|| sample_bgra(&frame.image, frame.crop, x, y))
         };
+        let [b, g, r, a] = sample?;
+        match a {
+            0 => None,
+            255 => Some(bgra_hex([b, g, r, a])),
+            _ => {
+                let channel = |c| ((u16::from(c) * 255) / u16::from(a)).min(255) as u8;
+                Some(bgra_hex([channel(b), channel(g), channel(r), a]))
+            }
+        }
+    })
+}
+
+impl AppView {
+    pub(super) fn sample_canvas_hex(&self, position: Point<Pixels>) -> Option<String> {
+        let (x, y) = super::transform::camera_world(self.camera, position);
+        if let Some(hex) = sample_browser_hex(self.cef_canvas.images(), x, y) {
+            return Some(hex);
+        }
+        let surface = self.surfaces.iter().find(|s| contains_point(s.rect, x, y))?;
         let mut best: Option<(i32, Rect, &Arc<RenderImage>)> = None;
         for (key, tile) in &self.tiles {
             if key.0 != surface.page || key.1 != surface.size || tile.generation != surface.generation
@@ -458,11 +511,7 @@ impl AppView {
                 let edge = 512. / 2_f64.powi(key.2);
                 tile_bounds(surface.rect, edge, key.3, key.4)
             };
-            if world_x < rect.x
-                || world_y < rect.y
-                || world_x >= rect.x + rect.width
-                || world_y >= rect.y + rect.height
-            {
+            if !contains_point(rect, x, y) {
                 continue;
             }
             if best.is_none_or(|(lvl, _, _)| key.2 > lvl) {
@@ -470,9 +519,10 @@ impl AppView {
             }
         }
         if let Some((_, rect, image)) = best
-            && let Some(hex) = sample_image(image, rect)
+            && let Some(pixel) = sample_bgra(image, rect, x, y)
+            && pixel[3] != 0
         {
-            return Some(hex);
+            return Some(bgra_hex(pixel));
         }
         let page = self.session.project().page(surface.page).ok()?;
         super::property_colour::colour_hex(&page.background)
@@ -518,7 +568,7 @@ impl AppView {
         let level = zoom.log2().ceil() as i32;
         let scale = 2f64.powi(level);
         let edge = 512. / scale;
-        let draft = self.property_fields.slider_preview.is_some();
+        let draft = self.property_fields.slider_preview().is_some();
         let interactive = draft || self.has_drag_preview();
         let project = self.session.project().id;
         let revision = self.session.project().revision;
@@ -574,7 +624,7 @@ impl AppView {
             let top = ((viewport.y - y) / zoom - r.y).max(0.);
             let right = ((viewport.x + viewport.width - x) / zoom - r.x).min(r.width);
             let bottom = ((viewport.y + viewport.height - y) / zoom - r.y).min(r.height);
-            if left >= right || top >= bottom {
+            if left >= right || top >= bottom || covered_by_web {
                 continue;
             }
             let overview_key = (surface.page, surface.size, OVERVIEW_LEVEL, 0, 0);
@@ -598,9 +648,6 @@ impl AppView {
                         height: r.height,
                     },
                 ));
-            }
-            if covered_by_web {
-                continue;
             }
             let mut found_all = true;
             let start = result.len();
@@ -816,7 +863,7 @@ impl AppView {
         self.display_project.is_some()
             && (self.drag.is_some()
                 || self.reference_resize.is_some()
-                || self.property_fields.slider_preview.is_some())
+                || self.property_fields.slider_preview().is_some())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1384,8 +1431,8 @@ fn raster_parsed_tiles_emitting(
             let source = ((y + row) * width as usize + x) * 4;
             let target = row * w * 4;
             for (source, pixel) in data[source..source + w * 4]
-                .chunks_exact(4)
-                .zip(pixels[target..target + w * 4].chunks_exact_mut(4))
+                .as_chunks::<4>().0.iter()
+                .zip(pixels[target..target + w * 4].as_chunks_mut::<4>().0.iter_mut())
             {
                 pixel[0] = source[2];
                 pixel[1] = source[1];
@@ -1407,12 +1454,12 @@ fn raster_parsed_tiles_emitting(
 }
 
 pub(super) struct DragSprite {
+    pub(super) artboard: (Uuid, Uuid),
     pub(super) origin_bounds: Rect,
     pub(super) padded_bounds: Rect,
     pub(super) image: Option<Arc<RenderImage>>,
     pub(super) alt: bool,
     pub(super) settled_rect: Option<Rect>,
-    pub(super) settled_bounds: Option<Vec<(Uuid, Uuid, Uuid, Rect)>>,
 }
 
 pub(super) fn raster_svg_region(svg: &str, region: Rect, scale: f64) -> Option<Arc<RenderImage>> {
@@ -1437,7 +1484,7 @@ pub(super) fn raster_svg_region(svg: &str, region: Rect, scale: f64) -> Option<A
     let data = pixmap.data();
     let mut buffer = image::RgbaImage::new(w, h);
     let pixels: &mut [u8] = &mut buffer;
-    for (source, pixel) in data.chunks_exact(4).zip(pixels.chunks_exact_mut(4)) {
+    for (source, pixel) in data.as_chunks::<4>().0.iter().zip(pixels.as_chunks_mut::<4>().0.iter_mut()) {
         pixel[0] = source[2];
         pixel[1] = source[1];
         pixel[2] = source[0];
@@ -1455,9 +1502,46 @@ pub(super) fn raster_svg_region(svg: &str, region: Rect, scale: f64) -> Option<A
 #[cfg(test)]
 mod tests {
     use super::{
-        AppView, Arc, BTreeMap, PictureJobs, Rect, Surface, Uuid, raster_surface_tiles, tile_axis,
-        tile_supersedes,
+        AppView, Arc, BTreeMap, BrowserImage, PictureJobs, Rect, RenderImage, Surface, Uuid,
+        raster_surface_tiles, sample_browser_hex, tile_axis, tile_supersedes,
     };
+
+    #[test]
+    fn eyedropper_samples_crop_at_its_world_offset_then_falls_back_to_the_overview() {
+        let artwork = Rect {
+            x: 20., y: 30., width: 4., height: 4.,
+        };
+        let crop = Rect {
+            x: 23.5, y: 32., width: 1., height: 0.5,
+        };
+        let frame = |width, bytes, crop| BrowserImage {
+            artwork,
+            crop,
+            patches: Vec::new(),
+            dimensions: [width as usize, 1],
+            image: Arc::new(RenderImage::new([image::Frame::new(
+                image::RgbaImage::from_raw(width, 1, bytes).unwrap(),
+            )])),
+        };
+        let sample = |x, y| {
+            sample_browser_hex(
+                [
+                    Some(frame(1, vec![30, 20, 10, 255], artwork)),
+                    Some(frame(
+                        4,
+                        vec![68, 34, 17, 255, 15, 220, 55, 255, 8, 7, 6, 255, 9, 9, 9, 255],
+                        crop,
+                    )),
+                ],
+                x,
+                y,
+            )
+        };
+        assert_eq!(sample(23.6, 32.25).as_deref(), Some("#112244"));
+        assert_eq!(sample(23.8, 32.25).as_deref(), Some("#37dc0f"));
+        assert_eq!(sample(23.8, 32.5).as_deref(), Some("#0a141e"));
+        assert_eq!(sample(24.1, 32.25), None, "Clip the crop to the artboard");
+    }
 
     #[test]
     fn margin_rejects_stale_draft_and_other_level_tiles_and_caps_rgba_bytes() {
@@ -1773,7 +1857,7 @@ mod tests {
         let id = selected.elements[0].id;
         let (mut surfaces, mut hits) = (vec![], vec![]);
         let empty = BTreeMap::new();
-        AppView::build_page_surfaces(&project, &project.pages[0], &empty, 1, (&mut surfaces, &mut hits), |_| {});
+        AppView::build_layout_surfaces(&project, &project.pages[0], &project.pages[0].sizes, &empty, 1, (&mut surfaces, &mut hits), |_| {});
         let siblings = [surfaces[0].svg.clone(), surfaces[2].svg.clone()];
         let edited = project.apply(project.revision, Command::UpdateElements {
             page_id,
@@ -1783,14 +1867,14 @@ mod tests {
                 ..Default::default()
             }],
         }).unwrap();
-        let (surface_range, replacements, hit_range, updated_hits) =
+        let super::super::CanvasSplice { surface_range, surfaces: replacements, hit_range, hits: updated_hits } =
             AppView::rebuild_layouts(&edited, page_id, Some(size_id), &surfaces, &hits, 2).unwrap();
         assert_eq!(surface_range, 1..2);
         assert_eq!(hit_range, 1..2);
         assert_eq!(updated_hits[0].element.id, id);
         let (mut full_surfaces, mut full_hits) = (vec![], vec![]);
-        AppView::build_page_surfaces(
-            &edited, &edited.pages[0], &empty, 2, (&mut full_surfaces, &mut full_hits), |_| {},
+        AppView::build_layout_surfaces(
+            &edited, &edited.pages[0], &edited.pages[0].sizes, &empty, 2, (&mut full_surfaces, &mut full_hits), |_| {},
         );
         surfaces.splice(surface_range, replacements);
         hits.splice(hit_range, updated_hits);
@@ -1830,7 +1914,7 @@ mod tests {
         let mut before = (vec![], vec![]);
         let empty = BTreeMap::new();
         for page in &project.pages {
-            AppView::build_page_surfaces(&project, page, &empty, 1, (&mut before.0, &mut before.1), |_| {});
+            AppView::build_layout_surfaces(&project, page, &page.sizes, &empty, 1, (&mut before.0, &mut before.1), |_| {});
         }
         let original_other = before.0.iter().find(|s| s.page == page_ids[1]).unwrap().svg.clone();
         let element = &project.pages[0].sizes[0].elements[0];
@@ -1867,12 +1951,12 @@ mod tests {
         let hit_range = page_run(&before.1, |h| h.page == changed_page).unwrap();
         let previous = before.0.iter().map(|s| ((s.page, s.size), s.clone())).collect();
         let mut changed = (vec![], vec![]);
-        AppView::build_page_surfaces(&edit, &edit.pages[0], &previous, 2, (&mut changed.0, &mut changed.1), |_| {});
+        AppView::build_layout_surfaces(&edit, &edit.pages[0], &edit.pages[0].sizes, &previous, 2, (&mut changed.0, &mut changed.1), |_| {});
         before.0.splice(surface_range, changed.0);
         before.1.splice(hit_range, changed.1);
         let mut full = (vec![], vec![]);
         for page in &edit.pages {
-            AppView::build_page_surfaces(&edit, page, &previous, 2, (&mut full.0, &mut full.1), |_| {});
+            AppView::build_layout_surfaces(&edit, page, &page.sizes, &previous, 2, (&mut full.0, &mut full.1), |_| {});
         }
         assert_eq!(before.0.len(), full.0.len());
         for (a, b) in before.0.iter().zip(&full.0) {
@@ -2060,8 +2144,8 @@ mod tests {
                     let offset = (y + row) * stride + x;
                     let expected = &full[offset..offset + width];
                     for (col, (actual, expected)) in pixels
-                        .chunks_exact(4)
-                        .zip(expected.chunks_exact(4))
+                        .as_chunks::<4>().0.iter()
+                        .zip(expected.as_chunks::<4>().0.iter())
                         .enumerate()
                     {
                         let premultiplied_delta = |channel: usize| {
@@ -2102,7 +2186,7 @@ mod tests {
                 let fused = fused.as_bytes(0).unwrap();
                 let legacy = legacy.as_bytes(0).unwrap();
                 assert_eq!(fused, legacy);
-                for pixel in legacy.chunks_exact(4) {
+                for pixel in legacy.as_chunks::<4>().0 {
                     alpha_classes[match pixel[3] {
                         0 => 0,
                         255 => 1,
@@ -2173,5 +2257,11 @@ mod parsed_artwork_tests {
         let invalid: Arc<str> = Arc::from("not svg");
         assert!(cached_tile_artwork(&mut cache, &invalid).is_none());
         assert!(cache.is_none());
+    }
+
+    #[test]
+    fn one_pixel_caret_blink_patch_never_rounds_away_at_fractional_zoom() {
+        let (_, width) = super::browser_patch_axis(100.6, 50.0, 0.85, 0.5, 1.0);
+        assert!(width > 0.5, "1px CEF caret patch must stay at least 1 device pixel wide");
     }
 }

@@ -19,6 +19,16 @@ use serde_json::Value;
 use std::time::Duration;
 use tokio::{sync::watch, time::Instant};
 
+struct ResponseSubmission<'a> {
+    authentication: AuthenticationMethod,
+    job_id: uuid::Uuid,
+    requirements_sha256: &'a str,
+    settings: &'a ProviderSettings,
+    key: &'a ApiKey,
+    cancellation: &'a CancellationToken,
+    body: Vec<u8>,
+}
+
 
 #[derive(Clone)]
 pub struct CancellationToken(watch::Sender<bool>);
@@ -274,13 +284,15 @@ impl OpenAiClient {
         async {
             let body = prepare_body(authentication, snapshot, mode, schema, settings)?;
             self.submit_body(
-                authentication,
-                snapshot.job_id,
-                &snapshot.sha256,
-                settings,
-                key,
-                cancellation,
-                body,
+                ResponseSubmission {
+                    authentication,
+                    job_id: snapshot.job_id,
+                    requirements_sha256: &snapshot.sha256,
+                    settings,
+                    key,
+                    cancellation,
+                    body,
+                },
                 progress,
             )
             .await
@@ -306,13 +318,15 @@ impl OpenAiClient {
         let result = async {
             let body = prepare_identity_body(authentication, snapshot, schema, settings, images)?;
             self.submit_body(
-                authentication,
-                snapshot.job_id,
-                &snapshot.sha256,
-                settings,
-                key,
-                cancellation,
-                body,
+                ResponseSubmission {
+                    authentication,
+                    job_id: snapshot.job_id,
+                    requirements_sha256: &snapshot.sha256,
+                    settings,
+                    key,
+                    cancellation,
+                    body,
+                },
                 progress,
             )
             .await
@@ -323,15 +337,18 @@ impl OpenAiClient {
 
     async fn submit_body(
         &self,
-        authentication: AuthenticationMethod,
-        job_id: uuid::Uuid,
-        requirements_sha256: &str,
-        settings: &ProviderSettings,
-        key: &ApiKey,
-        cancellation: &CancellationToken,
-        body: Vec<u8>,
+        submission: ResponseSubmission<'_>,
         progress: impl Fn(ProviderProgress) + Send + Sync,
     ) -> Result<ProviderResponse> {
+        let ResponseSubmission {
+            authentication,
+            job_id,
+            requirements_sha256,
+            settings,
+            key,
+            cancellation,
+            body,
+        } = submission;
         if cancellation.is_cancelled() {
             return Err(ProviderError::before(ErrorKind::Cancelled));
         }

@@ -16,11 +16,21 @@ pub(crate) fn padding(element: &Element) -> ElementPadding {
 pub(crate) fn clips_content(kind: &ElementKind) -> bool {
     !matches!(
         kind,
-        ElementKind::Box | ElementKind::Group | ElementKind::Line
+        ElementKind::Box | ElementKind::Group | ElementKind::Line | ElementKind::Path { .. }
     )
 }
+pub(crate) fn element_clips_content(element: &Element) -> bool {
+    if element.kind.holds_children() {
+        element.style.overflow.clips()
+    } else {
+        clips_content(&element.kind)
+    }
+}
 pub(crate) fn draws_border(kind: &ElementKind) -> bool {
-    !matches!(kind, ElementKind::Line | ElementKind::Group)
+    !matches!(
+        kind,
+        ElementKind::Line | ElementKind::Group | ElementKind::Path { .. }
+    )
 }
 pub(crate) fn generic_fallback(family: &str) -> &'static str {
     let lower = family.to_ascii_lowercase();
@@ -56,6 +66,9 @@ pub(crate) fn border_width(element: &Element) -> f64 {
 }
 pub(crate) fn visible_colour(value: &str) -> Option<crate::geometry::Rgba> {
     crate::geometry::Rgba::parse(value).filter(|colour| colour.a > 0.0)
+}
+pub(crate) fn visible_paint(value: &str) -> bool {
+    visible_colour(value).is_some() || crate::elements::CssGradient::parse(value).is_some()
 }
 
 pub(crate) fn text_of(element: &Element) -> Option<&str> {

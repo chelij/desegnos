@@ -2375,10 +2375,10 @@ mod tests {
                 socket.write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{data}",data.len()).as_bytes()).await.unwrap();
                 bytes
             });
-            let snapshot = crate::tests::snapshot(GenerationMode::Strict);
+            let snapshot = crate::tests::snapshot(GenerationMode::Element);
             let schema = desegnos_core::candidate_schema();
             let mut packet =
-                crate::request::request_content(&snapshot, GenerationMode::Strict, &schema)
+                crate::request::request_content(&snapshot, GenerationMode::Element, &schema)
                     .unwrap();
             packet.web_search = false;
             packet.parts.push(RequestPart::Image {
@@ -2417,7 +2417,7 @@ mod tests {
                 KeyAdapter::build(provider, &endpoint, false).unwrap()
             };
             let mut sent =
-                crate::request::request_content(&snapshot, GenerationMode::Strict, &schema)
+                crate::request::request_content(&snapshot, GenerationMode::Element, &schema)
                     .unwrap();
             sent.web_search = false;
             sent.parts.push(RequestPart::Image {
@@ -2805,11 +2805,11 @@ mod tests {
     }
     #[test]
     fn task_content_preserves_documents_metadata_images_and_search_in_each_wire_format() {
-        let snapshot = crate::tests::snapshot(GenerationMode::Strict);
+        let snapshot = crate::tests::snapshot(GenerationMode::Element);
         let schema = desegnos_core::candidate_schema();
         let image_uri = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
         let mut packet =
-            crate::request::request_content(&snapshot, GenerationMode::Strict, &schema).unwrap();
+            crate::request::request_content(&snapshot, GenerationMode::Element, &schema).unwrap();
         packet.parts.push(RequestPart::Image {
             uri: image_uri.into(),
             detail: "low",
@@ -2870,7 +2870,7 @@ mod tests {
 
     #[test]
     fn foreign_preflight_rejects_invalid_settings_packets_and_budgets() {
-        let snapshot = crate::tests::snapshot(GenerationMode::Strict);
+        let snapshot = crate::tests::snapshot(GenerationMode::Element);
         let schema = desegnos_core::candidate_schema();
         for id in [ProviderId::Anthropic, ProviderId::Google] {
             let client = ProviderClient::new(id, OpenAiClient::new().unwrap()).unwrap();
@@ -2884,11 +2884,11 @@ mod tests {
                 )
             };
             let settings = id.defaults();
-            assert!(estimate(&snapshot, GenerationMode::Strict, &settings).is_ok());
+            assert!(estimate(&snapshot, GenerationMode::Element, &settings).is_ok());
             let mut invalid = settings.clone();
             invalid.max_output_tokens = 0;
             assert_eq!(
-                estimate(&snapshot, GenerationMode::Strict, &invalid)
+                estimate(&snapshot, GenerationMode::Element, &invalid)
                     .unwrap_err()
                     .kind,
                 ErrorKind::InvalidSettings
@@ -2896,7 +2896,7 @@ mod tests {
             invalid = settings.clone();
             invalid.spending_limit_usd = f64::NAN;
             assert_eq!(
-                estimate(&snapshot, GenerationMode::Strict, &invalid)
+                estimate(&snapshot, GenerationMode::Element, &invalid)
                     .unwrap_err()
                     .kind,
                 ErrorKind::InvalidSettings
@@ -2904,13 +2904,13 @@ mod tests {
             invalid = settings.clone();
             invalid.spending_limit_usd = 0.000001;
             assert_eq!(
-                estimate(&snapshot, GenerationMode::Strict, &invalid)
+                estimate(&snapshot, GenerationMode::Element, &invalid)
                     .unwrap_err()
                     .kind,
                 ErrorKind::SpendingLimit
             );
             assert_eq!(
-                estimate(&snapshot, GenerationMode::Fuzzy, &settings)
+                estimate(&snapshot, GenerationMode::Page, &settings)
                     .unwrap_err()
                     .kind,
                 ErrorKind::InvalidRequirements
@@ -2918,7 +2918,7 @@ mod tests {
             let mut changed = snapshot.clone();
             changed.markdown.push('!');
             assert_eq!(
-                estimate(&changed, GenerationMode::Strict, &settings)
+                estimate(&changed, GenerationMode::Element, &settings)
                     .unwrap_err()
                     .kind,
                 ErrorKind::InvalidRequirements
@@ -2984,13 +2984,13 @@ mod tests {
                 }),
                 ..id.defaults()
             };
-            let frozen = crate::tests::snapshot(GenerationMode::Strict);
+            let frozen = crate::tests::snapshot(GenerationMode::Element);
             let response = client
                 .generate(
                     crate::GenerationRequest {
                         authentication: AuthenticationMethod::ApiKey,
                         snapshot: &frozen,
-                        mode: GenerationMode::Strict,
+                        mode: GenerationMode::Element,
                         schema: &desegnos_core::candidate_schema(),
                         settings: &settings,
                         key: &ApiKey::new("private-fixture-credential".into()).unwrap(),

@@ -277,7 +277,6 @@ def exercise_head_styles(exe, root, env, bridge):
         parent.postMessage({probe: {
           steps: ++steps, original: original === document.querySelector('#author'),
           managed: managed.length, connected: managed.every(node => node.isConnected),
-          foreignScript: Boolean(document.querySelector('#patched-script')),
         }}, 'desegnos-canvas://editor');
       });
     });
@@ -331,7 +330,7 @@ def exercise_head_styles(exe, root, env, bridge):
             if message.startswith("{"):
                 assert json.loads(message) == {
                     "steps": step, "original": True, "managed": managed_count,
-                    "connected": True, "foreignScript": False,
+                    "connected": True,
                 }, message
                 reported = True
             elif message == "head-style-ready":
@@ -350,8 +349,13 @@ def exercise_head_styles(exe, root, env, bridge):
                 f"Head-style step {step}: expected pixels {points}; painted {observed}"
             ) from error
 
+    previous = html()
+
     def patch(before="", after="", next_css=None):
-        worker.send("script", source=f"patchCanvas({json.dumps(next_css)},{json.dumps(html(before, after))},null,false,false)")
+        nonlocal previous
+        updated = html(before, after)
+        worker.send("script", source=f"patchCanvas({json.dumps(next_css)},{json.dumps(updated)},{json.dumps(previous)},false,false)")
+        previous = updated
 
     try:
         worker.send("init", root=str(root), csp=CSP, width=128, height=128, scale=1, active=True)
@@ -374,14 +378,118 @@ def exercise_head_styles(exe, root, env, bridge):
         see(2, 3, (34, 12, "f4892b"), *managed_colors)
         patch(first.replace("ac1923", "913ad1"),
               '<style media="screen">#order{background:#31ac91}</style>'
-              '<style media="print">#order{background:#ff0000}</style>'
-              '<script id="patched-script">throw Error("unexpected")</script>',
+              '<style media="print">#order{background:#ff0000}</style>',
               css.replace("1596cd", "2d430f"))
         see(3, 3, (12, 12, "913ad1"), (34, 12, "31ac91"), *managed_colors)
         patch()
         see(4, 3, (12, 12, "181818"), (34, 12, "2d430f"), *managed_colors)
         worker.finish(eof=True)
         print("Live CEF head styles added, updated and removed without reload; cascade and editor overlays preserved. EOF closed CEF normally.")
+    finally:
+        worker.close()
+
+
+def exercise_document_reload(exe, root, env, bridge):
+    host = """<!doctype html><style>html,body{margin:0}
+        iframe{position:absolute;inset:0;border:0}</style><iframe sandbox="allow-scripts"></iframe>
+        <script src="/bridge.js"></script><script>
+        addEventListener('message', event => {
+          if (event.source === document.querySelector('iframe').contentWindow
+              && ['tint:set', 'tint:17'].includes(event.data)) ipc.postMessage(event.data);
+        });
+        startCanvasHost('author-ready', 'desegnos-canvas://editor/page.html', [0,0,128,128,1]);
+        </script>"""
+    original = ('<!doctype html><html><head><style>body{margin:0;background:#234567}'
+                'body.changed{background:#765432}div{display:inline-block;width:32px;height:32px}'
+                '#head{background:var(--head-ink,#112233)}</style>'
+                '<script defer src="/page.js"></script></head>'
+                '<body><div id="head"></div><div id="script"></div></body></html>')
+    body_change = original.replace('<body>', '<body class="changed">')
+    head_change = body_change.replace(
+        '</head>', '<script>document.documentElement.style.setProperty("--head-ink","#cc8844")'
+        '</script></head>')
+    (root / "host.html").write_text(host, encoding="utf-8")
+    (root / "bridge.js").write_text(bridge, encoding="utf-8")
+    manifest = {route: {"file": name, "mime": mime} for route, name, mime in [
+        ("/__editor_canvas__", "host.html", "text/html"), ("/bridge.js", "bridge.js", "text/javascript"),
+        ("/page.html", "page0.html", "text/html"), ("/page.js", "script0.js", "text/javascript"),
+    ]}
+    worker = Worker(exe, root, env)
+    frame = bytearray(128 * 128 * 4)
+
+    def mount(html, color, revision):
+        page = f"page{revision}.html"
+        script = f"script{revision}.js"
+        (root / page).write_text(html.replace('<html>', '<script src="/bridge.js"></script><html>', 1),
+                                 encoding="utf-8")
+        (root / script).write_text(
+            f"const ink = '#{color}'; document.querySelector('#script').style.background=ink;"
+            "addEventListener('message', event => {"
+            "  if (event.data === 'tint-set') {"
+            "    window.tintSentinel = 17; parent.postMessage('tint:set', '*');"
+            "  } else if (event.data === 'tint-read')"
+            "    parent.postMessage('tint:' + window.tintSentinel, '*');"
+            "});",
+            encoding="utf-8",
+        )
+        manifest["/page.html"]["file"] = page
+        manifest["/page.js"]["file"] = script
+        worker.send("files", files=manifest)
+
+    def see(background, head, script, reload=False):
+        started, ready = False, reload is None
+
+        def match(event):
+            nonlocal started, ready
+            if event.get("message") == "author-ready:reload":
+                started = True
+            if event.get("message") == "author-ready":
+                ready = True
+            if event["event"] == "paint":
+                offset = 0
+                for x, y, width, height in event["rects"]:
+                    for row in range(y, y + height):
+                        at = (row * 128 + x) * 4
+                        frame[at:at + width * 4] = event["pixels"][offset:offset + width * 4]
+                        offset += width * 4
+            return ready and started == bool(reload) and all(
+                frame[(y * 128 + x) * 4:(y * 128 + x) * 4 + 4] == bytes.fromhex(ink)[::-1] + b"\xff"
+                for x, y, ink in [(90, 90, background), (10, 10, head), (40, 10, script)]
+            )
+
+        worker.wait(match)
+
+    try:
+        worker.send("init", root=str(root), csp=CSP, width=128, height=128, scale=1, active=True)
+        worker.wait(lambda event: event["event"] == "ready")
+        mount(original, "3888cc", 0)
+        worker.send("load", url=EDITOR)
+        see("234567", "112233", "3888cc")
+        worker.send("script", source="document.querySelector('iframe').contentWindow.postMessage('tint-set', '*')")
+        worker.ipc("tint:set")
+        tint = ('<svg data-desegnos-tint-defs="" width="0" height="0" style="position:absolute">'
+                '<defs><filter id="test-tint" color-interpolation-filters="sRGB">'
+                '<feColorMatrix type="matrix" values="0 0 0 0 .8 0 0 0 0 .5333 0 0 0 0 .2667 0 0 0 1 0"/>'
+                '</filter></defs></svg>')
+        tinted = original.replace("</body>", tint + "</body>")
+        css = "#script{filter:url(#test-tint)}"
+        worker.send("script", source=f"patchCanvas({json.dumps(css)},{json.dumps(tinted)},{json.dumps(original)},false,false)")
+        see("234567", "112233", "cc8844", reload=None)
+        worker.send("script", source="document.querySelector('iframe').contentWindow.postMessage('tint-read', '*')")
+        worker.ipc("tint:17")
+        worker.send("script", source=f"patchCanvas('',{json.dumps(original)},{json.dumps(tinted)},false,false)")
+        see("234567", "112233", "3888cc", reload=None)
+        mount(body_change, "3888cc", 1)
+        worker.send("script", source=f"patchCanvas(null,{json.dumps(body_change)},{json.dumps(original)},false,false)")
+        see("765432", "112233", "3888cc", reload=True)
+        mount(head_change, "3888cc", 2)
+        worker.send("script", source=f"patchCanvas(null,{json.dumps(head_change)},{json.dumps(body_change)},false,false)")
+        see("765432", "cc8844", "3888cc", reload=True)
+        mount(head_change, "aa7722", 3)
+        worker.send("script", source="patchCanvas(null,null,null,false,true)")
+        see("765432", "cc8844", "aa7722", reload=True)
+        worker.finish()
+        print("Live CEF patched Tint without reloading page script state and reapplied true document changes in its sandbox.")
     finally:
         worker.close()
 
@@ -400,4 +508,8 @@ if __name__ == "__main__":
         head_styles = root / "head-styles"
         head_styles.mkdir()
         bridge = Path(__file__).resolve().parents[2] / "crates/desegnos-ui/src/app/canvas_pane.js"
-        exercise_head_styles(exe, head_styles, environment, bridge.read_text(encoding="utf-8"))
+        source = bridge.read_text(encoding="utf-8")
+        exercise_head_styles(exe, head_styles, environment, source)
+        reload = root / "reload"
+        reload.mkdir()
+        exercise_document_reload(exe, reload, environment, source)

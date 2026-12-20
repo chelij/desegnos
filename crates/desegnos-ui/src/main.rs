@@ -12,6 +12,10 @@ use gpui::*;
 use gpui_component::Root;
 
 fn main() -> anyhow::Result<()> {
+    if std::env::args().any(|arg| arg == "--gpui-backend") {
+        desegnos_desktop::run_stdio_backend();
+        return Ok(());
+    }
     platform::init()?;
     let backend = backend::Backend::start()?;
     #[cfg(target_os = "linux")]
@@ -65,6 +69,9 @@ fn main() -> anyhow::Result<()> {
                 },
             )
             .expect("Desegnos couldn't open its editor window");
+            if let Some(ready_file) = std::env::var_os("DESEGNOS_LAUNCHER_READY_FILE") {
+                let _ = std::fs::write(ready_file, b"ready\n");
+            }
             cx.activate(true);
         });
     Ok(())

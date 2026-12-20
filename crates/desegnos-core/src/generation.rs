@@ -120,7 +120,9 @@ impl ElementUpdate {
             options: self.options,
             language: self.language,
             source: self.source,
+            path: None,
             picture_data_uri: None,
+            image_source: None,
             size_id: self.size_id,
         }
     }

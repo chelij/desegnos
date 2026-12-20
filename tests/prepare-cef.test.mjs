@@ -16,7 +16,7 @@ test('maps supported desktop targets to pinned binary distributions', () => {
   assert.throws(() => cefPlatform('linux', 'x64', 'x86_64-pc-windows-msvc'), /Unsupported CEF build/);
 });
 
-test('maps staged runtime into relocatable Tauri installer resources', () => {
+test('maps staged runtime into relocatable installer resources', () => {
   const runtime = join('target folder', 'release', 'cef');
   const linux = cefBundleConfig(runtime, 'x86_64-unknown-linux-gnu');
   assert.deepEqual(linux.resources, { [runtime]: 'cef/' });

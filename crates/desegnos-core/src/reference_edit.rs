@@ -35,8 +35,8 @@ impl Project {
         }
         if let ReferenceKind::Image { picture, .. } = &mut item.kind {
             if let Some(uri) = picture_data_uri {
-                let id = crate::project_assets::store_picture_uri(&uri)?;
-                self.pictures.insert(id, std::sync::Arc::from(uri.as_str()));
+                let (id, data) = crate::project_assets::store_picture_data(&uri)?;
+                self.pictures.insert(id, data);
                 *picture = id;
             }
         } else {

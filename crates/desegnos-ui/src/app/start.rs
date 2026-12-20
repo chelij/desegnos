@@ -96,8 +96,30 @@ impl AppView {
         cx.notify();
     }
 
+    fn blocks_start_actions(command: &str) -> bool {
+        matches!(
+            command,
+            "new_untitled_project"
+                | "open_project"
+                | "open_recent_project"
+                | "recover_project"
+                | "dismiss_recovery"
+                | "switch_project"
+                | "close_project"
+                | "set_project_location"
+        )
+    }
+
     fn start_busy(&self) -> bool {
-        self.native_busy || !self.pending.is_empty() || !self.native_queue.is_empty()
+        self.native_busy
+            || self
+                .pending
+                .iter()
+                .any(|p| Self::blocks_start_actions(&p.command))
+            || self
+                .native_queue
+                .iter()
+                .any(|(command, _, _)| Self::blocks_start_actions(command))
     }
 
     fn recovery_confirmation(ids: &[String], busy: bool, cx: &Context<Self>) -> Div {
@@ -367,7 +389,7 @@ impl AppView {
             .px(px(theme::SPACE_4))
             .rounded(px(theme::RADIUS_SM))
             .border_1()
-            .border_color(t.accent_mix_32)
+            .border_color(t.accent_border_subtle)
             .bg(t.selected)
             .child(icon("home", 16., t.accent_ink));
         nav = nav.child(if narrow {
@@ -622,20 +644,27 @@ impl AppView {
                 let name = recovery["name"].as_str().unwrap_or("Untitled").to_owned();
                 let edited = edited_ago(recovery["editedAtMs"].as_u64().unwrap_or(0));
                 let saved = recovery["savedPath"].as_str().map(str::to_owned);
-                let subtitle = match &saved {
-                    Some(path) => format!(
-                        "{edited} · {}",
-                        path.rsplit(['/', '\\']).next().unwrap_or(path)
-                    ),
-                    None => format!("{edited} · Never saved"),
+                let location_label = match &saved {
+                    Some(path) => path.rsplit(['/', '\\']).next().unwrap_or(path).to_owned(),
+                    None => "Never saved".to_owned(),
                 };
                 let mut line = div()
                     .id(SharedString::from(format!("recovery-note-{id}")))
-                    .mt(px(3.))
-                    .truncate()
+                    .mt(px(theme::SPACE_1))
+                    .flex()
+                    .items_center()
+                    .gap(px(theme::SPACE_4))
+                    .min_w(px(0.))
                     .text_size(px(theme::TEXT_SM))
-                    .text_color(t.muted)
-                    .child(subtitle);
+                    .child(div().flex_none().text_color(t.muted).child(edited))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .truncate()
+                            .text_color(t.faint)
+                            .child(location_label),
+                    );
                 if let Some(path) = saved {
                     line = line.tooltip(ui::tip(path));
                 }

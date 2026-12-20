@@ -1,7 +1,8 @@
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, HashSet, VecDeque},
+    fs::File,
     future::poll_fn,
-    io::{BufRead, BufReader, Read, Write},
+    io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{Arc, Mutex, mpsc},
@@ -18,6 +19,9 @@ use serde_json::{Value, json};
 const MAX_PIXELS: usize = 4_200_000;
 const MAX_HEADER: usize = 64 * 1024;
 const MAX_EVENTS: usize = 128;
+const PIPE_READ_BUFFER: usize = 256 * 1024;
+const SHM_SLOTS: usize = 2;
+const SHM_READ_BUFFER: usize = 4 * 1024 * 1024;
 
 pub(super) fn executable() -> Option<&'static Path> {
     static EXECUTABLE: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
@@ -80,16 +84,116 @@ pub(super) enum Event {
     Error(String),
 }
 
+#[derive(Clone)]
+pub(super) struct DirtyPatch {
+    pub rect: [usize; 4],
+    pub image: Arc<RenderImage>,
+}
+
+pub(super) enum PaintContent {
+    Full(Arc<RenderImage>),
+    Patches(Vec<DirtyPatch>),
+}
+
 pub(super) struct Paint {
     pub generation: i32,
     pub dimensions: [usize; 2],
-    pub image: Arc<RenderImage>,
+    pub content: PaintContent,
+}
+
+struct PendingPatch {
+    rect: [usize; 4],
+    bgra: Vec<u8>,
+}
+
+enum PendingFrame {
+    Full {
+        generation: i32,
+        width: usize,
+        height: usize,
+        bgra: Vec<u8>,
+    },
+    Patches {
+        generation: i32,
+        width: usize,
+        height: usize,
+        patches: Vec<PendingPatch>,
+    },
+}
+
+impl PendingFrame {
+    fn into_paint(self) -> Paint {
+        match self {
+            Self::Full {
+                generation,
+                width,
+                height,
+                bgra,
+            } => {
+                let pixels =
+                    image::RgbaImage::from_raw(width as u32, height as u32, bgra)
+                        .expect("validated CEF image");
+                Paint {
+                    generation,
+                    dimensions: [width, height],
+                    content: PaintContent::Full(Arc::new(RenderImage::new([image::Frame::new(
+                        pixels,
+                    )]))),
+                }
+            }
+            Self::Patches {
+                generation,
+                width,
+                height,
+                patches,
+            } => {
+                let images = patches
+                    .into_iter()
+                    .map(|patch| {
+                        let [_, _, w, h] = patch.rect;
+                        let pixels = image::RgbaImage::from_raw(w as u32, h as u32, patch.bgra)
+                            .expect("validated CEF dirty patch");
+                        DirtyPatch {
+                            rect: patch.rect,
+                            image: Arc::new(RenderImage::new([image::Frame::new(pixels)])),
+                        }
+                    })
+                    .collect();
+                Paint {
+                    generation,
+                    dimensions: [width, height],
+                    content: PaintContent::Patches(images),
+                }
+            }
+        }
+    }
+}
+
+struct PublishedFrame {
+    width: usize,
+    height: usize,
+    base: Arc<RenderImage>,
+    patches: Vec<DirtyPatch>,
+}
+
+impl PublishedFrame {
+    fn append_patches(&mut self, incoming: &[DirtyPatch]) {
+        for patch in incoming {
+            let [nx, ny, nw, nh] = patch.rect;
+            self.patches.retain(|old| {
+                let [ox, oy, ow, oh] = old.rect;
+                !(ox >= nx && oy >= ny && ox + ow <= nx + nw && oy + oh <= ny + nh)
+            });
+            self.patches.push(patch.clone());
+        }
+    }
 }
 
 #[derive(Default)]
 struct Pending {
     events: VecDeque<Event>,
-    frame: Option<Paint>,
+    frame: Option<PendingFrame>,
+    published: Option<PublishedFrame>,
     waker: Option<Waker>,
     closed: bool,
 }
@@ -110,16 +214,52 @@ impl Inbox {
         }
     }
 
+    fn reclaim_for(&self, frame: &mut FrameBuffer) {
+        let Ok(mut queue) = self.0.lock() else {
+            return;
+        };
+        if let Some(pending) = queue.frame.take() {
+            frame.reclaim(pending);
+        }
+        if let Some(ref published) = queue.published
+            && (frame.width, frame.height) == (published.width, published.height)
+            && frame.staged.is_none()
+        {
+            frame.last = Some(Arc::clone(&published.base));
+            frame.published_patches = published.patches.clone();
+        }
+    }
+
     pub(super) async fn next(&self) -> Option<(VecDeque<Event>, Option<Paint>)> {
         poll_fn(|cx| {
             let Ok(mut queue) = self.0.lock() else {
                 return Poll::Ready(None);
             };
             if !queue.events.is_empty() || queue.frame.is_some() {
-                return Poll::Ready(Some((
-                    std::mem::take(&mut queue.events),
-                    queue.frame.take(),
-                )));
+                let events = std::mem::take(&mut queue.events);
+                let paint = queue.frame.take().map(|pending| {
+                    let paint = pending.into_paint();
+                    match &paint.content {
+                        PaintContent::Full(image) => {
+                            queue.published = Some(PublishedFrame {
+                                width: paint.dimensions[0],
+                                height: paint.dimensions[1],
+                                base: Arc::clone(image),
+                                patches: Vec::new(),
+                            });
+                        }
+                        PaintContent::Patches(patches) => {
+                            if let Some(published) = queue.published.as_mut()
+                                && (published.width, published.height)
+                                    == (paint.dimensions[0], paint.dimensions[1])
+                            {
+                                published.append_patches(patches);
+                            }
+                        }
+                    }
+                    paint
+                });
+                return Poll::Ready(Some((events, paint)));
             }
             if queue.closed {
                 return Poll::Ready(None);
@@ -131,14 +271,55 @@ impl Inbox {
     }
 }
 
+const MAX_STAGED_PATCHES: usize = 16;
+
+fn blit_bgra_rect(dst: &mut [u8], width: usize, rect: [usize; 4], src: &[u8]) {
+    let [px, py, pw, ph] = rect;
+    let row_bytes = pw * 4;
+    for row in 0..ph {
+        let dst_off = ((py + row) * width + px) * 4;
+        let src_off = row * row_bytes;
+        dst[dst_off..dst_off + row_bytes].copy_from_slice(&src[src_off..src_off + row_bytes]);
+    }
+}
+
 #[derive(Default)]
 struct FrameBuffer {
     width: usize,
     height: usize,
-    bgra: Vec<u8>,
+    staged: Option<Vec<u8>>,
+    staged_patches: Vec<PendingPatch>,
+    last: Option<Arc<RenderImage>>,
+    published_patches: Vec<DirtyPatch>,
 }
 
 impl FrameBuffer {
+    fn reclaim(&mut self, pending: PendingFrame) {
+        match pending {
+            PendingFrame::Full {
+                width,
+                height,
+                bgra,
+                ..
+            } => {
+                if (self.width, self.height) == (width, height) {
+                    self.staged = Some(bgra);
+                    self.staged_patches.clear();
+                }
+            }
+            PendingFrame::Patches {
+                width,
+                height,
+                patches,
+                ..
+            } => {
+                if (self.width, self.height) == (width, height) {
+                    self.staged_patches = patches;
+                }
+            }
+        }
+    }
+
     fn update(
         &mut self,
         read: &mut impl Read,
@@ -168,29 +349,153 @@ impl FrameBuffer {
             count == bytes && count <= MAX_PIXELS * 4,
             "Invalid CEF paint payload size"
         );
-        if (self.width, self.height) != (width, height) {
-            ensure!(
-                rects == [[0, 0, width, height]],
-                "The first CEF paint must cover the full surface"
-            );
-            self.width = width;
-            self.height = height;
-            self.bgra.resize(pixels * 4, 0);
-        }
-        for &[x, y, w, h] in rects {
-            for row in y..y + h {
-                let offset = (row * width + x) * 4;
-                read.read_exact(&mut self.bgra[offset..offset + w * 4])?;
+        let full_frame = rects == [[0, 0, width, height]];
+        let total_bytes = pixels * 4;
+        if (self.width, self.height) == (width, height)
+            && self.staged.is_none()
+            && !full_frame
+            && self.last.is_some()
+        {
+            let queued_bytes: usize = self.staged_patches.iter().map(|p| p.bgra.len()).sum();
+            if self.published_patches.len() + self.staged_patches.len() + rects.len()
+                <= MAX_STAGED_PATCHES
+                && queued_bytes.saturating_add(bytes) * 2 < total_bytes
+            {
+                for &[x, y, w, h] in rects {
+                    let mut patch = vec![0u8; w * h * 4];
+                    read.read_exact(&mut patch)?;
+                    self.staged_patches.push(PendingPatch {
+                        rect: [x, y, w, h],
+                        bgra: patch,
+                    });
+                }
+                return Ok(());
             }
         }
+        let mut bgra = if (self.width, self.height) != (width, height) {
+            ensure!(
+                full_frame,
+                "The first CEF paint must cover the full surface"
+            );
+            self.last = None;
+            self.published_patches.clear();
+            self.staged_patches.clear();
+            let mut buf = self.staged.take().unwrap_or_default();
+            buf.resize(total_bytes, 0);
+            buf
+        } else if let Some(buf) = self.staged.take() {
+            buf
+        } else if full_frame {
+            self.published_patches.clear();
+            self.staged_patches.clear();
+            vec![0u8; total_bytes]
+        } else {
+            let previous = self
+                .last
+                .as_ref()
+                .and_then(|image| image.as_bytes(0))
+                .filter(|raw| raw.len() == total_bytes)
+                .context("Missing previous CEF frame for dirty rectangle update")?;
+            let mut buf = previous.to_vec();
+            for patch in self.published_patches.drain(..) {
+                if let Some(bytes) = patch.image.as_bytes(0) {
+                    blit_bgra_rect(&mut buf, width, patch.rect, bytes);
+                }
+            }
+            for patch in self.staged_patches.drain(..) {
+                blit_bgra_rect(&mut buf, width, patch.rect, &patch.bgra);
+            }
+            buf
+        };
+        for &[x, y, w, h] in rects {
+            if x == 0 && w == width {
+                let start = y * width * 4;
+                let end = (y + h) * width * 4;
+                read.read_exact(&mut bgra[start..end])?;
+            } else {
+                let row_bytes = w * 4;
+                for row in y..y + h {
+                    let offset = (row * width + x) * 4;
+                    read.read_exact(&mut bgra[offset..offset + row_bytes])?;
+                }
+            }
+        }
+        self.width = width;
+        self.height = height;
+        self.staged = Some(bgra);
+        self.last = None;
         Ok(())
     }
 
-    fn image(&self) -> Arc<RenderImage> {
-        let pixels =
-            image::RgbaImage::from_raw(self.width as u32, self.height as u32, self.bgra.clone())
+    fn take_pending(&mut self, generation: i32) -> PendingFrame {
+        if let Some(bgra) = self.staged.take() {
+            self.staged_patches.clear();
+            PendingFrame::Full {
+                generation,
+                width: self.width,
+                height: self.height,
+                bgra,
+            }
+        } else {
+            PendingFrame::Patches {
+                generation,
+                width: self.width,
+                height: self.height,
+                patches: std::mem::take(&mut self.staged_patches),
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn take_image(&mut self) -> Arc<RenderImage> {
+        if let Some(bgra) = self.staged.take() {
+            let pixels = image::RgbaImage::from_raw(self.width as u32, self.height as u32, bgra)
                 .expect("validated CEF image");
-        Arc::new(RenderImage::new([image::Frame::new(pixels)]))
+            let image = Arc::new(RenderImage::new([image::Frame::new(pixels)]));
+            self.last = Some(Arc::clone(&image));
+            image
+        } else {
+            Arc::clone(self.last.as_ref().expect("CEF frame"))
+        }
+    }
+
+    #[cfg(test)]
+    fn pixels(&self) -> &[u8] {
+        if let Some(bgra) = self.staged.as_deref() {
+            bgra
+        } else {
+            self.last
+                .as_ref()
+                .and_then(|image| image.as_bytes(0))
+                .unwrap_or(&[])
+        }
+    }
+}
+
+struct ShmSlots {
+    root: PathBuf,
+    files: [Option<BufReader<File>>; SHM_SLOTS],
+}
+
+impl ShmSlots {
+    fn new(root: PathBuf) -> Self {
+        Self {
+            root,
+            files: std::array::from_fn(|_| None),
+        }
+    }
+
+    fn reader(&mut self, slot: usize) -> Result<&mut BufReader<File>> {
+        ensure!(slot < SHM_SLOTS, "Invalid CEF shared-memory frame slot");
+        if self.files[slot].is_none() {
+            let path = self.root.join(format!(".frame-{slot}"));
+            let file = File::open(&path)
+                .with_context(|| format!("Could not open CEF frame slot {}", path.display()))?;
+            self.files[slot] = Some(BufReader::with_capacity(SHM_READ_BUFFER, file));
+        }
+        let reader = self.files[slot].as_mut().expect("opened slot");
+        reader.seek(SeekFrom::Start(0))?;
+        Ok(reader)
     }
 }
 
@@ -211,13 +516,21 @@ enum WireEvent {
         height: usize,
         rects: Vec<[usize; 4]>,
         bytes: usize,
+        #[serde(default)]
+        slot: Option<usize>,
     },
 }
 
-fn read_events(stdout: impl Read, inbox: &Inbox) -> Result<()> {
-    let mut read = BufReader::new(stdout);
+fn read_events(
+    stdout: impl Read,
+    inbox: &Inbox,
+    root: PathBuf,
+    ack: &mpsc::Sender<CommandMessage>,
+) -> Result<()> {
+    let mut read = BufReader::with_capacity(PIPE_READ_BUFFER, stdout);
     let mut line = Vec::new();
     let mut frame = FrameBuffer::default();
+    let mut shm = ShmSlots::new(root);
     loop {
         line.clear();
         if (&mut read)
@@ -238,14 +551,21 @@ fn read_events(stdout: impl Read, inbox: &Inbox) -> Result<()> {
                 height,
                 rects,
                 bytes,
+                slot,
             } => {
-                frame.update(&mut read, width, height, &rects, bytes)?;
-                let paint = Paint {
-                    generation,
-                    dimensions: [width, height],
-                    image: frame.image(),
-                };
-                inbox.update(|queue| queue.frame = Some(paint));
+                inbox.reclaim_for(&mut frame);
+                if let Some(slot) = slot {
+                    let source = shm.reader(slot)?;
+                    let update = frame.update(source, width, height, &rects, bytes);
+                    let _ = ack.send(CommandMessage::Json(
+                        json!({"cmd":"frame_ack","slot":slot}),
+                    ));
+                    update?;
+                } else {
+                    frame.update(&mut read, width, height, &rects, bytes)?;
+                }
+                let pending = frame.take_pending(generation);
+                inbox.update(|queue| queue.frame = Some(pending));
                 continue;
             }
             WireEvent::Ready => Event::Ready,
@@ -274,11 +594,14 @@ enum CommandMessage {
 struct Files {
     root: PathBuf,
     files: BTreeMap<String, (String, Arc<Vec<u8>>)>,
+    retired: Vec<String>,
 }
 
 impl Files {
     fn update(&mut self, entries: Vec<Asset>) -> Result<Value> {
         let mut manifest = serde_json::Map::new();
+        let mut newly_retired = Vec::new();
+        let mut active_names = HashSet::new();
         for Asset { path, mime, bytes } in entries {
             let name = if let Some((name, previous)) = self.files.get(&path)
                 && (Arc::ptr_eq(previous, &bytes) || previous.as_slice() == bytes.as_slice())
@@ -287,12 +610,27 @@ impl Files {
             } else {
                 let name = uuid::Uuid::new_v4().to_string();
                 std::fs::write(self.root.join(&name), bytes.as_slice())?;
-                self.files.insert(path.clone(), (name.clone(), bytes));
+                if let Some((old_name, _)) = self.files.insert(path.clone(), (name.clone(), bytes))
+                {
+                    newly_retired.push(old_name);
+                }
                 name
             };
+            active_names.insert(name.clone());
             manifest.insert(path, json!({ "file":name, "mime":mime }));
         }
-        self.files.retain(|path, _| manifest.contains_key(path));
+        self.files.retain(|path, (old_name, _)| {
+            let keep = manifest.contains_key(path);
+            if !keep {
+                newly_retired.push(old_name.clone());
+            }
+            keep
+        });
+        for stale in std::mem::replace(&mut self.retired, newly_retired) {
+            if !active_names.contains(&stale) {
+                let _ = std::fs::remove_file(self.root.join(&stale));
+            }
+        }
         Ok(json!({ "cmd":"files", "files":manifest }))
     }
 }
@@ -309,6 +647,23 @@ struct WorkerProcess {
     root: PathBuf,
 }
 
+fn browser_temp_root(temp: &Path, name: &str) -> PathBuf {
+    let root = temp.join(name);
+    #[cfg(target_os = "linux")]
+    {
+        // Leave room in Linux's 108-byte sun_path (including NUL) for
+        // Chromium's own temporary directory name and SingletonSocket.
+        const MAX_CEF_TEMP_ROOT_BYTES: usize = 48;
+        if !root.is_absolute()
+            || root.to_str().is_none()
+            || root.as_os_str().len() > MAX_CEF_TEMP_ROOT_BYTES
+        {
+            return Path::new("/tmp").join(name);
+        }
+    }
+    root
+}
+
 impl Worker {
     pub(super) fn start(
         binary: &Path,
@@ -316,10 +671,50 @@ impl Worker {
         dark: bool,
         active: bool,
     ) -> Result<(Self, Arc<Inbox>)> {
-        // Chromium also creates Unix sockets under TMPDIR. Leave room for its
-        // socket name while keeping its temporary files inside the owned root.
+        Self::start_inner(
+            binary,
+            viewport,
+            dark,
+            active,
+            desegnos_core::CanvasDocument::CSP,
+            None,
+        )
+    }
+
+    pub(super) fn start_preview(
+        binary: &Path,
+        viewport: Viewport,
+        dark: bool,
+        active: bool,
+        preview_origin: &str,
+        preview_token: &str,
+    ) -> Result<(Self, Arc<Inbox>)> {
+        let csp = format!(
+            "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; frame-src {preview_origin};"
+        );
+        Self::start_inner(
+            binary,
+            viewport,
+            dark,
+            active,
+            &csp,
+            Some((preview_origin, preview_token)),
+        )
+    }
+
+    fn start_inner(
+        binary: &Path,
+        viewport: Viewport,
+        dark: bool,
+        active: bool,
+        csp: &str,
+        preview: Option<(&str, &str)>,
+    ) -> Result<(Self, Arc<Inbox>)> {
         let suffix = uuid::Uuid::new_v4().simple().to_string();
-        let root = std::env::temp_dir().join(format!("desegnos-osr-{}", &suffix[..16]));
+        let root = browser_temp_root(
+            &std::env::temp_dir(),
+            &format!("desegnos-osr-{}", &suffix[..16]),
+        );
         let mut dir = std::fs::DirBuilder::new();
         #[cfg(unix)]
         {
@@ -350,8 +745,10 @@ impl Worker {
         let (tx, rx) = mpsc::channel();
         let inbox = Arc::new(Inbox::default());
         let watcher = inbox.clone();
+        let reader_root = root.clone();
+        let reader_ack = tx.clone();
         let reader = thread::spawn(move || {
-            let result = read_events(stdout, &watcher);
+            let result = read_events(stdout, &watcher, reader_root, &reader_ack);
             watcher.update(|queue| {
                 if let Err(err) = result {
                     queue.events.push_back(Event::Error(err.to_string()));
@@ -363,6 +760,7 @@ impl Worker {
         let mut files = Files {
             root: root.clone(),
             files: BTreeMap::new(),
+            retired: Vec::new(),
         };
         let writer = thread::spawn(move || {
             loop {
@@ -391,9 +789,17 @@ impl Worker {
         });
         let mut init = viewport.command("init");
         init["root"] = root.to_string_lossy().into_owned().into();
-        init["csp"] = desegnos_core::CanvasDocument::CSP.into();
+        init["csp"] = csp.into();
         init["dark"] = dark.into();
         init["active"] = active.into();
+        if let Some((origin, token)) = preview {
+            init["previewOrigin"] = origin.into();
+            init["previewToken"] = token.into();
+        }
+        #[cfg(unix)]
+        {
+            init["shm"] = true.into();
+        }
         let worker = Self {
             tx,
             process: Some(WorkerProcess {
@@ -435,6 +841,12 @@ impl Worker {
         let process = self.process.take()?;
         self.send(json!({"cmd":"close"}));
         Some(thread::spawn(move || process.reap()))
+    }
+
+    #[cfg(test)]
+    pub(super) fn dummy() -> Self {
+        let (tx, _rx) = mpsc::channel();
+        Self { tx, process: None }
     }
 }
 
@@ -483,6 +895,19 @@ impl Drop for Worker {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn chromium_socket_root_preserves_short_temp_path_but_bounds_utf8_bytes() {
+        let name = "desegnos-osr-0123456789abcdef";
+        let short = Path::new("/tmp/dgs-short");
+        assert_eq!(browser_temp_root(short, name), short.join(name));
+
+        // Short by character count, but long in the bytes used by sun_path.
+        let unicode = Path::new("/tmp").join("界".repeat(7));
+        assert_eq!(browser_temp_root(&unicode, name), Path::new("/tmp").join(name));
+        assert_eq!(browser_temp_root(Path::new("relative"), name), Path::new("/tmp").join(name));
+    }
+
     #[test]
     fn cef_frame_deltas_preserve_pixels_outside_dirty_rects() {
         let mut frame = FrameBuffer::default();
@@ -492,8 +917,8 @@ mod tests {
         frame
             .update(&mut [6u8; 8].as_slice(), 3, 2, &[[1, 0, 1, 2]], 8)
             .unwrap();
-        assert_eq!(&frame.bgra[..12], &[1, 1, 1, 1, 6, 6, 6, 6, 1, 1, 1, 1]);
-        assert_eq!(&frame.bgra[..12], &frame.bgra[12..]);
+        assert_eq!(&frame.pixels()[..12], &[1, 1, 1, 1, 6, 6, 6, 6, 1, 1, 1, 1]);
+        assert_eq!(&frame.pixels()[..12], &frame.pixels()[12..]);
         assert!(
             frame
                 .update(&mut [].as_slice(), 3, 2, &[[2, 0, 2, 1]], 8)
@@ -504,5 +929,185 @@ mod tests {
                 .update(&mut [].as_slice(), 4, 2, &[[0, 0, 1, 2]], 8)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn cef_frame_handoff_moves_full_frame_without_cloning_and_patches_after_publish() {
+        let mut frame = FrameBuffer::default();
+        frame
+            .update(&mut [2u8; 24].as_slice(), 3, 2, &[[0, 0, 3, 2]], 24)
+            .unwrap();
+        let staged_ptr = frame.staged.as_ref().unwrap().as_ptr();
+        let first = frame.take_image();
+        // Zero-clone handoff: RenderImage owns the exact allocation produced by update().
+        assert_eq!(first.as_bytes(0).unwrap().as_ptr(), staged_ptr);
+        assert!(frame.staged.is_none());
+
+        // Dirty-rect update after publish emits a sub-rect patch without copying or re-uploading the full frame.
+        frame
+            .update(&mut [9u8; 8].as_slice(), 3, 2, &[[1, 0, 1, 2]], 8)
+            .unwrap();
+        assert!(
+            frame.staged.is_none(),
+            "post-publication small dirty rect must not allocate a full-frame buffer"
+        );
+        let paint = frame.take_pending(2).into_paint();
+        assert_eq!(first.as_bytes(0).unwrap(), &[2u8; 24]);
+        match paint.content {
+            PaintContent::Patches(patches) => {
+                assert_eq!(patches.len(), 1);
+                assert_eq!(patches[0].rect, [1, 0, 1, 2]);
+                assert_eq!(patches[0].image.as_bytes(0).unwrap(), &[9u8; 8]);
+            }
+            PaintContent::Full(_) => panic!("expected dirty-rect patch, not full-frame upload"),
+        }
+    }
+
+    #[test]
+    fn published_dirty_patch_survives_subsequent_disjoint_full_fallback() {
+        use std::future::Future as _;
+        let poll_next = |inbox: &Inbox| {
+            let mut fut = std::pin::pin!(inbox.next());
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            match fut.as_mut().poll(&mut cx) {
+                Poll::Ready(item) => item.unwrap().1.unwrap(),
+                Poll::Pending => panic!("expected ready paint"),
+            }
+        };
+        let inbox = Inbox::default();
+        let mut frame = FrameBuffer::default();
+
+        // 1. Publish a 4x4 base frame (all bytes = 2) and keep the RenderImage held.
+        frame
+            .update(&mut [2u8; 64].as_slice(), 4, 4, &[[0, 0, 4, 4]], 64)
+            .unwrap();
+        let pending = frame.take_pending(1);
+        inbox.update(|queue| queue.frame = Some(pending));
+        let PaintContent::Full(held_base) = poll_next(&inbox).content else {
+            panic!("expected Full base frame");
+        };
+
+        // 2. Publish a 1x1 dirty patch at (0, 0) (bytes = 9) while base is still held.
+        inbox.reclaim_for(&mut frame);
+        frame
+            .update(&mut [9u8; 4].as_slice(), 4, 4, &[[0, 0, 1, 1]], 4)
+            .unwrap();
+        let pending = frame.take_pending(2);
+        inbox.update(|queue| queue.frame = Some(pending));
+        let PaintContent::Patches(patches) = poll_next(&inbox).content else {
+            panic!("expected Patches for 1x1 dirty rect");
+        };
+        assert_eq!(patches.len(), 1);
+        assert_eq!(patches[0].rect, [0, 0, 1, 1]);
+
+        // 3. Submit a disjoint 4x2 dirty rect at (0, 2) (bytes = 7), hitting the 50% fallback.
+        inbox.reclaim_for(&mut frame);
+        frame
+            .update(&mut [7u8; 32].as_slice(), 4, 4, &[[0, 2, 4, 2]], 32)
+            .unwrap();
+        let pending = frame.take_pending(3);
+        inbox.update(|queue| queue.frame = Some(pending));
+        let PaintContent::Full(rebuilt) = poll_next(&inbox).content else {
+            panic!("expected Full fallback frame for 50% dirty rect");
+        };
+
+        // Original held base image is untouched.
+        assert_eq!(held_base.as_bytes(0).unwrap(), &[2u8; 64]);
+        let bytes = rebuilt.as_bytes(0).unwrap();
+        // (0, 0) retains the published 1x1 patch (9), (1, 0) retains base (2), rows 2..4 have (7).
+        assert_eq!(&bytes[0..4], &[9, 9, 9, 9]);
+        assert_eq!(&bytes[4..8], &[2, 2, 2, 2]);
+        assert_eq!(&bytes[32..64], &[7u8; 32]);
+    }
+
+    #[test]
+    fn cef_read_events_coalesces_unconsumed_frames_and_acks_shm_slots() {
+        let dir = std::env::temp_dir().join(format!(
+            "desegnos-shm-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(".frame-0"), [3u8; 24]).unwrap();
+        std::fs::write(dir.join(".frame-1"), [7u8; 8]).unwrap();
+
+        let stream = concat!(
+            "{\"event\":\"paint\",\"generation\":1,\"width\":3,\"height\":2,\"rects\":[[0,0,3,2]],\"bytes\":24,\"slot\":0}\n",
+            "{\"event\":\"paint\",\"generation\":2,\"width\":3,\"height\":2,\"rects\":[[1,0,1,2]],\"bytes\":8,\"slot\":1}\n",
+        );
+        let inbox = Inbox::default();
+        let (tx, rx) = mpsc::channel();
+        read_events(stream.as_bytes(), &inbox, dir.clone(), &tx).unwrap();
+
+        let acks: Vec<Value> = rx
+            .try_iter()
+            .map(|msg| match msg {
+                CommandMessage::Json(v) => v,
+                CommandMessage::Files(_) => panic!("unexpected files command"),
+            })
+            .collect();
+        assert_eq!(
+            acks,
+            vec![
+                json!({"cmd":"frame_ack","slot":0}),
+                json!({"cmd":"frame_ack","slot":1}),
+            ]
+        );
+
+        let pending = inbox.0.lock().unwrap().frame.take().unwrap();
+        let paint = pending.into_paint();
+        assert_eq!(paint.generation, 2);
+        let PaintContent::Full(image) = paint.content else {
+            panic!("expected coalesced full frame");
+        };
+        assert_eq!(
+            image.as_bytes(0).unwrap(),
+            &[
+                3, 3, 3, 3, 7, 7, 7, 7, 3, 3, 3, 3,
+                3, 3, 3, 3, 7, 7, 7, 7, 3, 3, 3, 3,
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cef_warm_file_updates_prune_retired_assets_instead_of_accumulating() {
+        let dir = std::env::temp_dir().join(format!(
+            "desegnos-files-prune-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut files = Files {
+            root: dir.clone(),
+            files: BTreeMap::new(),
+            retired: Vec::new(),
+        };
+        let unchanged = Arc::new(b"shared-bridge-script".to_vec());
+        for step in 0..20usize {
+            let entries = vec![
+                Asset {
+                    path: "/__editor_bridge__.js".into(),
+                    mime: "text/javascript",
+                    bytes: Arc::clone(&unchanged),
+                },
+                Asset {
+                    path: format!("/page-{step}.html"),
+                    mime: "text/html",
+                    bytes: Arc::new(format!("<h1>Page {step}</h1>").into_bytes()),
+                },
+                Asset {
+                    path: "/styles.css".into(),
+                    mime: "text/css",
+                    bytes: Arc::new(format!("body {{ opacity: 0.{step}; }}").into_bytes()),
+                },
+            ];
+            files.update(entries).unwrap();
+        }
+        let disk_count = std::fs::read_dir(&dir).unwrap().count();
+        // 3 active files + at most 2 retired files from the immediately preceding switch.
+        assert!(
+            disk_count <= 5,
+            "expected bounded retained asset files, found {disk_count}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

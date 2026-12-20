@@ -1,6 +1,5 @@
 // Matched cold/warm editor canvas compilation on a deterministic offline fixture.
 // Run in the normal editor dev profile: cargo run --locked -p desegnos-core --example canvas_compile_benchmark -- 20
-use base64::{Engine as _, engine::general_purpose::STANDARD};
 use desegnos_core::{
     Appearance, BoundaryKind, CanvasDocument, EditorCanvasCompiler, ElementKind, OutputType, Page,
     PageCode, PageSize, Project, Rect, ReferenceItem, ReferenceKind, Viewport, empty_element,
@@ -8,7 +7,6 @@ use desegnos_core::{
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::hint::black_box;
-use std::sync::Arc;
 use std::time::Instant;
 use uuid::Uuid;
 
@@ -58,10 +56,7 @@ fn fixture() -> Project {
         );
         project.pictures.insert(
             id(5, index),
-            Arc::from(format!(
-                "data:image/svg+xml;base64,{}",
-                STANDARD.encode(svg)
-            )),
+            desegnos_core::PictureData::from_bytes("image/svg+xml", svg.into_bytes()).unwrap(),
         );
     }
     for i in 0..PAGES {
@@ -170,7 +165,7 @@ fn fixture() -> Project {
             path: route(i),
             included: true,
             output: OutputType::Webpage,
-            sizes,
+            sizes: sizes.into(),
             background: "#ffffff".into(),
             appearance: None,
         });
@@ -278,7 +273,7 @@ fn main() {
             let mut project = model.clone();
             let layout = project.pages[0].sizes[variant].id;
             if kind == "code" {
-                project.pages[0].sizes[variant].code = Some(code(0));
+                project.pages[0].sizes[variant].code = Some(code(0).into());
             }
             let mut warm_compiler = EditorCanvasCompiler::default();
             let first = warm_compiler
@@ -300,7 +295,7 @@ fn main() {
                 if kind == "geometry" {
                     size.elements[n % BOXES].rect.x += 1.0 + n as f64 * 0.15;
                 } else {
-                    size.code = Some(code(n));
+                    size.code = Some(code(n).into());
                 }
                 let warm_snapshot = project.clone();
                 let cold_snapshot = project.clone();

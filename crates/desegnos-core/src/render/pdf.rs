@@ -88,7 +88,7 @@ pub(super) fn deck(scenes: &[Scene]) -> crate::Result<Vec<u8>> {
     }
     for (index, picture) in pictures.entries.iter().enumerate() {
         let id = first_picture + index * 2;
-        let (image, mask) = image_stream(&picture.mime, &picture.bytes, id + 1)?;
+        let (image, mask) = image_stream(picture.data.mime(), picture.data.bytes(), id + 1)?;
         writer.stream(id, image, true);
         if let Some(mask) = mask {
             writer.stream(id + 1, mask, true);
@@ -149,27 +149,29 @@ impl Alphas {
 }
 
 struct PictureResource {
-    mime: String,
-    bytes: Vec<u8>,
+    data: crate::PictureData,
     dimensions: Option<(f64, f64)>,
 }
 
 #[derive(Default)]
 struct Pictures {
     entries: Vec<PictureResource>,
-    indices: HashMap<(*const u8, usize), usize>,
+    projected: Vec<Picture>,
+    indices: HashMap<([u8; 32], std::sync::Arc<str>), usize>,
 }
 
 impl Pictures {
     fn register(&mut self, picture: &Picture) -> Option<(usize, Option<(f64, f64)>)> {
-        let key = (picture.uri.as_ptr(), picture.uri.len());
+        let key = (*picture.data.hash(), picture.data.mime_arc());
         let index = if let Some(&index) = self.indices.get(&key) {
             index
         } else {
-            let (mime, bytes) = crate::limits::decode_image_data_uri(&picture.uri).ok()?;
-            let dimensions = picture_dimensions(mime, &bytes);
+            let dimensions = picture_dimensions(picture.data.mime(), picture.data.bytes());
             let index = self.entries.len();
-            self.entries.push(PictureResource { mime: mime.to_owned(), bytes, dimensions });
+            self.entries.push(PictureResource {
+                data: picture.data.clone(),
+                dimensions,
+            });
             self.indices.insert(key, index);
             index
         };
@@ -224,8 +226,11 @@ impl Page<'_> {
         let Some((index, dimensions)) = self.pictures.register(picture) else {
             return;
         };
-        let (intrinsic_width, intrinsic_height) =
-            dimensions.unwrap_or((picture.width, picture.height));
+        let (intrinsic_width, intrinsic_height) = if picture.exact {
+            (picture.width, picture.height)
+        } else {
+            dimensions.unwrap_or((picture.width, picture.height))
+        };
         let scale_x = picture.width / intrinsic_width;
         let scale_y = picture.height / intrinsic_height;
         let scale = if picture.fits_inside() {
@@ -298,7 +303,7 @@ impl Page<'_> {
         let scene = self.scene;
         let (parent_opacity, parent_current) = (self.opacity, self.current);
         self.stream.push_str("q\n");
-        if let Some(transform) = group.transform {
+        if let Some(transform) = group.transform.filter(|t| t.projection.is_none()) {
             write_transform(&mut self.stream, scene, &transform);
         }
         if let Some(clip) = group.clip {
@@ -307,7 +312,14 @@ impl Page<'_> {
             self.stream.push_str("W n\n");
         }
         self.opacity = parent_opacity * group.alpha;
-        self.items(&group.items);
+        if let Some((matrix, rect)) = group.transform.and_then(|t| t.projection)
+            && let Some(image) = super::projected_picture(scene, &group.items, matrix, rect)
+        {
+            self.picture(&image);
+            self.pictures.projected.push(image);
+        } else {
+            self.items(&group.items);
+        }
         self.stream.push_str("Q\n");
         self.opacity = parent_opacity;
         self.current = parent_current;
@@ -332,6 +344,7 @@ fn shadow_path(shape: ShadowShape) -> Path {
     match shape {
         ShadowShape::Rect { rect, radius } => Path::rect(rect, radius),
         ShadowShape::Ellipse(rect) => Path::ellipse(rect),
+        ShadowShape::Path { rect, .. } => Path::rect(rect, 0.0),
     }
 }
 
@@ -350,6 +363,7 @@ impl ShadowImage {
         let (kind, radius) = match shadow.shape {
             ShadowShape::Rect { radius, .. } => (0, radius),
             ShadowShape::Ellipse(_) => (1, 0.0),
+            ShadowShape::Path { path_ref, .. } => (2 + path_ref as u64, 0.0),
         };
         [
             kind,
@@ -401,6 +415,15 @@ impl ShadowImage {
                 radius,
             },
             ShadowShape::Ellipse(_) => ShadowShape::Ellipse(local),
+            ShadowShape::Path {
+                path_ref,
+                stroke_width,
+                ..
+            } => ShadowShape::Path {
+                rect: local,
+                path_ref,
+                stroke_width,
+            },
         };
         let mut builder = tiny_skia::PathBuilder::new();
         let point = |p: Point| ((p.x * scale) as f32, (p.y * scale) as f32);
@@ -768,11 +791,12 @@ mod tests {
         let pixels = image::RgbaImage::from_raw(2, 1, vec![255, 0, 0, 0, 0, 255, 0, 128]).unwrap();
         pixels.write_to(&mut png, image::ImageFormat::Png).unwrap();
         let picture = Picture {
+            exact: false,
             x: 20.0,
             y: 20.0,
             width: 80.0,
             height: 40.0,
-            uri: crate::limits::image_data_uri("image/png", &png.into_inner()).into(),
+            data: crate::PictureData::from_bytes("image/png", png.into_inner()).unwrap(),
         };
         let mut preceding = shadow(0.0);
         preceding.shape = ShadowShape::Rect {
@@ -877,6 +901,7 @@ mod tests {
             &page,
             &LayerTransform {
                 extra: None,
+                projection: None,
                 sx: -1.0,
                 sy: 1.0,
                 degrees: 0.0,
@@ -900,6 +925,7 @@ mod tests {
         let mut stream = String::new();
         write_transform(&mut stream, &page, &LayerTransform {
             extra: Some(crate::LayerAffine([1., 0., 0.5, 1., 7., 4.])),
+            projection: None,
             sx: 1., sy: 1., degrees: 0., cx: 10., cy: 20., tx: 0., ty: 0.,
         });
         let [a, b, c, d, e, f]: [f64; 6] = stream.split_whitespace().take(6)
@@ -927,6 +953,7 @@ mod tests {
                 clip: None,
                 transform: Some(LayerTransform {
                     extra: None,
+                projection: None,
                     sx: 1.0,
                     sy: 1.0,
                     degrees: 30.0,
@@ -972,12 +999,26 @@ mod tests {
         let mask = ShadowImage::new(&shadow).unwrap();
         assert_eq!(mask.scale, 2.0 * SCALE);
         assert_eq!((mask.width, mask.height), (210, 210));
+        let scene = super::super::Scene {
+            width: 240.0,
+            height: 240.0,
+            background: super::super::Rgba {
+                r: 255,
+                g: 255,
+                b: 255,
+                a: 1.0,
+            },
+            paths: Vec::new(),
+            items: Vec::new(),
+            editor_badges: false,
+            bounds: std::collections::BTreeMap::new(),
+        };
         let svg = format!(
             "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"240\" height=\"240\">\
              <defs><filter id=\"blur0\" filterUnits=\"userSpaceOnUse\" \
              x=\"30\" y=\"30\" width=\"140\" height=\"140\">\
              <feGaussianBlur stdDeviation=\"10\"/></filter></defs>{}</svg>",
-            super::super::shadow_svg(&shadow, Some(0))
+            super::super::shadow_svg(&scene, &shadow, Some(0))
         );
         let png = super::super::rasterize(&svg, 240.0, 240.0).unwrap();
         let png = image::load_from_memory(&png).unwrap().to_rgba8();

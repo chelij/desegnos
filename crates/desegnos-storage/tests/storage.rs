@@ -43,6 +43,47 @@ fn project() -> Project {
 }
 
 #[test]
+fn ruler_guides_survive_saved_and_recovery_heads_without_changing_artwork() {
+    let directory = TempDir::new("ruler-guides");
+    let path = directory.path("Guides.desegnos");
+    let original = project();
+    assert!(!split_project(&original).unwrap().contains_key("ruler-guides"));
+
+    let guides = vec![
+        desegnos_core::RulerGuide { id: Uuid::new_v4(), horizontal: true, position: 145.5 },
+        desegnos_core::RulerGuide { id: Uuid::new_v4(), horizontal: false, position: -80. },
+    ];
+    let mut session = Session::new(original.clone()).unwrap();
+    session.execute(0, Command::SetRulerGuides { guides: guides.clone() }).unwrap();
+    let edited = session.project().clone();
+    assert_eq!(edited.pages, original.pages);
+    assert_eq!(edited.grid_settings, original.grid_settings);
+    session.undo().unwrap();
+    assert!(session.project().ruler_guides.is_empty());
+    session.redo().unwrap();
+    assert_eq!(session.project().ruler_guides, guides);
+    assert!(edited.apply(edited.revision, Command::SetRulerGuides {
+        guides: vec![guides[0], guides[0]],
+    }).is_err());
+    assert!(edited.apply(edited.revision, Command::SetRulerGuides {
+        guides: vec![desegnos_core::RulerGuide { position: f64::INFINITY, ..guides[0] }],
+    }).is_err());
+
+    let db = ProjectDatabase::create(&path, &original, 0).unwrap();
+    db.autosave(&edited, 10).unwrap();
+    assert_eq!(db.autosave_work().unwrap().unwrap().project.ruler_guides, guides);
+    assert!(db.load().unwrap().project.ruler_guides.is_empty(), "Autosave must not replace the saved head");
+    db.save(&edited, &[], Some("Changed ruler guides"), 20).unwrap();
+    drop(db);
+    let reopened = ProjectDatabase::open(&path).unwrap();
+    assert_eq!(reopened.load().unwrap().project.ruler_guides, guides);
+    let cleared = edited.apply(edited.revision, Command::SetRulerGuides { guides: vec![] }).unwrap();
+    reopened.save(&cleared, &[], Some("Cleared ruler guides"), 30).unwrap();
+    drop(reopened);
+    assert!(ProjectDatabase::open(&path).unwrap().load().unwrap().project.ruler_guides.is_empty());
+}
+
+#[test]
 fn opening_v14_layouts_is_byte_exact_and_save_appends_a_v15_head() {
     let temporary = TempDir::new("layout-migration");
     let path = temporary.path("Legacy.desegnos");
@@ -80,7 +121,7 @@ fn opening_v14_layouts_is_byte_exact_and_save_appends_a_v15_head() {
     assert_eq!(&fs::read(&path).unwrap(), bytes);
     let base = &loaded.project.pages[0].sizes[0];
     assert!(base.code.is_some());
-    assert_eq!(base.code.as_ref(), Some(&source_code));
+    assert_eq!(base.code.as_deref(), Some(&source_code));
     let parts = split_project(&loaded.project).unwrap();
     let html_part = desegnos_storage::project_parts::code_html_part(base.id);
     assert_eq!(
@@ -89,13 +130,7 @@ fn opening_v14_layouts_is_byte_exact_and_save_appends_a_v15_head() {
             base.code.as_ref().unwrap().html.as_bytes().to_vec()
         )
     );
-    assert!(
-        parts
-            .get(&desegnos_storage::project_parts::code_html_part(
-                source_page
-            ))
-            .is_none()
-    );
+    assert!(!parts.contains_key(&desegnos_storage::project_parts::code_html_part(source_page)));
     assert_eq!(join_project(&parts).unwrap(), loaded.project);
 
     let saved = db
@@ -358,7 +393,10 @@ fn saved_linked_picture_reopens_without_pruning_its_shared_image_bytes() {
     );
     copy.link = Some(definition_id);
     project.pages[0].sizes[0].elements.push(copy);
-    project.pictures.insert(picture, uri.into());
+    project.pictures.insert(
+        picture,
+        desegnos_core::PictureData::from_data_uri(&uri).unwrap(),
+    );
     project.validate().unwrap();
     let database = ProjectDatabase::create(&path, &project, now_millis()).unwrap();
     drop(database);
@@ -448,7 +486,7 @@ fn generated_attachment_picture_survives_acceptance_save_reopen_and_export() {
         .apply_generation(&snapshot, &reply, &[], &Default::default())
         .unwrap();
     let applied = session.project().clone();
-    assert_eq!(applied.pictures[&picture_id].as_ref(), uri);
+    assert_eq!(applied.pictures[&picture_id].data_uri().as_ref(), uri);
     assert_eq!(
         applied.pages[0].sizes[0].elements[0].children[0].image,
         Some(picture_id)
@@ -459,7 +497,7 @@ fn generated_attachment_picture_survives_acceptance_save_reopen_and_export() {
     assert_eq!(session.project().requests, project.requests);
     drop(ProjectDatabase::create(&path, &applied, now_millis()).unwrap());
     let reopened = desegnos_storage::load_project(&path).unwrap();
-    assert_eq!(reopened.pictures[&picture_id].as_ref(), uri);
+    assert_eq!(reopened.pictures[&picture_id].data_uri().as_ref(), uri);
     let bytes = reopened.picture_bytes(picture_id).unwrap().1;
     let bundle = desegnos_core::direct_export_bundle(&reopened, &[]).unwrap();
     assert!(
@@ -1049,7 +1087,7 @@ fn legacy_project_auto_migrates_with_backup_and_round_trips_exact_code_bytes() {
         css: patched_css.clone(),
         js: custom_js.clone(),
     };
-    edited.pages[0].sizes[0].code = Some(updated_code.clone());
+    edited.pages[0].sizes[0].code = Some(updated_code.clone().into());
     edited.revision += 1;
 
     db.autosave(&edited, t0 + 2_000).unwrap();
@@ -1057,7 +1095,7 @@ fn legacy_project_auto_migrates_with_backup_and_round_trips_exact_code_bytes() {
     assert_eq!(
         recovered.project.page(page_id).unwrap().sizes[0]
             .code
-            .as_ref(),
+            .as_deref(),
         Some(&updated_code),
         "autosave recovery preserves exact HTML/CSS/JS bytes"
     );
@@ -1071,7 +1109,7 @@ fn legacy_project_auto_migrates_with_backup_and_round_trips_exact_code_bytes() {
     .unwrap();
     let reloaded = db.load().unwrap().project;
     assert_eq!(
-        reloaded.page(page_id).unwrap().sizes[0].code.as_ref(),
+        reloaded.page(page_id).unwrap().sizes[0].code.as_deref(),
         Some(&updated_code),
         "saved version preserves exact HTML/CSS/JS bytes"
     );

@@ -1,12 +1,12 @@
 use crate::ensure;
 use crate::project_parts::{self, PartData};
 use desegnos_core::{
-    Command, Element, Error, ExportRecord, Page, Project, Result, RootElements, digest,
+    Command, Element, Error, ExportRecord, Page, Project, Result, digest,
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params, types::{Value as SqlValue, ValueRef}};
 use std::{
     cell::{Cell, RefCell},
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     hash::{DefaultHasher, Hash, Hasher},
     fs::{self, File, OpenOptions},
     path::{Path, PathBuf},
@@ -118,10 +118,19 @@ pub struct AutosaveProject {
     pub created_at: i64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AutosaveSummary {
+    pub project_id: Uuid,
+    pub name: String,
+    pub revision: u64,
+    pub created_at: i64,
+}
+
 #[derive(Clone, Debug)]
 pub struct VersionSummary {
     pub id: i64,
     pub parent: Option<i64>,
+    pub branch: String,
     pub label: String,
     pub created_at: i64,
     pub head: bool,
@@ -162,7 +171,6 @@ struct VersionRow {
 const MAX_AUTOSAVE_CACHE_BYTES: usize = 4 * 1024 * 1024;
 
 struct CachedBoundary {
-    typed_json: Arc<[u8]>,
     metadata_json: Arc<[u8]>,
     hash: String,
     layout_roots: Vec<std::sync::Weak<Vec<Element>>>,
@@ -172,6 +180,8 @@ type AutosaveCache = BTreeMap<Uuid, CachedBoundary>;
 
 pub struct ProjectDatabase {
     path: PathBuf,
+    #[cfg(unix)]
+    file_identity: (u64, u64),
     _lock: Arc<File>,
     connection: Connection,
     autosave_cache: RefCell<AutosaveCache>,
@@ -301,9 +311,13 @@ impl ProjectDatabase {
 
     fn connect(path: PathBuf) -> Result<Self> {
         let lock = acquire_lock(&path)?;
-        let connection = open_connection(&path, false)?;
+        #[cfg(unix)]
+        let file_identity = file_identity(&path)?;
+        let connection = open_connection(&path, ConnectionMode::Durable)?;
         Ok(Self {
             path,
+            #[cfg(unix)]
+            file_identity,
             _lock: Arc::new(lock),
             connection,
             autosave_cache: RefCell::default(),
@@ -313,6 +327,30 @@ impl ProjectDatabase {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Compare a canonical pathname with the open database, not its embedded
+    /// project ID. A second connection through a hardlink would use a different
+    /// SQLite journal pathname, so recognize that alias without opening it.
+    pub fn matches_open_path(&self, canonical: &Path) -> Result<bool> {
+        #[cfg(unix)]
+        {
+            let same_name = canonical == self.path;
+            let same_file = file_identity(canonical)? == self.file_identity;
+            if (same_name && !same_file)
+                || (!same_name
+                    && same_file
+                    && file_identity(&self.path).ok() != Some(self.file_identity))
+            {
+                return Err(Error(format!(
+                    "The open project file at {} was moved or replaced. Save your work as a new file if needed, then close the open project before trying again.",
+                    self.path.display()
+                )));
+            }
+            Ok(same_file)
+        }
+        #[cfg(not(unix))]
+        Ok(canonical == self.path)
     }
 
     fn initialize(&self, project: &Project, now: i64) -> Result<()> {
@@ -350,11 +388,15 @@ impl ProjectDatabase {
     }
 
     pub fn stamp(&self) -> Result<FileStamp> {
-        let (_, version) = current_head(&self.connection)?;
-        Ok(FileStamp {
+        self.stamp_with_branch().map(|(stamp, _)| stamp)
+    }
+
+    pub fn stamp_with_branch(&self) -> Result<(FileStamp, String)> {
+        let (branch, version) = current_head(&self.connection)?;
+        Ok((FileStamp {
             project_id: self.project_id()?,
             version,
-        })
+        }, branch))
     }
 
     pub fn head_version(&self) -> Result<i64> {
@@ -371,12 +413,14 @@ impl ProjectDatabase {
     }
 
     pub(crate) fn checkpoint_writer(&self) -> Result<Self> {
-        let connection = open_connection(&self.path, false)?;
+        let connection = open_connection(&self.path, ConnectionMode::Checkpoint)?;
         connection
             .busy_timeout(std::time::Duration::from_millis(500))
             .map_err(io)?;
         Ok(Self {
             path: self.path.clone(),
+            #[cfg(unix)]
+            file_identity: self.file_identity,
             _lock: Arc::clone(&self._lock),
             connection,
             autosave_cache: RefCell::new(AutosaveCache::new()),
@@ -386,21 +430,14 @@ impl ProjectDatabase {
 
     pub fn load(&self) -> Result<LoadedProject> {
         let (branch, version) = current_head(&self.connection)?;
-        let row = version_row(&self.connection, version)?
-            .ok_or_else(|| Error("This project's current version is missing.".into()))?;
-        let (project, source_schema) =
-            project_from_manifest_with_schema(&self.connection, &row.manifest)?;
-        let project = overlay_export_record(&self.connection, &branch, project)?;
-        self.saved_schema.set(Some((version, source_schema)));
-        Ok(LoadedProject {
-            project,
-            source_schema,
-            source_manifest: (source_schema == desegnos_core::LEGACY_LAYOUT_SCHEMA_VERSION)
-                .then(|| digest(&row.manifest)),
+        let loaded = load_saved_version(
+            &self.connection,
             branch,
             version,
-            created_at: row.created_at,
-        })
+            "This project's current version is missing.",
+        )?;
+        self.saved_schema.set(Some((version, loaded.source_schema)));
+        Ok(loaded)
     }
 
     pub fn save(
@@ -413,6 +450,7 @@ impl ProjectDatabase {
         let transaction = self.connection.unchecked_transaction().map_err(io)?;
         let saved = save_in(&transaction, project, labels, label, now, true)?;
         transaction.commit().map_err(io)?;
+        checkpoint_wal_if_active(&self.connection)?;
         Ok(saved)
     }
 
@@ -477,6 +515,8 @@ impl ProjectDatabase {
             .map_err(|error| SaveFailure::new(SaveFailureKind::Io, error.to_string()))?;
         transaction.commit()
             .map_err(|error| SaveFailure::new(SaveFailureKind::Io, error.to_string()))?;
+        checkpoint_wal_if_active(&self.connection)
+            .map_err(|error| SaveFailure::new(SaveFailureKind::Io, error.to_string()))?;
         Ok(result)
     }
 
@@ -540,6 +580,7 @@ impl ProjectDatabase {
         let saved = save_with_private_in(&transaction, project, labels, label, now, true, source)
             .map_err(write_error)?;
         transaction.commit().map_err(io).map_err(write_error)?;
+        checkpoint_wal_if_active(&self.connection).map_err(write_error)?;
         if replacing_other_project {
             self.autosave_cache.borrow_mut().clear();
             self.saved_schema.set(None);
@@ -674,11 +715,11 @@ impl ProjectDatabase {
                         return Err(missing());
                     }
                     let parent = row.get(1).map_err(io)?;
-                    let _: String = row.get(2).map_err(io)?;
+                    let branch = row.get(2).map_err(io)?;
                     let created_at = row.get(3).map_err(io)?;
                     let label = row.get(4).map_err(io)?;
                     let _: Vec<u8> = row.get(5).map_err(io)?;
-                    versions.push(VersionSummary { id, parent, label, created_at, head: id == head });
+                    versions.push(VersionSummary { id, parent, branch, label, created_at, head: id == head });
                     cursor = parent;
                     if cursor != id.checked_sub(1) {
                         break;
@@ -753,34 +794,62 @@ impl ProjectDatabase {
     }
 
     pub fn switch_branch(&self, name: &str) -> Result<LoadedProject> {
+        self.switch_branch_with(name, None, None, |loaded, _| Ok(loaded))
+    }
+
+    /// Preflight before waiting on a checkpoint writer. The real switch
+    /// validates again under its writer lock.
+    pub fn validate_alternative(&self, name: &str) -> Result<()> {
+        let transaction = self.connection.unchecked_transaction().map_err(io)?;
+        load_alternative(&transaction, name, self.project_id()?)?;
+        transaction.commit().map_err(io)
+    }
+
+    /// An alternative must be loadable before publishing its head. Include any
+    /// implicit save of the old alternative in the same transaction, and let
+    /// the caller prepare the destination session before either change commits.
+    pub fn switch_branch_with<T>(
+        &self,
+        name: &str,
+        expected: Option<&FileStamp>,
+        save: Option<(&Project, &[String])>,
+        prepare: impl FnOnce(LoadedProject, FileStamp) -> Result<T>,
+    ) -> Result<T> {
+        let transaction = rusqlite::Transaction::new_unchecked(
+            &self.connection,
+            rusqlite::TransactionBehavior::Immediate,
+        )
+        .map_err(io)?;
+        let (current, saved_head) = current_head(&transaction)?;
+        let project_id = self.project_id()?;
         ensure(
-            name != AUTOSAVE_BRANCH,
-            "That branch is not an alternative.".to_string(),
+            expected.is_none_or(|stamp| stamp.project_id == project_id && stamp.version == saved_head),
+            "This file changed since you opened it.",
         )?;
-        let (current, saved_head) = current_head(&self.connection)?;
         ensure(
-            current == name || pending_edit_head(&self.connection, saved_head)?.is_none(),
+            save.is_none() || current != name,
+            "Use Save to save the current alternative.",
+        )?;
+        ensure(
+            save.is_some() || current == name || pending_edit_head(&transaction, saved_head)?.is_none(),
             "Save these edits before switching alternatives.",
         )?;
-        let head = branch_head(&self.connection, name)?
-            .ok_or_else(|| Error("That alternative is no longer in this project.".into()))?;
-        let transaction = self.connection.unchecked_transaction().map_err(io)?;
-        set_head(&transaction, name, head)?;
+        let loaded = load_alternative(&transaction, name, project_id)?;
+        let head = loaded.version;
+        if let Some((project, labels)) = save {
+            save_in(&transaction, project, labels, None, now_millis(), true)?;
+        }
+        if current != name {
+            set_head(&transaction, name, head)?;
+        }
+        let source_schema = loaded.source_schema;
+        let prepared = prepare(
+            loaded,
+            FileStamp { project_id, version: head },
+        )?;
         transaction.commit().map_err(io)?;
-        let row = version_row(&self.connection, head)?
-            .ok_or_else(|| Error("That alternative's version is missing.".into()))?;
-        let (project, source_schema) =
-            project_from_manifest_with_schema(&self.connection, &row.manifest)?;
-        let project = overlay_export_record(&self.connection, name, project)?;
-        Ok(LoadedProject {
-            project,
-            source_schema,
-            source_manifest: (source_schema == desegnos_core::LEGACY_LAYOUT_SCHEMA_VERSION)
-                .then(|| digest(&row.manifest)),
-            branch: name.to_owned(),
-            version: head,
-            created_at: row.created_at,
-        })
+        self.saved_schema.set(Some((head, source_schema)));
+        Ok(prepared)
     }
 
     pub fn create_branch(&self, name: &str) -> Result<String> {
@@ -979,7 +1048,7 @@ impl ProjectDatabase {
 }
 
 pub fn load_project(path: &Path) -> Result<Project> {
-    let connection = open_connection(path, true)?;
+    let connection = open_connection(path, ConnectionMode::ReadOnly)?;
     let (branch, version) = current_head(&connection)?;
     let row = version_row(&connection, version)?
         .ok_or_else(|| Error("This project's current version is missing.".into()))?;
@@ -991,11 +1060,29 @@ pub fn read_autosave(path: &Path) -> Result<Option<AutosaveProject>> {
     if !project_extension(path) {
         return Ok(None);
     }
-    let connection = open_connection(path, true)?;
+    let connection = open_connection(path, ConnectionMode::ReadOnly)?;
     if meta(&connection, "format")?.as_deref() != Some(FORMAT) {
         return Err(Error("This file is not a Desegnos project.".into()));
     }
     read_autosave_work(&connection)
+}
+
+pub fn read_autosave_summary(path: &Path) -> Result<Option<AutosaveSummary>> {
+    if !project_extension(path) {
+        return Ok(None);
+    }
+    let connection = open_connection(path, ConnectionMode::ReadOnly)?;
+    if meta(&connection, "format")?.as_deref() != Some(FORMAT) {
+        return Err(Error("This file is not a Desegnos project.".into()));
+    }
+    read_autosave_summary_work(&connection)
+}
+
+#[cfg(unix)]
+fn file_identity(path: &Path) -> Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = path.metadata().map_err(io)?;
+    Ok((metadata.dev(), metadata.ino()))
 }
 
 fn resolve_project_path(path: &Path) -> Result<PathBuf> {
@@ -1053,6 +1140,8 @@ pub fn remove_project_files(path: &Path) -> Result<()> {
     for file in [
         path.to_owned(),
         path.with_file_name(format!("{name}-journal")),
+        path.with_file_name(format!("{name}-wal")),
+        path.with_file_name(format!("{name}-shm")),
         lock_path(path)?,
     ] {
         match fs::remove_file(file) {
@@ -1079,11 +1168,17 @@ fn acquire_lock(path: &Path) -> Result<File> {
     Ok(lock)
 }
 
-fn open_connection(path: &Path, read_only: bool) -> Result<Connection> {
-    let flags = if read_only {
-        OpenFlags::SQLITE_OPEN_READ_ONLY
-    } else {
-        OpenFlags::SQLITE_OPEN_READ_WRITE
+#[derive(Clone, Copy)]
+enum ConnectionMode {
+    ReadOnly,
+    Durable,
+    Checkpoint,
+}
+
+fn open_connection(path: &Path, mode: ConnectionMode) -> Result<Connection> {
+    let flags = match mode {
+        ConnectionMode::ReadOnly => OpenFlags::SQLITE_OPEN_READ_ONLY,
+        ConnectionMode::Durable | ConnectionMode::Checkpoint => OpenFlags::SQLITE_OPEN_READ_WRITE,
     };
     let connection = Connection::open_with_flags(path, flags)
         .map_err(|error| Error(format!("This project cannot be read: {error}")))?;
@@ -1095,18 +1190,44 @@ fn open_connection(path: &Path, read_only: bool) -> Result<Connection> {
             "This file is not a readable Desegnos project: {error}"
         ))
     };
-    if read_only {
-        connection
-            .execute_batch("PRAGMA foreign_keys = ON")
-            .map_err(unreadable)?;
-    } else {
-        connection
-            .execute_batch(
-                "PRAGMA journal_mode = DELETE; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON",
-            )
-            .map_err(unreadable)?;
-    }
+    let pragmas = match mode {
+        ConnectionMode::ReadOnly => "PRAGMA foreign_keys = ON",
+        ConnectionMode::Durable => {
+            "PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON"
+        }
+        ConnectionMode::Checkpoint => {
+            "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON"
+        }
+    };
+    connection.execute_batch(pragmas).map_err(unreadable)?;
     Ok(connection)
+}
+
+fn checkpoint_wal_if_active(connection: &Connection) -> Result<()> {
+    let mode: String = connection
+        .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+        .map_err(io)?;
+    if mode.eq_ignore_ascii_case("wal") {
+        connection
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
+            .map_err(io)?;
+        // Switch back to DELETE when no other connection holds the database so
+        // SQLite unlinks -wal and -shm immediately. If another connection is
+        // still open, SQLite keeps WAL without failing the save and the final
+        // connection drop folds it cleanly.
+        let _ = connection.query_row("PRAGMA journal_mode = DELETE", [], |row| {
+            row.get::<_, String>(0)
+        });
+    }
+    Ok(())
+}
+
+impl Drop for ProjectDatabase {
+    fn drop(&mut self) {
+        if Arc::strong_count(&self._lock) == 1 {
+            let _ = checkpoint_wal_if_active(&self.connection);
+        }
+    }
 }
 
 fn initialize_tables(connection: &Connection, project: &Project, now: i64) -> Result<()> {
@@ -1203,6 +1324,43 @@ fn overlay_export_record(
     Ok(next)
 }
 
+fn load_alternative(connection: &Connection, name: &str, project_id: Uuid) -> Result<LoadedProject> {
+    ensure(name != AUTOSAVE_BRANCH, "That branch is not an alternative.")?;
+    let head = branch_head(connection, name)?
+        .ok_or_else(|| Error("That alternative is no longer in this project.".into()))?;
+    let loaded = load_saved_version(
+        connection,
+        name.to_owned(),
+        head,
+        "That alternative's version is missing.",
+    )?;
+    ensure(
+        loaded.project.id == project_id,
+        "That alternative belongs to a different project.",
+    )?;
+    Ok(loaded)
+}
+
+fn load_saved_version(
+    connection: &Connection,
+    branch: String,
+    version: i64,
+    missing: &str,
+) -> Result<LoadedProject> {
+    let row = version_row(connection, version)?.ok_or_else(|| Error(missing.into()))?;
+    let (project, source_schema) = project_from_manifest_with_schema(connection, &row.manifest)?;
+    let project = overlay_export_record(connection, &branch, project)?;
+    Ok(LoadedProject {
+        project,
+        source_schema,
+        source_manifest: (source_schema == desegnos_core::LEGACY_LAYOUT_SCHEMA_VERSION)
+            .then(|| digest(&row.manifest)),
+        branch,
+        version,
+        created_at: row.created_at,
+    })
+}
+
 fn current_head(connection: &Connection) -> Result<(String, i64)> {
     connection
         .query_row("SELECT branch, version FROM head", [], |row| {
@@ -1286,11 +1444,12 @@ fn insert_version(
     Ok(connection.last_insert_rowid())
 }
 
-fn has_children(connection: &Connection, id: i64) -> Result<bool> {
+fn version_has_dependents(connection: &Connection, id: i64, branch: &str) -> Result<bool> {
     connection
         .query_row(
-            "SELECT EXISTS(SELECT 1 FROM versions WHERE parent = ?1)",
-            params![id],
+            "SELECT EXISTS(SELECT 1 FROM versions WHERE parent = ?1)
+                OR EXISTS(SELECT 1 FROM branches WHERE head = ?1 AND name <> ?2)",
+            params![id, branch],
             |row| row.get(0),
         )
         .map_err(io)
@@ -1320,6 +1479,79 @@ fn write_parts(
     )
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PageSizeMetadata<'a> {
+    id: Uuid,
+    label: &'a str,
+    width: u32,
+    height: u32,
+    kind: &'a desegnos_core::BoundaryKind,
+    x: f64,
+    y: f64,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PageMetadata<'a> {
+    id: Uuid,
+    name: &'a str,
+    path: &'a str,
+    included: bool,
+    output: &'a desegnos_core::OutputType,
+    sizes: Vec<PageSizeMetadata<'a>>,
+    background: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    appearance: Option<&'a desegnos_core::Appearance>,
+}
+
+fn page_metadata(page: &Page) -> PageMetadata<'_> {
+    let Page {
+        id,
+        name,
+        path,
+        included,
+        output,
+        sizes,
+        background,
+        appearance,
+    } = page;
+    PageMetadata {
+        id: *id,
+        name,
+        path,
+        included: *included,
+        output,
+        sizes: sizes
+            .iter()
+            .map(|size| {
+                let desegnos_core::PageSize {
+                    id,
+                    label,
+                    width,
+                    height,
+                    kind,
+                    x,
+                    y,
+                    elements: _,
+                    code: _,
+                } = size;
+                PageSizeMetadata {
+                    id: *id,
+                    label,
+                    width: *width,
+                    height: *height,
+                    kind,
+                    x: *x,
+                    y: *y,
+                }
+            })
+            .collect(),
+        background,
+        appearance: appearance.as_ref(),
+    }
+}
+
 fn write_autosave_parts(
     connection: &Connection,
     project: &Project,
@@ -1331,7 +1563,6 @@ fn write_autosave_parts(
     let mut hashes = serde_json::Map::new();
     let mut next = AutosaveCache::new();
     let mut remaining = MAX_AUTOSAVE_CACHE_BYTES;
-    let mut typed_json = Vec::new();
     let mut metadata_json = Vec::new();
     let cold = previous.is_empty()
         && project.pages.len() >= 8
@@ -1342,8 +1573,7 @@ fn write_autosave_parts(
             .map(|size| size.elements.len())
             .sum::<usize>()
             >= 512;
-    let mut prepared: std::collections::VecDeque<(Vec<u8>, Vec<u8>)> =
-        std::collections::VecDeque::new();
+    let mut prepared = std::collections::VecDeque::new();
     let mut contains = connection
         .prepare_cached("SELECT 1 FROM blobs WHERE hash = ?1 AND kind = 'json'")
         .map_err(io)?;
@@ -1351,22 +1581,20 @@ fn write_autosave_parts(
         .prepare_cached("INSERT OR IGNORE INTO blobs(hash, kind, bytes) VALUES (?1, 'json', ?2)")
         .map_err(io)?;
     for (index, page) in project.pages.iter().enumerate() {
-        if cold && remaining > 0 && prepared.is_empty() {
+        if cold && prepared.is_empty() {
             fn prepare_cold<'a>(
                 pages: impl Iterator<Item = &'a Page>,
-            ) -> Result<std::collections::VecDeque<(Vec<u8>, Vec<u8>)>> {
-                fn encode_page(page: &Page) -> Result<(Vec<u8>, Vec<u8>)> {
-                    let page = project_parts::boundary_without_code(page);
-                    let typed = serde_json::to_vec(page.as_ref()).map_err(io)?;
-                    let canonical = project_parts::canonical_json_owned(
-                        serde_json::to_value(page.as_ref()).map_err(io)?,
-                    );
-                    Ok((typed, canonical))
+            ) -> Result<std::collections::VecDeque<Vec<u8>>> {
+                fn encode_page(page: &Page) -> Result<Vec<u8>> {
+                    let page = project_parts::page_without_code(page);
+                    Ok(project_parts::canonical_json_owned(
+                        serde_json::to_value(&page).map_err(io)?,
+                    ))
                 }
                 let pages: Vec<&Page> = pages.collect();
                 std::thread::scope(|scope| {
                     let mut handles = Vec::with_capacity(pages.len());
-                    let mut results: Vec<Option<Result<(Vec<u8>, Vec<u8>)>>> =
+                    let mut results: Vec<Option<Result<Vec<u8>>>> =
                         (0..pages.len()).map(|_| None).collect();
                     for (offset, page) in pages.iter().enumerate() {
                         match std::thread::Builder::new()
@@ -1400,87 +1628,55 @@ fn write_autosave_parts(
             }
             prepared = prepare_cold(project.pages[index..].iter().take(4))?;
         }
-        let mut prepared_page = if cold { prepared.pop_front() } else { None };
-        if remaining == 0 {
-            prepared_page = None;
-        }
-        let boundary_page = project_parts::boundary_without_code(page);
-        let (prepared_typed, prepared_canonical) = match prepared_page {
-            Some((typed, canonical)) => (Some(typed), Some(canonical)),
-            _ => (None, None),
-        };
+        let prepared_canonical = if cold { prepared.pop_front() } else { None };
         metadata_json.clear();
         if remaining > 0 || previous.contains_key(&page.id) {
-            let mut metadata = boundary_page.as_ref().clone();
-            for size in &mut metadata.sizes {
-                size.elements = RootElements::new();
-            }
+            let metadata = page_metadata(page);
             serde_json::to_writer(&mut metadata_json, &metadata).map_err(io)?;
         }
-        let cached = cached_boundary(
-            &mut contains,
-            boundary_page.as_ref(),
-            &metadata_json,
-            previous,
-        )?;
-        let (hash, typed) = match cached {
-            Some(old) => (old.hash.clone(), Some(Arc::clone(&old.typed_json))),
+        let cached = cached_boundary(&mut contains, page, &metadata_json, previous)?;
+        let hash = match cached {
+            Some(old) => old.hash.clone(),
             None => {
-                typed_json.clear();
-                if remaining > 0 {
-                    match prepared_typed {
-                        Some(typed) => typed_json = typed,
-                        None => serde_json::to_writer(&mut typed_json, boundary_page.as_ref())
-                            .map_err(io)?,
-                    }
-                }
-                let fallback = previous.get(&page.id).filter(|old| {
-                    !typed_json.is_empty() && old.typed_json.as_ref() == typed_json.as_slice()
-                });
-                let fallback = match fallback {
-                    Some(old) if contains.exists([&old.hash]).map_err(io)? => Some(old),
-                    _ => None,
-                };
-                match fallback {
-                    Some(old) => (old.hash.clone(), Some(Arc::clone(&old.typed_json))),
+                let bytes = match prepared_canonical {
+                    Some(canonical) => canonical,
                     None => {
-                        let bytes = match prepared_canonical {
-                            Some(canonical) => canonical,
-                            None => project_parts::canonical_json_owned(
-                                serde_json::to_value(boundary_page.as_ref()).map_err(io)?,
-                            ),
-                        };
-                        let hash = digest(&bytes);
-                        insert.execute(params![hash, bytes]).map_err(io)?;
-                        (hash, None)
+                        let boundary_page = project_parts::page_without_code(page);
+                        project_parts::canonical_json_owned(
+                            serde_json::to_value(&boundary_page).map_err(io)?,
+                        )
                     }
+                };
+                let hash = digest(&bytes);
+                let already_stored = previous
+                    .get(&page.id)
+                    .is_some_and(|old| old.hash == hash)
+                    && contains.exists([&hash]).map_err(io)?;
+                if !already_stored {
+                    insert.execute(params![&hash, bytes]).map_err(io)?;
                 }
+                hash
             }
         };
-        if !metadata_json.is_empty() {
-            let typed_len = typed.as_ref().map_or(typed_json.len(), |typed| typed.len());
-            if typed_len + metadata_json.len() <= remaining {
-                let typed = typed.unwrap_or_else(|| Arc::from(typed_json.as_slice()));
-                let metadata = previous
-                    .get(&page.id)
-                    .filter(|old| old.metadata_json.as_ref() == metadata_json.as_slice())
-                    .map(|old| Arc::clone(&old.metadata_json))
-                    .unwrap_or_else(|| Arc::from(metadata_json.as_slice()));
-                remaining -= typed.len() + metadata.len();
-                next.insert(
-                    page.id,
-                    CachedBoundary {
-                        typed_json: typed,
-                        metadata_json: metadata,
-                        hash: hash.clone(),
-                        layout_roots: page
-                            .sizes
-                            .iter()
-                            .map(|size| size.elements.witness())
-                            .collect(),
-                    },
-                );
-            }
+        if !metadata_json.is_empty() && metadata_json.len() <= remaining {
+            let metadata = previous
+                .get(&page.id)
+                .filter(|old| old.metadata_json.as_ref() == metadata_json.as_slice())
+                .map(|old| Arc::clone(&old.metadata_json))
+                .unwrap_or_else(|| Arc::from(metadata_json.as_slice()));
+            remaining -= metadata.len();
+            next.insert(
+                page.id,
+                CachedBoundary {
+                    metadata_json: metadata,
+                    hash: hash.clone(),
+                    layout_roots: page
+                        .sizes
+                        .iter()
+                        .map(|size| size.elements.witness())
+                        .collect(),
+                },
+            );
         }
         hashes.insert(
             project_parts::boundary_part(index, page.id),
@@ -1549,17 +1745,16 @@ fn write_manifest(
                     .map_err(io)?;
                 hashes.insert(name, serde_json::Value::String(hash));
             }
-            project_parts::PartData::Picture { uri } => {
+            project_parts::PartData::Picture(picture) => {
                 if let Some(hash) = stored_pictures.get(&name) {
                     hashes.insert(name, serde_json::Value::String(hash.clone()));
                     continue;
                 }
-                let (mime, bytes) = project_parts::decode_picture(uri)?;
-                let hash = digest(&bytes);
+                let hash = picture.hash_hex();
                 connection
                     .execute(
                         "INSERT OR IGNORE INTO blobs(hash, kind, bytes) VALUES (?1, ?2, ?3)",
-                        params![hash, mime, bytes],
+                        params![hash, picture.mime(), picture.bytes()],
                     )
                     .map_err(io)?;
                 hashes.insert(name, serde_json::Value::String(hash));
@@ -1583,15 +1778,15 @@ fn project_from_manifest(connection: &Connection, manifest: &[u8]) -> Result<Pro
     project_from_manifest_with_schema(connection, manifest).map(|(project, _)| project)
 }
 
-fn project_from_manifest_with_schema(
+fn read_manifest_parts(
     connection: &Connection,
     manifest: &[u8],
-) -> Result<(Project, u32)> {
+) -> Result<(BTreeMap<String, String>, BTreeMap<String, PartData>)> {
     let hashes: BTreeMap<String, String> = serde_json::from_slice(manifest)
         .map_err(|error| Error(format!("A version's manifest is damaged: {error}")))?;
     let mut by_hash = BTreeMap::<_, Vec<_>>::new();
-    for (name, hash) in hashes {
-        by_hash.entry(hash).or_default().push(name);
+    for (name, hash) in &hashes {
+        by_hash.entry(hash.clone()).or_default().push(name.clone());
     }
     let requested: Vec<_> = by_hash.keys().cloned().collect();
     let mut parts = BTreeMap::new();
@@ -1628,9 +1823,7 @@ fn project_from_manifest_with_schema(
             } else if kind == "code" {
                 PartData::Code(bytes)
             } else {
-                PartData::Picture {
-                    uri: Arc::from(desegnos_core::limits::image_data_uri(&kind, &bytes)),
-                }
+                PartData::Picture(desegnos_core::PictureData::from_raw_parts(kind, bytes))
             };
             if let Some(last) = names.pop() {
                 for name in names {
@@ -1644,6 +1837,14 @@ fn project_from_manifest_with_schema(
         by_hash.is_empty(),
         "A version refers to a stored part that is missing.",
     )?;
+    Ok((hashes, parts))
+}
+
+fn project_from_manifest_with_schema(
+    connection: &Connection,
+    manifest: &[u8],
+) -> Result<(Project, u32)> {
+    let (_, parts) = read_manifest_parts(connection, manifest)?;
     project_parts::join_project_with_schema(&parts)
 }
 
@@ -1744,7 +1945,6 @@ fn save_with_private_in(
             .map_err(io)?;
         set_head(connection, &branch, head)?;
     }
-    let has_children = has_children(connection, head)?;
     let amend = previous
         .as_ref()
         .filter(|previous| {
@@ -1752,8 +1952,11 @@ fn save_with_private_in(
                 previous.branch == branch
                     && now.saturating_sub(previous.created_at) <= AMEND_WINDOW_MS
             }
-        })
-        .filter(|_| !has_children);
+        });
+    let amend = match amend {
+        Some(previous) if !version_has_dependents(connection, head, &branch)? => Some(previous),
+        _ => None,
+    };
     let already_checkpointed = previous.as_ref().filter(|previous| {
         checkpoint_history
             && allow_amend
@@ -1793,6 +1996,7 @@ fn save_with_private_in(
     Ok(VersionSummary {
         id,
         parent,
+        branch,
         label: saved_label,
         created_at,
         head: true,
@@ -1816,9 +2020,9 @@ fn private_timeline(connection: &Connection) -> Result<(VersionRow, Vec<i64>)> {
     }
 }
 
-/// Replay only the named checkpoints, each from its exact snapshot. The
-/// caller holds the destination save transaction and has flushed the source
-/// queue. Use one Project at a time to bound memory for long histories.
+/// Replay only the named checkpoints after semantically validating each
+/// snapshot, then copy their raw content-addressed blobs by hash. The caller
+/// holds the destination save transaction and has flushed the source queue.
 fn promote_private_checkpoints(
     destination: &Connection,
     source: &ProjectDatabase,
@@ -1836,18 +2040,69 @@ fn promote_private_checkpoints(
     }
     let corrupt = || Error("The private checkpoint history is damaged.".into());
     let mut parent = pending_edit_head(destination, saved_head)?.unwrap_or(saved_head);
-    let mut previous_manifest = version_row(destination, parent)?.ok_or_else(corrupt)?.manifest;
+    let _ = version_row(destination, parent)?.ok_or_else(corrupt)?;
+    let mut copied = HashSet::<String>::new();
+    let mut dest_has_blob = destination
+        .prepare_cached("SELECT 1 FROM blobs WHERE hash = ?1")
+        .map_err(io)?;
+    let mut dest_insert_blob = destination
+        .prepare_cached("INSERT OR IGNORE INTO blobs(hash, kind, bytes) VALUES (?1, ?2, ?3)")
+        .map_err(io)?;
     for id in versions.into_iter().rev() {
         let row = version_row(&read, id)?.ok_or_else(corrupt)?;
-        let (snapshot, source_schema) = project_from_manifest_with_schema(&read, &row.manifest)?;
+        let (hashes, parts) = read_manifest_parts(&read, &row.manifest)?;
+        let settings_bytes = parts
+            .get(project_parts::SETTINGS)
+            .and_then(PartData::json)
+            .ok_or_else(|| Error("A stored version is missing its settings.".into()))?;
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct CheckpointSettings {
+            schema_version: u32,
+            id: Uuid,
+        }
+        let settings: CheckpointSettings = serde_json::from_slice(settings_bytes)
+            .map_err(|error| Error(format!("A stored checkpoint is damaged: {error}")))?;
         ensure(
-            source_schema == project.schema_version && snapshot.id == project.id,
+            settings.schema_version == project.schema_version && settings.id == project.id,
             "A private checkpoint does not match this project's edit history.",
         )?;
-        let pictures = stored_picture_parts(&previous_manifest);
-        let manifest = write_parts(destination, &snapshot, &pictures)?;
-        parent = insert_version(destination, Some(parent), AUTOSAVE_BRANCH, row.created_at, &row.label, &manifest)?;
-        previous_manifest = manifest;
+        let mut manifest_map = serde_json::Map::with_capacity(hashes.len());
+        for (name, hash) in hashes {
+            if copied.insert(hash.clone()) {
+                let part = parts.get(&name).ok_or_else(|| {
+                    Error("A version refers to a stored part that is missing.".into())
+                })?;
+                let (kind, bytes, hash_matches): (&str, &[u8], bool) = match part {
+                    PartData::Json(bytes) => ("json", bytes, digest(bytes) == hash),
+                    PartData::Code(bytes) => {
+                        ("code", bytes, format!("code:{}", digest(bytes)) == hash)
+                    }
+                    PartData::Picture(picture) => {
+                        (picture.mime(), picture.bytes(), picture.hash_hex() == hash)
+                    }
+                };
+                ensure(
+                    hash_matches,
+                    "A private checkpoint contains a damaged part.",
+                )?;
+                if !dest_has_blob.exists([&hash]).map_err(io)? {
+                    dest_insert_blob
+                        .execute(params![&hash, kind, bytes])
+                        .map_err(io)?;
+                }
+            }
+            manifest_map.insert(name, serde_json::Value::String(hash));
+        }
+        let manifest = project_parts::canonical_json_owned(serde_json::Value::Object(manifest_map));
+        parent = insert_version(
+            destination,
+            Some(parent),
+            AUTOSAVE_BRANCH,
+            row.created_at,
+            &row.label,
+            &manifest,
+        )?;
     }
     discard_recovery_tail(destination)?;
     set_recovery_head(destination, parent)?;
@@ -1929,6 +2184,73 @@ fn clear_autosave(connection: &Connection) -> Result<()> {
         )
         .map_err(io)?;
     Ok(())
+}
+
+fn read_autosave_summary_work(connection: &Connection) -> Result<Option<AutosaveSummary>> {
+    let row = connection
+        .query_row(
+            "SELECT created_at, manifest FROM versions WHERE branch = ?1 ORDER BY id DESC LIMIT 1",
+            params![AUTOSAVE_BRANCH],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?)),
+        )
+        .optional()
+        .map_err(io)?;
+    let Some((created_at, manifest)) = row else {
+        return Ok(None);
+    };
+    let (_, head) = current_head(connection)?;
+    let Some(head_row) = version_row(connection, head)? else {
+        return Ok(None);
+    };
+    if manifest == head_row.manifest {
+        return Ok(None);
+    }
+    let summary = autosave_summary_from_manifest(connection, &manifest, created_at).map_err(|_| {
+        Error(
+            "Desegnos couldn't restore an unsaved project. Its original file is still on disk."
+                .into(),
+        )
+    })?;
+    Ok(Some(summary))
+}
+
+fn autosave_summary_from_manifest(
+    connection: &Connection,
+    manifest: &[u8],
+    created_at: i64,
+) -> Result<AutosaveSummary> {
+    let hashes: BTreeMap<String, String> = serde_json::from_slice(manifest)
+        .map_err(|error| Error(format!("A version's manifest is damaged: {error}")))?;
+    let settings_hash = hashes
+        .get(project_parts::SETTINGS)
+        .ok_or_else(|| Error("A stored version is missing its settings.".into()))?;
+    let bytes: Vec<u8> = connection
+        .query_row(
+            "SELECT bytes FROM blobs WHERE hash = ?1 AND kind = 'json'",
+            [settings_hash],
+            |row| row.get(0),
+        )
+        .map_err(io)?;
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct SettingsSummary {
+        id: Uuid,
+        name: String,
+        revision: u64,
+        schema_version: u32,
+    }
+    let settings: SettingsSummary = serde_json::from_slice(&bytes).map_err(io)?;
+    ensure(
+        settings.schema_version == desegnos_core::LEGACY_LAYOUT_SCHEMA_VERSION
+            || settings.schema_version == desegnos_core::SCHEMA_VERSION,
+        "This project uses an unsupported schema version. The original has not been changed.",
+    )?;
+    Ok(AutosaveSummary {
+        project_id: settings.id,
+        name: settings.name,
+        revision: settings.revision,
+        created_at,
+    })
 }
 
 fn read_autosave_work(connection: &Connection) -> Result<Option<AutosaveProject>> {
@@ -2238,7 +2560,9 @@ mod tests {
             bytes.push(b';');
             let uri = desegnos_core::limits::image_data_uri("image/gif", &bytes);
             let (id, stored) = Project::prepare_picture(&uri, 1).unwrap();
-            project.pictures.insert(id, Arc::from(stored));
+            project
+                .pictures
+                .insert(id, desegnos_core::PictureData::from_data_uri(&stored).unwrap());
         }
         project.validate().unwrap();
         project
@@ -2339,7 +2663,7 @@ mod tests {
     fn streaming_parts_preserve_shared_hash_names_and_corruption_precedence() {
         let directory = TempDir::new("stream-parts");
         let mut expected = image_heavy_project(2);
-        let shared = Arc::clone(expected.pictures.values().next().unwrap());
+        let shared = expected.pictures.values().next().unwrap().clone();
         expected.pictures.insert(Uuid::new_v4(), shared);
         let database = ProjectDatabase::create(&directory.project_path(), &expected, 1).unwrap();
         assert_eq!(database.load().unwrap().project, expected);
@@ -2399,7 +2723,7 @@ mod tests {
         database.autosave(&changed, now).unwrap();
         let before = database.change_token().unwrap();
 
-        let other = open_connection(database.path(), false).unwrap();
+        let other = open_connection(database.path(), ConnectionMode::Durable).unwrap();
         let transaction = other.unchecked_transaction().unwrap();
         clear_autosave(&transaction).unwrap();
         transaction.commit().unwrap();
@@ -2644,10 +2968,7 @@ mod tests {
         let project = project();
         let mut page = project.pages[0].clone();
         page.sizes[0].x = 0.0;
-        let mut metadata = page.clone();
-        metadata.sizes[0].elements = RootElements::new();
-        let metadata_json = serde_json::to_vec(&metadata).unwrap();
-        let typed_json = serde_json::to_vec(&page).unwrap();
+        let metadata_json = serde_json::to_vec(&page_metadata(&page)).unwrap();
         let hash = "cached-boundary";
         let connection = Connection::open_in_memory().unwrap();
         connection
@@ -2663,7 +2984,6 @@ mod tests {
         previous.insert(
             page.id,
             CachedBoundary {
-                typed_json: Arc::from(typed_json.as_slice()),
                 metadata_json: Arc::from(metadata_json.as_slice()),
                 hash: hash.into(),
                 layout_roots: page
@@ -2685,9 +3005,7 @@ mod tests {
 
         let mut signed_zero = page.clone();
         signed_zero.sizes[0].x = -0.0;
-        let mut signed_zero_metadata = signed_zero.clone();
-        signed_zero_metadata.sizes[0].elements = RootElements::new();
-        let signed_zero_metadata = serde_json::to_vec(&signed_zero_metadata).unwrap();
+        let signed_zero_metadata = serde_json::to_vec(&page_metadata(&signed_zero)).unwrap();
         assert!(
             cached_boundary(&mut contains, &signed_zero, &signed_zero_metadata, &previous)
                 .unwrap()
@@ -2851,6 +3169,244 @@ mod tests {
         assert_eq!(history.versions[0].label, "Restored a version");
         assert_eq!(history.versions[1].label, "AI inline edit");
         assert_eq!(saved.load().unwrap().project, first);
+    }
+
+    #[test]
+    fn read_autosave_summary_skips_pictures_while_read_autosave_validates_parts() {
+        let temporary = TempDir::new("autosave-summary-lightweight");
+        let path = temporary.project_path();
+        let base = project();
+        let db = ProjectDatabase::create(&path, &base, 1).unwrap();
+        let mut edited = base.clone();
+        edited.name = "Recovered Photos".into();
+        edited.revision += 1;
+        let pic_id = Uuid::new_v4();
+        edited.pictures.insert(
+            pic_id,
+            desegnos_core::PictureData::from_data_uri("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=").unwrap(),
+        );
+        db.autosave(&edited, 42).unwrap();
+        // Delete the picture blob so full manifest hydration must fail.
+        db.connection
+            .execute("DELETE FROM blobs WHERE kind = 'image/png'", [])
+            .unwrap();
+        drop(db);
+
+        let summary = read_autosave_summary(&path).unwrap().unwrap();
+        assert_eq!(
+            summary,
+            AutosaveSummary {
+                project_id: edited.id,
+                name: "Recovered Photos".into(),
+                revision: edited.revision,
+                created_at: 42,
+            }
+        );
+        assert!(read_autosave(&path).is_err());
+    }
+
+    #[test]
+    fn promote_private_checkpoints_copies_raw_picture_blobs_and_rejects_missing_blob() {
+        let temporary = TempDir::new("promote-raw-blobs");
+        let origin_path = temporary.project_path();
+        let base = project();
+        let origin = ProjectDatabase::create(&origin_path, &base, 1).unwrap();
+        let stamp = origin.stamp().unwrap();
+
+        let private_path = origin_path.with_file_name("private.desegnos");
+        let private = ProjectDatabase::create(&private_path, &base, 1).unwrap();
+        let private_stamp = private.stamp().unwrap();
+        let mut with_photo = base.clone();
+        with_photo.name = "With Photo".into();
+        with_photo.revision += 1;
+        with_photo.pictures.insert(
+            Uuid::new_v4(),
+            desegnos_core::PictureData::from_data_uri("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=").unwrap(),
+        );
+        private
+            .checkpoint(&with_photo, &private_stamp, "Add photo", 2)
+            .unwrap();
+
+        let saved = origin
+            .save_checked_with_private_history(
+                &with_photo,
+                Some(&stamp),
+                &[],
+                None,
+                3,
+                Some(&private),
+                None,
+            )
+            .unwrap();
+        assert_eq!(saved.label, "Add photo");
+        assert_eq!(origin.load().unwrap().project, with_photo);
+
+        // Missing blob in private DB must fail promotion and roll back destination.
+        let origin2_path = origin_path.with_file_name("origin2.desegnos");
+        let origin2 = ProjectDatabase::create(&origin2_path, &base, 1).unwrap();
+        let stamp2 = origin2.stamp().unwrap();
+        private
+            .connection
+            .execute("DELETE FROM blobs WHERE kind = 'image/png'", [])
+            .unwrap();
+        assert!(
+            origin2
+                .save_checked_with_private_history(
+                    &with_photo,
+                    Some(&stamp2),
+                    &[],
+                    None,
+                    3,
+                    Some(&private),
+                    None,
+                )
+                .is_err()
+        );
+        assert_eq!(origin2.history().unwrap().versions.len(), 1);
+    }
+
+    #[test]
+    fn promote_private_checkpoints_rejects_malformed_boundary_json_and_preserves_missing_blob_precedence() {
+        let temporary = TempDir::new("promote-malformed-boundary");
+        let origin_path = temporary.project_path();
+        let base = project();
+        let origin = ProjectDatabase::create(&origin_path, &base, 1).unwrap();
+        let origin_before = fs::read(&origin_path).unwrap();
+        let stamp = origin.stamp().unwrap();
+
+        let private_path = origin_path.with_file_name("private.desegnos");
+        let private = ProjectDatabase::create(&private_path, &base, 1).unwrap();
+        let private_stamp = private.stamp().unwrap();
+
+        let mut first = base.clone();
+        first.name = "Historical step".into();
+        first.revision += 1;
+        first.pages[0].name = "Historical page".into();
+        first.pictures.insert(
+            Uuid::new_v4(),
+            desegnos_core::PictureData::from_data_uri("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=").unwrap(),
+        );
+        private
+            .checkpoint(&first, &private_stamp, "Historical step", 2)
+            .unwrap();
+
+        let mut second = first.clone();
+        second.name = "Valid newer head".into();
+        second.revision += 1;
+        second.pages[0].name = "Valid newer page".into();
+        private
+            .checkpoint(&second, &private_stamp, "Valid newer head", 3)
+            .unwrap();
+
+        // Corrupt the first historical checkpoint's boundary blob to malformed JSON `{`.
+        let first_manifest: Vec<u8> = private
+            .connection
+            .query_row(
+                "SELECT manifest FROM versions WHERE label = 'Historical step'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let first_hashes: BTreeMap<String, String> =
+            serde_json::from_slice(&first_manifest).unwrap();
+        let boundary_hash = first_hashes
+            .iter()
+            .find_map(|(name, hash)| name.starts_with("boundary/").then(|| hash.clone()))
+            .unwrap();
+        private
+            .connection
+            .execute(
+                "UPDATE blobs SET bytes = X'7b' WHERE hash = ?1",
+                params![boundary_hash],
+            )
+            .unwrap();
+
+        let err = origin
+            .save_checked_with_private_history(
+                &second,
+                Some(&stamp),
+                &[],
+                None,
+                4,
+                Some(&private),
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind, SaveFailureKind::Io);
+        assert_eq!(fs::read(&origin_path).unwrap(), origin_before);
+        assert_eq!(origin.history().unwrap().versions.len(), 1);
+
+        // If a blob is also missing in that checkpoint, missing-blob error still takes precedence.
+        private
+            .connection
+            .execute("DELETE FROM blobs WHERE kind = 'image/png'", [])
+            .unwrap();
+        let missing_err = origin
+            .save_checked_with_private_history(
+                &second,
+                Some(&stamp),
+                &[],
+                None,
+                5,
+                Some(&private),
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            missing_err
+                .message
+                .contains("A version refers to a stored part that is missing."),
+            "expected missing-blob precedence, got: {}",
+            missing_err.message
+        );
+        assert_eq!(fs::read(&origin_path).unwrap(), origin_before);
+        assert_eq!(origin.history().unwrap().versions.len(), 1);
+    }
+
+    #[test]
+    fn wal_sidecars_are_removed_on_save_and_close() {
+        let dir = TempDir::new("wal-sidecars");
+        let path = dir.project_path();
+        let wal = PathBuf::from(format!("{}-wal", path.display()));
+        let shm = PathBuf::from(format!("{}-shm", path.display()));
+
+        let mut project = project();
+        let db = ProjectDatabase::create(&path, &project, 1).unwrap();
+        let stamp = db.stamp().unwrap();
+
+        // 1. WAL autosaves via checkpoint_writer create sidecars while active,
+        //    and explicit Save after closing the writer folds WAL -> DELETE
+        //    and removes -wal / -shm immediately.
+        let writer = db.checkpoint_writer().unwrap();
+        project.name = "Edited".into();
+        project.revision += 1;
+        writer.autosave(&project, 2).unwrap();
+        assert!(wal.exists(), "WAL checkpoint writer should create -wal while open");
+        drop(writer);
+
+        db.save_checked(&project, Some(&stamp), &[], None, 3)
+            .unwrap();
+        assert!(!wal.exists(), "-wal must be removed after explicit Save");
+        assert!(!shm.exists(), "-shm must be removed after explicit Save");
+
+        // 2. Subsequent WAL autosaves without an explicit Save still fold and
+        //    remove -wal / -shm when the last ProjectDatabase handle drops.
+        let writer = db.checkpoint_writer().unwrap();
+        project.name = "Unsaved edit".into();
+        project.revision += 1;
+        writer.autosave(&project, 4).unwrap();
+        assert!(wal.exists(), "WAL checkpoint writer should recreate -wal on autosave");
+        drop(writer);
+        drop(db);
+
+        assert!(!wal.exists(), "-wal must be removed after closing the project");
+        assert!(!shm.exists(), "-shm must be removed after closing the project");
+        assert!(path.exists(), "the single .desegnos file must remain");
+
+        // Reopening preserves the autosaved recovery record.
+        let reopened = ProjectDatabase::open(&path).unwrap();
+        let recovered = reopened.autosave_work().unwrap().expect("recovery present");
+        assert_eq!(recovered.project.name, "Unsaved edit");
     }
 
 }

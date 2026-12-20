@@ -1,5 +1,5 @@
 use std::{collections::BTreeSet, ops::Range, sync::OnceLock};
-use tree_sitter::{Language, Node, Parser};
+use tree_sitter::{Language, Node, Parser, Tree};
 use uuid::Uuid;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -32,6 +32,14 @@ impl Tab {
             Self::Css => tree_sitter_css::LANGUAGE.into(),
             Self::Js => tree_sitter_javascript::LANGUAGE.into(),
         }
+    }
+
+    pub(super) fn parse(self, source: &str) -> Option<Tree> {
+        let mut parser = Parser::new();
+        if source.len() > 2 * 1024 * 1024 || parser.set_language(&self.language()).is_err() {
+            return None;
+        }
+        parser.parse(source, None)
     }
 }
 
@@ -136,7 +144,7 @@ fn intersects(node: Node<'_>, range: &Range<usize>) -> bool {
     }
 }
 
-fn node_text<'a>(node: Node<'_>, source: &'a str) -> &'a str {
+pub(super) fn node_text<'a>(node: Node<'_>, source: &'a str) -> &'a str {
     &source[node.byte_range()]
 }
 
@@ -164,6 +172,32 @@ fn element_id(tag: Node<'_>, source: &str) -> Option<Uuid> {
         .iter()
         .filter_map(|name| attribute(tag, source, name))
         .find_map(|value| value.parse().ok())
+}
+
+fn html_hook_offset(tag: Node<'_>, source: &str, id: Uuid) -> Option<usize> {
+    if element_id(tag, source) != Some(id) {
+        return None;
+    }
+    if tag.start_position().row == tag.end_position().row {
+        return Some(tag.start_byte());
+    }
+    // The formatter may put the opening tag's name on a line by itself.
+    // Reveal the identifying attribute too, not just that bare tag name.
+    let mut cursor = tag.walk();
+    tag.named_children(&mut cursor)
+        .find(|node| {
+            node.kind() == "attribute"
+                && node.named_child(0).is_some_and(|name| {
+                    matches!(
+                        node_text(name, source).to_ascii_lowercase().as_str(),
+                        "data-d" | "data-desegnos-id"
+                    )
+                })
+                && node.named_child(1).is_some_and(|value| {
+                    trimmed_attribute(node_text(value, source)).parse::<Uuid>() == Ok(id)
+                })
+        })
+        .map(|attribute| attribute.start_byte())
 }
 
 fn escape_identifier(text: &str) -> String {
@@ -456,6 +490,17 @@ fn owns_css_range(rule: Node<'_>, range: &Range<usize>) -> bool {
     !range.is_empty()
 }
 
+pub(super) fn js_call_method<'a>(literal: Node<'_>, source: &'a str) -> Option<&'a str> {
+    literal
+        .parent()
+        .filter(|node| node.kind() == "arguments" && node.named_child(0) == Some(literal))
+        .and_then(|node| node.parent())
+        .filter(|node| node.kind() == "call_expression")
+        .and_then(|node| node.child_by_field_name("function"))
+        .map(|node| node.child_by_field_name("property").unwrap_or(node))
+        .map(|node| node_text(node, source))
+}
+
 fn js_literal(output: &mut Targets, source: &str, literal: Node<'_>) {
     if literal.kind() == "template_string" {
         let mut cursor = literal.walk();
@@ -484,15 +529,7 @@ fn js_literal(output: &mut Targets, source: &str, literal: Node<'_>) {
         output.ids.insert(id);
         return;
     }
-    let method = literal
-        .parent()
-        .filter(|node| node.kind() == "arguments" && node.named_child(0) == Some(literal))
-        .and_then(|node| node.parent())
-        .filter(|node| node.kind() == "call_expression")
-        .and_then(|node| node.child_by_field_name("function"))
-        .map(|node| node.child_by_field_name("property").unwrap_or(node))
-        .map(|node| node_text(node, source));
-    match method {
+    match js_call_method(literal, source) {
         Some("getElementById") => output.add_selector(format!("#{}", escape_identifier(&decoded))),
         Some("querySelector" | "querySelectorAll") => {
             for selector in css_selectors(&decoded) {
@@ -506,11 +543,7 @@ fn js_literal(output: &mut Targets, source: &str, literal: Node<'_>) {
 
 pub(super) fn targets(tab: Tab, source: &str, range: Range<usize>) -> Targets {
     let mut output = Targets::default();
-    let mut parser = Parser::new();
-    if source.len() > 2 * 1024 * 1024 || parser.set_language(&tab.language()).is_err() {
-        return output;
-    }
-    let Some(tree) = parser.parse(source, None) else {
+    let Some(tree) = tab.parse(source) else {
         return output;
     };
     let mut stack = vec![tree.root_node()];
@@ -534,9 +567,371 @@ pub(super) fn targets(tab: Tab, source: &str, range: Range<usize>) -> Targets {
     output
 }
 
+fn position_comment_ranges(source: &str) -> Vec<Range<usize>> {
+    let mut ranges = Vec::new();
+    let mut cursor = 0;
+    while let Some(rel) = source[cursor..].find("/* desegnos-position:") {
+        let start = cursor + rel;
+        let end = source[start..]
+            .find("/* end desegnos-position */")
+            .map(|e| start + e + "/* end desegnos-position */".len())
+            .unwrap_or(source.len());
+        ranges.push(start..end);
+        cursor = end;
+    }
+    ranges
+}
+
+fn html_element_hooks(html: &str, id: Uuid) -> (Option<String>, Vec<String>) {
+    let Some(tree) = Tab::Html.parse(html) else {
+        return (None, Vec::new());
+    };
+    let mut stack = vec![tree.root_node()];
+    let mut found_tag = None;
+    while let Some(node) = stack.pop() {
+        if node.kind() == "element"
+            && let Some(tag) = start_tag(node)
+            && element_id(tag, html) == Some(id)
+        {
+            found_tag = Some((node, tag));
+            break;
+        }
+        if matches!(node.kind(), "start_tag" | "self_closing_tag")
+            && element_id(node, html) == Some(id)
+        {
+            found_tag = Some((node, node));
+            break;
+        }
+        let mut cursor = node.walk();
+        let start = stack.len();
+        stack.extend(node.named_children(&mut cursor));
+        stack[start..].reverse();
+    }
+    let Some((elem_node, tag)) = found_tag else {
+        return (None, Vec::new());
+    };
+    let collect = |t: Node<'_>| {
+        let html_id = attribute(t, html, "id")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let classes: Vec<String> = attribute(t, html, "class")
+            .map(|raw| {
+                raw.split_whitespace()
+                    .filter(|c| !c.is_empty() && !c.starts_with("desegnos-"))
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        (html_id, classes)
+    };
+    let (mut html_id, mut classes) = collect(tag);
+    // If the hook is a single-child wrapper (e.g. `<div data-d="..."><button class="cta">`),
+    // include the child's id/classes as well.
+    if html_id.is_none() && classes.is_empty() && elem_node.kind() == "element" {
+        let mut cursor = elem_node.walk();
+        let child_elements: Vec<_> = elem_node
+            .named_children(&mut cursor)
+            .filter(|n| n.kind() == "element")
+            .collect();
+        if let [only] = child_elements.as_slice()
+            && let Some(child_tag) = start_tag(*only)
+        {
+            let (cid, cclasses) = collect(child_tag);
+            html_id = cid;
+            classes = cclasses;
+        }
+    }
+    (html_id, classes)
+}
+
+fn css_rule_offset(source: &str, html: Option<&str>, id: Uuid) -> Option<usize> {
+    let tree = Tab::Css.parse(source)?;
+    let pos_ranges = position_comment_ranges(source);
+    let in_position_block = |byte: usize| pos_ranges.iter().any(|r| r.contains(&byte));
+
+    let (html_id, classes) = html.map(|h| html_element_hooks(h, id)).unwrap_or_default();
+
+    let mut direct_visual: Option<usize> = None;
+    let mut id_rule: Option<usize> = None;
+    let mut class_rule: Option<usize> = None;
+    let mut class_pseudo_rule: Option<usize> = None;
+    let mut properties_fallback: Option<usize> = None;
+    let mut position_fallback: Option<usize> = None;
+
+    let is_properties_block = |byte: usize| {
+        source[..byte]
+            .trim_end()
+            .ends_with("/* desegnos-properties */")
+    };
+
+    let mut stack = vec![tree.root_node()];
+    while let Some(node) = stack.pop() {
+        if node.kind() == "rule_set" {
+            let start = node.start_byte();
+            let mut cursor = node.walk();
+            let selectors_node = node
+                .named_children(&mut cursor)
+                .find(|c| c.kind() == "selectors");
+            if let Some(sel_node) = selectors_node {
+                let sel_text = node_text(sel_node, source);
+                let has_direct_id = {
+                    let mut s_stack = vec![sel_node];
+                    let mut hit = false;
+                    while let Some(sn) = s_stack.pop() {
+                        if sn.kind() == "attribute_selector"
+                            && direct_id(node_text(sn, source)) == Some(id)
+                        {
+                            hit = true;
+                            break;
+                        }
+                        let mut sc = sn.walk();
+                        s_stack.extend(sn.named_children(&mut sc));
+                    }
+                    hit
+                };
+                if has_direct_id {
+                    if in_position_block(start) {
+                        position_fallback.get_or_insert(start);
+                    } else if is_properties_block(start) {
+                        properties_fallback.get_or_insert(start);
+                    } else {
+                        direct_visual.get_or_insert(start);
+                    }
+                } else if !in_position_block(start) {
+                    let is_pseudo = sel_text.contains(':');
+                    if let Some(ref hid) = html_id {
+                        let needle = format!("#{hid}");
+                        if sel_text.contains(&needle) {
+                            id_rule.get_or_insert(start);
+                        }
+                    }
+                    for cls in &classes {
+                        let needle = format!(".{cls}");
+                        if let Some(idx) = sel_text.find(&needle) {
+                            let after = sel_text[idx + needle.len()..].chars().next();
+                            let exact = after.is_none_or(|c| {
+                                !c.is_ascii_alphanumeric() && c != '-' && c != '_'
+                            });
+                            if exact {
+                                if is_pseudo {
+                                    class_pseudo_rule.get_or_insert(start);
+                                } else {
+                                    class_rule.get_or_insert(start);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        let mut cursor = node.walk();
+        let start = stack.len();
+        stack.extend(node.named_children(&mut cursor));
+        stack[start..].reverse();
+    }
+
+    direct_visual
+        .or(id_rule)
+        .or(class_rule)
+        .or(class_pseudo_rule)
+        .or(properties_fallback)
+        .or(position_fallback)
+}
+
+fn selector_has_token(selector: &str, prefix: char, name: &str) -> bool {
+    let needle = format!("{prefix}{name}");
+    let mut start = 0;
+    while let Some(rel) = selector[start..].find(&needle) {
+        let idx = start + rel;
+        let after = selector[idx + needle.len()..].chars().next();
+        if after.is_none_or(|c| {
+            !c.is_ascii_alphanumeric() && c != '-' && c != '_' && c != '\\'
+        }) {
+            return true;
+        }
+        start = idx + needle.len();
+    }
+    false
+}
+
+fn decode_js_string_literal(source: &str, literal: Node<'_>) -> Option<String> {
+    if literal.kind() == "template_string" {
+        let mut cursor = literal.walk();
+        if literal
+            .named_children(&mut cursor)
+            .any(|node| node.kind() == "template_substitution")
+        {
+            return None;
+        }
+    }
+    let value = node_text(literal, source);
+    let inner = value.get(1..value.len().saturating_sub(1))?;
+    let mut decoded = String::new();
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            decoded.push(chars.next().unwrap_or(c));
+        } else {
+            decoded.push(c);
+        }
+    }
+    Some(decoded)
+}
+
+fn js_element_offset(source: &str, html: Option<&str>, id: Uuid) -> Option<usize> {
+    let tree = Tab::Js.parse(source)?;
+    let (html_id, classes) = html.map(|h| html_element_hooks(h, id)).unwrap_or_default();
+    let escaped_id = html_id.as_deref().map(escape_identifier);
+    let escaped_classes: Vec<String> = classes.iter().map(|c| escape_identifier(c)).collect();
+
+    let mut id_match: Option<usize> = None;
+    let mut class_match: Option<usize> = None;
+
+    let mut stack = vec![tree.root_node()];
+    while let Some(node) = stack.pop() {
+        if matches!(node.kind(), "string" | "template_string") {
+            let mut targets = Targets::default();
+            js_literal(&mut targets, source, node);
+            if targets.ids.contains(&id) {
+                return Some(node.start_byte());
+            }
+            if (html_id.is_some() || !classes.is_empty())
+                && let Some(decoded) = decode_js_string_literal(source, node)
+            {
+                let method = js_call_method(node, source);
+                if matches!(method, Some("closest" | "matches")) {
+                    for selector in css_selectors(&decoded) {
+                        targets.add_selector(selector);
+                    }
+                }
+                if id_match.is_none()
+                    && let Some(hid) = html_id.as_deref()
+                {
+                    let hit = targets.selectors.iter().any(|sel| {
+                        selector_has_token(sel, '#', hid)
+                            || escaped_id
+                                .as_deref()
+                                .is_some_and(|esc| selector_has_token(sel, '#', esc))
+                    });
+                    if hit {
+                        id_match = Some(node.start_byte());
+                    }
+                }
+                if class_match.is_none() && !classes.is_empty() {
+                    let hit = targets.selectors.iter().any(|sel| {
+                        classes.iter().zip(&escaped_classes).any(|(cls, esc)| {
+                            selector_has_token(sel, '.', cls)
+                                || selector_has_token(sel, '.', esc)
+                        })
+                    }) || (method == Some("getElementsByClassName")
+                        && decoded
+                            .split_whitespace()
+                            .any(|token| classes.iter().any(|cls| cls == token)));
+                    if hit {
+                        class_match = Some(node.start_byte());
+                    }
+                }
+            }
+        }
+        let mut cursor = node.walk();
+        let start = stack.len();
+        stack.extend(node.named_children(&mut cursor));
+        stack[start..].reverse();
+    }
+
+    id_match.or(class_match)
+}
+
+pub(super) fn element_offset(tab: Tab, source: &str, html: Option<&str>, id: Uuid) -> Option<usize> {
+    if tab == Tab::Css {
+        return css_rule_offset(source, html, id);
+    }
+    if tab == Tab::Js {
+        return js_element_offset(source, html, id);
+    }
+    let tree = tab.parse(source)?;
+    let mut stack = vec![tree.root_node()];
+    while let Some(node) = stack.pop() {
+        if tab == Tab::Html
+            && matches!(node.kind(), "start_tag" | "self_closing_tag")
+            && let Some(offset) = html_hook_offset(node, source, id)
+        {
+            return Some(offset);
+        }
+        let mut cursor = node.walk();
+        let start = stack.len();
+        stack.extend(node.named_children(&mut cursor));
+        stack[start..].reverse();
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_the_selected_hook_in_code_not_in_comments_or_similar_ids() {
+        let id = Uuid::from_u128(42);
+        let html = format!("<!-- <div data-d='{id}'> -->\nCafé <img data-desegnos-id='{id}'>");
+        assert_eq!(element_offset(Tab::Html, &html, None, id), html.rfind("<img"));
+        let formatted = format!("<img\n alt='Café'\n data-desegnos-id='{id}'\n/>");
+        assert_eq!(
+            element_offset(Tab::Html, &formatted, None, id),
+            formatted.find("data-desegnos-id")
+        );
+        let css = format!(
+            "/* [data-d='{id}'] */\n@media (min-width:1px) {{ [data-d = '{id}']:hover{{color:red}} }}"
+        );
+        assert_eq!(element_offset(Tab::Css, &css, None, id), css.rfind("[data-d"));
+        let js = format!("/* '{id}' */\ndocument.querySelector(\"[data-d='{id}']\")");
+        assert_eq!(element_offset(Tab::Js, &js, None, id), js.find("\"[data-d"));
+        assert_eq!(element_offset(Tab::Html, &html, None, Uuid::nil()), None);
+    }
+
+    #[test]
+    fn css_jump_prefers_visual_class_rule_over_position_block() {
+        let id = Uuid::from_u128(99);
+        let html = format!("<button data-d=\"{id}\" class=\"btn-download\">Download</button>");
+        let css = format!(
+            "/* desegnos-position:{id} */\n[data-d=\"{id}\"] {{ translate: 10px 20px !important; }}\n/* end desegnos-position */\n\n.btn-download {{ background: #9ed4a8; box-shadow: 0 8px 24px rgba(0,0,0,0.3); }}\n"
+        );
+        assert_eq!(
+            element_offset(Tab::Css, &css, Some(&html), id),
+            css.find(".btn-download")
+        );
+    }
+
+    #[test]
+    fn js_jump_resolves_html_id_and_class_hooks() {
+        let id = Uuid::from_u128(101);
+        let html = format!("<button data-d=\"{id}\" id=\"cta\" class=\"btn-primary\">Go</button>");
+        let js_id = "const other = document.getElementById('cta-2');\nconst el = document.getElementById('cta');";
+        assert_eq!(
+            element_offset(Tab::Js, js_id, Some(&html), id),
+            js_id.find("'cta'")
+        );
+
+        let js_class = "const ignore = document.querySelector('.btn-primary-alt');\nconst btn = document.querySelector('.btn-primary');";
+        assert_eq!(
+            element_offset(Tab::Js, js_class, Some(&html), id),
+            js_class.find("'.btn-primary'")
+        );
+
+        let js_prefers_id = "document.querySelector('.btn-primary');\ndocument.querySelector('#cta');";
+        assert_eq!(
+            element_offset(Tab::Js, js_prefers_id, Some(&html), id),
+            js_prefers_id.find("'#cta'")
+        );
+
+        let js_by_class = "document.getElementsByClassName('btn-primary');";
+        assert_eq!(
+            element_offset(Tab::Js, js_by_class, Some(&html), id),
+            js_by_class.find("'btn-primary'")
+        );
+    }
 
     #[test]
     fn picks_html_ownership_and_selection_not_unselected_ancestors() {

@@ -5,7 +5,38 @@ from pathlib import Path
 import sys
 import tomllib
 
-UI_MANIFEST = Path("crates/desegnos-ui/Cargo.toml")
+WORKSPACE_LAYERS = (
+    (
+        "desegnos-core",
+        Path("crates/desegnos-core/Cargo.toml"),
+        frozenset({"desegnos-storage", "desegnos-ai", "desegnos-desktop", "desegnos-ui", "reqwest", "tokio", "gpui"}),
+        True,
+    ),
+    (
+        "desegnos-storage",
+        Path("crates/desegnos-storage/Cargo.toml"),
+        frozenset({"desegnos-ai", "desegnos-desktop", "desegnos-ui", "reqwest", "tokio", "gpui"}),
+        False,
+    ),
+    (
+        "desegnos-ai",
+        Path("crates/desegnos-ai/Cargo.toml"),
+        frozenset({"desegnos-desktop", "desegnos-ui", "gpui"}),
+        False,
+    ),
+    (
+        "desegnos-desktop",
+        Path("crates/desegnos-desktop/Cargo.toml"),
+        frozenset({"desegnos-ui", "gpui"}),
+        False,
+    ),
+    (
+        "desegnos-ui",
+        Path("crates/desegnos-ui/Cargo.toml"),
+        frozenset(),
+        False,
+    ),
+)
 REQUIRED_TESTS = frozenset({
     "project_parts::tests::canonical_json_sorts_every_object_and_preserves_the_rest_byte_for_byte",
     "project_db::tests::change_token_sees_another_connection_discarding_autosave",
@@ -29,36 +60,41 @@ def check_architecture(metadata):
     root = Path(metadata["workspace_root"])
     packages = {p["id"]: p for p in metadata["packages"]}
     graph = {p["id"]: p["dependencies"] for p in metadata["resolve"]["nodes"]}
-    editors = [
-        p["id"] for p in packages.values()
-        if Path(p["manifest_path"]) == root / UI_MANIFEST
-        and p["name"] == "desegnos-ui"
-        and p["id"] in metadata["workspace_members"]
-    ]
-    if len(editors) != 1:
-        raise ValueError(f"Expected a resolved desegnos-ui workspace member at {UI_MANIFEST}.")
+    workspace_members = set(metadata["workspace_members"])
 
-    queue = deque([(editors[0], ["desegnos-ui"])])
-    seen = {editors[0]}
-    while queue:
-        node, chain = queue.popleft()
-        for dependency in graph[node]:
-            if dependency in seen:
-                continue
-            seen.add(dependency)
-            name = packages[dependency]["name"]
-            path = [*chain, name]
-            if (
-                "sqlite" in name.lower()
-                or name in {"desegnos-storage", "desegnos-desktop", "tauri"}
-                or name.startswith("tauri-")
-            ):
-                raise ValueError(
-                    "GPUI must use the native host for storage and Tauri: "
-                    + " -> ".join(path)
-                    + ". Remove this dependency from the frontend's transitive graph."
-                )
-            queue.append((dependency, path))
+    for crate_name, manifest, forbidden, forbid_sqlite in WORKSPACE_LAYERS:
+        matches = [
+            p["id"] for p in packages.values()
+            if Path(p["manifest_path"]) == root / manifest
+            and p["name"] == crate_name
+            and p["id"] in workspace_members
+        ]
+        if len(matches) != 1:
+            raise ValueError(f"Expected a resolved {crate_name} workspace member at {manifest}.")
+
+        queue = deque([(matches[0], [crate_name])])
+        seen = {matches[0]}
+        while queue:
+            node, chain = queue.popleft()
+            for dependency in graph[node]:
+                if dependency in seen:
+                    continue
+                seen.add(dependency)
+                name = packages[dependency]["name"]
+                path = [*chain, name]
+                if name == "tauri" or name.startswith("tauri-"):
+                    raise ValueError(
+                        "Workspace crates must not depend on Tauri runtime crates: "
+                        + " -> ".join(path)
+                        + "."
+                    )
+                if (forbid_sqlite and "sqlite" in name.lower()) or name in forbidden:
+                    raise ValueError(
+                        f"Layer boundary violation for {crate_name}: "
+                        + " -> ".join(path)
+                        + ". Remove this dependency from its transitive graph."
+                    )
+                queue.append((dependency, path))
 
 
 def check_profiles(manifest):
@@ -77,15 +113,33 @@ def check_tests(output):
         raise ValueError("Restore and run the required regression tests: " + ", ".join(sorted(missing)))
 
 
+def check_no_tauri_tooling(root):
+    package_json = json.loads((root / "package.json").read_text("utf-8"))
+    for section in ("dependencies", "devDependencies", "optionalDependencies"):
+        for pkg in package_json.get(section, {}):
+            if "tauri" in pkg.lower():
+                raise ValueError(f"Remove Tauri npm dependency {pkg!r} from package.json ({section}).")
+    if (root / "src-tauri").exists():
+        raise ValueError("Remove legacy src-tauri/ directory; desktop host lives in crates/desegnos-desktop/.")
+    for workflow_name in ("release.yml", "release-packaging.yml"):
+        workflow = root / ".github/workflows" / workflow_name
+        if workflow.exists():
+            text = workflow.read_text("utf-8")
+            if "tauri-action" in text or "tauri build" in text or "tauri bundle" in text:
+                raise ValueError(f"{workflow_name} must not invoke Tauri CLI or tauri-action.")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("check", choices=("metadata", "test-results"))
     args = parser.parse_args()
     try:
         if args.check == "metadata":
+            root = Path(__file__).resolve().parents[1]
             check_architecture(json.load(sys.stdin))
-            with (Path(__file__).resolve().parents[1] / "Cargo.toml").open("rb") as manifest:
+            with (root / "Cargo.toml").open("rb") as manifest:
                 check_profiles(tomllib.load(manifest))
+            check_no_tauri_tooling(root)
         else:
             check_tests(sys.stdin.read())
     except (ValueError, KeyError, TypeError, OSError) as error:

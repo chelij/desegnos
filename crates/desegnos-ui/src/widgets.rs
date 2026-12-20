@@ -14,6 +14,11 @@ pub enum FieldMode {
     Password,
 }
 
+enum LabelledField {
+    Plain(FieldMode),
+    Surface(FieldMode),
+}
+
 impl FieldMode {
     pub fn input(self, input: InputState) -> InputState {
         match self { Self::Multiline => input.multi_line(true).rows(4), Self::Password => input.masked(true), Self::SingleClearing => input.clean_on_escape(), Self::Single => input }
@@ -41,7 +46,7 @@ struct Choice {
     state: Entity<ChoiceState>,
 }
 
-struct Field {
+pub(crate) struct Field {
     input: Entity<InputState>,
     initial: SharedString,
 }
@@ -162,6 +167,12 @@ impl Fields {
             .map(|v| v.input.read(cx).value().to_string())
             .unwrap_or_default()
     }
+    pub(crate) fn take_field(&mut self, key: &str) -> Option<Field> {
+        self.values.remove(key)
+    }
+    pub(crate) fn restore_field(&mut self, key: &str, field: Field) {
+        self.values.insert(key.into(), field);
+    }
     pub fn reset(&mut self, key: &str) {
         self.values.remove(key);
         self.choices.remove(key);
@@ -175,7 +186,7 @@ impl Fields {
         window: &mut Window,
         cx: &mut App,
     ) -> Div {
-        self.labelled_input(key, label, value, mode, false, window, cx)
+        self.labelled_input(key, label, value, LabelledField::Plain(mode), window, cx)
     }
     pub fn surface_input(
         &mut self,
@@ -186,18 +197,18 @@ impl Fields {
         window: &mut Window,
         cx: &mut App,
     ) -> Div {
-        self.labelled_input(key, label, value, mode, true, window, cx)
+        self.labelled_input(key, label, value, LabelledField::Surface(mode), window, cx)
     }
     fn labelled_input(
         &mut self,
         key: &str,
         label: &str,
         value: impl Into<SharedString>,
-        mode: FieldMode,
-        on_surface: bool,
+        appearance: LabelledField,
         window: &mut Window,
         cx: &mut App,
     ) -> Div {
+        let (LabelledField::Plain(mode) | LabelledField::Surface(mode)) = appearance;
         let value = value.into();
         let state = self.state(key, value.clone(), mode, window, cx);
         if let Some(field) = self.values.get_mut(key) {
@@ -211,7 +222,7 @@ impl Fields {
                 field.initial = value;
             }
         }
-        let input = if on_surface {
+        let input = if matches!(appearance, LabelledField::Surface(_)) {
             crate::ui::field_input(&state, cx)
         } else {
             let input = Input::new(&state).w_full();

@@ -3,7 +3,7 @@ import {join, resolve, dirname} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {runCommand} from './run.mjs';
 import {toolchainEnvironment} from './toolchain.mjs';
-import {homedir} from 'node:os';
+import {homedir,tmpdir} from 'node:os';
 import {patchWaylandSeat} from './gpui-wayland-seat.mjs';
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'..');
 const original=`impl rwh::HasWindowHandle for X11Window {
@@ -113,16 +113,639 @@ if(!bladeShader.includes(clampedPolySample)) {
 }
 
 async function patchGpuiFile(name, changes) {
-  const path=join(destination,'src',name);
+  await patchSource(join(destination,'src',name),changes);
+}
+
+async function patchSource(path, changes) {
   const original=await readFile(path,'utf8');
   let updated=original;
   for(const [before,after] of changes) {
     if(updated.includes(after))continue;
-    if(updated.split(before).length!==2)throw Error(`GPUI source changed: refusing an unmatched ${name} patch`);
+    if(updated.split(before).length!==2)throw Error(`GPUI source changed: refusing an unmatched patch for ${path}`);
     updated=updated.replace(before,after);
   }
   if(updated!==original)await writeFile(path,updated);
 }
+
+// Keep gpui-component's native Find/Replace UI, but let a match scroll in
+// either direction. Its directional cursor scroll prevented Find from wrapping.
+const component = join(dirname(destination),'gpui-component');
+const searchSource = join(component,'src/input/search.rs');
+try { await access(searchSource); } catch {
+  const registry = join(toolchainEnvironment().CARGO_HOME??join(homedir(),'.cargo'),'registry/src');
+  async function locateComponent() {
+    for (const index of await readdir(registry).catch(()=>[])) {
+      const candidate = join(registry,index,'gpui-component-0.5.1');
+      try { await access(join(candidate,'Cargo.toml')); return candidate; } catch {}
+    }
+  }
+  let source = await locateComponent();
+  if (!source) {
+    await runCommand('cargo',['info','gpui-component@0.5.1'],{cwd:tmpdir(),env:toolchainEnvironment()});
+    source = await locateComponent();
+  }
+  if (!source) throw Error('Could not find gpui-component 0.5.1 in the Cargo cache');
+  await cp(source,component,{recursive:true});
+}
+await patchSource(searchSource, [
+  [`        search_panel.update(cx, |this, _| {
+            this.matcher.update(&text);
+        });`, `        search_panel.update(cx, |this, cx| {
+            this.matcher.update(&text);
+            cx.notify();
+        });`],
+  [`        if let Some(visible_range_offset) = visible_range_offset {
+            self.matcher
+                .update_cursor_by_offset(visible_range_offset.start);
+        }
+        cx.notify();`, `        if let Some(visible_range_offset) = visible_range_offset {
+            self.matcher
+                .update_cursor_by_offset(visible_range_offset.start);
+        }
+        self.reveal(self.matcher.matched_ranges.get(self.matcher.current_match_ix).cloned(), cx);`],
+  [`        if let Some(range) = self.matcher.next_back() {
+            self.editor.update(cx, |state, cx| {
+                state.scroll_to(range.start, Some(MoveDirection::Up), cx);
+            });
+        }
+    }
+
+    fn next(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(range) = self.matcher.next() {
+            self.editor.update(cx, |state, cx| {
+                state.scroll_to(range.end, Some(MoveDirection::Down), cx);
+            });
+        }`, `        let range = self.matcher.next_back();
+        self.reveal(range, cx);
+    }
+
+    fn next(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        let range = self.matcher.next();
+        self.reveal(range, cx);
+    }
+
+    fn reveal(&mut self, range: Option<Range<usize>>, cx: &mut Context<Self>) {
+        if let Some(range) = range {
+            self.editor.update(cx, |state, cx| state.scroll_to(range.start, None, cx));
+        }
+        cx.notify();`],
+]);
+
+await patchSource(join(component,'src/input/state.rs'), [
+  [`    /// The deferred scroll offset to apply on next layout.
+    pub(crate) deferred_scroll_offset: Option<Point<Pixels>>,`, `    /// The deferred scroll offset to apply on next layout.
+    pub(crate) deferred_scroll_offset: Option<Point<Pixels>>,
+    /// Position queued for \`scroll_position_to_top\` before first layout.
+    pub(crate) deferred_scroll_to_top: Option<Position>,`],
+  [`            deferred_scroll_offset: None,`, `            deferred_scroll_offset: None,
+            deferred_scroll_to_top: None,`],
+  [`        self.move_to(offset, None, cx);
+        self.update_preferred_column();
+        self.focus(window, cx);
+    }`, `        self.move_to(offset, None, cx);
+        self.update_preferred_column();
+        self.focus(window, cx);
+    }
+
+    /// Scroll the viewport so the given (0-based) [\`Position\`] is aligned to the top.
+    pub fn scroll_position_to_top(
+        &mut self,
+        position: impl Into<Position>,
+        cx: &mut Context<Self>,
+    ) {
+        let position: Position = position.into();
+        let Some(last_layout) = self.last_layout.as_ref() else {
+            self.deferred_scroll_to_top = Some(position);
+            cx.notify();
+            return;
+        };
+        self.deferred_scroll_to_top = None;
+        let offset = self.text.position_to_offset(&position);
+        let point = self.text.offset_to_point(offset);
+        let line_height = last_layout.line_height;
+        let mut row_offset_y = px(0.);
+        for (ix, wrap_line) in self.text_wrapper.lines.iter().enumerate() {
+            if ix == point.row {
+                break;
+            }
+            row_offset_y += wrap_line.height(line_height);
+        }
+        let mut scroll_offset = self.scroll_handle.offset();
+        scroll_offset.x = px(0.);
+        scroll_offset.y = (-row_offset_y).min(px(0.));
+        self.deferred_scroll_offset = Some(scroll_offset);
+        cx.notify();
+    }`],
+]);
+
+await patchSource(join(component,'src/input/element.rs'), [
+  [`            state.update_scroll_offset(Some(prepaint.cursor_scroll_offset), cx);
+            state.deferred_scroll_offset = None;
+
+            cx.notify();`, `            state.update_scroll_offset(Some(prepaint.cursor_scroll_offset), cx);
+            state.deferred_scroll_offset = None;
+            if let Some(pos) = state.deferred_scroll_to_top.take() {
+                state.scroll_position_to_top(pos, cx);
+            }
+
+            cx.notify();`],
+]);
+
+await patchSource(join(destination,'src/app.rs'), [
+  [`    pub fn has_active_drag(&self) -> bool {
+        self.active_drag.is_some()
+    }`, `    pub fn has_active_drag(&self) -> bool {
+        self.active_drag.is_some()
+    }
+
+    /// Returns true if the active drag payload has type \`T\`.
+    pub fn has_active_drag_of<T: 'static>(&self) -> bool {
+        self.active_drag
+            .as_ref()
+            .is_some_and(|drag| drag.value.as_ref().type_id() == TypeId::of::<T>())
+    }`],
+]);
+
+await patchSource(join(destination,'src/platform/linux/x11/client.rs'), [
+  [`pub struct Xdnd {
+    other_window: xproto::Window,
+    drag_type: u32,
+    retrieved: bool,
+    position: Point<Pixels>,
+}`, `pub struct Xdnd {
+    other_window: xproto::Window,
+    drag_type: u32,
+    retrieved: bool,
+    position: Point<Pixels>,
+    paths: Option<crate::ExternalPaths>,
+}`],
+  [`                } else if event.type_ == state.atoms.XdndDrop {
+                    xdnd_send_finished(
+                        &state.xcb_connection,
+                        &state.atoms,
+                        event.window,
+                        state.xdnd_state.other_window,
+                    );
+                    let position = state.xdnd_state.position;
+                    drop(state);
+                    window
+                        .handle_input(PlatformInput::FileDrop(FileDropEvent::Submit { position }));
+                    self.0.borrow_mut().xdnd_state = Xdnd::default();
+                }`, `                } else if event.type_ == state.atoms.XdndDrop {
+                    xdnd_send_finished(
+                        &state.xcb_connection,
+                        &state.atoms,
+                        event.window,
+                        state.xdnd_state.other_window,
+                    );
+                    let position = state.xdnd_state.position;
+                    let paths = state.xdnd_state.paths.take();
+                    drop(state);
+                    if let Some(paths) = paths {
+                        window.handle_input(PlatformInput::FileDrop(FileDropEvent::Entered {
+                            position,
+                            paths,
+                        }));
+                    }
+                    window
+                        .handle_input(PlatformInput::FileDrop(FileDropEvent::Submit { position }));
+                    self.0.borrow_mut().xdnd_state = Xdnd::default();
+                }`],
+  [`                if let Ok(file_list) = str::from_utf8(&reply.value) {
+                    let paths: SmallVec<[_; 2]> = file_list
+                        .lines()
+                        .filter_map(|path| Url::parse(path).log_err())
+                        .filter_map(|url| url.to_file_path().log_err())
+                        .collect();
+                    let input = PlatformInput::FileDrop(FileDropEvent::Entered {
+                        position: state.xdnd_state.position,
+                        paths: crate::ExternalPaths(paths),
+                    });`, `                if let Ok(file_list) = str::from_utf8(&reply.value) {
+                    let paths: SmallVec<[_; 2]> = file_list
+                        .lines()
+                        .map(str::trim)
+                        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+                        .filter_map(|path| Url::parse(path).log_err())
+                        .filter_map(|url| url.to_file_path().log_err())
+                        .collect();
+                    let external = crate::ExternalPaths(paths);
+                    state.xdnd_state.paths = Some(external.clone());
+                    let input = PlatformInput::FileDrop(FileDropEvent::Entered {
+                        position: state.xdnd_state.position,
+                        paths: external,
+                    });`],
+]);
+
+// Keep the native palette, let a picker emit None, emit hover previews, and
+// pin named project colours. Other gpui-component callers keep default behavior.
+await patchSource(join(component,'src/color_picker.rs'), [
+  [`pub enum ColorPickerEvent {
+    Change(Option<Hsla>),
+}`, `pub enum ColorPickerEvent {
+    Change(Option<Hsla>),
+    /// A pinned Project colour swatch was clicked, identified by its index in \`pinned_colors\`.
+    ChangePinned(usize, Hsla),
+    /// Live hover preview: \`Some(Some(color))\` previews \`color\`, \`Some(None)\` previews clearing
+    /// the colour, and \`None\` ends preview (pointer left picker or picker closed).
+    Hover(Option<Option<Hsla>>),
+}`],
+  [`    hovered_color: Option<Hsla>,
+    state: Entity<InputState>,`, `    hovered_color: Option<Hsla>,
+    preview_active: bool,
+    state: Entity<InputState>,`],
+  [`            hovered_color: None,
+            state,`, `            hovered_color: None,
+            preview_active: false,
+            state,`],
+  ['impl ColorPickerState {', `fn parse_picker_hex(value: &str) -> Option<Hsla> {
+    let digits = value.trim().trim_start_matches('#');
+    if !digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    if matches!(digits.len(), 3 | 4) {
+        let expanded: String = digits.chars().flat_map(|c| [c, c]).collect();
+        Hsla::parse_hex(&expanded).ok()
+    } else {
+        Hsla::parse_hex(digits).ok()
+    }
+}
+
+impl ColorPickerState {`],
+  ['        let state = cx.new(|cx| InputState::new(window, cx));',
+   '        let state = cx.new(|cx| InputState::new(window, cx).placeholder("#000000"));'],
+  [`                    if let Ok(color) = Hsla::parse_hex(value.as_str()) {
+                        this.hovered_color = Some(color);
+                    }`, `                    if let Some(color) = parse_picker_hex(value.as_str()) {
+                        this.hovered_color = Some(color);
+                        if this.open {
+                            this.emit_hover(Some(Some(color)), cx);
+                        }
+                    }`],
+  ['if let Ok(color) = Hsla::parse_hex(&val) {',
+   'if let Some(color) = parse_picker_hex(&val) {'],
+  [`    fn on_escape(&mut self, _: &Cancel, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.open {
+            cx.propagate();
+        }
+
+        self.open = false;
+        if self.hovered_color != self.value {
+            let color = self.value;
+            self.hovered_color = color;
+            if let Some(color) = color {
+                self.state.update(cx, |input, cx| {
+                    input.set_value(color.to_hex(), window, cx);
+                });
+            }
+        }
+        cx.notify();
+    }
+
+    fn on_confirm(&mut self, _: &Confirm, _: &mut Window, cx: &mut Context<Self>) {
+        self.open = !self.open;
+        cx.notify();
+    }
+
+    fn toggle_picker(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.open = !self.open;
+        cx.notify();
+    }`, `    fn emit_hover(&mut self, next: Option<Option<Hsla>>, cx: &mut Context<Self>) {
+        if next.is_some() {
+            self.preview_active = true;
+            cx.emit(ColorPickerEvent::Hover(next));
+        } else if self.preview_active {
+            self.preview_active = false;
+            cx.emit(ColorPickerEvent::Hover(None));
+        }
+    }
+
+    fn on_escape(&mut self, _: &Cancel, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.open {
+            cx.propagate();
+        }
+
+        self.open = false;
+        self.emit_hover(None, cx);
+        if self.hovered_color != self.value {
+            self.update_value(self.value, false, window, cx);
+        }
+        cx.notify();
+    }
+
+    fn on_confirm(&mut self, _: &Confirm, _: &mut Window, cx: &mut Context<Self>) {
+        self.open = !self.open;
+        if !self.open {
+            self.emit_hover(None, cx);
+        }
+        cx.notify();
+    }
+
+    fn toggle_picker(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.open = !self.open;
+        if self.open {
+            self.state.focus_handle(cx).focus(window);
+        } else {
+            self.emit_hover(None, cx);
+        }
+        cx.notify();
+    }
+
+    fn select_pinned(
+        &mut self,
+        index: usize,
+        color: Hsla,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.update_value(Some(color), false, window, cx);
+        self.preview_active = false;
+        cx.emit(ColorPickerEvent::ChangePinned(index, color));
+        cx.notify();
+    }`],
+  [`        if emit {
+            cx.emit(ColorPickerEvent::Change(value));
+        }`, `        if emit {
+            self.preview_active = false;
+            cx.emit(ColorPickerEvent::Change(value));
+        }`],
+  ['    pub fn value(&self) -> Option<Hsla> {', `    pub fn set_optional_value(
+        &mut self,
+        value: Option<Hsla>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.update_value(value, false, window, cx);
+    }
+
+    pub fn value(&self) -> Option<Hsla> {`],
+  ['    featured_colors: Option<Vec<Hsla>>,', `    pinned_colors: Vec<(SharedString, Hsla)>,
+    featured_colors: Option<Vec<Hsla>>,
+    none_hint: Option<SharedString>,`],
+  ['            featured_colors: None,', `            pinned_colors: Vec::new(),
+            featured_colors: None,
+            none_hint: None,`],
+  ['    pub fn featured_colors(mut self, colors: Vec<Hsla>) -> Self {', `    /// Pin project/named colours at the top of the colour picker.
+    pub fn pinned_colors(mut self, colors: Vec<(SharedString, Hsla)>) -> Self {
+        self.pinned_colors = colors;
+        self
+    }
+
+    pub fn featured_colors(mut self, colors: Vec<Hsla>) -> Self {`],
+  [`    fn render_item(
+        &self,
+        color: Hsla,
+        clickable: bool,
+        window: &mut Window,
+        _: &mut App,
+    ) -> Stateful<Div> {
+        let state = self.state.clone();
+        div()
+            .id(SharedString::from(format!("color-{}", color.to_hex())))
+            .h_5()
+            .w_5()
+            .bg(color)
+            .border_1()
+            .border_color(color.darken(0.1))
+            .when(clickable, |this| {
+                this.hover(|this| {
+                    this.border_color(color.darken(0.3))
+                        .bg(color.lighten(0.1))
+                        .shadow_xs()
+                })
+                .active(|this| this.border_color(color.darken(0.5)).bg(color.darken(0.2)))
+                .on_mouse_move(window.listener_for(&state, move |state, _, window, cx| {
+                    state.hovered_color = Some(color);
+                    state.state.update(cx, |input, cx| {
+                        input.set_value(color.to_hex(), window, cx);
+                    });
+                    cx.notify();
+                }))
+                .on_click(window.listener_for(
+                    &state,
+                    move |state, _, window, cx| {
+                        state.update_value(Some(color), true, window, cx);
+                        state.open = false;
+                        cx.notify();
+                    },
+                ))`, `    pub fn allow_none(mut self, tooltip: impl Into<SharedString>) -> Self {
+        self.none_hint = Some(tooltip.into());
+        self
+    }
+
+    fn render_item(
+        &self,
+        color: Hsla,
+        clickable: bool,
+        id_prefix: &str,
+        tooltip: Option<SharedString>,
+        pinned_index: Option<usize>,
+        window: &mut Window,
+        _: &mut App,
+    ) -> Stateful<Div> {
+        let state = self.state.clone();
+        div()
+            .id(SharedString::from(format!("{id_prefix}-{}", color.to_hex())))
+            .h_5()
+            .w_5()
+            .bg(color)
+            .border_1()
+            .border_color(color.darken(0.1))
+            .when_some(tooltip, |this, tip| {
+                this.tooltip(move |_, cx| cx.new(|_| Tooltip::new(tip.clone())).into())
+            })
+            .when(clickable, |this| {
+                this.hover(|this| {
+                    this.border_color(color.darken(0.3))
+                        .bg(color.lighten(0.1))
+                        .shadow_xs()
+                })
+                .active(|this| this.border_color(color.darken(0.5)).bg(color.darken(0.2)))
+                .on_mouse_move(window.listener_for(&state, move |state, _, window, cx| {
+                    if state.hovered_color != Some(color) || !state.preview_active {
+                        state.hovered_color = Some(color);
+                        state.state.update(cx, |input, cx| {
+                            input.set_value(color.to_hex(), window, cx);
+                        });
+                        state.emit_hover(Some(Some(color)), cx);
+                        cx.notify();
+                    }
+                }))
+                .on_click(window.listener_for(
+                    &state,
+                    move |state, _, window, cx| {
+                        if let Some(index) = pinned_index {
+                            state.select_pinned(index, color, window, cx);
+                        } else {
+                            state.update_value(Some(color), true, window, cx);
+                        }
+                        state.open = false;
+                        cx.notify();
+                    },
+                ))`],
+  [`            .gap_3()
+            .child(
+                h_flex().gap_1().children(
+                    featured_colors
+                        .iter()
+                        .map(|color| self.render_item(*color, true, window, cx)),
+                ),
+            )
+            .child(Divider::horizontal())
+            .child(
+                v_flex()
+                    .gap_1()
+                    .children(color_palettes().iter().map(|sub_colors| {
+                        h_flex().gap_1().children(
+                            sub_colors
+                                .iter()
+                                .rev()
+                                .map(|color| self.render_item(*color, true, window, cx)),
+                        )
+                    })),
+            )`, `            .gap_3()
+            .when_some(self.none_hint.clone(), |this, hint| {
+                let label = if hint.as_ref().starts_with("Delete") || hint.as_ref().starts_with("Remove") {
+                    hint.clone()
+                } else {
+                    SharedString::from("None")
+                };
+                this.child(Button::new("color-picker-none")
+                    .small()
+                    .label(label)
+                    .tooltip(hint)
+                    .on_hover(window.listener_for(&state, |state, hovered: &bool, _, cx| {
+                        if *hovered {
+                            state.emit_hover(Some(None), cx);
+                        }
+                    }))
+                    .on_click(window.listener_for(&state, |state, _, window, cx| {
+                        state.open = false;
+                        state.focus_handle.focus(window);
+                        state.update_value(None, true, window, cx);
+                    })))
+            })
+            .child({
+                let hovered = state.read(cx).hovered_color;
+                let swatch_bg = hovered.unwrap_or_else(gpui::transparent_black);
+                let swatch_border = hovered
+                    .map(|color| color.darken(0.2))
+                    .unwrap_or(cx.theme().border);
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        div()
+                            .bg(swatch_bg)
+                            .flex_shrink_0()
+                            .border_1()
+                            .border_color(swatch_border)
+                            .size_5()
+                            .rounded(cx.theme().radius),
+                    )
+                    .child(Input::new(&state.read(cx).state).small())
+            })
+            .child(Divider::horizontal())
+            .when(!self.pinned_colors.is_empty(), |this| {
+                this.child(
+                    v_flex()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("Project colours"),
+                        )
+                        .child(
+                            h_flex().flex_wrap().gap_1().children(
+                                self.pinned_colors.iter().enumerate().map(|(index, (tip, color))| {
+                                    self.render_item(
+                                        *color,
+                                        true,
+                                        &format!("pinned-{index}"),
+                                        Some(tip.clone()),
+                                        Some(index),
+                                        window,
+                                        cx,
+                                    )
+                                }),
+                            ),
+                        ),
+                )
+                .child(Divider::horizontal())
+            })
+            .child(
+                h_flex().gap_1().children(
+                    featured_colors
+                        .iter()
+                        .enumerate()
+                        .map(|(index, color)| {
+                            self.render_item(
+                                *color,
+                                true,
+                                &format!("featured-{index}"),
+                                None,
+                                None,
+                                window,
+                                cx,
+                            )
+                        }),
+                ),
+            )
+            .child(Divider::horizontal())
+            .child(
+                v_flex()
+                    .gap_1()
+                    .children(color_palettes().iter().map(|sub_colors| {
+                        h_flex().gap_1().children(
+                            sub_colors
+                                .iter()
+                                .rev()
+                                .map(|color| {
+                                    self.render_item(*color, true, "color", None, None, window, cx)
+                                }),
+                        )
+                    })),
+            )`],
+  [`            .when_some(state.read(cx).hovered_color, |this, hovered_color| {
+                this.child(Divider::horizontal()).child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            div()
+                                .bg(hovered_color)
+                                .flex_shrink_0()
+                                .border_1()
+                                .border_color(hovered_color.darken(0.2))
+                                .size_5()
+                                .rounded(cx.theme().radius),
+                        )
+                        .child(Input::new(&state.read(cx).state).small()),
+                )
+            })`, ``],
+  [`                                .size_with(self.size)
+                                .when_some(state.value,`, `                                .size_with(self.size)
+                                .when(self.none_hint.is_some() && state.value.is_none(), |this| {
+                                    this.bg(gpui::transparent_black())
+                                        .border_color(gpui::transparent_black())
+                                        .shadow_none()
+                                })
+                                .when_some(state.value,`],
+  [`                                div()
+                                    .occlude()`, `                                div()
+                                    .id("color-picker-popover")
+                                    .occlude()`],
+  [`                                    .bg(cx.theme().popover)
+                                    .text_color(cx.theme().popover_foreground)
+                                    .child(self.render_colors(window, cx))`, `                                    .bg(cx.theme().popover)
+                                    .text_color(cx.theme().popover_foreground)
+                                    .on_hover(window.listener_for(&self.state, |state, hovered: &bool, _, cx| {
+                                        if !*hovered {
+                                            state.emit_hover(None, cx);
+                                        }
+                                    }))
+                                    .child(self.render_colors(window, cx))`],
+]);
 
 await patchGpuiFile('platform/blade/blade_atlas.rs', [
   [
