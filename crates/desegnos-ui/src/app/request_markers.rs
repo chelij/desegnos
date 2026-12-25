@@ -37,6 +37,7 @@ impl AppView {
         if self.polygon_points.len() < 3 {
             return;
         }
+        self.polygon_redo.clear();
         let points = std::mem::take(&mut self.polygon_points);
         self.request_cursor = None;
         self.begin_request_area(RequestShape::Polygon { points }, cx);

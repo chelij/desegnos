@@ -86,6 +86,8 @@ pub(crate) fn rect_only_patch(patch: &ElementPatch) -> bool {
     let ElementPatch {
         id: _,
         rect,
+        document_before,
+        document_style_containers,
         rotation,
         style,
         text,
@@ -100,10 +102,12 @@ pub(crate) fn rect_only_patch(patch: &ElementPatch) -> bool {
         options,
         language,
         source,
+        path,
         picture_data_uri,
+        image_source,
         size_id: _,
     } = patch;
-    rect.is_some()
+    rect.is_some() && document_before.is_none() && document_style_containers.is_none()
         && rotation.is_none()
         && style.is_none()
         && text.is_none()
@@ -117,8 +121,10 @@ pub(crate) fn rect_only_patch(patch: &ElementPatch) -> bool {
         && input_type.is_none()
         && options.is_none()
         && language.is_none()
+        && path.is_none()
         && source.is_none()
         && picture_data_uri.is_none()
+        && image_source.is_none()
 }
 
 impl GeometryDelta {
@@ -175,19 +181,19 @@ impl GeometryDelta {
                     || old_size.height != new_size.height
                     || old_size.x.to_bits() != new_size.x.to_bits()
                     || old_size.y.to_bits() != new_size.y.to_bits()
-                    || old_size.code != new_size.code
+                    || old_size.code() != new_size.code()
                 {
                     return None;
                 }
-                if old_size.elements.ptr_eq(&new_size.elements) {
+                if old_size.elements().ptr_eq(&new_size.elements()) {
                     continue;
                 }
-                if old_size.elements.len() != new_size.elements.len() {
+                if old_size.elements().len() != new_size.elements().len() {
                     return None;
                 }
-                let limit = (old_size.elements.len() / 4).clamp(1, 64);
+                let limit = (old_size.elements().len() / 4).clamp(1, 64);
                 let mut changes = Vec::new();
-                for (index, (a, b)) in old_size.elements.iter().zip(&new_size.elements).enumerate()
+                for (index, (a, b)) in old_size.elements().iter().zip(new_size.elements()).enumerate()
                 {
                     if !same_layout_tree(a, b) {
                         return None;
@@ -236,7 +242,7 @@ impl GeometryDelta {
             .page(page_id)?
             .size(size_id)
             .ok_or_else(|| crate::Error("The layout no longer exists.".into()))?
-            .elements;
+            .elements();
         let mut previous_index = None;
         let mut replacement_ids = BTreeSet::new();
         let mut replacement_count = 0;
@@ -254,7 +260,12 @@ impl GeometryDelta {
                             .is_ok()
                     }
                     (None, Some(id), Some(rect)) => {
-                        old.id == id && crate::elements::validate_element_rect(&rect).is_ok()
+                        old.id == id
+                            && crate::elements::validate_element_rect(&rect).is_ok()
+                            && old
+                                .style
+                                .artwork_transform
+                                .is_none_or(|m| m.fits(rect.width, rect.height))
                     }
                     _ => false,
                 }
@@ -304,6 +315,7 @@ fn same_non_page_content(a: &Project, b: &Project) -> bool {
         appearance,
         show_grid,
         grid_settings,
+        ruler_guides,
         generation_mode,
         home_page_id,
         pages: _,
@@ -314,6 +326,7 @@ fn same_non_page_content(a: &Project, b: &Project) -> bool {
         pointers,
         linked,
         requests,
+        document_layer_notes,
         views,
         decisions,
         exceptions,
@@ -329,6 +342,7 @@ fn same_non_page_content(a: &Project, b: &Project) -> bool {
         && appearance == &b.appearance
         && show_grid == &b.show_grid
         && grid_settings == &b.grid_settings
+        && ruler_guides == &b.ruler_guides
         && generation_mode == &b.generation_mode
         && home_page_id == &b.home_page_id
         && brief == &b.brief
@@ -337,7 +351,7 @@ fn same_non_page_content(a: &Project, b: &Project) -> bool {
         && pictures
             .iter()
             .zip(&b.pictures)
-            .all(|((a_id, a), (b_id, b))| a_id == b_id && (std::sync::Arc::ptr_eq(a, b) || a == b))
+            .all(|((a_id, a), (b_id, b))| a_id == b_id && (a.ptr_eq(b) || a == b))
         && reference == &b.reference
         && pointers == &b.pointers
         && linked == &b.linked
@@ -347,6 +361,7 @@ fn same_non_page_content(a: &Project, b: &Project) -> bool {
                 std::slice::from_ref(&b.master),
             )
         })
+        && document_layer_notes == &b.document_layer_notes
         && requests == &b.requests
         && views == &b.views
         && decisions == &b.decisions
@@ -360,4 +375,65 @@ fn same_geometry(a: &[Element], b: &[Element]) -> bool {
     a.iter().zip(b).all(|(a, b)| {
         rect_bits(a.rect) == rect_bits(b.rect) && same_geometry(&a.children, &b.children)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Appearance, ArtworkTransform, CanvasTemplate, ElementKind, Project, Rect};
+
+    #[test]
+    fn geometry_delta_rejects_synthetic_rect_violating_artwork_transform() {
+        let mut project = Project::untitled(
+            "DeltaPerspective".into(),
+            Appearance::Light,
+            CanvasTemplate::Website,
+        )
+        .unwrap();
+        let page_id = project.home_page_id;
+        let size_id = project.page(page_id).unwrap().base_size_id();
+        let mut el = crate::empty_element(
+            ElementKind::Box,
+            Rect {
+                x: 10.0,
+                y: 10.0,
+                width: 100.0,
+                height: 100.0,
+            },
+        );
+        // Perspective matrix valid at 100x100 (1 - 0.01*100/2 = 0.5 >= 0.15),
+        // but invalid at width = 300 (1 - 0.01*300/2 = -0.5 < 0.15).
+        let matrix = ArtworkTransform::Perspective([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, -0.01, 0.0, 1.0]);
+        assert!(matrix.fits(100.0, 100.0));
+        assert!(!matrix.fits(300.0, 100.0));
+        el.style.artwork_transform = Some(matrix);
+        let id = el.id;
+        project.pages[0].sizes[0].legacy_elements_mut().push(el);
+        project.validate().unwrap();
+
+        let delta = GeometryDelta {
+            project_id: project.id,
+            previous_revision: project.revision,
+            revision: project.revision + 1,
+            page_id,
+            size_id,
+            changes: vec![GeometryChange::layout_rect(
+                0,
+                id,
+                Rect {
+                    x: 10.0,
+                    y: 10.0,
+                    width: 300.0,
+                    height: 100.0,
+                },
+            )],
+        };
+
+        let before = project.clone();
+        assert!(
+            delta.apply(&mut project).is_err(),
+            "compact geometry delta must reject a synthetic rect that violates artwork_transform"
+        );
+        assert_eq!(project, before);
+    }
 }

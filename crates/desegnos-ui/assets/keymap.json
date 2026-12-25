@@ -12,7 +12,7 @@
         "shift": false
       }
     ],
-    "display": "Ctrl/Cmd+N"
+    "inText": true
   },
   {
     "action": "open",
@@ -27,7 +27,7 @@
         "shift": false
       }
     ],
-    "display": "Ctrl/Cmd+O"
+    "inText": true
   },
   {
     "action": "save",
@@ -40,8 +40,7 @@
         "shift": false
       }
     ],
-    "inText": true,
-    "display": "Ctrl/Cmd+S"
+    "inText": true
   },
   {
     "action": "saveAs",
@@ -55,8 +54,7 @@
         "shift": true
       }
     ],
-    "inText": true,
-    "display": "Ctrl/Cmd+Shift+S"
+    "inText": true
   },
   {
     "action": "closeProject",
@@ -69,7 +67,7 @@
         "shift": false
       }
     ],
-    "display": "Ctrl/Cmd+W"
+    "inText": true
   },
   {
     "action": "undo",
@@ -81,8 +79,7 @@
         "mod": true,
         "shift": false
       }
-    ],
-    "display": "Ctrl/Cmd+Z"
+    ]
   },
   {
     "action": "redo",
@@ -93,9 +90,14 @@
         "key": "z",
         "mod": true,
         "shift": true
+      },
+      {
+        "key": "y",
+        "ctrl": true,
+        "os": "nonMac",
+        "shift": false
       }
-    ],
-    "display": "Ctrl/Cmd+Shift+Z"
+    ]
   },
   {
     "action": "cut",
@@ -107,8 +109,7 @@
         "mod": true,
         "shift": false
       }
-    ],
-    "display": "Ctrl/Cmd+X"
+    ]
   },
   {
     "action": "copy",
@@ -120,8 +121,7 @@
         "mod": true,
         "shift": false
       }
-    ],
-    "display": "Ctrl/Cmd+C"
+    ]
   },
   {
     "action": "paste",
@@ -133,8 +133,7 @@
         "mod": true,
         "shift": false
       }
-    ],
-    "display": "Ctrl/Cmd+V"
+    ]
   },
   {
     "action": "pasteChoice",
@@ -146,8 +145,7 @@
         "mod": true,
         "shift": true
       }
-    ],
-    "display": "Ctrl/Cmd+Shift+V"
+    ]
   },
   {
     "action": "duplicate",
@@ -159,8 +157,7 @@
         "mod": true,
         "shift": false
       }
-    ],
-    "display": "Ctrl/Cmd+D"
+    ]
   },
   {
     "action": "copyStyle",
@@ -173,8 +170,7 @@
         "shift": false,
         "alt": true
       }
-    ],
-    "display": "Ctrl/Cmd+Alt+C"
+    ]
   },
   {
     "action": "pasteStyle",
@@ -187,8 +183,7 @@
         "shift": false,
         "alt": true
       }
-    ],
-    "display": "Ctrl/Cmd+Alt+V"
+    ]
   },
   {
     "action": "paintFormat",
@@ -201,8 +196,7 @@
         "shift": true,
         "alt": true
       }
-    ],
-    "display": "Ctrl/Cmd+Alt+Shift+C"
+    ]
   },
   {
     "action": "link",
@@ -215,8 +209,7 @@
         "shift": false,
         "alt": true
       }
-    ],
-    "display": "Ctrl/Cmd+Alt+K"
+    ]
   },
   {
     "action": "unlink",
@@ -229,8 +222,7 @@
         "shift": false,
         "alt": true
       }
-    ],
-    "display": "Ctrl/Cmd+Alt+B"
+    ]
   },
   {
     "action": "delete",
@@ -245,8 +237,7 @@
         "key": "Backspace",
         "shift": false
       }
-    ],
-    "display": "Delete or Backspace"
+    ]
   },
   {
     "action": "renameLayer",
@@ -254,11 +245,29 @@
     "group": "Edit",
     "keys": [
       {
+        "key": "r",
+        "mod": true,
+        "shift": false
+      },
+      {
         "key": "F2",
         "shift": false
       }
+    ]
+  },
+  {
+    "action": "projectFindReplace",
+    "repeat": false,
+    "label": "Find and replace across project",
+    "group": "Edit",
+    "keys": [
+      {
+        "key": "f",
+        "mod": true,
+        "shift": true
+      }
     ],
-    "display": "F2"
+    "inText": true
   },
   {
     "action": "bold",
@@ -272,8 +281,7 @@
       }
     ],
     "inText": true,
-    "textLayer": true,
-    "display": "Ctrl/Cmd+B"
+    "textLayer": true
   },
   {
     "action": "italic",
@@ -287,8 +295,7 @@
       }
     ],
     "inText": true,
-    "textLayer": true,
-    "display": "Ctrl/Cmd+I"
+    "textLayer": true
   },
   {
     "action": "fontSizeUp",
@@ -299,14 +306,8 @@
         "code": "Period",
         "mod": true,
         "shift": true
-      },
-      {
-        "key": ">",
-        "mod": true,
-        "shift": true
       }
-    ],
-    "display": "Ctrl/Cmd+Shift+Period"
+    ]
   },
   {
     "action": "fontSizeDown",
@@ -317,14 +318,8 @@
         "code": "Comma",
         "mod": true,
         "shift": true
-      },
-      {
-        "key": "<",
-        "mod": true,
-        "shift": true
       }
-    ],
-    "display": "Ctrl/Cmd+Shift+Comma"
+    ]
   },
   {
     "action": "opacity100",
@@ -336,8 +331,7 @@
         "key": "0",
         "shift": false
       }
-    ],
-    "display": "0"
+    ]
   },
   {
     "action": "opacity10",
@@ -349,8 +343,7 @@
         "key": "1",
         "shift": false
       }
-    ],
-    "display": "1"
+    ]
   },
   {
     "action": "opacity20",
@@ -362,8 +355,7 @@
         "key": "2",
         "shift": false
       }
-    ],
-    "display": "2"
+    ]
   },
   {
     "action": "opacity30",
@@ -375,8 +367,7 @@
         "key": "3",
         "shift": false
       }
-    ],
-    "display": "3"
+    ]
   },
   {
     "action": "opacity40",
@@ -388,8 +379,7 @@
         "key": "4",
         "shift": false
       }
-    ],
-    "display": "4"
+    ]
   },
   {
     "action": "opacity50",
@@ -401,8 +391,7 @@
         "key": "5",
         "shift": false
       }
-    ],
-    "display": "5"
+    ]
   },
   {
     "action": "opacity60",
@@ -414,8 +403,7 @@
         "key": "6",
         "shift": false
       }
-    ],
-    "display": "6"
+    ]
   },
   {
     "action": "opacity70",
@@ -427,8 +415,7 @@
         "key": "7",
         "shift": false
       }
-    ],
-    "display": "7"
+    ]
   },
   {
     "action": "opacity80",
@@ -440,8 +427,7 @@
         "key": "8",
         "shift": false
       }
-    ],
-    "display": "8"
+    ]
   },
   {
     "action": "opacity90",
@@ -453,8 +439,7 @@
         "key": "9",
         "shift": false
       }
-    ],
-    "display": "9"
+    ]
   },
   {
     "action": "flipHorizontal",
@@ -465,8 +450,7 @@
         "key": "h",
         "shift": true
       }
-    ],
-    "display": "Shift+H"
+    ]
   },
   {
     "action": "flipVertical",
@@ -477,8 +461,7 @@
         "key": "v",
         "shift": true
       }
-    ],
-    "display": "Shift+V"
+    ]
   },
   {
     "action": "adaptLayout",
@@ -491,8 +474,25 @@
         "shift": true,
         "alt": true
       }
-    ],
-    "display": "Ctrl/Cmd+Alt+Shift+A"
+    ]
+  },
+  {
+    "action": "adaptToSlide",
+    "label": "Adapt boundary to Slide (16:9)",
+    "group": "Arrange",
+    "keys": []
+  },
+  {
+    "action": "adaptToSocial",
+    "label": "Adapt boundary to Social post (1080×1080)",
+    "group": "Arrange",
+    "keys": []
+  },
+  {
+    "action": "adaptToStory",
+    "label": "Adapt boundary to Social story (1080×1920)",
+    "group": "Arrange",
+    "keys": []
   },
   {
     "action": "alignLeft",
@@ -505,8 +505,7 @@
         "alt": true,
         "shift": false
       }
-    ],
-    "display": "Alt+A"
+    ]
   },
   {
     "action": "alignCentre",
@@ -519,8 +518,7 @@
         "alt": true,
         "shift": false
       }
-    ],
-    "display": "Alt+H"
+    ]
   },
   {
     "action": "alignRight",
@@ -533,8 +531,7 @@
         "alt": true,
         "shift": false
       }
-    ],
-    "display": "Alt+D"
+    ]
   },
   {
     "action": "alignTop",
@@ -547,8 +544,7 @@
         "alt": true,
         "shift": false
       }
-    ],
-    "display": "Alt+W"
+    ]
   },
   {
     "action": "alignMiddle",
@@ -561,8 +557,7 @@
         "alt": true,
         "shift": false
       }
-    ],
-    "display": "Alt+V"
+    ]
   },
   {
     "action": "alignBottom",
@@ -575,8 +570,7 @@
         "alt": true,
         "shift": false
       }
-    ],
-    "display": "Alt+S"
+    ]
   },
   {
     "action": "distributeHorizontal",
@@ -589,8 +583,7 @@
         "alt": true,
         "shift": true
       }
-    ],
-    "display": "Alt+Shift+H"
+    ]
   },
   {
     "action": "distributeVertical",
@@ -603,8 +596,7 @@
         "alt": true,
         "shift": true
       }
-    ],
-    "display": "Alt+Shift+V"
+    ]
   },
   {
     "action": "toggleHidden",
@@ -616,8 +608,7 @@
         "mod": true,
         "shift": true
       }
-    ],
-    "display": "Ctrl/Cmd+Shift+H"
+    ]
   },
   {
     "action": "toggleLocked",
@@ -629,8 +620,7 @@
         "mod": true,
         "shift": true
       }
-    ],
-    "display": "Ctrl/Cmd+Shift+L"
+    ]
   },
   {
     "action": "forward",
@@ -647,8 +637,7 @@
         "mod": true,
         "shift": false
       }
-    ],
-    "display": "Ctrl/Cmd+]"
+    ]
   },
   {
     "action": "backward",
@@ -665,8 +654,7 @@
         "mod": true,
         "shift": false
       }
-    ],
-    "display": "Ctrl/Cmd+["
+    ]
   },
   {
     "action": "front",
@@ -683,8 +671,7 @@
         "mod": true,
         "shift": true
       }
-    ],
-    "display": "Ctrl/Cmd+Shift+]"
+    ]
   },
   {
     "action": "back",
@@ -701,8 +688,7 @@
         "mod": true,
         "shift": true
       }
-    ],
-    "display": "Ctrl/Cmd+Shift+["
+    ]
   },
   {
     "action": "group",
@@ -714,8 +700,7 @@
         "mod": true,
         "shift": false
       }
-    ],
-    "display": "Ctrl/Cmd+G"
+    ]
   },
   {
     "action": "ungroup",
@@ -727,8 +712,18 @@
         "mod": true,
         "shift": true
       }
-    ],
-    "display": "Ctrl/Cmd+Shift+G"
+    ]
+  },
+  {
+    "action": "wrapInStack",
+    "label": "Wrap in Stack",
+    "group": "Arrange",
+    "keys": [
+      {
+        "key": "a",
+        "shift": true
+      }
+    ]
   },
   {
     "action": "selectAll",
@@ -740,8 +735,7 @@
         "mod": true,
         "shift": false
       }
-    ],
-    "display": "Ctrl/Cmd+A"
+    ]
   },
   {
     "action": "selectChild",
@@ -752,8 +746,7 @@
         "key": "Enter",
         "shift": false
       }
-    ],
-    "display": "Enter"
+    ]
   },
   {
     "action": "selectParent",
@@ -764,8 +757,7 @@
         "key": "Enter",
         "shift": true
       }
-    ],
-    "display": "Shift+Enter"
+    ]
   },
   {
     "action": "nudge",
@@ -789,7 +781,7 @@
         "shift": false
       }
     ],
-    "display": "Arrow keys"
+    "labelStyle": "arrows"
   },
   {
     "action": "nudgeFar",
@@ -813,15 +805,20 @@
         "shift": true
       }
     ],
-    "display": "Shift+Arrow keys"
+    "labelStyle": "arrows"
   },
   {
     "action": "transformTool",
     "label": "Transform artwork",
     "group": "Tools",
     "repeat": false,
-    "keys": [{"key": "q", "shift": false}],
-    "display": "Q"
+    "keys": [
+      {
+        "key": "q",
+        "shift": false
+      }
+    ],
+    "canvasTool": true
   },
   {
     "action": "selectTool",
@@ -835,7 +832,7 @@
         "shift": false
       }
     ],
-    "display": "V"
+    "canvasTool": true
   },
   {
     "action": "boundaryTool",
@@ -849,7 +846,7 @@
         "shift": false
       }
     ],
-    "display": "B"
+    "canvasTool": true
   },
   {
     "action": "requestTool",
@@ -863,7 +860,7 @@
         "shift": false
       }
     ],
-    "display": "F"
+    "canvasTool": true
   },
   {
     "action": "requestFromShape",
@@ -875,7 +872,7 @@
         "shift": true
       }
     ],
-    "display": "Shift+F"
+    "canvasTool": true
   },
   {
     "action": "textTool",
@@ -889,7 +886,7 @@
         "shift": false
       }
     ],
-    "display": "T"
+    "canvasTool": true
   },
   {
     "action": "rectTool",
@@ -904,7 +901,7 @@
         "shift": false
       }
     ],
-    "display": "R"
+    "canvasTool": true
   },
   {
     "action": "ellipseTool",
@@ -919,7 +916,7 @@
         "shift": false
       }
     ],
-    "display": "O"
+    "canvasTool": true
   },
   {
     "action": "lineTool",
@@ -934,7 +931,33 @@
         "shift": false
       }
     ],
-    "display": "L"
+    "canvasTool": true
+  },
+  {
+    "action": "penTool",
+    "tool": "pen",
+    "label": "Pen tool",
+    "group": "Tools",
+    "keys": [
+      {
+        "key": "p",
+        "shift": false
+      }
+    ],
+    "canvasTool": true
+  },
+  {
+    "action": "pointEditorTool",
+    "tool": "points",
+    "label": "Point editor tool",
+    "group": "Tools",
+    "keys": [
+      {
+        "key": "a",
+        "shift": false
+      }
+    ],
+    "canvasTool": true
   },
   {
     "action": "imageTool",
@@ -950,7 +973,7 @@
         "alt": false
       }
     ],
-    "display": "Ctrl/Cmd+Shift+K"
+    "canvasTool": true
   },
   {
     "action": "insert",
@@ -961,12 +984,10 @@
     "keys": [
       {
         "key": "i",
-        "mod": true,
-        "shift": false
+        "shift": true
       }
     ],
-    "yieldsToText": true,
-    "display": "Ctrl/Cmd+I"
+    "canvasTool": true
   },
   {
     "action": "pointerTool",
@@ -976,11 +997,11 @@
     "group": "Tools",
     "keys": [
       {
-        "key": "p",
+        "key": "w",
         "shift": false
       }
     ],
-    "display": "P"
+    "canvasTool": true
   },
   {
     "action": "noteTool",
@@ -994,7 +1015,7 @@
         "shift": false
       }
     ],
-    "display": "N"
+    "canvasTool": true
   },
   {
     "action": "panTool",
@@ -1008,7 +1029,7 @@
         "shift": false
       }
     ],
-    "display": "H"
+    "canvasTool": true
   },
   {
     "action": "zoomIn",
@@ -1017,22 +1038,28 @@
     "keys": [
       {
         "key": "=",
-        "mod": true
+        "mod": true,
+        "shift": false
+      },
+      {
+        "key": "=",
+        "mod": true,
+        "shift": true,
+        "alias": true
       },
       {
         "key": "+",
-        "mod": true
+        "mod": true,
+        "alias": true,
+        "shift": false
       },
       {
-        "code": "Equal",
-        "mod": true
-      },
-      {
-        "code": "NumpadAdd",
-        "mod": true
+        "key": "NumpadAdd",
+        "mod": true,
+        "alias": true,
+        "shift": false
       }
-    ],
-    "display": "Ctrl/Cmd+="
+    ]
   },
   {
     "action": "zoomOut",
@@ -1041,22 +1068,28 @@
     "keys": [
       {
         "key": "-",
-        "mod": true
+        "mod": true,
+        "shift": false
+      },
+      {
+        "key": "-",
+        "mod": true,
+        "shift": true,
+        "alias": true
       },
       {
         "key": "_",
-        "mod": true
+        "mod": true,
+        "alias": true,
+        "shift": false
       },
       {
-        "code": "Minus",
-        "mod": true
-      },
-      {
-        "code": "NumpadSubtract",
-        "mod": true
+        "key": "NumpadSubtract",
+        "mod": true,
+        "alias": true,
+        "shift": false
       }
-    ],
-    "display": "Ctrl/Cmd+-"
+    ]
   },
   {
     "action": "zoomReset",
@@ -1064,15 +1097,15 @@
     "group": "View",
     "keys": [
       {
-        "code": "Digit0",
-        "mod": true
+        "key": "0",
+        "mod": true,
+        "shift": false
       },
       {
         "key": "0",
-        "mod": true
+        "shift": true
       }
-    ],
-    "display": "Ctrl/Cmd+0"
+    ]
   },
   {
     "action": "fitAll",
@@ -1083,8 +1116,7 @@
         "code": "Digit1",
         "shift": true
       }
-    ],
-    "display": "Shift+1"
+    ]
   },
   {
     "action": "fitSelection",
@@ -1095,8 +1127,7 @@
         "code": "Digit2",
         "shift": true
       }
-    ],
-    "display": "Shift+2"
+    ]
   },
   {
     "action": "minimap",
@@ -1107,8 +1138,7 @@
         "key": "m",
         "shift": true
       }
-    ],
-    "display": "Shift+M"
+    ]
   },
   {
     "action": "saveView",
@@ -1171,7 +1201,7 @@
         "alt": true
       }
     ],
-    "display": "Ctrl/Cmd+Alt+1…9"
+    "labelStyle": "slots"
   },
   {
     "action": "goToView",
@@ -1224,7 +1254,7 @@
         "shift": false
       }
     ],
-    "display": "Alt+1…9"
+    "labelStyle": "slots"
   },
   {
     "action": "hidePanels",
@@ -1242,8 +1272,48 @@
         "mod": true,
         "shift": false
       }
-    ],
-    "display": "Ctrl/Cmd+\\"
+    ]
+  },
+  {
+    "action": "toggleRulers",
+    "label": "Toggle rulers",
+    "group": "View",
+    "keys": [
+      {
+        "key": "r",
+        "shift": true
+      }
+    ]
+  },
+  {
+    "action": "toggleGuides",
+    "label": "Toggle guides",
+    "group": "View",
+    "keys": [
+      {
+        "key": ";",
+        "mod": true,
+        "shift": false
+      },
+      {
+        "code": "Semicolon",
+        "mod": true,
+        "shift": false
+      }
+    ]
+  },
+  {
+    "action": "toggleLockGuides",
+    "label": "Lock guides",
+    "group": "View",
+    "keys": [
+      {
+        "key": ";",
+        "mod": true,
+        "alt": true,
+        "shift": false
+      }
+    ]
   },
   {
     "action": "play",
@@ -1255,8 +1325,7 @@
         "code": "Space",
         "shift": true
       }
-    ],
-    "display": "Shift+Space"
+    ]
   },
   {
     "action": "preview",
@@ -1265,11 +1334,10 @@
     "keys": [
       {
         "key": "Enter",
-        "mod": true
+        "mod": true,
+        "shift": false
       }
-    ],
-    "inText": true,
-    "display": "Ctrl/Cmd+Enter"
+    ]
   },
   {
     "action": "askAI",
@@ -1281,8 +1349,7 @@
         "mod": true,
         "shift": false
       }
-    ],
-    "display": "Ctrl/Cmd+K"
+    ]
   },
   {
     "action": "export",
@@ -1295,11 +1362,12 @@
         "shift": false
       }
     ],
-    "display": "Ctrl/Cmd+E"
+    "inText": true
   },
   {
     "action": "commandPalette",
     "withoutProject": true,
+    "inText": true,
     "label": "Command palette",
     "group": "Help",
     "keys": [
@@ -1308,8 +1376,7 @@
         "mod": true,
         "shift": false
       }
-    ],
-    "display": "Ctrl/Cmd+/"
+    ]
   },
   {
     "action": "help",
@@ -1321,9 +1388,14 @@
       {
         "key": "F1",
         "shift": false
+      },
+      {
+        "key": "/",
+        "shift": true,
+        "canvasOnly": true
       }
     ],
-    "display": "F1"
+    "inText": true
   },
   {
     "action": "holdPan",
@@ -1331,13 +1403,13 @@
     "group": "Tools",
     "keys": [
       {
-        "key": " ",
+        "key": "Space",
         "shift": false
       }
     ],
     "scope": "held",
     "palette": false,
-    "display": "Space"
+    "repeat": false
   },
   {
     "action": "holdZoom",
@@ -1347,11 +1419,16 @@
       {
         "key": "z",
         "shift": false
+      },
+      {
+        "key": "z",
+        "alt": true,
+        "shift": false
       }
     ],
     "scope": "held",
     "palette": false,
-    "display": "Z"
+    "repeat": false
   },
   {
     "action": "nextSlide",
@@ -1376,8 +1453,7 @@
       }
     ],
     "scope": "presentation",
-    "palette": false,
-    "display": "Right / Down / Space / PageDown"
+    "palette": false
   },
   {
     "action": "previousSlide",
@@ -1398,8 +1474,20 @@
       }
     ],
     "scope": "presentation",
-    "palette": false,
-    "display": "Left / Up / PageUp"
+    "palette": false
+  },
+  {
+    "action": "togglePresenterNotes",
+    "label": "Toggle presenter notes",
+    "group": "Run",
+    "keys": [
+      {
+        "key": "n",
+        "shift": false
+      }
+    ],
+    "scope": "presentation",
+    "palette": false
   },
   {
     "action": "exitPresentation",
@@ -1412,7 +1500,316 @@
       }
     ],
     "scope": "presentation",
+    "palette": false
+  },
+  {
+    "action": "booleanUnion",
+    "label": "Combine: Union",
+    "group": "Arrange",
+    "keys": [
+      {
+        "key": "u",
+        "alt": true,
+        "shift": true
+      }
+    ],
+    "repeat": false
+  },
+  {
+    "action": "booleanSubtract",
+    "label": "Combine: Subtract",
+    "group": "Arrange",
+    "keys": [
+      {
+        "key": "s",
+        "alt": true,
+        "shift": true
+      }
+    ],
+    "repeat": false
+  },
+  {
+    "action": "booleanIntersect",
+    "label": "Combine: Intersect",
+    "group": "Arrange",
+    "keys": [
+      {
+        "key": "i",
+        "alt": true,
+        "shift": true
+      }
+    ],
+    "repeat": false
+  },
+  {
+    "action": "booleanExclude",
+    "label": "Combine: Exclude",
+    "group": "Arrange",
+    "keys": [
+      {
+        "key": "e",
+        "alt": true,
+        "shift": true
+      }
+    ],
+    "repeat": false
+  },
+  {
+    "action": "eyedropper",
+    "label": "Eyedropper",
+    "group": "Tools",
+    "keys": [
+      {
+        "key": "i",
+        "shift": false
+      }
+    ],
+    "canvasTool": true,
+    "repeat": false
+  },
+  {
+    "action": "nextProject",
+    "label": "Next project tab",
+    "group": "File",
+    "keys": [
+      {
+        "key": "Tab",
+        "ctrl": true,
+        "shift": false
+      }
+    ],
+    "inText": true,
+    "withoutProject": true,
+    "repeat": false
+  },
+  {
+    "action": "previousProject",
+    "label": "Previous project tab",
+    "group": "File",
+    "keys": [
+      {
+        "key": "Tab",
+        "ctrl": true,
+        "shift": true
+      }
+    ],
+    "inText": true,
+    "withoutProject": true,
+    "repeat": false
+  },
+  {
+    "action": "preferences",
+    "label": "Preferences",
+    "group": "File",
+    "keys": [
+      {
+        "key": ",",
+        "mod": true,
+        "shift": false
+      }
+    ],
+    "inText": true,
+    "withoutProject": true,
+    "repeat": false
+  },
+  {
+    "action": "underline",
+    "label": "Toggle underline",
+    "group": "Edit",
+    "keys": [
+      {
+        "key": "u",
+        "mod": true,
+        "shift": false
+      }
+    ],
+    "textLayer": true,
+    "inText": true
+  },
+  {
+    "action": "toggleGrid",
+    "label": "Toggle grid",
+    "group": "View",
+    "keys": [
+      {
+        "key": "'",
+        "mod": true,
+        "shift": false
+      }
+    ]
+  },
+  {
+    "action": "toggleSnap",
+    "label": "Toggle snap",
+    "group": "View",
+    "keys": [
+      {
+        "key": "'",
+        "mod": true,
+        "shift": true
+      }
+    ]
+  },
+  {
+    "action": "toggleCode",
+    "label": "Toggle Code drawer",
+    "group": "View",
+    "keys": [
+      {
+        "key": "`",
+        "mod": true,
+        "shift": false
+      }
+    ],
+    "inText": true,
+    "repeat": false
+  },
+  {
+    "action": "findCode",
+    "label": "Find in Code drawer",
+    "group": "Edit",
+    "keys": [
+      {
+        "key": "f",
+        "mod": true,
+        "shift": false
+      }
+    ],
+    "scope": "code",
+    "inText": true,
+    "palette": true
+  },
+  {
+    "action": "applyCode",
+    "label": "Apply Code drawer edits",
+    "group": "Run",
+    "keys": [
+      {
+        "key": "Enter",
+        "mod": true,
+        "shift": false
+      }
+    ],
+    "scope": "code",
+    "inText": true,
+    "repeat": false,
+    "palette": true
+  },
+  {
+    "action": "codeStart",
+    "label": "Start of Code buffer",
+    "group": "Edit",
+    "keys": [
+      {
+        "key": "Home",
+        "mod": true,
+        "shift": false
+      }
+    ],
+    "scope": "code",
     "palette": false,
-    "display": "Escape"
+    "sheet": false
+  },
+  {
+    "action": "codeEnd",
+    "label": "End of Code buffer",
+    "group": "Edit",
+    "keys": [
+      {
+        "key": "End",
+        "mod": true,
+        "shift": false
+      }
+    ],
+    "scope": "code",
+    "palette": false,
+    "sheet": false
+  },
+  {
+    "action": "inlineApply",
+    "label": "Apply inline text",
+    "group": "Edit",
+    "keys": [
+      {
+        "key": "Enter",
+        "mod": true,
+        "shift": false
+      }
+    ],
+    "scope": "inline",
+    "palette": false,
+    "sheet": false
+  },
+  {
+    "action": "inlineLink",
+    "label": "Edit inline link",
+    "group": "Edit",
+    "keys": [
+      {
+        "key": "k",
+        "mod": true,
+        "shift": false
+      }
+    ],
+    "scope": "inline",
+    "palette": false,
+    "sheet": false
+  },
+  {
+    "action": "paletteFirst",
+    "label": "First palette option",
+    "group": "Help",
+    "keys": [
+      {
+        "key": "Home",
+        "shift": false
+      }
+    ],
+    "scope": "palette",
+    "palette": false,
+    "sheet": false
+  },
+  {
+    "action": "paletteLast",
+    "label": "Last palette option",
+    "group": "Help",
+    "keys": [
+      {
+        "key": "End",
+        "shift": false
+      }
+    ],
+    "scope": "palette",
+    "palette": false,
+    "sheet": false
+  },
+  {
+    "action": "sendRequest",
+    "label": "Send focused Request",
+    "group": "Run",
+    "keys": [
+      {
+        "key": "Enter",
+        "mod": true,
+        "shift": false
+      }
+    ],
+    "scope": "request",
+    "palette": false,
+    "sheet": false
+  },
+  {
+    "action": "cancel",
+    "label": "Cancel active tool or overlay",
+    "group": "Help",
+    "keys": [
+      {
+        "key": "Escape",
+        "shift": false
+      }
+    ],
+    "scope": "focus",
+    "palette": false,
+    "sheet": false
   }
 ]

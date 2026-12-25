@@ -1,4 +1,4 @@
-use super::ai_models::{ai_catalogue_model, pricing_fields};
+use super::ai_models::ai_catalogue_model;
 use super::panel_text::selectable_text;
 use super::*;
 use crate::widgets::ChoiceOption;
@@ -30,6 +30,35 @@ fn ai_connected(ai: &Value, uses_chatgpt: bool) -> bool {
     }
 }
 
+pub(super) fn provider_choice_options(providers: &[Value]) -> Vec<ChoiceOption> {
+    let mut choices = Vec::new();
+    let mut chatgpt = None;
+    for item in providers {
+        let id = item["id"].as_str().unwrap_or_default().to_owned();
+        if id == "openai" {
+            choices.push(ChoiceOption {
+                label: "OpenAI".into(),
+                value: "openai".into(),
+            });
+            if item["signInSupported"] == true {
+                chatgpt = Some(ChoiceOption {
+                    label: "ChatGPT plan".into(),
+                    value: "openai-chatgpt".into(),
+                });
+            }
+        } else {
+            choices.push(ChoiceOption {
+                label: item["name"].as_str().unwrap_or(&id).to_owned(),
+                value: id,
+            });
+        }
+    }
+    if let Some(option) = chatgpt {
+        choices.push(option);
+    }
+    choices
+}
+
 impl AppView {
     pub(super) fn ai_settings_panel(
         &mut self,
@@ -57,27 +86,9 @@ impl AppView {
         let provider_item = ai_provider(&ai, &provider);
         let provider_name = provider_item["name"].as_str().unwrap_or("OpenAI").to_owned();
         let pending_sign_in = ai["chatgpt"]["signIn"]["status"] == "awaitingBrowser";
-        let mut choices = vec![];
-        for item in ai["providers"].as_array().cloned().unwrap_or_default() {
-            let id = item["id"].as_str().unwrap_or_default().to_owned();
-            if id == "openai" {
-                if item["signInSupported"] == true {
-                    choices.push(ChoiceOption {
-                        label: "ChatGPT plan".into(),
-                        value: "openai-chatgpt".into(),
-                    });
-                }
-                choices.push(ChoiceOption {
-                    label: "API key".into(),
-                    value: "openai".into(),
-                });
-            } else {
-                choices.push(ChoiceOption {
-                    label: item["name"].as_str().unwrap_or(&id).to_owned(),
-                    value: id,
-                });
-            }
-        }
+        let choices = provider_choice_options(
+            ai["providers"].as_array().map(Vec::as_slice).unwrap_or(&[]),
+        );
         let selected = if uses_chatgpt {
             "openai-chatgpt"
         } else {
@@ -90,9 +101,9 @@ impl AppView {
             cx.subscribe_in(&state, window, |s, _, event, _, cx| {
                 if let SelectEvent::Confirm(Some(value)) = event {
                     s.fields.reset_prefix("ai-key");
-                    s.fields.reset_prefix("ai-price-");
-                    s.fields.reset("ai-budget");
                     s.fields.reset("ai-model-picker");
+                    s.fields.reset("ai-image-model-picker");
+                    s.cache.remove("ai-image-model");
                     s.cache.remove("ai-dirty");
                     let (provider, authentication) = if value == "openai-chatgpt" {
                         ("openai", Some("chatgpt"))
@@ -122,7 +133,7 @@ impl AppView {
             .child(
                 div()
                     .text_size(px(11.))
-                    .text_color(chrome_color(0x666666, cx))
+                    .text_color(crate::theme::tokens(cx).muted)
                     .child("Provider"),
             )
             .child(crate::ui::props_select(&state, None, cx).w_full());
@@ -181,36 +192,35 @@ impl AppView {
             window,
             cx,
         );
+        let saved_model = settings["model"].as_str().unwrap_or_default().to_owned();
         let _ = self.fields.surface_input(
             "ai-model",
             "Model",
-            settings["model"].as_str().unwrap_or_default().to_owned(),
+            saved_model.clone(),
             FieldMode::Single,
             window,
             cx,
         );
+        if self.fields.value("ai-model", cx).is_empty()
+            && !saved_model.is_empty()
+            && self.cache.get("ai-dirty") != Some(&json!(true))
+        {
+            let input = self.fields.state("ai-model", "", FieldMode::Single, window, cx);
+            input.update(cx, |input, cx| input.set_value(saved_model, window, cx));
+        }
         let selected_model = self.fields.value("ai-model", cx);
         let model = ai_catalogue_model(&ai, &selected_model);
         content = self.ai_models(content, window, cx);
-        if provider != "opencode-go" {
-            content = content.child(
-                self.fields.surface_input(
-                    "ai-budget",
-                    "Budget per generation (USD)",
-                    settings["spendingLimitUsd"]
-                        .as_f64()
-                        .map(|value| value.to_string())
-                        .unwrap_or_default(),
-                    FieldMode::Single,
-                    window,
-                    cx,
-                ),
-            );
-        }
+        content = content.child(
+            div()
+                .text_size(px(11.))
+                .text_color(crate::theme::tokens(cx).muted)
+                .child("Spending limits are managed in your provider’s dashboard."),
+        );
         content = self.ai_features(&ai, &provider, uses_chatgpt, content, window, cx);
         content = self.ai_advanced(&ai, &model, content, window, cx);
         let dirty = self.ai_dirty(&ai, cx);
-        let mut actions = div()
+        let actions = div()
             .w_full()
             .flex()
             .flex_wrap()
@@ -219,26 +229,23 @@ impl AppView {
             .gap(px(crate::theme::SPACE_4))
             .pt(px(crate::theme::SPACE_5))
             .border_t_1()
-            .border_color(crate::theme::tokens(cx).border_soft);
-        if dirty {
-            actions = actions
-                .child(self.panel_button(
-                    "ai-reset",
-                    "Reset changes",
-                    false,
-                    false,
-                    |s, window, cx| s.reset_ai_settings(window, cx),
-                    cx,
-                ))
-                .child(self.panel_button(
-                    "ai-save",
-                    "Save AI settings",
-                    true,
-                    false,
-                    |s, _, cx| s.save_ai_settings(cx),
-                    cx,
-                ));
-        }
+            .border_color(crate::theme::tokens(cx).border_soft)
+            .child(self.panel_button(
+                "ai-reset",
+                "Reset changes",
+                false,
+                !dirty,
+                |s, window, cx| s.reset_ai_settings(window, cx),
+                cx,
+            ))
+            .child(self.panel_button(
+                "ai-save",
+                "Save AI settings",
+                true,
+                !dirty,
+                |s, _, cx| s.save_ai_settings(cx),
+                cx,
+            ));
         content.child(actions)
     }
 
@@ -273,61 +280,27 @@ impl AppView {
                 .map(str::to_owned)
                 .unwrap_or_else(|| format!("{provider_name} API key"))
         };
-        let initial = identity
-            .chars()
-            .next()
-            .map(|letter| letter.to_uppercase().to_string())
-            .unwrap_or_else(|| "A".into());
+        let t = crate::theme::tokens(cx);
         content = content.child(
             div()
                 .flex()
-                .items_center()
-                .gap_3()
+                .flex_col()
+                .gap_1()
                 .p_3()
+                .bg(t.surface_raised)
                 .border_1()
-                .border_color(chrome_color(0xe6e6e6, cx))
+                .border_color(t.border)
                 .rounded_md()
+                .child(div().text_color(t.text).child(identity))
                 .child(
                     div()
-                        .w(px(32.))
-                        .h(px(32.))
-                        .flex_shrink_0()
-                        .rounded_full()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .bg(chrome_color(0xf0f0f0, cx))
-                        .child(initial),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .child(div().child(identity))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .child(div().w(px(6.)).h(px(6.)).rounded_full().bg(if connected {
-                                    rgb(0x2e9e5b)
-                                } else {
-                                    chrome_color(0x999999, cx)
-                                }))
-                                .child(
-                                    div()
-                                        .text_size(px(11.))
-                                        .text_color(chrome_color(0x666666, cx))
-                                        .child(if connected {
-                                            "Connected"
-                                        } else {
-                                            "Not connected"
-                                        }),
-                                ),
-                        ),
+                        .text_size(px(11.))
+                        .text_color(t.muted)
+                        .child(if connected {
+                            "Connected"
+                        } else {
+                            "Not connected"
+                        }),
                 ),
         );
         let storage = self
@@ -342,7 +315,12 @@ impl AppView {
             .and_then(Value::as_str)
             .unwrap_or("system")
             .to_owned();
-        let mut actions = div().flex().flex_wrap().gap_2();
+        let replacing = self.cache.get("ai-replacing-key") == Some(&json!(true));
+        let mut actions = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(crate::theme::SPACE_2));
         if uses_chatgpt {
             if ai["chatgpt"]["accounts"]
                 .as_array()
@@ -427,7 +405,6 @@ impl AppView {
                 ));
             }
         } else if credential["configured"] == true {
-            let replacing = self.cache.get("ai-replacing-key") == Some(&json!(true));
             actions = actions.child(self.panel_button(
                 "ai-replace-key",
                 if replacing { "Cancel" } else { "Replace key" },
@@ -442,6 +419,14 @@ impl AppView {
                     }
                     cx.notify();
                 },
+                cx,
+            ));
+            actions = actions.child(self.panel_button(
+                "ai-remove-key",
+                "Remove key",
+                false,
+                false,
+                |s, _, cx| s.invoke("remove_ai_key", json!({"image":false}), cx),
                 cx,
             ));
         }
@@ -463,36 +448,66 @@ impl AppView {
             |s, _, cx| s.invoke("test_ai_access", json!({}), cx),
             cx,
         ));
-        content = content.child(actions);
-        let mut keeps = div().flex().flex_wrap().gap_2();
-        for (value, label) in [
-            ("system", "Save securely on this device"),
-            ("session", "Current session only"),
-        ] {
-            let current = if uses_chatgpt {
-                chatgpt_storage.clone()
-            } else {
-                storage.clone()
-            };
-            let chatgpt = uses_chatgpt;
-            keeps = keeps.child(self.panel_button(
-                &format!("ai-keep-{value}"),
-                &format!("{}{label}", if current == value { "✓ " } else { "" }),
+        if uses_chatgpt {
+            if account["id"].is_string() {
+                let id = account["id"].clone();
+                actions = actions.child(self.panel_button(
+                    "ai-signout",
+                    "Sign out",
+                    false,
+                    pending_sign_in,
+                    move |s, _, cx| s.invoke("sign_out_chatgpt", json!({"accountId":id}), cx),
+                    cx,
+                ));
+            }
+            actions = actions.child(self.panel_button(
+                "ai-usage",
+                "Usage",
                 false,
                 false,
-                move |s, _, cx| {
-                    let key = if chatgpt {
-                        "ai-chatgpt-storage"
-                    } else {
-                        "ai-key-storage"
-                    };
-                    s.cache.insert(key.into(), json!(value));
-                    cx.notify();
-                },
+                |s, _, cx| s.invoke("open_chatgpt_usage", json!({}), cx),
                 cx,
             ));
         }
-        content = content.child(keeps);
+        content = content.child(actions);
+        let show_storage = if uses_chatgpt {
+            !connected || pending_sign_in
+        } else {
+            credential["configured"] != true || replacing
+        };
+        if show_storage {
+            let mut keeps = crate::ui::segmented_track(cx).w_full();
+            for (value, label) in [
+                ("system", "Save securely on this device"),
+                ("session", "Current session only"),
+            ] {
+                let current = if uses_chatgpt {
+                    chatgpt_storage.clone()
+                } else {
+                    storage.clone()
+                };
+                let chatgpt = uses_chatgpt;
+                keeps = keeps.child(
+                    crate::ui::segmented_button(
+                        SharedString::from(format!("ai-keep-{value}")),
+                        label,
+                        current == value,
+                        crate::theme::CONTROL_SM,
+                        cx,
+                    )
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        let key = if chatgpt {
+                            "ai-chatgpt-storage"
+                        } else {
+                            "ai-key-storage"
+                        };
+                        s.cache.insert(key.into(), json!(value));
+                        cx.notify();
+                    })),
+                );
+            }
+            content = content.child(keeps);
+        }
         if uses_chatgpt {
             let storage_error = ai["chatgpt"]["storageError"].as_str();
             if let Some(error) = storage_error {
@@ -548,7 +563,7 @@ impl AppView {
                 if let Some(message) = ai["chatgpt"]["signIn"]["message"].as_str() {
                     content = content.child(
                         selectable_text("ai-chatgpt-sign-in-message", message, window, cx)
-                            .text_color(chrome_color(0x666666, cx)),
+                            .text_color(t.muted),
                     );
                 }
             } else if account["connected"] != true {
@@ -571,25 +586,6 @@ impl AppView {
                     cx,
                 ));
             }
-            if account["id"].is_string() {
-                let id = account["id"].clone();
-                content = content.child(self.panel_button(
-                    "ai-signout",
-                    "Sign out",
-                    false,
-                    pending_sign_in,
-                    move |s, _, cx| s.invoke("sign_out_chatgpt", json!({"accountId":id}), cx),
-                    cx,
-                ));
-            }
-            content = content.child(self.panel_button(
-                "ai-usage",
-                "Usage",
-                false,
-                false,
-                |s, _, cx| s.invoke("open_chatgpt_usage", json!({}), cx),
-                cx,
-            ));
         } else {
             if let Some(error) = credential["vaultError"].as_str() {
                 content = content.child(
@@ -597,7 +593,6 @@ impl AppView {
                         .text_color(crate::theme::tokens(cx).danger),
                 );
             }
-            let replacing = self.cache.get("ai-replacing-key") == Some(&json!(true));
             if credential["configured"] != true || replacing {
                 let has_key = credential["configured"] == true;
                 let label = if has_key {
@@ -637,16 +632,6 @@ impl AppView {
                         cx,
                     ));
             }
-            if credential["configured"] == true {
-                content = content.child(self.panel_button(
-                    "ai-remove-key",
-                    "Remove key",
-                    false,
-                    false,
-                    |s, _, cx| s.invoke("remove_ai_key", json!({"image":false}), cx),
-                    cx,
-                ));
-            }
         }
         content
     }
@@ -660,27 +645,34 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
+        let selected_image_model = self
+            .cache
+            .get("ai-image-model")
+            .and_then(Value::as_str)
+            .or_else(|| ai["settings"]["imageModel"].as_str())
+            .is_some_and(|model| !model.trim().is_empty());
         let saved = ai["settings"]["imageGeneration"] == true;
         let images = self
             .cache
             .get("ai-image-draft")
             .and_then(Value::as_bool)
             .unwrap_or(saved);
-        let usable = ai["readiness"]["imagesUsable"] == true;
         let checking = ai["imageAccessChecking"] == true
             || ai["chatgpt"]["signIn"]["status"] == "awaitingBrowser";
         let caps = ai_provider(ai, provider);
         let connected = ai_connected(ai, uses_chatgpt);
+        let usable = ai["readiness"]["imagesUsable"] == true
+            || (connected && selected_image_model);
         let status = if checking {
             "Checking…"
+        } else if !connected {
+            "Not connected"
+        } else if selected_image_model || ai["imageAccess"]["available"] == "yes" {
+            "Available"
         } else if caps["capabilities"]["imageGeneration"] != true
             || ai["imageAccess"]["available"] == "no"
         {
             "Not available"
-        } else if !connected {
-            "Not connected"
-        } else if ai["imageAccess"]["available"] == "yes" {
-            "Available"
         } else {
             "Couldn't check"
         };
@@ -842,22 +834,35 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
+        let t = crate::theme::tokens(cx);
         let advanced = self.cache.get("ai-advanced") == Some(&json!(true));
-        content = content.child(self.panel_button(
-            "ai-advanced-toggle",
-            if advanced {
-                "▾ Advanced"
-            } else {
-                "▸ Advanced"
-            },
-            false,
-            false,
-            move |s, _, cx| {
-                s.cache.insert("ai-advanced".into(), json!(!advanced));
-                cx.notify();
-            },
-            cx,
-        ));
+        content = content.child(
+            div()
+                .id("ai-advanced-toggle")
+                .flex()
+                .items_center()
+                .gap(px(crate::theme::SPACE_2))
+                .py(px(crate::theme::SPACE_1))
+                .cursor_pointer()
+                .text_size(px(crate::theme::TEXT_SM))
+                .font_weight(crate::theme::WEIGHT_MEDIUM)
+                .text_color(t.muted)
+                .hover(move |d| d.text_color(t.text))
+                .child(crate::icons::icon(
+                    if advanced {
+                        "chevron-down"
+                    } else {
+                        "chevron-right"
+                    },
+                    12.,
+                    t.muted,
+                ))
+                .child("Advanced")
+                .on_click(cx.listener(move |s, _, _, cx| {
+                    s.cache.insert("ai-advanced".into(), json!(!advanced));
+                    cx.notify();
+                })),
+        );
         if !advanced {
             return content;
         }
@@ -905,49 +910,14 @@ impl AppView {
             })
             .detach();
         }
-        content = content
+        content
             .child(
                 div()
                     .text_size(px(11.))
-                    .text_color(chrome_color(0x666666, cx))
+                    .text_color(crate::theme::tokens(cx).muted)
                     .child("Reasoning effort"),
             )
-            .child(crate::ui::props_select(&state, None, cx).w_full());
-        if ai["provider"] != "opencode-go" {
-            return content;
-        }
-        content = content.child(self.fields.surface_input(
-            "ai-budget",
-            "Budget per generation (USD)",
-            settings["spendingLimitUsd"]
-                .as_f64()
-                .map(|value| value.to_string())
-                .unwrap_or_default(),
-            FieldMode::Single,
-            window,
-            cx,
-        ));
-        if ai["authentication"] == "chatgpt" || model["pricingRequired"] != true {
-            return content;
-        }
-        let selected = self.fields.value("ai-model", cx);
-        let pricing = settings["pricing"].clone();
-        for field in pricing_fields("opencode-go", true) {
-            let value = if pricing["model"] == json!(selected) {
-                pricing[field.field].as_f64()
-            } else {
-                Some(0.)
-            };
-            content = content.child(self.fields.surface_input(
-                field.key,
-                field.label,
-                value.map(|n| n.to_string()).unwrap_or_default(),
-                FieldMode::Single,
-                window,
-                cx,
-            ));
-        }
-        content
+            .child(crate::ui::props_select(&state, None, cx).w_full())
     }
 
     fn ai_dirty(&self, ai: &Value, cx: &Context<Self>) -> bool {
@@ -958,14 +928,8 @@ impl AppView {
         if self.fields.value("ai-model", cx) != settings["model"].as_str().unwrap_or_default() {
             return true;
         }
-        if self.fields.contains("ai-budget")
-            && self
-                .fields
-                .value("ai-budget", cx)
-                .trim()
-                .parse::<f64>()
-                .ok()
-                != settings["spendingLimitUsd"].as_f64()
+        if let Some(image_model) = self.cache.get("ai-image-model").and_then(Value::as_str)
+            && image_model.trim() != settings["imageModel"].as_str().unwrap_or_default()
         {
             return true;
         }
@@ -1016,42 +980,6 @@ impl AppView {
         {
             return true;
         }
-        self.ai_price_dirty(ai, cx)
-    }
-
-    fn ai_price_dirty(&self, ai: &Value, cx: &Context<Self>) -> bool {
-        if ai["authentication"] == "chatgpt" {
-            return false;
-        }
-        let model = self.fields.value("ai-model", cx);
-        let info = ai_catalogue_model(ai, &model);
-        let pricing = ai["settings"]["pricing"].clone();
-        for field in pricing_fields(
-            ai["provider"].as_str().unwrap_or_default(),
-            info["pricingRequired"] == true,
-        ) {
-            if !self.fields.contains(field.key) {
-                continue;
-            }
-            let expected = if pricing["model"] == json!(model) {
-                pricing[field.field].as_f64()
-            } else if info["pricingRequired"] != true {
-                info[field.field].as_f64().or(Some(0.))
-            } else {
-                None
-            };
-            let typed = self.fields.value(field.key, cx);
-            let typed = typed.trim();
-            match expected {
-                Some(expected) => {
-                    if !typed.is_empty() && typed.parse::<f64>().ok() != Some(expected) {
-                        return true;
-                    }
-                }
-                None if !typed.is_empty() => return true,
-                None => {}
-            }
-        }
         false
     }
 
@@ -1077,7 +1005,18 @@ impl AppView {
             .get("ai")
             .map(|value| value["settings"].clone())
             .unwrap_or_default();
-        settings["model"] = json!(self.fields.value("ai-model", cx));
+        let model = self.fields.value("ai-model", cx);
+        if !model.is_empty() {
+            settings["model"] = json!(model);
+        }
+        if let Some(image_model) = self.cache.get("ai-image-model").and_then(Value::as_str) {
+            let trimmed = image_model.trim();
+            settings["imageModel"] = if trimmed.is_empty() {
+                Value::Null
+            } else {
+                json!(trimmed)
+            };
+        }
         if let Ok(tokens) = self.fields.value("ai-max-tokens", cx).parse::<u32>() {
             settings["maxOutputTokens"] = json!(tokens);
         }
@@ -1092,9 +1031,6 @@ impl AppView {
                 .and_then(Value::as_str),
         ) {
             settings["reasoningEffort"] = json!(reasoning);
-        }
-        if let Ok(value) = self.fields.value("ai-budget", cx).parse::<f64>() {
-            settings["spendingLimitUsd"] = json!(value);
         }
         if self
             .cache
@@ -1122,17 +1058,8 @@ impl AppView {
         let ai = self.cache.get("ai").cloned().unwrap_or_default();
         let settings = ai["settings"].clone();
         let model = settings["model"].as_str().unwrap_or_default().to_owned();
-        let info = ai_catalogue_model(&ai, &model);
-        let pricing = settings["pricing"].clone();
-        let mut values = vec![
-            ("ai-model".to_owned(), model.clone()),
-            (
-                "ai-budget".to_owned(),
-                settings["spendingLimitUsd"]
-                    .as_f64()
-                    .map(|value| value.to_string())
-                    .unwrap_or_default(),
-            ),
+        let values = vec![
+            ("ai-model".to_owned(), model),
             (
                 "ai-max-tokens".to_owned(),
                 settings["maxOutputTokens"].to_string(),
@@ -1142,22 +1069,6 @@ impl AppView {
                 settings["endpoint"].as_str().unwrap_or_default().to_owned(),
             ),
         ];
-        for field in pricing_fields(
-            ai["provider"].as_str().unwrap_or_default(),
-            info["pricingRequired"] == true,
-        ) {
-            let value = if pricing["model"] == json!(model) {
-                pricing[field.field].as_f64()
-            } else if info["pricingRequired"] != true {
-                info[field.field].as_f64().or(Some(0.))
-            } else {
-                None
-            };
-            values.push((
-                field.key.to_owned(),
-                value.map(|value| value.to_string()).unwrap_or_default(),
-            ));
-        }
         for (key, value) in values {
             if !self.fields.contains(&key) {
                 continue;
@@ -1165,7 +1076,14 @@ impl AppView {
             let input = self.fields.state(&key, "", FieldMode::Single, window, cx);
             input.update(cx, |input, cx| input.set_value(value, window, cx));
         }
-        for key in ["ai-dirty", "ai-image-draft", "ai-reasoning-value"] {
+        self.fields.reset("ai-model-picker");
+        self.fields.reset("ai-image-model-picker");
+        for key in [
+            "ai-dirty",
+            "ai-image-draft",
+            "ai-image-model",
+            "ai-reasoning-value",
+        ] {
             self.cache.remove(key);
         }
         cx.notify();
@@ -1191,21 +1109,24 @@ impl AppView {
             window,
             cx,
         ));
-        let mut row = div().flex().flex_wrap().gap_2();
+        let mut keeps = crate::ui::segmented_track(cx).w_full();
         for (value, label) in [("system", "Secure storage"), ("session", "This session")] {
-            row = row.child(self.panel_button(
-                &format!("ai-image-keep-{value}"),
-                &format!("{}{label}", if storage == value { "✓ " } else { "" }),
-                false,
-                false,
-                move |s, _, cx| {
+            keeps = keeps.child(
+                crate::ui::segmented_button(
+                    SharedString::from(format!("ai-image-keep-{value}")),
+                    label,
+                    storage == value,
+                    crate::theme::CONTROL_SM,
+                    cx,
+                )
+                .on_click(cx.listener(move |s, _, _, cx| {
                     s.cache.insert("ai-image-key-storage".into(), json!(value));
                     cx.notify();
-                },
-                cx,
-            ));
+                })),
+            );
         }
-        row = row.child(self.panel_button(
+        features = features.child(keeps);
+        let row = div().flex().flex_wrap().gap_2().child(self.panel_button(
             "ai-connect-image-key",
             "Connect image key",
             false,
@@ -1262,8 +1183,25 @@ fn preferred_reasoning(
 
 #[cfg(test)]
 mod tests {
-    use super::preferred_reasoning;
+    use super::{preferred_reasoning, provider_choice_options};
     use serde_json::json;
+
+    #[test]
+    fn provider_dropdown_labels_openai_and_places_chatgpt_last() {
+        let providers = vec![
+            json!({"id": "openai", "name": "OpenAI", "signInSupported": true}),
+            json!({"id": "anthropic", "name": "Anthropic", "signInSupported": false}),
+            json!({"id": "google", "name": "Google", "signInSupported": false}),
+            json!({"id": "local", "name": "Local", "signInSupported": false}),
+        ];
+        let options = provider_choice_options(&providers);
+        assert_eq!(options.len(), 5);
+        assert_eq!(options[0].label, "OpenAI");
+        assert_eq!(options[0].value, "openai");
+        assert_eq!(options.last().unwrap().label, "ChatGPT plan");
+        assert_eq!(options.last().unwrap().value, "openai-chatgpt");
+        assert!(options.iter().all(|opt| opt.label != "API key"));
+    }
 
     #[test]
     fn reasoning_falls_back_to_a_level_the_selected_model_advertises() {

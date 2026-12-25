@@ -188,7 +188,7 @@ pub fn strict_licensed_image_query(text: &str) -> Option<String> {
         return None;
     }
     for segment in text
-        .split(|c: char| matches!(c, '.' | '!' | '?' | '\n' | '\r' | ';'))
+        .split(['.', '!', '?', '\n', '\r', ';'])
         .map(str::trim)
         .filter(|segment| !segment.is_empty())
     {

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
 import {createServer} from 'node:http';
 import {createInterface} from 'node:readline';
-import {mkdir, mkdtemp, readFile, writeFile} from 'node:fs/promises';
+import {copyFile, mkdir, mkdtemp, readFile, unlink, writeFile} from 'node:fs/promises';
 import {once} from 'node:events';
 import {randomUUID} from 'node:crypto';
 import {join} from 'node:path';
@@ -10,6 +10,7 @@ import {setTimeout as wait} from 'node:timers/promises';
 import {fileURLToPath} from 'node:url';
 import {createPrivateXdg, desktopState, checkDesktop, stopGroup, exit as childExit} from '../../scripts/native-guard.mjs';
 import {resolveXvfbRun, resolveDbusRunSession, xvfbEnvironment} from '../../scripts/xvfb.mjs';
+import {readExportedLayerBox,verifyDownload} from './responsive-browser.mjs';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const self = fileURLToPath(import.meta.url);
@@ -55,6 +56,7 @@ if (!process.argv.includes('--isolated')) {
     if (fail) return res.writeHead(400).end(JSON.stringify({error:{message:'Fixture rejected this request'}}));
     if (select?.length) {
       const step = select.shift();
+      if (step.pause) await step.pause();
       if (step.check) step.check(body);
       if (step.name) {
         const tool_calls = [{id:randomUUID(), type:'function', function:{
@@ -83,7 +85,7 @@ if (!process.argv.includes('--isolated')) {
   }));
 
   function host() {
-    const child = spawn(join(root,'target/debug/desegnos'), ['--gpui-backend'], {stdio:['pipe','pipe','inherit']});
+    const child = spawn(join(root,'target/debug/desegnos'), ['--gpui-backend'], {stdio:['pipe','pipe','inherit'],env:{...process.env,DESEGNOS_QA_LEGACY_NEW:'1'}});
     const pending = new Map();
     let id = 0;
     createInterface({input:child.stdout}).on('line', line => {
@@ -183,8 +185,8 @@ if (!process.argv.includes('--isolated')) {
     assert.deepEqual(reply.areaRect,areaRect);
     assert.ok(turnZeroHasArea(requests.at(-1)),'The reopened follow-up keeps its original target area');
     const wire = JSON.stringify(requests.at(-1));
-    assert.match(wire, /cobalt layout/);
-    assert.match(wire, /fixture answered/);
+    assert.doesNotMatch(wire, /cobalt layout|fixture answered/,
+      'Past prompts and model replies are for History, not the new provider call');
     assert.match(wire, /Explain the spacing/);
     assert.doesNotMatch(wire, /crimson title/);
     assert.equal((await list()).jobs[0].jobId,reply.runId);
@@ -198,7 +200,14 @@ if (!process.argv.includes('--isolated')) {
         targets:[{kind:'boundary',page:pageId,size:sizeId}],
       }},
     });
+    const owner = (await native.call('get_workspace')).requestOwner;
+    assert.ok(owner);
+    const jobDir = join(data, a.id);
+    await mkdir(jobDir, {recursive:true});
+    const obsoleteIndex = join(jobDir, 'request-history-'+owner+'.json');
+    await writeFile(obsoleteIndex, 'intentionally corrupt legacy request index', {flag:'wx'});
     const prepared = await native.call('prepare_generation');
+    await unlink(obsoleteIndex);
     const cancelled = await native.call('cancel_generation',{jobId:prepared.jobId});
     assert.equal(cancelled.status,'cancelled');
     const oldGeneration = (await list()).jobs.find(record=>record.jobId===prepared.jobId);
@@ -277,6 +286,110 @@ if (!process.argv.includes('--isolated')) {
     };
     const onePreview = (projectLayout = sizeId) => ({name:'get_canvas',args:{pageId,sizeId:projectLayout}});
 
+    // Hold a real provider request while the editor's normal edit RPCs run.
+    // The lock must leave the artwork and unrelated actions intact.
+    {
+      const layerAt = (state, id) => editedLayout(state.project).elements.find(layer=>layer.id===id);
+      const original = await native.call('get_workspace');
+      const oldButton = layerAt(original, buttonId);
+      const manualButton = {...oldButton.rect,x:oldButton.rect.x+6};
+      const updateRect = (id, rect) => ({
+        type:'update_elements',page_id:pageId,patches:[{id,size_id:sizeId,rect}],
+      });
+      const editAt = (state, command, error) => native.call('edit_project',{revision:state.project.revision,command},error);
+      const prior = await editAt(original,updateRect(buttonId,manualButton));
+      const entered = Promise.withResolvers();
+      const release = Promise.withResolvers();
+      const aiX = manualButton.x + 12;
+      select = [{name:'update_layer',args:{elementId:buttonId,x:aiX},pause() {
+        entered.resolve();
+        return release.promise;
+      }},onePreview(),{}];
+      const held = await native.call('start_inline_edit',{
+        ...base,elementIds:[buttonId],areaRect:manualButton,prompt:`Move this button to x=${aiX}.`,
+      });
+      let beforeRequest;
+      try {
+        await Promise.race([entered.promise,wait(10000,null,{ref:false}).then(()=>{throw Error('Provider never reached the hold');})]);
+        const lockedError = /AI is editing this layer/i;
+        await native.call('edit_project_delta',{projectId:a.id,revision:prior.project.revision,
+          command:updateRect(buttonId,{...manualButton,x:310})},lockedError);
+        await native.call('undo_project_delta',{projectId:a.id,revision:prior.project.revision},lockedError);
+        await editAt(prior,{type:'remove_elements',page_id:pageId,ids:[buttonId]},lockedError);
+        assert.deepEqual((await native.call('get_inline_edit',{projectId:a.id})).lockedElementIds,[buttonId]);
+        assert.deepEqual((await native.call('get_workspace')).project,prior.project,
+          'Rejected writes must leave the live button and project untouched');
+
+        const unrelated = layerAt(prior,other);
+        const nudge = state => editAt(state,{
+          type:'nudge_elements',dx:1,dy:0,moves:[{
+            id:other,to_page_id:pageId,to_parent_id:null,size_id:sizeId,index:1,rect:unrelated.rect,
+          }],
+        });
+        const afterNudges = await nudge(await nudge(prior));
+        assert.equal(layerAt(afterNudges,other).rect.x,unrelated.rect.x+2);
+        assert.equal(afterNudges.history.position,prior.history.position+1,'Two nearby nudges are one edit');
+        beforeRequest = await beginAtomic();
+      } finally {
+        release.resolve();
+      }
+      const completed = await complete(held);
+      assert.equal(completed.lockedElementIds,undefined,'Successful completion releases the lock');
+      const moved = await assertAtomic(beforeRequest,completed);
+      assert.equal(layerAt({project:moved},buttonId).rect.x,aiX);
+      const movedRecord = JSON.parse(await readFile(
+        join(data,a.id,'inline-requests',completed.runId+'.json'),'utf8'));
+      assert.deepEqual(movedRecord.changes.layers.map(({id,change})=>({id,change})),
+        [{id:buttonId,change:'changed'}],'The persisted receipt excludes concurrent manual edits');
+
+      const afterUndo = await native.call('undo_project');
+      assert.deepEqual(afterUndo.project.pages,beforeRequest.workspace.project.pages,
+        'One Undo keeps the manual button change and the two unrelated nudges');
+      const beforeNudges = await native.call('undo_project');
+      assert.deepEqual(beforeNudges.project.pages,prior.project.pages,'One separate Undo reverses both nudges');
+      assert.deepEqual((await native.call('undo_project')).project.pages,original.project.pages);
+
+      const cancelling = Promise.withResolvers();
+      const unblock = Promise.withResolvers();
+      select = [{pause() { cancelling.resolve(); return unblock.promise; }}];
+      const cancelRun = await native.call('start_inline_edit',{
+        ...base,elementIds:[buttonId],prompt:'Move this button.',
+      });
+      try {
+        await Promise.race([cancelling.promise,wait(10000,null,{ref:false}).then(()=>{throw Error('Provider did not pause for cancellation');})]);
+        const cancelled = await native.call('cancel_inline_edit',{projectId:a.id});
+        assert.equal(cancelled.runId,cancelRun.runId);
+        assert.equal(cancelled.status,'cancelled');
+        assert.equal(cancelled.lockedElementIds,undefined);
+        const live = await native.call('get_workspace');
+        const changed = await editAt(live,updateRect(buttonId,manualButton));
+        assert.deepEqual(layerAt(changed,buttonId).rect,manualButton,'Cancellation unlocks immediately');
+        await native.call('undo_project');
+      } finally {
+        unblock.resolve();
+      }
+      const discovered = Promise.withResolvers();
+      const finishDiscovered = Promise.withResolvers();
+      select = [
+        {name:'update_layer',args:{elementId:other,text:'Staged headline'}},
+        {pause() { discovered.resolve(); return finishDiscovered.promise; }},
+      ];
+      const noSelection = await native.call('start_inline_edit',{
+        ...base,prompt:'Change the foreground heading.',
+      });
+      assert.equal(noSelection.lockedElementIds,undefined,'A layout request does not preemptively lock every layer');
+      try {
+        await Promise.race([discovered.promise,wait(10000,null,{ref:false}).then(()=>{throw Error('Provider did not stage the discovered target');})]);
+        assert.deepEqual((await native.call('get_inline_edit',{projectId:a.id})).lockedElementIds,[other]);
+        const live = await native.call('get_workspace');
+        await editAt(live,{type:'update_elements',page_id:pageId,patches:[{id:other,size_id:sizeId,text:'Manual headline'}]},/AI is editing this layer/i);
+        assert.equal((await native.call('cancel_inline_edit',{projectId:a.id})).status,'cancelled');
+      } finally {
+        finishDiscovered.resolve();
+      }
+      console.log('The selected button stayed visible and locked while the request ran. Other nudges and Undo stayed independent; completion and cancellation released the lock.');
+    }
+
     const beforeButton = await beginAtomic();
     select = [
       {name:'update_layer',args:{fill:'#cc2020'}},
@@ -324,6 +437,13 @@ if (!process.argv.includes('--isolated')) {
     const redesigned = await assertAtomic(beforeRedesign,redesignedRun);
     assert.deepEqual(editedLayout(redesigned).elements.map(element=>element.id),[other,id,buttonId]);
     assert.equal(editedLayout(redesigned).elements[0].text,'Redesigned heading');
+    const redesignRecord = await native.call('get_request_history_entry',{
+      projectId:a.id, requestId:redesignedRun.runId, source:'inline',
+    });
+    assert.deepEqual(redesignRecord.elementIds,[buttonId],'Original target is retained for Reply');
+    assert.deepEqual(redesignRecord.changes.layers.map(({id,sizeId,change})=>({id,sizeId,change})),
+      [{id:other,sizeId,change:'changed'}], 'History reports the moved and edited layer, not the original selection or shifted siblings');
+
     assert.deepEqual(mobileLayout(redesigned),mobileLayout(beforeRedesign.workspace.project));
     const undone = await native.call('undo_project');
     assert.equal(undone.history.position,beforeRedesign.workspace.history.position);
@@ -357,20 +477,30 @@ if (!process.argv.includes('--isolated')) {
     assert.deepEqual(after.elements,design.elements);
     assert.equal(afterProject.pages[0].background,undone.project.pages[0].background);
     assert.ok(after.code.css.includes(css),'The original layer receives the effect');
+    const cssRecord = await native.call('get_request_history_entry',{
+      projectId:a.id, requestId:edited.runId, source:'inline',
+    });
+    assert.equal(cssRecord.changes.pageCode,true);
+    assert.deepEqual(cssRecord.changes.layers.map(({id,name,change})=>({id,name,change})),
+      [{id,name:names[0],change:'changed'}],'The accepted pseudo-element rule identifies the owning layer');
+
     assert.match(after.code.html,new RegExp(`data-d="${id}"`));
 
-    // Add a separate layer behind the selected card. Its returned ID goes through both
-    // code patch tools, including explicit HTML insertion on the authored canvas.
+    // Add a visible layer behind the selected card. Both code-patch tools
+    // target the existing hook returned by the single insertion.
     let markerId;
     const markerRect = {x:64,y:110,width:218,height:65};
     const beforeAdd = await beginAtomic();
     select = [
-      {name:'add_layer',args:{pageId,kind:'box',name:'Animated card backdrop',behind:true,...markerRect}},
+      // Reproduce a model returning origin coordinates despite Turn 0.
+      {name:'add_layer',args:{pageId,kind:'box',name:'Animated card backdrop',behind:true,...markerRect,x:0,y:0}},
       {name:'patch_css',check(body) {
         const result = okTool(body);
         markerId = result.elementId;
         assert.ok(markerId && !ids.includes(markerId),'The fixture receives a newly created ID');
-        assert.equal(result.requiresHtml,true);
+        assert.equal(result.requiresHtml,false);
+        assert.equal(result.placementAdjusted,true);
+        assert.deepEqual(result.rect,markerRect);
         this.args = {pageId,selectorId:markerId,
           declarations:{animation:'card-backdrop-drift 1s infinite'},
           appendCss:'@keyframes card-backdrop-drift{to{transform:translateY(-12px)}}'};
@@ -378,7 +508,6 @@ if (!process.argv.includes('--isolated')) {
       {name:'patch_code',check(body) {
         assert.equal(okTool(body).changed,true);
         this.args = {pageId,
-          html:{insertElement:{elementId:markerId,tag:'div',...markerRect}},
           css:{selectorId:markerId,declarations:{'background-color':'#c0008d','z-index':'1'},
             appendCss:`[data-d="${buttonId}"]{z-index:2}`}};
       }},
@@ -407,12 +536,28 @@ if (!process.argv.includes('--isolated')) {
     assert.match(markerRule,/z-index:\s*1/);
     assert.ok(newLayer.code.css.includes(`[data-d="${buttonId}"]{z-index:2}`));
     assert.deepEqual(mobileLayout(addProject),mobileLayout(beforeAdd.workspace.project));
-    console.log('A selected-card request added a separate backdrop with HTML and animation in one checkpoint.');
+    const exportPage = async (project, name) => {
+      const destination = join(evidence,name);
+      await mkdir(destination);
+      const exported = await native.call('prepare_export',{projectId:a.id,revision:project.revision,
+        destination,pageIds:[],preview:false,buildBehaviours:false});
+      assert.equal(exported.status,'ready',JSON.stringify(exported));
+      return join(exported.result.path,'index.html');
+    };
+    const desktopWidth = newLayer.width;
+    const paintedRect = await readExportedLayerBox(evidence,await exportPage(addProject,'anchored-export'),desktopWidth,markerId);
+    assert.deepEqual(paintedRect,markerRect,'Actual browser border box matches the request after the model proposed (0,0)');
+    console.log('An offset request corrected origin coordinates in the editable layer and browser output, in one checkpoint.');
 
     const batchStart = requests.length;
     const batchBefore = (await native.call('get_workspace')).project;
     const batchCss = '.batch-fixture{color:rgb(5,15,25)}';
-    const batchJs = "document.documentElement.dataset.batchFixture = 'ok';";
+    const batchJs = `document.querySelector('[data-d="${buttonId}"]').onclick = () => {
+      const link = document.createElement('a');
+      link.href = 'data:text/plain,Design%20sample';
+      link.download = 'sample.txt';
+      link.click();
+    };`;
     let reviewedBatch = false;
     select = [{
       name:'patch_code',args:{pageId,
@@ -433,7 +578,7 @@ if (!process.argv.includes('--isolated')) {
       },
     }];
     const batched = await complete(await native.call('start_inline_edit',{
-      ...base,prompt:'Update the heading, stylesheet and page script.',
+      ...base,prompt:'Update the heading and stylesheet and make the button download sample.txt containing Design sample.',
     }));
     assert.equal(requests.length-batchStart,3,'One mutation, one browser check, one finish');
     assert.equal(batched.status,'applied',JSON.stringify(batched));
@@ -442,7 +587,8 @@ if (!process.argv.includes('--isolated')) {
     assert.equal(batchAfter.revision,batchBefore.revision+1);
     assert.match(editedLayout(batchAfter).code.html,/Batched heading/);
     assert.ok(editedLayout(batchAfter).code.css.includes(batchCss));
-    assert.ok(editedLayout(batchAfter).code.js.includes(batchJs));
+    await verifyDownload(evidence,await exportPage(batchAfter,'download-export'),desktopWidth,buttonId);
+    console.log('Clicking the exported button saved sample.txt with the expected bytes.');
 
     // Distinct scoped drafts keep the run making progress up to the budget.
     const progressTurns = count => Array.from({length:count},(_,i)=>({
@@ -573,6 +719,14 @@ if (!process.argv.includes('--isolated')) {
     const sourceLayout = editedLayout(beforeAdapt.workspace.project);
     const sourceBytes = Buffer.from(JSON.stringify(sourceLayout));
     const sourceIds = new Set(sourceLayout.elements.map(element=>element.id));
+    const beforeAmbiguous = requests.length;
+    const ambiguous = await native.call('start_inline_edit',{
+      ...base,elementIds:[buttonId],prompt:'Could you adapt Desktop to Mobile or Tablet?',
+    });
+    assert.equal(ambiguous.status,'failed');
+    assert.match(ambiguous.error,/one destination|name.*layout|which layout/i);
+    assert.equal(requests.length,beforeAmbiguous,'Do not contact the provider with an unclear destination');
+    assert.deepEqual((await native.call('get_workspace')).project,beforeAdapt.workspace.project);
     let adaptedButtonId;
     select = [
       {name:'adapt_layout',args:{},check(body) {
@@ -603,9 +757,11 @@ if (!process.argv.includes('--isolated')) {
           'Verify the adapted destination in the browser');
       }},
     ];
-    const adaptedRun = await complete(await native.call('start_inline_edit',{
-      ...base,elementIds:[buttonId],prompt:'Adapt Desktop design to Mobile and tighten the button spacing.',
-    }));
+    const startedAdaptation = await native.call('start_inline_edit',{
+      ...base,elementIds:[buttonId],prompt:'Could you please adapt Desktop design to Mobile and tighten the button spacing?',
+    });
+    assert.match(startedAdaptation.destinationLabel,/ · Phone$/,'Name the actual destination before the first edit');
+    const adaptedRun = await complete(startedAdaptation);
     const adaptedProject = await assertAtomic(beforeAdapt,adaptedRun);
     assert.equal(adaptedRun.sizeId,mobileId);
     assert.deepEqual(Buffer.from(JSON.stringify(editedLayout(adaptedProject))),sourceBytes,
@@ -634,6 +790,158 @@ if (!process.argv.includes('--isolated')) {
     }}];
     await complete(await native.call('start_inline_edit',{...base,prompt:'Summarize the heading.'}));
 
+    const beforeOffArea = (await native.call('get_workspace')).project;
+    select = [
+      {name:'patch_css',args:{appendCss:`[data-d="${markerId}"]{left:950px!important;top:410px!important}`}},
+      onePreview(),
+      {confirmation:'The artwork is in the requested area.',check(body) {
+        const {placement} = lastTool(body);
+        assert.equal(placement.ok,false,'Inspect actual browser geometry, not a successful screenshot alone');
+        assert.match(placement.error,/outside the requested area/);
+        assert.match(placement.error,/950/);
+      }},
+      {confirmation:'Done.'},
+    ];
+    const rejectedPlacement = await complete(await native.call('start_inline_edit',{
+      ...base,areaRect:markerRect,elementIds:[markerId],prompt:'Adjust this backdrop but keep it in the drawn area.',
+    }));
+    assert.equal(rejectedPlacement.status,'failed',JSON.stringify(rejectedPlacement));
+    assert.match(rejectedPlacement.error,/outside the requested area/);
+    assert.deepEqual((await native.call('get_workspace')).project,beforeOffArea,
+      'A successful browser render does not authorize a misplaced edit');
+
+    const browserCheckEntered = Promise.withResolvers();
+    const releaseBrowserCheck = Promise.withResolvers();
+    select = [
+      {name:'patch_css',args:{appendCss:`[data-d="${markerId}"]{left:950px!important;top:410px!important}`},
+        pause() { browserCheckEntered.resolve(); return releaseBrowserCheck.promise; }},
+      onePreview(),
+      {name:'patch_css',args:{appendCss:`[data-d="${markerId}"]{left:71px!important;top:112px!important}`},
+        check(body) { assert.equal(lastTool(body).placement.ok,false); }},
+      onePreview(),
+      {confirmation:'Moved it within the outline.',check(body) {
+        assert.deepEqual(lastTool(body).placement,{ok:true});
+      }},
+    ];
+    const checkingPlacement = await native.call('start_inline_edit',{
+      ...base,areaRect:markerRect,elementIds:[markerId],prompt:'Adjust this backdrop within the drawn area.',
+    });
+    const manualName = 'Manual heading name during browser verification';
+    try {
+      await Promise.race([browserCheckEntered.promise,wait(10000,null,{ref:false}).then(()=>{throw Error('Authored request did not pause');})]);
+      await native.call('edit_project',{revision:beforeOffArea.revision,command:{
+        type:'update_elements',page_id:pageId,patches:[{id:other,size_id:sizeId,name:manualName}],
+      }});
+    } finally {
+      releaseBrowserCheck.resolve();
+    }
+    const correctedPlacement = await complete(checkingPlacement);
+    assert.equal(correctedPlacement.status,'applied',JSON.stringify(correctedPlacement));
+    const afterCorrection = (await native.call('get_workspace')).project;
+    assert.equal(afterCorrection.revision,beforeOffArea.revision+2,
+      'The manual change and corrected draft each apply once, never the intermediate outside position');
+    assert.equal(editedLayout(afterCorrection).elements.find(layer=>layer.id===other).name,manualName,
+      'Browser placement rechecks the merged result without losing the unrelated edit');
+
+    const stillHere = await complete(await native.call('start_inline_edit',{
+      ...base,areaRect:markerRect,prompt:'Add a label.',
+    }));
+    assert.equal(stillHere.status,'message');
+    assert.equal(stillHere.changed,false);
+    assert.deepEqual((await native.call('get_workspace')).project,afterCorrection);
+
+    select = [{name:'remove_layer',args:{elementId:mobileSentinel}},{}];
+    const deleted = await complete(await native.call('start_inline_edit',{
+      ...base,sizeId:mobileId,areaRect,elementIds:[mobileSentinel],prompt:'Delete this old block.',
+    }));
+    assert.equal(deleted.status,'applied',JSON.stringify(deleted));
+    const record = {projectId:a.id,requestId:deleted.runId,source:'inline'};
+    assert.deepEqual((await native.call('get_request_history_entry',record)).elementIds,[mobileSentinel],
+      'History still records the actual original target');
+    select = [{confirmation:'Which label would you like?',check(body) {
+      assert.ok(turnZeroHasArea(body.messages),'Reply keeps the same area even after target deletion');
+      assert.ok(!JSON.stringify(body.messages.at(-1).content).includes(mobileSentinel),
+        'The deleted element is not suggested as an editable target');
+    }}];
+    const continued = await complete(await native.call('reply_to_request_history_entry',{
+      ...record,prompt:'Put a new label in the same area.',
+    }));
+    assert.deepEqual([continued.status,continued.sizeId,continued.areaRect],['message',mobileId,areaRect]);
+    console.log('Measured browser placement stops off-area writes, and History can reply to an area after its original layer is deleted.');
+
+    let owned = await native.call('new_untitled_project',{template:'website',appearance:'light'});
+    const ownerId = owned.requestOwner;
+    const targetPage = owned.project.pages[0];
+    const elementId = randomUUID();
+    const projectId = owned.project.id;
+    const draftArgs = {projectId, elementId, ownerId};
+    const draftValue = {text:'Main draft',size:targetPage.sizes[0].id,offset:[10,0]};
+    const draftKey = `${draftValue.size}/${elementId}`;
+    const secondDraft = {text:'Independent layout draft',size:targetPage.sizes.at(-1).id,offset:[0,20]};
+    const secondKey = `${secondDraft.size}/${elementId}`;
+    assert.notEqual(draftKey,secondKey);
+    await native.call('set_element_request_draft',{...draftArgs,value:draftValue});
+    await native.call('set_element_request_draft',{...draftArgs,value:secondDraft});
+    assert.deepEqual(await native.call('get_element_request_drafts',{projectId,ownerId}),{
+      [draftKey]:draftValue,[secondKey]:secondDraft,
+    });
+    await native.call('set_element_request_draft',{...draftArgs,value:{...secondDraft,text:'',offset:null}});
+    assert.deepEqual(await native.call('get_element_request_drafts',{projectId,ownerId}),{[draftKey]:draftValue});
+    const ownedPath = join(evidence,'draft-ownership.desegnos');
+    const copiedPath = join(evidence,'draft-ownership-copy.desegnos');
+    const firstSave = await native.call('save_untitled_project',{name:'Draft ownership fixture',path:ownedPath});
+    assert.equal(firstSave.status,'saved');
+    assert.equal(firstSave.workspace.requestOwner,ownerId,'First save must keep unsent drafts and saved replies');
+    assert.deepEqual((await native.call('get_element_request_drafts',{projectId,ownerId}))[draftKey],draftValue);
+    const mainRun = await complete(await native.call('start_inline_edit',{
+      projectId,pageId:targetPage.id,sizeId:draftValue.size,expectedOwner:ownerId,
+      prompt:'Explain the Main draft without changes.',
+    }));
+    assert.equal(mainRun.status,'message');
+    const mainRecord = {projectId,requestId:mainRun.runId,source:'inline'};
+    const beforeRefusal = requests.length;
+    owned = await native.call('create_alternative',{name:'Alternative fixture'});
+    const alternativeOwner = owned.requestOwner;
+    assert.notEqual(alternativeOwner,ownerId);
+    assert.deepEqual(await native.call('get_element_request_drafts',{projectId}),{});
+    await native.call('set_element_request_draft',{...draftArgs,value:draftValue},/alternative changed/i);
+    assert.equal(await native.call('get_inline_edit',{projectId}),null);
+    assert.ok(!(await native.call('list_generations',{projectId})).jobs.some(job=>job.jobId===mainRun.runId));
+    await native.call('reply_to_request_history_entry',{...mainRecord,prompt:'Wrong alternative.'},/another project file or alternative/i);
+    assert.equal(requests.length,beforeRefusal,'Reject another alternative before contacting the provider');
+    const otherDraft = {...draftValue,text:'Alternative draft'};
+    await native.call('set_element_request_draft',{
+      ...draftArgs,ownerId:alternativeOwner,value:otherDraft
+    });
+    owned = await native.call('rename_alternative',{from:'Alternative fixture',to:'Renamed fixture'});
+    assert.equal(owned.requestOwner,alternativeOwner);
+    assert.deepEqual((await native.call('get_element_request_drafts',{projectId}))[draftKey],otherDraft);
+    owned = await native.call('switch_alternative',{branch:'Main'});
+    assert.equal(owned.requestOwner,ownerId);
+    assert.deepEqual((await native.call('get_element_request_drafts',{projectId}))[draftKey],draftValue);
+    await native.call('delete_alternative',{name:'Renamed fixture'});
+    owned = await native.call('create_alternative',{name:'Renamed fixture'});
+    assert.notEqual(owned.requestOwner,alternativeOwner,'Reusing a deleted name cannot restore its draft owner');
+    assert.deepEqual(await native.call('get_element_request_drafts',{projectId}),{});
+    await native.call('switch_alternative',{branch:'Main'});
+    await native.call('close_project',{projectId,discard:false});
+    await copyFile(ownedPath,copiedPath);
+    owned = await native.call('open_project',{path:copiedPath});
+    assert.equal(owned.project.id,projectId);
+    assert.notEqual(owned.requestOwner,ownerId);
+    assert.deepEqual(await native.call('get_element_request_drafts',{projectId}),{});
+    await native.call('reply_to_request_history_entry',{...mainRecord,prompt:'Wrong file.'},/another project file or alternative/i);
+    assert.equal(requests.length,beforeRefusal,'Reject the copied file before contacting the provider');
+    await native.call('close_project',{projectId,discard:false});
+    owned = await native.call('open_project',{path:ownedPath});
+    assert.equal(owned.requestOwner,ownerId);
+    assert.deepEqual((await native.call('get_element_request_drafts',{projectId}))[draftKey],draftValue);
+    const goodReply = await complete(await native.call('reply_to_request_history_entry',{
+      ...mainRecord,prompt:'Continue in the owning file.',
+    }));
+    assert.equal(goodReply.status,'message');
+    assert.equal(requests.length,beforeRefusal+1);
+    console.log('Request drafts and History replies stay with their exact file and alternative, including after first save, rename, and close/reopen.');
 
   } finally {
     await native.stop();

@@ -72,24 +72,26 @@ pub(super) fn aligned(
         } else {
             (bounds.y, bounds.height)
         };
-        let moving = [
-            start + delta[axis],
-            start + length / 2. + delta[axis],
-            start + length + delta[axis],
-        ];
+        let include_center = length > tolerance * 3.0;
         let mut closest = tolerance;
-        let mut correction = 0.;
+        let mut snapped_delta = None;
         for &coordinate in axes[axis] {
-            for moving in moving {
+            for (index, edge_offset) in [0., length, length / 2.].into_iter().enumerate() {
+                if index == 2 && !include_center {
+                    continue;
+                }
+                let moving = start + edge_offset + delta[axis];
                 let difference = coordinate - moving;
                 if difference.abs() < closest {
                     closest = difference.abs();
-                    correction = difference;
+                    snapped_delta = Some(coordinate - edge_offset - start);
                     guides[axis] = Some(coordinate);
                 }
             }
         }
-        delta[axis] += correction;
+        if let Some(exact) = snapped_delta {
+            delta[axis] = exact;
+        }
     }
     ((delta[0], delta[1]), guides)
 }
@@ -224,6 +226,232 @@ pub(super) fn distributed(rects: &[Rect], horizontal: bool) -> Vec<(usize, Rect)
     moved
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Redline {
+    pub(super) from: (f64, f64),
+    pub(super) to: (f64, f64),
+    pub(super) distance: f64,
+    pub(super) horizontal: bool,
+    pub(super) guide: Option<((f64, f64), (f64, f64))>,
+}
+
+fn rect_contains_rect(outer: Rect, inner: Rect) -> bool {
+    inner.x >= outer.x - 1e-6
+        && inner.y >= outer.y - 1e-6
+        && inner.x + inner.width <= outer.x + outer.width + 1e-6
+        && inner.y + inner.height <= outer.y + outer.height + 1e-6
+}
+
+fn nested_redlines(inner: Rect, outer: Rect) -> Vec<Redline> {
+    let mut lines = Vec::with_capacity(4);
+    let cx = inner.x + inner.width / 2.;
+    let cy = inner.y + inner.height / 2.;
+    let left = inner.x - outer.x;
+    if left > 0.5 {
+        lines.push(Redline {
+            from: (outer.x, cy),
+            to: (inner.x, cy),
+            distance: left,
+            horizontal: true,
+            guide: None,
+        });
+    }
+    let right = (outer.x + outer.width) - (inner.x + inner.width);
+    if right > 0.5 {
+        lines.push(Redline {
+            from: (inner.x + inner.width, cy),
+            to: (outer.x + outer.width, cy),
+            distance: right,
+            horizontal: true,
+            guide: None,
+        });
+    }
+    let top = inner.y - outer.y;
+    if top > 0.5 {
+        lines.push(Redline {
+            from: (cx, outer.y),
+            to: (cx, inner.y),
+            distance: top,
+            horizontal: false,
+            guide: None,
+        });
+    }
+    let bottom = (outer.y + outer.height) - (inner.y + inner.height);
+    if bottom > 0.5 {
+        lines.push(Redline {
+            from: (cx, inner.y + inner.height),
+            to: (cx, outer.y + outer.height),
+            distance: bottom,
+            horizontal: false,
+            guide: None,
+        });
+    }
+    lines
+}
+
+pub(super) fn redlines_between(source: Rect, target: Rect) -> Vec<Redline> {
+    if (source.x - target.x).abs() < 1e-6
+        && (source.y - target.y).abs() < 1e-6
+        && (source.width - target.width).abs() < 1e-6
+        && (source.height - target.height).abs() < 1e-6
+    {
+        return vec![];
+    }
+    if rect_contains_rect(target, source) {
+        return nested_redlines(source, target);
+    }
+    if rect_contains_rect(source, target) {
+        return nested_redlines(target, source);
+    }
+    let (s_left, s_right) = (source.x, source.x + source.width);
+    let (s_top, s_bottom) = (source.y, source.y + source.height);
+    let (t_left, t_right) = (target.x, target.x + target.width);
+    let (t_top, t_bottom) = (target.y, target.y + target.height);
+    let (s_cx, s_cy) = ((s_left + s_right) / 2., (s_top + s_bottom) / 2.);
+    let mut lines = Vec::new();
+
+    let y_lo = s_top.max(t_top);
+    let y_hi = s_bottom.min(t_bottom);
+    let h_y = if y_hi > y_lo { (y_lo + y_hi) / 2. } else { s_cy };
+    let h_guide = |tx: f64| -> Option<((f64, f64), (f64, f64))> {
+        if h_y < t_top {
+            Some(((tx, h_y), (tx, t_top)))
+        } else if h_y > t_bottom {
+            Some(((tx, t_bottom), (tx, h_y)))
+        } else {
+            None
+        }
+    };
+    let h_disjoint = if s_right < t_left - 0.5 {
+        lines.push(Redline {
+            from: (s_right, h_y),
+            to: (t_left, h_y),
+            distance: t_left - s_right,
+            horizontal: true,
+            guide: h_guide(t_left),
+        });
+        true
+    } else if t_right < s_left - 0.5 {
+        lines.push(Redline {
+            from: (t_right, h_y),
+            to: (s_left, h_y),
+            distance: s_left - t_right,
+            horizontal: true,
+            guide: h_guide(t_right),
+        });
+        true
+    } else {
+        false
+    };
+
+    let x_lo = s_left.max(t_left);
+    let x_hi = s_right.min(t_right);
+    let v_x = if x_hi > x_lo { (x_lo + x_hi) / 2. } else { s_cx };
+    let v_guide = |ty: f64| -> Option<((f64, f64), (f64, f64))> {
+        if v_x < t_left {
+            Some(((v_x, ty), (t_left, ty)))
+        } else if v_x > t_right {
+            Some(((t_right, ty), (v_x, ty)))
+        } else {
+            None
+        }
+    };
+    let v_disjoint = if s_bottom < t_top - 0.5 {
+        lines.push(Redline {
+            from: (v_x, s_bottom),
+            to: (v_x, t_top),
+            distance: t_top - s_bottom,
+            horizontal: false,
+            guide: v_guide(t_top),
+        });
+        true
+    } else if t_bottom < s_top - 0.5 {
+        lines.push(Redline {
+            from: (v_x, t_bottom),
+            to: (v_x, s_top),
+            distance: s_top - t_bottom,
+            horizontal: false,
+            guide: v_guide(t_bottom),
+        });
+        true
+    } else {
+        false
+    };
+
+    if !h_disjoint && !v_disjoint {
+        let left_delta = (s_left - t_left).abs();
+        if left_delta > 0.5 {
+            lines.push(Redline {
+                from: (s_left.min(t_left), s_cy),
+                to: (s_left.max(t_left), s_cy),
+                distance: left_delta,
+                horizontal: true,
+                guide: None,
+            });
+        }
+        let top_delta = (s_top - t_top).abs();
+        if top_delta > 0.5 {
+            lines.push(Redline {
+                from: (s_cx, s_top.min(t_top)),
+                to: (s_cx, s_top.max(t_top)),
+                distance: top_delta,
+                horizontal: false,
+                guide: None,
+            });
+        }
+    }
+    lines
+}
+
+pub(super) fn pointer_angle_degrees(pivot: (f64, f64), point: (f64, f64)) -> f64 {
+    (point.1 - pivot.1).atan2(point.0 - pivot.0).to_degrees()
+}
+
+pub(super) fn snapped_rotation_degrees(base: f64, delta: f64, snap: bool) -> f64 {
+    let raw = base + delta;
+    let angle = if snap {
+        (raw / 15.).round() * 15.
+    } else {
+        (raw * 10.).round() / 10.
+    };
+    let mut wrapped = ((angle % 360.) + 360.) % 360.;
+    if wrapped > 180. {
+        wrapped -= 360.;
+    }
+    let rounded = (wrapped * 100.).round() / 100.;
+    if rounded == 0. { 0. } else { rounded }
+}
+
+pub(super) fn matched_size_rects(
+    rects: &[Rect],
+    reference_index: usize,
+    match_width: bool,
+) -> Vec<(usize, Rect)> {
+    if rects.len() < 2 || reference_index >= rects.len() {
+        return vec![];
+    }
+    let target = if match_width {
+        rects[reference_index].width
+    } else {
+        rects[reference_index].height
+    }
+    .max(1.);
+    rects
+        .iter()
+        .copied()
+        .enumerate()
+        .filter_map(|(index, rect)| {
+            let next = if match_width {
+                Rect { width: target, ..rect }
+            } else {
+                Rect { height: target, ..rect }
+            };
+            ((next.width - rect.width).abs() > 1e-6 || (next.height - rect.height).abs() > 1e-6)
+                .then_some((index, next))
+        })
+        .collect()
+}
+
 pub(super) fn bounds(hits: &[Hit]) -> Option<Rect> {
     bounds_rects(hits.iter().map(|hit| hit.rect))
 }
@@ -240,6 +468,22 @@ pub(super) fn bounds_rects(rects: impl IntoIterator<Item = Rect>) -> Option<Rect
     }
     Some(rect)
 }
+pub(super) fn resize_keeps_ratio(
+    (hx, hy): (i8, i8),
+    locked: bool,
+    shift: bool,
+    multiple: bool,
+    picture: bool,
+) -> bool {
+    locked || if multiple {
+        // Corners still scale the selection uniformly by default, but an
+        // unlocked side is deliberately a one-axis resize.
+        shift || (hx != 0 && hy != 0)
+    } else {
+        shift ^ picture
+    }
+}
+
 pub(super) fn resized(
     before: Rect,
     corner: (i8, i8),
@@ -249,15 +493,16 @@ pub(super) fn resized(
 ) -> Rect {
     let (hx, hy) = corner;
     let (dx, dy) = delta;
+    let scale = if center { 2. } else { 1. };
     let mut width = if hx == 0 {
         before.width
     } else {
-        (before.width + if hx < 0 { -dx } else { dx }).max(1.)
+        (before.width + scale * if hx < 0 { -dx } else { dx }).max(1.)
     };
     let mut height = if hy == 0 {
         before.height
     } else {
-        (before.height + if hy < 0 { -dy } else { dy }).max(1.)
+        (before.height + scale * if hy < 0 { -dy } else { dy }).max(1.)
     };
     if ratio && before.width > 0. && before.height > 0. {
         let aspect = before.width / before.height;
@@ -296,22 +541,32 @@ pub(super) fn resized(
     }
 }
 pub(super) fn resized_layer(hit: &Hit, rect: Rect) -> ElementPatch {
-    let width = &hit.element.style.sizing.width;
-    let height = &hit.element.style.sizing.height;
-    let takes_width = hit.element.kind == ElementKind::Text
-        && *width != desegnos_core::SizingMode::Fill
-        && *width != desegnos_core::SizingMode::Fixed
-        && rect.width != hit.element.rect.width;
-    let takes_height = hit.element.kind == ElementKind::Text
-        && *height != desegnos_core::SizingMode::Fill
-        && *height != desegnos_core::SizingMode::Fixed
-        && rect.height != hit.element.rect.height;
-    let style = if takes_width || takes_height {
+    let sizing = &hit.element.style.sizing;
+    let width_changed = rect.width != hit.element.rect.width;
+    let height_changed = rect.height != hit.element.rect.height;
+    let takes_text_width = hit.element.kind == ElementKind::Text
+        && sizing.width != desegnos_core::SizingMode::Fill
+        && (sizing.width != desegnos_core::SizingMode::Fixed || !sizing.fixed_text_width)
+        && width_changed;
+    let takes_text_height = hit.element.kind == ElementKind::Text
+        && sizing.height != desegnos_core::SizingMode::Fill
+        && (sizing.height != desegnos_core::SizingMode::Fixed || !sizing.fixed_text_height)
+        && height_changed;
+    let fixes_fit_width = hit.element.kind != ElementKind::Text
+        && sizing.width == desegnos_core::SizingMode::Fit
+        && width_changed;
+    let fixes_fit_height = hit.element.kind != ElementKind::Text
+        && sizing.height == desegnos_core::SizingMode::Fit
+        && height_changed;
+    let style = if takes_text_width || takes_text_height || fixes_fit_width || fixes_fit_height {
         let mut style = hit.element.style.clone();
-        if takes_width {
+        if takes_text_width || takes_text_height {
+            style.sizing.fix_text_dimensions(takes_text_width, takes_text_height);
+        }
+        if fixes_fit_width {
             style.sizing.width = desegnos_core::SizingMode::Fixed;
         }
-        if takes_height {
+        if fixes_fit_height {
             style.sizing.height = desegnos_core::SizingMode::Fixed;
         }
         Some(style)
@@ -327,6 +582,14 @@ pub(super) fn resized_layer(hit: &Hit, rect: Rect) -> ElementPatch {
     }
 }
 
+pub(super) fn parametric_draw_intent(kind:desegnos_core::ParametricKind,rect:Rect,drag:&Drag,click:bool)->desegnos_core::ParametricShape{
+    let mut intent=desegnos_core::ParametricShape::new(kind,rect.width,rect.height);
+    if drag.modifiers.shift&&!click{
+        intent.rotation=((drag.dy.atan2(drag.dx).to_degrees()-45.)/15.).round()*15.;
+    }
+    intent
+}
+
 impl AppView {
     fn draw_points(&self, drag: &Drag) -> ((f64, f64), (f64, f64)) {
         let [x, y, z] = drag.camera;
@@ -339,7 +602,8 @@ impl AppView {
             && matches!(
                 drag.item,
                 Some(DragItem::Draw("rectangle" | "text" | "ellipse" | "line"))
-            )
+            ) || (drag.modifiers.alt && matches!(drag.item,Some(DragItem::Draw("insert")))
+                && self.cache.get("insert-kind").and_then(Value::as_str).is_some_and(|kind|matches!(kind,"polygon"|"star")))
         {
             return (start, end);
         }
@@ -387,6 +651,14 @@ impl AppView {
         } else {
             super::boundary_layout::boundary_rects(self.session.project())
         };
+        let (x_guides, y_guides) = if drag.modifiers.control
+            || drag.modifiers.platform
+            || !self.session.project().grid_settings.snap
+        {
+            (vec![], vec![])
+        } else {
+            self.ruler_guide_targets()
+        };
         super::boundary_layout::snap_boundary_rect(
             rect,
             &boundaries,
@@ -396,6 +668,8 @@ impl AppView {
                 fallback: rect,
                 corner: Some((end.0 >= start.0, end.1 >= start.1)),
                 from_centre: drag.modifiers.alt,
+                x_guides: &x_guides,
+                y_guides: &y_guides,
             },
         )
     }
@@ -422,8 +696,140 @@ impl AppView {
     }
 }
 
+pub(super) const CORNER_RADIUS_MIN_SCREEN_SIZE: f64 = 48.0;
+pub(super) const CORNER_RADIUS_DOT_INSET: f64 = 14.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CornerRadiusHandle {
+    TopLeft,
+    TopRight,
+    BottomRight,
+    BottomLeft,
+}
+
+impl CornerRadiusHandle {
+    pub(super) const ALL: [Self; 4] = [
+        Self::TopLeft,
+        Self::TopRight,
+        Self::BottomRight,
+        Self::BottomLeft,
+    ];
+
+    pub(super) const fn as_str(self) -> &'static str {
+        match self {
+            Self::TopLeft => "tl",
+            Self::TopRight => "tr",
+            Self::BottomRight => "br",
+            Self::BottomLeft => "bl",
+        }
+    }
+
+    pub(super) fn from_str(value: &str) -> Option<Self> {
+        match value {
+            "tl" => Some(Self::TopLeft),
+            "tr" => Some(Self::TopRight),
+            "br" => Some(Self::BottomRight),
+            "bl" => Some(Self::BottomLeft),
+            _ => None,
+        }
+    }
+
+    pub(super) const fn inward_sign(self) -> (f64, f64) {
+        match self {
+            Self::TopLeft => (1.0, 1.0),
+            Self::TopRight => (-1.0, 1.0),
+            Self::BottomRight => (-1.0, -1.0),
+            Self::BottomLeft => (1.0, -1.0),
+        }
+    }
+
+    pub(super) fn value(self, radii: desegnos_core::CornerRadii) -> f64 {
+        match self {
+            Self::TopLeft => radii.top_left,
+            Self::TopRight => radii.top_right,
+            Self::BottomRight => radii.bottom_right,
+            Self::BottomLeft => radii.bottom_left,
+        }
+    }
+}
+
+pub(super) fn supports_corner_radius_handles(kind: &ElementKind) -> bool {
+    matches!(kind, ElementKind::Box | ElementKind::Image | ElementKind::Button)
+}
+
+pub(super) fn corner_radius_dot_screen_pos(
+    screen_rect: Rect,
+    corner: CornerRadiusHandle,
+    radius_px: f64,
+) -> (f64, f64) {
+    let max_inset = (screen_rect.width.min(screen_rect.height) / 2.0 - 4.0).max(0.0);
+    let inset = (CORNER_RADIUS_DOT_INSET + radius_px.max(0.0) * 0.25).min(max_inset);
+    let (sx, sy) = corner.inward_sign();
+    let cx = if sx > 0.0 {
+        screen_rect.x + inset
+    } else {
+        screen_rect.x + screen_rect.width - inset
+    };
+    let cy = if sy > 0.0 {
+        screen_rect.y + inset
+    } else {
+        screen_rect.y + screen_rect.height - inset
+    };
+    (cx, cy)
+}
+
+pub(super) fn apply_corner_radius_drag(
+    initial: desegnos_core::CornerRadii,
+    rect: Rect,
+    corner: CornerRadiusHandle,
+    delta_world: (f64, f64),
+    uniform: bool,
+) -> desegnos_core::CornerRadii {
+    let max_r = (rect.width.min(rect.height) / 2.0).clamp(0.0, 4096.0);
+    let (sx, sy) = corner.inward_sign();
+    let delta = (delta_world.0 * sx + delta_world.1 * sy) * 0.5;
+    let next_r = (corner.value(initial) + delta).round().clamp(0.0, max_r);
+    if uniform {
+        desegnos_core::CornerRadii::uniform(next_r)
+    } else {
+        let mut next = initial;
+        match corner {
+            CornerRadiusHandle::TopLeft => next.top_left = next_r,
+            CornerRadiusHandle::TopRight => next.top_right = next_r,
+            CornerRadiusHandle::BottomRight => next.bottom_right = next_r,
+            CornerRadiusHandle::BottomLeft => next.bottom_left = next_r,
+        }
+        next
+    }
+}
+
+pub(super) fn apply_radii_to_style(
+    style: &mut desegnos_core::ElementStyle,
+    radii: desegnos_core::CornerRadii,
+) {
+    if let Some(u) = radii.is_uniform() {
+        style.radius = u;
+        style.corner_radii = None;
+    } else {
+        style.radius = radii.top_left;
+        style.corner_radii = Some(radii);
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn unlocked_selection_side_does_not_force_the_corner_resize_policy() {
+        use super::resize_keeps_ratio as ratio;
+        assert!(!ratio((1, 0), false, false, true, false));
+        assert!(!ratio((0, -1), false, false, true, false));
+        assert!(ratio((1, -1), false, false, true, false));
+        assert!(ratio((1, 0), true, false, true, false));
+        assert!(ratio((1, 0), false, true, false, false));
+        assert!(ratio((1, 0), false, false, false, true));
+        assert!(!ratio((1, 0), false, true, false, true));
+    }
+
     use super::{
         aligned, aligned_rect, copied_hits, distributed, renew_copy, resized, resized_layer,
         snapped_resize,
@@ -651,6 +1057,20 @@ mod tests {
             (centre.x + centre.width / 2., centre.y + centre.height / 2.),
             (110., 70.)
         );
+        assert_eq!(
+            (centre.x, centre.y, centre.width, centre.height),
+            (-10., 10., 240., 120.)
+        );
+        let right_edge = resized(before, (1, 0), (20., 0.), false, true);
+        assert_eq!(
+            (right_edge.x, right_edge.x + right_edge.width),
+            (before.x - 20., before.x + before.width + 20.)
+        );
+        let left_edge = resized(before, (-1, 0), (-20., 0.), false, true);
+        assert_eq!(
+            (left_edge.x, left_edge.x + left_edge.width),
+            (before.x - 20., before.x + before.width + 20.)
+        );
     }
     #[test]
     fn a_resize_gives_hug_text_an_authored_width_and_leaves_other_layers_alone() {
@@ -688,6 +1108,8 @@ mod tests {
         let patch = resized_layer(&hit(text.clone()), wider);
         let style = patch.style.expect("hug text keeps the width it was given");
         assert_eq!(style.sizing.width, SizingMode::Fixed);
+        assert!(style.sizing.fixed_text_width);
+        assert!(!style.sizing.fixed_text_height);
         assert_eq!(
             style.sizing.height,
             SizingMode::Fit,
@@ -709,8 +1131,14 @@ mod tests {
             SizingMode::Fixed
         );
         assert_eq!(patch.rect, Some(narrower));
-        let mut authored = text.clone();
-        authored.style.sizing.width = SizingMode::Fixed;
+        let mut legacy = text.clone();
+        legacy.style.sizing.width = SizingMode::Fixed;
+        let patch = resized_layer(&hit(legacy.clone()), narrower);
+        assert!(patch.style.unwrap().sizing.fixed_text_width,
+            "an explicit drag fixes a legacy text width that appeared as Fixed but still hugged");
+        assert_eq!(patch.rect, Some(narrower));
+        let mut authored = legacy;
+        authored.style.sizing.fixed_text_width = true;
         let patch = resized_layer(&hit(authored.clone()), narrower);
         assert!(
             patch.style.is_none(),
@@ -728,10 +1156,188 @@ mod tests {
         );
         let mut box_element = empty_element(ElementKind::Box, text.rect);
         box_element.style.sizing.width = SizingMode::Fit;
-        assert!(
-            resized_layer(&hit(box_element), wider)
-                .style
-                .is_none()
+        box_element.style.sizing.height = SizingMode::Fit;
+        let box_patch = resized_layer(&hit(box_element), wider);
+        let box_style = box_patch
+            .style
+            .expect("resizing a Fit box switches the dragged axis to Fixed");
+        assert_eq!(box_style.sizing.width, SizingMode::Fixed);
+        assert_eq!(box_style.sizing.height, SizingMode::Fit);
+        assert!(!box_style.sizing.fixed_text_width);
+    }
+
+    #[test]
+    fn redlines_measure_parent_insets_and_sibling_gaps_with_extension_guides() {
+        use super::redlines_between;
+
+        let parent = Rect {
+            x: 0.,
+            y: 0.,
+            width: 200.,
+            height: 160.,
+        };
+        let child = Rect {
+            x: 20.,
+            y: 30.,
+            width: 80.,
+            height: 50.,
+        };
+        let nested = redlines_between(child, parent);
+        assert_eq!(nested.len(), 4);
+        assert_eq!(nested[0].distance, 20.);
+        assert_eq!(nested[1].distance, 100.);
+        assert_eq!(nested[2].distance, 30.);
+        assert_eq!(nested[3].distance, 80.);
+        assert!(nested.iter().all(|line| line.guide.is_none()));
+
+        let right_sibling = Rect {
+            x: 140.,
+            y: 40.,
+            width: 50.,
+            height: 60.,
+        };
+        let h_gap = redlines_between(child, right_sibling);
+        assert_eq!(h_gap.len(), 1);
+        assert!(h_gap[0].horizontal);
+        assert_eq!(h_gap[0].distance, 40.);
+        assert!(h_gap[0].guide.is_none());
+
+        let diagonal = Rect {
+            x: 130.,
+            y: 120.,
+            width: 40.,
+            height: 40.,
+        };
+        let diag_lines = redlines_between(child, diagonal);
+        assert_eq!(diag_lines.len(), 2);
+        assert_eq!(diag_lines[0].distance, 30.);
+        assert!(diag_lines[0].guide.is_some());
+        assert_eq!(diag_lines[1].distance, 40.);
+        assert!(diag_lines[1].guide.is_some());
+
+        assert!(redlines_between(child, child).is_empty());
+    }
+
+    #[test]
+    fn rotation_snapping_uses_15_degree_increments_and_wraps_to_signed_range() {
+        use super::snapped_rotation_degrees;
+
+        assert_eq!(snapped_rotation_degrees(0., 8., true), 15.);
+        assert_eq!(snapped_rotation_degrees(0., 7., true), 0.);
+        assert_eq!(snapped_rotation_degrees(7., 10., true), 15.);
+        assert_eq!(snapped_rotation_degrees(175., 15., true), -165.);
+        assert_eq!(snapped_rotation_degrees(0., -180., true), 180.);
+        assert_eq!(snapped_rotation_degrees(12., 3.24, false), 15.2);
+        assert_eq!(snapped_rotation_degrees(0., -0.01, false), 0.);
+    }
+
+    #[test]
+    fn match_size_computes_uniform_multi_selection_geometry() {
+        use super::matched_size_rects;
+
+        let rects = [
+            Rect {
+                x: 10.,
+                y: 20.,
+                width: 100.,
+                height: 40.,
+            },
+            Rect {
+                x: 130.,
+                y: 20.,
+                width: 60.,
+                height: 80.,
+            },
+            Rect {
+                x: 240.,
+                y: 20.,
+                width: 100.,
+                height: 50.,
+            },
+        ];
+        assert_eq!(
+            matched_size_rects(&rects, 0, true),
+            vec![(1, Rect { width: 100., ..rects[1] })]
         );
+        assert_eq!(
+            matched_size_rects(&rects, 1, false),
+            vec![
+                (0, Rect { height: 80., ..rects[0] }),
+                (2, Rect { height: 80., ..rects[2] }),
+            ]
+        );
+    }
+
+    #[test]
+    fn corner_radius_drag_edits_single_corner_and_shift_edits_uniformly() {
+        use super::{
+            CornerRadiusHandle, apply_corner_radius_drag, apply_radii_to_style,
+            supports_corner_radius_handles,
+        };
+        use desegnos_core::{CornerRadii, ElementKind, empty_element};
+
+        assert!(supports_corner_radius_handles(&ElementKind::Box));
+        assert!(supports_corner_radius_handles(&ElementKind::Image));
+        assert!(supports_corner_radius_handles(&ElementKind::Button));
+        assert!(!supports_corner_radius_handles(&ElementKind::Text));
+        assert!(!supports_corner_radius_handles(&ElementKind::Line));
+
+        let rect = Rect {
+            x: 0.,
+            y: 0.,
+            width: 120.,
+            height: 80.,
+        };
+        let initial = CornerRadii {
+            top_left: 4.,
+            top_right: 8.,
+            bottom_right: 12.,
+            bottom_left: 16.,
+        };
+
+        // Dragging top-left inward by (10, 10) increases ONLY top_left by 10.
+        let tl = apply_corner_radius_drag(
+            initial,
+            rect,
+            CornerRadiusHandle::TopLeft,
+            (10., 10.),
+            false,
+        );
+        assert_eq!(tl.top_left, 14.);
+        assert_eq!(tl.top_right, 8.);
+        assert_eq!(tl.bottom_right, 12.);
+        assert_eq!(tl.bottom_left, 16.);
+
+        // Dragging bottom-right inward past half the short side clamps to 40 (min(120,80)/2).
+        let br = apply_corner_radius_drag(
+            initial,
+            rect,
+            CornerRadiusHandle::BottomRight,
+            (-100., -100.),
+            false,
+        );
+        assert_eq!(br.top_left, 4.);
+        assert_eq!(br.top_right, 8.);
+        assert_eq!(br.bottom_right, 40.);
+        assert_eq!(br.bottom_left, 16.);
+
+        // Shift (uniform) updates all 4 corners to the same value.
+        let uniform = apply_corner_radius_drag(
+            initial,
+            rect,
+            CornerRadiusHandle::TopRight,
+            (-12., 12.),
+            true,
+        );
+        assert_eq!(uniform, CornerRadii::uniform(20.));
+
+        let mut style = empty_element(ElementKind::Box, rect).style;
+        apply_radii_to_style(&mut style, tl);
+        assert_eq!(style.corner_radii, Some(tl));
+        assert_eq!(style.radius, 14.);
+
+        apply_radii_to_style(&mut style, uniform);
+        assert_eq!(style.corner_radii, None);
+        assert_eq!(style.radius, 20.);
     }
 }

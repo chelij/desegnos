@@ -1,0 +1,742 @@
+diff --git i/src/color_picker.rs w/src/color_picker.rs
+index d1a8cb4..e4e0aa0 100644
+--- i/src/color_picker.rs
++++ w/src/color_picker.rs
+@@ -20,13 +20,22 @@ use crate::{
+ 
+ const CONTEXT: &'static str = "ColorPicker";
+ pub fn init(cx: &mut App) {
+-    cx.bind_keys([KeyBinding::new("escape", Cancel, Some(CONTEXT))])
++    cx.bind_keys([
++        KeyBinding::new("escape", Cancel, Some(CONTEXT)),
++        KeyBinding::new("enter", Confirm { secondary: false }, Some(CONTEXT)),
++        KeyBinding::new("space", Confirm { secondary: false }, Some(CONTEXT)),
++    ])
+ }
+ 
+ /// Events emitted by the [`ColorPicker`].
+ #[derive(Clone)]
+ pub enum ColorPickerEvent {
+     Change(Option<Hsla>),
++    /// A pinned Project colour swatch was clicked, identified by its index in `pinned_colors`.
++    ChangePinned(usize, Hsla),
++    /// Live hover preview: `Some(Some(color))` previews `color`, `Some(None)` previews clearing
++    /// the colour, and `None` ends preview (pointer left picker or picker closed).
++    Hover(Option<Option<Hsla>>),
+ }
+ 
+ fn color_palettes() -> Vec<Vec<Hsla>> {
+@@ -62,16 +71,30 @@ pub struct ColorPickerState {
+     focus_handle: FocusHandle,
+     value: Option<Hsla>,
+     hovered_color: Option<Hsla>,
++    preview_active: bool,
+     state: Entity<InputState>,
+     open: bool,
+     bounds: Bounds<Pixels>,
+     _subscriptions: Vec<Subscription>,
+ }
+ 
++fn parse_picker_hex(value: &str) -> Option<Hsla> {
++    let digits = value.trim().trim_start_matches('#');
++    if !digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
++        return None;
++    }
++    if matches!(digits.len(), 3 | 4) {
++        let expanded: String = digits.chars().flat_map(|c| [c, c]).collect();
++        Hsla::parse_hex(&expanded).ok()
++    } else {
++        Hsla::parse_hex(digits).ok()
++    }
++}
++
+ impl ColorPickerState {
+     /// Create a new [`ColorPickerState`].
+     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+-        let state = cx.new(|cx| InputState::new(window, cx));
++        let state = cx.new(|cx| InputState::new(window, cx).placeholder("#000000"));
+ 
+         let _subscriptions = vec![cx.subscribe_in(
+             &state,
+@@ -79,14 +102,19 @@ impl ColorPickerState {
+             |this, state, ev: &InputEvent, window, cx| match ev {
+                 InputEvent::Change => {
+                     let value = state.read(cx).value();
+-                    if let Ok(color) = Hsla::parse_hex(value.as_str()) {
++                    if let Some(color) = parse_picker_hex(value.as_str()) {
+                         this.hovered_color = Some(color);
++                        if this.open {
++                            this.emit_hover(Some(Some(color)), cx);
++                        }
+                     }
+                 }
+                 InputEvent::PressEnter { .. } => {
+                     let val = this.state.read(cx).value();
+-                    if let Ok(color) = Hsla::parse_hex(&val) {
++                    if let Some(color) = parse_picker_hex(&val) {
+                         this.open = false;
++                        // The hex editor lives inside the disappearing popover.
++                        this.focus_handle.focus(window);
+                         this.update_value(Some(color), true, window, cx);
+                     }
+                 }
+@@ -98,6 +126,7 @@ impl ColorPickerState {
+             focus_handle: cx.focus_handle(),
+             value: None,
+             hovered_color: None,
++            preview_active: false,
+             state,
+             open: false,
+             bounds: Bounds::default(),
+@@ -122,35 +151,87 @@ impl ColorPickerState {
+     }
+ 
+     /// Get current color value.
++    pub fn set_optional_value(
++        &mut self,
++        value: Option<Hsla>,
++        window: &mut Window,
++        cx: &mut Context<Self>,
++    ) {
++        self.update_value(value, false, window, cx);
++    }
++
+     pub fn value(&self) -> Option<Hsla> {
+         self.value
+     }
+ 
++    pub fn is_open(&self) -> bool {
++        self.open
++    }
++
++    fn emit_hover(&mut self, next: Option<Option<Hsla>>, cx: &mut Context<Self>) {
++        if next.is_some() {
++            self.preview_active = true;
++            cx.emit(ColorPickerEvent::Hover(next));
++        } else if self.preview_active {
++            self.preview_active = false;
++            cx.emit(ColorPickerEvent::Hover(None));
++        }
++    }
++
+     fn on_escape(&mut self, _: &Cancel, window: &mut Window, cx: &mut Context<Self>) {
+         if !self.open {
+             cx.propagate();
+         }
+ 
+         self.open = false;
++        // On an outside click do not steal focus from its new target. On
++        // Escape from the popover input, restore the retained trigger.
++        if self.state.focus_handle(cx).is_focused(window) {
++            self.focus_handle.focus(window);
++        }
++        self.emit_hover(None, cx);
+         if self.hovered_color != self.value {
+-            let color = self.value;
+-            self.hovered_color = color;
+-            if let Some(color) = color {
+-                self.state.update(cx, |input, cx| {
+-                    input.set_value(color.to_hex(), window, cx);
+-                });
+-            }
++            self.update_value(self.value, false, window, cx);
+         }
+         cx.notify();
+     }
+ 
+-    fn on_confirm(&mut self, _: &Confirm, _: &mut Window, cx: &mut Context<Self>) {
++    fn on_confirm(&mut self, _: &Confirm, window: &mut Window, cx: &mut Context<Self>) {
++        // Only the retained swatch trigger toggles the popup. Its text
++        // editor owns Enter/Space (including the hex commit) while open.
++        if !self.focus_handle.is_focused(window) {
++            cx.propagate();
++            return;
++        }
+         self.open = !self.open;
++        if self.open {
++            self.state.focus_handle(cx).focus(window);
++        } else {
++            self.emit_hover(None, cx);
++        }
+         cx.notify();
+     }
+ 
+-    fn toggle_picker(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
++    fn toggle_picker(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+         self.open = !self.open;
++        if self.open {
++            self.state.focus_handle(cx).focus(window);
++        } else {
++            self.emit_hover(None, cx);
++        }
++        cx.notify();
++    }
++
++    fn select_pinned(
++        &mut self,
++        index: usize,
++        color: Hsla,
++        window: &mut Window,
++        cx: &mut Context<Self>,
++    ) {
++        self.update_value(Some(color), false, window, cx);
++        self.preview_active = false;
++        cx.emit(ColorPickerEvent::ChangePinned(index, color));
+         cx.notify();
+     }
+ 
+@@ -171,6 +252,7 @@ impl ColorPickerState {
+             }
+         });
+         if emit {
++            self.preview_active = false;
+             cx.emit(ColorPickerEvent::Change(value));
+         }
+         cx.notify();
+@@ -197,7 +279,9 @@ pub struct ColorPicker {
+     id: ElementId,
+     style: StyleRefinement,
+     state: Entity<ColorPickerState>,
++    pinned_colors: Vec<(SharedString, Hsla)>,
+     featured_colors: Option<Vec<Hsla>>,
++    none_hint: Option<SharedString>,
+     label: Option<SharedString>,
+     icon: Option<Icon>,
+     size: Size,
+@@ -211,7 +295,9 @@ impl ColorPicker {
+             id: ("color-picker", state.entity_id()).into(),
+             style: StyleRefinement::default(),
+             state: state.clone(),
++            pinned_colors: Vec::new(),
+             featured_colors: None,
++            none_hint: None,
+             size: Size::Medium,
+             label: None,
+             icon: None,
+@@ -223,6 +309,12 @@ impl ColorPicker {
+     ///
+     /// This is used to display a set of colors that the user can quickly select from,
+     /// for example provided user's last used colors.
++    /// Pin project/named colours at the top of the colour picker.
++    pub fn pinned_colors(mut self, colors: Vec<(SharedString, Hsla)>) -> Self {
++        self.pinned_colors = colors;
++        self
++    }
++
+     pub fn featured_colors(mut self, colors: Vec<Hsla>) -> Self {
+         self.featured_colors = Some(colors);
+         self
+@@ -253,21 +345,32 @@ impl ColorPicker {
+         self
+     }
+ 
++    pub fn allow_none(mut self, tooltip: impl Into<SharedString>) -> Self {
++        self.none_hint = Some(tooltip.into());
++        self
++    }
++
+     fn render_item(
+         &self,
+         color: Hsla,
+         clickable: bool,
++        id_prefix: &str,
++        tooltip: Option<SharedString>,
++        pinned_index: Option<usize>,
+         window: &mut Window,
+         _: &mut App,
+     ) -> Stateful<Div> {
+         let state = self.state.clone();
+         div()
+-            .id(SharedString::from(format!("color-{}", color.to_hex())))
++            .id(SharedString::from(format!("{id_prefix}-{}", color.to_hex())))
+             .h_5()
+             .w_5()
+             .bg(color)
+             .border_1()
+             .border_color(color.darken(0.1))
++            .when_some(tooltip, |this, tip| {
++                this.tooltip(move |_, cx| cx.new(|_| Tooltip::new(tip.clone())).into())
++            })
+             .when(clickable, |this| {
+                 this.hover(|this| {
+                     this.border_color(color.darken(0.3))
+@@ -276,17 +379,27 @@ impl ColorPicker {
+                 })
+                 .active(|this| this.border_color(color.darken(0.5)).bg(color.darken(0.2)))
+                 .on_mouse_move(window.listener_for(&state, move |state, _, window, cx| {
+-                    state.hovered_color = Some(color);
+-                    state.state.update(cx, |input, cx| {
+-                        input.set_value(color.to_hex(), window, cx);
+-                    });
+-                    cx.notify();
++                    if state.hovered_color != Some(color) || !state.preview_active {
++                        state.hovered_color = Some(color);
++                        state.state.update(cx, |input, cx| {
++                            input.set_value(color.to_hex(), window, cx);
++                        });
++                        state.emit_hover(Some(Some(color)), cx);
++                        cx.notify();
++                    }
+                 }))
+                 .on_click(window.listener_for(
+                     &state,
+                     move |state, _, window, cx| {
+-                        state.update_value(Some(color), true, window, cx);
++                        // Close before emitting the change, and transfer focus
++                        // from the removed hex input to the persistent trigger.
+                         state.open = false;
++                        state.focus_handle.focus(window);
++                        if let Some(index) = pinned_index {
++                            state.select_pinned(index, color, window, cx);
++                        } else {
++                            state.update_value(Some(color), true, window, cx);
++                        }
+                         cx.notify();
+                     },
+                 ))
+@@ -324,11 +437,92 @@ impl ColorPicker {
+ 
+         v_flex()
+             .gap_3()
++            .when_some(self.none_hint.clone(), |this, hint| {
++                let label = if hint.as_ref().starts_with("Delete") || hint.as_ref().starts_with("Remove") {
++                    hint.clone()
++                } else {
++                    SharedString::from("None")
++                };
++                this.child(Button::new("color-picker-none")
++                    .small()
++                    .label(label)
++                    .tooltip(hint)
++                    .on_hover(window.listener_for(&state, |state, hovered: &bool, _, cx| {
++                        if *hovered {
++                            state.emit_hover(Some(None), cx);
++                        }
++                    }))
++                    .on_click(window.listener_for(&state, |state, _, window, cx| {
++                        state.open = false;
++                        state.focus_handle.focus(window);
++                        state.update_value(None, true, window, cx);
++                    })))
++            })
++            .child({
++                let hovered = state.read(cx).hovered_color;
++                let swatch_bg = hovered.unwrap_or_else(gpui::transparent_black);
++                let swatch_border = hovered
++                    .map(|color| color.darken(0.2))
++                    .unwrap_or(cx.theme().border);
++                h_flex()
++                    .gap_2()
++                    .items_center()
++                    .child(
++                        div()
++                            .bg(swatch_bg)
++                            .flex_shrink_0()
++                            .border_1()
++                            .border_color(swatch_border)
++                            .size_5()
++                            .rounded(cx.theme().radius),
++                    )
++                    .child(Input::new(&state.read(cx).state).small())
++            })
++            .child(Divider::horizontal())
++            .when(!self.pinned_colors.is_empty(), |this| {
++                this.child(
++                    v_flex()
++                        .gap_1()
++                        .child(
++                            div()
++                                .text_xs()
++                                .text_color(cx.theme().muted_foreground)
++                                .child("Project colours"),
++                        )
++                        .child(
++                            h_flex().flex_wrap().gap_1().children(
++                                self.pinned_colors.iter().enumerate().map(|(index, (tip, color))| {
++                                    self.render_item(
++                                        *color,
++                                        true,
++                                        &format!("pinned-{index}"),
++                                        Some(tip.clone()),
++                                        Some(index),
++                                        window,
++                                        cx,
++                                    )
++                                }),
++                            ),
++                        ),
++                )
++                .child(Divider::horizontal())
++            })
+             .child(
+                 h_flex().gap_1().children(
+                     featured_colors
+                         .iter()
+-                        .map(|color| self.render_item(*color, true, window, cx)),
++                        .enumerate()
++                        .map(|(index, color)| {
++                            self.render_item(
++                                *color,
++                                true,
++                                &format!("featured-{index}"),
++                                None,
++                                None,
++                                window,
++                                cx,
++                            )
++                        }),
+                 ),
+             )
+             .child(Divider::horizontal())
+@@ -340,7 +534,9 @@ impl ColorPicker {
+                             sub_colors
+                                 .iter()
+                                 .rev()
+-                                .map(|color| self.render_item(*color, true, window, cx)),
++                                .map(|color| {
++                                    self.render_item(*color, true, "color", None, None, window, cx)
++                                }),
+                         )
+                     })),
+             )
+@@ -443,6 +639,11 @@ impl RenderOnce for ColorPicker {
+                                 .rounded(cx.theme().radius)
+                                 .overflow_hidden()
+                                 .size_with(self.size)
++                                .when(self.none_hint.is_some() && state.value.is_none(), |this| {
++                                    this.bg(gpui::transparent_black())
++                                        .border_color(gpui::transparent_black())
++                                        .shadow_none()
++                                })
+                                 .when_some(state.value, |this, value| {
+                                     this.bg(value)
+                                         .border_color(value.darken(0.3))
+@@ -479,6 +680,7 @@ impl RenderOnce for ColorPicker {
+                             .position(self.resolved_corner(bounds))
+                             .child(
+                                 div()
++                                    .id("color-picker-popover")
+                                     .occlude()
+                                     .map(|this| match self.anchor {
+                                         Corner::TopLeft | Corner::TopRight => this.mt_1p5(),
+@@ -493,6 +695,11 @@ impl RenderOnce for ColorPicker {
+                                     .shadow_lg()
+                                     .bg(cx.theme().popover)
+                                     .text_color(cx.theme().popover_foreground)
++                                    .on_hover(window.listener_for(&self.state, |state, hovered: &bool, _, cx| {
++                                        if !*hovered {
++                                            state.emit_hover(None, cx);
++                                        }
++                                    }))
+                                     .child(self.render_colors(window, cx))
+                                     .on_mouse_up_out(
+                                         MouseButton::Left,
+diff --git i/src/history.rs w/src/history.rs
+index a38b5a2..a0c4300 100644
+--- i/src/history.rs
++++ w/src/history.rs
+@@ -80,6 +80,13 @@ where
+         self.grouping = false;
+     }
+ 
++    /// Separate a deliberate command from adjacent typing/IME history.
++    pub(crate) fn break_group(&mut self) {
++        self.grouping = false;
++        self.version += 1;
++        self.last_changed_at = Instant::now();
++    }
++
+     /// Increment the version number if the last change was made more than `GROUP_INTERVAL` milliseconds ago.
+     fn inc_version(&mut self) -> usize {
+         let t = Instant::now();
+diff --git i/src/input/element.rs w/src/input/element.rs
+index 4e7941c..3009d40 100644
+--- i/src/input/element.rs
++++ w/src/input/element.rs
+@@ -1462,6 +1462,9 @@ impl Element for TextElement {
+             state.scroll_size = prepaint.scroll_size;
+             state.update_scroll_offset(Some(prepaint.cursor_scroll_offset), cx);
+             state.deferred_scroll_offset = None;
++            if let Some(pos) = state.deferred_scroll_to_top.take() {
++                state.scroll_position_to_top(pos, cx);
++            }
+ 
+             cx.notify();
+         });
+diff --git a/src/input/search.rs b/src/input/search.rs
+--- a/src/input/search.rs
++++ b/src/input/search.rs
+@@ -185,8 +185,9 @@
+         };
+ 
+         let text = self.text.clone();
+-        search_panel.update(cx, |this, _| {
++        search_panel.update(cx, |this, cx| {
+             this.matcher.update(&text);
++            cx.notify();
+         });
+     }
+ 
+@@ -260,10 +261,15 @@
+         self.open = true;
+         self.search_input.read(cx).focus_handle.focus(window);
+ 
++        let raw = selected_text.to_string();
++        let seed = first_meaningful_line(&raw).unwrap_or("").to_owned();
++
+         self.search_input.update(cx, |this, cx| {
+-            if selected_text.len() > 0 {
++            if !seed.is_empty() {
+                 // Set value will emit to update_search_query
+-                this.set_value(selected_text.to_string(), window, cx);
++                this.set_value(seed, window, cx);
++            } else if this.value().trim().is_empty() && !this.value().is_empty() {
++                this.set_value("", window, cx);
+             }
+             this.select_all(&super::SelectAll, window, cx);
+         });
+@@ -285,7 +291,7 @@
+             self.matcher
+                 .update_cursor_by_offset(visible_range_offset.start);
+         }
+-        cx.notify();
++        self.reveal(self.matcher.matched_ranges.get(self.matcher.current_match_ix).cloned(), cx);
+     }
+ 
+     pub(super) fn hide(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+@@ -311,19 +317,20 @@
+     }
+ 
+     fn prev(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+-        if let Some(range) = self.matcher.next_back() {
+-            self.editor.update(cx, |state, cx| {
+-                state.scroll_to(range.start, Some(MoveDirection::Up), cx);
+-            });
+-        }
++        let range = self.matcher.next_back();
++        self.reveal(range, cx);
+     }
+ 
+     fn next(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+-        if let Some(range) = self.matcher.next() {
+-            self.editor.update(cx, |state, cx| {
+-                state.scroll_to(range.end, Some(MoveDirection::Down), cx);
+-            });
++        let range = self.matcher.next();
++        self.reveal(range, cx);
++    }
++
++    fn reveal(&mut self, range: Option<Range<usize>>, cx: &mut Context<Self>) {
++        if let Some(range) = range {
++            self.editor.update(cx, |state, cx| state.scroll_to(range.start, None, cx));
+         }
++        cx.notify();
+     }
+ 
+     pub(super) fn matcher(&self) -> Option<&SearchMatcher> {
+@@ -635,3 +642,19 @@
+         assert_eq!(matcher.current_match_ix, 2);
+     }
+ }
++
++
++fn first_meaningful_line(text: &str) -> Option<&str> {
++    text.split(['\r','\n']).find(|line| !line.trim().is_empty())
++}
++
++#[cfg(test)]
++mod selection_seed_tests {
++    use super::*;
++    #[test]
++    fn find_uses_first_meaningful_line_without_trimming_it() {
++        assert_eq!(first_meaningful_line("  \n\t\r\n  café😀  \rLast"), Some("  café😀  "));
++        assert_eq!(first_meaningful_line(" \r\n\t\n"), None);
++        assert_eq!(first_meaningful_line("token"), Some("token"));
++    }
++}
+diff --git a/src/input/state.rs b/src/input/state.rs
+--- a/src/input/state.rs
++++ b/src/input/state.rs
+@@ -12,6 +12,7 @@
+ };
+ use ropey::{Rope, RopeSlice};
+ use serde::Deserialize;
++use std::borrow::Cow;
+ use std::ops::Range;
+ use std::rc::Rc;
+ use sum_tree::Bias;
+@@ -296,6 +297,8 @@
+     pub(crate) scroll_handle: ScrollHandle,
+     /// The deferred scroll offset to apply on next layout.
+     pub(crate) deferred_scroll_offset: Option<Point<Pixels>>,
++    /// Position queued for `scroll_position_to_top` before first layout.
++    pub(crate) deferred_scroll_to_top: Option<Position>,
+     /// The size of the scrollable content.
+     pub(crate) scroll_size: gpui::Size<Pixels>,
+ 
+@@ -395,6 +398,7 @@
+             scroll_handle: ScrollHandle::new(),
+             scroll_size: gpui::size(px(0.), px(0.)),
+             deferred_scroll_offset: None,
++            deferred_scroll_to_top: None,
+             preferred_column: None,
+             placeholder: SharedString::default(),
+             mask_pattern: MaskPattern::default(),
+@@ -774,7 +778,8 @@
+     /// Set the default value of the input field.
+     pub fn default_value(mut self, value: impl Into<SharedString>) -> Self {
+         let text: SharedString = value.into();
+-        self.text = Rope::from(text.as_str());
++        let text = normalize_input_text(text.as_str(), self.mode.is_single_line());
++        self.text = Rope::from(text.as_ref());
+         if let Some(diagnostics) = self.mode.diagnostics_mut() {
+             diagnostics.reset(&self.text)
+         }
+@@ -821,6 +826,49 @@
+         self.focus(window, cx);
+     }
+ 
++    /// Replace an exact UTF-16 range as one standalone local undo step.
++    pub fn replace_text_as_edit(
++        &mut self,
++        range: std::ops::Range<usize>,
++        text: &str,
++        window: &mut Window,
++        cx: &mut Context<Self>,
++    ) {
++        self.history.break_group();
++        self.replace_text_in_range(Some(range), text, window, cx);
++        self.history.break_group();
++    }
++
++    /// Scroll the viewport so the given (0-based) [`Position`] is aligned to the top.
++    pub fn scroll_position_to_top(
++        &mut self,
++        position: impl Into<Position>,
++        cx: &mut Context<Self>,
++    ) {
++        let position: Position = position.into();
++        let Some(last_layout) = self.last_layout.as_ref() else {
++            self.deferred_scroll_to_top = Some(position);
++            cx.notify();
++            return;
++        };
++        self.deferred_scroll_to_top = None;
++        let offset = self.text.position_to_offset(&position);
++        let point = self.text.offset_to_point(offset);
++        let line_height = last_layout.line_height;
++        let mut row_offset_y = px(0.);
++        for (ix, wrap_line) in self.text_wrapper.lines.iter().enumerate() {
++            if ix == point.row {
++                break;
++            }
++            row_offset_y += wrap_line.height(line_height);
++        }
++        let mut scroll_offset = self.scroll_handle.offset();
++        scroll_offset.x = px(0.);
++        scroll_offset.y = (-row_offset_y).min(px(0.));
++        self.deferred_scroll_offset = Some(scroll_offset);
++        cx.notify();
++    }
++
+     /// Focus the input field.
+     pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
+         self.focus_handle.focus(window);
+@@ -1448,10 +1496,7 @@
+ 
+     pub(super) fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
+         if let Some(clipboard) = cx.read_from_clipboard() {
+-            let mut new_text = clipboard.text().unwrap_or_default();
+-            if !self.mode.is_multi_line() {
+-                new_text = new_text.replace('\n', "");
+-            }
++            let new_text = clipboard.text().unwrap_or_default();
+ 
+             self.replace_text_in_range_silent(None, &new_text, window, cx);
+             self.scroll_to(self.cursor(), None, cx);
+@@ -1902,6 +1947,29 @@
+     }
+ }
+ 
++/// Shape-line's single-line contract: one space per newline sequence;
++/// multiline editors keep their text byte-for-byte.
++fn normalize_input_text(text: &str, single_line: bool) -> Cow<'_, str> {
++    if single_line && text.contains(['\r', '\n']) {
++        Cow::Owned(text.replace("\r\n", " ").replace(['\r', '\n'], " "))
++    } else {
++        Cow::Borrowed(text)
++    }
++}
++
++/// IME selection ranges are UTF-16 offsets relative to the inserted text.
++/// Map them through CRLF contraction and convert to UTF-8 boundaries.
++fn normalized_ime_offset(original: &str, utf16: usize, single_line: bool) -> usize {
++    let mut remaining = utf16;
++    let mut bytes = 0;
++    for ch in original.chars() {
++        if remaining < ch.len_utf16() { break; }
++        remaining -= ch.len_utf16();
++        bytes += ch.len_utf8();
++    }
++    normalize_input_text(&original[..bytes], single_line).len()
++}
++
+ impl EntityInputHandler for InputState {
+     fn text_for_range(
+         &mut self,
+@@ -1966,6 +2034,9 @@
+             }))
+             .unwrap_or(self.selected_range.into());
+ 
++        let normalized = normalize_input_text(new_text, self.mode.is_single_line());
++        let new_text = normalized.as_ref();
++
+         let old_text = self.text.clone();
+         self.text.replace(range.clone(), new_text);
+ 
+@@ -2034,6 +2105,11 @@
+             }))
+             .unwrap_or(self.selected_range.into());
+ 
++        let original_text = new_text;
++        let single_line = self.mode.is_single_line();
++        let normalized = normalize_input_text(original_text, single_line);
++        let new_text = normalized.as_ref();
++
+         let old_text = self.text.clone();
+         self.text.replace(range.clone(), new_text);
+ 
+@@ -2061,8 +2137,11 @@
+             self.ime_marked_range = Some((range.start..range.start + new_text.len()).into());
+             self.selected_range = new_selected_range_utf16
+                 .as_ref()
+-                .map(|range_utf16| self.range_from_utf16(range_utf16))
+-                .map(|new_range| new_range.start + range.start..new_range.end + range.end)
++                .map(|selection| {
++                    let start = normalized_ime_offset(original_text, selection.start, single_line);
++                    let end = normalized_ime_offset(original_text, selection.end, single_line);
++                    range.start + start..range.start + end
++                })
+                 .unwrap_or_else(|| range.start + new_text.len()..range.start + new_text.len())
+                 .into();
+         }
+@@ -2176,3 +2255,19 @@
+             .children(self.hover_popover.clone())
+     }
+ }
++
++
++#[cfg(test)]
++mod single_line_newline_tests {
++    use super::*;
++    #[test]
++    fn newline_normalization_preserves_word_boundaries_and_multiline_input() {
++        let raw = "AAA\r\nBBB\rCCC\nDDD café😀";
++        assert_eq!(normalize_input_text(raw,true), "AAA BBB CCC DDD café😀");
++        assert_eq!(normalize_input_text(raw,false), raw);
++        let marked = "a\r\n😀b";
++        assert_eq!(normalized_ime_offset(marked,3,true),2);
++        assert_eq!(normalized_ime_offset(marked,5,true),6);
++        assert_eq!(normalized_ime_offset(marked,5,false),7);
++    }
++}

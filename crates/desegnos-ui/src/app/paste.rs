@@ -164,12 +164,13 @@ pub(super) fn canvas_data(mut value: Value) -> Option<Value> {
         "origins": origins,
         "sources": sources,
     });
-    for key in ["reference", "requests", "pictures", "projectId"] {
+    for key in ["marker", "reference", "requests", "pictures", "projectId", "authoredCopy"] {
         data[key] = value.get_mut(key).map(Value::take).unwrap_or_default();
     }
     Some(data)
 }
 
+#[derive(Clone, Copy, Debug)]
 pub(super) struct PasteChoice {
     pub(super) at: Point<Pixels>,
     pub(super) linked: bool,
@@ -182,6 +183,7 @@ pub(super) struct PasteTarget {
     pub(super) size: Uuid,
     pub(super) parent: Option<Uuid>,
     pub(super) origin: (f64, f64),
+    pub(super) cursor_world: Option<(f64, f64)>,
 }
 
 impl AppView {
@@ -202,7 +204,9 @@ impl AppView {
 
     pub(super) fn clipboard_can_link(&self, data: &Value, target: PasteTarget) -> bool {
         let project = self.session.project();
-        data["projectId"] == json!(project.id)
+        !self.pending_cut_matches(data)
+            && data["authoredCopy"].is_null()
+            && data["projectId"] == json!(project.id)
             && data["sources"].as_array().is_some_and(|sources| {
                 !sources.is_empty()
                     && sources.iter().all(|value| {
@@ -222,16 +226,18 @@ impl AppView {
                 self.cache.get("clipboard")
                     .is_some_and(|data| self.clipboard_can_link(data, target))
             });
-        self.paste_choice = Some(PasteChoice {
-            at: window.mouse_position(),
-            linked,
-            use_default: false,
-        });
+        self.input_router.overlays.push(
+            super::input_router::OverlaySurface::PasteChoice(PasteChoice {
+                at: window.mouse_position(),
+                linked,
+                use_default: false,
+            }),
+        );
         cx.notify();
     }
 
     pub(super) fn confirm_paste_choice(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let Some(choice) = self.paste_choice.take() else {
+        let Some(choice) = self.input_router.overlays.take_paste_choice() else {
             return;
         };
         if choice.use_default {
@@ -255,7 +261,7 @@ impl AppView {
     }
 
     pub(super) fn render_paste_choice(&self, window: &Window, cx: &Context<Self>) -> AnyElement {
-        let Some(choice) = self.paste_choice.as_ref() else {
+        let Some(choice) = self.input_router.overlays.paste_choice() else {
             return div().into_any_element();
         };
         let t = crate::theme::tokens(cx);
@@ -284,8 +290,8 @@ impl AppView {
             .flex()
             .flex_wrap()
             .items_center()
-            .gap(px(crate::theme::SPACE_1))
-            .p(px(4.))
+            .gap(px(crate::theme::SPACE_2))
+            .p(px(crate::theme::POPUP_PADDING))
             .rounded(px(crate::theme::RADIUS_LG))
             .border_1()
             .border_color(t.border)
@@ -318,7 +324,7 @@ impl AppView {
                 .text_color(t.text)
                 .hover(move |d| d.bg(t.surface_muted))
                 .on_click(cx.listener(move |s, _, _, cx| {
-                    if let Some(choice) = &mut s.paste_choice {
+                    if let Some(choice) = s.input_router.overlays.paste_choice_mut() {
                         choice.linked = linked;
                     }
                     cx.notify();
@@ -337,7 +343,7 @@ impl AppView {
                 .text_color(t.muted)
                 .cursor_pointer()
                 .on_click(cx.listener(|s, _, _, cx| {
-                    if let Some(choice) = &mut s.paste_choice {
+                    if let Some(choice) = s.input_router.overlays.paste_choice_mut() {
                         choice.use_default = !choice.use_default;
                     }
                     cx.notify();
@@ -372,6 +378,23 @@ impl AppView {
                 .ok()
                 .is_some_and(|page| page.size(size).is_some())
         };
+        let [x, y, zoom] = self.camera;
+        let mouse = window.mouse_position();
+        let (left, top, right, bottom) = self.canvas_bounds.get();
+        let (mx, my) = (f64::from(mouse.x), f64::from(mouse.y));
+        let cursor_world = ((left..right).contains(&mx) && (top..bottom).contains(&my))
+            .then_some(((mx - x) / zoom, (my - y) / zoom));
+        if let Some((wx, wy)) = cursor_world
+            && let Some((page, size)) = self.boundary_at(wx, wy)
+        {
+            return Some(PasteTarget {
+                page,
+                size: size.id,
+                parent: None,
+                origin: (0., 0.),
+                cursor_world: Some((wx, wy)),
+            });
+        }
         let selected = self.hits.iter().filter(|hit| {
             let target = (hit.page, hit.element.id, hit.size);
             self.selected == Some(target) || self.additional.contains(&target)
@@ -386,7 +409,8 @@ impl AppView {
                     other.page == hit.page && other.size == hit.size && other.parent == Some(*parent)
                 })
             });
-            if let Some(target) = self.paste_sibling_target(hit, parent) {
+            if let Some(mut target) = self.paste_sibling_target(hit, parent) {
+                target.cursor_world = cursor_world;
                 return Some(target);
             }
         }
@@ -396,31 +420,18 @@ impl AppView {
                 size,
                 parent: None,
                 origin: (0., 0.),
+                cursor_world,
             });
         }
-        let [x, y, zoom] = self.camera;
-        let mouse = window.mouse_position();
-        let point = (
-            (f64::from(mouse.x) - x) / zoom,
-            (f64::from(mouse.y) - y) / zoom,
-        );
-        self.boundary_at(point.0, point.1)
-            .map(|(page, size)| PasteTarget {
-                page,
+        project.pages.first().and_then(|page| {
+            page.sizes.first().map(|size| PasteTarget {
+                page: page.id,
                 size: size.id,
                 parent: None,
                 origin: (0., 0.),
+                cursor_world,
             })
-            .or_else(|| {
-                project.pages.first().and_then(|page| {
-                    page.sizes.first().map(|size| PasteTarget {
-                        page: page.id,
-                        size: size.id,
-                        parent: None,
-                        origin: (0., 0.),
-                    })
-                })
-            })
+        })
     }
 
     fn duplicate_target(&self, source: Uuid, origin: Option<(f64, f64)>) -> Option<PasteTarget> {
@@ -464,6 +475,7 @@ impl AppView {
             size: hit.size,
             parent,
             origin,
+            cursor_world: None,
         })
     }
 
@@ -474,6 +486,10 @@ impl AppView {
         target: Option<PasteTarget>,
         cx: &mut Context<Self>,
     ) {
+        if !data["authoredCopy"].is_null() {
+            self.paste_authored_copy(&data, duplicate, target, cx);
+            return;
+        }
         let parsed = (|| -> Result<_, serde_json::Error> {
             Ok((
                 serde_json::from_value::<Vec<Element>>(
@@ -517,9 +533,35 @@ impl AppView {
                 size: t.size,
                 parent,
                 origin: if parent.is_some() { t.origin } else { (0., 0.) },
+                cursor_world: if duplicate { None } else { t.cursor_world },
             }
         });
-        let step = if duplicate || elements.is_empty() {
+        let cursor_world = (!duplicate)
+            .then(|| target.and_then(|t| t.cursor_world))
+            .flatten();
+        let cursor_element_delta = cursor_world.and_then(|(wx, wy)| {
+            let target_size = boundary.as_ref()?;
+            let (min_x, min_y, max_x, max_y) = elements.iter().fold(
+                (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY),
+                |(min_x, min_y, max_x, max_y), el| {
+                    (
+                        min_x.min(el.rect.x),
+                        min_y.min(el.rect.y),
+                        max_x.max(el.rect.x + el.rect.width),
+                        max_y.max(el.rect.y + el.rect.height),
+                    )
+                },
+            );
+            if !min_x.is_finite() {
+                return None;
+            }
+            let cx = (min_x + max_x) * 0.5;
+            let cy = (min_y + max_y) * 0.5;
+            Some((wx - target_size.x - cx, wy - target_size.y - cy))
+        });
+        let step = if cursor_element_delta.is_some() {
+            0.
+        } else if duplicate || elements.is_empty() {
             16.
         } else {
             self.paste_offset()
@@ -560,8 +602,13 @@ impl AppView {
                 .or_else(|| boundary.as_ref().map(|size| (size.x, size.y)))
                 .unwrap_or((0., 0.));
             let parent_origin = destination.map_or((0., 0.), |destination| destination.origin);
-            element.rect.x += step - source.0 - parent_origin.0;
-            element.rect.y += step - source.1 - parent_origin.1;
+            if let Some((dx, dy)) = cursor_element_delta {
+                element.rect.x += dx - parent_origin.0;
+                element.rect.y += dy - parent_origin.1;
+            } else {
+                element.rect.x += step - source.0 - parent_origin.0;
+                element.rect.y += step - source.1 - parent_origin.1;
+            }
             let Some(destination) = destination else {
                 continue;
             };
@@ -578,8 +625,12 @@ impl AppView {
             ids.insert(source, item.id);
             item.rect.x += extras;
             item.rect.y += extras;
-            if let ReferenceKind::Element { element } = &mut item.kind {
-                renew(element, &mut ids, cross_project);
+            match &mut item.kind {
+                ReferenceKind::Element { element } => renew(element, &mut ids, cross_project),
+                // A duplicated reference may keep the picture, but must not
+                // create another owner for the original editable hook IDs.
+                ReferenceKind::Image { artwork,.. } => *artwork=None,
+                _ => {}
             }
             items.insert(CanvasItem::Reference(item.id));
         }
@@ -636,12 +687,7 @@ impl AppView {
                 .into_iter()
                 .filter_map(|((page_id, size_id, parent), elements)| {
                     let layout = project.page(page_id).ok()?.size(size_id)?;
-                    let index = match parent {
-                        Some(id) => super::project_panels::find_element(&layout.elements, id)
-                            .map(|element| element.children.len())
-                            .unwrap_or_default(),
-                        None => layout.elements.len(),
-                    };
+                    let index = super::canvas_items::canvas_insertion_index(layout, parent);
                     Some(desegnos_core::CanvasInsertion {
                         page_id,
                         size_id: Some(size_id),
@@ -652,15 +698,29 @@ impl AppView {
                 })
                 .collect::<Vec<_>>()
         };
-        self.execute(
-            Command::PasteCanvas {
-                insertions,
-                reference,
-                requests,
-                pictures,
-            },
-            cx,
-        );
+        let mut commands = vec![Command::PasteCanvas {
+            insertions,
+            reference,
+            requests,
+            pictures,
+        }];
+        let pending_delete = (!duplicate)
+            .then(|| self.pending_cut_delete_command(&data))
+            .flatten();
+        let consumed_cut = pending_delete.is_some();
+        if let Some(delete) = pending_delete {
+            commands.push(delete);
+        }
+        if commands.len() > 1 {
+            if !self.execute_edit_commands(commands, cx) {
+                return;
+            }
+        } else {
+            self.execute(commands.pop().unwrap(), cx);
+        }
+        if consumed_cut {
+            self.clear_pending_cut();
+        }
         self.selected = selected.pop_first();
         self.additional = selected;
         self.reference = items.iter().find_map(|item| {

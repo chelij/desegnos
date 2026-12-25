@@ -460,22 +460,36 @@ fn element_style(styles: &WebStyles, text: bool, colours: &Colours) -> ElementSt
             ElementStroke {
                 color: None,
                 width: 0.0,
+                style: Default::default(),
+                sides: Default::default(),
             }
         } else {
             ElementStroke {
                 color: colours.colour(&styles.border_color).filter(|_| styles.border_width >= 0.5),
                 width: styles.border_width.clamp(0.0, MAX_STROKE_WIDTH),
+                style: Default::default(),
+                sides: Default::default(),
             }
         },
         radius,
+        corner_radii: None,
         opacity: styles.opacity.clamp(0.0, 1.0),
         color_filter: None,
         shadow: ElementShadow {
             x: styles.shadow_x.clamp(-MAX_SHADOW_OFFSET, MAX_SHADOW_OFFSET),
             y: styles.shadow_y.clamp(-MAX_SHADOW_OFFSET, MAX_SHADOW_OFFSET),
             blur: styles.shadow_blur.clamp(0.0, MAX_SHADOW_BLUR),
+            spread: 0.0,
+            inset: false,
             color: colours.colour(&styles.shadow_color),
+            color_style: None,
         },
+        shadows: Vec::new(),
+        layer_blur: 0.0,
+        backdrop_blur: 0.0,
+        blend_mode: Default::default(),
+        overflow: Default::default(),
+        clip_path: None,
         text_style: text_style(styles, colours),
     }
 }
@@ -1286,11 +1300,29 @@ fn segment_name(raw_path: &str) -> String {
         .unwrap_or_else(|| "Page".into())
 }
 
+#[cfg(feature = "legacy-layout-fixtures")]
 pub fn import_website(
     captures: &[WebCapture],
     picture_ids: &BTreeMap<String, Uuid>,
     project: &Project,
 ) -> Result<ImportedWebsite> {
+    let (mut imported, mut artwork) = import_website_document(captures, picture_ids, project)?;
+    for page in &mut imported.pages {
+        for layout in &mut page.sizes {
+            layout.replace_file_code(None);
+            layout.replace_legacy_elements(artwork.remove(&layout.id).unwrap_or_default().into());
+        }
+    }
+    Ok(imported)
+}
+
+/// Capture fresh artwork independently of layout ownership. The import
+/// command renders these elements directly into the new layout's PageCode.
+pub fn import_website_document(
+    captures: &[WebCapture],
+    picture_ids: &BTreeMap<String, Uuid>,
+    project: &Project,
+) -> Result<(ImportedWebsite, BTreeMap<Uuid, Vec<Element>>)> {
     let plans = page_plans(captures, project)?;
     let page_paths: BTreeMap<String, String> = plans
         .iter()
@@ -1318,11 +1350,12 @@ pub fn import_website(
         .fold(0.0_f64, f64::min);
     right += 160.0;
     let mut imported = ImportedWebsite::default();
+    let mut artwork = BTreeMap::new();
     let mut element_total = project
         .pages
         .iter()
         .flat_map(|page| &page.sizes)
-        .map(|layout| count_elements(&layout.elements))
+        .map(|layout| count_elements(&layout.elements()))
         .sum::<usize>();
     let pointer_room = crate::limits::MAX_POINTERS.saturating_sub(project.pointers.len());
     let mut pointer_total = 0usize;
@@ -1346,41 +1379,24 @@ pub fn import_website(
         let converter = make_converter(Vec::new());
         let base_elements =
             converter.body_elements(&plan.desktop.nodes, plan.desktop.width, desktop_height);
-        let mut phone_size = Vec::new();
+        let mut layouts = vec![PageSize::new_document(
+            plan.size_id, "Desktop".into(), DEFAULT_PICTURE_WIDTH, desktop_height,
+            BoundaryKind::Page, page_x, page_y,
+        )];
+        let mut drafts = vec![(plan.size_id, base_elements)];
         if let Some(phone) = plan.phone {
             let phone_height = phone.height.clamp(1.0, 100_000.0).round() as u32;
             let phone_converter = make_converter(Vec::new());
-            let mut phone_elements =
-                phone_converter.body_elements(&phone.nodes, phone.width, phone_height);
-            assign_layout_ids(&mut phone_elements, plan.phone_size_id);
-            phone_size.push(PageSize {
-                elements: phone_elements.into(),
-                code: None,
-                id: plan.phone_size_id,
-                label: "Phone".into(),
-                width: 390,
-                height: phone_height,
-                kind: BoundaryKind::Page,
-                x: page_x + f64::from(DEFAULT_PICTURE_WIDTH) + 160.0,
-                y: page_y,
-            });
+            let mut elements = phone_converter.body_elements(&phone.nodes, phone.width, phone_height);
+            assign_layout_ids(&mut elements, plan.phone_size_id);
+            layouts.push(PageSize::new_document(
+                plan.phone_size_id, "Phone".into(), 390, phone_height, BoundaryKind::Page,
+                page_x + f64::from(DEFAULT_PICTURE_WIDTH) + 160.0, page_y,
+            ));
+            drafts.push((plan.phone_size_id, elements));
             imported.warnings.extend(converter.warnings.iter().cloned());
-            imported
-                .warnings
-                .extend(phone_converter.warnings.iter().cloned());
+            imported.warnings.extend(phone_converter.warnings.iter().cloned());
         }
-        let mut sizes = vec![PageSize {
-            elements: base_elements.into(),
-            code: None,
-            id: plan.size_id,
-            label: "Desktop".into(),
-            width: DEFAULT_PICTURE_WIDTH,
-            height: desktop_height,
-            kind: BoundaryKind::Page,
-            x: page_x,
-            y: page_y,
-        }];
-        sizes.extend(phone_size);
         let width = if plan.phone.is_some() {
             f64::from(DEFAULT_PICTURE_WIDTH) + 160.0 + 390.0
         } else {
@@ -1388,7 +1404,7 @@ pub fn import_website(
         };
         right = page_x + width + 160.0;
 
-        let page_elements = sizes.iter().map(|layout| count_elements(&layout.elements)).sum::<usize>();
+        let page_elements = drafts.iter().map(|(_, elements)| count_elements(elements)).sum::<usize>();
         if element_total + page_elements > crate::limits::MAX_ELEMENTS {
             imported.warnings.push(
                 "The remaining pages were left out to stay inside the project element limit."
@@ -1452,7 +1468,7 @@ pub fn import_website(
             path: plan.path.clone(),
             included: true,
             output: OutputType::Webpage,
-            sizes,
+            sizes: layouts.into(),
             background: "#ffffff".into(),
             appearance: None,
         };
@@ -1468,13 +1484,15 @@ pub fn import_website(
             imported.pointers.push(pointer);
         }
         imported.pages.push(page);
+        artwork.extend(drafts);
     }
-    layout_sitemap(&mut imported, &plans, &script_ranges, project);
-    Ok(imported)
+    layout_sitemap(&mut imported, &artwork, &plans, &script_ranges, project);
+    Ok((imported, artwork))
 }
 
 fn layout_sitemap(
     imported: &mut ImportedWebsite,
+    artwork: &BTreeMap<Uuid, Vec<Element>>,
     plans: &[PagePlan<'_>],
     script_ranges: &[std::ops::Range<usize>],
     project: &Project,
@@ -1533,7 +1551,9 @@ fn layout_sitemap(
     for page in &imported.pages {
         let mut targets = Vec::new();
         for layout in &page.sizes {
-            links(&layout.elements, &paths, &mut targets);
+            if let Some(elements) = artwork.get(&layout.id) {
+                links(elements, &paths, &mut targets);
+            }
         }
         edges.push(targets);
     }

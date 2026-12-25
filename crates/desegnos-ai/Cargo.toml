@@ -3,7 +3,7 @@ name = "desegnos-ai"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+license-file.workspace = true
 
 [features]
 default = []
@@ -37,6 +37,7 @@ keyring = { version = "=3.6.3", default-features = false, features = ["apple-nat
 keyring = { version = "=3.6.3", default-features = false, features = ["windows-native"] }
 
 [dev-dependencies]
+desegnos-core = { path = "../desegnos-core", features = ["legacy-layout-fixtures"] }
 tokio = { version = "=1.53.3", default-features = false, features = ["rt-multi-thread", "net", "io-util", "test-util"] }
 
 [lints]

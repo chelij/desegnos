@@ -1,6 +1,24 @@
 //! CSS-only layout selection for public website exports, not editor documents.
 
+use crate::{Error, Page, Result};
 use std::{collections::BTreeMap, fmt::Write as _};
+
+pub(super) const NAVIGATION_PATH: &str = "scripts/desegnos-responsive-navigation.js";
+pub(super) const NAVIGATION_SCRIPT: &[u8] = include_bytes!("responsive_navigation.js");
+
+pub(super) fn navigation_tag() -> String {
+    format!("<script src=\"{NAVIGATION_PATH}\"></script>")
+}
+
+/// Generated markup already has correct outgoing links. Insert before its
+/// first script without parsing or reserializing the generated artwork.
+pub(super) fn add_navigation_to_generated_head(mut html: String) -> String {
+    if let Some(head_end) = html.find("</head>") {
+        let at = html[..head_end].find("<script").unwrap_or(head_end);
+        html.insert_str(at, &navigation_tag());
+    }
+    html
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Breakpoint {
@@ -8,18 +26,31 @@ pub(super) struct Breakpoint {
     pub index: usize,
 }
 
-/// The latest layout at each width wins. Use the smallest layout below the
-/// first width, and otherwise use the widest layout that fits.
+/// Each public layout needs its own width. Equal widths are valid in the
+/// editor but cannot pick between two variants in a browser.
+pub(super) fn check_unique_widths(page: &Page) -> Result<()> {
+    let mut by_width = BTreeMap::new();
+    for layout in &page.sizes {
+        if let Some(previous) = by_width.insert(layout.width, layout.label.as_str()) {
+            return Err(Error(format!(
+                "On \"{}\", \"{}\" and \"{}\" are both {} px wide. Give the layouts different widths in Properties or remove one before exporting.",
+                page.name, previous, layout.label, layout.width,
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Use the smallest layout below the first width, and otherwise use the
+/// widest layout that fits. Callers have checked that the widths are unique.
 pub(super) fn breakpoints(widths: impl IntoIterator<Item = u32>) -> Vec<Breakpoint> {
-    let by_width: BTreeMap<_, _> = widths
+    let mut points: Vec<_> = widths
         .into_iter()
         .enumerate()
-        .map(|(index, width)| (width, index))
+        .map(|(index, width)| Breakpoint { width, index })
         .collect();
-    by_width
-        .into_iter()
-        .map(|(width, index)| Breakpoint { width, index })
-        .collect()
+    points.sort_unstable_by_key(|point| point.width);
+    points
 }
 
 pub(super) fn layout_dom_id(index: usize) -> String {
@@ -151,7 +182,7 @@ mod tests {
 
     #[test]
     fn viewport_selection_has_no_gaps_or_duplicate_frames() {
-        let widths = [1440, 390, 768, 768];
+        let widths = [1440, 390, 768];
         let points = breakpoints(widths);
         let css = visibility_css(&points);
         for (width, winner) in [
@@ -159,19 +190,14 @@ mod tests {
             (389.9, 1),
             (390.0, 1),
             (767.999, 1),
-            (768.0, 3),
-            (768.25, 3),
-            (1439.75, 3),
+            (768.0, 2),
+            (768.25, 2),
+            (1439.75, 2),
             (1440.0, 0),
             (2000.0, 0),
         ] {
             assert_eq!(visible_at(&css, width, widths.len()), [winner], "{width}px");
         }
-
-        let css = visibility_css(&breakpoints([390, 390]));
-        assert_eq!(visible_at(&css, 320.0, 2), [1]);
-        assert_eq!(visible_at(&css, 390.0, 2), [1]);
-        assert_eq!(visible_at(&css, 720.5, 2), [1]);
     }
 
     #[test]

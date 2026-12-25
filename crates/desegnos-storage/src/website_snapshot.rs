@@ -347,11 +347,13 @@ fn render_references(doc: &Document) -> Vec<String> {
     references
 }
 
+type SelectedFiles = (Vec<(String, Vec<u8>)>, Vec<WebsitePage>);
+
 fn select_files<T>(
     mut candidates: Vec<Candidate<T>>,
     skipped: &mut Vec<String>,
     mut read: impl FnMut(&Candidate<T>) -> Result<Vec<u8>>,
-) -> Result<(Vec<(String, Vec<u8>)>, Vec<WebsitePage>)> {
+) -> Result<SelectedFiles> {
     let downloads = candidates
         .iter()
         .filter(|file| is_download(&file.name) && priority(&file.name).is_none())

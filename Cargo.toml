@@ -1,13 +1,13 @@
 [workspace]
-members = ["crates/desegnos-core", "crates/desegnos-storage", "crates/desegnos-ai", "src-tauri", "crates/desegnos-ui"]
+members = ["crates/desegnos-core", "crates/desegnos-storage", "crates/desegnos-ai", "crates/desegnos-desktop", "crates/desegnos-ui"]
 default-members = ["crates/desegnos-core", "crates/desegnos-storage", "crates/desegnos-ai"]
 resolver = "3"
 
 [workspace.package]
-version = "0.2.2"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.99"
-license = "GPL-3.0-only"
+license-file = "LICENSE"
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive", "rc"] }
@@ -47,4 +47,5 @@ debug = "line-tables-only"
 
 [patch.crates-io]
 gpui = { path = ".tools/gpui-prototype/gpui" }
+gpui-component = { path = ".tools/gpui-prototype/gpui-component" }
 xattr = { path = "crates/desegnos-ui/vendor/xattr" }

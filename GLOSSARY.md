@@ -8,7 +8,7 @@ What each word means in Desegnos, and what it is called in the code. Concept det
 |---|---|---|
 | **Canvas** | The one infinite surface per project where everything lives. Everything on it is visual. | `AppView`, `crates/desegnos-ui/src/app/view.rs` |
 | **Boundary** | A rectangle you draw that is one output: a page, slide or image. Its hex background and contents ship when included in the Export panel. Any boundary can be deleted; the first included one is the entry. | `Page` with `Page.sizes` and `Page.background` |
-| **Page boundary** | A website page or app layout with linked sizes. Each size can grow with content or keep a fixed height. | `OutputType::Webpage`; legacy `AppScreen` stays readable without rewriting history |
+| **Page boundary** | A web page or app screen with independent layouts. Each size can grow with content or keep a fixed height. | `OutputType::Webpage`; legacy `AppScreen` stays readable without rewriting history |
 | **Height behaviour** | **Grow** expands with content; **Fixed** keeps the size and scrolls overflow in web exports. | Persisted `BoundaryKind::Page` / `BoundaryKind::Screen` respectively |
 | **Reference** | Everything outside every boundary. Material the AI can read; never shipped. | `Project.reference` |
 | **Reference item** | One piece of reference: note, link card, image, swatch or a preserved element tree. | `ReferenceItem`, `ReferenceKind` |
@@ -38,7 +38,7 @@ What each word means in Desegnos, and what it is called in the code. Concept det
 | **Style** | The visual properties a layer carries: fill, stroke, radius, opacity, shadow and text style. Clipboard and painter copy only these, never position, size or text. | `ElementStyle` |
 | **Sizing mode** | Fixed dimensions, Hug content, or Fill available parent space, independently for width and height, with optional minimum and maximum limits. | `ElementStyle.sizing`, `SizingMode` |
 | **Shared style** | A project-level named colour or text style referenced by layers across all outputs. Deleting it preserves the resolved local appearance. | `Project.styles`, `ElementStyle.references` |
-| **Width scrubber** | A temporary linked-boundary width preview using the nearest smaller named size's overrides; release restores its named width. | `sizeAtWidth`, `ProjectCanvas` |
+| **Width scrubber** | Previews the layout for a chosen viewport width. | [Responsive preview](crates/desegnos-ui/src/app/responsive.rs) |
 | **Format painter** | Copies one layer's style to another: Ctrl/Cmd+Alt+C then Ctrl/Cmd+Alt+V over a selection, or Shift+Ctrl/Cmd+Alt+C to paint the next clicked layer. | `copyStyle`, `pasteStyle`, `paintFormat` |
 
 ## AI
@@ -48,7 +48,7 @@ What each word means in Desegnos, and what it is called in the code. Concept det
 | **Request text** | What you ask the AI to make or change, written in a request box or a layer's request box. | `PendingRequest.text` |
 | **Request box** | Where request text is typed: on a request on the canvas, or under a layer in Properties. | `RequestBoxEditor`, `RequestProperties` |
 | **Request shape** | The outline of a request area: rectangle, ellipse, polygon, freehand, or taken from a shape on the canvas (Shift+F). Coverage uses the real outline. | `RequestShape`, `RequestArea`, `crates/desegnos-ui/src/app/request_geometry.rs` |
-| **Targets** | What a request may change: what it covers or what was selected. Its scope. | `RequestTarget`, `PendingRequest.targets`, `scope_for` |
+| **Targets** | The selection or area attached to a request. See [inline request scope](PRODUCT.md#what-makes-it-different). | [Inline target](crates/desegnos-desktop/src/inline_target.rs), [generation scope](crates/desegnos-core/src/generation_scope.rs) |
 | **Request history** | Past requests for one layer, shown in Properties. | `ElementMeta.requests`, `RequestRecord` |
 | **Context** | What travels with a request: attachments, selected reference items, pointers touching it. | `RequestAttachment` |
 | **Generate** | Sends pending requests; the AI answers with elements, not code. | `GenerationCandidate`, `apply_generation_output` |
@@ -82,10 +82,8 @@ What each word means in Desegnos, and what it is called in the code. Concept det
 
 | Term | Meaning | In code |
 |---|---|---|
-| **Linked sizes** | Phone, tablet and desktop boundaries of one page, side by side, sharing elements with per-size overrides. | `PageSize`, `Page.sizes`, `ElementOverride`, `Element.overrides`, `resolve_for_size`, `crates/desegnos-ui/src/app/responsive.rs` |
-| **Base size** | The first linked size; its element values are what the other sizes inherit. | `Page::base_size`, `baseSize` |
-| **This size / All sizes** | The selection bar and Properties control that chooses which linked sizes an edit lands in. Double-click enters a group or edits text. | `ElementPatch.size_id` / `all_sizes`, `ElementTarget.sizeId`, `EditScopeChoice` |
-| **Placeholder** | Faint dashed ghost of an element that exists in another size but not this one. | `ElementOverride.hidden` / `dismissed`, `element-placeholder`, `PlaceholderChoiceRow` |
+| **Layout** | An independent version of a page with its own dimensions, layers and optional code. | `PageSize`, `Page.sizes` |
+| **Base size** | The first layout in the page list. | `Page::base_size` |
 
 ## Running and output
 

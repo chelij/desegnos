@@ -82,7 +82,7 @@ pub(super) enum Resize {
     Panel,
 }
 impl AppView {
-    fn save_dock(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn save_dock(&mut self, cx: &mut Context<Self>) {
         self.invoke(
             "set_editor_layout",
             json!({"value":self.dock_layout}),
@@ -96,7 +96,7 @@ impl AppView {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(axis) = self.dock_drag else {
+        let Some(axis) = self.input_router.dock_resize_drag().map(|d| d.axis) else {
             return false;
         };
         match axis {
@@ -133,7 +133,8 @@ impl AppView {
     }
     pub(super) fn finish_dock_resize(&mut self, cx: &mut Context<Self>) {
         self.cache.remove("layer-drop");
-        if self.dock_drag.take().is_some() {
+        if self.input_router.dock_resize_drag().is_some() {
+            self.input_router.take_gesture();
             self.dock_layout.split.take();
             self.save_dock(cx);
         }
@@ -358,12 +359,20 @@ impl AppView {
                 .bottom_0()
                 .w(px(6.))
                 .cursor(CursorStyle::ResizeLeftRight)
-                .hover(move |d| d.bg(t.accent_mix_45))
+                .hover(move |d| d.bg(t.accent_hover_tint))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|s, _, _, cx| {
-                        s.dock_drag = Some(Resize::Width);
-                        s.drag = None;
+                        let prev_layout = s.dock_layout.clone();
+                        s.start_gesture(
+                            MouseButton::Left,
+                            super::input_router::GestureKind::DockResize(
+                                super::input_router::DockResizeDrag {
+                                    axis: Resize::Width,
+                                    prev_layout,
+                                },
+                            ),
+                        );
                         cx.stop_propagation();
                     }),
                 ),
@@ -400,8 +409,16 @@ impl AppView {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |s, e: &MouseDownEvent, _, cx| {
-                    s.dock_drag = Some(Resize::Panel);
-                    s.drag = None;
+                    let prev_layout = s.dock_layout.clone();
+                    s.start_gesture(
+                        MouseButton::Left,
+                        super::input_router::GestureKind::DockResize(
+                            super::input_router::DockResizeDrag {
+                                axis: Resize::Panel,
+                                prev_layout,
+                            },
+                        ),
+                    );
                     s.dock_layout.split = Some(Split {
                         above: above.to_owned(),
                         below: below.to_owned(),

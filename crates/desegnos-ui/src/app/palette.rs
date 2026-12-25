@@ -119,8 +119,16 @@ impl AppView {
                 let action = binding["action"].as_str()?.to_owned();
                 Some(PaletteCommand {
                     id: format!("action:{action}"),
-                    label: binding["label"].as_str().unwrap_or_default().to_owned(),
-                    keys: binding["display"].as_str().unwrap_or_default().to_owned(),
+                    // Opening the Palette from an editor captures its local
+                    // history owner. Don't advertise a different project step.
+                    label: if !self.history_trigger_local
+                        && matches!(action.as_str(), "undo" | "redo")
+                    {
+                        self.history_label(action == "redo")
+                    } else {
+                        binding["label"].as_str().unwrap_or_default().to_owned()
+                    },
+                    keys: super::actions::shortcut_label(&action),
                     disabled: !self.can_action(&action),
                     disabled_reason: self.disabled_reason(&action),
                     run: PaletteRun::Action {
@@ -156,7 +164,7 @@ impl AppView {
                 self.palette_menu_commands(&entry.children, commands);
                 continue;
             }
-            if !entry.shortcut.is_empty() || entry.disabled {
+            if !entry.shortcut.is_empty() || entry.disabled || matches!(entry.id.as_str(), "undo" | "redo") {
                 continue;
             }
             let Some(action) = entry.action.clone() else {
@@ -215,10 +223,10 @@ impl AppView {
         cx.notify();
     }
     pub(super) fn bind_palette_edges(cx: &mut App) {
-        cx.bind_keys([
-            KeyBinding::new("home", PaletteFirst, Some("Palette > Input")),
-            KeyBinding::new("end", PaletteLast, Some("Palette > Input")),
-        ]);
+        let mut bindings=Vec::new();
+        for key in super::actions::action_gpui_keys("paletteFirst"){bindings.push(KeyBinding::new(&key,PaletteFirst,Some("Palette > Input")));}
+        for key in super::actions::action_gpui_keys("paletteLast"){bindings.push(KeyBinding::new(&key,PaletteLast,Some("Palette > Input")));}
+        cx.bind_keys(bindings);
     }
     pub(super) fn palette_edge(&mut self, first: bool, cx: &mut Context<Self>) {
         let results = self.palette_results(cx);
@@ -251,9 +259,19 @@ impl AppView {
         self.recent_commands.insert(0, command.id.clone());
         self.recent_commands.truncate(RECENT_LIMIT);
         self.save_recent_commands(cx);
-        self.palette_open = false;
+        self.input_router.overlays.close_palette();
         self.palette_active = None;
-        window.focus(&self.focus);
+        let history = matches!(&command.run, PaletteRun::Action { action, .. } if action == "undo" || action == "redo");
+        if history {
+            self.restore_history_trigger_focus(window);
+        } else {
+            if self.history_trigger_local {
+                self.flush_properties(cx);
+            }
+            self.history_trigger_focus = None;
+            self.history_trigger_local = false;
+            window.focus(&self.focus);
+        }
         match command.run {
             PaletteRun::Action { action, key } => {
                 self.perform(&action, &key, window, cx);
@@ -438,9 +456,9 @@ impl AppView {
             .pt(px((TOP + crate::theme::SPACE_3 as f64) as f32))
             .px(px(crate::theme::SPACE_4))
             .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
-            .on_mouse_down(MouseButton::Left, cx.listener(|s, _, _, cx| {
-                if s.palette_open {
-                    s.palette_open = false;
+            .on_mouse_down(MouseButton::Left, cx.listener(|s, _, window, cx| {
+                if s.input_router.overlays.close_palette() {
+                    s.restore_history_trigger_focus(window);
                     cx.notify();
                 }
             }))

@@ -3,11 +3,17 @@ name = "desegnos-core"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+license-file.workspace = true
+
+[features]
+legacy-layout-fixtures = []
 
 [dependencies]
 base64 = "=0.22.1"
 dom_query = "=0.28.0"
+# Use the very same parser versions already resolved by dom_query/lightningcss.
+html5ever = "=0.39.0"
+cssparser = "=0.37.0"
 image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg", "webp"] }
 quick-xml = "=0.42.0"
 serde.workspace = true
@@ -16,9 +22,11 @@ sha2.workspace = true
 uuid.workspace = true
 
 lightningcss = { version = "=1.0.0-alpha.72", default-features = false }
+parcel_selectors = "=0.28.3"
 swc_common = { version = "=26.0.0", default-features = false }
 swc_ecma_ast = { version = "=29.0.2", default-features = false, features = ["serde-impl"] }
 swc_ecma_parser = { version = "=46.1.1", default-features = false, features = ["stacker"] }
+swc_ecma_visit = { version = "=29.0.0" }
 
 url = "=2.5.8"
 # Slides, images and vector previews render directly from the element tree: glyph outlines are
@@ -27,8 +35,12 @@ ttf-parser = "0.25"
 fontdb = "0.23"
 resvg = { version = "0.45", default-features = false, features = ["raster-images"] }
 tiny-skia = "0.11"
+flo_curves = "=0.8.1"
 flate2 = "1"
 
 [lints]
 workspace = true
 
+
+[dev-dependencies]
+desegnos-core = { path = "../desegnos-core", features = ["legacy-layout-fixtures"] }

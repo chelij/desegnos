@@ -90,11 +90,15 @@ pub(super) fn selectable_text(
         .on_key_down({
             let state = state.clone();
             move |event, _, cx| {
-                let modifiers = event.keystroke.modifiers;
-                if (modifiers.control || modifiers.platform)
-                    && !modifiers.alt
-                    && event.keystroke.key.eq_ignore_ascii_case("c")
-                {
+                if super::actions::action_matches("selectAll",&event.keystroke) {
+                    state.update(cx, |selection, cx| {
+                        selection.anchor = 0;
+                        selection.head = selection.text.len();
+                        selection.dragging = false;
+                        cx.notify();
+                    });
+                    cx.stop_propagation();
+                } else if super::actions::action_matches("copy",&event.keystroke) {
                     let selection = state.read(cx);
                     if let Some(text) = selection
                         .text

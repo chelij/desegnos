@@ -34,9 +34,9 @@ export function cefBundleConfig(runtime, target) {
   const resources = { [runtime]: 'cef/' };
   return target.includes('windows')
     ? { resources, windows: {
-      nsis: { installerHooks: join(root, 'src-tauri', 'windows', 'cef-runtime.nsh') },
+      nsis: { installerHooks: join(root, 'crates', 'desegnos-desktop', 'windows', 'cef-runtime.nsh') },
       wix: {
-        fragmentPaths: [join(root, 'src-tauri', 'windows', 'cef-runtime.wxs')],
+        fragmentPaths: [join(root, 'crates', 'desegnos-desktop', 'windows', 'cef-runtime.wxs')],
         componentRefs: ['DesegnosCefRuntimeAcl'],
       },
     } }

@@ -1,7 +1,7 @@
 use crate::net::{DEADLINE, ERROR_BODY_LIMIT, IDLE};
 use crate::retry::RetryResponse as Response;
 use crate::{
-    ApiKey, AuthenticationMethod, ErrorKind, MAX_OUTPUT_TOKENS, ProviderError, ProviderSettings,
+    ApiKey, AuthenticationMethod, ErrorKind, MAX_OUTPUT_TOKENS, ProviderError, ProviderId, ProviderSettings,
     ResponseBodyKind, Result, SubmissionOutcome, TokenUsage,
     identity::prepare_identity_body,
     request::prepare_body,
@@ -18,6 +18,369 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::time::Duration;
 use tokio::{sync::watch, time::Instant};
+
+pub(crate) fn route_suffix(base: &str, suffix: &str) -> String {
+    if base.ends_with(suffix) { base.to_owned() } else { format!("{base}{suffix}") }
+}
+
+/// Shared HTTP transport. The wire adapters own request and event schemas, not
+/// connection pools, provider authentication, retries or HTTP error handling.
+pub(crate) struct LlmTransport;
+
+impl LlmTransport {
+    pub(crate) fn client(https_only: bool) -> Result<Client> {
+        use std::sync::OnceLock;
+        static HTTPS: OnceLock<Option<Client>> = OnceLock::new();
+        static LOOPBACK: OnceLock<Option<Client>> = OnceLock::new();
+        let pool = if https_only { &HTTPS } else { &LOOPBACK };
+        pool.get_or_init(|| crate::net::hardened_client(https_only)
+            .connect_timeout(crate::net::CONNECT_TIMEOUT)
+            .build()
+            .ok())
+            .clone()
+            .ok_or_else(|| ProviderError::before(ErrorKind::Transport))
+    }
+
+    pub(crate) fn post(
+        client: &Client,
+        url: &str,
+        auth: crate::ProviderId,
+        key: &ApiKey,
+        session: Option<&str>,
+        accept: &str,
+        body: Vec<u8>,
+    ) -> Result<reqwest::RequestBuilder> {
+        if body.len() > crate::MAX_REQUEST_BYTES
+            || key.appears_in(std::str::from_utf8(&body).map_err(|_| {
+                ProviderError::before(ErrorKind::InvalidRequirements)
+            })?)
+        {
+            return Err(ProviderError::before(ErrorKind::InputLimit));
+        }
+        let request = client.post(url)
+            .header(CONTENT_TYPE, "application/json")
+            .header(ACCEPT, accept)
+            .body(body);
+        let request = match session {
+            Some(session) => request.header("x-opencode-session", session),
+            None => request,
+        };
+        crate::model_discovery::authorize(auth, request, key)
+    }
+
+    pub(crate) async fn send(
+        request: reqwest::RequestBuilder,
+        cancellation: &CancellationToken,
+        policy: crate::retry::RetryPolicy,
+        progress: &(dyn Fn(ProviderProgress) + Send + Sync),
+    ) -> Result<Response> {
+        crate::retry::send(request, cancellation, policy, progress).await
+    }
+
+    /// Older compatible providers reject the stream usage option. Retry only
+    /// an explicit unsupported-field rejection, within the original deadline.
+    pub(crate) async fn send_compatible(
+        make_request: impl Fn(Vec<u8>) -> Result<reqwest::RequestBuilder>,
+        mut body: Vec<u8>,
+        key: &ApiKey,
+        cancellation: &CancellationToken,
+        policy: crate::retry::RetryPolicy,
+        progress: &(dyn Fn(ProviderProgress) + Send + Sync),
+    ) -> Result<Response> {
+        let mut response = Self::send(make_request(body.clone())?, cancellation, policy, progress).await?;
+        if matches!(response.status().as_u16(), 400 | 422)
+            && let Ok(mut value) = serde_json::from_slice::<Value>(&body)
+            && let Some(fields) = value.as_object_mut()
+            && fields.remove("stream_options").is_some()
+        {
+            let head = crate::net::ErrorHead::of(&response);
+            let detail = crate::net::bounded_body(
+                &mut response, ERROR_BODY_LIMIT, cancellation, policy.deadline,
+            ).await?;
+            let lower = String::from_utf8_lossy(&detail).to_ascii_lowercase();
+            if lower.contains("stream_options") || lower.contains("include_usage") {
+                body = serde_json::to_vec(&value)
+                    .map_err(|_| ProviderError::before(ErrorKind::InvalidRequirements))?;
+                return Self::send(make_request(body)?, cancellation, policy, progress).await;
+            }
+            return Err(crate::providers::foreign_http_error(
+                head.status, &detail, key, head.content_type.as_deref(), head.request_id.as_deref(),
+            ));
+        }
+        Ok(response)
+    }
+
+    pub(crate) fn sse<'a>(
+        response: &'a mut Response,
+        cancellation: &'a CancellationToken,
+        deadline: Instant,
+        idle: Duration,
+        limit: usize,
+    ) -> Result<LlmEventStream<'a>> {
+        if response.content_length().is_some_and(|bytes| bytes > limit as u64) {
+            return Err(ProviderError::new(ErrorKind::OutputLimit, SubmissionOutcome::Unknown));
+        }
+        Ok(LlmEventStream {
+            response, cancellation, deadline, idle, limit, bytes: 0,
+            decoder: Some(SseDecoder::default()),
+        })
+    }
+
+    pub(crate) fn is_event_stream(response: &Response) -> bool {
+        response.headers().get(CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split(';').next())
+            .is_some_and(|media| media.trim().eq_ignore_ascii_case("text/event-stream"))
+    }
+}
+
+pub(crate) struct LlmEventStream<'a> {
+    response: &'a mut Response,
+    cancellation: &'a CancellationToken,
+    deadline: Instant,
+    idle: Duration,
+    limit: usize,
+    pub(crate) bytes: usize,
+    decoder: Option<SseDecoder>,
+}
+impl LlmEventStream<'_> {
+    pub(crate) async fn next(&mut self) -> Result<Option<Vec<crate::sse::Frame>>> {
+        let error = |kind| ProviderError::new(kind, SubmissionOutcome::Unknown);
+        let Some(decoder) = self.decoder.as_mut() else { return Ok(None) };
+        let Some(chunk) = crate::net::next_chunk(
+            self.response, self.cancellation, self.deadline, self.idle,
+        ).await.map_err(|failure| error(failure.kind()))? else {
+            if let Some(decoder) = self.decoder.take() {
+                decoder.finish()?;
+            }
+            return Ok(None);
+        };
+        self.bytes = self.bytes.checked_add(chunk.len()).ok_or_else(|| error(ErrorKind::OutputLimit))?;
+        if self.bytes > self.limit {
+            return Err(error(ErrorKind::OutputLimit));
+        }
+        decoder.push(&chunk).map(Some)
+    }
+}
+
+fn model_leaf(model: &str) -> String {
+    model
+        .trim()
+        .rsplit('/')
+        .next()
+        .unwrap_or(model)
+        .to_ascii_lowercase()
+}
+
+fn is_openai_reasoning_or_gpt5(model: &str) -> bool {
+    let leaf = model_leaf(model);
+    leaf.starts_with("o1")
+        || leaf.starts_with("o3")
+        || leaf.starts_with("o4")
+        || leaf.starts_with("gpt-5")
+}
+
+pub(crate) fn uses_max_completion_tokens(provider: ProviderId, model: &str) -> bool {
+    provider == ProviderId::Openai && is_openai_reasoning_or_gpt5(model)
+}
+
+pub(crate) fn reasoning_effort_for_turn<'a>(
+    provider: ProviderId,
+    settings: &'a ProviderSettings,
+) -> Option<&'a str> {
+    let effort = settings.reasoning_effort.as_str();
+    if effort == "none" {
+        return None;
+    }
+    let leaf = model_leaf(&settings.model);
+    match provider {
+        ProviderId::Openai => is_openai_reasoning_or_gpt5(&settings.model).then_some(effort),
+        ProviderId::Google => {
+            if leaf.starts_with("gemini-2.5") || leaf.starts_with("gemini-3") || leaf.contains("thinking") {
+                Some(match effort {
+                    "minimal" => "low",
+                    "xhigh" => "high",
+                    other => other,
+                })
+            } else {
+                None
+            }
+        }
+        ProviderId::Deepseek => (leaf.contains("reasoner") || leaf.contains("r1") || leaf.starts_with("deepseek-v4") || leaf == "deepseek-flash")
+            .then(|| crate::providers::deepseek_reasoning_effort(&settings.reasoning_effort)),
+        ProviderId::Openrouter => {
+            if is_openai_reasoning_or_gpt5(&settings.model)
+                || leaf.starts_with("gemini-2.5")
+                || leaf.starts_with("gemini-3")
+                || leaf.contains("deepseek-r1")
+                || leaf.contains("reasoner")
+                || leaf.contains("thinking")
+            {
+                Some(effort)
+            } else {
+                None
+            }
+        }
+        ProviderId::OpencodeGo => Some(effort),
+        ProviderId::Local | ProviderId::Custom | ProviderId::Anthropic => None,
+    }
+}
+
+/// Normalize complete OpenAI-compatible counters. Explicit zero is usage;
+/// absent usage is not, and failed parsing must not silently become free.
+pub(crate) fn chat_usage(value: &Value) -> Result<Option<TokenUsage>> {
+    let Some(usage) = value
+        .get("usage")
+        .filter(|usage| !usage.is_null() && !usage.as_object().is_some_and(|obj| obj.is_empty()))
+    else {
+        return Ok(None);
+    };
+    let error = || ProviderError::new(ErrorKind::Malformed, SubmissionOutcome::Unknown);
+    let counter = |primary, alternate| {
+        usage.get(primary).or_else(|| usage.get(alternate))
+            .and_then(Value::as_u64).ok_or_else(error)
+    };
+    let input_tokens = counter("prompt_tokens", "input_tokens")?;
+    let output_tokens = counter("completion_tokens", "output_tokens")?;
+    let counted_tokens = input_tokens.checked_add(output_tokens).ok_or_else(error)?;
+    let total_tokens = match usage.get("total_tokens") {
+        Some(reported) => reported
+            .as_u64()
+            .filter(|total| *total >= counted_tokens)
+            .ok_or_else(error)?,
+        None => counted_tokens,
+    };
+    // Some reasoning providers include thinking tokens only in the total.
+    let output_tokens = total_tokens - input_tokens;
+    Ok(Some(TokenUsage { input_tokens, output_tokens, total_tokens }))
+}
+
+/// Anthropic reports input/cached input at message start and cumulative
+/// output at message delta. Keep the fields independently across events.
+#[derive(Default)]
+pub(crate) struct AnthropicUsage {
+    counts: [Option<u64>; 4],
+}
+impl AnthropicUsage {
+    pub(crate) fn absorb(&mut self, value: &Value) -> Result<Option<TokenUsage>> {
+        let error = || ProviderError::new(ErrorKind::Malformed, SubmissionOutcome::Unknown);
+        for (index, name) in ["input_tokens", "cache_creation_input_tokens",
+            "cache_read_input_tokens", "output_tokens"].into_iter().enumerate() {
+            if let Some(value) = value.get(name) {
+                self.counts[index] = Some(value.as_u64().ok_or_else(error)?);
+            }
+        }
+        let [input, creation, read, output] = self.counts;
+        let (Some(input), Some(output_tokens)) = (input, output) else {
+            return Ok(None);
+        };
+        let input_tokens = input.checked_add(creation.unwrap_or(0))
+            .and_then(|count| count.checked_add(read.unwrap_or(0))).ok_or_else(error)?;
+        let total_tokens = input_tokens.checked_add(output_tokens).ok_or_else(error)?;
+        Ok(Some(TokenUsage { input_tokens, output_tokens, total_tokens }))
+    }
+}
+
+pub fn format_usd(amount: f64) -> String {
+    if !amount.is_finite() || amount <= 0.0 {
+        "$0.00".into()
+    } else if amount >= 0.01 {
+        format!("${amount:.2}")
+    } else if amount >= 0.0001 {
+        format!("${amount:.4}")
+    } else {
+        format!("${amount:.6}")
+    }
+}
+
+/// Per-request spending ledger for multi-turn tools, including verification.
+/// Retry admission for separately estimated generation calls uses the same cost
+/// function but reserves that new call's estimate before it is dispatched.
+pub struct LlmSpend<'a> {
+    settings: std::borrow::Cow<'a, ProviderSettings>,
+    usage: TokenUsage,
+    actual_usd: f64,
+    token_priced: bool,
+    missing_usage: bool,
+}
+impl<'a> LlmSpend<'a> {
+    pub fn new(settings: &'a ProviderSettings) -> Self {
+        Self::for_model(settings, None)
+    }
+
+    pub fn for_model(settings: &'a ProviderSettings, model: Option<&crate::ModelInfo>) -> Self {
+        use std::borrow::Cow;
+        let mut settings = Cow::Borrowed(settings);
+        if settings.pricing.is_none()
+            && let Some(info) = model.filter(|info| info.id == settings.model)
+        {
+            settings.to_mut().pricing = Some(info.default_pricing.clone().unwrap_or_else(|| {
+                crate::ModelPricing {
+                    model: info.id.clone(),
+                    input_usd_per_million: info.long_context_input_usd_per_million.max(info.input_usd_per_million),
+                    output_usd_per_million: info.long_context_output_usd_per_million.max(info.output_usd_per_million),
+                    ..Default::default()
+                }
+            }));
+        }
+        let token_priced = settings.pricing.as_ref().is_some_and(|pricing|
+            pricing.model == settings.model
+                && (pricing.input_usd_per_million > 0.0 || pricing.output_usd_per_million > 0.0));
+        Self {
+            settings,
+            usage: TokenUsage { input_tokens: 0, output_tokens: 0, total_tokens: 0 },
+            actual_usd: 0.0,
+            token_priced,
+            missing_usage: false,
+        }
+    }
+    pub fn record(&mut self, usage: Option<TokenUsage>) {
+        if let Some(usage) = usage {
+            self.usage.input_tokens = self.usage.input_tokens.saturating_add(usage.input_tokens);
+            self.usage.output_tokens = self.usage.output_tokens.saturating_add(usage.output_tokens);
+            self.usage.total_tokens = self.usage.total_tokens.saturating_add(usage.total_tokens);
+        } else if self.token_priced {
+            self.missing_usage = true;
+        }
+        let zero = TokenUsage { input_tokens: 0, output_tokens: 0, total_tokens: 0 };
+        self.actual_usd += self.settings.usage_cost_usd(usage.unwrap_or(zero)).unwrap_or(0.0);
+    }
+    pub fn usage(&self) -> TokenUsage {
+        self.usage
+    }
+    pub fn stop_before(&self, next: &str) -> Option<String> {
+        let limit = self.settings.spending_limit_usd;
+        if limit <= 0.0 {
+            return None;
+        }
+        let limit_label = format_usd(limit);
+        if self.missing_usage {
+            return Some(format!(
+                "Stopped before {next} because the provider did not report token usage to enforce your {limit_label} spending limit."
+            ));
+        }
+        // Arithmetic on decimal rates can round an exact limit a few ulps below
+        // its configured value. A relative tolerance doesn't charge a free turn.
+        (self.actual_usd >= limit
+            || limit - self.actual_usd <= limit * 8.0 * f64::EPSILON)
+            .then(|| {
+                format!(
+                    "Stopped before {next} because estimated spend (${:.4}) reached the {limit_label} spending limit.",
+                    self.actual_usd,
+                )
+            })
+    }
+}
+
+struct ResponseSubmission<'a> {
+    authentication: AuthenticationMethod,
+    job_id: uuid::Uuid,
+    requirements_sha256: &'a str,
+    settings: &'a ProviderSettings,
+    key: &'a ApiKey,
+    cancellation: &'a CancellationToken,
+    body: Vec<u8>,
+}
 
 
 #[derive(Clone)]
@@ -178,12 +541,7 @@ impl OpenAiClient {
     }
 
     fn build(endpoint: String, https_only: bool, deadline: Duration) -> Result<Self> {
-        let client = crate::net::hardened_client(https_only)
-            .timeout(deadline)
-            .read_timeout(IDLE)
-            .connect_timeout(crate::net::CONNECT_TIMEOUT)
-            .build()
-            .map_err(|_| ProviderError::before(ErrorKind::Transport))?;
+        let client = LlmTransport::client(https_only)?;
         Ok(Self {
             client,
             endpoint,
@@ -248,13 +606,8 @@ impl OpenAiClient {
         key: &ApiKey,
         body: Vec<u8>,
     ) -> Result<reqwest::RequestBuilder> {
-        Ok(self
-            .client
-            .post(format!("{}/responses", self.endpoint))
-            .header(AUTHORIZATION, authorization(key)?)
-            .header(CONTENT_TYPE, "application/json")
-            .header(ACCEPT, "text/event-stream")
-            .body(body))
+        LlmTransport::post(&self.client, &format!("{}/responses", self.endpoint),
+            crate::ProviderId::Openai, key, None, "text/event-stream", body)
     }
 
     pub async fn generate(
@@ -274,13 +627,15 @@ impl OpenAiClient {
         async {
             let body = prepare_body(authentication, snapshot, mode, schema, settings)?;
             self.submit_body(
-                authentication,
-                snapshot.job_id,
-                &snapshot.sha256,
-                settings,
-                key,
-                cancellation,
-                body,
+                ResponseSubmission {
+                    authentication,
+                    job_id: snapshot.job_id,
+                    requirements_sha256: &snapshot.sha256,
+                    settings,
+                    key,
+                    cancellation,
+                    body,
+                },
                 progress,
             )
             .await
@@ -306,13 +661,15 @@ impl OpenAiClient {
         let result = async {
             let body = prepare_identity_body(authentication, snapshot, schema, settings, images)?;
             self.submit_body(
-                authentication,
-                snapshot.job_id,
-                &snapshot.sha256,
-                settings,
-                key,
-                cancellation,
-                body,
+                ResponseSubmission {
+                    authentication,
+                    job_id: snapshot.job_id,
+                    requirements_sha256: &snapshot.sha256,
+                    settings,
+                    key,
+                    cancellation,
+                    body,
+                },
                 progress,
             )
             .await
@@ -323,25 +680,37 @@ impl OpenAiClient {
 
     async fn submit_body(
         &self,
-        authentication: AuthenticationMethod,
-        job_id: uuid::Uuid,
-        requirements_sha256: &str,
-        settings: &ProviderSettings,
-        key: &ApiKey,
-        cancellation: &CancellationToken,
-        body: Vec<u8>,
+        submission: ResponseSubmission<'_>,
         progress: impl Fn(ProviderProgress) + Send + Sync,
     ) -> Result<ProviderResponse> {
+        let ResponseSubmission {
+            authentication,
+            job_id,
+            requirements_sha256,
+            settings,
+            key,
+            cancellation,
+            body,
+        } = submission;
         if cancellation.is_cancelled() {
             return Err(ProviderError::before(ErrorKind::Cancelled));
         }
         let deadline = Instant::now() + self.timeouts.deadline;
-        let request = self.responses_request(key, body)?;
+        let request = if authentication == AuthenticationMethod::ApiKey
+            && let Some(endpoint) = settings.endpoint.as_deref()
+        {
+            let endpoint = crate::providers::validated_endpoint(endpoint)?;
+            let client = LlmTransport::client(endpoint.starts_with("https:"))?;
+            LlmTransport::post(&client, &route_suffix(&endpoint, "/responses"),
+                ProviderId::Openai, key, None, "text/event-stream", body)?
+        } else {
+            self.responses_request(key, body)?
+        };
         progress(ProviderProgress::new(0));
         if cancellation.is_cancelled() {
             return Err(ProviderError::before(ErrorKind::Cancelled));
         }
-        let mut response = crate::retry::send(
+        let mut response = LlmTransport::send(
             request,
             cancellation,
             crate::retry::RetryPolicy {
@@ -352,12 +721,7 @@ impl OpenAiClient {
         )
         .await?;
         check_status(&mut response, authentication, key, cancellation, deadline).await?;
-        let declared_stream = response
-            .headers()
-            .get(CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.split(';').next())
-            .is_some_and(|value| value.trim().eq_ignore_ascii_case("text/event-stream"));
+        let declared_stream = LlmTransport::is_event_stream(&response);
         let mut decoder = SseDecoder::default();
         let mut stream = ResponseStream::new(
             authentication,
@@ -716,3 +1080,7 @@ pub(crate) async fn check_status(
 }
 
 use crate::net::bounded_body;
+
+#[cfg(test)]
+#[path = "transport_checks.rs"]
+mod transport_checks;

@@ -4,6 +4,18 @@ use desegnos_core::{
     ReferenceKind, RequestPoint,
 };
 
+pub(super) fn canvas_insertion_index(layout: &PageSize, parent: Option<Uuid>) -> usize {
+    if let Some(source) = layout.document_source() {
+        return source.layer_index().map_or(usize::MAX, |index| {
+            parent.map_or_else(|| index.roots().len(),
+                |id| index.get(id).map_or(0, |layer| layer.children.len()))
+        });
+    }
+    parent.map_or(layout.elements().len(), |id| {
+        super::project_panels::find_element(&layout.elements(), id).map_or(0, |element| element.children.len())
+    })
+}
+
 impl AppView {
     pub(super) fn canvas_target_rect(
         &self,
@@ -13,10 +25,18 @@ impl AppView {
         element: Option<Uuid>,
     ) -> Option<Rect> {
         if let Some(id) = element {
-            self.hits
+            let hit = self
+                .hits
                 .iter()
-                .find(|h| h.page == page && h.element.id == id && size.is_none_or(|s| s == h.size))
-                .map(|h| h.rect)
+                .find(|h| h.page == page && h.element.id == id && size.is_none_or(|s| s == h.size))?;
+            let key = (hit.page, hit.size);
+            if let Some(live) = self.cef_canvas.live_rect(key, id) {
+                return Some(live);
+            }
+            if self.cef_canvas.is_hidden_in_dom(key, id) {
+                return self.cef_canvas.last_known_live_rect(key, id);
+            }
+            Some(hit.rect)
         } else {
             project
                 .page(page)
@@ -150,7 +170,7 @@ impl AppView {
     pub(super) fn insertion_index(&self, page: Uuid, size: Uuid) -> usize {
         self.session.project().page(page).ok()
             .and_then(|p| p.size(size))
-            .map_or(0, |layout| layout.elements.len())
+            .map_or(0, |layout| canvas_insertion_index(layout, None))
     }
     pub(super) fn item_tool(
         &mut self,
@@ -197,26 +217,31 @@ impl AppView {
                     });
                 if let Some(to) = to {
                     let id = Uuid::new_v4();
+                    let pointer = Pointer {
+                        id,
+                        from,
+                        to,
+                        comment: "".into(),
+                        kind: PointerKind::Reference,
+                        wiring: None,
+                        play: None,
+                        play_comment: String::new(),
+                    };
                     self.execute(
                         Command::AddPointer {
-                            pointer: Pointer {
-                                id,
-                                from,
-                                to,
-                                comment: "".into(),
-                                kind: PointerKind::Reference,
-                                wiring: None,
-                                play: None,
-                                play_comment: String::new(),
-                            },
+                            pointer: pointer.clone(),
                         },
                         cx,
                     );
                     self.pointer = Some(id);
                     self.selected = None;
+                    self.additional.clear();
                     self.tool = "select";
+                    self.open_new_pointer_request(&pointer, cx);
                 }
             } else {
+                self.pointer = None;
+                self.input_router.overlays.close_element_request();
                 self.pointer_start = hit
                     .map(|h| PointerSource::Element {
                         page_id: h.page,
@@ -251,7 +276,7 @@ impl AppView {
                 .cloned()
             {
                 self.begin_item_drag(e, DragItem::Reference(item));
-                if deferred_toggle && let Some(drag) = &mut self.drag {
+                if deferred_toggle && let Some(drag) = self.input_router.canvas_drag_mut() {
                     drag.toggle_item = Some(CanvasItem::Reference(id));
                 }
             }
@@ -295,11 +320,11 @@ impl AppView {
                 .p_2()
                 .overflow_hidden()
                 .border_1()
-                .border_color(rgb(if self.reference_selected(item.id) {
-                    0x0d99ff
+                .border_color(if self.reference_selected(item.id) {
+                    crate::theme::tokens(cx).canvas_selection
                 } else {
-                    0xd4d4d4
-                }));
+                    crate::theme::tokens(cx).border
+                });
             node = match &item.kind {
                 ReferenceKind::Note { text } => node.bg(rgb(0xfff5bf)).child(text.clone()),
                 ReferenceKind::Link { url, title } => node
@@ -345,6 +370,70 @@ impl AppView {
                 to => self.pointer_to(self.session.project(), to).map(screen),
             };
             let (Some(from), Some(to)) = (from, to) else {
+                // One endpoint is hidden in the DOM with no known anchor (e.g. reopened
+                // while display: none). Indicate it on the visible endpoint instead of
+                // drawing an arrow to a stale or unrelated position.
+                let Some((anchor, tip_text)) = (match (from, to) {
+                    (Some(p), None) => Some((p, "Pointer target hidden")),
+                    (None, Some(p)) => Some((p, "Pointer source hidden")),
+                    _ => None,
+                }) else {
+                    continue;
+                };
+                let selected = self.pointer == Some(pointer.id)
+                    || self
+                        .selected_items
+                        .contains(&CanvasItem::Pointer(pointer.id));
+                let id = pointer.id;
+                let px_x = (f64::from(anchor.x) - LEFT) as f32;
+                let px_y = (f64::from(anchor.y) - TOP) as f32;
+                let dot = if selected { 10. } else { 8. };
+                layer = layer.child(
+                    div()
+                        .id(SharedString::from(format!("pointer-hidden-{id}")))
+                        .tooltip(crate::ui::tip(tip_text))
+                        .absolute()
+                        .left(px(px_x - 8.))
+                        .top(px(px_y - 8.))
+                        .w(px(16.))
+                        .h(px(16.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .child(
+                            div()
+                                .w(px(dot))
+                                .h(px(dot))
+                                .rounded_full()
+                                .border_2()
+                                .border_color(rgb(0x8366cc)),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |s, e: &MouseDownEvent, window, cx| {
+                                if s.tool == "request" {
+                                    if e.modifiers.shift {
+                                        s.toggle_request_draft_target(
+                                            desegnos_core::RequestTarget::Pointer { id },
+                                            window,
+                                            cx,
+                                        );
+                                    } else {
+                                        s.open_pointer_request(id, window, cx);
+                                    }
+                                    if s.input_router.canvas_drag().is_some() { s.input_router.take_gesture(); }
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                    return;
+                                }
+                                s.select_item(CanvasItem::Pointer(id), e.modifiers.shift);
+                                if s.input_router.canvas_drag().is_some() { s.input_router.take_gesture(); }
+                                cx.stop_propagation();
+                                cx.notify();
+                            }),
+                        ),
+                );
                 continue;
             };
             let selected = self.pointer == Some(pointer.id)
@@ -367,27 +456,48 @@ impl AppView {
                 .size_full(),
             );
             let id = pointer.id;
+            let mid_x = (f64::from(from.x + to.x) / 2. - LEFT) as f32;
+            let mid_y = (f64::from(from.y + to.y) / 2. - TOP) as f32;
+            let dot = if selected { 8. } else { 6. };
             layer = layer.child(
                 div()
                     .id(SharedString::from(format!("pointer-{id}")))
                     .absolute()
-                    .left(px((f64::from(from.x + to.x) / 2. - LEFT) as f32))
-                    .top(px((f64::from(from.y + to.y) / 2. - TOP) as f32))
-                    .p_2()
-                    .bg(rgb(0xf1eafa))
-                    .text_color(rgb(0x3b2a5b))
-                    .rounded_sm()
+                    .left(px(mid_x - 7.))
+                    .top(px(mid_y - 7.))
+                    .w(px(14.))
+                    .h(px(14.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
                     .cursor_pointer()
-                    .child(if pointer.comment.is_empty() {
-                        "Pointer".into()
-                    } else {
-                        pointer.comment.clone()
-                    })
+                    .child(
+                        div()
+                            .w(px(dot))
+                            .h(px(dot))
+                            .rounded_full()
+                            .bg(rgb(0x8366cc)),
+                    )
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |s, e: &MouseDownEvent, _, cx| {
+                        cx.listener(move |s, e: &MouseDownEvent, window, cx| {
+                            if s.tool == "request" {
+                                if e.modifiers.shift {
+                                    s.toggle_request_draft_target(
+                                        desegnos_core::RequestTarget::Pointer { id },
+                                        window,
+                                        cx,
+                                    );
+                                } else {
+                                    s.open_pointer_request(id, window, cx);
+                                }
+                                if s.input_router.canvas_drag().is_some() { s.input_router.take_gesture(); }
+                                cx.stop_propagation();
+                                cx.notify();
+                                return;
+                            }
                             s.select_item(CanvasItem::Pointer(id), e.modifiers.shift);
-                            s.drag = None;
+                            if s.input_router.canvas_drag().is_some() { s.input_router.take_gesture(); }
                             cx.stop_propagation();
                             cx.notify();
                         }),
@@ -494,7 +604,7 @@ impl AppView {
                 ));
             }
             ReferenceKind::Swatch { color } => {
-                body = body.child(self.colour_field(
+                let swatch = self.colour_field_preview(
                     &format!("reference-{id}-color"),
                     "Colour",
                     Some(color.as_str()),
@@ -502,10 +612,8 @@ impl AppView {
                     "#ffffff",
                     false,
                     "reference-colour",
-                    move |s, value, cx| {
-                        let Some(value) = value else {
-                            return;
-                        };
+                    move |s, value, _, cx| {
+                        let value = value.unwrap_or_else(|| "#ffffff".into());
                         s.execute(
                             Command::UpdateReferenceItem {
                                 item_id: id,
@@ -518,9 +626,27 @@ impl AppView {
                             cx,
                         );
                     },
+                    move |s, value| {
+                        let value = value.unwrap_or_else(|| "#ffffff".into());
+                        let project = s.session.project();
+                        project
+                            .apply(
+                                project.revision,
+                                Command::UpdateReferenceItem {
+                                    item_id: id,
+                                    rect: None,
+                                    text: None,
+                                    url: None,
+                                    title: None,
+                                    color: Some(value),
+                                },
+                            )
+                            .ok()
+                    },
                     window,
                     cx,
-                ));
+                );
+                body = body.child(crate::ui::property_row("Colour", None, swatch, px(124.), cx));
             }
             ReferenceKind::Image { name, .. } => {
                 let t = crate::theme::tokens(cx);
@@ -589,6 +715,8 @@ impl AppView {
         let id = pointer.id;
         let broken = pointer.is_broken(self.session.project());
         body = self.pointer_endpoints(body, &pointer, window, cx);
+        if let Some(overlay)=self.pointer_overlay_controls(&pointer,window,cx){body=body.child(overlay);}
+        if let Some(scroll)=self.pointer_scroll_controls(&pointer,window,cx){body=body.child(scroll);}
         body = body.child(self.field_note(
             &format!("pointer-comment-{id}"),
             "Comment",
@@ -609,6 +737,7 @@ impl AppView {
             window,
             cx,
         ));
+        if pointer.has_builtin_web_action(){return body;}
         let note = if broken {
             None
         } else {
@@ -631,6 +760,20 @@ impl AppView {
                     .child(note),
             );
         }
+        let send_label = if pointer.comment.trim().is_empty() {
+            "Ask AI"
+        } else {
+            "Send request"
+        };
+        let send_btn = crate::ui::primary_button("pointer-send-request", send_label, cx);
+        let send_btn = if broken || self.inline_request_busy() {
+            crate::ui::disabled(send_btn)
+        } else {
+            send_btn.on_click(cx.listener(move |s, _, window, cx| {
+                s.request_pointer(id, window, cx);
+            }))
+        };
+        body = body.child(send_btn);
         body
     }
 
@@ -679,17 +822,10 @@ impl AppView {
             self.select_boundary_size(page_id, existing, cx);
             return;
         }
-        let size = PageSize {
-            id: Uuid::new_v4(),
-            label,
-            width,
-            height,
-            kind: last.kind,
-            x: last.x + last.width as f64 + desegnos_core::TEMPLATE_GAP as f64,
-            y: last.y,
-            elements: Default::default(),
-            code: None,
-        };
+        let size = desegnos_core::PageSize::new_document(
+            Uuid::new_v4(), label, width, height, last.kind,
+            last.x + last.width as f64 + desegnos_core::TEMPLATE_GAP as f64, last.y,
+        );
         let (size, moves) =
             super::boundary_layout::place_added(self.session.project(), page_id, &size);
         self.execute(
@@ -704,20 +840,22 @@ impl AppView {
         self.select_boundary_size(page_id, size.id, cx);
     }
 
-    fn duplicate_page_size(&mut self, page_id: Uuid, source_size_id: Uuid, cx: &mut Context<Self>) {
+    pub(super) fn duplicate_page_size(&mut self, page_id: Uuid, source_size_id: Uuid, cx: &mut Context<Self>) {
         self.flush_properties(cx);
         let project = self.session.project();
         let Ok(page) = project.page(page_id) else { return };
+        if page.sizes.len() >= desegnos_core::limits::MAX_PAGE_SIZES {
+            self.set_notice("This page has the maximum number of layouts.", false, cx);
+            return;
+        }
         let Some(source) = page.size(source_size_id) else { return };
         let Some(last) = page.sizes.last() else { return };
         let id = Uuid::new_v4();
-        let size = PageSize {
-            id,
-            label: format!("{} copy", source.label.chars().take(55).collect::<String>()),
-            x: last.x + f64::from(last.width) + f64::from(desegnos_core::TEMPLATE_GAP),
-            y: last.y,
-            ..super::boundary_layout::geometry(source)
-        };
+        let mut size = super::boundary_layout::geometry(source);
+        size.id = id;
+        size.label = format!("{} copy", source.label.chars().take(55).collect::<String>());
+        size.x = last.x + f64::from(last.width) + f64::from(desegnos_core::TEMPLATE_GAP);
+        size.y = last.y;
         let (size, moves) = super::boundary_layout::place_added(project, page_id, &size);
         self.execute(
             Command::DuplicatePageSize {
@@ -730,6 +868,74 @@ impl AppView {
             cx,
         );
         self.select_boundary_size(page_id, id, cx);
+    }
+
+    pub(super) fn duplicate_slide(&mut self, page_id: Uuid, source_size_id: Uuid, cx: &mut Context<Self>) {
+        self.flush_properties(cx);
+        let project = self.session.project();
+        if project.pages.len() >= desegnos_core::limits::MAX_PAGES {
+            self.set_notice("This project has the maximum number of slides.", false, cx);
+            return;
+        }
+        let Ok(page) = project.page(page_id) else { return };
+        if page.output != desegnos_core::OutputType::Slide {
+            return;
+        }
+        let Some(source) = page.size(source_size_id).or_else(|| page.sizes.first()) else {
+            return;
+        };
+        let new_page_id = Uuid::new_v4();
+        let new_size_id = Uuid::new_v4();
+        let base_name = page.name.trim();
+        let mut copy_num = 1usize;
+        let name = loop {
+            let candidate = if copy_num == 1 {
+                format!("{} copy", base_name.chars().take(55).collect::<String>())
+            } else {
+                format!("{} copy {copy_num}", base_name.chars().take(48).collect::<String>())
+            };
+            if !project.pages.iter().any(|p| p.name == candidate) {
+                break candidate;
+            }
+            copy_num += 1;
+        };
+        let short = &new_page_id.simple().to_string()[..8];
+        let path = format!("/slide-{short}");
+        let mut size = super::boundary_layout::geometry(source);
+        size.id = new_size_id;
+        size.x = source.x + f64::from(source.width) + f64::from(desegnos_core::TEMPLATE_GAP);
+        size.y = source.y;
+        let (placed_size, moves) = super::boundary_layout::place_added(project, new_page_id, &size);
+        let dest_page = desegnos_core::Page {
+            id: new_page_id,
+            name,
+            path,
+            output: desegnos_core::OutputType::Slide,
+            included: page.included,
+            background: page.background.clone(),
+            appearance: page.appearance,
+            sizes: vec![desegnos_core::PageSize::new_document(
+                new_size_id,
+                placed_size.label,
+                placed_size.width,
+                placed_size.height,
+                placed_size.kind,
+                placed_size.x,
+                placed_size.y,
+            )]
+            .into(),
+        };
+        self.execute(
+            Command::DuplicateSlide {
+                source_page_id: page_id,
+                source_size_id: source.id,
+                page: dest_page,
+                moves,
+                reference: vec![],
+            },
+            cx,
+        );
+        self.select_boundary_size(new_page_id, new_size_id, cx);
     }
 
     pub(super) fn select_boundary_size(
@@ -827,8 +1033,8 @@ impl AppView {
                 page_id,
                 size_id,
                 label: changes_label.then(|| resized.label.clone()),
-                width: Some(resized.width).filter(|_| width.is_some()),
-                height: Some(resized.height).filter(|_| height.is_some()),
+                width: width.is_some().then_some(resized.width),
+                height: height.is_some().then_some(resized.height),
                 kind,
                 moves,
                 reference,
@@ -843,6 +1049,53 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
+        let selected_boundaries = self.selected_boundaries();
+        if selected_boundaries.len() > 1 {
+            let t = crate::theme::tokens(cx);
+            let mut slide_page_ids = Vec::new();
+            let mut seen_pages = BTreeSet::new();
+            let mut all_slides = true;
+            for &(p_id, _) in &selected_boundaries {
+                if let Ok(p) = self.session.project().page(p_id) {
+                    if p.output != desegnos_core::OutputType::Slide {
+                        all_slides = false;
+                    } else if seen_pages.insert(p_id) {
+                        slide_page_ids.push(p_id);
+                    }
+                }
+            }
+            let title_text = if all_slides && slide_page_ids.len() > 1 {
+                format!("{} slides", slide_page_ids.len())
+            } else {
+                format!("{} boundaries", selected_boundaries.len())
+            };
+            body = body.child(
+                div()
+                    .w_full()
+                    .text_size(px(crate::theme::TEXT_SM))
+                    .font_weight(crate::theme::WEIGHT_BOLD)
+                    .child(title_text),
+            );
+            if all_slides && !slide_page_ids.is_empty() {
+                if let Some(section) = self.slide_behaviour_section(&slide_page_ids, None, window, cx) {
+                    body = body.child(self.property_section("props-slide-behaviour", "Behaviour", section, cx));
+                }
+            }
+            let to_delete = selected_boundaries.clone();
+            let delete_label = if all_slides { "Delete slides" } else { "Delete boundaries" };
+            body = body.child(
+                div().w_full().flex().child(
+                    crate::ui::dock_action("boundary-delete-multi", delete_label, cx)
+                        .text_color(t.danger)
+                        .border_color(rgba(0x00000000))
+                        .bg(rgba(0x00000000))
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            s.delete_boundaries(&to_delete, cx);
+                        })),
+                ),
+            );
+            return body;
+        }
         let Some((page_id, size_id)) = self.boundary else {
             return body;
         };
@@ -913,15 +1166,15 @@ impl AppView {
             let hint = self.constraint_hint(&format!("boundary-path-{page_id}"), cx);
             body = body.child(
                 div()
-                    .relative()
                     .w_full()
-                    .child(crate::ui::prefixed_field(
-                        SharedString::from(format!("field-boundary-path-{page_id}")),
+                    .min_w(px(0.))
+                    .flex()
+                    .flex_col()
+                    .child(crate::ui::property_row(
                         "URL",
                         None,
-                        &state,
-                        false,
-                        None,
+                        crate::ui::field_input(&state, cx),
+                        px(124.),
                         cx,
                     ))
                     .children(hint),
@@ -931,7 +1184,12 @@ impl AppView {
             page_id,
             size_id: None,
         };
-        if let Some(note) = self.behaviour_note(&source, cx) {
+        let note = self.behaviour_note(&source, cx);
+        if page.output == desegnos_core::OutputType::Slide {
+            if let Some(section) = self.slide_behaviour_section(&[page_id], note, window, cx) {
+                body = body.child(self.property_section("props-slide-behaviour", "Behaviour", section, cx));
+            }
+        } else if let Some(note) = note {
             body = body.child(self.property_section("props-behaviour", "Behaviour", note, cx));
         }
         let (preview_min, preview_max) = page.sizes.iter().fold(
@@ -959,28 +1217,46 @@ impl AppView {
             ));
         }
 
-        let colour = self.colour_field(
+        let boundary_colour=self.session.project().styles.page_backgrounds.get(&page_id)
+            .and_then(|id|self.session.project().styles.colour_value(*id,self.palette_dark_for_page(page_id,cx)))
+            .unwrap_or(&page.background).to_owned();
+        let colour = self.colour_field_preview(
             &format!("boundary-background-{page_id}"),
             "Background",
-            Some(page.background.as_str()),
+            (boundary_colour != "transparent").then_some(boundary_colour.as_str()),
             false,
             "#ffffff",
-            false,
+            true,
             "boundary-background",
-            move |s, value, cx| {
-                let Some(value) = value else {
-                    return;
-                };
-                s.invoke(
-                    "__page",
-                    json!({"pageId": page_id, "values": {"background": value}}),
+            move |s, value, pinned_id, cx| {
+                let value = value.unwrap_or_else(|| "transparent".into());
+                s.execute(
+                    Command::SetPageBackground {
+                        page_id,
+                        background: value,
+                        style_id: pinned_id,
+                    },
                     cx,
                 );
+            },
+            move |s, value| {
+                let value = value.unwrap_or_else(|| "transparent".into());
+                let project = s.session.project();
+                project
+                    .apply(
+                        project.revision,
+                        Command::SetPageBackground {
+                            page_id,
+                            background: value,
+                            style_id: None,
+                        },
+                    )
+                    .ok()
             },
             window,
             cx,
         );
-        let current = super::property_colour::colour_hex(&page.background);
+        let current = super::property_colour::colour_hex(&boundary_colour);
         let mut swatches = div()
             .w_full()
             .flex()
@@ -1012,9 +1288,12 @@ impl AppView {
                     .cursor_pointer()
                     .tooltip(crate::ui::tip(name))
                     .on_click(cx.listener(move |s, _, _, cx| {
-                        s.invoke(
-                            "__page",
-                            json!({"pageId": page_id, "values": {"background": hex.clone()}}),
+                        s.execute(
+                            Command::SetPageBackground {
+                                page_id,
+                                background: hex.clone(),
+                                style_id: None,
+                            },
                             cx,
                         );
                     })),
@@ -1157,15 +1436,15 @@ impl AppView {
             }
             let mut pair = div()
                 .w_full()
-                .grid()
-                .grid_cols(2)
-                .gap(px(crate::theme::SPACE_2));
+                .flex()
+                .flex_col()
+                .gap(px(crate::theme::PROPS_ROW));
             pair = pair.child(self.field_number(
                 &format!("boundary-width-{linked_id}"),
-                "W",
+                property_fields::NumberFieldPrefix::Label("Width", None),
                 Some("px"),
                 Some(f64::from(linked.width)),
-                "W",
+                "Width",
                 move |s, text, cx| {
                     let Ok(value) = text.trim().parse::<f64>() else {
                         return;
@@ -1194,10 +1473,10 @@ impl AppView {
             ));
             pair = pair.child(self.field_number(
                 &format!("boundary-height-{linked_id}"),
-                "H",
+                property_fields::NumberFieldPrefix::Label("Height", None),
                 Some("px"),
                 Some(f64::from(linked.height)),
-                "H",
+                "Height",
                 move |s, text, cx| {
                     let Ok(value) = text.trim().parse::<f64>() else {
                         return;
@@ -1247,7 +1526,16 @@ impl AppView {
                 })),
             ));
         }
-        if page.sizes.len() < desegnos_core::limits::MAX_PAGE_SIZES {
+        if page.output == desegnos_core::OutputType::Slide && page.sizes.len() == 1 {
+            if self.session.project().pages.len() < desegnos_core::limits::MAX_PAGES {
+                sizes = sizes.child(div().w_full().flex().child(
+                    crate::ui::dock_action("boundary-duplicate-slide", "Duplicate slide", cx)
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            s.duplicate_slide(page_id, size_id, cx);
+                        })),
+                ));
+            }
+        } else if page.sizes.len() < desegnos_core::limits::MAX_PAGE_SIZES {
             sizes = sizes.child(div().w_full().flex().child(
                 crate::ui::dock_action("boundary-duplicate-size", "Duplicate layout", cx)
                     .on_click(cx.listener(move |s, _, _, cx| {
@@ -1350,37 +1638,38 @@ impl AppView {
             let mut custom = div()
                 .w_full()
                 .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(px(crate::theme::SPACE_2))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(82.))
-                        .child(crate::ui::prefixed_field(
-                            SharedString::from(format!("field-{width_key}")),
-                            "W",
-                            Some("px"),
-                            &width_state,
-                            false,
-                            None,
-                            cx,
-                        )),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(82.))
-                        .child(crate::ui::prefixed_field(
-                            SharedString::from(format!("field-{height_key}")),
-                            "H",
-                            Some("px"),
-                            &height_state,
-                            false,
-                            None,
-                            cx,
-                        )),
-                );
+                .flex_col()
+                .gap(px(crate::theme::PROPS_ROW))
+                .child(crate::ui::property_row(
+                    "Width",
+                    None,
+                    crate::ui::prefixed_field(
+                        SharedString::from(format!("field-{width_key}")),
+                        "",
+                        Some("px"),
+                        &width_state,
+                        false,
+                        None,
+                        cx,
+                    ),
+                    px(124.),
+                    cx,
+                ))
+                .child(crate::ui::property_row(
+                    "Height",
+                    None,
+                    crate::ui::prefixed_field(
+                        SharedString::from(format!("field-{height_key}")),
+                        "",
+                        Some("px"),
+                        &height_state,
+                        false,
+                        None,
+                        cx,
+                    ),
+                    px(124.),
+                    cx,
+                ));
             let add = crate::ui::dock_action("boundary-add-custom-size", "Add", cx)
                 .flex_none()
                 .tooltip(crate::ui::tip("Add custom size"));
@@ -1470,6 +1759,7 @@ impl AppView {
             let Some(path) = paths.into_iter().next() else {
                 return;
             };
+            let source_path = path.to_string_lossy().into_owned();
             let result = cx
                 .background_executor()
                 .spawn(async move { super::files::read_picture(&path) })
@@ -1488,13 +1778,14 @@ impl AppView {
                                         id,
                                         size_id: Some(size),
                                         picture_data_uri: Some(uri),
+                                        image_source: Some(Some(source_path)),
                                         ..Default::default()
                                     }],
                                 },
                                 cx,
                             );
                         } else {
-                            s.place_image(uri, width, height, cx);
+                            s.place_image(uri, width, height, Some(source_path), cx);
                         }
                     }
                     Err(e) => {
@@ -1511,6 +1802,7 @@ impl AppView {
         uri: String,
         width: u32,
         height: u32,
+        source_path: Option<String>,
         cx: &mut Context<Self>,
     ) {
         let Some((page, size)) = self.boundary_target(|project| project.pages.first()) else {
@@ -1519,7 +1811,7 @@ impl AppView {
             return;
         };
         let scale = (480. / width.max(1) as f64).min(1.);
-        let element = empty_element(
+        let mut element = empty_element(
             ElementKind::Image,
             Rect {
                 x: 40.,
@@ -1528,6 +1820,7 @@ impl AppView {
                 height: height.max(1) as f64 * scale,
             },
         );
+        element.meta.image_source = source_path;
         let page_ref = self.session.project().page(page).ok();
         let element = Self::for_background(element, page_ref);
         let element = self.with_picked_colours(

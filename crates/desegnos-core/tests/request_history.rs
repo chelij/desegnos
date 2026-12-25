@@ -30,7 +30,7 @@ fn request_history_uses_frozen_fields_even_when_markdown_changes() {
     );
     let element_id = element.id;
     let page_id = project.pages[0].id;
-    project.pages[0].sizes[0].elements.push(element);
+    project.pages[0].sizes[0].legacy_elements_mut().push(element);
     project.requests.push(PendingRequest {
         id: Uuid::new_v4(),
         text: "Use this exact text: ```json\n{}\n```".into(),

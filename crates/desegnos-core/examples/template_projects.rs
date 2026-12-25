@@ -18,7 +18,7 @@ fn main() {
                 Project::untitled(format!("{name} template"), Appearance::Light, template)
                     .expect("the start templates are valid");
             if let Some(page) = project.pages.first_mut() {
-                page.sizes[0].elements.push(empty_element(
+                page.sizes[0].legacy_elements_mut().push(empty_element(
                     ElementKind::Box,
                     Rect {
                         x: 24.0,
@@ -27,7 +27,7 @@ fn main() {
                         height: 180.0,
                     },
                 ));
-                page.sizes[0].elements.push(empty_element(
+                page.sizes[0].legacy_elements_mut().push(empty_element(
                     ElementKind::Text,
                     Rect {
                         x: 48.0,

@@ -1,6 +1,6 @@
 # Desegnos infinite canvas
 
-Date: 2026-10-27. The canvas format starts from scratch: old project files are not supported. Concept for the infinite canvas; [DESIGN.md](DESIGN.md) covers the editor UI and [GLOSSARY.md](GLOSSARY.md) names everything. Where this file and [PRODUCT.md](PRODUCT.md) disagree, PRODUCT.md wins.
+[Product direction](PRODUCT.md) defines the editing rules. See [Design](DESIGN.md) for controls and the [glossary](GLOSSARY.md) for terms. The [project map](docs/PROJECT_MAP.md) covers the current format and migration.
 
 ## Idea
 
@@ -34,26 +34,25 @@ One infinite canvas per project. Everything on it is visual: you place elements 
 - A layer is one element or a collection of elements (a group). Each layer carries its AI request history and context (attachments, reference items, pointers touching it), shown in Properties under the layer's own settings.
 - Users add elements by hand; the AI request box is the fallback for anything they would rather describe. Common elements sit in the tool strip; Insert lists every kind.
 - The Request tool works like a pointer by default: the cursor is an arrow, clicking anything targets it (Shift-click adds more, click again removes), and a request box appears beside the targets to type in. Enter sends it to the pending requests; Escape cancels.
-- A request can target anything on the canvas, two ways. **By area** (choose a shape in the tool's flyout): draw a request anywhere, over anything; whatever it covers (layers, part of a boundary, whole boundaries, reference items, pointers) is what the AI may change. A request over empty space inside a boundary makes new content there; over empty space outside every boundary it makes new reference. **By selection:** select any mix of things and press F (or Ctrl/Cmd+K); the request targets exactly the selection.
+- **By area**, draw where the result should go. **By selection**, select layers and press F or Mod+K. For example, select a card and ask for a separate animated background behind it.
 - A request area can be any shape. The Request tool's flyout offers Pick (the default), then Rectangle, Ellipse, Polygon and Freehand (lasso); coverage uses the real outline, not its bounding box. Any shape already on the canvas can define one: select a shape and press Shift+F to turn its outline into a request area (the shape itself stays).
-- A request's targets are its scope: the AI changes only those, plus what pointers from them grant. Requests show their targets highlighted while selected, and the AI's result replaces the request box with the edited or new layers; the request text moves into those layers' history.
+- See [request scope](PRODUCT.md#what-makes-it-different). Keep editing while a request runs. Apply independent edits together, preserve conflicting manual edits and show what the request proposed.
 
 ## Linked elements
 
 - A name is a label, not a link: naming a layer, or clearing its name, never links or detaches it. On a linked copy the name is the linked name every copy shares.
-- **Make linked** (Ctrl/Cmd+Alt+K) is its own action, on the selection bar and in Properties. On one layer it makes that layer a linked element; on several it joins them under one linked name. It uses the layer's name when it has one, otherwise the next free name; when copies differ in content it asks which copy wins. Every copy is then one element, so editing one edits all of them, across boundaries and sizes. Each copy keeps its own position.
-- Ctrl/Cmd+V shows a small inline choice at the paste point: Linked or Unlinked, with "Use as default". Once a default is set, Ctrl/Cmd+V uses it; Ctrl/Cmd+Shift+V always shows the choice.
-- Unlink (Ctrl/Cmd+Alt+B) detaches a copy. Elements with different structure (different element kinds or different children) cannot be linked and say so inline.
+- **Make linked** (Mod+Alt+K) is its own action, on the selection bar and in Properties. On one layer it makes that layer a linked element; on several it joins them under one linked name. It uses the layer's name when it has one, otherwise the next free name; when copies differ in content it asks which copy wins. Every copy is then one element, so editing one edits all of them, across boundaries and sizes. Each copy keeps its own position.
+- Mod+V shows a small inline choice at the paste point: Linked or Unlinked, with "Use as default". Once a default is set, Mod+V uses it; Mod+Shift+V always shows the choice.
+- Unlink (Mod+Alt+B) detaches a copy. Elements with different structure (different element kinds or different children) cannot be linked and say so inline.
 - The same linked element can sit in many places on the canvas and be used in different ways around it.
 
 ## Pointers
 
 - The comment is the spec. "Clicking a project opens it here" on a shelf → viewer pointer becomes behaviour.
-- **A pointer is intent and permission.** It can target anything: an element, a boundary, a reference item or an external URL. The comment says what is intended. A pointer's kind decides what it may do: **reference** (the default) lets the AI read the target as context only, and **change** (solid line with an arrowhead) lets it read and change the target within the project. Reference pointers draw dashed and thin. External URLs and reference items can only be read. Without a pointer, a request never reaches outside its own layer and boundary. A pointer is not a live copy; linked elements are for that.
+- A **reference** pointer (dashed) gives read-only context. A **change** pointer (solid arrow) lets generation change its target within the project. External URLs and reference items stay read-only. A pointer does not link copies.
 - The kind is a compact toggle in the comment editor; the line shows it, and generation and export read it wherever pointer permission is decided.
 - Simple pointers work visually on the canvas in Play: go to a boundary, show, hide, toggle, swap content. The AI recognises these from the comment. Everything else compiles at export.
 - The comment is written on the line. Zoomed out, it collapses to an icon.
-- Pointers can connect linked sizes of the same page, e.g. phone menu → desktop nav: "collapse this into a hamburger here".
 - Link lines: when a text or button element links to another boundary, a faint line draws itself; nobody draws those by hand.
 
 ## Clashes
@@ -77,16 +76,14 @@ Each export records a fingerprint of the code it made for every pointer. A point
 | Slide | PDF (deck) | Desegnos, directly | Order and transition |
 | Image | PNG or SVG | Desegnos, directly | Variant |
 
-For websites and app screens, export compiles the resolved element tree and linked-size overrides into ordinary HTML/CSS. Generate writes and caches change-pointer JavaScript. Export reuses it and builds only what is still missing. This path is implemented; responsive appearance and interaction quality still need the finished-example gate below. App-screen output is web files, not a native application package.
+Website and app-screen exports contain ordinary web files. The browser displays the layout for its viewport width. Test appearance and interaction in the [finished examples](#next-milestone-three-finished-examples).
 
 ## Layout and sizes
 
 - One canvas per project, saved in the project file.
-- Element positions and sizes are exact on the canvas. At export the resolved tree and linked sizes supply the HTML/CSS layout.
-- Each screen size is its own boundary (phone, tablet, desktop), linked to the others and laid out side by side. Linked sizes share their elements; each size can override position, size and style.
-- Two editing modes on linked sizes, chosen with the **This size / All sizes** control on the selection bar and in the Properties header while the boundary has more than one linked size. **This size** edits that size only; **All sizes** edits every linked size together. The selection highlights in every size it affects. Double-click still enters a group or edits text.
-- New elements are shared and visible in every linked size. Narrower sizes scale the horizontal position and shrink the width only when needed to fit. This size edits can hide an element in an individual size; hidden elements show a faint dashed placeholder until dismissed.
-- **Page** is the boundary for websites and app layouts. Each linked size has a height setting: **Grow** grows with content; **Fixed** keeps its height and scrolls overflow in web exports. Website and App screen remain starter templates with their existing desktop/tablet/phone sizes. Existing Screen projects keep their names, sizes, content and height behaviour; the editor presents them as Pages.
+- Each layout owns its layers and optional HTML, CSS and JavaScript. Editing Desktop leaves Mobile intact.
+- To reuse a design, ask “Adapt Desktop to Mobile”. The result has its own layer IDs. Undo the adaptation in one step.
+- A **Page** can have several layouts side by side. **Grow** follows content height. **Fixed** scrolls overflowing content in web exports.
 - Boundaries never overlap. Moving or growing one pushes its neighbours aside, so every element belongs to exactly one boundary.
 - Boundary **Background** uses the shared swatch and hex control, with white, off-white, light grey, dark grey, near-black and black presets. New boundaries start at `#ffffff`; new text and lines choose readable defaults from background luminance. The editor theme changes only the editor. Canvas and SVG/PNG/PDF/web exports use the boundary background.
 - The toolbar **Export** panel lists every boundary with Include, name, Page/Slide/Image and Page Preview controls. Click a name to select its boundary; Preview also works for excluded web/app boundaries. Folder and export/send controls follow the list.
@@ -100,7 +97,7 @@ For websites and app screens, export compiles the resolved element tree and link
 - Web exports set CSS `color-scheme` on `:root` and a matching meta tag. AI behaviour requests judge light/dark suitability from the boundary background and content colours; direct exports and invalid AI values use background luminance.
 - **Open in browser** serves the last export for a final check in a real browser.
 - **Minimap**: a small overview in the bottom-right corner draws every boundary and reference item with the visible viewport on top; click or drag it to move the view. It hides while the whole canvas fits on screen; Shift+M shows or hides it.
-- **Named views**: Layers lists saved cameras. Click one to glide back to it, double-click to rename it, and use '+' to save the current camera. Ctrl/Cmd+Alt+1–9 saves the current camera to that slot; Alt+1–9 returns to it.
+- **Named views**: Layers lists saved cameras. Click one to glide back to it, double-click to rename it, and use '+' to save the current camera. Mod+Alt+1–9 saves the current camera to that slot; Alt+1–9 returns to it.
 
 ## Import
 
@@ -116,31 +113,150 @@ Importing a website (address, folder, archive) renders it and converts it into e
 
 ## Keyboard
 
-Every tool and action has a shortcut, using the keys other design tools use.
+The canonical shortcut registry is `crates/desegnos-ui/assets/keymap.json`. **Mod** means Ctrl on Linux/Windows and Command (⌘) on macOS. Alt and Shift use the native ⌥ and ⇧ symbols in macOS UI; Ctrl always means the physical Control key.
+
+<!-- canonical-keymap:start -->
+### Tools (canvas)
 
 | Action | Keys |
 |---|---|
-| Select / Request / Boundary / Pointer / Text / Pan | V / F / B / P / T / H (hold Space to pan) |
-| Rectangle / Ellipse / Line / Image | R / O / L / Shift+Ctrl/Cmd+K |
-| Note (reference) | N |
-| Request on selection / request from a shape's outline | F / Shift+F |
-| Insert any element | Ctrl/Cmd+I |
-| Copy / Paste / Paste with choice / Duplicate | Ctrl/Cmd+C / V / Shift+V / D |
-| Copy style / Paste style / Paint format | Ctrl/Cmd+Alt+C / Ctrl/Cmd+Alt+V / Shift+Ctrl/Cmd+Alt+C |
-| Make linked / Unlink | Ctrl/Cmd+Alt+K / Ctrl/Cmd+Alt+B |
-| Group / Ungroup | Ctrl/Cmd+G / Shift+Ctrl/Cmd+G |
-| Bring forward / backward | Ctrl/Cmd+] / [ |
-| Select all / child / parent | Ctrl/Cmd+A / Enter / Shift+Enter |
-| Nudge / far nudge | Arrows / Shift+Arrows |
-| Delete | Delete or Backspace |
-| Zoom in / out / 100% / fit all / fit selection | Ctrl/Cmd+= / - / 0, Shift+1, Shift+2 |
-| Save view / go to view (slots 1–9) | Ctrl/Cmd+Alt+1–9 / Alt+1–9 |
-| Minimap | Shift+M |
-| Play / Preview export | Shift+Space / Ctrl/Cmd+Enter |
-| Hide panels | Ctrl/Cmd+\ |
-| Request on selection | Ctrl/Cmd+K |
-| Export | Ctrl/Cmd+E |
-| Undo / Redo | Ctrl/Cmd+Z / Shift+Ctrl/Cmd+Z |
+| Transform artwork | Q |
+| Select tool | V |
+| Boundary tool | B |
+| Request tool | F |
+| Request from a shape outline | Shift+F |
+| Text tool | T |
+| Rectangle tool | R |
+| Ellipse tool | O |
+| Line tool | L |
+| Pen tool | P |
+| Point editor tool | A |
+| Image tool | Mod+Shift+K |
+| Insert any element | Shift+I |
+| Pointer tool | W |
+| Note tool | N |
+| Pan tool | H |
+| Hold to pan | Space |
+| Hold to zoom | Z / Alt+Z |
+| Eyedropper | I |
+
+### File, tabs and app chrome
+
+| Action | Keys |
+|---|---|
+| New project | Mod+N |
+| Open project… | Mod+O |
+| Save | Mod+S |
+| Save as | Mod+Shift+S |
+| Close project | Mod+W |
+| Command palette | Mod+/ |
+| Keyboard shortcuts | F1 / Shift+/ |
+| Next project tab | Ctrl+Tab |
+| Previous project tab | Ctrl+Shift+Tab |
+| Preferences | Mod+, |
+
+### Edit, clipboard and typography
+
+| Action | Keys |
+|---|---|
+| Undo | Mod+Z |
+| Redo | Mod+Shift+Z / Ctrl+Y (Linux/Windows) |
+| Cut | Mod+X |
+| Copy | Mod+C |
+| Paste | Mod+V |
+| Paste with linked or unlinked choice | Mod+Shift+V |
+| Duplicate | Mod+D |
+| Copy style | Mod+Alt+C |
+| Paste style | Mod+Alt+V |
+| Paint format | Mod+Alt+Shift+C |
+| Link layers | Mod+Alt+K |
+| Unlink layers | Mod+Alt+B |
+| Delete selection | Delete / Backspace |
+| Rename selected layer | Mod+R / F2 |
+| Find and replace across project | Mod+Shift+F |
+| Toggle bold | Mod+B |
+| Toggle italic | Mod+I |
+| Increase font size | Mod+Shift+. |
+| Decrease font size | Mod+Shift+, |
+| Opacity 100% | 0 |
+| Opacity 10% | 1 |
+| Opacity 20% | 2 |
+| Opacity 30% | 3 |
+| Opacity 40% | 4 |
+| Opacity 50% | 5 |
+| Opacity 60% | 6 |
+| Opacity 70% | 7 |
+| Opacity 80% | 8 |
+| Opacity 90% | 9 |
+| Select all | Mod+A |
+| Select child | Enter |
+| Select parent | Shift+Enter |
+| Nudge | Arrows |
+| Far nudge | Shift+Arrows |
+| Toggle underline | Mod+U |
+| Find in Code drawer (Code drawer) | Mod+F |
+
+### Arrange, layout and components
+
+| Action | Keys |
+|---|---|
+| Flip horizontal | Shift+H |
+| Flip vertical | Shift+V |
+| Adapt layout | Mod+Alt+Shift+A |
+| Align left | Alt+A |
+| Align horizontal centres | Alt+H |
+| Align right | Alt+D |
+| Align top | Alt+W |
+| Align vertical centres | Alt+V |
+| Align bottom | Alt+S |
+| Distribute horizontally | Alt+Shift+H |
+| Distribute vertically | Alt+Shift+V |
+| Hide or show selection | Mod+Shift+H |
+| Lock or unlock selection | Mod+Shift+L |
+| Bring forward | Mod+] |
+| Send backward | Mod+[ |
+| Bring to front | Mod+Shift+] |
+| Send to back | Mod+Shift+[ |
+| Group | Mod+G |
+| Ungroup | Mod+Shift+G |
+| Wrap in Stack | Shift+A |
+| Combine: Union | Alt+Shift+U |
+| Combine: Subtract | Alt+Shift+S |
+| Combine: Intersect | Alt+Shift+I |
+| Combine: Exclude | Alt+Shift+E |
+
+### View, guides, Code and Run
+
+| Action | Keys |
+|---|---|
+| Zoom in | Mod+= |
+| Zoom out | Mod+- |
+| Zoom to 100% | Mod+0 / Shift+0 |
+| Fit all boundaries | Shift+1 |
+| Fit the selection | Shift+2 |
+| Show or hide the minimap | Shift+M |
+| Save the current view | Mod+Alt+1–9 |
+| Go to a saved view | Alt+1–9 |
+| Hide or show panels | Mod+\ |
+| Toggle rulers | Shift+R |
+| Toggle guides | Mod+; |
+| Lock guides | Mod+Alt+; |
+| Play | Shift+Space |
+| Preview export | Mod+Enter |
+| Request on selection | Mod+K |
+| Export… | Mod+E |
+| Next slide (presentation) | Right / Down / Space / PageDown |
+| Previous slide (presentation) | Left / Up / PageUp |
+| Toggle presenter notes (presentation) | N |
+| Stop presentation (presentation) | Escape |
+| Toggle grid | Mod+' |
+| Toggle snap | Mod+Shift+' |
+| Toggle Code drawer | Mod+\` |
+| Apply Code drawer edits (Code drawer) | Mod+Enter |
+
+<!-- canonical-keymap:end -->
+
+Code drawer Mod+Enter applies the focused Code buffer; Canvas Mod+Enter opens Preview. Text and Code inputs keep their own clipboard/history, including plain-text paste with Mod+Shift+V. F1 opens the shortcut sheet and Shift+/ (the ? key) does so on the canvas.
 
 Transform keys follow the conventions of Figma, Photoshop and Excel:
 
@@ -150,7 +266,7 @@ Transform keys follow the conventions of Figma, Photoshop and Excel:
 
 Holding Z turns the pointer into a zoom tool: drag a rectangle to zoom to fit it, or click to zoom one step at the pointer (Alt+Z+click zooms out). Middle-mouse drag pans from any tool without changing the selection. Escape cancels the armed format painter.
 
-Ctrl/Cmd+D duplicates and remembers the offset: move the copy, press Ctrl/Cmd+D again, and each new copy repeats the same offset until the selection changes. An Alt-drag duplicate followed by Ctrl/Cmd+D repeats that drag's offset too. Ctrl/Cmd+Alt+C copies the selected layer's style and Ctrl/Cmd+Alt+V pastes it over the selection (one undo step); Shift+Ctrl/Cmd+Alt+C arms the painter so the next clicked layer receives the style.
+Mod+D duplicates and remembers the offset: move the copy, press Mod+D again, and each new copy repeats the same offset until the selection changes. An Alt-drag duplicate followed by Mod+D repeats that drag's offset too. Mod+Alt+C copies the selected layer's style and Mod+Alt+V pastes it over the selection (one undo step); Mod+Shift+Alt+C arms the painter so the next clicked layer receives the style.
 
 ## Tools
 
@@ -186,7 +302,7 @@ Reviewed 2026-10-28 against the current working tree. **Implemented** means a co
 | Website | Implemented | Implemented | Implemented | Implemented |
 | App screen | Implemented | Implemented | Implemented (web files; native app packaging: Not yet) | Implemented |
 
-Design uses the shared element tree, properties, linked sizes and editing tools. [canvas_templates.rs](crates/desegnos-core/tests/canvas_templates.rs) checks starter geometry in `app_screen_and_social_image_are_single_fixed_screens`, `slide_deck_starts_with_three_slides_side_by_side` and `website_starts_with_linked_desktop_tablet_and_phone_sizes`; these are template checks, not design-quality proof. [elements_and_session.rs](crates/desegnos-core/tests/elements_and_session.rs) checks editing and undo with `insert_update_move_reparent_and_remove_are_one_undo_step_each`.
+[Template tests](crates/desegnos-core/tests/canvas_templates.rs) check starter geometry. [Native layout checks](tests/native/gpui-independent-layouts.mjs) exercise separate layouts and browser navigation. [Request history checks](tests/native/gpui-request-history.mjs) exercise adaptation, Undo and exported behaviour with a scripted provider.
 
 `slides_render_a_valid_pdf_and_images_render_png_and_svg` in [export.rs](crates/desegnos-core/tests/export.rs) asserts PNG signature/chunks, SVG dimensions, and a PDF header, page marker and EOF. These structural assertions do not prove appearance or a usable deck. No passing execution record for the current export changes was identified during this review.
 
@@ -202,14 +318,14 @@ Deliver three editable `.desegnos` sample projects with their ordinary exported 
 | --- | --- |
 | Social image | One 1080 × 1080 image boundary with final headline, supporting copy, supplied picture/logo and intentional typography, crop, spacing and colour. Edit text and move/resize an element; save and reopen with assets intact. Open PNG and eligible SVG independently; check dimensions, clipping, opacity, text and image appearance against the design. |
 | Short slide deck | Three 1920 × 1080 slides: title, content and closing slide, with consistent type, colours and imagery. Edit copy and layout on one slide without changing the others. Save and reopen all three; open the PDF independently and check slide order, page dimensions, text, images and clipping. Record any unsupported transition rather than presenting it as shipped. |
-| Responsive two-page website | Finished Home and About boundaries with linked desktop/tablet/390 px phone sizes, shared navigation, real copy and packaged assets. Exercise This size / All sizes edits and one pointer interaction; save and reopen with overrides and links intact. Export, open both pages in a browser, check local navigation, keyboard focus, pointer behaviour, content order and overflow at named and intermediate widths, then re-export after reopening. |
+| Responsive two-page website | Design Home and About for desktop, tablet and a 390 px phone with real copy, navigation and local assets. Adapt one layout, then edit it independently. Save, reopen and verify the others stayed intact. Export twice. Check navigation, keyboard focus, pointer behaviour, content order and overflow at named and intermediate widths. |
 
-The [release plan](RELEASE_PLAN.md) uses these examples as the next preview gate. The [generation benchmark](docs/GENERATION_BENCHMARK.md) separately measures provider quality; file validity and build success do not satisfy either appearance gate.
+The [release plan](RELEASE_PLAN.md) uses these examples as the next preview gate; file validity and build success do not satisfy the appearance gate.
 
 ### Sizing and shared styles
 
-Every element has independent width and height modes: Fixed keeps its dimensions, Hug fits text or children, and Fill takes the available space. In a stack, Fill shares the remaining main-axis space and fills the cross axis; in a grid it fills its cell. In free layout it reaches the parent's edge from its offset. Optional minimum and maximum dimensions constrain every mode. These visual settings live in `ElementStyle.sizing`, so linked-size style overrides carry them too. Properties places the mode beside each dimension; Min / max reveals the optional limits.
+Every element has independent width and height modes: Fixed keeps its dimensions, Hug fits text or children, and Fill takes the available space. In a stack, Fill shares the remaining main-axis space and fills the cross axis; in a grid it fills its cell. In free layout it reaches the parent's edge from its offset. Optional minimum and maximum dimensions constrain every mode. These visual settings live in `ElementStyle.sizing`. Properties places the mode beside each dimension; Min / max reveals the optional limits.
 
-A selected linked boundary's Properties panel offers Responsive preview, with a width slider and pixel value between its narrowest and widest named sizes. The nearest named size at or below that width supplies the overrides, matching CSS min-width breakpoints. This preview changes no project data or history. It stays visible after release; Reset, Escape in the control, changing selection, or editing the project returns to the named width.
+Responsive preview uses the widest layout that fits, or the narrowest layout if none fits. Preview leaves saved layouts and history unchanged.
 
-`Project.styles` contains named colour and text styles. A layer can reference colours for its fill, stroke and text, plus one text style for typography. References resolve after size overrides for canvas, image/slide rendering and website CSS. Style edits update every reference; deleting a style preserves each reference's current resolved appearance as local properties. Add, update and remove commands each form one undo step. Properties offers style selection and creation; the dock's Styles section edits names and values and deletes styles.
+`Project.styles` contains named colour and text styles. A layer can reference colours for its fill, stroke and text, plus one text style for typography. References resolve for canvas, image/slide rendering and website CSS. Style edits update every reference; deleting a style preserves each reference's current resolved appearance as local properties. Add, update and remove commands each form one undo step. Properties offers style selection and creation; the dock's Styles section edits names and values and deletes styles.

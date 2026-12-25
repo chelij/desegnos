@@ -166,7 +166,7 @@ fn apply_generation_assigns_ids_records_history_clears_pending_and_classifies_pl
     assert!(!child.id.is_nil());
     assert_eq!(child.text, "Hello");
     assert_ne!(child.id, target);
-    assert_ne!(child.id, project.pages[0].base_size().elements[1].id);
+    assert_ne!(child.id, project.pages[0].base_size().elements()[1].id);
     assert_eq!(target_element.meta.requests.len(), 1);
     assert_eq!(
         target_element.meta.requests[0].prompt,
@@ -241,7 +241,8 @@ fn a_reviewed_choice_of_a_verified_cc0_candidate_imports_only_the_chosen_picture
 
 #[test]
 fn candidate_validation_rejects_scope_escape_duplicates_and_wrong_identity() {
-    let (project, page, target, outsider) = setup();
+    let (mut project, page, target, outsider) = setup();
+    project.generation_mode = desegnos_core::GenerationMode::Element;
     let pointer = project.pointers[0].id;
     let snapshot = project.prepare_requirements().unwrap();
 
@@ -557,7 +558,13 @@ fn set_behaviour_validates_scope_and_creates_updates_removes_in_one_undo_step() 
                 behaviour: "Move".into(),
             }];
             if destination != "boundary" || words == "Follow the mouse" {
-                assert!(escaped.validate(&snapshot, &project).is_err());
+                let mut strict_project = project.clone();
+                strict_project.generation_mode = desegnos_core::GenerationMode::Element;
+                let strict_snapshot = strict_project.prepare_requirements().unwrap();
+                let mut strict_escaped = escaped.clone();
+                strict_escaped.job_id = strict_snapshot.job_id;
+                strict_escaped.requirements_sha256 = strict_snapshot.sha256.clone();
+                assert!(strict_escaped.validate(&strict_snapshot, &strict_project).is_err());
             }
             let mut session = Session::new(project.clone()).unwrap();
             let before = session.history().position;
@@ -764,7 +771,7 @@ fn a_layer_request_and_a_boundary_request_on_a_blank_page_both_travel() {
         Command::AddCanvasPage {
             name: "About".into(),
             path: "/about".into(),
-            size: PageSize {
+            size: desegnos_core::StoredPageSize {
                 elements: Default::default(),
                 code: None,
                 id: about,
@@ -774,14 +781,14 @@ fn a_layer_request_and_a_boundary_request_on_a_blank_page_both_travel() {
                 kind: BoundaryKind::Page,
                 x: 0.0,
                 y: 1000.0,
-            },
+            }.into(),
             moves: vec![],
             reference: vec![],
         },
     );
     let blank_page = project.pages.last().unwrap().id;
     assert_eq!(blank_page, project.pages[1].id);
-    assert!(project.page(blank_page).unwrap().base_size().elements.is_empty());
+    assert!(project.page(blank_page).unwrap().base_size().elements().is_empty());
     let project = add_request(
         &project,
         "Build this page from the project brief.",
@@ -886,7 +893,7 @@ fn a_website_page_grows_downward_to_fit_inserted_layers() {
     let size = applied.page(page).unwrap().base_size();
     assert_eq!(size.height, 1291);
     assert_eq!(size.width, 800);
-    assert_eq!(applied.page(page).unwrap().base_size().elements.len(), 2);
+    assert_eq!(applied.page(page).unwrap().base_size().elements().len(), 2);
     assert_eq!(applied.revision, project.revision + 1);
 
     let mut session = Session::new(project.clone()).unwrap();
@@ -902,7 +909,7 @@ fn a_website_page_grows_downward_to_fit_inserted_layers() {
         session.project().page(page).unwrap().base_size().height,
         600
     );
-    assert!(session.project().page(page).unwrap().base_size().elements.is_empty());
+    assert!(session.project().page(page).unwrap().base_size().elements().is_empty());
     session.redo().unwrap();
     assert_eq!(
         session.project().page(page).unwrap().base_size().height,
@@ -927,7 +934,7 @@ fn a_boundary_request_answered_with_its_page_id_as_the_layer_is_normalized_and_a
     let applied =
         apply_generation_output(&project, &snapshot, &reply, &[], &BTreeMap::new()).unwrap();
     assert_eq!(applied.page(page).unwrap().base_size().height, 720);
-    assert_eq!(applied.page(page).unwrap().base_size().elements.len(), 1);
+    assert_eq!(applied.page(page).unwrap().base_size().elements().len(), 1);
 }
 
 #[test]
@@ -1007,7 +1014,7 @@ fn a_boundary_request_answered_with_insert_on_its_page_id_becomes_a_boundary_ins
     let applied =
         apply_generation_output(&project, &snapshot, &reply, &[], &BTreeMap::new()).unwrap();
     assert_eq!(applied.page(page).unwrap().base_size().height, 760);
-    assert_eq!(applied.page(page).unwrap().base_size().elements.len(), 2);
+    assert_eq!(applied.page(page).unwrap().base_size().elements().len(), 2);
 }
 
 #[test]
@@ -1031,7 +1038,7 @@ fn a_boundary_request_answered_with_insert_on_an_unrelated_layer_is_still_reject
 
     let error = reply.validate(&snapshot, &project).unwrap_err().to_string();
     assert!(error.contains("inserted outside its request"), "{error}");
-    assert!(project.page(page).unwrap().base_size().elements.is_empty());
+    assert!(project.page(page).unwrap().base_size().elements().is_empty());
 }
 
 #[test]
@@ -1086,6 +1093,24 @@ fn a_boundary_behaviour_from_a_generation_reply_is_planned_for_export() {
     assert_eq!(plan.pointers.len(), 1);
     assert_eq!(plan.pointers[0].id, pointer.id);
     assert_eq!(plan.pointers[0].comment, behaviour);
+
+    // Treat this generated page as an existing project on the next Open.
+    // It exercises adjacent interaction hooks, nested authored sections and
+    // pending generated-behaviour ownership together rather than as toy layers.
+    let canonical=desegnos_core::prepare_document_open(&applied).unwrap_or_else(|| panic!(
+        "generated website is not losslessly convertible: {:?}",
+        desegnos_core::prepare_document_projects(&applied).err(),
+    ));
+    assert!(canonical.has_only_document_layouts());
+    assert_eq!(canonical.pointers,applied.pointers);
+    assert_eq!(canonical.pointer_states(),applied.pointer_states());
+    for layout in &page.sizes {
+        let previous=desegnos_core::CanvasDocument::for_editor_layout(&applied,page.id,layout.id).unwrap();
+        let current=desegnos_core::CanvasDocument::for_editor_layout(&canonical,page.id,layout.id).unwrap();
+        assert_eq!(previous.css,current.css,"layout {}",layout.label);
+        assert_eq!(previous.js,current.js,"layout {}",layout.label);
+        assert_eq!(previous.assets,current.assets,"layout {}",layout.label);
+    }
 }
 
 #[test]
@@ -1154,7 +1179,7 @@ fn a_slide_or_image_boundary_still_rejects_a_layer_below_its_height() {
         );
         assert!(error.contains("800x600"), "{output:?}: {error}");
         assert_eq!(project.page(page).unwrap().base_size().height, 600);
-        assert!(project.page(page).unwrap().base_size().elements.is_empty());
+        assert!(project.page(page).unwrap().base_size().elements().is_empty());
     }
 }
 
@@ -1397,7 +1422,7 @@ fn multiple_blank_boundaries() -> (Project, Vec<Uuid>, Uuid) {
             Command::AddCanvasPage {
                 name: (*name).into(),
                 path: format!("/{name}"),
-                size: PageSize {
+                size: desegnos_core::StoredPageSize {
                     elements: Default::default(),
                     code: None,
                     id: Uuid::new_v4(),
@@ -1407,7 +1432,7 @@ fn multiple_blank_boundaries() -> (Project, Vec<Uuid>, Uuid) {
                     kind: BoundaryKind::Page,
                     x: 0.0,
                     y: 1000.0 * (index + 1) as f64,
-                },
+                }.into(),
                 moves: vec![],
                 reference: vec![],
             },
@@ -1477,7 +1502,7 @@ fn one_invalid_operation_is_dropped_while_other_operations_apply() {
     let applied =
         apply_generation_output(&project, &snapshot, &reply, &[], &BTreeMap::new()).unwrap();
     for page_id in pages {
-        assert_eq!(applied.page(page_id).unwrap().base_size().elements.len(), 1);
+        assert_eq!(applied.page(page_id).unwrap().base_size().elements().len(), 1);
     }
     assert!(applied.requests.is_empty());
 }
@@ -1488,12 +1513,12 @@ fn a_boundary_reply_keeps_valid_edits_when_advisory_feedback_names_an_unrequeste
     let project = apply(&project, Command::AddCanvasPage {
         name: "Context only".into(),
         path: "/context-only".into(),
-        size: PageSize {
+        size: desegnos_core::StoredPageSize {
             elements: Default::default(),
             code: None,
             id: Uuid::new_v4(), label: "Desktop".into(), width: 800, height: 600,
             kind: BoundaryKind::Page, x: 0.0, y: 3000.0,
-        },
+        }.into(),
         moves: vec![],
         reference: vec![],
     });
@@ -1537,7 +1562,7 @@ fn a_boundary_reply_keeps_valid_edits_when_advisory_feedback_names_an_unrequeste
     assert!(offers.iter().any(|event| event.message.contains("Remove the layer")
         && event.element_id == Some(outside_layer)));
     let applied = apply_generation_output(&project, &snapshot, &reply, &[], &BTreeMap::new()).unwrap();
-    assert_eq!(applied.page(pages[0]).unwrap().base_size().elements.len(), 1);
+    assert_eq!(applied.page(pages[0]).unwrap().base_size().elements().len(), 1);
     assert!(applied.element(outside_layer).is_some());
 }
 
@@ -1545,7 +1570,7 @@ fn a_boundary_reply_keeps_valid_edits_when_advisory_feedback_names_an_unrequeste
 fn partial_updates_keep_authorized_patches_and_discard_unused_image_requests() {
     let (mut project, pages, request) = multiple_blank_boundaries();
     let in_scope = Uuid::new_v4();
-    project.pages[0].sizes[0].elements.push(element(
+    project.pages[0].sizes[0].legacy_elements_mut().push(element(
         in_scope, ElementKind::Text, rect(0.0, 0.0, 100.0, 50.0),
     ));
     let unknown = Uuid::new_v4();
@@ -1570,7 +1595,7 @@ fn partial_updates_keep_authorized_patches_and_discard_unused_image_requests() {
     assert!(events.iter().any(|event| event.kind == ValidationEventKind::OutsideRequestSuggestion
         && event.element_id == Some(unknown)));
     let applied = apply_generation_output(&project, &snapshot, &reply, &[], &BTreeMap::new()).unwrap();
-    assert_eq!(applied.page(pages[0]).unwrap().base_size().elements[0].text, "Kept");
+    assert_eq!(applied.page(pages[0]).unwrap().base_size().elements()[0].text, "Kept");
 }
 
 #[test]
@@ -1623,9 +1648,9 @@ fn untouched_boundaries_get_one_narrowed_follow_up_then_stop_on_an_empty_answer(
     let applied =
         apply_generation_output(&next, &retry_snapshot, &empty, &[], &BTreeMap::new()).unwrap();
     assert!(applied.requests.is_empty());
-    assert_eq!(applied.page(pages[0]).unwrap().base_size().elements.len(), 1);
-    assert!(applied.page(pages[1]).unwrap().base_size().elements.is_empty());
-    assert!(applied.page(pages[2]).unwrap().base_size().elements.is_empty());
+    assert_eq!(applied.page(pages[0]).unwrap().base_size().elements().len(), 1);
+    assert!(applied.page(pages[1]).unwrap().base_size().elements().is_empty());
+    assert!(applied.page(pages[2]).unwrap().base_size().elements().is_empty());
 }
 
 #[test]
@@ -1660,7 +1685,7 @@ fn a_follow_up_cannot_duplicate_content_on_an_already_completed_boundary() {
         1
     );
     let applied = apply_generation_output(&next, &snapshot, &reply, &[], &BTreeMap::new()).unwrap();
-    assert_eq!(applied.page(pages[0]).unwrap().base_size().elements.len(), 1);
+    assert_eq!(applied.page(pages[0]).unwrap().base_size().elements().len(), 1);
     assert!(applied.requests.is_empty());
 }
 
@@ -1744,7 +1769,7 @@ fn operations_depending_on_a_missing_parent_are_dropped_without_losing_other_con
     let applied =
         apply_generation_output(&project, &snapshot, &reply, &[], &BTreeMap::new()).unwrap();
     assert!(applied.element(parent).is_none());
-    assert_eq!(applied.page(pages[1]).unwrap().base_size().elements.len(), 1);
+    assert_eq!(applied.page(pages[1]).unwrap().base_size().elements().len(), 1);
 }
 
 #[test]
@@ -1809,7 +1834,7 @@ fn operation_bounds_errors_reach_recovery_instead_of_rejecting_during_json_parsi
     );
     let applied =
         apply_generation_output(&project, &snapshot, &reply, &[], &BTreeMap::new()).unwrap();
-    assert_eq!(applied.page(pages[1]).unwrap().base_size().elements.len(), 1);
+    assert_eq!(applied.page(pages[1]).unwrap().base_size().elements().len(), 1);
 }
 
 fn set_page(
@@ -1953,7 +1978,7 @@ fn a_minimal_page_fill_patch_is_repaired_before_typed_style_parsing() {
     let applied =
         apply_generation_output(&project, &snapshot, &reply, &[], &BTreeMap::new()).unwrap();
     assert_eq!(applied.page(page).unwrap().background, "#05060b");
-    assert!(applied.page(page).unwrap().base_size().elements.is_empty());
+    assert!(applied.page(page).unwrap().base_size().elements().is_empty());
 }
 
 #[test]
@@ -2013,7 +2038,7 @@ fn page_links_resolve_after_page_edits_even_in_a_later_request() {
         .unwrap();
     let applied =
         apply_generation_output(&project, &snapshot, &reply, &[], &BTreeMap::new()).unwrap();
-    let nav = &applied.page(pages[0]).unwrap().base_size().elements[0];
+    let nav = &applied.page(pages[0]).unwrap().base_size().elements()[0];
     for element in &nav.children {
         assert_eq!(element.url.as_deref(), Some("/artists"));
     }
@@ -2095,7 +2120,7 @@ fn page_patch_repair_does_not_bypass_scope_or_accept_non_colour_fills() {
         applied.page(pages[1]).unwrap(),
         project.page(pages[1]).unwrap()
     );
-    assert_eq!(applied.page(pages[0]).unwrap().base_size().elements.len(), 1);
+    assert_eq!(applied.page(pages[0]).unwrap().base_size().elements().len(), 1);
 }
 
 #[test]

@@ -1,11 +1,14 @@
 //! Read-only isolation for the old shared tree. Modern model types do not own overrides.
+use super::collect_ids;
+#[cfg(feature = "legacy-layout-fixtures")]
 use super::{
-    LayoutIds, code_ids, collect_ids, materialize, non_element_ids, remap_project_targets,
+    LayoutIds, code_ids, materialize, non_element_ids, remap_project_targets,
 };
+#[cfg(feature = "legacy-layout-fixtures")]
+use crate::{Project, ReferenceKind, model::SCHEMA_VERSION};
 use crate::{
-    Element, ElementLayout, ElementStyle, Error, LinkedDefinition, Project, ProjectStyles, Rect,
-    ReferenceKind, Result, elements::resolved_instance, limits, model::SCHEMA_VERSION,
-    validation::ensure,
+    Element, ElementLayout, ElementStyle, Error, LinkedDefinition, ProjectStyles, Rect,
+    Result, elements::resolved_instance, limits, validation::ensure,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -119,6 +122,7 @@ fn collect_overrides(node: &mut Value, out: &mut Overrides) -> Result<()> {
 
 /// Take only legacy rendering data out of the JSON. Reuse strict modern serde
 /// for all shared fields instead of duplicating Project, Page, or Element.
+#[cfg(feature = "legacy-layout-fixtures")]
 pub fn decode_v14_layouts(mut raw: Value) -> Result<Project> {
     ensure(
         raw.get("schemaVersion").and_then(Value::as_u64)
@@ -198,6 +202,7 @@ pub fn decode_v14_layouts(mut raw: Value) -> Result<Project> {
     migrate(source, &pages, &references)
 }
 
+#[cfg(feature = "legacy-layout-fixtures")]
 fn validate_tree(
     nodes: &[Element],
     source: &Project,
@@ -345,6 +350,7 @@ fn remap_reference_children(
     }
 }
 
+#[cfg(feature = "legacy-layout-fixtures")]
 fn expanded_count(project: &Project, nodes: &[Element]) -> usize {
     fn tree_count(nodes: &[Element]) -> usize {
         nodes
@@ -365,6 +371,7 @@ fn expanded_count(project: &Project, nodes: &[Element]) -> usize {
         .sum()
 }
 
+#[cfg(feature = "legacy-layout-fixtures")]
 fn check_source(
     source: &Project,
     pages: &BTreeMap<Uuid, Overrides>,
@@ -375,7 +382,7 @@ fn check_source(
     let mut estimated = 0;
     for page in &source.pages {
         let sizes = page.sizes.iter().map(|size| size.id).collect();
-        let roots = &page.base_size().elements;
+        let roots = &page.base_size().elements();
         validate_tree(
             roots,
             source,
@@ -411,6 +418,7 @@ fn check_source(
     )
 }
 
+#[cfg(feature = "legacy-layout-fixtures")]
 fn migrate(
     source: Project,
     pages: &BTreeMap<Uuid, Overrides>,
@@ -421,8 +429,8 @@ fn migrate(
     let fixed = non_element_ids(&source);
     let mut reserved = fixed.clone();
     for page in &source.pages {
-        collect_ids(&page.base_size().elements, &mut reserved);
-        reserved.extend(code_ids(page.base_size().code.as_ref()));
+        collect_ids(&page.base_size().elements(), &mut reserved);
+        reserved.extend(code_ids(page.base_size().code().map(|source| source.as_ref())));
     }
     let mut used = fixed.clone();
     let mut maps = LayoutIds::new();
@@ -432,7 +440,7 @@ fn migrate(
         bases.insert(before.id, base.id);
         for size in &mut after.sizes {
             let roots = base
-                .elements
+                .elements()
                 .iter()
                 .map(|node| {
                     projected(
@@ -448,7 +456,7 @@ fn migrate(
             let ids = materialize(
                 size,
                 roots,
-                base.code.as_ref(),
+                base.code().map(|source| source.as_ref()),
                 source.id,
                 before.id,
                 size.id == base.id,

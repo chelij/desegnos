@@ -179,7 +179,7 @@ fn collect_text_files(
     Ok(())
 }
 
-pub fn write_export_into(root: &Path, export: &WebsiteExport) -> Result<()> {
+pub fn write_export_into(root: &Path, export: &WebsiteExport, durable: bool) -> Result<()> {
     validate(export)?;
     let metadata = fs::symlink_metadata(root).map_err(io)?;
     if !metadata.is_dir() || metadata.file_type().is_symlink() {
@@ -196,7 +196,9 @@ pub fn write_export_into(root: &Path, export: &WebsiteExport) -> Result<()> {
             .open(&path)
             .map_err(io)?;
         file.write_all(bytes).map_err(io)?;
-        file.sync_all().map_err(io)?;
+        if durable {
+            file.sync_all().map_err(io)?;
+        }
     }
     Ok(())
 }

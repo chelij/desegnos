@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, Metadata},
-    path::Path,
+    path::{Path, PathBuf},
 };
 use uuid::Uuid;
 use zip::ZipArchive;
@@ -269,26 +269,41 @@ impl Collector {
             })
             .map(|page| (page.path.clone(), page))
             .collect();
+        let needs_photo_pages = self
+            .photos
+            .iter()
+            .any(|item| item.photo.source_pages.is_empty());
+        let page_indexes: Vec<(&desegnos_core::SourcePageRef, desegnos_core::PageImageIndex)> =
+            if needs_photo_pages {
+                files
+                    .iter()
+                    .filter_map(|file| {
+                        let source_page = file.source_page.as_ref()?;
+                        let text = file.text.as_deref()?;
+                        Some((
+                            source_page,
+                            desegnos_core::PageImageIndex::new(&file.name, text),
+                        ))
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
         for item in &mut self.photos {
             if item.photo.source_pages.is_empty() {
-                item.photo.source_pages = files
-                    .iter()
-                    .filter(|file| {
-                        file.source_page.is_some()
-                            && file.text.as_deref().is_some_and(|text| {
-                                self.photo_aliases
-                                    .get(&item.photo.sha256)
-                                    .is_some_and(|aliases| {
-                                        aliases.iter().any(|name| {
-                                            desegnos_core::page_references_image(
-                                                &file.name, text, name,
-                                            )
-                                        })
-                                    })
+                item.photo.source_pages = self
+                    .photo_aliases
+                    .get(&item.photo.sha256)
+                    .map(|aliases| {
+                        page_indexes
+                            .iter()
+                            .filter(|(_, index)| {
+                                aliases.iter().any(|name| index.references_image(name))
                             })
+                            .map(|(source_page, _)| (*source_page).clone())
+                            .collect()
                     })
-                    .filter_map(|file| file.source_page.clone())
-                    .collect();
+                    .unwrap_or_default();
             }
             for reference in &item.photo.source_pages {
                 if let Some(page) = pages.get_mut(&reference.path) {
@@ -363,13 +378,32 @@ pub fn collect_identity_source(path: &Path) -> Result<IdentitySource> {
     let mut collector = Collector::default();
     if metadata.is_dir() {
         let root = path.canonicalize().map_err(io)?;
-        collect_folder(&root, &root, &mut 0, &mut collector, false)?;
+        let mut pending_photos = Vec::new();
+        collect_folder(
+            &root,
+            &root,
+            &mut 0,
+            &mut collector,
+            false,
+            &mut pending_photos,
+        )?;
         if source_routes(&collector.inventory, &collector.candidates).is_empty() {
-            collector.photos.clear();
-            collector.photo_aliases.clear();
+            pending_photos.clear();
             collector.candidates.clear();
             collector.collected_bytes = 0;
-            collect_folder(&root, &root, &mut 0, &mut collector, true)?;
+            collect_folder(
+                &root,
+                &root,
+                &mut 0,
+                &mut collector,
+                true,
+                &mut pending_photos,
+            )?;
+        }
+        for (photo_name, photo_path, photo_metadata) in pending_photos {
+            let bytes =
+                read_source_file(&root, &photo_path, &photo_metadata, MAX_PHOTO_FILE_BYTES)?;
+            collector.add_photo(photo_name, &bytes);
         }
     } else if metadata.is_file() {
         match extension(&name).as_str() {
@@ -412,6 +446,7 @@ fn collect_folder(
     entries: &mut usize,
     collector: &mut Collector,
     include_build: bool,
+    pending_photos: &mut Vec<(String, PathBuf, Metadata)>,
 ) -> Result<()> {
     let mut children = Vec::new();
     for child in fs::read_dir(directory).map_err(io)? {
@@ -439,13 +474,19 @@ fn collect_folder(
         {
             collector.skip(&name, SkipReason::NotNeeded);
         } else if metadata.is_dir() {
-            collect_folder(root, &path, entries, collector, include_build)?;
+            collect_folder(
+                root,
+                &path,
+                entries,
+                collector,
+                include_build,
+                pending_photos,
+            )?;
         } else if metadata.is_file() && is_photo(&name) {
             if metadata.len() > MAX_PHOTO_FILE_BYTES as u64 {
                 collector.skip(&name, SkipReason::OverLimit);
             } else {
-                let bytes = read_source_file(root, &path, &metadata, MAX_PHOTO_FILE_BYTES)?;
-                collector.add_photo(name, &bytes);
+                pending_photos.push((name, path, metadata));
             }
         } else if metadata.is_file() && relevant(&name) {
             if metadata.len() > MAX_TEXT_BYTES as u64 {

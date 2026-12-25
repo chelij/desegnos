@@ -124,7 +124,7 @@ impl AppView {
                 "cancel-import",
                 "Stop import",
                 |s, _, cx| {
-                    s.import_web = None;
+                    s.import_worker = None;
                     s.import_html = None;
                     s.cache.remove("import-token");
                     s.clear_import_progress();
@@ -284,7 +284,7 @@ impl AppView {
         content
     }
     fn start_website_capture(&mut self, cx: &mut Context<Self>) {
-        if self.import_web.is_some() || self.import_html.is_some() {
+        if self.import_worker.is_some() || self.import_html.is_some() {
             return;
         }
         self.clear_import_progress();
@@ -315,54 +315,103 @@ impl AppView {
         self.cache.insert("import-token".into(), json!(token));
         self.cache
             .insert("import-project".into(), json!(self.session.project().id));
+        let Some(site_base) = source["extractorUrl"].as_str().and_then(|raw| {
+            preview_cef::loopback_origin(raw)?;
+            let without_query = raw.split(['?', '#']).next()?;
+            let slash = without_query.rfind('/')?;
+            Some(without_query[..=slash].to_owned())
+        }) else {
+            self.error = Some("The website import server address is invalid.".into());
+            cx.notify();
+            return;
+        };
         let config = script_json(&json!({"token":token,"source":source,"pages":pages}));
-        self.import_html = Some(format!(
-            r#"<!doctype html><style>body{{margin:0}}iframe{{border:0}}</style><script>
-const config={config};const post=(event,payload={{}})=>window.ipc.postMessage(JSON.stringify({{event,token:config.token,...payload}}));
-async function capture(page,width){{return new Promise((resolve,reject)=>{{const id=Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,'0')).join(''),frame=document.createElement('iframe');frame.width=width;frame.height=width>=700?900:844;frame.sandbox='allow-scripts allow-same-origin';let timer=setTimeout(()=>done('That page took too long to render.'),32000);
-function done(error,value){{clearTimeout(timer);removeEventListener('message',message);frame.remove();error?reject(Error(error)):resolve(value);}}
-function message(e){{if(e.source!==frame.contentWindow||e.origin!==new URL(config.source.extractorUrl).origin||e.data?.id!==id)return;if(e.data.type==='desegnos-extract'){{let c=e.data.capture;c.site=config.source.name;c.route=page.route;c.scripts=c.scripts.map(s=>({{...s,src:s.src?.startsWith(config.source.baseUrl)?s.src.slice(config.source.baseUrl.length):s.src}}));done(null,c);}}else if(e.data.type==='desegnos-extract-error')done(e.data.message);}}
-addEventListener('message',message);frame.src=config.source.extractorUrl+'?id='+encodeURIComponent(id)+'&url='+encodeURIComponent(page.url)+'&width='+width;document.body.append(frame);}});}}
-addEventListener('DOMContentLoaded',async()=>{{let captures=[],warnings=[];for(let i=0;i<config.pages.length;i++){{const page=config.pages[i];post('import-progress',{{message:'Rendering '+(page.title||page.route)+' ('+(i+1)+'/'+config.pages.length+')'}});for(const width of [1440,390]){{try{{captures.push(await capture(page,width));}}catch(error){{warnings.push(page.route+': '+error.message);}}}}}}post('import-captured',{{captures,warnings}});}});
-</script>"#
-        ));
+        self.import_html = Some((site_base, config));
         cx.notify();
     }
     pub(super) fn clear_import_progress(&mut self) {
         self.cache.remove("import-progress");
     }
     pub(super) fn open_import_browser(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(html) = self.import_html.take() else {
+        let Some((origin, config)) = self.import_html.take() else {
             return;
         };
-        let messages = self.messages.clone();
-        let host = browser::BrowserHost::background();
-        let builder = wry::WebViewBuilder::new()
-            .with_html(html)
-            .with_bounds(wry::Rect {
-                position: wry::dpi::LogicalPosition::new(0., 0.).into(),
-                size: wry::dpi::LogicalSize::new(1., 1.).into(),
-            })
-            .with_ipc_handler(move |r| {
-                if let Ok(value) = serde_json::from_str(r.body()) {
-                    messages.borrow_mut().push(value);
-                }
-            });
-        let built = if host.is_gtk() {
-            host.build(builder)
-        } else {
-            browser::BrowserView::build_embedded(window, builder)
+        let Some(binary) = canvas_worker::executable() else {
+            self.error = Some("The bundled CEF website renderer was not found.".into());
+            cx.notify();
+            return;
         };
-        match built {
-            Ok(web) => {
-                let _ = web.set_visible(false);
-                self.import_web = Some(web);
+        let viewport = canvas_worker::Viewport {
+            width: 1440,
+            height: 900,
+            dpr: 1.0,
+        };
+        let (worker, inbox) =
+            match canvas_worker::Worker::start_preview(binary, viewport, false, true, &origin, "") {
+                Ok(pair) => pair,
+                Err(e) => {
+                    self.error = Some(format!("The website renderer couldn't open: {e}"));
+                    cx.notify();
+                    return;
+                }
+            };
+        let host_url = format!("{origin}__desegnos_import.html");
+        worker.send(json!({
+            "cmd": "load",
+            "url": host_url,
+            "width": 1440,
+            "height": 900,
+            "scale": 1.0,
+        }));
+        let session = Uuid::new_v4();
+        self.import_worker = Some((session, worker));
+        let mut started = false;
+        cx.spawn_in(window, async move |entity, cx| {
+            while let Some((events, _paint)) = inbox.next().await {
+                let keep = entity
+                    .update_in(cx, |app, _, cx| {
+                        if !app
+                            .import_worker
+                            .as_ref()
+                            .is_some_and(|(id, _)| *id == session)
+                        {
+                            return false;
+                        }
+                        for event in events {
+                            match event {
+                                canvas_worker::Event::Ipc(body) => {
+                                    if let Ok(value) = serde_json::from_str::<Value>(&body) {
+                                        if value["event"] == "import-host-ready" && !started {
+                                            started = true;
+                                            if let Some((_, w)) = &app.import_worker {
+                                                w.script(format!("window.startImport({config})"));
+                                            }
+                                            continue;
+                                        }
+                                        app.browser_message(value, cx);
+                                    }
+                                }
+                                canvas_worker::Event::Error(err) => {
+                                    app.import_worker = None;
+                                    app.clear_import_progress();
+                                    app.error = Some(format!("Website import failed: {err}"));
+                                    cx.notify();
+                                    return false;
+                                }
+                                canvas_worker::Event::Ready => {}
+                            }
+                        }
+                        app.import_worker
+                            .as_ref()
+                            .is_some_and(|(id, _)| *id == session)
+                    })
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
             }
-            Err(e) => {
-                self.error = Some(format!("The website renderer couldn't open: {e}"));
-                cx.notify();
-            }
-        }
+        })
+        .detach();
     }
     pub(super) fn browser_message(&mut self, row: Value, cx: &mut Context<Self>) {
         if row["event"] == "preview-link"
@@ -385,7 +434,7 @@ addEventListener('DOMContentLoaded',async()=>{{let captures=[],warnings=[];for(l
         }
         if row["event"] == "preview-escape" && self.cache.get("preview-token") == row.get("token") {
             self.cache.remove("playing-preview");
-            self.web = None;
+            self.close_preview_cef();
             self.preview_url = None;
             self.invoke("close_preview", json!({}), cx);
             return;
@@ -399,7 +448,7 @@ addEventListener('DOMContentLoaded',async()=>{{let captures=[],warnings=[];for(l
             cx.notify();
         }
         if row["event"] == "import-captured" {
-            self.import_web = None;
+            self.import_worker = None;
             self.cache.remove("import-token");
             self.clear_import_progress();
             if self.cache.get("import-project") != Some(&json!(self.session.project().id)) {

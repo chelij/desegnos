@@ -1,4 +1,40 @@
+import {playFixture,playTemplate,verifyPlayRuntime} from './gpui-play-runtime.mjs';
+import {slideTransitionsFixture,verifySlideTransitions} from './gpui-slide-transitions.mjs';
+import {scrollSectionFixture,verifyScrollSection} from './gpui-scroll-section.mjs';
+import {codeCleanupFindFixture,verifyCodeCleanupFind} from './gpui-code-cleanup-find.mjs';
+import {colourModesFixture,verifyColourModes} from './gpui-colour-modes.mjs';
+import {scrollEntranceFixture,verifyScrollEntrance} from './gpui-scroll-entrance.mjs';
+import {shortcutFixture,verifyCanonicalShortcuts} from './gpui-shortcuts.mjs';
+import {stackReorderFixture,verifyStackReorder} from './gpui-stack-reorder.mjs';
+import {overlayActionsFixture,verifyOverlayActions} from './gpui-overlay-actions.mjs';
+import {pointsFixture,verifyVectorPoints} from './gpui-vector-points.mjs';
 import assert from 'node:assert/strict';
+import {logoProjectName,logoFixture,verifyHugPicture} from './gpui-hug-picture.mjs';
+import {eyedropperFixture, verifyEyedropper} from './gpui-eyedropper.mjs';
+import {propertySlidersFixture, verifyPropertySliders} from './gpui-property-sliders.mjs';
+import {fillOverlaysFixture, verifyFillOverlays} from './gpui-fill-overlays.mjs';
+import {maskFixture,verifyMaskModifier} from './gpui-mask-modifier.mjs';
+import {booleanFixture,verifyVectorBoolean} from './gpui-vector-boolean.mjs';
+import {parametricFixture,verifyParametricShapes} from './gpui-parametric-shapes.mjs';
+import {iconFixture,verifyUIIcons} from './gpui-ui-icons.mjs';
+import {strokeFixture,verifyStrokeGeometry} from './gpui-stroke-geometry.mjs';
+import {photoFiltersFixture, verifyPhotoFilters} from './gpui-photo-filters.mjs';
+import {boundaryBackgroundFixture, verifyBoundaryBackground} from './gpui-boundary-background.mjs';
+import {authoredOpacityFixture, verifyAuthoredOpacity} from './gpui-authored-opacity.mjs';
+import {importTintFixture, verifyImportTint} from './gpui-import-tint.mjs';
+import {sideResizeFixture, verifySideResize} from './gpui-side-resize.mjs';
+import {dragPickFixture, verifyDragPick} from './gpui-drag-pick.mjs';
+import {smartSpacingFixture, verifySmartSpacing} from './gpui-smart-spacing.mjs';
+import {deepSelectionFixture, verifyDeepSelection} from './gpui-deep-selection.mjs';
+import {richInlineFixture, verifyRichInline} from './gpui-inline-rich.mjs';
+import {typographyFixture,verifyTypography} from './gpui-typography.mjs';
+import {prepareCrashNotice,verifyCrashNotice} from './gpui-crash-notice.mjs';
+import {verifyHomeKeyboard} from './gpui-keyboard-home.mjs';
+import {verifyKeyboardPen} from './gpui-keyboard-pen.mjs';
+import {verifyKeyboardControls} from './gpui-keyboard-controls.mjs';
+import {passiveDragFixture, verifyPassiveDrag} from './gpui-passive-drag.mjs';
+import {previewFrameFixture, verifyPreviewFrame} from './gpui-preview-frame.mjs';
+import {documentLayerStackCode, layerStackFixture, verifyLayerStack} from './gpui-layer-reorder.mjs';
 import {spawn,execFile} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
 import {promisify} from 'node:util';
@@ -9,16 +45,30 @@ import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {setTimeout as delay} from 'node:timers/promises';
 import {createPrivateXdg,desktopState,checkDesktop,stopGroup,exit as childExit} from '../../scripts/native-guard.mjs';
-import {codePaneFixture, mobileCodePaneFixture, verifyCodePane} from './gpui-code-pane.mjs';
+import {codePaneFixture, codePaneTarget, mobileCodePaneFixture, verifyCodePane} from './gpui-code-pane.mjs';
+import {codeAssistFixture,verifyCodeAssist} from './gpui-code-assist.mjs';
+import {verifyRequestComposer, verifySelectedRequestDrafts, composerProjectName, otherProjectName, requestComposerCode, selectedRequestDesktop, selectedRequestPhone} from './gpui-request-composer.mjs';
+import {verifyAuthoredCanvas,verifySavedAuthoredEdits,authoredGroup,authoredGroupCode,authoredNestedGroupCode,authoredFlatGroupCode,flatGroupMembers,authoredPaintedGroupCode,authoredRightAnchoredGroupCode,paintedGroupMembers,verifyAuthoredGroupDrag} from './gpui-authored-edits.mjs';
+import {verifyWorkflows, workflowCode, workflowTarget} from './gpui-workflow-regressions.mjs';
 import {verifyCefLifecycle} from './gpui-cef-lifecycle.mjs';
 import {verifyContextDismissal} from './gpui-context-dismissal.mjs';
-import {floatingPanelCode, floatingPanelTarget, prepareFloatingPanel, verifyFloatingPanel, words, phrase} from './gpui-floating-panel.mjs';
+import {floatingPanelCode, floatingPanelTarget, prepareFloatingPanel, verifyFloatingPanel, words, phrase, clipboardText} from './gpui-floating-panel.mjs';
 import {resolveXvfbRun,resolveDbusRunSession,xvfbEnvironment} from '../../scripts/xvfb.mjs';
+const nestedLogicalGroup=process.env.GPUI_TEST_LOGICAL_NESTED_GROUP==='1' ? randomUUID() : null;
+const nestedLogicalCode=nestedLogicalGroup ? {
+  ...authoredFlatGroupCode,
+  html:authoredFlatGroupCode.html.replace('</main>', `<div data-d="${nestedLogicalGroup}" data-d-kind="group" data-d-name="Nested screenshot"></div></main>`),
+  css:authoredFlatGroupCode.css+`[data-d="${nestedLogicalGroup}"]{display:contents}`,
+} : authoredFlatGroupCode;
+
 const exec=promisify(execFile),root=fileURLToPath(new URL('../../',import.meta.url));
 
-async function seedProject(path, name, code, secondPage = false, appearanceFixture, shapeFixture, otherLayoutCode) {
+async function seedProject(path, name, code, secondPage = false, appearanceFixture, shapeFixture, otherLayoutCode, withAlternative = false, includeRequestOwner = false) {
   const native = spawn(process.env.DESEGNOS_NATIVE_BINARY ?? join(root,'target/debug/desegnos'), ['--gpui-backend'],
-    {stdio:['pipe','pipe','inherit']});
+    // This helper authors the on-disk control fixture before the editor's
+    // optional open-time migration. New in the GUI can still use the probe.
+    {stdio:['pipe','pipe','inherit'], env:{...Object.fromEntries(Object.entries(process.env)
+      .filter(([key]) => key !== 'DESEGNOS_QA_DOCUMENT_CUTOVER')),DESEGNOS_QA_LEGACY_NEW:'1'}});
   const lines = createInterface({input:native.stdout});
   const replies = lines[Symbol.asyncIterator]();
   let id = 0;
@@ -37,32 +87,98 @@ async function seedProject(path, name, code, secondPage = false, appearanceFixtu
     }
   };
   try {
-    let {project} = await call('new_untitled_project', {template:'website',appearance:'light'});
+    let {project} = await call('new_untitled_project', {template:code===playFixture.code?playTemplate:code===slideTransitionsFixture.code?'slideDeck':'website',appearance:'light'});
     const edit = async command => {
       ({project} = await call('edit_project', {revision:project.revision,command}));
     };
     if (shapeFixture) {
       const page = project.pages[0];
-      if (shapeFixture.pageHeight) await edit({type:'update_page_size',page_id:page.id,
-        size_id:page.sizes[0].id,width:1440,height:shapeFixture.pageHeight});
-      await edit({type:'insert_elements',page_id:page.id,size_id:page.sizes[0].id,parent_id:null,index:0,
+      if (shapeFixture.pageBackground) await edit({type:'update_page',page_id:page.id,
+        name:page.name,path:page.path,background:shapeFixture.pageBackground,included:page.included});
+      if (shapeFixture.pageWidth || shapeFixture.pageHeight) await edit({type:'update_page_size',page_id:page.id,
+        size_id:page.sizes[0].id,width:shapeFixture.pageWidth??page.sizes[0].width,
+        height:shapeFixture.pageHeight??page.sizes[0].height});
+      if (shapeFixture.id) await edit({type:'insert_elements',page_id:page.id,size_id:page.sizes[0].id,parent_id:null,index:0,
+        picture_data_uri:shapeFixture.pictureDataUri,
         elements:[{
-          id:shapeFixture.id,kind:'box',name:shapeFixture.name,rect:shapeFixture.rect,
+          id:shapeFixture.id,kind:shapeFixture.kind??'box',name:shapeFixture.name,rect:shapeFixture.rect,
           rotation:0,visible:true,locked:false,
           style:{fill:shapeFixture.color,stroke:{color:null,width:0},radius:0,opacity:1,
+            sizing:shapeFixture.sizing,
+            colorFilter:shapeFixture.colorFilter,
             shadow:{x:0,y:0,blur:0,color:null},
             textStyle:{fontFamily:'system-ui',size:16,weight:400,italic:false,
               lineHeight:1.4,letterSpacing:0,color:'#000000',align:'left'}},
-          text:'',image:null,url:null,layout:{kind:'free'},children:[],meta:{requests:[],context:[]},
+          text:'',image:null,url:null,layout:{kind:'free'},children:shapeFixture.children??[],meta:{requests:[],context:[]},
         }],
       });
     }
+    if (shapeFixture?.withReference) {
+      await edit({type:'add_reference_item',item:{
+        id:randomUUID(),rect:{x:640,y:700,width:40,height:40},kind:{kind:'note',text:'Reference fixture'},
+      }});
+    }
     if (code) await edit({type:'set_layout_code',page_id:project.pages[0].id,size_id:project.pages[0].sizes[0].id,code});
+    if(code===codeAssistFixture.other)await edit({type:'add_colour_style',style:{...codeAssistFixture.pin,name:'Other Brand',value:'#239c76'}});
+    if(code===codeAssistFixture.code){
+      await edit({type:'add_colour_style',style:codeAssistFixture.pin});
+      await edit({type:'add_text_style',style:codeAssistFixture.textStyle});
+      await edit({type:'update_design_tokens',tokens:codeAssistFixture.tokens});
+      await edit({type:'set_colour_style_dark',id:codeAssistFixture.pin.id,value:'#267dc1'});
+    }
+    if(code===playFixture.code){
+      const page=project.pages[0],sizeId=page.sizes[0].id;
+      for(const [from,to,kind] of [['toggle','panel','toggle'],['show','panel','show'],['hide','panel','hide'],['swap','swapped','swap']]){
+        await edit({type:'add_pointer',pointer:{id:randomUUID(),kind:'change',
+          from:{kind:'element',pageId:page.id,sizeId,elementId:playFixture.ids[from]},
+          to:{kind:'element',pageId:page.id,sizeId,elementId:playFixture.ids[to]},
+          comment:'',play:{kind,element:playFixture.ids[to],...(kind==='swap'?{withElement:playFixture.ids.donor}:{})}}});
+      }
+      if(playTemplate==='website'){
+        const {width,height,x,y,kind,label}=page.sizes[0];
+        await edit({type:'add_canvas_page',name:'Second runtime',path:'/second',size:{id:randomUUID(),width,height,x:x-width-120,y,kind,label}});
+      }
+      if(playTemplate!=='socialImage'){
+        const next=project.pages[1];
+        await edit({type:'set_layout_code',page_id:next.id,size_id:next.sizes[0].id,code:playFixture.second});
+      }
+    }
+    if(code===slideTransitionsFixture.code){
+      await edit({type:'set_layout_code',page_id:project.pages[1].id,size_id:project.pages[1].sizes[0].id,code:slideTransitionsFixture.second});
+      await edit({type:'set_layout_code',page_id:project.pages[2].id,size_id:project.pages[2].sizes[0].id,code:slideTransitionsFixture.third});
+      if(slideTransitionsFixture.thirdWidth){
+        await edit({type:'update_page_size',page_id:project.pages[2].id,size_id:project.pages[2].sizes[0].id,width:slideTransitionsFixture.thirdWidth,height:project.pages[2].sizes[0].height});
+      }
+    }
+    if (code === smartSpacingFixture.code) {
+      await edit({type:'set_grid_settings',settings:{spacing:64,unit:'pixels',snap:true,kind:'dots',snapGrid:false,snapElements:true,snapGuides:false,snapPage:false}});
+    }
+    if (code === richInlineFixture.code) await edit({type:"add_colour_style",style:richInlineFixture.pin});
+    if (code === importTintFixture.code) {
+      await edit({type:'add_colour_style',style:{id:importTintFixture.pin.id,name:'Tint Test Violet',value:importTintFixture.pin.hex}});
+    }
     if (otherLayoutCode) {
       const page = project.pages[0];
       const mobile = page.sizes.find(layout=>layout.label==='Phone');
       assert.ok(mobile,'The website fixture needs a Phone layout');
       await edit({type:'set_layout_code',page_id:page.id,size_id:mobile.id,code:otherLayoutCode});
+    }
+    if (code===colourModesFixture.code) {
+      await edit({type:'add_colour_style',style:name==='Colour modes second'?{...colourModesFixture.pin,value:'#d07142'}:colourModesFixture.pin});
+      await edit({type:'add_colour_style',style:colourModesFixture.ink});
+      if(colourModesFixture.archive){
+        await edit({type:'add_colour_style',style:colourModesFixture.archive});
+        await edit({type:'set_colour_style_dark',id:colourModesFixture.archive.id,value:'#c4a294'});
+      }
+      if(name==='Colour modes second')await edit({type:'set_colour_style_dark',id:colourModesFixture.pin.id,value:'#7327a0'});
+      const day=project.pages[0];
+      await edit({type:'set_page_appearance',page_id:day.id,appearance:'light'});
+      await edit({type:'update_page',page_id:day.id,name:'Day',path:day.path,background:day.background,included:day.included});
+      const {width,height,x,y,kind,label}=day.sizes[0];
+      await edit({type:'add_canvas_page',name:'Night',path:'/night',size:{id:randomUUID(),width,height,x:x-width-120,y,kind,label}});
+      const night=project.pages[1];
+      await edit({type:'set_page_appearance',page_id:night.id,appearance:'dark'});
+      await edit({type:'set_layout_code',page_id:night.id,size_id:night.sizes[0].id,code:colourModesFixture.night});
     }
     if (appearanceFixture) {
       const {mode,svg} = appearanceFixture;
@@ -94,9 +210,14 @@ async function seedProject(path, name, code, secondPage = false, appearanceFixtu
     }
     const saved = await call('save_untitled_project', {name,path});
     assert.equal(saved.status, 'saved');
+    if (withAlternative) {
+      await call('create_alternative',{name:'Staging'});
+      await call('switch_alternative',{branch:'Main'});
+    }
+    const requestOwner = includeRequestOwner ? (await call('get_workspace',{})).requestOwner : undefined;
     native.stdin.end(JSON.stringify({id:++id,command:'__quit'})+'\n');
     assert.equal(await childExit(native), 0);
-    return project;
+    return includeRequestOwner ? {...project,requestOwner} : project;
   } finally {
     lines.close();
     if (native.exitCode === null && native.signalCode === null) native.kill('SIGTERM');
@@ -104,11 +225,11 @@ async function seedProject(path, name, code, secondPage = false, appearanceFixtu
 }
 
 if(!process.argv.includes('--isolated')){
- const evidence=await mkdtemp(join(root,'test-results/gpui-editor-')),scratch=join(evidence,'session');await mkdir(scratch);const before=await desktopState();const env=xvfbEnvironment({...process.env,...(process.argv.includes('--entry')?{GPUI_EDITOR_BINARY:process.env.GPUI_EDITOR_BINARY ?? join(root,'target/debug/desegnos'),GPUI_EDITOR_WRAPPER:'1'}:{}),...(process.argv.includes('--dark')?{GPUI_EDITOR_THEME:'dark'}:{}),...(process.argv.includes('--menu-only')?{GPUI_EDITOR_MENU_ONLY:'1'}:{}),GPUI_EDITOR_EVIDENCE:evidence,DESEGNOS_DESKTOP_DISPLAY:process.env.DISPLAY??'',WEBKIT_DISABLE_DMABUF_RENDERER:'1',LIBGL_ALWAYS_SOFTWARE:'1',GALLIUM_DRIVER:'llvmpipe'}, !process.argv.includes('--hardware'));await createPrivateXdg(scratch,env);env.DESEGNOS_DATA_DIR=join(scratch,"app-data");await mkdir(env.DESEGNOS_DATA_DIR);await mkdir(join(evidence,"projects"));await writeFile(join(env.DESEGNOS_DATA_DIR,"project-settings.json"),JSON.stringify({defaultProjectLocation:join(evidence,"projects"),editorTheme:env.GPUI_EDITOR_THEME??'light'}));
+ const evidence=await mkdtemp(join(root,'test-results/gpui-editor-')),scratch=join(evidence,'session');await mkdir(scratch);const before=await desktopState();const env=xvfbEnvironment({...process.env,...(process.argv.includes('--entry')?{GPUI_EDITOR_BINARY:process.env.GPUI_EDITOR_BINARY ?? join(root,'target/debug/desegnos'),GPUI_EDITOR_WRAPPER:'1'}:{}),...(process.argv.includes('--dark')?{GPUI_EDITOR_THEME:'dark'}:{}),...(process.argv.includes('--menu-only')?{GPUI_EDITOR_MENU_ONLY:'1'}:{}),GPUI_EDITOR_EVIDENCE:evidence,DESEGNOS_DESKTOP_DISPLAY:process.env.DISPLAY??'',WEBKIT_DISABLE_DMABUF_RENDERER:'1',DESEGNOS_SOFTWARE_RENDERING:'1',LIBGL_ALWAYS_SOFTWARE:'1',GALLIUM_DRIVER:'llvmpipe'}, !process.argv.includes('--hardware'));await createPrivateXdg(scratch,env);env.DESEGNOS_DATA_DIR=join(scratch,"app-data");await mkdir(env.DESEGNOS_DATA_DIR);await mkdir(join(evidence,"projects"));await writeFile(join(env.DESEGNOS_DATA_DIR,"project-settings.json"),JSON.stringify({defaultProjectLocation:join(evidence,"projects"),editorTheme:env.GPUI_EDITOR_THEME??'light',...((process.argv.includes('--mask-text')||process.argv.includes('--mask-shape')||process.argv.includes('--mask-text-stack')||process.argv.includes('--mask-vector')||process.argv.includes('--mask-invalid-vector')||process.argv.includes('--mask-invalid-source')||process.argv.includes('--mask-opacity-animation')||process.argv.includes('--mask-geometry-animation')||process.argv.includes('--stroke-geometry')||process.argv.includes('--ui-icons')||process.argv.includes('--parametric-shapes')||process.argv.includes('--vector-boolean')||process.argv.includes('--vector-points')||process.argv.includes('--overlay-actions')||process.argv.includes('--scroll-section')||process.argv.includes('--slide-transitions')||process.argv.includes('--stack-reorder')||process.argv.includes('--canonical-shortcuts')||process.argv.includes('--scroll-entrance')||process.argv.includes('--colour-modes'))?{editorLayout:{dockWidth:264,codeWidth:480,propertiesHeight:504,propertiesCollapsed:false,layersCollapsed:true,panelWeights:{},collapsedPanels:[]}}:{})}));
  if (process.argv.includes('--hardware')) {
+  delete env.DESEGNOS_SOFTWARE_RENDERING;
   delete env.LIBGL_ALWAYS_SOFTWARE;
   delete env.GALLIUM_DRIVER;
-  env.DESEGNOS_HARDWARE_RENDERING='1';
  }
  if (env.GPUI_EDITOR_MENU_ONLY==='1') {
   await writeFile(join(env.DESEGNOS_DATA_DIR,'recent-projects.json'), JSON.stringify([
@@ -117,13 +238,59 @@ if(!process.argv.includes('--isolated')){
  }
  if (process.argv.includes('--selected-undo')) env.GPUI_EDITOR_SELECTED_UNDO='1';
  if (process.argv.includes('--guides')) env.GPUI_EDITOR_GUIDES='1';
- if (process.argv.includes('--nudge') || process.argv.includes('--property-wheel')) env.GPUI_EDITOR_NUDGE='1';
+ if (process.argv.includes('--hug-picture')) { env.GPUI_EDITOR_HUG_PICTURE='1'; env.GPUI_EDITOR_OSR='1'; env.GPUI_X11_SCALE_FACTOR='1'; }
+ if (['--nudge','--property-wheel','--undo-router','--history-labels'].some(flag=>process.argv.includes(flag))) env.GPUI_EDITOR_NUDGE='1';
+ if (process.argv.includes('--history-labels')) env.GPUI_EDITOR_HISTORY_LABELS='1';
+ if (process.argv.includes('--undo-router')) env.GPUI_EDITOR_UNDO_ROUTER='1';
  if (process.argv.includes('--property-wheel')) env.GPUI_EDITOR_PROPERTY_WHEEL='1';
  if (process.argv.includes('--reopen-appearance')) env.GPUI_EDITOR_REOPEN_APPEARANCE='1';
  if (process.argv.includes('--pan-appearance')) env.GPUI_EDITOR_PAN_APPEARANCE='1';
  if (process.argv.includes('--boundary-outline')) env.GPUI_EDITOR_BOUNDARY_OUTLINE='1';
  if (process.argv.includes('--canvas-context')) env.GPUI_EDITOR_CANVAS_CONTEXT='1';
+ if (process.argv.includes('--duplicate-layout')) {
+  env.GPUI_EDITOR_CANVAS_CONTEXT='1';
+  env.GPUI_EDITOR_DUPLICATE_LAYOUT='1';
+ }
  if (process.argv.includes('--live-menus')) env.GPUI_EDITOR_LIVE_MENUS='1';
+ if (process.argv.includes('--eyedropper')) { env.GPUI_EDITOR_EYEDROPPER='1'; env.GPUI_X11_SCALE_FACTOR='1'; }
+ if (process.argv.includes('--property-sliders') || process.argv.includes('--property-sliders-125')) {
+   env.GPUI_EDITOR_PROPERTY_SLIDERS='1';
+   env.GPUI_X11_SCALE_FACTOR=process.argv.includes('--property-sliders-125') ? '1.25' : '1';
+   // The delayed-reply assertion pauses only this isolated backend child.
+   env.DESEGNOS_OUT_OF_PROCESS_BACKEND='1';
+ }
+ if (process.argv.includes('--boundary-background')) { env.GPUI_EDITOR_BOUNDARY_BACKGROUND='1'; env.GPUI_X11_SCALE_FACTOR='1'; }
+ if (process.argv.includes('--authored-opacity')) { env.GPUI_EDITOR_AUTHORED_OPACITY='1'; env.GPUI_X11_SCALE_FACTOR='1'; }
+ if (process.argv.includes('--document-import-tint')) env.GPUI_EDITOR_DOCUMENT_IMPORT_TINT='1';
+ if (process.argv.includes('--import-tint') || env.GPUI_EDITOR_DOCUMENT_IMPORT_TINT === '1') {
+   env.GPUI_EDITOR_IMPORT_TINT='1'; env.GPUI_EDITOR_OSR='1'; env.GPUI_X11_SCALE_FACTOR='1';
+ }
+ if (process.argv.includes('--side-resize') || process.argv.includes('--guide-priority')) {
+   env.GPUI_EDITOR_SIDE_RESIZE='1'; env.GPUI_X11_SCALE_FACTOR='1';
+   if (process.argv.includes('--guide-priority')) env.GPUI_EDITOR_GUIDE_PRIORITY='1';
+ }
+ if (process.argv.includes('--keyboard-home')) env.GPUI_EDITOR_KEYBOARD_HOME='1';
+ if (process.argv.includes('--keyboard-pen')) env.GPUI_EDITOR_KEYBOARD_PEN='1';
+ if (process.argv.includes('--keyboard-controls')) env.GPUI_EDITOR_KEYBOARD_CONTROLS='1';
+ if (process.argv.includes('--crash-notice')) env.GPUI_EDITOR_CRASH_NOTICE='1';
+ if (process.argv.includes('--typography') || env.GPUI_EDITOR_CRASH_NOTICE==='1' || env.GPUI_EDITOR_KEYBOARD_PEN==='1' || env.GPUI_EDITOR_KEYBOARD_CONTROLS==='1') {env.GPUI_EDITOR_TYPOGRAPHY='1';env.GPUI_EDITOR_OSR='1';env.GPUI_X11_SCALE_FACTOR='1';}
+ if (process.argv.includes('--mask-text')||process.argv.includes('--mask-shape')||process.argv.includes('--mask-text-stack')||process.argv.includes('--mask-vector')||process.argv.includes('--mask-invalid-vector')||process.argv.includes('--mask-invalid-source')||process.argv.includes('--mask-opacity-animation')||process.argv.includes('--mask-geometry-animation')||process.argv.includes('--stroke-geometry')||process.argv.includes('--ui-icons')||process.argv.includes('--parametric-shapes')||process.argv.includes('--vector-boolean')||process.argv.includes('--vector-points')||process.argv.includes('--overlay-actions')||process.argv.includes('--stack-reorder')||process.argv.includes('--canonical-shortcuts')||process.argv.includes('--scroll-entrance')) {env.GPUI_EDITOR_MASK_MODE=process.argv.includes('--scroll-entrance')?'scroll-entrance':process.argv.includes('--canonical-shortcuts')?'canonical-shortcuts':process.argv.includes('--stack-reorder')?'stack-reorder':process.argv.includes('--overlay-actions')?'overlay-actions':process.argv.includes('--vector-points')?'points':process.argv.includes('--vector-boolean')?'boolean':process.argv.includes('--parametric-shapes')?'parametric':process.argv.includes('--ui-icons')?'icons':process.argv.includes('--stroke-geometry')?'stroke':process.argv.includes('--mask-opacity-animation')?'animated-opacity':process.argv.includes('--mask-geometry-animation')?'animated-geometry':process.argv.includes('--mask-invalid-source')?'invalid-source':process.argv.includes('--mask-invalid-vector')?'invalid-vector':process.argv.includes('--mask-vector')?'vector':process.argv.includes('--mask-shape')?'mask':process.argv.includes('--mask-text-stack')?'image-stack':'text';env.GPUI_EDITOR_PHOTO_FILTERS='1';env.GPUI_EDITOR_OSR='1';env.GPUI_X11_SCALE_FACTOR='1';}
+ if (process.argv.includes('--play-runtime')) {env.GPUI_EDITOR_MASK_MODE='play-runtime';env.GPUI_EDITOR_PHOTO_FILTERS='1';env.GPUI_EDITOR_OSR='1';env.GPUI_X11_SCALE_FACTOR=process.env.GPUI_PLAY_DPI??'1';}
+ if (process.argv.includes('--slide-transitions')) {env.GPUI_EDITOR_MASK_MODE='slide-transitions';env.GPUI_EDITOR_PHOTO_FILTERS='1';env.GPUI_EDITOR_OSR='1';env.GPUI_X11_SCALE_FACTOR=process.env.GPUI_SLIDE_DPI??'1';}
+ if (process.argv.includes('--scroll-section')) {env.GPUI_EDITOR_MASK_MODE='scroll-section';env.GPUI_EDITOR_PHOTO_FILTERS='1';env.GPUI_EDITOR_OSR='1';env.GPUI_X11_SCALE_FACTOR=process.env.GPUI_SCROLL_DPI??'1';}
+ if (process.argv.includes('--colour-modes')) {env.GPUI_EDITOR_MASK_MODE='colour-modes';env.GPUI_EDITOR_PHOTO_FILTERS='1';env.GPUI_EDITOR_OSR='1';env.GPUI_X11_SCALE_FACTOR='1';}
+ if (process.argv.includes('--fill-overlays')) {env.GPUI_EDITOR_FILL_OVERLAYS='1';env.GPUI_EDITOR_PHOTO_FILTERS='1';env.GPUI_EDITOR_OSR='1';env.GPUI_X11_SCALE_FACTOR='1';}
+ if (process.argv.includes('--photo-filters')) {env.GPUI_EDITOR_PHOTO_FILTERS='1';env.GPUI_EDITOR_OSR='1';env.GPUI_X11_SCALE_FACTOR='1';}
+ if (process.argv.includes('--inline-rich')) {env.GPUI_EDITOR_INLINE_RICH='1';env.GPUI_EDITOR_OSR='1';env.GPUI_X11_SCALE_FACTOR='1';}
+ if (process.argv.includes('--deep-selection')) { env.GPUI_EDITOR_DEEP_SELECTION='1'; env.GPUI_EDITOR_OSR='1'; env.GPUI_X11_SCALE_FACTOR='1'; }
+ if (process.argv.includes('--smart-spacing')) { env.GPUI_EDITOR_SMART_SPACING='1'; env.GPUI_EDITOR_OSR='1'; env.GPUI_X11_SCALE_FACTOR='1'; }
+ if (process.argv.includes('--drag-pick')) { env.GPUI_EDITOR_DRAG_PICK='1'; env.GPUI_X11_SCALE_FACTOR='1'; }
+ if (process.argv.includes('--passive-drag')) { env.GPUI_EDITOR_PASSIVE_DRAG='1'; env.GPUI_X11_SCALE_FACTOR='1'; }
+ if (process.argv.includes('--preview-frame')) { env.GPUI_EDITOR_PREVIEW_FRAME='1'; env.GPUI_X11_SCALE_FACTOR='1.25'; }
+ if (process.argv.includes('--document-layer-reorder')) env.GPUI_EDITOR_DOCUMENT_LAYER_REORDER='1';
+ if (process.argv.includes('--layer-reorder') || env.GPUI_EDITOR_DOCUMENT_LAYER_REORDER === '1') {
+   env.GPUI_EDITOR_LAYER_REORDER='1'; env.GPUI_X11_SCALE_FACTOR='1';
+ }
  if (process.argv.includes('--live-zoom')) env.GPUI_EDITOR_LIVE_ZOOM='1';
  if (process.argv.includes('--osr') || process.argv.includes('--osr-request')) env.GPUI_EDITOR_OSR='1';
  if (process.argv.includes('--osr-request')) env.GPUI_EDITOR_OSR_REQUEST='1';
@@ -131,15 +298,32 @@ if(!process.argv.includes('--isolated')){
   assert.ok(process.argv.includes('--entry'),'The CEF lifecycle probe must use the native launcher (--entry)');
   env.GPUI_EDITOR_CEF_LIFECYCLE='1';
   env.GPUI_X11_SCALE_FACTOR='1';
-  // Chromium's Unix singleton socket must fit within sockaddr_un.sun_path.
-  env.TMPDIR=await mkdtemp('/tmp/dgs-');
+  // Exercise the real launcher with an inherited path too long for CEF's
+  // singleton socket. The worker, not the caller, owns the short fallback.
+  env.TMPDIR=join(scratch,'cef-long-temp-'+'x'.repeat(108));
+  await mkdir(env.TMPDIR,{mode:0o700});
  }
  if (process.argv.includes('--floating-panel')) {
   env.GPUI_EDITOR_FLOATING_PANEL='1';
   env.GPUI_EDITOR_OSR='1';
   env.GPUI_X11_SCALE_FACTOR='1';
  }
- if (process.argv.includes('--code-pane')) { env.GPUI_EDITOR_CODE_PANE='1'; env.GPUI_EDITOR_OSR='1'; }
+ if (process.argv.includes('--selected-requests')) env.GPUI_EDITOR_SELECTED_REQUESTS='1';
+ if (process.argv.includes('--request-composer') || env.GPUI_EDITOR_SELECTED_REQUESTS==='1') { env.GPUI_EDITOR_COMPOSER='1'; env.GPUI_EDITOR_OSR='1'; env.GPUI_X11_SCALE_FACTOR='1'; }
+ if (process.argv.includes('--authored-group-drag')) {
+  env.GPUI_EDITOR_AUTHORED_GROUP='1'; env.GPUI_EDITOR_OSR='1'; env.GPUI_X11_SCALE_FACTOR='1';
+  env.DESEGNOS_OUT_OF_PROCESS_BACKEND='1';
+ }
+ if (process.argv.includes('--authored-edits')) {
+   env.GPUI_EDITOR_AUTHORED_EDITS='1'; env.GPUI_EDITOR_OSR='1'; env.GPUI_X11_SCALE_FACTOR='1';
+   if (env.GPUI_TEST_STALE_ARTBOARD_PICK==='1') {
+     env.DESEGNOS_OUT_OF_PROCESS_BACKEND='1';
+     env.DESEGNOS_FRAME_TIMING='1';
+   }
+ }
+ if (process.argv.includes('--workflow-regressions')) { env.GPUI_EDITOR_WORKFLOWS='1'; env.GPUI_EDITOR_OSR='1'; env.GPUI_X11_SCALE_FACTOR='1'; }
+ if (process.argv.includes('--code-pane')||process.argv.includes('--code-assist')||process.argv.includes('--code-cleanup-find')) { env.GPUI_EDITOR_CODE_PANE='1'; env.GPUI_EDITOR_OSR='1'; if(process.argv.includes('--code-assist'))env.GPUI_EDITOR_CODE_ASSIST='1'; if(process.argv.includes('--code-cleanup-find'))env.GPUI_EDITOR_CODE_CLEANUP_FIND='1'; }
+ if (process.argv.includes('--width-preview')) { env.GPUI_EDITOR_WIDTH_PREVIEW='1'; env.GPUI_EDITOR_OSR='1'; env.GPUI_X11_SCALE_FACTOR='1'; }
  if (process.argv.includes('--osr-crop')) {
   env.GPUI_EDITOR_OSR='1';
   env.GPUI_EDITOR_OSR_CROP='1';
@@ -153,7 +337,8 @@ if(!process.argv.includes('--isolated')){
   env.GPUI_EDITOR_OSR_BASELINE='1';
   env.DESEGNOS_CANVAS_BACKEND='webkit';
  }
- const screen = env.GPUI_EDITOR_OSR_CROP === '1' || (env.GPUI_EDITOR_PAN_APPEARANCE === '1' && Number(env.GPUI_X11_SCALE_FACTOR) > 1)
+ const screen = env.GPUI_EDITOR_OSR_CROP === '1' || env.GPUI_EDITOR_PREVIEW_FRAME === '1'
+   || ((env.GPUI_EDITOR_PAN_APPEARANCE === '1' || env.GPUI_EDITOR_PROPERTY_SLIDERS === '1' || env.GPUI_EDITOR_CODE_CLEANUP_FIND === '1' || env.GPUI_EDITOR_MASK_MODE === 'slide-transitions' || env.GPUI_EDITOR_MASK_MODE === 'scroll-section') && Number(env.GPUI_X11_SCALE_FACTOR) > 1)
    ? '2048x1440x24' : '1600x1100x24';
  const child=spawn(resolveXvfbRun(),['-d','-e',join(evidence,'xvfb.log'),'-s',`-screen 0 ${screen}`,resolveDbusRunSession(),'--','node',fileURLToPath(import.meta.url),'--isolated'],{cwd:root,env,stdio:'inherit',detached:true});
  try{process.exitCode=await childExit(child);}finally{await stopGroup(child.pid);if(env.GPUI_EDITOR_CEF_LIFECYCLE==='1') await rm(env.TMPDIR,{recursive:true,force:true});await writeFile(join(evidence,'desktop-check.json'),JSON.stringify(await checkDesktop(before),null,2));}
@@ -168,12 +353,80 @@ if(!process.argv.includes('--isolated')){
  const boundaryOutline = process.env.GPUI_EDITOR_BOUNDARY_OUTLINE === '1';
  const canvasContext = process.env.GPUI_EDITOR_CANVAS_CONTEXT === '1';
  const contextTarget = canvasContext ? {id:randomUUID(),name:'Context target',color:'#e03d31',
+   pageBackground:process.env.GPUI_EDITOR_DUPLICATE_LAYOUT==='1'
+     ? (process.env.GPUI_EDITOR_THEME==='dark' ? '#305f95' : '#e03d31') : undefined,
    rect:{x:120,y:200,width:140,height:90}} : undefined;
  const liveMenus = process.env.GPUI_EDITOR_LIVE_MENUS === '1';
+ const eyedropper = process.env.GPUI_EDITOR_EYEDROPPER === '1';
+ const boundaryBackground = process.env.GPUI_EDITOR_BOUNDARY_BACKGROUND === '1';
+ const authoredOpacity = process.env.GPUI_EDITOR_AUTHORED_OPACITY === '1';
+ const importTint = process.env.GPUI_EDITOR_IMPORT_TINT === '1';
+ const documentImportTint = process.env.GPUI_EDITOR_DOCUMENT_IMPORT_TINT === '1';
+ const eyedropperPath = join(folder,'projects','eyedropper.desegnos');
+ const propertySliders = process.env.GPUI_EDITOR_PROPERTY_SLIDERS === '1';
+ const propertySlidersPath = join(folder,'projects','sliders.desegnos');
+ const fillOverlays=process.env.GPUI_EDITOR_FILL_OVERLAYS==='1';
+ const maskModifier=!!process.env.GPUI_EDITOR_MASK_MODE;
+ const strokeModifier=process.env.GPUI_EDITOR_MASK_MODE==='stroke';
+ const iconModifier=process.env.GPUI_EDITOR_MASK_MODE==='icons';
+ const overlayActions=process.env.GPUI_EDITOR_MASK_MODE==='overlay-actions';
+ const scrollEntrance=process.env.GPUI_EDITOR_MASK_MODE==='scroll-entrance';
+ const canonicalShortcuts=process.env.GPUI_EDITOR_MASK_MODE==='canonical-shortcuts';
+ const stackReorder=process.env.GPUI_EDITOR_MASK_MODE==='stack-reorder';
+ const pointsModifier=process.env.GPUI_EDITOR_MASK_MODE==='points';
+ const booleanModifier=process.env.GPUI_EDITOR_MASK_MODE==='boolean';
+ const parametricModifier=process.env.GPUI_EDITOR_MASK_MODE==='parametric';
+ const playRuntime=process.env.GPUI_EDITOR_MASK_MODE==='play-runtime';
+ const slideTransitions=process.env.GPUI_EDITOR_MASK_MODE==='slide-transitions';
+ const scrollSection=process.env.GPUI_EDITOR_MASK_MODE==='scroll-section';
+ const colourModes=process.env.GPUI_EDITOR_MASK_MODE==='colour-modes';
+ const filterFixture=playRuntime?playFixture:slideTransitions?slideTransitionsFixture:scrollSection?scrollSectionFixture:colourModes?colourModesFixture:scrollEntrance?scrollEntranceFixture:canonicalShortcuts?shortcutFixture:stackReorder?stackReorderFixture:overlayActions?overlayActionsFixture:pointsModifier?pointsFixture:booleanModifier?booleanFixture:parametricModifier?parametricFixture:iconModifier?iconFixture:strokeModifier?strokeFixture:maskModifier?maskFixture:fillOverlays?fillOverlaysFixture:photoFiltersFixture;
+ const photoFilters=process.env.GPUI_EDITOR_PHOTO_FILTERS==='1';
+ const photoFiltersPath=join(folder,'projects','photo-filters.desegnos');
+ const sideResize = process.env.GPUI_EDITOR_SIDE_RESIZE === '1';
+ const sideResizePath = join(folder,'projects','side-resize.desegnos');
+ const typography=process.env.GPUI_EDITOR_TYPOGRAPHY==='1';
+ const crashNotice=process.env.GPUI_EDITOR_CRASH_NOTICE==='1';
+ const keyboardHome=process.env.GPUI_EDITOR_KEYBOARD_HOME==='1';
+ const keyboardPen=process.env.GPUI_EDITOR_KEYBOARD_PEN==='1';
+ const keyboardControls=process.env.GPUI_EDITOR_KEYBOARD_CONTROLS==='1';
+ const typographyPath=join(folder,'projects','typography.desegnos');
+ const richInline=process.env.GPUI_EDITOR_INLINE_RICH==='1';
+ const richInlinePath=join(folder,'projects','inline-rich.desegnos');
+ const deepSelection = process.env.GPUI_EDITOR_DEEP_SELECTION === '1';
+ const deepSelectionPath = join(folder,'projects','deep-selection.desegnos');
+ const smartSpacing = process.env.GPUI_EDITOR_SMART_SPACING === '1';
+ const smartSpacingPath = join(folder,'projects','smart-spacing.desegnos');
+ const dragPick = process.env.GPUI_EDITOR_DRAG_PICK === '1';
+ const dragPickPath = join(folder,'projects','drag-pick.desegnos');
+ const passiveDrag = process.env.GPUI_EDITOR_PASSIVE_DRAG === '1';
+ const passiveDragPath = join(folder,'projects','passive-drag.desegnos');
+ const previewFrame = process.env.GPUI_EDITOR_PREVIEW_FRAME === '1';
+ const layerStack = process.env.GPUI_EDITOR_LAYER_REORDER === '1';
+ const documentLayerStack = process.env.GPUI_EDITOR_DOCUMENT_LAYER_REORDER === '1';
+ const layerStackPath = join(folder,'projects','layer-reorder.desegnos');
  const liveZoom = process.env.GPUI_EDITOR_LIVE_ZOOM === '1';
  const osr = process.env.GPUI_EDITOR_OSR === '1';
  const osrRequest = process.env.GPUI_EDITOR_OSR_REQUEST === '1';
  const codePane = process.env.GPUI_EDITOR_CODE_PANE === '1';
+ const codeAssist = process.env.GPUI_EDITOR_CODE_ASSIST === '1';
+ const codeCleanupFind = process.env.GPUI_EDITOR_CODE_CLEANUP_FIND === '1';
+ const composer = process.env.GPUI_EDITOR_COMPOSER === '1';
+ const selectedRequests = process.env.GPUI_EDITOR_SELECTED_REQUESTS === '1';
+ let composerProject;
+ const workflows = process.env.GPUI_EDITOR_WORKFLOWS === '1';
+ const authoredGroupDrag = process.env.GPUI_EDITOR_AUTHORED_GROUP === '1';
+ const dormantFixture = authoredGroupDrag && process.env.GPUI_TEST_DORMANT_LEGACY==='1'
+   ? {id:randomUUID(),name:'RecoveredBadge',color:'#27c387',rect:{x:320,y:245,width:160,height:105}} : null;
+ const dormantParent = dormantFixture && process.env.GPUI_TEST_DORMANT_NESTED==='1' ? randomUUID() : null;
+ const authoredEdits = process.env.GPUI_EDITOR_AUTHORED_EDITS === '1';
+ const guideFixture = process.env.GPUI_EDITOR_GUIDES === '1';
+ const guidePath = join(folder,'projects','guides.desegnos');
+ const hugPicture=process.env.GPUI_EDITOR_HUG_PICTURE==='1';
+ const hugPath=join(folder,'projects','hug-logo.desegnos');
+ const workflowPath = join(folder,'projects','workflow-regressions.desegnos');
+ let workflowProject;
+ const widthPreview = process.env.GPUI_EDITOR_WIDTH_PREVIEW === '1';
  const floatingPanel = process.env.GPUI_EDITOR_FLOATING_PANEL === '1';
  let floatingFixture;
  const cropFixture = process.env.GPUI_EDITOR_OSR_CROP === '1'
@@ -183,7 +436,17 @@ if(!process.argv.includes('--isolated')){
  const timing = process.env.GPUI_EDITOR_OSR_TIMING === '1';
  // This visual fixture uses no AI credentials. Do not let a freshly created
  // desktop keyring steal focus in the private Xvfb session.
- process.env.DBUS_SESSION_BUS_ADDRESS = 'unix:path=' + join(folder, 'unused-session-bus');
+ let motionPortal;
+ if ((scrollEntrance && process.env.DES292_NATIVE_PHASE === 'motion') || (slideTransitions && process.env.DES294_NATIVE_PHASE === 'motion')) {
+   assert.ok(process.env.DBUS_SESSION_BUS_ADDRESS, 'private dbus-run-session');
+   await writeFile(join(folder,'mock-reduced-motion'), process.env.DES292_REDUCED_INITIAL === '0' ? '0' : '1');
+   motionPortal = spawn('/usr/bin/python3',[join(root,'tests/native/mock-motion-portal.py'),folder],{stdio:['ignore','pipe','pipe']});
+   let ready = ''; motionPortal.stdout.on('data',data=>{ready+=data;console.log('Private portal:',String(data))});
+   motionPortal.stderr.on('data',data=>console.error(String(data)));
+   process.once('exit',()=>motionPortal.kill());
+   for(let i=0;i<30&&!ready.includes('ready');i++)await delay(100);
+   assert.ok(ready.includes('ready'),'private portal ready');
+ } else process.env.DBUS_SESSION_BUS_ADDRESS = 'unix:path=' + join(folder, 'unused-session-bus');
  const styledCanvas = lifecycle || panAppearance || canvasContext || liveMenus || liveZoom || boundaryOutline || osr;
  const nudgePath = join(folder,'projects','nudge.desegnos');
  if (nudge) await seedProject(nudgePath, 'Nudge fixture');
@@ -216,17 +479,125 @@ if(!process.argv.includes('--isolated')){
        + '#glyph-check{position:absolute;left:344px;top:1072px;width:32px;height:7px;background:#080808;color:white;font:700 3.7px/6px monospace;white-space:nowrap}',
    }, false, undefined, cropFixture);
  } else if (floatingPanel) {
-   const project = await seedProject(join(folder,'projects','floating-panel.desegnos'), 'Floating panel fixture', floatingPanelCode, false, undefined, floatingPanelTarget);
+   const project = await seedProject(join(folder,'projects','floating-panel.desegnos'), 'Floating panel fixture', floatingPanelCode, false, undefined, floatingPanelTarget, undefined, false, true);
    floatingFixture = await prepareFloatingPanel(project);
  } else if (lifecycle) await seedProject(join(folder,'projects','cef-lifecycle.desegnos'), 'Lifecycle probe', {
    html:'<!doctype html><html><body><main></main></body></html>',js:'',
    css:'html,body{margin:0;background:#e03d31}main{height:900px}'
      +'main::after{content:"";position:absolute;left:685px;top:385px;width:70px;height:50px;background:#fee32b}',
  },true);
- else if (codePane) await seedProject(join(folder,'projects','code-pane.desegnos'), 'Code pane fixture', codePaneFixture,
-   false, undefined, undefined, mobileCodePaneFixture);
+ else if (widthPreview) await seedProject(join(folder,'projects','width-preview.desegnos'), 'Width preview fixture', codePaneFixture,
+   false, undefined, undefined, {
+     html: mobileCodePaneFixture.html,
+     css: 'html,body,main{margin:0;height:100%;background:#a53c23}'
+       +'@media(max-width:550px){html,body,main{background:#9255a1}}'
+       +'html.moved main{background:#2146ca}',
+     js: 'addEventListener("pointermove",()=>document.documentElement.classList.add("moved"));',
+   });
+ else if (composer) {
+   await seedProject(join(folder,'projects','composer-second.desegnos'),otherProjectName);
+   composerProject=await seedProject(join(folder,'projects','composer.desegnos'),composerProjectName,selectedRequests ? selectedRequestDesktop : requestComposerCode,
+     false,undefined,undefined,selectedRequests ? selectedRequestPhone : undefined,true,selectedRequests);
+   floatingFixture=await prepareFloatingPanel(composerProject);
+ }
+ else if (hugPicture) await seedProject(hugPath,logoProjectName,undefined,false,undefined,logoFixture);
+ else if (eyedropper) await seedProject(eyedropperPath,eyedropperFixture.name,eyedropperFixture.code,
+   false,undefined,eyedropperFixture.shape);
+ else if (propertySliders) await seedProject(propertySlidersPath,propertySlidersFixture.name,undefined,
+   false,undefined,propertySlidersFixture.shape);
+ else if (boundaryBackground) await seedProject(join(folder,'projects','boundary-background.desegnos'),boundaryBackgroundFixture.name,boundaryBackgroundFixture.code);
+ else if (authoredOpacity) await seedProject(join(folder,'projects','authored-opacity.desegnos'),authoredOpacityFixture.name,authoredOpacityFixture.code,false,undefined,authoredOpacityFixture.shape);
+ else if (importTint) await seedProject(join(folder,'projects','import-tint.desegnos'),importTintFixture.name,
+   documentImportTint ? importTintFixture.code : undefined, false, undefined,
+   documentImportTint ? undefined : importTintFixture.shape);
+ else if (sideResize) await seedProject(sideResizePath,sideResizeFixture.name,undefined,
+   false,undefined,sideResizeFixture.shape);
+ else if (photoFilters) {
+   if(colourModes)await seedProject(join(folder,'projects','colour-modes-second.desegnos'),'Colour modes second',filterFixture.code,false,undefined,undefined,filterFixture.phone);
+   await seedProject(photoFiltersPath,filterFixture.name,filterFixture.code,false,undefined,undefined,filterFixture.phone);
+ }
+ else if (typography) await seedProject(typographyPath,typographyFixture.name,typographyFixture.code,false,undefined,undefined,typographyFixture.phone);
+ else if (richInline) await seedProject(richInlinePath,richInlineFixture.name,richInlineFixture.code,false,undefined,undefined,richInlineFixture.phone);
+ else if (deepSelection) await seedProject(deepSelectionPath,deepSelectionFixture.name,deepSelectionFixture.code,false,undefined,undefined,deepSelectionFixture.phone);
+ else if (smartSpacing) await seedProject(smartSpacingPath,smartSpacingFixture.name,smartSpacingFixture.code);
+ else if (dragPick) await seedProject(dragPickPath,dragPickFixture.name,dragPickFixture.code,
+   false,undefined,dragPickFixture.shape);
+ else if (passiveDrag) await seedProject(passiveDragPath,passiveDragFixture.name,passiveDragFixture.code,
+   false,undefined,passiveDragFixture.shape);
+ else if (previewFrame) await seedProject(join(folder,'projects','preview-frame.desegnos'),
+   previewFrameFixture.name,previewFrameFixture.code,false,undefined,previewFrameFixture.shape);
+ else if (layerStack) await seedProject(layerStackPath,layerStackFixture.name,documentLayerStack ? documentLayerStackCode : layerStackFixture.code,
+   false,undefined,documentLayerStack ? undefined : layerStackFixture.shape);
+ else if (guideFixture) {
+   await seedProject(join(folder,'projects','no-guides.desegnos'),'No Guides Fixture');
+   await seedProject(guidePath,'Ruler Guides Fixture');
+ }
+ else if (dormantFixture) {
+   assert.equal(process.env.DESEGNOS_QA_DOCUMENT_CUTOVER,'1');
+   const holder=dormantParent ? `<section id="recovery-host" data-d="${dormantParent}"></section>` : '';
+   const shape=dormantParent ? {
+     id:dormantParent,name:'RecoveredFrame',color:null,rect:{x:250,y:200,width:365,height:235},
+     children:[{
+       id:dormantFixture.id,kind:'box',name:dormantFixture.name,rect:{x:70,y:45,width:160,height:105},
+       rotation:0,visible:true,locked:false,
+       style:{fill:dormantFixture.color,stroke:{color:null,width:0},radius:0,opacity:1,
+         shadow:{x:0,y:0,blur:0,color:null},textStyle:{fontFamily:'system-ui',size:16,weight:400,
+           italic:false,lineHeight:1.4,letterSpacing:0,color:'#000000',align:'left'}},text:'',
+       image:null,url:null,layout:{kind:'free'},children:[],meta:{requests:[],context:[]},
+     }],
+   } : dormantFixture;
+   const fixture=await seedProject(workflowPath,'Authored group fixture',{
+     html:`<!doctype html><html><body><main><p id='keep'></p>${holder}</main></body></html>`,
+     css:"body{margin:0;background:#39405a;min-height:900px}#keep{position:absolute;left:70px;top:70px;width:210px;height:100px;background:#c53d4e}"+
+       "#recovery-host{position:absolute;left:250px;top:200px;width:365px;height:235px}",
+     js:"document.body.dataset.children=document.querySelector('main').children.length;"
+   },false,undefined,shape);
+   const root=fixture.pages[0].sizes[0].elements[0];
+   assert.equal(root.id,dormantParent??dormantFixture.id);
+   if(dormantParent)assert.equal(root.children[0].id,dormantFixture.id);
+   await writeFile(join(folder,'before-normal-open.desegnos'),await readFile(workflowPath));
+ }
+ else if (authoredGroupDrag) {
+   const flat=process.env.GPUI_TEST_FLAT_EDITOR_GROUP==='1';
+   const painted=process.env.GPUI_TEST_PAINTED_EDITOR_GROUP==='1';
+   const legacyPainted=process.env.GPUI_TEST_LEGACY_PAINTED_GROUP==='1';
+   const paintedCode=process.env.GPUI_TEST_GROUP_RIGHT_ANCHOR==='1' ? authoredRightAnchoredGroupCode : authoredPaintedGroupCode;
+   const fixture=await seedProject(workflowPath,'Authored group fixture',flat ? (painted ? paintedCode : nestedLogicalCode) :
+     process.env.GPUI_TEST_NESTED_AUTHORED_GROUP==='1' ? authoredNestedGroupCode : authoredGroupCode,
+     false,undefined,legacyPainted ? {...authoredGroup,kind:'group',withReference:false} : flat ? undefined : authoredGroup);
+   if(legacyPainted){
+     assert.ok(flat && painted && process.env.DESEGNOS_QA_DOCUMENT_CUTOVER==='1');
+     assert.equal(fixture.pages[0].sizes[0].elements[0].id,authoredGroup.id,'Fixture must start with a legacy elements tree');
+     await writeFile(join(folder,'before-normal-open.desegnos'),await readFile(workflowPath));
+   }
+   if(flat && !legacyPainted) await exec('python3',['-c',`
+import hashlib,json,sqlite3,sys
+path,layout,serialized=sys.argv[1:]
+groups=json.loads(serialized)
+with sqlite3.connect(path) as c:
+ head=c.execute("select head from branches where name='Main'").fetchone()[0]
+ manifest=json.loads(c.execute('select manifest from versions where id=?',(head,)).fetchone()[0])
+ layouts=json.loads(c.execute('select bytes from blobs where hash=?',(manifest['layout-documents'],)).fetchone()[0])
+ data=json.dumps(dict(layouts=layouts,logicalGroups={layout:groups}),sort_keys=True,separators=(',',':')).encode()
+ digest=hashlib.sha256(data).hexdigest()
+ c.execute("insert or ignore into blobs(hash,kind,bytes) values(?, 'json', ?)",(digest,data))
+ manifest['layout-documents']=digest
+ c.execute('update versions set manifest=? where id=?',(json.dumps(manifest,sort_keys=True,separators=(',',':')).encode(),head))
+`,workflowPath,fixture.pages[0].sizes[0].id,JSON.stringify(nestedLogicalGroup ? {
+     [authoredGroup.id]:[nestedLogicalGroup,flatGroupMembers[1]], [nestedLogicalGroup]:[flatGroupMembers[0]],
+   } : {[authoredGroup.id]:painted ? paintedGroupMembers : flatGroupMembers})]);
+ }
+ else if (workflows || authoredEdits) workflowProject=await seedProject(workflowPath,'Workflow fixture',workflowCode,
+   false,undefined,workflowTarget,undefined,true);
+ else if (codePane){
+   if(codeAssist&&process.env.GPUI_CODE_ASSIST_OWNER==='1')await seedProject(join(folder,'projects','code-other.desegnos'),'Code assist second',codeAssistFixture.other);
+   await seedProject(join(folder,'projects','code-pane.desegnos'), 'Code pane fixture', codeCleanupFind?codeCleanupFindFixture.code:codeAssist?codeAssistFixture.code:codePaneFixture,
+     false, undefined, (codeAssist||codeCleanupFind)?undefined:codePaneTarget, codeCleanupFind?codeCleanupFindFixture.phone:codeAssist?codeAssistFixture.phone:mobileCodePaneFixture);
+ }
  else if (styledCanvas) await seedProject(join(folder,'projects','theme.desegnos'), 'Styled canvas fixture', {
-   html:'<!doctype html><html><body><main>' + (osrRequest ? '<button aria-label="Click trap"></button>' : '') + '</main></body></html>',
+   html:'<!doctype html><html><body><main>' + (osrRequest ? '<button aria-label="Click trap"></button>' : '')
+     + (contextTarget ? `<div data-d="${contextTarget.id}" data-d-name="Context target" data-d-kind="box"></div>` : '')
+     + '</main></body></html>',
    js: osrRequest ? `
      const root = document.documentElement;
      const button = document.querySelector('button');
@@ -236,6 +607,7 @@ if(!process.argv.includes('--isolated')){
      document.addEventListener('keydown', () => root.classList.add('keyed'));
    ` : '',
    css:'html,body{margin:0;background:#e03d31}main{height:900px}@media(prefers-color-scheme:dark){body{background:#305f95}}'
+     + (contextTarget ? `[data-d="${contextTarget.id}"]{position:absolute;left:120px;top:200px;width:140px;height:90px;background:#e03d31}` : '')
      + (panAppearance ? 'main:after{content:"";position:absolute;left:0;right:0;top:760px;height:24px;background:#2efa79}'
        + 'main:before{content:"";position:absolute;left:48%;width:24px;top:0;height:720px;background:#f9da31}' : '')
      + (osr ? 'main:before{content:"";position:absolute;left:80px;top:0;width:20px;height:900px;background:#f9da31}'
@@ -245,6 +617,7 @@ if(!process.argv.includes('--isolated')){
        + 'html.keyed main:before{background:#fa1111}html.clicked main:before{background:#27eba7}' : ''),
  }, liveZoom, undefined, contextTarget);
  const launchEnv = {...process.env};
+ const crashFixture=crashNotice ? await prepareCrashNotice(folder,launchEnv) : null;
  if (lifecycle) {
    const audit = join(process.env.TMPDIR,'cef-wait-audit.so');
    await exec('cc',['-Wall','-Wextra','-Werror','-fPIC','-shared',
@@ -261,6 +634,8 @@ if(!process.argv.includes('--isolated')){
  }
  let editorPid=child.pid;
  const input=async request=>new Promise((resolve,reject)=>{const p=spawn('python3',[join(root,'tests/native/x11-input.py')],{env:process.env,stdio:['pipe','pipe','pipe']});let out='',err='';p.stdout.on('data',v=>out+=v);p.stderr.on('data',v=>err+=v);p.on('error',reject);p.on('close',code=>code?reject(Error(err)):resolve(JSON.parse(out)));p.stdin.end(JSON.stringify({pid:editorPid,...request}));});
+ const migratingAuthored = authoredEdits && process.env.DESEGNOS_QA_DOCUMENT_CUTOVER === '1';
+ const bytesBeforeMigration = migratingAuthored ? await readFile(workflowPath) : null;
  const shot=async name=>exec('python3',['-c',"import os,sys; from PIL import ImageGrab; ImageGrab.grab(xdisplay=os.environ['DISPLAY']).save(sys.argv[1])",join(folder,name+'.png')]);
  try{
   let state;
@@ -303,15 +678,38 @@ if(!process.argv.includes('--isolated')){
     console.log(`OSR empty editor plus backend RSS: ${rss.toFixed(1)} MiB`);
   }
   const {x,y,width,height}=state.window;const click=(dx,dy)=>input({action:'click',point:{x:x+dx,y:y+dy}});const key=(key,modifiers=[])=>input({action:'key',key:key.length===1?key.toUpperCase():key,modifiers});
-  if (lifecycle) {
+  if (keyboardHome) {
+   await verifyHomeKeyboard({folder,input,shot,key,window:state.window});
+   await input({action:'close'});
+   assert.equal(await Promise.race([childExit(child),delay(5000).then(()=>{throw Error('Home test did not close')})]),0);
+  } else if (lifecycle) {
    await verifyCefLifecycle({folder,child,editorPid,input,shot,key,window:state.window,stderr:()=>lifecycleStderr});
   } else {
   const panScale = panAppearance || cropFixture ? Number(process.env.GPUI_X11_SCALE_FACTOR) || 1 : 1;
-  if (cropFixture) {
+  if (authoredOpacity || importTint) {
+    const fixture = importTint ? importTintFixture : authoredOpacityFixture;
+    const name = phrase(await words(join(folder,'home-before-input.png'),{left:x,top:y,right:x+width,bottom:y+height}),fixture.name);
+    assert.ok(name,`Recent Projects shows ${fixture.name}`);
+    await input({action:'click',point:{x:name.left+name.width/2,y:name.top+name.height/2}});
+  } else if (cropFixture) {
     const {stdout} = await exec('tesseract',[join(folder,'home-before-input.png'),'stdout','--psm','11','tsv']);
     const title=stdout.split('\n').map(row=>row.split('\t')).find(c=>c[11]==='Native-density');
     assert.ok(title,'The tall fixture must appear in Recent Projects');
     await input({action:'click',point:{x:Number(title[6])+Math.round(Number(title[8])/2),y:Number(title[7])+Math.round(Number(title[9])/2)}});
+  } else if (codePane || floatingPanel || workflows || authoredEdits || authoredGroupDrag || composer || guideFixture || hugPicture || eyedropper || propertySliders || photoFilters || boundaryBackground || layerStack || dragPick || smartSpacing || typography || richInline || deepSelection || sideResize || passiveDrag || previewFrame) {
+    const label = photoFilters ? filterFixture.name : typography ? typographyFixture.name : richInline ? richInlineFixture.name : deepSelection ? deepSelectionFixture.name : smartSpacing ? smartSpacingFixture.name : propertySliders ? propertySlidersFixture.name : boundaryBackground ? boundaryBackgroundFixture.name : previewFrame ? previewFrameFixture.name : passiveDrag ? passiveDragFixture.name : sideResize ? sideResizeFixture.name : dragPick ? dragPickFixture.name : layerStack ? layerStackFixture.name : eyedropper ? eyedropperFixture.name : composer ? composerProjectName : authoredGroupDrag ? 'Authored group fixture' : hugPicture ? logoProjectName : guideFixture ? 'Ruler Guides Fixture' : workflows || authoredEdits ? 'Workflow fixture' : codePane ? 'Code pane fixture' : 'Floating panel fixture';
+    const untilPainted = Date.now() + 12000;
+    let recent;
+    do {
+      await shot('home-before-input');
+      const seen = await words(join(folder,'home-before-input.png'),{
+        left:x,top:y,right:x+width,bottom:y+height,
+      });
+      recent = phrase(seen,label);
+      if (!recent) await delay(250);
+    } while (!recent && Date.now() < untilPainted);
+    assert.ok(recent,`Recent Projects shows ${label}`);
+    await input({action:'click',point:{x:recent.left+recent.width/2,y:recent.top+recent.height/2}});
   } else {
     await (styledCanvas || nudge || reopenAppearance ? click(300*panScale,392*panScale) : click(567,190));
   }
@@ -334,19 +732,20 @@ if(!process.argv.includes('--isolated')){
   // Derive the artwork geometry from GPUI's actual pixels. An X11 child
   // could move without presenting a frame, and CEF must not create one.
   const canvasX = Math.round(x+75*panScale), canvasRight = Math.round(x+width-270*panScale);
-  const pixelBounds = async (colors, {left=canvasX,top=y+64,right=canvasRight,bottom=y+height-24}={}) =>
+  const pixelBounds = async (colors, {left=canvasX,top=y+64,right=canvasRight,bottom=y+height-24,tolerance=0}={}) =>
     JSON.parse((await exec('python3',['-c',`
 import json, os, sys
 from PIL import Image, ImageChops, ImageGrab
 l,t,r,b=map(int,sys.argv[1:5])
 rgb=ImageGrab.grab(bbox=(l,t,r,b),xdisplay=os.environ["DISPLAY"]).convert("RGB")
 bounds=[]
+tolerance=int(sys.argv[6])
 for color in json.loads(sys.argv[5]):
     r,g,b=ImageChops.difference(rgb, Image.new("RGB",rgb.size,tuple(color))).split()
-    rect=ImageChops.lighter(ImageChops.lighter(r,g),b).point(lambda v: 255 if v == 0 else 0).getbbox()
+    rect=ImageChops.lighter(ImageChops.lighter(r,g),b).point(lambda v: 255 if v <= tolerance else 0).getbbox()
     bounds.append(dict(x=l+rect[0],y=t+rect[1],width=rect[2]-rect[0],height=rect[3]-rect[1]) if rect else None)
 print(json.dumps(bounds))
-`,...([left,top,right,bottom,JSON.stringify(colors)].map(String))])).stdout);
+`,...([left,top,right,bottom,JSON.stringify(colors),tolerance].map(String))])).stdout);
   const visibleArtboard = async (color=ink, options) => {
     const deadline=Date.now()+5000;
     let rect;
@@ -375,11 +774,332 @@ print(json.dumps(bounds))
   const defaultRectangle = [217,217,217];
   const waitForDefaultRectangle = (point,message) =>
     waitForCanvasPixel(point,defaultRectangle,message,2500,2);
+  const withPendingEdit=async run=>{
+    const services = [];
+    for (const {pid} of await descendants(editorPid)) {
+      const args=(await readFile(`/proc/${pid}/cmdline`,'utf8').catch(()=> '')).split('\0');
+      if (pid!==editorPid && args.includes('--gpui-backend')) services.push({pid});
+    }
+    assert.equal(services.length,1,'Find the synthetic editor’s backend only');
+    const backendPid=services[0].pid;
+    const backendArgs=(await readFile(`/proc/${backendPid}/cmdline`,'utf8')).split('\0');
+    assert.ok(backendArgs.includes('--gpui-backend'),'Only the owned backend can be paused');
+    // Keep the real native command pending while checking GPUI and CEF.
+    process.kill(backendPid,'SIGSTOP');
+    try { return await run(); }
+    finally { process.kill(backendPid,'SIGCONT'); }
+  };
   if (floatingPanel) {
     await verifyFloatingPanel({folder,input,shot,key,window:state.window,requests:floatingFixture.requests});
+  } else if (boundaryBackground) {
+    await verifyBoundaryBackground({folder,input,shot,key,window:state.window,
+      visibleArtboard,pixelBounds,canvasPixel,waitForCanvasPixel,cefBrowser});
+  } else if (authoredOpacity) {
+    await verifyAuthoredOpacity({folder,input,shot,key,window:state.window,
+      visibleArtboard,waitForCanvasPixel,cefBrowser});
+  } else if (importTint) {
+    await verifyImportTint({folder,input,shot,key,window:state.window,documentOnly:documentImportTint,
+      visibleArtboard,waitForCanvasPixel,cefBrowser});
+  } else if (eyedropper) {
+    await verifyEyedropper({folder,path:eyedropperPath,input,shot,key,window:state.window,
+      visibleArtboard,waitForCanvasPixel,cefBrowser});
+  } else if (photoFilters) {
+    await (playRuntime?verifyPlayRuntime:slideTransitions?verifySlideTransitions:scrollSection?verifyScrollSection:colourModes?verifyColourModes:scrollEntrance?verifyScrollEntrance:canonicalShortcuts?verifyCanonicalShortcuts:stackReorder?verifyStackReorder:overlayActions?verifyOverlayActions:pointsModifier?verifyVectorPoints:booleanModifier?verifyVectorBoolean:parametricModifier?verifyParametricShapes:iconModifier?verifyUIIcons:strokeModifier?verifyStrokeGeometry:maskModifier?verifyMaskModifier:fillOverlays?verifyFillOverlays:verifyPhotoFilters)({folder,path:photoFiltersPath,input,shot,key,window:state.window,pixelBounds,cefBrowser,canvasPixel,waitForCanvasPixel,
+      withPendingEdit:colourModes&&process.env.DESEGNOS_OUT_OF_PROCESS_BACKEND!=='1'?(async run=>run()):withPendingEdit});
+  } else if (propertySliders) {
+    await verifyPropertySliders({folder,path:propertySlidersPath,input,shot,key,window:state.window,visibleArtboard,withPendingEdit});
+  } else if (sideResize) {
+    await verifySideResize({folder,path:sideResizePath,input,shot,key,window:state.window,pixelBounds,
+      guidePriority:process.env.GPUI_EDITOR_GUIDE_PRIORITY==='1'});
+  } else if (keyboardControls) {
+    await verifyKeyboardControls({folder,path:typographyPath,input,shot,key,window:state.window,visibleArtboard,cefBrowser});
+  } else if (keyboardPen) {
+    await verifyKeyboardPen({path:typographyPath,input,shot,key,visibleArtboard,cefBrowser});
+  } else if (crashNotice) {
+    await verifyCrashNotice({folder,input,shot,window:state.window,visibleArtboard,cefBrowser,fixture:crashFixture});
+  } else if (typography) {
+    await verifyTypography({folder,path:typographyPath,input,shot,key,window:state.window,visibleArtboard,pixelBounds,cefBrowser});
+  } else if (richInline) {
+    await verifyRichInline({folder,path:richInlinePath,input,shot,key,window:state.window,visibleArtboard,pixelBounds,cefBrowser});
+  } else if (deepSelection) {
+    await verifyDeepSelection({folder,path:deepSelectionPath,input,shot,key,window:state.window,pixelBounds,visibleArtboard,cefBrowser});
+  } else if (smartSpacing) {
+    await verifySmartSpacing({path:smartSpacingPath,input,shot,key,pixelBounds,visibleArtboard,cefBrowser});
+  } else if (dragPick) {
+    await verifyDragPick({input,shot,key,window:state.window,visibleArtboard,pixelBounds,canvasPixel,cefBrowser});
+  } else if (passiveDrag) {
+    await verifyPassiveDrag({folder,path:passiveDragPath,input,shot,key,window:state.window,
+      visibleArtboard,pixelBounds,waitForCanvasPixel,cefBrowser});
+  } else if (previewFrame) {
+    await verifyPreviewFrame({folder,input,shot,key,window:state.window,pixelBounds});
+  } else if (layerStack) {
+    await verifyLayerStack({documentOnly:documentLayerStack,folder,path:layerStackPath,input,shot,key,window:state.window,
+      visibleArtboard,waitForCanvasPixel,cefBrowser});
+  } else if (widthPreview) {
+    const desktop = [66,66,87], phone = [146,85,161];
+    const original = await visibleArtboard(desktop);
+    const worker = await cefBrowser();
+    await input({action:'click',point:{x:original.x+45,y:original.y+55}});
+    await delay(260);
+    await click(width-230,260);
+    const narrow = await visibleArtboard(phone);
+    await cefBrowser(worker);
+    const point = {x:narrow.x+Math.round(narrow.width/2),y:narrow.y+Math.round(narrow.height/2)};
+    await input({action:'move',point});
+    await delay(225);
+    assert.deepEqual(await canvasPixel(point),phone,'Responsive preview must not deliver editing pointer events to the page');
+    await shot('width-preview-authored-phone');
+    await key('Escape');
+    await visibleArtboard(desktop);
+    await cefBrowser(worker);
+    assert.equal((await input({action:'inspect'})).window.title,'Width preview fixture — Desegnos');
+    await input({action:'close'});
+    assert.equal(await Promise.race([childExit(child),delay(5000).then(()=>{throw Error('Width preview changed the project')})]),0);
+    console.log('The Width slider rendered actual authored Phone CSS at a narrow browser viewport without changing the project; Escape restored Desktop.');
+  } else if (composer) {
+    await (selectedRequests ? verifySelectedRequestDrafts : verifyRequestComposer)({folder,path:join(folder,'projects','composer.desegnos'),project:composerProject,input,shot,key,window:state.window,pixelBounds,provider:floatingFixture});
+    await input({action:'close'});
+    assert.equal(await Promise.race([childExit(child),delay(5000).then(()=>{throw Error('Request composer fixture cannot close')})]),0);
+  } else if (hugPicture) {
+    await cefBrowser();
+    await verifyHugPicture({input,shot,key,window:state.window,folder,path:hugPath,pixelBounds});
+    await input({action:'close'});
+    assert.equal(await Promise.race([childExit(child),delay(5000).then(()=>{throw Error('Hug picture fixture cannot close')})]),0);
+  } else if (dormantFixture) {
+    assert.deepEqual(await readFile(workflowPath),await readFile(join(folder,'before-normal-open.desegnos')));
+    const layerRows=async count=>{
+      const deadline=Date.now()+4500;
+      let rows;
+      do {
+        await shot('dormant-layers');
+        rows=(await words(join(folder,'dormant-layers.png'),{
+          left:x+width-275,top:y+100,right:x+width,bottom:y+height
+        })).filter(word=>word.text.toLowerCase()==='recoveredbadge');
+        if(rows.length===count) return rows;
+        await delay(100);
+      }while(Date.now()<deadline);
+      assert.equal(rows.length,count,'Recovered root count in Layers');
+    };
+    let [layer]=await layerRows(1);
+    const keep=[197,61,78], recovered=[39,195,135];
+    const before=await visibleArtboard(keep);
+    assert.equal((await pixelBounds([recovered]))[0],null,'Recovered artwork must not paint before Show');
+    if(process.env.GPUI_TEST_DORMANT_CLIPBOARD==='1'){
+      const selectSource=async()=>{
+        let row=layer;
+        if(dormantParent){
+          await shot('dormant-container');
+          row=(await words(join(folder,'dormant-container.png'),{
+            left:x+width-275,top:y+100,right:x+width,bottom:y+height
+          })).find(word=>word.text.toLowerCase()==='recoveredframe');
+          assert.ok(row,'The recovered child must be visible below its real Layers container');
+        }
+        await input({action:'click',point:{x:row.left+15,y:row.top+row.height/2}});
+      };
+      await selectSource();
+      await key('d',['Control']);
+      await layerRows(2);
+      assert.equal((await pixelBounds([recovered]))[0],null,'Duplicate must also remain hidden');
+      await key('z',['Control']);
+      [layer]=await layerRows(1);
+      await selectSource();
+      await key('c',['Control']);
+      await key('v',['Control']);
+      await layerRows(2);
+      assert.equal((await pixelBounds([recovered]))[0],null,'Paste must not mount a recovered layer');
+      await key('z',['Control']);
+      [layer]=await layerRows(1);
+    }
+    await input({action:'click',point:{x:x+width-27,y:layer.top+layer.height/2}});
+    const restored=await visibleArtboard(recovered);
+    assert.ok(restored.x>before.x && restored.y>before.y && restored.width>=25 && restored.height>=20);
+    assert.deepEqual((await pixelBounds([keep]))[0],before,'Restoring must not restyle or move existing artwork');
+    // Redo selects the restored layer, so its fill swatch can appear
+    // before the artwork frame. Sample the measured art region only.
+    const crop={left:restored.x-4,top:restored.y-4,
+      right:restored.x+restored.width+4,bottom:restored.y+restored.height+4};
+    const waitHidden=async()=>{
+      const deadline=Date.now()+4200;
+      do {
+        if(!(await pixelBounds([recovered],crop))[0]) return;
+        await delay(100);
+      }while(Date.now()<deadline);
+      assert.fail('One Undo must hide the recovered artwork again');
+    };
+    await key('z',['Control']);
+    await waitHidden();
+    await key('z',['Control','Shift']);
+    await visibleArtboard(recovered,crop);
+    // Deselect again: blue selection handles cover up to two pixels of
+    // the otherwise unchanged painted outline at fractional canvas zoom.
+    await input({action:'click',point:{x:restored.x+restored.width+36,y:restored.y+restored.height+35}});
+    await delay(300);
+    assert.deepEqual(await visibleArtboard(recovered,crop),restored,'Redo must restore the exact same paint');
+    await key('z',['Control']);
+    await waitHidden();
+    await key('s',['Control']);
+    await delay(500);
+    await input({action:'close'});
+    assert.equal(await childExit(child),0);
+    const {stdout}=await exec('python3',['-c',`
+import json,sqlite3,sys
+db=sqlite3.connect('file:'+sys.argv[1]+'?mode=ro',uri=True)
+manifest=json.loads(db.execute("select versions.manifest from versions join branches on branches.head=versions.id where branches.name='Main'").fetchone()[0])
+def part(key): return db.execute('select bytes from blobs where hash=?',(manifest[key],)).fetchone()[0].decode()
+m=json.loads(part('layout-documents'))
+layout,archive=next(iter(m['dormantLayers'].items()))
+print(json.dumps(dict(archive=archive, html=part('code/'+layout+'/index.html'))))
+`,workflowPath]);
+    const saved=JSON.parse(stdout);
+    assert.ok(saved.archive[dormantFixture.id].html.includes('RecoveredBadge'));
+    assert.equal(saved.archive[dormantFixture.id].parent??null,dormantParent);
+    assert.ok(!saved.html.includes(dormantFixture.id));
+    console.log('A real legacy hidden badge survived Open without rewriting the file, restored from Layers, responded to Undo/Redo, and saved again without entering live HTML.');
+  } else if (authoredGroupDrag) {
+    if(process.env.GPUI_TEST_LEGACY_PAINTED_GROUP==='1'){
+      assert.deepEqual(await readFile(workflowPath),await readFile(join(folder,'before-normal-open.desegnos')),
+        'Normal Open must not rewrite the legacy group fixture before an explicit Save');
+    }
+    await verifyAuthoredGroupDrag({input,shot,key,pixelBounds,withPendingEdit});
+    await input({action:'close'});
+    assert.equal(await Promise.race([childExit(child),delay(5000).then(()=>{throw Error('Authored group fixture cannot close')})]),0);
+    if(process.env.GPUI_TEST_FLAT_EDITOR_GROUP==='1'){
+      const {stdout}=await exec('python3',['-c',`
+import json,sqlite3,sys
+db=sqlite3.connect('file:'+sys.argv[1]+'?mode=ro',uri=True)
+manifest=json.loads(db.execute("select versions.manifest from versions join branches on branches.head=versions.id where branches.name='Main'").fetchone()[0])
+def part(name):
+ return db.execute('select bytes from blobs where hash=?',(manifest[name],)).fetchone()[0]
+index=json.loads(part('layout-documents'))
+layout,groups=next(iter(index['logicalGroups'].items()))
+texts={name:part('code/'+layout+'/'+name).decode() for name in ['index.html','styles.css','script.js']}
+print(json.dumps(dict(groups=groups,texts=texts)))
+`,workflowPath]);
+      const saved=JSON.parse(stdout);
+      const painted=process.env.GPUI_TEST_PAINTED_EDITOR_GROUP==='1';
+      const paintedCode=process.env.GPUI_TEST_GROUP_RIGHT_ANCHOR==='1' ? authoredRightAnchoredGroupCode : authoredPaintedGroupCode;
+      const source=painted ? paintedCode : nestedLogicalCode;
+      const originals=painted ? paintedGroupMembers : flatGroupMembers;
+      const expectedGroups=nestedLogicalGroup ? {
+        [authoredGroup.id]:[nestedLogicalGroup,originals[1]], [nestedLogicalGroup]:[originals[0]],
+      } : {[authoredGroup.id]:originals};
+      const paintRoots=id=>saved.groups[id] ? saved.groups[id].flatMap(paintRoots) : [id];
+      const placements=group=>painted ? [group,...paintRoots(group)] : paintRoots(group);
+      assert.deepEqual(saved.groups[authoredGroup.id],expectedGroups[authoredGroup.id]);
+      assert.ok(saved.texts['styles.css'].startsWith(source.css));
+      if(process.env.GPUI_TEST_GROUP_CLIPBOARD==='1'){
+        const newGroups=Object.keys(saved.groups).filter(id=>!(id in expectedGroups));
+        assert.equal(newGroups.length,Object.keys(expectedGroups).length,'Duplicate must retain every nested group');
+        const members=new Set(Object.values(saved.groups).flat());
+        const copiedRoots=newGroups.filter(id=>!members.has(id));
+        assert.equal(copiedRoots.length,1,'Duplicate must save one independent logical root');
+        const [copy]=copiedRoots;
+        assert.equal(paintRoots(copy).length,originals.length);
+        assert.ok(paintRoots(copy).every(id=>!originals.includes(id)));
+        assert.ok(saved.texts['index.html'].includes(copy));
+        assert.ok(saved.texts['script.js'].includes("document.body.dataset.fixtureChildren=document.querySelector('main').children.length;"));
+        assert.ok(saved.texts['script.js'].includes("document.querySelector('#grouped-art')?.addEventListener('click',()=>{document.querySelector('#label').dataset.touched='yes';});"));
+        assert.match(saved.texts['script.js'],/querySelector\("#label-[a-f0-9]+\"\)/);
+        for(const member of [...placements(authoredGroup.id),...placements(copy)]){
+          assert.ok(saved.texts['styles.css'].includes(`/* desegnos-position:${member} */`));
+        }
+        console.log('Copy, Cut, Undo and Duplicate preserved both physical members; the saved duplicate has its own IDs and listener.');
+      }else{
+        assert.deepEqual(saved.groups,expectedGroups);
+        if(process.env.GPUI_TEST_LEGACY_PAINTED_GROUP==='1'){
+          const body=html=>html.match(/<body>[\s\S]*?<\/body>/)?.[0];
+          assert.equal(body(saved.texts['index.html']),
+            body(source.html).replace('id="label"', 'id="label" data-d-kind="box" data-d-name="Screenshot label"'),
+            'Migration may add editor metadata and a generated head, not change authored body ancestry');
+        }else{
+          assert.equal(saved.texts['index.html'],source.html);
+        }
+        assert.equal(saved.texts['script.js'],source.js);
+        for(const member of placements(authoredGroup.id)){
+          assert.ok(saved.texts['styles.css'].includes(`/* desegnos-position:${member} */`));
+        }
+        console.log('Group memberships and both member placements saved; authored HTML and script stayed unchanged.');
+      }
+    }
+  } else if (authoredEdits) {
+    if (migratingAuthored) {
+      await visibleArtboard([229,27,169]);
+      assert.ok((await readFile(workflowPath)).equals(bytesBeforeMigration),
+        'Ordinary Open and initial paint must leave the old file byte-identical before Save');
+    }
+    const sourceInsertion=migratingAuthored && process.env.GPUI_TEST_SOURCE_INSERT_ORDER==='1';
+    await verifyAuthoredCanvas({input,shot,key,pixelBounds,withPendingEdit,waitForCanvasPixel,sourceInsertion});
+    await input({action:'close'});
+    assert.equal(await Promise.race([childExit(child),delay(5000).then(()=>{throw Error('Authored edit fixture cannot close')})]),0);
+    if (process.env.GPUI_TEST_STALE_ARTBOARD_PICK==='1') {
+      const trace=await readFile(join(folder,'editor.log'),'utf8');
+      assert.match(trace,/desegnos-cef-pick-stale \d+ wanted=\d+ actual=Some\(\d+\)/,
+        'The pending-edit probe must exercise the stale CEF reply fence');
+    }
+    await verifySavedAuthoredEdits({binary:join(root,'target/debug/desegnos'),path:workflowPath,folder,
+      canonical:migratingAuthored,sourceInsertion});
+  } else if (workflows) {
+    await verifyWorkflows({folder,path:workflowPath,project:workflowProject,input,shot,key,window:state.window,pixelBounds});
+    await input({action:'close'});
+    assert.equal(await Promise.race([childExit(child),delay(5000).then(()=>{throw Error('Saved workflow fixture cannot close')})]),0);
+  } else if (codeCleanupFind) {
+    await verifyCodeCleanupFind({folder,path:join(folder,'projects','code-pane.desegnos'),input,shot,key,window:state.window,pixelBounds,cefBrowser});
+    await input({action:'close'});
+    assert.equal(await Promise.race([childExit(child),delay(5000).then(()=>{throw Error('Code cleanup/find fixture cannot close')})]),0);
+  } else if (codeAssist) {
+    await verifyCodeAssist({folder,path:join(folder,'projects','code-pane.desegnos'),input,shot,key,window:state.window,pixelBounds});
+    await input({action:'close'});
+    assert.equal(await Promise.race([childExit(child),delay(5000).then(()=>{throw Error('Applied Code assistance fixture cannot close')})]),0);
   } else if (codePane) {
-    await verifyCodePane({folder,input,shot,key,window:state.window});
+    const {desktopDraft,phoneJs,phoneCss}=await verifyCodePane({folder,input,shot,key,window:state.window});
+    await input({action:'close'});
+    assert.equal(await Promise.race([childExit(child),delay(5000).then(()=>{
+      throw Error('Saving all Code drafts should allow the editor to close')
+    })]),0);
+    const reopened=spawn(join(root,'target/debug/desegnos'),['--gpui-backend'],{stdio:['pipe','pipe','inherit']});
+    const lines=createInterface({input:reopened.stdout});
+    try {
+      const replies=lines[Symbol.asyncIterator]();
+      reopened.stdin.write(JSON.stringify({id:1,command:'open_recent_project',
+        args:{path:join(folder,'projects','code-pane.desegnos')}})+'\n');
+      let reply;
+      do { reply=JSON.parse((await replies.next()).value); } while(reply.id!==1);
+      assert.equal(reply.error,undefined);
+      const layouts=reply.value.project.pages[0].sizes;
+      assert.equal(layouts.find(layout=>layout.label==='Desktop').code.js,desktopDraft);
+      const phone=layouts.find(layout=>layout.label==='Phone');
+      assert.equal(phone.code.js,phoneJs);
+      assert.ok(phone.code.css.includes(phoneCss));
+      console.log('Reopened saved project with all Code drafts from Desktop and Phone.');
+    } finally {
+      lines.close();
+      reopened.stdin.end(JSON.stringify({id:2,command:'__quit'})+'\n');
+      await childExit(reopened);
+    }
   } else if (reopenAppearance) {
+    const checkPreviewArtwork = async (mode, color) => {
+      await key('Return',['Control']);
+      let browser;
+      const deadline = Date.now()+7000;
+      while (Date.now()<deadline) {
+        [browser] = (await input({action:'inspect'})).children;
+        if (browser) break;
+        await delay(100);
+      }
+      assert.ok(browser, 'Preview must open its own browser surface');
+      // Sample only inside WebKit, not the matching artwork on the CEF
+      // canvas behind it. The editor can be the opposite theme to the page.
+      try {
+        await visibleArtboard(color, {left:browser.x+2,top:browser.y+2,
+          right:browser.x+browser.width-2,bottom:browser.y+browser.height-2,tolerance:3});
+      } finally {
+        await shot(`preview-appearance-${mode}`);
+      }
+      await key('Escape');
+      const closed = Date.now()+4000;
+      while ((await input({action:'inspect'})).children.length && Date.now()<closed) await delay(80);
+      assert.equal((await input({action:'inspect'})).children.length,0,'Escape must close Preview');
+    };
     const verify = async mode => {
       assert.match((await input({action:'inspect'})).window.title,new RegExp(`Saved ${mode} page`));
       const color = mode==='dark'?[37,209,129]:[245,158,11];
@@ -396,6 +1116,7 @@ print(json.dumps([len(list(run)) for visible,run in itertools.groupby(v==rgb for
       // a distinct painted region on both, rather than just the active view.
       assert.ok(regions.filter(width=>width>=8).length>=2,
         `Two distinct layout SVGs must retain the saved ${mode} appearance: ${JSON.stringify(regions)}`);
+      await checkPreviewArtwork(mode,color);
       return cefBrowser();
     };
     let worker=await verify('dark');
@@ -414,8 +1135,8 @@ print(json.dumps([len(list(run)) for visible,run in itertools.groupby(v==rgb for
       assert.notEqual(reopened,worker,'Reopening a project must start a fresh owned CEF worker');
       worker=reopened;
     }
-    console.log('Saved dark and light appearance survived reopening, including embedded SVGs');
-  } else if (process.env.GPUI_EDITOR_GUIDES === '1') {
+    console.log('Embedded SVGs matched the saved dark and light appearance on both canvas and Preview');
+  } else if (guideFixture) {
     const at = (dx,dy) => ({x:x+dx,y:y+dy});
     const corner = at(10,54), target = at(425,345);
     const guideAxes = async (point) => JSON.parse((await exec('python3',['-c',`
@@ -459,15 +1180,75 @@ print(json.dumps([sum(pixel != (0, 0, 0) for pixel in changed.crop(region).getda
     await delay(250);
     assert.deepEqual(await guideAxes(target), [false,false], 'Right-clicking the corner must clear the guides');
 
-    for (const [from, expected] of [[at(425,54),[false,true]], [at(10,345),[true,false]]]) {
+    for (const [from, grip, expected] of [
+      [at(425,54),at(10,345),[false,true]],
+      [at(10,345),at(425,54),[true,false]],
+    ]) {
       await input({action:'drag',from,to:target});
       await delay(250);
       assert.deepEqual(await guideAxes(target), expected, 'Each ruler must still create a single guide');
-      await input({action:'drag',from:target,to:from});
+      await input({action:'drag',from:grip,to:from});
       await delay(250);
       assert.deepEqual(await guideAxes(target), [false,false], 'Returning a guide to its ruler must remove it');
     }
-    console.log('Corner and single-axis guide drags passed');
+    await input({action:'drag',from:corner,to:target});
+    await delay(300);
+    await key('z',['Control']);
+    await delay(300);
+    assert.deepEqual(await guideAxes(target), [false,false], 'One Undo removes both guides of a corner gesture');
+    await key('z',['Control','Shift']);
+    await delay(300);
+    assert.deepEqual(await guideAxes(target), [true,true], 'Redo restores both guides');
+    const movedGuidePoint={x:target.x,y:target.y+42};
+    await input({action:'drag',
+      from:{x:corner.x,y:target.y},
+      to:{x:target.x+45,y:movedGuidePoint.y}});
+    await delay(250);
+    assert.deepEqual(await guideAxes(target), [true,false], 'Moving the horizontal guide leaves the vertical guide alone');
+    assert.deepEqual(await guideAxes(movedGuidePoint), [true,true]);
+    await key('s',['Control']);
+    const savedGuides = async () => JSON.parse((await exec('python3',['-c',`
+import json, sqlite3, sys
+with sqlite3.connect('file:'+sys.argv[1]+'?mode=ro', uri=True) as db:
+    manifest = json.loads(db.execute("select v.manifest from versions v join head h on h.version=v.id where h.branch='Main'").fetchone()[0])
+    part = manifest.get("ruler-guides")
+    print(db.execute("select bytes from blobs where hash=?", (part,)).fetchone()[0].decode() if part else "[]")
+`,guidePath])).stdout);
+    const deadline=Date.now()+5000;
+    let stored;
+    do {
+      stored=await savedGuides();
+      if (stored.length===2) break;
+      await delay(120);
+    } while (Date.now()<deadline);
+    assert.equal(stored.length,2,'Save must put both guides on the saved file head');
+    assert.deepEqual(stored.map(g=>g.horizontal).sort(),[false,true]);
+    assert.ok(stored.every(g=>Number.isFinite(g.position)));
+
+    const visit=async(name)=>{
+      await key('n',['Control']);
+      const untilHome=Date.now()+5000;
+      let entry;
+      do {
+        await shot('guides-recent');
+        entry=phrase(await words(join(folder,'guides-recent.png'),{
+          left:x,top:y,right:x+width,bottom:y+height,
+        }),name);
+        if (!entry) await delay(160);
+      } while (!entry&&Date.now()<untilHome);
+      assert.ok(entry,'Recent project appears: '+name);
+      await input({action:'click',point:{x:entry.left+entry.width/2,y:entry.top+entry.height/2}});
+      await delay(700);
+      assert.equal((await input({action:'inspect'})).window.title,name+' — Desegnos');
+    };
+    await visit('No Guides Fixture');
+    assert.deepEqual(await guideAxes(movedGuidePoint),[false,false],'Guides must not leak into another project');
+    await visit('Ruler Guides Fixture');
+    assert.deepEqual(await guideAxes(movedGuidePoint),[true,true],'Returning to the project restores the moved guides');
+    await input({action:'close'});
+    assert.equal(await Promise.race([childExit(child),delay(5000).then(()=>{throw Error('Saved guide fixture cannot close')})]),0);
+    assert.deepEqual(await savedGuides(),stored,'Closing does not discard saved guides');
+    console.log('Guide placement, removal, one-step Undo/Redo, saved file head, and project isolation passed');
   } else if (cropFixture) {
     const dpr = Number(process.env.GPUI_X11_SCALE_FACTOR);
     const scan = async(name, around, z, beforePick) => {
@@ -878,7 +1659,7 @@ print(hashlib.sha256(image.tobytes()).hexdigest())
     const artboard=await visibleArtboard(color);
     const worker=await cefBrowser();
     await input({action:'click',point:{x:artboard.x+12,y:artboard.y-12}});
-    const picker = at(1150,408);
+    const picker = at(1150,442); // Colour grid below the None row.
     const inspector = await canvasPixel(picker);
     await click(width-238,324);
     await delay(450);
@@ -948,12 +1729,35 @@ print(json.dumps(bands))`, join(folder,name+'.png'), String(canvas.x), String(ca
       if (!overCanvas) await moveOffCanvas();
       await input({action:'key',key:'S',modifiers:['Control'],preserveFocus:overCanvas});
       await delay(700);
-      return JSON.parse((await exec('python3',['-c',`import json, sqlite3, sys
+      return JSON.parse((await exec('python3',['-c',`import json, re, sqlite3, sys
 c = sqlite3.connect('file:' + sys.argv[1] + '?mode=ro', uri=True)
 manifest = json.loads(c.execute("select v.manifest from versions v join branches b on b.head=v.id where b.name='Main'").fetchone()[0])
 digest = next(value for key, value in manifest.items() if key.startswith('boundary/'))
 page = json.loads(c.execute('select bytes from blobs where hash=?', (digest,)).fetchone()[0])
-print(json.dumps(page['sizes'][0].get('elements', [])))`, nudgePath])).stdout);
+size = page['sizes'][0]
+if size.get('elements'):
+    print(json.dumps(size['elements']))
+else:
+    css = c.execute('select bytes from blobs where hash=?', (manifest['code/' + size['id'] + '/styles.css'],)).fetchone()[0].decode()
+    num = lambda pat, body: float(re.search(pat, body).group(1))
+    layers = []
+    for m in re.finditer(r'\\.rectangle-1\\{([^}]*)\\}', css):
+        body = m.group(1)
+        bg = re.search(r'background\\s*:\\s*([^;!]+)', body)
+        rect = {
+            'x': num(r'left\\s*:\\s*calc\\(([\\d.-]+)', body),
+            'y': num(r'top\\s*:\\s*calc\\(([\\d.-]+)', body),
+            'width': num(r'width\\s*:\\s*calc\\(([\\d.-]+)', body),
+            'height': num(r'height\\s*:\\s*calc\\(([\\d.-]+)', body),
+        }
+        if tm := re.search(r'translate\\s*:\\s*([\\d.-]+)px\\s+([\\d.-]+)px', css):
+            rect['x'] += float(tm.group(1))
+            rect['y'] += float(tm.group(2))
+        layers = [{
+            'rect': rect,
+            'style': {'fill': bg.group(1).strip() if bg else None},
+        }]
+    print(json.dumps(layers))`, nudgePath])).stdout);
     };
     const saveRect = async options => (await saveElements(options))[0].rect;
     const [originalLayer] = await saveElements();
@@ -968,26 +1772,191 @@ print(json.dumps(page['sizes'][0].get('elements', [])))`, nudgePath])).stdout);
     const nudged = {...original,x:original.x+1,y:original.y+7};
     assert.deepEqual(await saveRect({overCanvas:true}), nudged,
       'Ctrl+S over the live canvas must save every arrow-key nudge');
-    if (process.env.GPUI_EDITOR_PROPERTY_WHEEL === '1') {
+    if (process.env.GPUI_EDITOR_HISTORY_LABELS === '1') {
+      const labelAt = async (name, bounds) => {
+        await shot('history-labels-'+name);
+        return words(join(folder,'history-labels-'+name+'.png'),bounds);
+      };
+      const historyAction = async (action, name) => {
+        await key('slash',['Control']);
+        await delay(450);
+        await input({action:'text',text:action.toLowerCase()});
+        await delay(380);
+        const rows=await labelAt(name,{left:x+180,top:y+55,right:x+width-125,bottom:y+height-90});
+        assert.ok(rows.some(row=>row.text===action), `Palette must show ${action}: ${rows.map(row=>row.text).join(' ')}`);
+        return rows.map(row=>row.text).join(' ');
+      };
+      const projectLabel = action => new RegExp(`\\b${action}\\s+Nudge\\s+(?:elements|layers)\\b`);
+      const bar = await labelAt('toolbar',{left:x+Math.round(width*.47),top:y,right:x+width,bottom:y+44});
+      const pause=phrase(bar,'Pause');
+      assert.ok(pause,'Locate the fixed-width history buttons next to Pause');
+      const undoTool={x:Math.round(pause.left+pause.width/2-97),y:Math.round(pause.top+pause.height/2)};
+      await input({action:'move',point:undoTool});
+      await delay(850);
+      const tip=await labelAt('toolbar-undo',{
+        left:undoTool.x-150,top:undoTool.y+17,right:undoTool.x+210,bottom:undoTool.y+95,
+      });
+      assert.match(tip.map(row=>row.text).join(' '),projectLabel('Undo'),'Toolbar shows the concrete project Undo label');
+
+      assert.match(await historyAction('Undo','canvas-undo'),projectLabel('Undo'),'Canvas Palette Undo names the same project step');
+      await key('Return');
+      assert.deepEqual(await saveRect({overCanvas:true}),original,'Canvas Palette Undo restores project geometry');
+      assert.match(await historyAction('Redo','canvas-redo'),projectLabel('Redo'),'Canvas Palette Redo names the concrete project step');
+      await key('Return');
+      assert.deepEqual(await saveRect({overCanvas:true}),nudged,'Canvas Palette Redo restores the committed nudge');
+
+      // Keep both project directions available while exercising the local
+      // field history. The next project Undo is Add, while Redo is Nudge.
+      await key('z',['Control']);
+      assert.deepEqual(await saveRect({overCanvas:true}),original,'Leave a real project Redo on the stack');
+      const shownX=String(Math.round(original.x*100)/100);
+      const fields=await labelAt('properties',{left:x+width-250,top:y+170,right:x+width-65,bottom:y+400});
+      const field=fields.find(row=>row.text===shownX);
+      assert.ok(field,`Locate the committed X value ${shownX}`);
+      await input({action:'click',point:{x:Math.round(field.left+field.width/2),y:Math.round(field.top+field.height/2)}});
+      await key('a',['Control']);
+      await input({action:'text',text:'605'});
+      await delay(300);
+      const copyField = async () => {
+        await key('a',['Control']);
+        await key('c',['Control']);
+        await key('End');
+        return clipboardText();
+      };
+      assert.equal(await copyField(),'605','Establish an actual uncommitted X text edit');
+      assert.doesNotMatch(await historyAction('Undo','local-undo'),/\bUndo\s+Add\s+elements\b/,
+        'Local Palette Undo must not advertise the unrelated project layer creation');
+      await key('Return');
+      assert.equal(await copyField(),shownX,'Local Palette Undo changes only the focused field');
+      assert.doesNotMatch(await historyAction('Redo','local-redo'),projectLabel('Redo'),
+        'Local Palette Redo must show a generic label');
+      await key('Return');
+      assert.equal(await copyField(),'605','Local Palette Redo restores the uncommitted field text');
+      await historyAction('Undo','local-cleanup');
+      await key('Return');
+      assert.deepEqual(await saveRect({overCanvas:true}),original,'Local history never changes the committed project');
+      console.log('Palette history labels match the canvas or focused text owner');
+    } else if (process.env.GPUI_EDITOR_UNDO_ROUTER === '1') {
+      const undo = () => input({action:'key',key:'Z',modifiers:['Control'],preserveFocus:true});
+      const redo = () => input({action:'key',key:'Z',modifiers:['Control','Shift'],preserveFocus:true});
+      await input({action:'key',key:'D',preserveFocus:true});
+      await click(430,350);
+      await click(475,385);
+      const held = input({action:'drag',from:{x:x+505,y:y+348},to:{x:x+525,y:y+326},hold:1050});
+      await delay(300);
+      try {
+        await undo(); // Press while the third point's own gesture is held.
+      } finally {
+        await held;
+      }
+      await delay(140);
+      await shot('des301-pen-three-points');
+      await undo();
+      await delay(140);
+      await shot('des301-pen-undo-third-point');
+      await redo();
+      await delay(140);
+      await shot('des301-pen-redo-third-point');
+      for (let remaining=2;remaining>=0;remaining--) {
+        await undo();
+        await delay(140);
+        await shot('des301-pen-remaining-'+remaining);
+        assert.deepEqual(await saveRect({overCanvas:true}),nudged,
+          `Pen draft at ${remaining} points must leave the project geometry unchanged`);
+      }
+      await undo();
+      assert.deepEqual(await saveRect({overCanvas:true}), original,
+        'Only the Undo after the empty draft may undo the committed nudge');
+      console.log('Pen draft Undo/Redo stays local until the draft is empty');
+    } else if (process.env.GPUI_EDITOR_PROPERTY_WHEEL === '1') {
       await shot('property-wheel-before');
       const positions=await words(join(folder,'property-wheel-before.png'),
-        {left:x+width-250,top:y+170,right:x+width-130,bottom:y+400});
-      const value=positions.find(word=>word.text===String(nudged.x));
+        {left:x+width-250,top:y+170,right:x+width-65,bottom:y+400});
+      const shownX=String(Math.round(nudged.x*100)/100);
+      const value=positions.find(word=>word.text===shownX);
       assert.ok(value,`The Properties X field must display the nudged position ${nudged.x}`);
       const field={x:Math.round(value.left+value.width/2),y:Math.round(value.top+value.height/2)};
       await input({action:'click',point:field});
       await input({action:'wheel',point:field,direction:'up',count:20});
       await delay(400);
-      const wheeled = {...nudged,x:nudged.x+20};
       await input({action:'move',point});
-      assert.deepEqual(await saveRect({overCanvas:true}), wheeled,
+      const wheeled = await saveRect({overCanvas:true});
+      assert.ok(Math.abs(wheeled.x-(Math.round(nudged.x)+20)) < 0.01,
         'Ctrl+S over the live canvas must save every wheel step in the focused X field');
-      await key('z',['Control']);
-      assert.deepEqual(await saveRect(), nudged, 'Undo must revert the wheel burst');
+      assert.deepEqual({...wheeled,x:nudged.x},nudged,
+        'Wheel changes only the focused position axis');
+      await input({action:'key',key:'Z',modifiers:['Control'],preserveFocus:true});
+      assert.deepEqual(await saveRect({overCanvas:true}), wheeled,
+        'Undo in a focused Properties input must not revert project history');
+      await shot('property-wheel-edited-box');
+      const movedPoint=JSON.parse((await exec('python3',['-c',`
+from PIL import Image
+from collections import deque
+import json,sys
+left,top,right,bottom=map(int,sys.argv[2:])
+image=Image.open(sys.argv[1]).convert('RGB').crop((left,top,right,bottom))
+width,height=image.size
+remaining={(i%width,i//width) for i,rgb in enumerate(image.getdata()) if rgb==(217,217,217)}
+largest=[]
+while remaining:
+    seed=remaining.pop()
+    component=[seed]
+    queue=deque([seed])
+    while queue:
+        x,y=queue.popleft()
+        for p in ((x+1,y),(x-1,y),(x,y+1),(x,y-1)):
+            if p in remaining:
+                remaining.remove(p)
+                component.append(p)
+                queue.append(p)
+    if len(component)>len(largest):
+        largest=component
+assert len(largest)>150, 'Could not identify the solid grey painted rectangle'
+center=(sum(p[0] for p in largest)/len(largest),sum(p[1] for p in largest)/len(largest))
+p=min(largest,key=lambda p:(p[0]-center[0])**2+(p[1]-center[1])**2)
+print(json.dumps({'x':left+p[0],'y':top+p[1],'area':len(largest)}))
+`,join(folder,'property-wheel-edited-box.png'),...[x+130,y+190,x+width-275,y+height-75].map(String)])).stdout);
+      await waitForDefaultRectangle(movedPoint, 'Click must reach the actual wheel-edited rectangle');
+      await input({action:'click',point:movedPoint});
+      await delay(680); // Exceeds CEF's 520ms no-reply pick deadline.
+      await shot('property-wheel-canvas-return');
+      const toolbar = await words(join(folder,'property-wheel-canvas-return.png'),{
+        left:x+Math.round(width*.47),top:y,right:x+width,bottom:y+44,
+      });
+      const pause=phrase(toolbar,'Pause');
+      assert.ok(pause,'Find Pause label for undo tooltip in the independent wheel probe');
+      const undoTool={x:Math.round(pause.left+pause.width/2-97),y:Math.round(pause.top+pause.height/2)};
+      await input({action:'move',point:undoTool});
+      await delay(860);
+      await shot('property-wheel-return-undo-label');
+      const tooltip=await words(join(folder,'property-wheel-return-undo-label.png'),{
+        left:undoTool.x-155,top:undoTool.y+16,right:undoTool.x+200,bottom:undoTool.y+90,
+      });
+      assert.match(tooltip.map(word=>word.text).join(' '), /\bUndo\s+(?!Ctrl|Cmd)[A-Za-z]/,
+        'After returning to the painted box, Undo advertises the project action rather than a text-buffer step');
+      await input({action:'key',key:'Z',modifiers:['Control'],preserveFocus:true});
+      await delay(450);
+      await shot('property-wheel-after-project-undo');
+      assert.deepEqual(await saveRect(), nudged, 'Returning to the canvas must let Undo revert the wheel burst once');
       await key('z',['Control','Shift']);
       assert.deepEqual(await saveRect(), wheeled, 'Redo must restore the wheel burst');
       console.log('Repeated wheel steps and undo/redo in Properties passed');
     } else {
+      await input({action:'key',key:'Z',modifiers:['Control'],preserveFocus:true});
+      assert.deepEqual(await saveRect({overCanvas:true}), original,
+        'The consecutive arrow-key nudges must undo as one burst after Save');
+      await input({action:'key',key:'Z',modifiers:['Control','Shift'],preserveFocus:true});
+      assert.deepEqual(await saveRect({overCanvas:true}), nudged,
+        'One redo must restore the complete arrow-key burst');
+      await input({action:'key',key:'Right',preserveFocus:true});
+      await delay(560);
+      await input({action:'key',key:'Right',preserveFocus:true});
+      assert.deepEqual(await saveRect({overCanvas:true}), {...nudged,x:nudged.x+2});
+      await input({action:'key',key:'Z',modifiers:['Control'],preserveFocus:true});
+      assert.deepEqual(await saveRect({overCanvas:true}), {...nudged,x:nudged.x+1},
+        'A nudge after a pause must be its own Undo step');
+      await input({action:'key',key:'Z',modifiers:['Control'],preserveFocus:true});
+      assert.deepEqual(await saveRect({overCanvas:true}), nudged);
       await shot('layers-nudge-before');
       const layers=await words(join(folder,'layers-nudge-before.png'),
         {left:x+width-255,top:y+588,right:x+width-25,bottom:y+height-28});
@@ -1367,7 +2336,7 @@ print(json.dumps([width(sys.argv[1]),width(sys.argv[2])]))`,
   assert.ok(widths[0]>80 && widths[1]>30 && widths[1]<widths[0]-30,
     `Width preview did not visibly resize the artboard: ${JSON.stringify(widths)}`);
   await key('Escape');await key('s',['Control']);await delay(400);assert.deepEqual(getBoundary(await inspectProject()).sizes.map(s=>s.width),getBoundary(restored).sizes.map(s=>s.width),'Responsive preview changed the saved sizes');
-  await click(250,350);await key('i',['Control']);await delay(250);await click(width-270,90);await delay(350);await shot('picture-gallery');await key('Escape');
+  await click(250,350);await key('i',['Shift']);await delay(250);await click(width-270,90);await delay(350);await shot('picture-gallery');await key('Escape');
   await click(300,700);await key('n',['Control']);await delay(400);assert.equal((await input({action:'inspect'})).window.title,'Desegnos','Home navigation did not leave the editor');await shot('home-with-project');
   if(process.env.GPUI_EDITOR_THEME==='dark') {const pixel=JSON.parse((await exec('python3',['-c',"from PIL import Image;import json,sys;print(json.dumps(Image.open(sys.argv[1]).getpixel((int(sys.argv[2]),int(sys.argv[3])))[:3]))",join(folder,'home-with-project.png'),String(x+40),String(y+700)])).stdout);assert.ok(pixel.every(channel=>channel<80),'Dark appearance did not reach the native editor surface');}
   await input({action:'close'});assert.equal(await Promise.race([childExit(child),delay(5000).then(()=>{throw Error('Saved editor did not close cleanly')})]),0);
@@ -1377,6 +2346,7 @@ print(json.dumps([width(sys.argv[1]),width(sys.argv[2])]))`,
   }
  }finally{
   floatingFixture?.close();
+  motionPortal?.kill();
   if ((boundaryOutline || nudge || styledCanvas || process.env.GPUI_EDITOR_MENU_ONLY==='1' || process.env.GPUI_EDITOR_SELECTED_UNDO==='1') && editorPid!==child.pid && child.exitCode===null && child.signalCode===null) {
    try { process.kill(editorPid, 'SIGKILL'); } catch (error) { if (error.code!=='ESRCH') throw error; }
   }

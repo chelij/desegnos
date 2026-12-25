@@ -54,7 +54,8 @@ pub use settings::{
 };
 
 pub use transport::{
-    CancellationToken, OpenAiClient, ProviderProgress, ProviderResponse, ProviderRetry,
+    CancellationToken, LlmSpend, OpenAiClient, ProviderProgress, ProviderResponse, ProviderRetry,
+    format_usd,
 };
 pub use website::{WebUrl, WebsiteFetcher, website_address};
 

@@ -106,6 +106,8 @@ impl ElementUpdate {
         ElementPatch {
             id: self.element_id,
             rect: self.rect,
+            document_before: None,
+            document_style_containers: None,
             rotation: self.rotation,
             style: self.style,
             text: self.text,
@@ -120,7 +122,9 @@ impl ElementUpdate {
             options: self.options,
             language: self.language,
             source: self.source,
+            path: None,
             picture_data_uri: None,
+            image_source: None,
             size_id: self.size_id,
         }
     }

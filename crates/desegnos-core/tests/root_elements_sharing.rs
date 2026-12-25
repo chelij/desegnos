@@ -20,7 +20,7 @@ fn page(path: &str) -> Page {
         path: path.into(),
         included: true,
         output: OutputType::Webpage,
-        sizes: vec![PageSize {
+        sizes: vec![desegnos_core::StoredPageSize {
             elements: Default::default(),
             code: None,
             id: Uuid::new_v4(),
@@ -30,7 +30,8 @@ fn page(path: &str) -> Page {
             kind: BoundaryKind::Page,
             x: 0.0,
             y: 0.0,
-        }],
+        }.into()]
+        .into(),
         background: "#ffffff".into(),
         appearance: None,
     }
@@ -79,10 +80,10 @@ fn moving_the_only_box_on_a_later_page_keeps_earlier_roots_shared() {
         .unwrap()
         .sizes
         .iter()
-        .map(|size| (size.id, size.elements.clone()))
+        .map(|size| (size.id, size.elements().clone()))
         .collect();
     assert_eq!(
-        project.page(source_id).unwrap().base_size().elements.len(),
+        project.page(source_id).unwrap().base_size().elements().len(),
         1
     );
 
@@ -109,7 +110,7 @@ fn moving_the_only_box_on_a_later_page_keeps_earlier_roots_shared() {
                 .unwrap()
                 .size(size_id)
                 .unwrap()
-                .elements
+                .elements()
                 .ptr_eq(&roots),
             "moving a layer from a later page must not detach roots of earlier layouts",
         );
@@ -119,7 +120,7 @@ fn moving_the_only_box_on_a_later_page_keeps_earlier_roots_shared() {
             .page(source_id)
             .unwrap()
             .base_size()
-            .elements
+            .elements()
             .is_empty()
     );
     assert_eq!(
@@ -127,12 +128,90 @@ fn moving_the_only_box_on_a_later_page_keeps_earlier_roots_shared() {
             .page(destination_id)
             .unwrap()
             .base_size()
-            .elements
+            .elements()
             .len(),
         1
     );
     assert_eq!(
-        project.page(destination_id).unwrap().base_size().elements[0].id,
+        project.page(destination_id).unwrap().base_size().elements()[0].id,
         box_id
     );
+}
+
+#[test]
+fn project_clone_and_incremental_layout_rect_edits_preserve_structural_sharing() {
+    use desegnos_core::{ElementPatch, Session};
+
+    let mut project =
+        Project::untitled("Sharing".into(), Appearance::Light, CanvasTemplate::Website).unwrap();
+    let home = project.home_page_id;
+    let other = page("/other");
+    let other_id = other.id;
+    project.pages.push(other);
+
+    let box_el = empty_element(ElementKind::Box, rect(10.0, 10.0, 120.0, 60.0));
+    let box_id = box_el.id;
+    let size_id = project.page(home).unwrap().base_size_id();
+    project.pages[0].sizes[0].legacy_elements_mut().push(box_el);
+
+    // 1. Project::clone() is O(1) for pages, sizes, and elements.
+    let cloned = project.clone();
+    assert!(project.pages.ptr_eq(&cloned.pages));
+    assert!(project.page(other_id).unwrap().sizes.ptr_eq(&cloned.page(other_id).unwrap().sizes));
+    assert!(
+        project.page(home).unwrap().sizes[0]
+            .elements()
+            .ptr_eq(&cloned.page(home).unwrap().sizes[0].elements())
+    );
+
+    // 2. Editing a rect on `home` via Session::execute (incremental validate_layout_rects)
+    // keeps `other`'s SharedSizes pointer-identical and supports undo/redo.
+    let other_sizes_before = project.page(other_id).unwrap().sizes.clone();
+    let mut session = Session::new(project).unwrap();
+    let moved_rect = rect(40.0, 50.0, 120.0, 60.0);
+    let rev = session.project().revision;
+    session
+        .execute(
+            rev,
+            Command::UpdateElements {
+                page_id: home,
+                patches: vec![ElementPatch {
+                    id: box_id,
+                    size_id: Some(size_id),
+                    rect: Some(moved_rect),
+                    ..Default::default()
+                }],
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        session.project().page(home).unwrap().sizes[0].elements()[0].rect,
+        moved_rect
+    );
+    assert!(
+        session
+            .project()
+            .page(other_id)
+            .unwrap()
+            .sizes
+            .ptr_eq(&other_sizes_before),
+        "editing home layout must keep unchanged page sizes structurally shared"
+    );
+
+    session.undo().unwrap();
+    assert_eq!(
+        session.project().page(home).unwrap().sizes[0].elements()[0].rect,
+        rect(10.0, 10.0, 120.0, 60.0)
+    );
+    session.redo().unwrap();
+    assert_eq!(
+        session.project().page(home).unwrap().sizes[0].elements()[0].rect,
+        moved_rect
+    );
+
+    // 3. Incremental layout validation still rejects invalid rects.
+    let mut bad = session.project().clone();
+    bad.pages[0].sizes[0].legacy_elements_mut()[0].rect.width = f64::NAN;
+    assert!(bad.validate_layout_rects(home, size_id, &[0]).is_err());
+    assert!(bad.validate_layout(home, size_id).is_err());
 }

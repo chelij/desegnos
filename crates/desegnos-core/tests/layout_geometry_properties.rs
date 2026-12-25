@@ -53,11 +53,11 @@ fn move_command(project: &Project, page_id: Uuid, id: Uuid, dx: f64) -> Command 
     let page = project.page(page_id).unwrap();
     let index = page
         .base_size()
-        .elements
+        .elements()
         .iter()
         .position(|element| element.id == id)
         .unwrap();
-    let rect = page.base_size().elements[index].rect;
+    let rect = page.base_size().elements()[index].rect;
     Command::MoveElements {
         moves: vec![ElementMove {
             id,
@@ -126,7 +126,7 @@ fn layout_geometry_history_matches_the_full_oracle_through_consecutive_edits() {
             .iter()
             .zip(&incremental.project().pages[0].sizes[1..])
         {
-            assert!(before.elements.ptr_eq(&after.elements));
+            assert!(before.elements().ptr_eq(&after.elements()));
             assert_eq!(
                 serde_json::to_vec(before).unwrap(),
                 serde_json::to_vec(after).unwrap()
@@ -207,10 +207,10 @@ fn nested_or_fit_layout_edits_stay_on_the_full_validation_path() {
                     },
                 );
                 let id = element.id;
-                size.elements[3].children.push(element);
+                size.legacy_elements_mut()[3].children.push(element);
                 (id, size.id)
             } else {
-                size.elements[0].style.sizing.width = SizingMode::Fit;
+                size.legacy_elements_mut()[0].style.sizing.width = SizingMode::Fit;
                 (ids[7], size.id)
             }
         };

@@ -14,7 +14,8 @@ import {resolveXvfbRun,resolveDbusRunSession,xvfbEnvironment} from '../../script
 const exec=promisify(execFile);
 const root=fileURLToPath(new URL('../../',import.meta.url));
 const self=fileURLToPath(import.meta.url);
-const website=process.argv.includes('--website');
+const documentOnly=process.argv.includes('--document');
+const website=documentOnly||process.argv.includes('--website');
 if(!process.argv.includes('--isolated')){
   const folder=await mkdtemp(join(root,'test-results/gpui-artwork-transform-'));
   const before=await desktopState();
@@ -23,7 +24,7 @@ if(!process.argv.includes('--isolated')){
   await mkdir(env.DESEGNOS_DATA_DIR);
   await createPrivateXdg(folder,env);
   const group=spawn(resolveXvfbRun(),['-d','-s','-screen 0 1600x1100x24',resolveDbusRunSession(),'--',
-    'node',self,'--isolated',...(website?['--website']:[])],{cwd:root,env,stdio:'inherit',detached:true});
+    'node',self,'--isolated',...(documentOnly?['--document']:website?['--website']:[])],{cwd:root,env,stdio:'inherit',detached:true});
   try {process.exitCode=await childExit(group);}
   finally{
     await stopGroup(group.pid);
@@ -37,9 +38,9 @@ if(!process.argv.includes('--isolated')){
   const folder=process.env.EVIDENCE;
   const path=join(folder,'artwork.desegnos');
   const layer=randomUUID();
-  let layout;
+  let layout,originalCss;
   async function host(run){
-    const child=spawn(join(root,'target/debug/desegnos'),['--gpui-backend'],{stdio:['pipe','pipe','inherit']});
+    const child=spawn(join(root,'target/debug/desegnos'),['--gpui-backend'],{stdio:['pipe','pipe','inherit'],env:{...process.env,DESEGNOS_QA_LEGACY_NEW:'1'}});
     const lines=createInterface({input:child.stdout});
     const pending=new Map();
     let id=0;
@@ -72,7 +73,7 @@ if(!process.argv.includes('--isolated')){
       ({project}=await call('edit_project',{revision:project.revision,command}));
     }
     const rect={x:230,y:200,width:230,height:143};
-    await edit({type:'insert_elements',page_id:page,size_id:layout,parent_id:null,index:0,elements:[{
+    if(!documentOnly) await edit({type:'insert_elements',page_id:page,size_id:layout,parent_id:null,index:0,elements:[{
       id:layer,kind:'box',name:'Crimson artwork',rect,rotation:0,visible:true,locked:false,
       style:{fill:'#d72052',stroke:{color:null,width:0},radius:0,opacity:1,
         shadow:{x:0,y:0,blur:0,color:null},
@@ -80,9 +81,10 @@ if(!process.argv.includes('--isolated')){
       text:'',image:null,url:null,layout:{kind:'free'},children:[],meta:{requests:[],context:[]},
     }]});
     if(website){
+      originalCss=`body{margin:0;background:#fff}main{position:relative}main>div{position:absolute;left:${rect.x}px;top:${rect.y}px;width:${rect.width}px;height:${rect.height}px;background:#d72052${documentOnly?';transform:translate(9px,6px);transform-origin:18% 72%':''}}`;
       await edit({type:'set_layout_code',page_id:page,size_id:layout,code:{
         html:`<!doctype html><html><body><main><div data-d="${layer}"></div></main></body></html>`,
-        css:`body{margin:0;background:#fff}main{position:relative}main>div{position:absolute;left:${rect.x}px;top:${rect.y}px;width:${rect.width}px;height:${rect.height}px;background:#d72052}`,js:'',
+        css:originalCss,js:'',
       }});
     }
     assert.equal((await call('save_untitled_project',{name:'Artwork Fixture',path})).status,'saved');
@@ -111,7 +113,7 @@ if(!process.argv.includes('--isolated')){
     }
     throw Error(what);
   };
-  const click=(x,y)=>input({action:'click',point:{x,y}});
+  const click=(x,y,button=1)=>input({action:'click',point:{x,y},button});
   const key=(key,modifiers=[])=>input({action:'key',key,modifiers});
   const drag=async (x,y,tx,ty,extra)=>{
     const data=await input({action:'drag',from:{x,y},to:{x:tx,y:ty},...extra});
@@ -139,12 +141,17 @@ while mask:
   if len(g)>512: # Ignore the toolbar fill swatch.
     xs,ys=zip(*g)
     groups.append((min(xs),min(ys),max(xs)+1,max(ys)+1,len(g)))
-print(*min(groups,key=lambda b:b[0]) if groups else ())
+if groups:
+  bounds=min(groups,key=lambda b:b[0])
+  x,y,r,b,_=bounds
+  def band(y):
+    return sum(1 for i in range(x,r) if (lambda c:c[0]>170 and c[1]<90 and 64<c[2]<117)(p[i,y]))
+  print(*bounds,band(y+min(4,(b-y)//2)),band(b-1-min(4,(b-y)//2)))
 `,screenshot]);
     const values=p.stdout.trim().split(/\s+/).map(Number);
-    if(values.length!==5)return null;
-    const [x,y,r,b,pixels]=values;
-    return {x,y,r,b,pixels,width:r-x,height:b-y,cx:(x+r)/2,cy:(y+b)/2};
+    if(values.length!==7)return null;
+    const [x,y,r,b,pixels,topWidth,bottomWidth]=values;
+    return {x,y,r,b,pixels,topWidth,bottomWidth,width:r-x,height:b-y,cx:(x+r)/2,cy:(y+b)/2};
   }
   async function word(name, token, within=()=>true, crop){
     const screenshot=join(folder,name+'.png');
@@ -153,7 +160,7 @@ print(*min(groups,key=lambda b:b[0]) if groups else ())
     return stdout.split('\n').map(row=>row.split('\t')).filter(c=>+c[0]===5&&(c[11]?.toLowerCase()===token.toLowerCase() || token==="Transform"&&/^transfor?m$/i.test(c[11]??"")))
       .map(c=>({x:(+c[6]+(+c[8])/2)/2+(crop?.[0]??0),y:(+c[7]+(+c[9])/2)/2+(crop?.[1]??0)})).find(within);
   }
-  try{
+  verify: try{
     await until(async()=>{
       for(const id of await descendants(editor.pid)){
         if((await readFile(`/proc/${id}/comm`,'utf8').catch(()=> '')).trim()!=='desegnos-gpui')continue;
@@ -163,7 +170,16 @@ print(*min(groups,key=lambda b:b[0]) if groups else ())
     },'The real editor did not open',20000);
     const recent=await until(()=>word('home','Artwork',p=>p.y>320),'The saved artwork project was not listed');
     await click(recent.x,recent.y);
-    const before=await until(()=>capture('before'),'The seeded artwork was not painted');
+    let before=await until(()=>capture('before'),'The seeded artwork was not painted');
+    if (website && before.width<140) {
+      // A website opens fitted to three artboards. Match the image fixture’s
+      // screen scale so the same drag cannot collapse both perspective corners.
+      await input({action:'wheel',point:{x:before.cx,y:before.cy},count:6,direction:'up',modifiers:['Control']});
+      before=await until(async()=>{
+        const view=await capture('website-zoomed');
+        return view?.width>=140&&view;
+      },'The website fixture did not reach the gesture test scale');
+    }
     await click(before.cx,before.cy);
     await until(()=>word('selection-toolbar','Transform',()=>true,[
       Math.max(0,Math.round(before.cx)-110), Math.max(0,before.y-70),
@@ -171,7 +187,85 @@ print(*min(groups,key=lambda b:b[0]) if groups else ())
     ]),
       'Transform is missing from the selected-element toolbar');
     const move = async(x,y) => (await input({action:'move',point:{x,y},cursorProbe:true})).hoverCursor;
-    const unselectedCursor = await move(before.cx,before.y-23);
+    const matchesOriginal = current => current && Math.abs(current.x-before.x)<3
+      && Math.abs(current.y-before.y)<3 && Math.abs(current.width-before.width)<3
+      && Math.abs(current.height-before.height)<3;
+    const requireMoved = label => until(async()=>{
+      const current=await capture(label);
+      return current&&Math.abs(current.x-before.x-36)<4&&Math.abs(current.y-before.y-22)<4&&current;
+    },label+' did not move the artwork');
+    await drag(before.cx,before.cy,before.cx+36,before.cy+22,{modifiers:['Control']});
+    const movedInSelect = await requireMoved('select-move');
+    await key('Z',['Control']);
+    await until(async()=>matchesOriginal(await capture('select-move-undo')),'Select move was not one Undo step');
+    if(documentOnly) {
+      const sx=before.r+13, sy=before.y-13;
+      const pivot={x:before.x+before.width*.18,y:before.y+before.height*.72};
+      const expected={x:pivot.x-(before.cy-pivot.y),y:pivot.y+before.cx-pivot.x};
+      const rotate=()=>drag(sx,sy,pivot.x+pivot.y-sy,pivot.y+sx-pivot.x,{modifiers:['Shift']});
+      const sameQuarterTurn=async label=> {
+        const result=await capture(label);
+        return result&&Math.abs(result.width-before.height)<5&&Math.abs(result.height-before.width)<5&&result;
+      };
+      await rotate();
+      const cursorRotation=await until(()=>sameQuarterTurn('document-cursor-rotated'),
+        'Cursor rotation must preserve the existing CSS transform and rotate the visible artwork');
+      assert.ok(Math.abs(cursorRotation.cx-expected.x)<4 && Math.abs(cursorRotation.cy-expected.y)<4, "Cursor rotation must pin the authored origin");
+      await key('Z',['Control']);
+      await until(async()=>matchesOriginal(await capture('document-cursor-undo')),
+        'One Undo must restore Cursor rotation');
+      const toolbar=await until(()=>word('document-transform-tool','Transform',()=>true,[
+        Math.max(0,Math.round(before.cx)-110), Math.max(0,before.y-70),
+        Math.round(before.cx)+430, before.b+95,
+      ]),'Open the selected artwork Transform tool');
+      await click(toolbar.x,toolbar.y);
+      await wait(250);
+      await rotate();
+      const rotated=await until(()=>sameQuarterTurn('document-rotated'),
+        'The document-only transform must rotate existing artwork');
+      assert.ok(Math.abs(rotated.cx-expected.x)<4 && Math.abs(rotated.cy-expected.y)<4,
+        'Rotate about the authored CSS pivot, including existing translation');
+      await key('S',['Control']);
+      await wait(800);
+      await key('Z',['Control']);
+      await until(async()=>matchesOriginal(await capture('document-undo')),'One Undo must restore authored transform paint');
+      await key('Z',['Control','Shift']);
+      await until(async()=> {
+        const result=await capture('document-redo');
+        return result&&Math.abs(result.width-rotated.width)<3&&Math.abs(result.x-rotated.x)<3;
+      },'One Redo must restore composed transform paint');
+      // The visible Q pivot is a separate drag: setting a new origin of
+      // already-rotated artwork may not move or double-transform its pixels.
+      const pivotEnd={x:Math.round(pivot.x+18),y:Math.round(pivot.y+12)};
+      const matchesRotated=result=>result&&Math.abs(result.x-rotated.x)<4
+        &&Math.abs(result.y-rotated.y)<4&&Math.abs(result.width-rotated.width)<4&&Math.abs(result.height-rotated.height)<4;
+      await drag(Math.round(pivot.x),Math.round(pivot.y),pivotEnd.x,pivotEnd.y);
+      await until(async()=>matchesRotated(await capture('document-pivot-dragged')),'Changing the pivot moved the existing artwork');
+      await key('Z',['Control']);
+      await until(async()=>matchesRotated(await capture('document-pivot-undo')),'Pivot drag must be its own Undo step without moving artwork');
+      await key('Z',['Control','Shift']);
+      await until(async()=>matchesRotated(await capture('document-pivot-redo')),'Pivot Redo must preserve the rotated artwork');
+      await key('S',['Control']);
+      await wait(800);
+      await input({action:'close'});
+      assert.equal(await childExit(editor),0);
+      await host(async call=>{
+        const {project}=await call('open_recent_project',{path});
+        const source=project.pages[0].sizes.find(size=>size.id===layout);
+        assert.deepEqual(source.elements??[],[]);
+        assert.ok(source.code.css.includes(originalCss));
+        assert.match(source.code.css,/transform:\s*translate\(9px,\s*6px\) matrix\(/);
+        assert.ok(source.code.html.includes('data-desegnos-transform-pivot="true"'),'Pivot drag must persist the active modifier');
+        assert.ok((source.code.css.match(/transform-origin/g)??[]).length>=2,'Original authored origin remains; selected override is stored');
+      });
+      console.log(JSON.stringify({documentOnly,authoredPivot:true,before,rotated,pivotMoved:true,undoRedo:true,saved:true}));
+      break verify;
+    }
+    // Undo keeps the object selected, so Cursor mode already exposes its
+    // rotate ring. Capture a genuinely unselected cursor for this control.
+    await click(before.cx+180,before.b+150);await wait(420);
+    const unselectedCursor = await move(before.r+13,before.y-13);
+    await click(before.cx+Math.min(16,before.width/4),before.cy);await wait(420);
     if (website) {
       const view = await input({action:'inspect'});
       const embedded = view.children.find(c=>c.x<=before.cx&&c.y<=before.cy
@@ -186,13 +280,56 @@ print(*min(groups,key=lambda b:b[0]) if groups else ())
       await click(layerRow.x,layerRow.y);
       await input({action:'key',key:'Q',preserveFocus:true});
     }
-    const rotateHover=await move(before.cx,before.y-23);
-    assert.notDeepEqual(rotateHover,unselectedCursor,'Q did not activate Transform with a layer selected');
+    const assertRotationCursor = (native,paint,quadrant) => {
+      assert.deepEqual(native.slice(0,2),[1,1],'The ordinary pointer must be hidden in the rotate zone');
+      assert.ok(paint?.ink>=12 && paint.halo>=12,'A high-contrast rotation arrow must be painted at the pointer');
+      assert.ok(paint.offset.every((offset,i)=>offset*quadrant[i]>.5),
+        `The arrow must face the grabbed corner: ${JSON.stringify({paint,quadrant})}`);
+    };
+    let rotateHover;
+    for (const [x,y,quadrant] of [
+      [before.x-13,before.y-13,[-1,-1]], [before.r+13,before.b+13,[1,1]],
+      [before.x-13,before.b+13,[-1,1]], [before.r+13,before.y-13,[1,-1]],
+    ]) {
+      const rotation = await input({action:'move',point:{x,y},cursorProbe:true,cursorPaint:true});
+      rotateHover = rotation.hoverCursor;
+      assertRotationCursor(rotateHover,rotation.hoverCursorPaint,quadrant);
+    }
+    await capture('rotation-top-right-cursor');
+    assert.notDeepEqual(rotateHover,unselectedCursor,'Q did not enable the outside-corner rotate target');
     const scaleHover=await move(before.r,before.b);
-    const shearHover=await move(before.cx,before.y);
     assert.notDeepEqual(scaleHover,rotateHover,'Rotation and scale used the same cursor');
-    assert.notDeepEqual(shearHover,rotateHover,'Rotation and shear used the same cursor');
-    assert.notDeepEqual(scaleHover,shearHover,'Scale and shear used the same cursor');
+    // The center is now a dedicated pivot handle; drag the artwork body
+    // away from it to exercise normal Q movement.
+    const bodyX=before.cx+Math.max(12,before.width*.15), bodyY=before.cy;
+    const insideHover=await move(bodyX,bodyY);
+    assert.notDeepEqual(insideHover,rotateHover,'Inside the art must move, not rotate');
+    await drag(bodyX,bodyY,bodyX+36,bodyY+22,{modifiers:['Control']});
+    const movedInTransform = await requireMoved('transform-move');
+    await key('Z',['Control']);
+    await until(async()=>matchesOriginal(await capture('transform-move-undo')),'Transform move was not one Undo step');
+
+
+
+    const chooseMode = async mode => {
+      await click(before.cx,before.cy,3);
+      const item=await until(()=>word('transform-menu-'+mode,mode,()=>true,[
+        Math.round(before.cx)-5, Math.round(before.cy)-5,
+        Math.round(before.cx)+230, Math.round(before.cy)+166,
+      ]),mode+' was not offered by the Transform context menu');
+      await click(item.x,item.y);
+    };
+    await chooseMode('Perspective');
+    await drag(before.r,before.y,before.r-37,before.y);
+    const projected=await until(async()=>{
+      const current=await capture('perspective');
+      return current&&current.bottomWidth-current.topWidth>39&&current;
+    },'Perspective did not narrow the top edge with the opposite edge fixed');
+    assert.ok(Math.abs(projected.r-before.r)<4&&Math.abs(projected.x-before.x)<4,
+      'Perspective should keep the opposite edge in place');
+    await key('Z',['Control']);
+    await until(async()=>matchesOriginal(await capture('perspective-undo')),'Perspective was not one Undo step');
+    await chooseMode('Transform');
     if (!website) {
       await drag(before.r,before.b,before.r+42,before.b+28,{cancelDrag:true,hold:120});
       const cancelled=await capture('cancelled');
@@ -207,17 +344,20 @@ print(*min(groups,key=lambda b:b[0]) if groups else ())
     },'Dragging the corner did not scale the visible artwork');
     assert.ok(Math.abs(scaled.x-before.x)<4&&Math.abs(scaled.y-before.y)<4,'Scale moved its opposite corner');
     assert.ok(Math.abs(scaled.width/scaled.height-before.width/before.height)<0.08,'Shift did not preserve proportions');
-    const radius=scaled.cy-scaled.y+23;
-    const rotateDrag=await drag(scaled.cx,scaled.y-23,scaled.cx+radius,scaled.cy,{modifiers:['Shift'],cursorProbe:true});
+    const sx=scaled.r+13, sy=scaled.y-13;
+    const rotateDrag=await drag(sx,sy,scaled.cx+scaled.cy-sy,scaled.cy+sx-scaled.cx,
+      {modifiers:['Shift'],cursorProbe:true,cursorPaint:true});
     assert.deepEqual(rotateDrag.dragCursor,rotateDrag.hoverCursor,'Rotation lost its cursor during the drag');
+    assertRotationCursor(rotateDrag.dragCursor,rotateDrag.dragCursorPaint,[1,-1]);
     const rotated=await until(async()=>{
       const current=await capture('rotated');
       return current&&Math.abs(current.width-scaled.height)<7&&Math.abs(current.height-scaled.width)<7&&current;
-    },'Dragging the round handle did not rotate the visible artwork');
+    },'Dragging outside a corner did not rotate the visible artwork');
     assert.ok(Math.abs(rotated.cx-scaled.cx)<4&&Math.abs(rotated.cy-scaled.cy)<4,'Rotation moved the centre');
+    await chooseMode('Shear');
     const shearDrag=await drag(rotated.r,rotated.cy,rotated.r,rotated.cy+35,{cursorProbe:true});
     assert.deepEqual(shearDrag.dragCursor,shearDrag.hoverCursor,'Shear lost its cursor during the drag');
-    assert.notDeepEqual(shearDrag.hoverCursor,shearHover,'Shear cursor did not follow the rotated edge');
+    assert.notDeepEqual(shearDrag.hoverCursor,rotateHover,'Shear mode did not change the edge cursor');
     const sheared=await until(async()=>{
       const current=await capture('sheared');
       return current&&current.height>rotated.height+20&&current;
@@ -234,22 +374,38 @@ print(*min(groups,key=lambda b:b[0]) if groups else ())
     await host(async call=>{
       const workspace=await call('open_recent_project',{path});
       const page=workspace.project.pages[0];
-      const element=page.sizes.find(size=>size.id===layout)?.elements?.find(e=>e.id===layer);
-      assert.ok(element?.style.artworkTransform?.length===6,'The affine change was not saved');
-      assert.deepEqual(element.rect,{x:230,y:200,width:230,height:143},'Artwork transforms must not rewrite layout');
+      const source=page.sizes.find(size=>size.id===layout);
+      // Canonical document migration stores transforms in scoped CSS, not
+      // in the retired element snapshot/style model.
+      const matrices = css => {
+        const raw=[...css.matchAll(/transform:\s*([^;}]+)/g)].at(-1)?.[1]??'';
+        return [...raw.matchAll(/matrix\(([^)]+)\)/g)].map(match=>match[1].split(',').map(Number));
+      };
+      assert.deepEqual(source.elements??[],[]);
+      assert.ok(source.code.html.includes(layer),'Selected document hook must persist');
+      const saved=matrices(source.code.css);
+      assert.equal(saved.length,3,'Scale, rotation, and shear each persist in canonical CSS');
+      assert.ok(saved[0][0]>1&&Math.abs(saved[0][1])<0.0001,'Saved affine starts with the completed scale');
+      assert.ok(Math.abs(saved[1][0])<0.01&&Math.abs(saved[1][1])>0.95,'Saved affine includes the quarter-turn');
+      assert.ok(Math.abs(saved[2][1])+Math.abs(saved[2][2])>0.01,'Saved affine includes the shear');
+      assert.ok(!source.code.html.includes('data-desegnos-transform-pivot="true"'),'Ordinary body/scale/rotate must not enable a custom pivot');
+      if(website)assert.ok(source.code.css.includes(originalCss),'Artwork transforms must not rewrite authored layout');
+      else assert.match(source.code.css,/left:calc\(230 \* var\(--desegnos-unit\)\);top:calc\(200 \* var\(--desegnos-unit\)\);width:calc\(230 \* var\(--desegnos-unit\)\);height:calc\(143 \* var\(--desegnos-unit\)\)/);
       const {versions}=await call('get_project_history',{projectId:workspace.project.id});
-      assert.equal(versions.length,6,'One initial version and five committed edits, no canceled or preview steps');
+      assert.equal(versions.length,12,'Only finished gestures, Undo, and Redo create versions');
       assert.deepEqual(versions.slice(0,5).map(version=>version.label),[
-        'Redid a change','Undid a change','Transformed items','Transformed items','Transformed items',
+        'Redid a change','Undid a change','Edited page code','Edited page code','Edited page code',
       ]);
-      assert.equal(new Set(versions.map(version=>version.id)).size,6);
+      assert.equal(new Set(versions.map(version=>version.id)).size,12);
       const restore=await call('restore_version',{version:versions[4].id});
-      const affine=restore.project.pages[0].sizes.find(size=>size.id===layout)?.elements?.find(item=>item.id===layer)?.style.artworkTransform;
-      assert.ok(affine?.[0]>1&&Math.abs(affine[1])<0.0001,'Restore scale without later rotation or shear');
-      assert.equal((await call('get_project_history',{projectId:workspace.project.id})).versions.length,7,
+      const restored=restore.project.pages[0].sizes.find(size=>size.id===layout);
+      const affine=matrices(restored.code.css);
+      assert.equal(affine.length,1,'Restore scale without later rotation or shear');
+      assert.ok(affine[0][0]>1&&Math.abs(affine[0][1])<0.0001);
+      assert.equal((await call('get_project_history',{projectId:workspace.project.id})).versions.length,13,
         'Restoring an older version should keep the later versions');
     });
-    console.log(JSON.stringify({website,selectionToolbar:true,qShortcut:true,cursors:true,before,scaled,rotated,sheared,undoRedo:true,saved:true}));
+    console.log(JSON.stringify({website,selectionToolbar:true,qShortcut:true,cursors:true,before,movedInSelect,movedInTransform,projected,scaled,rotated,sheared,undoRedo:true,saved:true}));
   }finally{
     await writeFile(join(folder,'editor.log'),log);
     if(editor.exitCode===null&&editor.signalCode===null)editor.kill('SIGTERM');

@@ -4,7 +4,7 @@ Report vulnerabilities through [GitHub private vulnerability reporting](https://
 
 In scope: the Desegnos desktop app, AI credential handling, website and brand import, the local static server, export previews and website exports. Include the affected version, platform, impact and steps to reproduce; omit real credentials and private site content.
 
-Security fixes target the latest 0.1.x preview. Older preview versions are unsupported; update before checking whether a problem persists.
+Security fixes target the latest 0.3.x preview. Older preview versions are unsupported; update before checking whether a problem persists.
 
 ## Trust boundaries
 
@@ -17,4 +17,4 @@ Security fixes target the latest 0.1.x preview. Older preview versions are unsup
 
 ## Supported versions
 
-Only the latest preview receives security fixes. Linux is the tested platform; Windows and macOS builds are unsigned, untested previews.
+Only the latest published preview receives security fixes (`0.3.0` is currently unpublished; GitHub Releases currently hosts only the older `0.2.2` test build). Packaged `0.3.0` runtime verification for Linux (AppImage and `.deb`) and Windows (unsigned) is pending; macOS builds are unsigned, unnotarized, and untested previews.
