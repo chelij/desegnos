@@ -9,11 +9,17 @@ import {fileURLToPath} from 'node:url';
 import {setTimeout as delay} from 'node:timers/promises';
 import {createPrivateXdg,desktopState,checkDesktop,stopGroup,exit as childExit} from '../../scripts/native-guard.mjs';
 import {resolveXvfbRun,resolveDbusRunSession,xvfbEnvironment} from '../../scripts/xvfb.mjs';
+import {startExportOwnershipFixture,verifyExportOwnership} from './gpui-export-ownership.mjs';
+import {startGenerationOwnershipFixture,verifyGenerationOwnership} from './gpui-generation-ownership.mjs';
+import {verifyFileOwnership} from './gpui-file-ownership.mjs';
 import {verifyIndependentLayouts} from './gpui-independent-layouts.mjs';
 const root=fileURLToPath(new URL('../../',import.meta.url));
 if(!process.argv.includes('--isolated')){
  const evidence=await mkdtemp(join(root,'test-results/gpui-services-')),scratch=join(evidence,'session');await mkdir(scratch);const before=await desktopState();const env=xvfbEnvironment({...process.env,GPUI_SERVICE_EVIDENCE:evidence,DESEGNOS_DESKTOP_DISPLAY:process.env.DISPLAY??'',WEBKIT_DISABLE_DMABUF_RENDERER:'1'});await createPrivateXdg(scratch,env);env.DESEGNOS_DATA_DIR=join(scratch,"app-data");
  if(process.argv.includes('--independent-layouts')) env.GPUI_SERVICE_LAYOUTS='1';
+ if(process.argv.includes('--file-ownership')) env.GPUI_SERVICE_FILE_OWNERSHIP='1';
+ if(process.argv.includes('--generation-ownership')) env.GPUI_SERVICE_GENERATION_OWNERSHIP='1';
+ if(process.argv.includes('--export-ownership')) env.GPUI_SERVICE_EXPORT_OWNERSHIP='1';
  const child=spawn(resolveXvfbRun(),['-d','-e',join(evidence,'xvfb.log'),'-s','-screen 0 1600x1100x24',resolveDbusRunSession(),'--','node',fileURLToPath(import.meta.url),'--isolated'],{cwd:root,env,stdio:'inherit',detached:true});
  let code;try{code=await childExit(child);}finally{await stopGroup(child.pid);await writeFile(join(evidence,'desktop-check.json'),JSON.stringify(await checkDesktop(before),null,2));}
  console.log(`Service evidence: ${evidence}`);process.exitCode=code;
@@ -21,13 +27,21 @@ if(!process.argv.includes('--isolated')){
  assert.match(process.env.DISPLAY,/^:(9\d|[1-9]\d{2,})(\.\d+)?$/);assert.notEqual(process.env.DISPLAY,process.env.DESEGNOS_DESKTOP_DISPLAY);
  const folder=process.env.GPUI_SERVICE_EVIDENCE;
  const env={...process.env};delete env.FIRECRAWL_API_KEY;delete env.DESEGNOS_SEARXNG_URL;
+ const exportFixture=process.env.GPUI_SERVICE_EXPORT_OWNERSHIP==='1' ? await startExportOwnershipFixture(process.env.DESEGNOS_DATA_DIR) : null;
+ const generationFixture=process.env.GPUI_SERVICE_GENERATION_OWNERSHIP==='1' ? await startGenerationOwnershipFixture(process.env.DESEGNOS_DATA_DIR) : null;
  const child=spawn(join(root,'target/debug/desegnos'),['--gpui-backend'],{env,stdio:['pipe','pipe','inherit']});
  const pending=new Map();let serial=0;const lines=createInterface({input:child.stdout});lines.on('line',line=>{try{const value=JSON.parse(line);const done=pending.get(value.id);if(done){pending.delete(value.id);value.error?done.reject(value.error):done.resolve(value.value);}}catch{}});
  const call=(command,args={})=>new Promise((resolve,reject)=>{const id=++serial;const timer=setTimeout(()=>{pending.delete(id);reject(Error(`No response to ${command}`));},20000);pending.set(id,{resolve:v=>{clearTimeout(timer);resolve(v)},reject:e=>{clearTimeout(timer);reject(e)}});child.stdin.write(JSON.stringify({id,command,args})+'\n');});
  try{
   const status=await call('__status');assert.equal(status.editorWebviews,0);assert.equal(status.dataDirectory,process.env.DESEGNOS_DATA_DIR);
   let ordinaryResult;
-  if (process.env.GPUI_SERVICE_LAYOUTS==='1') {
+  if (process.env.GPUI_SERVICE_FILE_OWNERSHIP==='1') {
+    await verifyFileOwnership({call,folder});
+  } else if (generationFixture) {
+    await verifyGenerationOwnership({call,folder,fixture:generationFixture});
+  } else if (exportFixture) {
+    await verifyExportOwnership({call,folder,fixture:exportFixture});
+  } else if (process.env.GPUI_SERVICE_LAYOUTS==='1') {
     await verifyIndependentLayouts({call,folder,root});
   } else {
   const originalSettings=await call('get_app_settings');assert.equal(originalSettings.editorTheme,'system');await call('set_editor_theme',{value:'dark'});await call('set_show_start_page',{value:false});const settings=await call('get_app_settings');assert.equal(settings.editorTheme,'dark');assert.equal(settings.showStartPage,false);await call('set_editor_theme',{value:'light'});const layout={dockWidth:340,codeWidth:550,propertiesHeight:400,propertiesCollapsed:true,layersCollapsed:false,panelWeights:{history:0.8,export:0.9,properties:1.6,layers:1.1},collapsedPanels:['export']};await call('set_editor_layout',{value:layout});assert.deepEqual((await call('get_app_settings')).editorLayout,layout);await assert.rejects(call('set_editor_layout',{value:{...layout,dockWidth:10000}}));await assert.rejects(call('set_editor_layout',{value:{...layout,codeWidth:10000}}));assert.deepEqual((await call('get_app_settings')).editorLayout,layout);
@@ -95,5 +109,5 @@ if(!process.argv.includes('--isolated')){
     await writeFile(join(folder,'result.json'),JSON.stringify(ordinaryResult,null,2));
     console.log('PASS: GPUI native service project flows');
   }
- }finally{lines.close();if(child.exitCode===null){child.stdin.end();child.kill('SIGTERM');}}
+ }finally{lines.close();if(child.exitCode===null){child.stdin.end();child.kill('SIGTERM');}await exportFixture?.close();await generationFixture?.close();}
 }

@@ -9,7 +9,8 @@ use uuid::Uuid;
 impl Project {
     pub fn new(name: String, viewport: Viewport, appearance: Appearance) -> Result<Self> {
         viewport.validate()?;
-        let mut project = Self::untitled(name, appearance, CanvasTemplate::Website)?;
+        let template = CanvasTemplate::Website;
+        let mut project = Self::untitled_with_pages(name, appearance, template, template.pages())?;
         project.pages[0].sizes.truncate(1);
         let base = project.pages[0]
             .sizes
@@ -18,6 +19,12 @@ impl Project {
         base.width = viewport.width;
         base.height = viewport.height;
         base.label = size_label(viewport.width).into();
+        #[cfg(not(feature = "legacy-layout-fixtures"))]
+        {
+            let size = base.id;
+            let page = project.home_page_id;
+            crate::commands::initialize_new_document_layout(&mut project, page, size)?;
+        }
         project.validate()?;
         Ok(project)
     }
@@ -26,12 +33,35 @@ impl Project {
         Self::untitled(name, appearance, CanvasTemplate::Blank)
     }
 
+    /// Production starters are new documents, not v14/v15 artwork to migrate.
+    /// Empty artboards get their HTML and CSS directly from the boundary generator.
+    pub fn untitled_document(
+        name: String, appearance: Appearance, template: CanvasTemplate,
+    ) -> Result<Self> {
+        let mut project = Self::untitled_with_pages(name, appearance, template, template.document_pages())?;
+        let scopes: Vec<_> = project.pages.iter().flat_map(|page|
+            page.sizes.iter().map(move |size| (page.id, size.id))).collect();
+        for (page, size) in scopes {
+            crate::commands::initialize_new_document_layout(&mut project, page, size)?;
+        }
+        project.validate()?;
+        Ok(project)
+    }
+
     pub fn untitled(
         name: String,
         appearance: Appearance,
         template: CanvasTemplate,
     ) -> Result<Self> {
-        let pages = template.pages();
+        #[cfg(feature = "legacy-layout-fixtures")]
+        return Self::untitled_with_pages(name, appearance, template, template.pages());
+        #[cfg(not(feature = "legacy-layout-fixtures"))]
+        Self::untitled_document(name, appearance, template)
+    }
+
+    fn untitled_with_pages(
+        name: String, appearance: Appearance, template: CanvasTemplate, pages: Vec<crate::Page>,
+    ) -> Result<Self> {
         let home_page_id = pages
             .first()
             .map(|page| page.id)
@@ -45,9 +75,10 @@ impl Project {
             appearance,
             show_grid: true,
             grid_settings: GridSettings::default(),
-            generation_mode: GenerationMode::Fuzzy,
+            ruler_guides: vec![],
+            generation_mode: GenerationMode::Page,
             home_page_id,
-            pages,
+            pages: pages.into(),
             brief: Brief::default(),
             imported_identity: None,
             pictures: BTreeMap::new(),
@@ -56,6 +87,7 @@ impl Project {
             styles: ProjectStyles::default(),
             linked: BTreeMap::new(),
             requests: vec![],
+            document_layer_notes: BTreeMap::new(),
             views: vec![],
             decisions: vec![],
             exceptions: vec![],
@@ -65,5 +97,34 @@ impl Project {
         };
         project.validate()?;
         Ok(project)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_production_starters_open_with_documents_and_no_model_artwork() {
+        for template in [CanvasTemplate::Blank, CanvasTemplate::Website, CanvasTemplate::AppScreen,
+            CanvasTemplate::SlideDeck, CanvasTemplate::SocialImage]
+        {
+            let project = Project::untitled_document("Untitled".into(), Appearance::Dark, template).unwrap();
+            assert_eq!(project.revision, 0);
+            assert_eq!(project.template, template);
+            if template == CanvasTemplate::Blank { assert!(project.pages.is_empty()); }
+            for page in &project.pages {
+                for size in &page.sizes {
+                    let code = size.document_source().expect("ordinary starter must have document source");
+                    assert!(size.elements().is_empty());
+                    assert!(code.layer_index().unwrap().roots().is_empty());
+                    assert!(code.html.contains("desegnos-page"));
+                    assert!(code.html.contains(&format!(r#"name="color-scheme" content="{}""#, page.color_scheme())), "{template:?}: {}", code.html);
+                    let render = crate::CanvasDocument::for_editor_layout(&project, page.id, size.id).unwrap();
+                    assert!(render.html.contains("desegnos-page"));
+                    assert!(render.css.contains(&format!(" / {}", size.width)));
+                }
+            }
+        }
     }
 }

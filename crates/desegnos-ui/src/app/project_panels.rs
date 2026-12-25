@@ -5,7 +5,7 @@ use crate::widgets::ChoiceOption;
 use desegnos_core::Scope;
 use gpui_component::{
     input::{Input, InputEvent},
-    select::{Select, SelectEvent},
+    select::SelectEvent,
 };
 
 fn edited_ago(created_at: i64, now: i64) -> String {
@@ -203,13 +203,23 @@ impl AppView {
         let (state, fresh) = self
             .fields
             .labelled_choice("history-branch", items, &current, window, cx);
+        if !busy
+            && !current.is_empty()
+            && state.read(cx).selected_value().map(String::as_str) != Some(current.as_str())
+        {
+            state.update(cx, |st, cx| st.set_selected_value(&current, window, cx));
+        }
         if fresh {
-            let current = current.clone();
             cx.subscribe_in(&state, window, move |s, _, event, _, cx| {
-                if let SelectEvent::Confirm(Some(branch)) = event
-                    && *branch != current
-                {
-                    s.invoke("switch_alternative", json!({ "branch": branch }), cx);
+                if let SelectEvent::Confirm(Some(branch)) = event {
+                    let live = s
+                        .cache
+                        .get("get_project_history")
+                        .and_then(|h| h["branch"].as_str())
+                        .unwrap_or_default();
+                    if branch.as_str() != live {
+                        s.invoke("switch_alternative", json!({ "branch": branch }), cx);
+                    }
                 }
             })
             .detach();
@@ -223,7 +233,7 @@ impl AppView {
                 .child("Alternative")
                 .child(
                     div().w_full().min_w(px(0.)).child(
-                        Select::new(&state)
+                        crate::ui::select(&state, None)
                             .small()
                             .h(px(crate::theme::CONTROL_MD))
                             .w_full()
@@ -410,8 +420,11 @@ impl AppView {
                 } else {
                     let rename = name.clone();
                     let remove = name.clone();
-                    let mut rename_button =
-                        crate::ui::dock_link_action("history-rename", "Rename", cx);
+                    let mut rename_button = crate::ui::dock_link_action(
+                        history_branch_rename_id(&name),
+                        "Rename",
+                        cx,
+                    );
                     if busy {
                         rename_button = crate::ui::disabled(rename_button);
                     } else {
@@ -424,8 +437,11 @@ impl AppView {
                             cx.notify();
                         }));
                     }
-                    let mut delete_button =
-                        crate::ui::dock_link_action("history-delete", "Delete", cx);
+                    let mut delete_button = crate::ui::dock_link_action(
+                        history_branch_delete_id(&name),
+                        "Delete",
+                        cx,
+                    );
                     if busy {
                         delete_button = crate::ui::disabled(delete_button);
                     } else {
@@ -481,11 +497,7 @@ impl AppView {
                     .unwrap_or("Saved");
                 let label = compact_version_label(full_label);
                 let details = (label != full_label).then(|| SharedString::from(full_label.to_owned()));
-                let time = format!(
-                    "{}{}",
-                    edited_ago(version["createdAt"].as_i64().unwrap_or_default(), now),
-                    if head { " · Current" } else { "" }
-                );
+                let time = edited_ago(version["createdAt"].as_i64().unwrap_or_default(), now);
                 let mut row = div()
                     .flex()
                     .items_center()
@@ -527,14 +539,28 @@ impl AppView {
                             )
                             .child(
                                 div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(crate::theme::SPACE_3))
                                     .text_size(px(crate::theme::TEXT_XS))
-                                    .text_color(t.muted)
-                                    .child(time),
+                                    .child(div().text_color(t.muted).child(time))
+                                    .when(head, |d| {
+                                        d.child(
+                                            div()
+                                                .font_weight(crate::theme::WEIGHT_MEDIUM)
+                                                .text_color(t.accent_ink)
+                                                .child("Current"),
+                                        )
+                                    }),
                             ),
                     );
                 if !head {
                     let id = version["id"].clone();
-                    let mut restore = crate::ui::button("history-restore", "Restore", cx)
+                    let mut restore = crate::ui::button(
+                        history_version_restore_id(&id),
+                        "Restore",
+                        cx,
+                    )
                         .h(px(crate::theme::CONTROL_SM))
                         .min_h(px(crate::theme::CONTROL_SM))
                         .px(px(crate::theme::SPACE_4))
@@ -570,17 +596,35 @@ impl AppView {
             .cache
             .get("get_app_settings")
             .is_none_or(|v| v["showStartPage"] != false);
+        let saving_start = self
+            .pending
+            .iter()
+            .any(|job| job.command == "set_show_start_page");
+        let start_switch = crate::ui::switch("show-start-page", show, saving_start, cx);
+        let start_switch = if saving_start {
+            start_switch
+        } else {
+            start_switch.on_click(cx.listener(move |s, _, _, cx| {
+                s.invoke("set_show_start_page", json!({"value": !show}), cx);
+            }))
+        };
         let t = crate::theme::tokens(cx);
         content = content
             .child(div().font_weight(FontWeight::BOLD).child("Startup"))
-            .child(div().flex().child(self.panel_button(
-                "show-start-page",
-                if show { "✓ Show start page at launch" } else { "Show start page at launch" },
-                false,
-                self.pending.iter().any(|job| job.command == "set_show_start_page"),
-                move |s, _, cx| s.invoke("set_show_start_page", json!({"value":!show}), cx),
-                cx,
-            )))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(crate::theme::SPACE_4))
+                    .child(
+                        div()
+                            .text_size(px(crate::theme::TEXT_SM))
+                            .text_color(t.text)
+                            .child("Show start page at launch"),
+                    )
+                    .child(start_switch),
+            )
             .child(div().mt_3().font_weight(FontWeight::BOLD).child("Default projects folder"))
             .child(
                 selectable_text(
@@ -609,16 +653,109 @@ impl AppView {
                 )));
         let linked = self.pastes_linked_by_default();
         let saving_paste = self.pending.iter().any(|job| job.command == "set_paste_mode");
-        let mut paste_options = div().flex().flex_wrap().gap_2();
+        let mut paste_options = crate::ui::segmented_track(cx).w_full();
         for (value, label, selected) in [("unlinked", "Independent copies", !linked), ("linked", "Linked copies", linked)] {
-            paste_options = paste_options.child(self.panel_button(
-                &format!("settings-paste-{value}"), label, selected, saving_paste,
-                move |s, _, cx| s.invoke("set_paste_mode", json!({"value":value}), cx), cx,
-            ));
+            let button = crate::ui::segmented_button(
+                SharedString::from(format!("settings-paste-{value}")),
+                label,
+                selected,
+                crate::theme::CONTROL_SM,
+                cx,
+            );
+            let button = if saving_paste {
+                crate::ui::disabled(button)
+            } else {
+                button.on_click(cx.listener(move |s, _, _, cx| {
+                    s.invoke("set_paste_mode", json!({"value":value}), cx);
+                }))
+            };
+            paste_options = paste_options.child(button);
         }
         content = content
             .child(div().mt_3().font_weight(FontWeight::BOLD).child("Default paste behavior"))
             .child(paste_options);
+        let enter_sends = self.request_enter_sends();
+        let saving_enter = self
+            .pending
+            .iter()
+            .any(|job| job.command == "set_request_enter_sends");
+        let mut enter_options = crate::ui::segmented_track(cx).w_full();
+        for (value, label, selected) in [
+            (true, "Enter sends", enter_sends),
+            (false, "Enter adds new line", !enter_sends),
+        ] {
+            let button = crate::ui::segmented_button(
+                SharedString::from(format!(
+                    "settings-request-enter-{}",
+                    if value { "send" } else { "newline" }
+                )),
+                label,
+                selected,
+                crate::theme::CONTROL_SM,
+                cx,
+            );
+            let button = if saving_enter {
+                crate::ui::disabled(button)
+            } else {
+                button.on_click(cx.listener(move |s, _, _, cx| {
+                    s.invoke("set_request_enter_sends", json!({"value": value}), cx);
+                }))
+            };
+            enter_options = enter_options.child(button);
+        }
+        content = content
+            .child(div().mt_3().font_weight(FontWeight::BOLD).child("Requests"))
+            .child(enter_options)
+            .child(
+                div()
+                    .text_size(px(crate::theme::TEXT_XS))
+                    .text_color(t.muted)
+                    .child(format!("{} always sends.",super::actions::shortcut_label("sendRequest"))),
+            );
+        let diagnostics_opt_in = self
+            .cache
+            .get("get_app_settings")
+            .and_then(|v| v["diagnosticsOptIn"].as_bool())
+            .unwrap_or(false);
+        let saving_diagnostics = self
+            .pending
+            .iter()
+            .any(|job| job.command == "set_diagnostics_opt_in");
+        let diagnostics_switch =
+            crate::ui::switch("diagnostics-opt-in", diagnostics_opt_in, saving_diagnostics, cx);
+        let diagnostics_switch = if saving_diagnostics {
+            diagnostics_switch
+        } else {
+            diagnostics_switch.on_click(cx.listener(move |s, _, _, cx| {
+                s.invoke(
+                    "set_diagnostics_opt_in",
+                    json!({"value": !diagnostics_opt_in}),
+                    cx,
+                );
+            }))
+        };
+        content = content
+            .child(div().mt_3().font_weight(FontWeight::BOLD).child("Diagnostics"))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(crate::theme::SPACE_4))
+                    .child(
+                        div()
+                            .text_size(px(crate::theme::TEXT_SM))
+                            .text_color(t.text)
+                            .child("Crash and error reporting"),
+                    )
+                    .child(diagnostics_switch),
+            )
+            .child(
+                div()
+                    .text_size(px(crate::theme::TEXT_XS))
+                    .text_color(t.muted)
+                    .child("Off by default. Reports never include prompts, site content, keys, or file paths."),
+            );
         let crash = self
             .cache
             .get("pending_crash_report")
@@ -665,12 +802,23 @@ impl AppView {
         let settings = self.cache.get("get_app_settings");
         let theme = settings.and_then(|v| v["editorTheme"].as_str()).unwrap_or("system");
         let saving = settings.is_none() || self.pending.iter().any(|job| job.command == "set_editor_theme");
-        let mut themes = div().flex().flex_wrap().gap_2();
+        let mut themes = crate::ui::segmented_track(cx).w_full();
         for (value, label) in [("system", "System"), ("light", "Light"), ("dark", "Dark")] {
-            themes = themes.child(self.panel_button(
-                &format!("settings-theme-{value}"), label, theme == value, saving,
-                move |s, _, cx| s.invoke("set_editor_theme", json!({"value":value}), cx), cx,
-            ));
+            let button = crate::ui::segmented_button(
+                SharedString::from(format!("settings-theme-{value}")),
+                label,
+                theme == value,
+                crate::theme::CONTROL_SM,
+                cx,
+            );
+            let button = if saving {
+                crate::ui::disabled(button)
+            } else {
+                button.on_click(cx.listener(move |s, _, _, cx| {
+                    s.invoke("set_editor_theme", json!({"value":value}), cx);
+                }))
+            };
+            themes = themes.child(button);
         }
         content = content
             .child(div().font_weight(FontWeight::BOLD).child("Editor theme"))
@@ -810,7 +958,7 @@ impl AppView {
         let saving = self.pending.iter().any(|job| job.command == "set_editor_ui_scale");
         let override_set = std::env::var_os("GPUI_X11_SCALE_FACTOR").is_some_and(|value| !value.is_empty());
         let needs_restart = settings.is_some() && !override_set && selected != self.applied_interface_size;
-        let mut sizes = div().flex().flex_wrap().gap_2();
+        let mut sizes = crate::ui::segmented_track(cx).w_full();
         for (value, label) in [
             (None, "System default"),
             (Some(90), "90%"),
@@ -818,20 +966,27 @@ impl AppView {
             (Some(125), "125%"),
             (Some(150), "150%"),
         ] {
-            let label = if settings.is_some() && selected == value { format!("✓ {label}") } else { label.into() };
             let id = format!("interface-size-{}", value.unwrap_or(100));
+            let button = crate::ui::segmented_button(
+                SharedString::from(id),
+                label,
+                settings.is_some() && selected == value,
+                crate::theme::CONTROL_SM,
+                cx,
+            );
             let button = if settings.is_none() || saving || override_set {
-                crate::ui::disabled(crate::ui::button(id, label, cx))
+                crate::ui::disabled(button)
             } else {
-                self.button(&id, &label,
-                    move |s, _, cx| s.invoke("set_editor_ui_scale", json!({"value":value}), cx), cx)
+                button.on_click(cx.listener(move |s, _, _, cx| {
+                    s.invoke("set_editor_ui_scale", json!({"value":value}), cx);
+                }))
             };
             sizes = sizes.child(button);
         }
         content = content.child("The size is relative to your desktop scale and takes effect after restart.")
             .child(sizes);
         if override_set {
-            content = content.child("This launch uses GPUI_X11_SCALE_FACTOR. Reopen without it to use the saved preference.");
+            content = content.child("Interface size is overridden by a launch environment setting.");
         } else if settings.is_none() {
             content = content.child("Loading saved size…");
         } else if saving {
@@ -887,7 +1042,7 @@ impl AppView {
         mut content: Stateful<Div>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
+    ) -> (Stateful<Div>, AnyElement) {
         let project = self.session.project().clone();
         let job = self.cache.get("export").cloned().unwrap_or_default();
         let status = job["status"].as_str().unwrap_or_default();
@@ -904,6 +1059,137 @@ impl AppView {
             });
         let destination = self.export_destination();
         let t = crate::theme::tokens(cx);
+        if !job.is_null() {
+            let writing = prepared && sending && !preview_busy;
+            let mut headline = div()
+                .flex()
+                .items_center()
+                .gap(px(crate::theme::SPACE_3))
+                .child(
+                    div().font_weight(FontWeight::BOLD).child(if writing {
+                        "Writing behaviour…".to_owned()
+                    } else {
+                        export_status_label(status).to_owned()
+                    }),
+                );
+            let estimate = job["estimateUsd"].as_f64().unwrap_or(0.);
+            if prepared && estimate > 0. {
+                headline = headline.child(
+                    div()
+                        .text_color(t.muted)
+                        .child(format!("{} estimate", money(estimate))),
+                );
+            }
+            let mut card = div()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .p(px(crate::theme::SPACE_2))
+                .w_full()
+                .border_1()
+                .border_color(t.border_soft)
+                .rounded(px(crate::theme::RADIUS_SM))
+                .text_size(px(crate::theme::TEXT_SM))
+                .child(headline);
+            for (index, warning) in job["warnings"].as_array().into_iter().flatten().enumerate() {
+                if let Some(text) = warning.as_str().filter(|text| !text.is_empty()) {
+                    card = card.child(
+                        selectable_text(("export-warning-text", index), text, window, cx)
+                            .text_size(px(crate::theme::TEXT_XS))
+                            .text_color(t.warning),
+                    );
+                }
+            }
+            if !writing && let Some(message) = job["message"].as_str().filter(|text| !text.is_empty()) {
+                card = card.child(
+                    selectable_text("export-status-text", message, window, cx).text_color(t.muted),
+                );
+            }
+            if job["kind"] == "code" {
+                let pages = job["pages"].as_array().map_or(0, Vec::len);
+                let sizes = job["sizeCount"].as_u64().unwrap_or(0);
+                let pointers = job["pointerCount"].as_u64().unwrap_or(0);
+                let reused = job["reusedBehaviourCount"].as_u64().unwrap_or(0);
+                let mut metrics = div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_x(px(crate::theme::SPACE_4))
+                    .gap_y(px(crate::theme::SPACE_1))
+                    .text_color(t.muted)
+                    .child(format!("Export {}", counted(pages as u64, "boundary", "boundaries")))
+                    .child(counted(sizes, "size", "sizes"))
+                    .child(counted(pointers, "behaviour", "behaviours"));
+                if reused > 0 {
+                    metrics = metrics.child(format!(
+                        "{} reused",
+                        counted(reused, "behaviour", "behaviours")
+                    ));
+                }
+                card = card.child(metrics);
+            }
+            if let Some(summary) = job["summary"].as_str().filter(|text| !text.is_empty()) {
+                let open = export_open(self, "export-notes-open");
+                card = card.child(export_summary("export-notes", "AI notes", open, cx).on_click(
+                    cx.listener(|s, _, _, cx| {
+                        toggle_export_section(s, "export-notes-open");
+                        cx.notify();
+                    }),
+                ));
+                if open {
+                    card = card.child(
+                        selectable_text("export-ai-notes-text", summary, window, cx).text_color(t.muted),
+                    );
+                }
+            }
+            if job["usage"].is_object() {
+                let input = job["usage"]["inputTokens"].as_u64().unwrap_or(0);
+                let output = job["usage"]["outputTokens"].as_u64().unwrap_or(0);
+                let attempts = job["attempts"].as_array().map_or(0, Vec::len);
+                let mut metrics = div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_x(px(crate::theme::SPACE_4))
+                    .gap_y(px(crate::theme::SPACE_1))
+                    .text_color(t.muted)
+                    .child(format!("{} in", thousands(input)))
+                    .child(format!("{} out tokens", thousands(output)));
+                if attempts > 1 {
+                    metrics = metrics.child(format!("{attempts} attempts"));
+                }
+                card = card.child(metrics);
+            }
+            let pages = job["pages"].as_array().cloned().unwrap_or_default();
+            if !pages.is_empty() {
+                let open = export_open(self, "export-files-open");
+                card = card.child(export_summary("export-files", "Files", open, cx).on_click(
+                    cx.listener(|s, _, _, cx| {
+                        toggle_export_section(s, "export-files-open");
+                        cx.notify();
+                    }),
+                ));
+                if open {
+                    let mut files = div().flex().flex_col().gap_1();
+                    for (index, page) in pages.into_iter().enumerate() {
+                        let name = page["name"].as_str().unwrap_or("Boundary");
+                        let file = page["file"]
+                            .as_str()
+                            .filter(|file| !file.is_empty())
+                            .unwrap_or_else(|| page["output"].as_str().unwrap_or_default());
+                        files = files.child(
+                            selectable_text(
+                                ("export-file-text", index),
+                                &format!("{name} → {file}"),
+                                window,
+                                cx,
+                            )
+                            .text_color(t.muted),
+                        );
+                    }
+                    card = card.child(files);
+                }
+            }
+            content = content.child(card);
+        }
         let mut rows = div().flex().flex_col().gap(px(2.)).w_full();
         for page in &project.pages {
             let page_id = page.id;
@@ -993,10 +1279,9 @@ impl AppView {
                         .w(px(84.))
                         .flex_none()
                         .child(
-                            Select::new(&state)
+                            crate::ui::select(&state, Some(px(84.)))
                                 .small()
                                 .h(px(crate::theme::CONTROL_MD))
-                                .w_full()
                                 .rounded(px(crate::theme::RADIUS_SM))
                                 .border_color(crate::theme::tokens(cx).border)
                                 .bg(crate::theme::tokens(cx).surface_raised)
@@ -1104,128 +1389,15 @@ impl AppView {
             content = content.child(
                 selectable_text("export-error-text", error, window, cx)
                     .text_size(px(crate::theme::TEXT_SM))
-                    .text_color(t.text),
+                    .text_color(t.danger),
             );
-        }
-        if !job.is_null() {
-            let writing = prepared && sending && !preview_busy;
-            let mut headline = div().flex().items_center().gap_1().child(
-                div().font_weight(FontWeight::BOLD).child(if writing {
-                    "Writing behaviour…".to_owned()
-                } else {
-                    export_status_label(status).to_owned()
-                }),
-            );
-            let estimate = job["estimateUsd"].as_f64().unwrap_or(0.);
-            if prepared && estimate > 0. {
-                headline = headline.child(format!("· {} estimate", money(estimate)));
-            }
-            let mut card = div()
-                .flex()
-                .flex_col()
-                .gap(px(2.))
-                .p(px(crate::theme::SPACE_2))
-                .w_full()
-                .border_1()
-                .border_color(t.border_soft)
-                .rounded(px(crate::theme::RADIUS_SM))
-                .text_size(px(crate::theme::TEXT_SM))
-                .child(headline);
-            if !writing && let Some(message) = job["message"].as_str().filter(|text| !text.is_empty()) {
-                card = card.child(
-                    selectable_text("export-status-text", message, window, cx).text_color(t.muted),
-                );
-            }
-            if job["kind"] == "code" {
-                let pages = job["pages"].as_array().map_or(0, Vec::len);
-                let sizes = job["sizeCount"].as_u64().unwrap_or(0);
-                let pointers = job["pointerCount"].as_u64().unwrap_or(0);
-                let reused = job["reusedBehaviourCount"].as_u64().unwrap_or(0);
-                let mut line = format!(
-                    "Export {} · {} · {}",
-                    counted(pages as u64, "boundary", "boundaries"),
-                    counted(sizes, "size", "sizes"),
-                    counted(pointers, "behaviour", "behaviours")
-                );
-                if reused > 0 {
-                    line.push_str(&format!(
-                        " · {} reused",
-                        counted(reused, "behaviour", "behaviours")
-                    ));
-                }
-                card = card.child(div().text_color(t.muted).child(line));
-            }
-            if let Some(summary) = job["summary"].as_str().filter(|text| !text.is_empty()) {
-                let open = export_open(self, "export-notes-open");
-                card = card.child(export_summary("export-notes", "AI notes", open, cx).on_click(
-                    cx.listener(|s, _, _, cx| {
-                        toggle_export_section(s, "export-notes-open");
-                        cx.notify();
-                    }),
-                ));
-                if open {
-                    card = card.child(
-                        selectable_text("export-ai-notes-text", summary, window, cx).text_color(t.muted),
-                    );
-                }
-            }
-            if job["usage"].is_object() {
-                let input = job["usage"]["inputTokens"].as_u64().unwrap_or(0);
-                let output = job["usage"]["outputTokens"].as_u64().unwrap_or(0);
-                let attempts = job["attempts"].as_array().map_or(0, Vec::len);
-                let mut line =
-                    format!("{} in · {} out tokens", thousands(input), thousands(output));
-                if attempts > 1 {
-                    line.push_str(&format!(" · {attempts} attempts"));
-                }
-                card = card.child(div().text_color(t.muted).child(line));
-            }
-            let pages = job["pages"].as_array().cloned().unwrap_or_default();
-            if !pages.is_empty() {
-                let open = export_open(self, "export-files-open");
-                card = card.child(export_summary("export-files", "Files", open, cx).on_click(
-                    cx.listener(|s, _, _, cx| {
-                        toggle_export_section(s, "export-files-open");
-                        cx.notify();
-                    }),
-                ));
-                if open {
-                    let mut files = div().flex().flex_col().gap_1();
-                    for (index, page) in pages.into_iter().enumerate() {
-                        let name = page["name"].as_str().unwrap_or("Boundary");
-                        let file = page["file"]
-                            .as_str()
-                            .filter(|file| !file.is_empty())
-                            .unwrap_or_else(|| page["output"].as_str().unwrap_or_default());
-                        files = files.child(
-                            selectable_text(
-                                ("export-file-text", index),
-                                &format!("{name} → {file}"),
-                                window,
-                                cx,
-                            )
-                            .text_color(t.muted),
-                        );
-                    }
-                    card = card.child(files);
-                }
-            }
-            for (index, warning) in job["warnings"].as_array().into_iter().flatten().enumerate() {
-                if let Some(text) = warning.as_str().filter(|text| !text.is_empty()) {
-                    card = card.child(
-                        selectable_text(("export-warning-text", index), text, window, cx)
-                            .text_size(px(crate::theme::TEXT_XS))
-                            .text_color(t.warning),
-                    );
-                }
-            }
-            content = content.child(card);
         }
         let included_any = project.pages.iter().any(|page| page.included);
         let has_slides = project
             .pages
             .iter()
             .any(|page| page.included && page.output == desegnos_core::OutputType::Slide);
+        let has_slide_notes = slides_have_presenter_notes(&project);
         if has_slides {
             let pdf_mode = self
                 .cache
@@ -1254,6 +1426,38 @@ impl AppView {
                 cx,
             );
             content = content.child(mode_row);
+            if has_slide_notes {
+                let include_notes = export_include_presenter_notes(&self.cache, &project);
+                content = content.child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(crate::theme::SPACE_2))
+                        .child(
+                            div()
+                                .text_size(px(crate::theme::TEXT_XS))
+                                .text_color(t.text)
+                                .child("Include presenter notes"),
+                        )
+                        .child(
+                            crate::ui::switch(
+                                "export-presenter-notes",
+                                include_notes,
+                                false,
+                                cx,
+                            )
+                            .on_click(cx.listener(move |s, _, _, cx| {
+                                s.cache.insert(
+                                    "export-include-presenter-notes".into(),
+                                    json!(!include_notes),
+                                );
+                                cx.notify();
+                            })),
+                        ),
+                );
+            }
         }
         let mut actions = div()
             .w_full()
@@ -1302,9 +1506,11 @@ impl AppView {
                 start.on_click(cx.listener(|s, _, _, cx| {
                     s.cache.remove("export");
                     s.modal = None;
-                    if s.export_destination().is_empty() {
+                    let destination = s.export_destination();
+                    if destination.is_empty() {
                         s.invoke("pick_export_destination", json!({}), cx);
                     } else {
+                        s.export_presenter_notes_if_enabled(&destination, cx);
                         s.prepare_export(cx);
                     }
                 }))
@@ -1366,25 +1572,7 @@ impl AppView {
             };
             actions = actions.child(retry);
         }
-        div()
-            .id("export-panel")
-            .w_full()
-            .flex_1()
-            .min_h_0()
-            .flex()
-            .flex_col()
-            .child(content)
-            .child(
-                div()
-                    .w_full()
-                    .flex_none()
-                    .px(px(crate::theme::SPACE_5))
-                    .py(px(crate::theme::SPACE_3))
-                    .border_t_1()
-                    .border_color(t.border_soft)
-                    .bg(t.surface)
-                    .child(actions),
-            )
+        (content, actions.into_any_element())
     }
 
     fn commit_export_folder(&mut self, cx: &mut Context<Self>) {
@@ -1514,7 +1702,7 @@ impl AppView {
             .unwrap_or("overview")
             .to_owned();
         let project = self.session.project().clone();
-        let muted = chrome_color(0x666666, cx);
+        let muted = crate::theme::tokens(cx).muted;
         match tab.as_str() {
             "brief" => {
                 let brief = project.brief.clone();
@@ -1883,27 +2071,7 @@ impl AppView {
     }
 
     fn scope_choices(&self) -> Vec<ChoiceOption> {
-        let project = self.session.project();
-        let mut items = vec![ChoiceOption {
-            label: "Whole project".into(),
-            value: "project".into(),
-        }];
-        for page in &project.pages {
-            items.push(ChoiceOption {
-                label: format!("Boundary: {}", page.name),
-                value: format!("page:{}", page.id),
-            });
-            for layout in &page.sizes {
-                let label = super::layers::boundary_label(page, layout);
-                for element in &layout.elements {
-                    items.push(ChoiceOption {
-                        label: format!("{label} · {}", element.label()),
-                        value: format!("element:{}", element.id),
-                    });
-                }
-            }
-        }
-        items
+        project_scope_choices(self.session.project())
     }
 
     fn scope_field(
@@ -1945,7 +2113,7 @@ impl AppView {
                     .text_color(chrome_color(0x666666, cx))
                     .child("Applies to"),
             )
-            .child(Select::new(&state).w_full().disabled(disabled))
+            .child(crate::ui::select(&state, None).w_full().disabled(disabled))
     }
 
     fn edit_brief_rule(&mut self, id: Uuid, cx: &mut Context<Self>) {
@@ -2224,6 +2392,28 @@ fn decode_scope(value: String) -> Option<Scope> {
     }
 }
 
+fn project_scope_choices(project: &Project) -> Vec<ChoiceOption> {
+    fn collect(elements: &[Element], boundary: &str, items: &mut Vec<ChoiceOption>) {
+        for element in elements {
+            items.push(ChoiceOption {
+                label:format!("{boundary} · {}",element.label()),
+                value:format!("element:{}",element.id),
+            });
+            collect(&element.children,boundary,items);
+        }
+    }
+    let mut items=vec![ChoiceOption { label:"Whole project".into(),value:"project".into() }];
+    for page in &project.pages {
+        items.push(ChoiceOption { label:format!("Boundary: {}",page.name),value:format!("page:{}",page.id) });
+        for layout in &page.sizes {
+            let boundary=super::layers::boundary_label(page,layout);
+            desegnos_core::with_editor_layout_elements(project,page,layout.id,|layers|
+                collect(layers,&boundary,&mut items));
+        }
+    }
+    items
+}
+
 fn scope_label(project: &Project, scope: &Scope) -> String {
     match scope {
         Scope::Project => "Whole project".into(),
@@ -2234,8 +2424,12 @@ fn scope_label(project: &Project, scope: &Scope) -> String {
         Scope::Element(id) => {
             for page in &project.pages {
                 for layout in &page.sizes {
-                    if let Some(element) = find_element(&layout.elements, *id) {
-                        return format!("{} · {}", super::layers::boundary_label(page, layout), element.label());
+                    let label=if layout.document_source().is_some() {
+                        desegnos_core::document_layer_projection(project,page.id,layout.id,*id)
+                            .ok().map(|element| element.label())
+                    } else { find_element(&layout.elements(),*id).map(|element| element.label()) };
+                    if let Some(label)=label {
+                        return format!("{} · {label}",super::layers::boundary_label(page,layout));
                     }
                 }
             }
@@ -2323,11 +2517,467 @@ fn needs_ai_settings(kind: &str) -> bool {
     )
 }
 
+fn history_branch_rename_id(branch: &str) -> String {
+    format!("history-rename-{branch}")
+}
+
+fn history_branch_delete_id(branch: &str) -> String {
+    format!("history-delete-{branch}")
+}
+
+fn history_version_restore_id(id: &Value) -> String {
+    match id.as_str() {
+        Some(text) => format!("history-restore-{text}"),
+        None => format!("history-restore-{id}"),
+    }
+}
+
+impl AppView {
+    pub(super) fn slide_deck_section(
+        &mut self,
+        page_id: Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let project = self.session.project();
+        let is_slide = project
+            .page(page_id)
+            .is_ok_and(|page| page.output == OutputType::Slide);
+        if !is_slide {
+            return div();
+        }
+        let settings = project.styles.slide_deck.clone();
+        let show_slide_numbers = settings.show_slide_numbers;
+        let selected_master = settings
+            .master_page_id
+            .map(|id| id.to_string())
+            .unwrap_or_default();
+        let stored_note = settings
+            .presenter_notes
+            .get(&page_id)
+            .cloned()
+            .unwrap_or_default();
+        let mut master_options = vec![ChoiceOption {
+            label: "None".into(),
+            value: String::new(),
+        }];
+        for page in &project.pages {
+            if page.output == OutputType::Slide {
+                master_options.push(ChoiceOption {
+                    label: page.name.clone(),
+                    value: page.id.to_string(),
+                });
+            }
+        }
+
+        let open = self
+            .cache
+            .get("slide-deck-open")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let t = crate::theme::tokens(cx);
+
+        let mut section = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(crate::theme::SPACE_2))
+            .pt(px(crate::theme::SPACE_3))
+            .mt(px(crate::theme::SPACE_2))
+            .border_t_1()
+            .border_color(t.border_soft)
+            .child(
+                div()
+                    .id("slide-deck-section-toggle")
+                    .w_full()
+                    .h(px(crate::theme::CONTROL_SM))
+                    .flex()
+                    .items_center()
+                    .gap(px(crate::theme::SPACE_2))
+                    .cursor_pointer()
+                    .text_size(px(crate::theme::TEXT_XS))
+                    .font_weight(crate::theme::WEIGHT_SEMIBOLD)
+                    .text_color(t.muted)
+                    .child(if open {
+                        icon("chevron-down", 12., t.muted)
+                    } else {
+                        icon("chevron-right", 12., t.muted)
+                    })
+                    .child("Slide deck")
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        s.cache.insert("slide-deck-open".into(), json!(!open));
+                        cx.notify();
+                    })),
+            );
+
+        if !open {
+            return section;
+        }
+
+        let (master_state, fresh_master) = self.fields.labelled_choice(
+            "slide-deck-master",
+            master_options,
+            &selected_master,
+            window,
+            cx,
+        );
+        if fresh_master {
+            cx.subscribe_in(&master_state, window, |s, _, event, _, cx| {
+                if let SelectEvent::Confirm(Some(value)) = event {
+                    let next_master = if value.is_empty() {
+                        None
+                    } else {
+                        Uuid::parse_str(value).ok()
+                    };
+                    let mut next = s.session.project().styles.slide_deck.clone();
+                    if next.master_page_id != next_master {
+                        next.master_page_id = next_master;
+                        s.execute(Command::UpdateSlideDeck { settings: next }, cx);
+                    }
+                }
+            })
+            .detach();
+        }
+
+        let notes_key = format!("slide-deck-notes-{page_id}");
+        let sync_key = format!("slide-deck-notes-sync-{page_id}");
+        if self.cache.get(&sync_key).and_then(Value::as_str) != Some(stored_note.as_str()) {
+            self.fields.reset(&notes_key);
+            self.cache.insert(sync_key, json!(stored_note.clone()));
+        }
+        let fresh_notes = !self.fields.contains(&notes_key);
+        let notes_state = self.fields.state(
+            &notes_key,
+            stored_note,
+            FieldMode::Multiline,
+            window,
+            cx,
+        );
+        if fresh_notes {
+            notes_state.update(cx, |input, cx| {
+                input.set_placeholder("Notes for this slide", window, cx);
+            });
+            cx.subscribe_in(&notes_state, window, move |s, input, event, _, cx| {
+                if matches!(event, InputEvent::Blur) {
+                    let text = input.read(cx).value().to_string();
+                    let mut next = s.session.project().styles.slide_deck.clone();
+                    if text.trim().is_empty() {
+                        next.presenter_notes.remove(&page_id);
+                    } else {
+                        next.presenter_notes.insert(page_id, text.clone());
+                    }
+                    if next != s.session.project().styles.slide_deck {
+                        s.cache.insert(
+                            format!("slide-deck-notes-sync-{page_id}"),
+                            json!(if text.trim().is_empty() {
+                                String::new()
+                            } else {
+                                text
+                            }),
+                        );
+                        s.execute(Command::UpdateSlideDeck { settings: next }, cx);
+                    }
+                }
+            })
+            .detach();
+        }
+
+        section = section
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(crate::theme::SPACE_2))
+                    .child(
+                        div()
+                            .text_size(px(crate::theme::TEXT_XS))
+                            .text_color(t.text)
+                            .child("Slide numbers"),
+                    )
+                    .child(
+                        crate::ui::switch("slide-deck-numbers", show_slide_numbers, false, cx)
+                            .on_click(cx.listener(move |s, _, _, cx| {
+                                let mut next = s.session.project().styles.slide_deck.clone();
+                                next.show_slide_numbers = !show_slide_numbers;
+                                s.execute(Command::UpdateSlideDeck { settings: next }, cx);
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(crate::theme::SPACE_1))
+                    .child(
+                        div()
+                            .text_size(px(crate::theme::TEXT_XS))
+                            .text_color(t.muted)
+                            .child("Master slide"),
+                    )
+                    .child(crate::ui::props_select(&master_state, None, cx).w_full()),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(crate::theme::SPACE_1))
+                    .child(
+                        div()
+                            .text_size(px(crate::theme::TEXT_XS))
+                            .text_color(t.muted)
+                            .child("Presenter notes"),
+                    )
+                    .child(Input::new(&notes_state).small().h(px(72.)).w_full()),
+            );
+
+        section
+    }
+
+    fn export_presenter_notes_if_enabled(&mut self, destination: &str, cx: &mut Context<Self>) {
+        let project = self.session.project();
+        if !export_include_presenter_notes(&self.cache, project) {
+            return;
+        }
+        let pdf_bytes = match build_presenter_notes_pdf(project) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => return,
+            Err(message) => {
+                self.set_notice(&message, false, cx);
+                return;
+            }
+        };
+        let output_path = std::path::PathBuf::from(destination).join("slides-notes.pdf");
+        cx.background_executor()
+            .spawn(async move {
+                if let Some(parent) = output_path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let _ = std::fs::write(&output_path, pdf_bytes);
+            })
+            .detach();
+    }
+}
+
+fn slides_have_presenter_notes(project: &Project) -> bool {
+    project.pages.iter().any(|page| {
+        page.included
+            && page.output == OutputType::Slide
+            && project
+                .styles
+                .slide_deck
+                .presenter_notes
+                .get(&page.id)
+                .is_some_and(|note| !note.trim().is_empty())
+    })
+}
+
+fn export_include_presenter_notes(cache: &BTreeMap<String, Value>, project: &Project) -> bool {
+    if !slides_have_presenter_notes(project) {
+        return false;
+    }
+    cache
+        .get("export-include-presenter-notes")
+        .and_then(Value::as_bool)
+        .unwrap_or(true)
+}
+
+fn escape_html_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn find_notes_pdf_browser() -> Option<std::path::PathBuf> {
+    if let Ok(explicit) = std::env::var("DESEGNOS_BROWSER") {
+        let path = std::path::PathBuf::from(explicit.trim());
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for candidate in [
+            "chromium",
+            "chromium-browser",
+            "google-chrome",
+            "google-chrome-stable",
+            "microsoft-edge",
+            "msedge",
+            "chrome",
+        ] {
+            for dir in std::env::split_paths(&path_var) {
+                let p = dir.join(candidate);
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    for path in [
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+        "/Applications/Chromium.app/Contents/MacOS/Chromium",
+        "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+    ] {
+        let p = std::path::PathBuf::from(path);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    #[cfg(target_os = "windows")]
+    for path in [
+        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+    ] {
+        let p = std::path::PathBuf::from(path);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn render_presenter_notes_html_to_pdf(
+    project: &Project,
+    slides: &[&desegnos_core::Page],
+    browser: &std::path::Path,
+) -> std::result::Result<Vec<u8>, String> {
+    let total = slides.len();
+    let mut sections = String::new();
+    for (index, page) in slides.iter().enumerate() {
+        let note = project
+            .styles
+            .slide_deck
+            .presenter_notes
+            .get(&page.id)
+            .map(|text| text.trim())
+            .filter(|text| !text.is_empty())
+            .unwrap_or("No presenter notes.");
+        let heading = format!("Slide {} / {} - {}", index + 1, total, page.name);
+        sections.push_str(&format!(
+            "<section class=\"slide\"><h1>{}</h1><div class=\"note\">{}</div></section>\n",
+            escape_html_text(&heading),
+            escape_html_text(note),
+        ));
+    }
+    let html = format!(
+        "<!doctype html><html><head><meta charset=\"utf-8\"><style>\
+         @page {{ size: letter; margin: 18mm; }}\
+         body {{ font-family: system-ui, -apple-system, \"Noto Sans\", \"Noto Sans CJK JP\", \"Noto Sans CJK SC\", \"DejaVu Sans\", sans-serif; font-size: 11pt; line-height: 1.5; color: #111; margin: 0; }}\
+         .slide {{ break-before: page; page-break-before: always; }}\
+         .slide:first-child {{ break-before: auto; page-break-before: auto; }}\
+         h1 {{ font-size: 14pt; font-weight: 600; margin: 0 0 12pt; }}\
+         .note {{ white-space: pre-wrap; overflow-wrap: anywhere; }}\
+         </style></head><body>{sections}</body></html>"
+    );
+    let temp_dir = std::env::temp_dir().join(format!("desegnos-notes-pdf-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&temp_dir)
+        .map_err(|e| format!("Could not prepare presenter notes export folder: {e}"))?;
+    let html_path = temp_dir.join("notes.html");
+    let pdf_path = temp_dir.join("notes.pdf");
+    let result = (|| -> std::result::Result<Vec<u8>, String> {
+        std::fs::write(&html_path, html)
+            .map_err(|e| format!("Could not stage presenter notes HTML: {e}"))?;
+        let url = format!("file://{}", html_path.display());
+        let output = std::process::Command::new(browser)
+            .args([
+                "--headless=new",
+                "--disable-gpu",
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--no-pdf-header-footer",
+                &format!("--print-to-pdf={}", pdf_path.display()),
+                &url,
+            ])
+            .output()
+            .map_err(|e| format!("Could not run headless browser for presenter notes PDF: {e}"))?;
+        if !output.status.success() || !pdf_path.is_file() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(format!(
+                "Presenter notes PDF export failed: {}",
+                stderr.trim()
+            ));
+        }
+        std::fs::read(&pdf_path)
+            .map_err(|e| format!("Could not read generated presenter notes PDF: {e}"))
+    })();
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    result
+}
+
+fn build_presenter_notes_pdf_with_browser(
+    project: &Project,
+    browser: Option<&std::path::Path>,
+) -> std::result::Result<Option<Vec<u8>>, String> {
+    if !slides_have_presenter_notes(project) {
+        return Ok(None);
+    }
+    let slides: Vec<&desegnos_core::Page> = desegnos_core::slide_order(project)
+        .into_iter()
+        .filter(|page| page.included && page.output == OutputType::Slide)
+        .collect();
+    if slides.is_empty() {
+        return Ok(None);
+    }
+    let Some(browser) = browser else {
+        return Err(
+            "Presenter notes PDF export requires Chromium, Chrome, or Edge on PATH (or DESEGNOS_BROWSER)."
+                .into(),
+        );
+    };
+    render_presenter_notes_html_to_pdf(project, &slides, browser).map(Some)
+}
+
+fn build_presenter_notes_pdf(project: &Project) -> std::result::Result<Option<Vec<u8>>, String> {
+    let browser = find_notes_pdf_browser();
+    build_presenter_notes_pdf_with_browser(project, browser.as_deref())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{compact_version_label, decode_scope, encode_scope, is_folder_path};
+    use super::{
+        compact_version_label, decode_scope, encode_scope, history_branch_delete_id,
+        history_branch_rename_id, history_version_restore_id, is_folder_path,
+    };
     use desegnos_core::Scope;
+    use serde_json::json;
     use uuid::Uuid;
+
+    #[test]
+    fn decisions_can_choose_and_display_named_children_of_document_layers() {
+        use desegnos_core::{Appearance,CanvasTemplate,PageCode,Project};
+        let mut project=Project::untitled("Scoped decisions".into(),Appearance::Light,CanvasTemplate::Website).unwrap();
+        let parent=Uuid::new_v4();
+        let child=Uuid::new_v4();
+        let phone=Uuid::new_v4();
+        project.pages[0].sizes[0].replace_file_code(Some(PageCode { html:format!(
+            r#"<main><div data-d="{parent}" data-d-name="Details"><span data-d="{child}" data-d-name="Desktop caption">Caption</span></div></main>"#
+        ),css:String::new(),js:String::new() }.into()));
+        let second=project.pages[0].sizes.len()-1;
+        project.pages[0].sizes[second].replace_file_code(Some(PageCode { html:format!(
+            r#"<main><span data-d="{phone}" data-d-name="Phone caption">Caption</span></main>"#
+        ),css:String::new(),js:String::new() }.into()));
+        project.validate_scope(&Scope::Element(child)).unwrap();
+        let items=super::project_scope_choices(&project);
+        assert!(items.iter().any(|item| item.value==format!("element:{child}") && item.label.ends_with("Desktop caption")));
+        assert!(items.iter().any(|item| item.value==format!("element:{phone}") && item.label.ends_with("Phone caption")));
+        assert!(super::scope_label(&project,&Scope::Element(child)).ends_with("Desktop caption"));
+        assert!(super::scope_label(&project,&Scope::Element(phone)).ends_with("Phone caption"));
+    }
 
     #[test]
     fn version_history_captions_compact_combined_and_legacy_labels() {
@@ -2374,5 +3024,201 @@ mod tests {
             Some(Scope::Element(id))
         );
         assert_eq!(decode_scope("elsewhere:1".into()), None);
+    }
+
+    #[test]
+    fn version_history_row_action_ids_are_unique_per_branch_and_version() {
+        assert_ne!(
+            history_branch_rename_id("Main"),
+            history_branch_rename_id("Exploration")
+        );
+        assert_ne!(
+            history_branch_delete_id("Main"),
+            history_branch_delete_id("Exploration")
+        );
+        assert_eq!(history_branch_rename_id("Main"), "history-rename-Main");
+        assert_eq!(history_branch_delete_id("Main"), "history-delete-Main");
+
+        let v1 = json!("ver-1");
+        let v2 = json!("ver-2");
+        let v3 = json!(42);
+        assert_ne!(
+            history_version_restore_id(&v1),
+            history_version_restore_id(&v2)
+        );
+        assert_eq!(history_version_restore_id(&v1), "history-restore-ver-1");
+        assert_eq!(history_version_restore_id(&v3), "history-restore-42");
+    }
+
+    #[test]
+    fn presenter_notes_pdf_export_defaults_on_and_includes_slide_notes_only() {
+        use super::{
+            build_presenter_notes_pdf, export_include_presenter_notes, slides_have_presenter_notes,
+        };
+        use desegnos_core::{Appearance, CanvasTemplate, OutputType, Project};
+        use std::collections::BTreeMap;
+
+        let mut project =
+            Project::untitled("Deck".into(), Appearance::Light, CanvasTemplate::SlideDeck).unwrap();
+        let slide_one = project.pages[0].id;
+        let slide_two = project.pages[1].id;
+        let mut web_page = project.pages[0].clone();
+        web_page.id = Uuid::new_v4();
+        web_page.name = "Webpage".into();
+        web_page.output = OutputType::Webpage;
+        let web_id = web_page.id;
+        project.pages.push(web_page);
+
+        let mut cache = BTreeMap::new();
+        assert!(!slides_have_presenter_notes(&project));
+        assert!(!export_include_presenter_notes(&cache, &project));
+        assert_eq!(build_presenter_notes_pdf(&project).unwrap(), None);
+
+        // Non-slide notes alone do not activate slide notes export.
+        project
+            .styles
+            .slide_deck
+            .presenter_notes
+            .insert(web_id, "Ignored web note".into());
+        assert!(!slides_have_presenter_notes(&project));
+
+        project
+            .styles
+            .slide_deck
+            .presenter_notes
+            .insert(slide_one, "Open with Q4 retention numbers (up 18%).".into());
+        project
+            .styles
+            .slide_deck
+            .presenter_notes
+            .insert(slide_two, "Highlight roadmap milestones.".into());
+
+        assert!(slides_have_presenter_notes(&project));
+        assert!(export_include_presenter_notes(&cache, &project));
+
+        cache.insert("export-include-presenter-notes".into(), json!(false));
+        assert!(!export_include_presenter_notes(&cache, &project));
+
+        let pdf = build_presenter_notes_pdf(&project)
+            .expect("notes pdf result")
+            .expect("notes pdf bytes");
+        assert!(pdf.starts_with(b"%PDF-"));
+        let raw = String::from_utf8_lossy(&pdf);
+        assert!(raw.contains("%%EOF"));
+
+        let temp_dir = std::env::temp_dir().join(format!("desegnos-notes-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let pdf_path = temp_dir.join("notes.pdf");
+        std::fs::write(&pdf_path, &pdf).unwrap();
+        if let Ok(out) = std::process::Command::new("pdftotext")
+            .args([pdf_path.to_str().unwrap(), "-"])
+            .output()
+            && out.status.success()
+        {
+            let extracted = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                extracted.contains("Open with Q4 retention numbers (up 18%)."),
+                "{extracted}"
+            );
+            assert!(extracted.contains("Highlight roadmap milestones."), "{extracted}");
+            assert!(!extracted.contains("Ignored web note"), "{extracted}");
+        }
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn presenter_notes_pdf_preserves_unicode_and_paginates_long_notes() {
+        use super::{build_presenter_notes_pdf, build_presenter_notes_pdf_with_browser};
+        use desegnos_core::{Appearance, CanvasTemplate, Project};
+
+        let mut project =
+            Project::untitled("Deck".into(), Appearance::Light, CanvasTemplate::SlideDeck).unwrap();
+        // Keep a single slide so page count directly reflects note pagination.
+        project.pages.truncate(1);
+        let slide_id = project.pages[0].id;
+
+        let mut note = String::from("Café 日本語");
+        for i in 1..=42 {
+            note.push_str(&format!("\nLine {i:02}"));
+        }
+        project
+            .styles
+            .slide_deck
+            .presenter_notes
+            .insert(slide_id, note);
+
+        // No-browser path must fail explicitly rather than silently writing an unembedded fallback PDF.
+        let missing_err = build_presenter_notes_pdf_with_browser(&project, None)
+            .expect_err("missing browser must return an explicit error");
+        assert!(missing_err.contains("Chromium"), "{missing_err}");
+
+        let pdf = build_presenter_notes_pdf(&project)
+            .expect("notes pdf result")
+            .expect("notes pdf bytes");
+        assert!(pdf.starts_with(b"%PDF-"));
+
+        let temp_dir = std::env::temp_dir().join(format!("desegnos-notes-uni-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let pdf_path = temp_dir.join("notes.pdf");
+        std::fs::write(&pdf_path, &pdf).unwrap();
+
+        if let Ok(out) = std::process::Command::new("pdftotext")
+            .args([pdf_path.to_str().unwrap(), "-"])
+            .output()
+            && out.status.success()
+        {
+            let extracted = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                extracted.contains("Café") && extracted.contains("日本語"),
+                "pdftotext must preserve Unicode: {extracted}"
+            );
+            assert!(
+                extracted.contains("Line 42"),
+                "pdftotext must include final line 42: {extracted}"
+            );
+            if let Ok(fonts) = std::process::Command::new("pdffonts")
+                .arg(&pdf_path)
+                .output()
+                && fonts.status.success()
+            {
+                let font_table = String::from_utf8_lossy(&fonts.stdout);
+                let data_rows: Vec<&str> = font_table
+                    .lines()
+                    .skip(2)
+                    .filter(|l| !l.trim().is_empty())
+                    .collect();
+                assert!(!data_rows.is_empty(), "expected embedded fonts in PDF:\n{font_table}");
+                for row in &data_rows {
+                    assert!(
+                        row.contains(" yes "),
+                        "every PDF font must be embedded for Poppler rendering:\n{font_table}"
+                    );
+                }
+            }
+            let prefix = temp_dir.join("page");
+            if let Ok(render) = std::process::Command::new("pdftoppm")
+                .args([
+                    "-png",
+                    "-r",
+                    "120",
+                    pdf_path.to_str().unwrap(),
+                    prefix.to_str().unwrap(),
+                ])
+                .output()
+                && render.status.success()
+            {
+                let pngs: Vec<_> = std::fs::read_dir(&temp_dir)
+                    .unwrap()
+                    .filter_map(|e| e.ok())
+                    .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("png"))
+                    .collect();
+                assert!(
+                    pngs.len() >= 2,
+                    "43 lines must paginate across at least 2 rendered pages, got {}",
+                    pngs.len()
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

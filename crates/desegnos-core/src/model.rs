@@ -25,8 +25,11 @@ pub enum Appearance {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum GenerationMode {
-    Fuzzy,
-    Strict,
+    Global,
+    #[serde(alias = "fuzzy")]
+    Page,
+    #[serde(alias = "strict")]
+    Element,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -53,6 +56,8 @@ fn default_true() -> bool {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct GridSettings {
     pub spacing: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spacing_y: Option<f64>,
     pub unit: GridUnit,
     pub snap: bool,
     #[serde(default)]
@@ -72,7 +77,8 @@ pub struct GridSettings {
 impl Default for GridSettings {
     fn default() -> Self {
         Self {
-            spacing: 8.0,
+            spacing: 64.0,
+            spacing_y: None,
             unit: GridUnit::Pixels,
             snap: true,
             kind: GridKind::Dots,
@@ -86,16 +92,27 @@ impl Default for GridSettings {
 }
 
 impl GridSettings {
+    pub fn effective_spacing_y(&self) -> f64 {
+        self.spacing_y.unwrap_or(self.spacing)
+    }
+
     pub fn validate(&self) -> Result<()> {
-        let valid = match self.unit {
-            GridUnit::Pixels => (crate::limits::GRID_PIXEL_MIN..=crate::limits::GRID_PIXEL_MAX)
-                .contains(&self.spacing),
-            GridUnit::Percent => (crate::limits::GRID_PERCENT_MIN
-                ..=crate::limits::GRID_PERCENT_MAX)
-                .contains(&self.spacing),
+        let valid = |value: f64| {
+            value.is_finite()
+                && match self.unit {
+                    GridUnit::Pixels => {
+                        (crate::limits::GRID_PIXEL_MIN..=crate::limits::GRID_PIXEL_MAX)
+                            .contains(&value)
+                    }
+                    GridUnit::Percent => {
+                        (crate::limits::GRID_PERCENT_MIN..=crate::limits::GRID_PERCENT_MAX)
+                            .contains(&value)
+                    }
+                }
         };
+        let y_valid = self.spacing_y.is_none_or(valid);
         ensure_lazy(
-            self.spacing.is_finite() && valid,
+            valid(self.spacing) && y_valid,
             || format!(
                 "Grid spacing must be between {} and {} pixels, or {} and {} percent.",
                 crate::limits::GRID_PIXEL_MIN,
@@ -420,8 +437,15 @@ impl OutputType {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[cfg(feature = "legacy-layout-fixtures")]
+mod legacy_layout_fixture;
+#[cfg(feature = "legacy-layout-fixtures")]
+pub use legacy_layout_fixture::LegacyFixturePageSize as PageSize;
+#[cfg(feature = "legacy-layout-fixtures")]
+use legacy_layout_fixture::FixtureLayoutArtwork;
+
+#[cfg(not(feature = "legacy-layout-fixtures"))]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PageSize {
     pub id: Uuid,
     pub label: String,
@@ -430,13 +454,363 @@ pub struct PageSize {
     pub kind: BoundaryKind,
     pub x: f64,
     pub y: f64,
-    #[serde(default, skip_serializing_if = "RootElements::is_empty")]
+    source: crate::SharedPageCode,
+}
+
+/// The v15 inline layout record. SQLite usually attaches the source files
+/// separately. Keep compatibility input shape out of the live layout serde
+/// implementation so retiring the legacy store does not change old files.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct StoredPageSize {
+    pub id: Uuid,
+    pub label: String,
+    pub width: u32,
+    pub height: u32,
+    pub kind: BoundaryKind,
+    pub x: f64,
+    pub y: f64,
+    #[serde(default)]
     pub elements: RootElements,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub code: Option<crate::PageCode>,
+    #[serde(default)]
+    pub code: Option<crate::SharedPageCode>,
+}
+
+impl<'de> Deserialize<'de> for PageSize {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let input = StoredPageSize::deserialize(deserializer)?;
+        #[cfg(feature = "legacy-layout-fixtures")]
+        return Ok(input.into());
+        #[cfg(not(feature = "legacy-layout-fixtures"))]
+        {
+            let StoredPageSize { id, label, width, height, kind, x, y, elements, code } = input;
+            let source = code.unwrap_or_default();
+            if !elements.is_empty() || source.has_model_slots() {
+                return Err(serde::de::Error::custom("This layout uses an older artwork format."));
+            }
+            Ok(Self { id, label, width, height, kind, x, y, source })
+        }
+    }
+}
+
+#[cfg(feature = "legacy-layout-fixtures")]
+impl From<StoredPageSize> for PageSize {
+    fn from(input: StoredPageSize) -> Self {
+        let StoredPageSize { id, label, width, height, kind, x, y, elements, code } = input;
+        Self { id, label, width, height, kind, x, y, artwork: FixtureLayoutArtwork::from_file(elements,code) }
+    }
+}
+
+impl From<PageSize> for StoredPageSize {
+    fn from(layout: PageSize) -> Self {
+        #[cfg(not(feature = "legacy-layout-fixtures"))]
+        {
+            let PageSize { id, label, width, height, kind, x, y, source } = layout;
+            return Self { id, label, width, height, kind, x, y, elements: RootElements::default(), code: Some(source) };
+        }
+        #[cfg(feature = "legacy-layout-fixtures")]
+        {
+            let PageSize { id, label, width, height, kind, x, y, artwork } = layout;
+            let (elements, code) = match artwork {
+                FixtureLayoutArtwork::Document(code) => (RootElements::default(), Some(code)),
+                FixtureLayoutArtwork::Legacy { elements, code } => (elements, code),
+            };
+            Self { id, label, width, height, kind, x, y, elements, code }
+        }
+    }
+}
+
+/// The historic boundary record shared by inline JSON and SQLite parts.
+/// Source text sits in separate SQLite parts; standalone artwork never
+/// writes a parallel element tree into this record.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LayoutFileMetadata<'a> {
+    id: Uuid,
+    label: &'a str,
+    width: u32,
+    height: u32,
+    kind: &'a BoundaryKind,
+    x: f64,
+    y: f64,
+    #[cfg(feature = "legacy-layout-fixtures")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    elements: Option<&'a RootElements>,
+}
+
+impl Serialize for PageSize {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct InlineLayout<'a> {
+            #[serde(flatten)]
+            metadata: LayoutFileMetadata<'a>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            code: Option<&'a crate::SharedPageCode>,
+        }
+        InlineLayout { metadata: self.file_metadata(), code: self.code() }.serialize(serializer)
+    }
+}
+
+/// Read view of the only artwork an editor consumer should use for a layout.
+/// Historical wire fields are interpreted here; a document never exposes an
+/// Element tree through this view.
+pub enum LayoutArtwork<'a> {
+    Document(&'a crate::SharedPageCode),
+    Compatibility {
+        roots: &'a RootElements,
+        code: Option<&'a crate::SharedPageCode>,
+    },
 }
 
 impl PageSize {
+    /// New editor artboards start with document ownership immediately.
+    pub fn new_document(
+        id: Uuid, label: String, width: u32, height: u32,
+        kind: BoundaryKind, x: f64, y: f64,
+    ) -> Self {
+        Self { id, label, width, height, kind, x, y,
+            #[cfg(not(feature = "legacy-layout-fixtures"))]
+            source: crate::SharedPageCode::default(),
+            #[cfg(feature = "legacy-layout-fixtures")]
+            artwork: FixtureLayoutArtwork::Document(crate::SharedPageCode::default()),
+        }
+    }
+
+    /// Empty destination data before a command copies or initializes source.
+    #[doc(hidden)]
+    pub fn new_layout_draft(
+        id: Uuid, label: String, width: u32, height: u32, kind: BoundaryKind, x: f64, y: f64,
+    ) -> Self {
+        let draft = Self::new_document(id, label, width, height, kind, x, y);
+        #[cfg(feature = "legacy-layout-fixtures")]
+        {
+            let mut draft = draft;
+            draft.replace_file_code(None);
+            draft
+        }
+        #[cfg(not(feature = "legacy-layout-fixtures"))]
+        draft
+    }
+
+    pub fn file_metadata(&self) -> LayoutFileMetadata<'_> {
+        LayoutFileMetadata {
+            id: self.id,
+            label: &self.label,
+            width: self.width,
+            height: self.height,
+            kind: &self.kind,
+            x: self.x,
+            y: self.y,
+            #[cfg(feature = "legacy-layout-fixtures")]
+            elements: match self.artwork() {
+                LayoutArtwork::Compatibility { roots, .. } if !roots.is_empty() => Some(roots),
+                _ => None,
+            },
+        }
+    }
+
+    pub fn artwork(&self) -> LayoutArtwork<'_> {
+        #[cfg(not(feature = "legacy-layout-fixtures"))]
+        return LayoutArtwork::Document(&self.source);
+        #[cfg(feature = "legacy-layout-fixtures")]
+        match &self.artwork {
+            FixtureLayoutArtwork::Document(code) => LayoutArtwork::Document(code),
+            FixtureLayoutArtwork::Legacy { elements, code } =>
+                LayoutArtwork::Compatibility { roots:elements, code:code.as_ref() },
+        }
+    }
+
+    pub fn code(&self) -> Option<&crate::SharedPageCode> {
+        #[cfg(not(feature = "legacy-layout-fixtures"))]
+        return Some(&self.source);
+        #[cfg(feature = "legacy-layout-fixtures")]
+        match self.artwork() {
+            LayoutArtwork::Document(code) => Some(code),
+            LayoutArtwork::Compatibility {code,..} => code,
+        }
+    }
+
+    /// Create a checked render snapshot without exposing a mutable reference
+    /// to the active artwork. Live editor changes still use DocTransaction.
+    pub fn with_preview_code(&self, code: crate::SharedPageCode) -> Result<Self> {
+        let mut snapshot = self.clone();
+        #[cfg(feature = "legacy-layout-fixtures")]
+        if let FixtureLayoutArtwork::Legacy { code: previous, .. } = &mut snapshot.artwork {
+            *previous = Some(code);
+            return Ok(snapshot);
+        }
+        snapshot.install_document_source(code)?;
+        Ok(snapshot)
+    }
+
+    /// Trusted, ephemeral Play rendering. The caller passes the original
+    /// layout's generated runtime snapshot and its explicit visibility state.
+    /// Author edits continue through install_document_source; a Play program
+    /// is not published to canonical source or history.
+    pub fn with_play_preview_code(&self, mut code: crate::SharedPageCode,
+        visibility: &std::collections::BTreeMap<Uuid,bool>) -> Result<Self> {
+        let Some(original)=self.document_source()else{return self.with_preview_code(code)};
+        if !original.css.contains("/* desegnos-negative-stack-gap:"){return self.with_preview_code(code)}
+        ensure(!code.has_model_slots(),"Play cannot use a legacy model placeholder.")?;
+        code.css=crate::document_stack::play_visibility_gap_css(original,&code.css,f64::from(self.width),visibility)?;
+        code.layer_index()?;
+        let mut snapshot=self.clone();
+        #[cfg(feature="legacy-layout-fixtures")]
+        {snapshot.artwork=FixtureLayoutArtwork::Document(code);}
+        #[cfg(not(feature="legacy-layout-fixtures"))]
+        {snapshot.source=code;}
+        Ok(snapshot)
+    }
+
+    #[cfg(feature = "legacy-layout-fixtures")]
+    #[doc(hidden)]
+    pub fn code_mut(&mut self) -> Option<&mut crate::SharedPageCode> {
+        match &mut self.artwork {
+            FixtureLayoutArtwork::Document(code) => Some(code),
+            FixtureLayoutArtwork::Legacy { code, .. } => code.as_mut(),
+        }
+    }
+
+    pub(crate) fn legacy_code_mut(&mut self) -> Option<&mut crate::SharedPageCode> {
+        #[cfg(not(feature = "legacy-layout-fixtures"))]
+        return None;
+        #[cfg(feature = "legacy-layout-fixtures")]
+        match &mut self.artwork {
+            FixtureLayoutArtwork::Legacy {code,..} => code.as_mut(),
+            FixtureLayoutArtwork::Document(..) => None,
+        }
+    }
+
+    pub fn elements(&self) -> &RootElements {
+        static EMPTY: std::sync::LazyLock<RootElements> = std::sync::LazyLock::new(RootElements::default);
+        #[cfg(not(feature = "legacy-layout-fixtures"))]
+        return &EMPTY;
+        #[cfg(feature = "legacy-layout-fixtures")]
+        match self.artwork() {
+            LayoutArtwork::Document(..) => &EMPTY,
+            LayoutArtwork::Compatibility {roots,..} => roots,
+        }
+    }
+
+    /// Legacy mutation cannot turn a document layout back into a model.
+    pub fn legacy_model_mut(&mut self) -> Option<&mut RootElements> {
+        #[cfg(not(feature = "legacy-layout-fixtures"))]
+        return None;
+        #[cfg(feature = "legacy-layout-fixtures")]
+        match &mut self.artwork {
+            FixtureLayoutArtwork::Legacy {elements,..} => Some(elements),
+            FixtureLayoutArtwork::Document(..) => None,
+        }
+    }
+
+    /// Construct historical fixture/input state before opening a session.
+    /// Do not use this for mutations of live project artwork.
+    #[doc(hidden)]
+    #[cfg(feature = "legacy-layout-fixtures")]
+    pub fn legacy_elements_mut(&mut self) -> &mut RootElements {
+        if let FixtureLayoutArtwork::Document(code) = &self.artwork {
+            self.artwork=FixtureLayoutArtwork::Legacy {elements:RootElements::default(),code:Some(code.clone())};
+        }
+        match &mut self.artwork {
+            FixtureLayoutArtwork::Legacy {elements,..} => elements,
+            FixtureLayoutArtwork::Document(..) => unreachable!(),
+        }
+    }
+
+    pub(crate) fn legacy_parts_mut(&mut self) -> Result<(&mut RootElements, &mut Option<crate::SharedPageCode>)> {
+        #[cfg(not(feature = "legacy-layout-fixtures"))]
+        return Err(Error("This layout uses document artwork.".into()));
+        #[cfg(feature = "legacy-layout-fixtures")]
+        match &mut self.artwork {
+            FixtureLayoutArtwork::Legacy {elements,code} => Ok((elements,code)),
+            FixtureLayoutArtwork::Document(..) => Err(Error("This layout uses document artwork, not a legacy model.".into())),
+        }
+    }
+
+    /// Reattach an existing compatibility source, including SQLite parts.
+    #[doc(hidden)]
+    #[cfg(feature = "legacy-layout-fixtures")]
+    pub fn replace_file_code(&mut self, code: Option<crate::SharedPageCode>) {
+        self.artwork = FixtureLayoutArtwork::from_file(self.elements().clone(), code);
+    }
+
+    #[doc(hidden)]
+    pub fn try_replace_file_code(&mut self, code: Option<crate::SharedPageCode>) -> Result<()> {
+        #[cfg(feature = "legacy-layout-fixtures")]
+        {
+            if self.document_source().is_some()&&code.as_ref().is_some_and(|source|
+                source.css.contains("/* desegnos-negative-stack-gap:")&&!source.has_model_slots()){
+                return self.install_document_source(code.expect("checked document"));
+            }
+            self.replace_file_code(code);
+            Ok(())
+        }
+        #[cfg(not(feature = "legacy-layout-fixtures"))]
+        self.install_document_source(code.ok_or_else(|| Error("A document layout needs PageCode.".into()))?)
+    }
+
+    pub(crate) fn stage_legacy_elements(&mut self, elements: RootElements) -> Result<()> {
+        #[cfg(feature = "legacy-layout-fixtures")]
+        {
+            self.replace_legacy_elements(elements);
+            Ok(())
+        }
+        #[cfg(not(feature = "legacy-layout-fixtures"))]
+        ensure(elements.is_empty(), "This layout uses an older artwork format.")
+    }
+
+    /// Stage model-backed input. Ordinary document edits do not use it.
+    #[doc(hidden)]
+    #[cfg(feature = "legacy-layout-fixtures")]
+    pub fn replace_legacy_elements(&mut self, elements: RootElements) {
+        self.artwork=FixtureLayoutArtwork::from_file(elements,self.code().cloned());
+    }
+
+    fn needs_document_normalization(&self) -> bool {
+        #[cfg(not(feature = "legacy-layout-fixtures"))]
+        return false;
+        #[cfg(feature = "legacy-layout-fixtures")]
+        matches!(&self.artwork, FixtureLayoutArtwork::Legacy {elements,code:Some(code)}
+            if elements.is_empty() && !code.has_model_slots())
+    }
+
+    /// A layout may be blank but must not need the old artwork tree or slots.
+    pub fn document_source(&self) -> Option<&crate::SharedPageCode> {
+        #[cfg(not(feature = "legacy-layout-fixtures"))]
+        return Some(&self.source);
+        #[cfg(feature = "legacy-layout-fixtures")]
+        match self.artwork() {
+            LayoutArtwork::Document(code) => Some(code),
+            LayoutArtwork::Compatibility { .. } => None,
+        }
+    }
+
+    /// Install a checked standalone document, never a second model mirror.
+    /// Conversion and explicit layout replacement validate their ownership
+    /// and fidelity before calling this representation boundary.
+    pub(crate) fn install_document_source(&mut self, mut source: crate::SharedPageCode) -> Result<()> {
+        ensure(!source.has_model_slots(),
+            "This layout has no legacy artwork to expand. Replace the model placeholder with actual HTML or SVG.")?;
+        // Negative Stack gap is an owned, derived CSS modifier. Reconcile
+        // its participants and authored terms in the same canonical source
+        // transaction for every publishing route, including Code/AI, layer
+        // insertion, visibility, Position and duplicate. Normal documents
+        // never incur this additional cascade work.
+        if (source.css.contains("/* desegnos-negative-stack-gap:")||source.css.contains("/* end desegnos-negative-stack-gap:")||source.css.contains(":not(#__desegnos_gap)"))
+            && self.document_source().is_none_or(|before|!before.same_snapshot(&source)){
+            let css=crate::document_stack::reconcile_negative_stack_gaps(&source,f64::from(self.width))?;
+            if css!=source.css{source.css=css;}
+        }
+        if self.document_source().is_none_or(|before| !before.same_layer_structure(&source)) {
+            source.layer_index().map_err(|error| Error(format!("{}: {error}", self.label)))?;
+        }
+        #[cfg(feature = "legacy-layout-fixtures")]
+        { self.artwork = FixtureLayoutArtwork::Document(source); }
+        #[cfg(not(feature = "legacy-layout-fixtures"))]
+        { self.source = source; }
+        Ok(())
+    }
+
     pub fn rect(&self) -> Rect {
         Rect {
             x: self.x,
@@ -457,7 +831,18 @@ impl PageSize {
         ensure(
             self.x.is_finite() && self.y.is_finite(),
             "Canvas positions must be finite.",
-        )
+        )?;
+        if let Some(source) = self.document_source() {
+            ensure(!source.has_model_slots(), "A document layout cannot use a legacy model placeholder.")?;
+        }
+        if let Some(code) = self.code() && (!code.logical_groups().is_empty() || !code.private_layer_metadata().is_empty()) {
+            ensure(self.elements().is_empty() && !code.has_model_slots(),
+                "Editor-only layer metadata must belong to standalone document artwork.")?;
+            let index = code.layer_index()?;
+            ensure(code.private_layer_metadata().keys().all(|&id| index.get(id).is_some()),
+                "Private metadata must belong to a live document layer.")?;
+        }
+        Ok(())
     }
 }
 
@@ -503,18 +888,17 @@ impl CanvasTemplate {
         Self::SocialImage,
     ];
 
-    fn size(width: u32, height: u32, kind: BoundaryKind, x: u32) -> PageSize {
-        PageSize {
-            id: Uuid::new_v4(),
-            label: size_label(width).into(),
-            width,
-            height,
-            kind,
-            x: f64::from(x),
-            y: 0.0,
-            elements: RootElements::default(),
-            code: None,
+    fn size(width: u32, height: u32, kind: BoundaryKind, x: u32, _document: bool) -> PageSize {
+        #[cfg(feature = "legacy-layout-fixtures")]
+        if !_document {
+            return PageSize {
+                id: Uuid::new_v4(),
+                label: size_label(width).into(),
+                width, height, kind, x: f64::from(x), y: 0.,
+                artwork: FixtureLayoutArtwork::Legacy { elements: RootElements::default(), code: None },
+            };
         }
+        PageSize::new_document(Uuid::new_v4(), size_label(width).into(), width, height, kind, f64::from(x), 0.)
     }
 
     fn page(&self, name: &str, path: &str, output: OutputType, sizes: Vec<PageSize>) -> Page {
@@ -524,25 +908,34 @@ impl CanvasTemplate {
             path: path.into(),
             included: true,
             output,
-            sizes,
+            sizes: sizes.into(),
             background: crate::limits::DEFAULT_PAGE_BACKGROUND.into(),
             appearance: None,
         }
     }
 
     pub fn pages(self) -> Vec<Page> {
+        self.pages_with_artwork(false)
+    }
+
+    pub(crate) fn document_pages(self) -> Vec<Page> {
+        self.pages_with_artwork(true)
+    }
+
+    fn pages_with_artwork(self, document: bool) -> Vec<Page> {
+        let size = |width,height,kind,x| Self::size(width,height,kind,x,document);
         match self {
             Self::Blank => vec![],
             Self::Website => {
-                let desktop = Self::size(
+                let desktop = size(
                     crate::limits::DEFAULT_PICTURE_WIDTH,
                     900,
                     BoundaryKind::Page,
                     0,
                 );
                 let tablet =
-                    Self::size(820, 1180, BoundaryKind::Page, desktop.width + TEMPLATE_GAP);
-                let phone = Self::size(
+                    size(820, 1180, BoundaryKind::Page, desktop.width + TEMPLATE_GAP);
+                let phone = size(
                     390,
                     844,
                     BoundaryKind::Page,
@@ -559,7 +952,7 @@ impl CanvasTemplate {
                 "Page 1",
                 "/",
                 OutputType::Webpage,
-                vec![Self::size(390, 844, BoundaryKind::Screen, 0)],
+                vec![size(390, 844, BoundaryKind::Screen, 0)],
             )],
             Self::SlideDeck => (0..3)
                 .map(|index| {
@@ -568,7 +961,7 @@ impl CanvasTemplate {
                         &format!("Slide {}", index + 1),
                         &format!("/slide-{}", index + 1),
                         OutputType::Slide,
-                        vec![Self::size(1920, 1080, BoundaryKind::Screen, x)],
+                        vec![size(1920, 1080, BoundaryKind::Screen, x)],
                     )
                 })
                 .collect(),
@@ -576,7 +969,7 @@ impl CanvasTemplate {
                 "Image 1",
                 "/",
                 OutputType::Image,
-                vec![Self::size(1080, 1080, BoundaryKind::Screen, 0)],
+                vec![size(1080, 1080, BoundaryKind::Screen, 0)],
             )],
         }
     }
@@ -651,6 +1044,22 @@ pub struct ReferencePlacement {
     pub y: f64,
 }
 
+/// The picture on the reference board is only a preview. The editable
+/// artwork remains an owned document fragment, including its exact hooks.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DocumentReferenceArtwork {
+    pub source: std::sync::Arc<serde_json::Value>,
+    pub origin: Rect,
+    pub pictures: BTreeSet<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub css_to_restore: Option<crate::CodeDraft>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script_to_restore: Option<crate::CodeDraft>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub notes: BTreeMap<Uuid, DocumentLayerNotes>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(
     tag = "kind",
@@ -673,6 +1082,8 @@ pub enum ReferenceKind {
         picture: Uuid,
         #[serde(default, skip_serializing_if = "String::is_empty")]
         name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        artwork: Option<Box<DocumentReferenceArtwork>>,
     },
     Swatch {
         color: String,
@@ -708,12 +1119,13 @@ impl ReferenceItem {
                 )?;
                 validate_text(title, "Link title", 240, false)?;
             }
-            ReferenceKind::Image { picture, name } => {
+            ReferenceKind::Image { picture, name, artwork } => {
                 ensure(
-                    project.picture_uri(*picture).is_some(),
+                    project.has_picture(*picture),
                     "A reference picture is not in this project.",
                 )?;
                 validate_text(name, "Picture name", crate::limits::MAX_NAME_CHARS, false)?;
+                if let Some(artwork)=artwork { project.validate_document_reference(artwork)?; }
             }
             ReferenceKind::Swatch { color } => ensure(
                 is_hex_colour(color),
@@ -775,6 +1187,51 @@ pub enum PlayAction {
     Hide { element: Uuid },
     Toggle { element: Uuid },
     Swap { element: Uuid, with_element: Uuid },
+    OpenOverlay { settings: OverlaySettings },
+    ScrollToSection { settings: ScrollToSectionSettings },
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ScrollToSectionSettings {
+    /// Only a generated Behaviour action owns the pointer itself. Existing
+    /// annotated pointers retain their original kind when the action is removed.
+    #[serde(default)]
+    pub owned: bool,
+    #[serde(default)]
+    pub previous_kind: PointerKind,
+}
+
+#[derive(Debug,Clone,Copy,Default,Serialize,Deserialize,PartialEq,Eq)]
+#[serde(rename_all="camelCase")]
+pub enum OverlayPlacement { #[default] Center, Left, Right, Top, Bottom }
+
+#[derive(Debug,Clone,Serialize,Deserialize,PartialEq,Eq)]
+#[serde(rename_all="camelCase",deny_unknown_fields)]
+pub struct OverlaySettings {
+    pub placement: OverlayPlacement,
+    pub dim: bool,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub close: Option<Uuid>,
+    /// Only a generated Behaviour action owns the pointer itself. Existing
+    /// annotated pointers retain their original kind when the action is removed.
+    #[serde(default)] pub owned: bool,
+    #[serde(default)] pub previous_kind: PointerKind,
+}
+
+impl Pointer {
+    pub fn overlay(&self)->Option<&OverlaySettings>{
+        match &self.play {Some(PlayAction::OpenOverlay{settings})=>Some(settings),_=>None}
+    }
+    pub fn scroll_to_section(&self) -> Option<&ScrollToSectionSettings> {
+        match &self.play {
+            Some(PlayAction::ScrollToSection { settings }) => Some(settings),
+            _ => None,
+        }
+    }
+    pub fn has_builtin_web_action(&self) -> bool {
+        self.overlay().is_some() || self.scroll_to_section().is_some()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -965,6 +1422,37 @@ impl Pointer {
         if let Some(PlayAction::GoTo { boundary }) = &self.play {
             ensure(!boundary.is_nil(), "A go-to pointer needs a boundary.")?;
         }
+        if let Some(settings)=self.overlay(){
+            ensure(self.kind==PointerKind::Change,"An overlay action must be a change pointer.")?;
+            ensure(matches!((&self.from,&self.to),
+                (PointerSource::Element{page_id:a,element_id:x,size_id:Some(s)},
+                 PointerTarget::Element{page_id:b,element_id:y,size_id:Some(t)}) if a==b&&s==t&&x!=y&&settings.close!=Some(*x)&&settings.close!=Some(*y)),
+                "Choose distinct trigger and overlay layers in the same layout.")?;
+        }
+        if self.scroll_to_section().is_some() {
+            ensure(
+                self.kind == PointerKind::Change,
+                "A scroll-to-section action must be a change pointer.",
+            )?;
+            ensure(
+                matches!(
+                    (&self.from, &self.to),
+                    (
+                        PointerSource::Element {
+                            page_id: a,
+                            element_id: x,
+                            size_id: Some(s),
+                        },
+                        PointerTarget::Element {
+                            page_id: b,
+                            element_id: y,
+                            size_id: Some(t),
+                        }
+                    ) if a == b && s == t && x != y
+                ),
+                "Choose distinct trigger and target layers in the same layout.",
+            )?;
+        }
         Ok(())
     }
 }
@@ -991,129 +1479,143 @@ pub(crate) fn reference_picture_name(picture: Uuid, name: &str) -> String {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(transparent)]
-pub struct RootElements(std::sync::Arc<Vec<Element>>);
+macro_rules! shared_vec {
+    ($name:ident, $item:ty) => {
+        #[derive(Debug, Clone, Serialize, Deserialize)]
+        #[serde(transparent)]
+        pub struct $name(std::sync::Arc<Vec<$item>>);
 
-impl RootElements {
-    pub fn new() -> Self {
-        Self::default()
-    }
+        impl $name {
+            pub fn new() -> Self {
+                Self::default()
+            }
 
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
+            pub fn is_empty(&self) -> bool {
+                self.0.is_empty()
+            }
 
-    pub fn ptr_eq(&self, other: &Self) -> bool {
-        std::sync::Arc::ptr_eq(&self.0, &other.0)
-    }
+            pub fn ptr_eq(&self, other: &Self) -> bool {
+                std::sync::Arc::ptr_eq(&self.0, &other.0)
+            }
 
-    pub fn witness(&self) -> std::sync::Weak<Vec<Element>> {
-        std::sync::Arc::downgrade(&self.0)
-    }
+            pub fn witness(&self) -> std::sync::Weak<Vec<$item>> {
+                std::sync::Arc::downgrade(&self.0)
+            }
 
-    pub fn matches_witness(&self, witness: &std::sync::Weak<Vec<Element>>) -> bool {
-        witness
-            .upgrade()
-            .is_some_and(|live| std::sync::Arc::ptr_eq(&live, &self.0))
-    }
+            pub fn matches_witness(&self, witness: &std::sync::Weak<Vec<$item>>) -> bool {
+                witness
+                    .upgrade()
+                    .is_some_and(|live| std::sync::Arc::ptr_eq(&live, &self.0))
+            }
 
-    pub fn into_vec(self) -> Vec<Element> {
-        match std::sync::Arc::try_unwrap(self.0) {
-            Ok(elements) => elements,
-            Err(shared) => (*shared).clone(),
+            pub fn into_vec(self) -> Vec<$item> {
+                match std::sync::Arc::try_unwrap(self.0) {
+                    Ok(items) => items,
+                    Err(shared) => (*shared).clone(),
+                }
+            }
         }
-    }
+
+        impl PartialEq for $name {
+            fn eq(&self, other: &Self) -> bool {
+                std::sync::Arc::ptr_eq(&self.0, &other.0) || *self.0 == *other.0
+            }
+        }
+
+        impl Default for $name {
+            fn default() -> Self {
+                Self(std::sync::Arc::new(Vec::new()))
+            }
+        }
+
+        impl std::ops::Deref for $name {
+            type Target = Vec<$item>;
+
+            fn deref(&self) -> &Self::Target {
+                &self.0
+            }
+        }
+
+        impl std::ops::DerefMut for $name {
+            fn deref_mut(&mut self) -> &mut Self::Target {
+                std::sync::Arc::make_mut(&mut self.0)
+            }
+        }
+
+        impl AsRef<[$item]> for $name {
+            fn as_ref(&self) -> &[$item] {
+                self.0.as_slice()
+            }
+        }
+
+        impl AsMut<[$item]> for $name {
+            fn as_mut(&mut self) -> &mut [$item] {
+                std::ops::DerefMut::deref_mut(self).as_mut_slice()
+            }
+        }
+
+        impl From<Vec<$item>> for $name {
+            fn from(items: Vec<$item>) -> Self {
+                Self(std::sync::Arc::new(items))
+            }
+        }
+
+        impl From<&[$item]> for $name {
+            fn from(items: &[$item]) -> Self {
+                items.to_vec().into()
+            }
+        }
+
+        impl FromIterator<$item> for $name {
+            fn from_iter<I: IntoIterator<Item = $item>>(iter: I) -> Self {
+                iter.into_iter().collect::<Vec<_>>().into()
+            }
+        }
+
+        impl IntoIterator for $name {
+            type Item = $item;
+            type IntoIter = std::vec::IntoIter<$item>;
+
+            fn into_iter(self) -> Self::IntoIter {
+                self.into_vec().into_iter()
+            }
+        }
+
+        impl<'a> IntoIterator for &'a $name {
+            type Item = &'a $item;
+            type IntoIter = std::slice::Iter<'a, $item>;
+
+            fn into_iter(self) -> Self::IntoIter {
+                self.0.iter()
+            }
+        }
+
+        impl<'a> IntoIterator for &'a mut $name {
+            type Item = &'a mut $item;
+            type IntoIter = std::slice::IterMut<'a, $item>;
+
+            fn into_iter(self) -> Self::IntoIter {
+                std::ops::DerefMut::deref_mut(self).iter_mut()
+            }
+        }
+
+        impl PartialEq<Vec<$item>> for $name {
+            fn eq(&self, other: &Vec<$item>) -> bool {
+                self.0.as_slice() == other.as_slice()
+            }
+        }
+
+        impl PartialEq<$name> for Vec<$item> {
+            fn eq(&self, other: &$name) -> bool {
+                self.as_slice() == other.0.as_slice()
+            }
+        }
+    };
 }
 
-impl Default for RootElements {
-    fn default() -> Self {
-        Self(std::sync::Arc::new(Vec::new()))
-    }
-}
-
-impl std::ops::Deref for RootElements {
-    type Target = Vec<Element>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl std::ops::DerefMut for RootElements {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        std::sync::Arc::make_mut(&mut self.0)
-    }
-}
-
-impl AsRef<[Element]> for RootElements {
-    fn as_ref(&self) -> &[Element] {
-        self.0.as_slice()
-    }
-}
-
-impl AsMut<[Element]> for RootElements {
-    fn as_mut(&mut self) -> &mut [Element] {
-        std::ops::DerefMut::deref_mut(self).as_mut_slice()
-    }
-}
-
-impl From<Vec<Element>> for RootElements {
-    fn from(elements: Vec<Element>) -> Self {
-        Self(std::sync::Arc::new(elements))
-    }
-}
-
-impl From<&[Element]> for RootElements {
-    fn from(elements: &[Element]) -> Self {
-        elements.to_vec().into()
-    }
-}
-
-impl FromIterator<Element> for RootElements {
-    fn from_iter<I: IntoIterator<Item = Element>>(iter: I) -> Self {
-        iter.into_iter().collect::<Vec<_>>().into()
-    }
-}
-
-impl IntoIterator for RootElements {
-    type Item = Element;
-    type IntoIter = std::vec::IntoIter<Element>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.into_vec().into_iter()
-    }
-}
-
-impl<'a> IntoIterator for &'a RootElements {
-    type Item = &'a Element;
-    type IntoIter = std::slice::Iter<'a, Element>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.0.iter()
-    }
-}
-
-impl<'a> IntoIterator for &'a mut RootElements {
-    type Item = &'a mut Element;
-    type IntoIter = std::slice::IterMut<'a, Element>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        std::ops::DerefMut::deref_mut(self).iter_mut()
-    }
-}
-
-impl PartialEq<Vec<Element>> for RootElements {
-    fn eq(&self, other: &Vec<Element>) -> bool {
-        self.0.as_slice() == other.as_slice()
-    }
-}
-
-impl PartialEq<RootElements> for Vec<Element> {
-    fn eq(&self, other: &RootElements) -> bool {
-        self.as_slice() == other.0.as_slice()
-    }
-}
+shared_vec!(RootElements, Element);
+shared_vec!(SharedSizes, PageSize);
+shared_vec!(SharedPages, Page);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -1124,7 +1626,7 @@ pub struct Page {
     pub included: bool,
     #[serde(default)]
     pub output: OutputType,
-    pub sizes: Vec<PageSize>,
+    pub sizes: SharedSizes,
     pub background: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub appearance: Option<Appearance>,
@@ -1168,7 +1670,8 @@ impl Page {
     fn has_layer(&self, size: Option<Uuid>, id: Uuid) -> bool {
         self.sizes.iter().any(|item| {
             size.is_none_or(|size| size == item.id)
-                && crate::elements::find_element(&item.elements, id).is_some()
+                && (crate::elements::find_element(&item.elements(), id).is_some()
+                    || Project::document_layout_has_layer(item, id))
         })
     }
 
@@ -1255,21 +1758,322 @@ pub struct TextStyle {
     pub letter_spacing: f64,
     pub italic: bool,
 }
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum SlideTransitionKind {
+    #[default]
+    Fade,
+    PushHorizontal,
+    PushVertical,
+}
+
+impl SlideTransitionKind {
+    pub const OPTIONS: &[(&str, &str)] = &[
+        ("fade", "Fade"),
+        ("pushHorizontal", "Push horizontal"),
+        ("pushVertical", "Push vertical"),
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Fade => "fade",
+            Self::PushHorizontal => "pushHorizontal",
+            Self::PushVertical => "pushVertical",
+        }
+    }
+
+    pub fn from_str_name(value: &str) -> Option<Self> {
+        match value.trim() {
+            "fade" => Some(Self::Fade),
+            "pushHorizontal" | "push-horizontal" => Some(Self::PushHorizontal),
+            "pushVertical" | "push-vertical" => Some(Self::PushVertical),
+            _ => None,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Fade => "Fade",
+            Self::PushHorizontal => "Push horizontal",
+            Self::PushVertical => "Push vertical",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SlideTransition {
+    pub kind: SlideTransitionKind,
+    pub duration: f64,
+}
+
+impl SlideTransition {
+    pub const MIN_DURATION: f64 = 0.1;
+    pub const MAX_DURATION: f64 = 3.0;
+    pub const DEFAULT_DURATION: f64 = 0.35;
+
+    pub fn new(kind: SlideTransitionKind, duration: f64) -> Self {
+        Self {
+            kind,
+            duration: (duration * 1000.0).round() / 1000.0,
+        }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        ensure(
+            self.duration.is_finite()
+                && (Self::MIN_DURATION..=Self::MAX_DURATION).contains(&self.duration),
+            "Slide transition duration must be between 0.1s and 3.0s.",
+        )
+    }
+}
+
+impl Default for SlideTransition {
+    fn default() -> Self {
+        Self {
+            kind: SlideTransitionKind::Fade,
+            duration: Self::DEFAULT_DURATION,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SlideDeckSettings {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub show_slide_numbers: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub master_page_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub presenter_notes: std::collections::BTreeMap<Uuid, String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub transitions: std::collections::BTreeMap<Uuid, SlideTransition>,
+}
+impl SlideDeckSettings {
+    pub fn is_empty(&self) -> bool {
+        !self.show_slide_numbers
+            && self.master_page_id.is_none()
+            && self.presenter_notes.values().all(|note| note.trim().is_empty())
+            && self.transitions.is_empty()
+    }
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TokenEntry {
+    pub id: Uuid,
+    pub name: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DesignTokens {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spacing: Vec<TokenEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub radii: Vec<TokenEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shadows: Vec<TokenEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dark_colours: Vec<ColourStyle>,
+}
+
+impl DesignTokens {
+    pub fn is_empty(&self) -> bool {
+        self.spacing.is_empty()
+            && self.radii.is_empty()
+            && self.shadows.is_empty()
+            && self.dark_colours.is_empty()
+    }
+
+    pub(crate) fn validate(&self) -> Result<()> {
+        let total = self.spacing.len()
+            + self.radii.len()
+            + self.shadows.len()
+            + self.dark_colours.len();
+        ensure_lazy(total <= crate::limits::MAX_PROJECT_STYLES, || {
+            format!(
+                "A project supports at most {} design tokens.",
+                crate::limits::MAX_PROJECT_STYLES
+            )
+        })?;
+        let mut ids = BTreeSet::new();
+        for entry in self
+            .spacing
+            .iter()
+            .chain(self.radii.iter())
+            .chain(self.shadows.iter())
+        {
+            ensure(
+                !entry.id.is_nil() && ids.insert(entry.id),
+                "Design token identifiers must be nonempty and unique.",
+            )?;
+            validate_text(&entry.name, "Token name", crate::limits::MAX_NAME_CHARS, true)?;
+            validate_text(&entry.value, "Token value", 256, true)?;
+            ensure(
+                !entry.value.contains([';', '{', '}']),
+                "Token value cannot contain CSS delimiters.",
+            )?;
+        }
+        let mut dark_ids = BTreeSet::new();
+        for colour in &self.dark_colours {
+            ensure(
+                !colour.id.is_nil() && dark_ids.insert(colour.id),
+                "Dark colour token identifiers must be nonempty and unique.",
+            )?;
+            validate_text(
+                &colour.name,
+                "Dark colour name",
+                crate::limits::MAX_NAME_CHARS,
+                true,
+            )?;
+            crate::elements::validate_colour(&colour.value, "Dark colour")?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SiteSeo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub favicon: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lang: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_head: Option<String>,
+}
+
+impl SiteSeo {
+    pub fn is_empty(&self) -> bool {
+        self.favicon.as_deref().is_none_or(|v| v.trim().is_empty())
+            && self.lang.as_deref().is_none_or(|v| v.trim().is_empty())
+            && self
+                .custom_head
+                .as_deref()
+                .is_none_or(|v| v.trim().is_empty())
+    }
+
+    pub(crate) fn validate(&self) -> Result<()> {
+        if let Some(favicon) = &self.favicon {
+            validate_text(favicon, "Favicon", crate::limits::MAX_HTTP_URL_BYTES, false)?;
+        }
+        if let Some(lang) = &self.lang {
+            validate_text(lang, "HTML language", 32, false)?;
+        }
+        if let Some(head) = &self.custom_head {
+            validate_text(head, "Custom head", MAX_PROMPT_CHARS, false)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PageSeo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub og_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub og_description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub og_image: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_head: Option<String>,
+}
+
+impl PageSeo {
+    pub fn is_empty(&self) -> bool {
+        self.title.as_deref().is_none_or(|v| v.trim().is_empty())
+            && self
+                .description
+                .as_deref()
+                .is_none_or(|v| v.trim().is_empty())
+            && self.og_title.as_deref().is_none_or(|v| v.trim().is_empty())
+            && self
+                .og_description
+                .as_deref()
+                .is_none_or(|v| v.trim().is_empty())
+            && self.og_image.as_deref().is_none_or(|v| v.trim().is_empty())
+            && self
+                .custom_head
+                .as_deref()
+                .is_none_or(|v| v.trim().is_empty())
+    }
+
+    pub(crate) fn validate(&self) -> Result<()> {
+        if let Some(v) = &self.title {
+            validate_text(v, "SEO title", 300, false)?;
+        }
+        if let Some(v) = &self.description {
+            validate_text(v, "SEO description", 1000, false)?;
+        }
+        if let Some(v) = &self.og_title {
+            validate_text(v, "OpenGraph title", 300, false)?;
+        }
+        if let Some(v) = &self.og_description {
+            validate_text(v, "OpenGraph description", 1000, false)?;
+        }
+        if let Some(v) = &self.og_image {
+            validate_text(
+                v,
+                "OpenGraph image",
+                crate::limits::MAX_HTTP_URL_BYTES,
+                false,
+            )?;
+        }
+        if let Some(v) = &self.custom_head {
+            validate_text(v, "Page custom head", MAX_PROMPT_CHARS, false)?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ProjectStyles {
     pub colours: Vec<ColourStyle>,
     pub text: Vec<TextStyle>,
+    #[serde(default, skip_serializing_if = "SlideDeckSettings::is_empty")]
+    pub slide_deck: SlideDeckSettings,
+    #[serde(default, skip_serializing_if = "DesignTokens::is_empty")]
+    pub tokens: DesignTokens,
+    #[serde(default, skip_serializing_if = "SiteSeo::is_empty")]
+    pub site_seo: SiteSeo,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub page_seo: BTreeMap<Uuid, PageSeo>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub page_backgrounds: BTreeMap<Uuid, Uuid>,
 }
 impl ProjectStyles {
-    pub fn resolve(&self, style: &mut crate::elements::ElementStyle) {
-        let colour = |id: Option<Uuid>| {
-            let id = id?;
-            self.colours
-                .iter()
-                .find(|c| c.id == id)
-                .map(|c| c.value.clone())
-        };
+    /// Older files stored Dark entries separately, sometimes by name only.
+    /// Prefer exact token identity; accept a unique legacy name match until
+    /// the token is edited, when the command canonicalizes the pair.
+    pub fn dark_colour_style(&self, id: Uuid) -> Option<&ColourStyle> {
+        let light=self.colours.iter().find(|c|c.id==id)?;
+        self.tokens.dark_colours.iter().find(|c|c.id==id).or_else(||{
+            if self.colours.iter().filter(|c|c.name.eq_ignore_ascii_case(&light.name)).count()!=1{return None}
+            let mut matches=self.tokens.dark_colours.iter().filter(|c|
+                c.name.eq_ignore_ascii_case(&light.name)&&!self.colours.iter().any(|owner|owner.id==c.id));
+            let first=matches.next()?;
+            matches.next().is_none().then_some(first)
+        })
+    }
+
+    pub fn effective_css_colour(value:&str)->Option<String>{
+        crate::authored_geometry::parse_css_color(value).map(|v|v.unwrap_or_else(||"#00000000".into()))
+    }
+
+    pub fn colour_value(&self,id:Uuid,dark:bool)->Option<&str>{
+        let light=self.colours.iter().find(|c|c.id==id)?;
+        Some(if dark{self.dark_colour_style(id).map_or(light.value.as_str(),|c|c.value.as_str())}else{&light.value})
+    }
+
+    pub fn resolve_colours(&self,style:&mut crate::elements::ElementStyle,dark:bool){
+        let colour=|id:Option<Uuid>|self.colour_value(id?,dark).map(str::to_owned);
         if let Some(value) = colour(style.references.fill) {
             style.fill = Some(value);
         }
@@ -1279,6 +2083,25 @@ impl ProjectStyles {
         if let Some(value) = colour(style.references.text_colour) {
             style.text_style.color = value;
         }
+        if let Some(value) = colour(style.references.tint)
+            && let Some(filter) = style.color_filter.as_mut()
+            && matches!(filter.kind, crate::elements::ColorFilterKind::Tint(_))
+            && let Some(kind) = crate::elements::ColorFilterKind::tint_from_hex(&value)
+        {
+            filter.kind = kind;
+        }
+        if let Some(value) = colour(style.shadow.color_style) {
+            style.shadow.color = Some(value);
+        }
+        for shadow in &mut style.shadows {
+            if let Some(value) = colour(shadow.color_style) {
+                shadow.color = Some(value);
+            }
+        }
+    }
+
+    pub fn resolve(&self, style: &mut crate::elements::ElementStyle) {
+        self.resolve_colours(style,false);
         if let Some(id) = style.references.text
             && let Some(text) = self.text.iter().find(|t| t.id == id)
         {
@@ -1291,7 +2114,7 @@ impl ProjectStyles {
         }
     }
     pub fn validate_references(&self, refs: &crate::elements::StyleReferences) -> Result<()> {
-        for id in [refs.fill, refs.stroke, refs.text_colour]
+        for id in [refs.fill, refs.stroke, refs.text_colour, refs.tint]
             .into_iter()
             .flatten()
         {
@@ -1305,6 +2128,19 @@ impl ProjectStyles {
                 .is_none_or(|id| self.text.iter().any(|t| t.id == id)),
             "A text style no longer exists.",
         )
+    }
+    pub fn validate_style_references(&self, style: &crate::elements::ElementStyle) -> Result<()> {
+        self.validate_references(&style.references)?;
+        for id in std::iter::once(style.shadow.color_style)
+            .chain(style.shadows.iter().map(|s| s.color_style))
+            .flatten()
+        {
+            ensure(
+                self.colours.iter().any(|c| c.id == id),
+                "A colour style no longer exists.",
+            )?;
+        }
+        Ok(())
     }
     fn validate(&self) -> Result<()> {
         ensure_lazy(
@@ -1345,7 +2181,64 @@ impl ProjectStyles {
             self.resolve(&mut style);
             style.validate()?;
         }
+        self.tokens.validate()?;
+        self.site_seo.validate()?;
+        for seo in self.page_seo.values() {
+            seo.validate()?;
+        }
+        for id in self.page_backgrounds.values() {
+            ensure(
+                self.colours.iter().any(|c| c.id == *id),
+                "A colour style no longer exists.",
+            )?;
+        }
+        for transition in self.slide_deck.transitions.values() {
+            transition.validate()?;
+        }
         Ok(())
+    }
+}
+
+/// An editor-only guide in project canvas coordinates.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RulerGuide {
+    pub id: Uuid,
+    pub horizontal: bool,
+    pub position: f64,
+}
+
+/// Private editor notes, kept out of the authored/exported document.
+/// There is no layout, styling, or geometry here.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DocumentLayerNotes {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requests: Vec<crate::elements::RequestRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub context: Vec<crate::attachments::RequestAttachment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_source: Option<String>,
+}
+
+impl DocumentLayerNotes {
+    pub(crate) fn collect(
+        elements: &[crate::Element],
+        notes: &mut BTreeMap<Uuid, Self>,
+    ) {
+        for element in elements {
+            let note = Self {
+                requests: element.meta.requests.clone(),
+                context: element.meta.context.clone(),
+                image_source: element.meta.image_source.clone(),
+            };
+            if !note.is_empty() { notes.insert(element.id, note); }
+            Self::collect(&element.children, notes);
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.requests.is_empty() && self.context.is_empty() && self.image_source.is_none()
     }
 }
 
@@ -1363,14 +2256,16 @@ pub struct Project {
     pub appearance: Appearance,
     pub show_grid: bool,
     pub grid_settings: GridSettings,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ruler_guides: Vec<RulerGuide>,
     pub generation_mode: GenerationMode,
     pub home_page_id: Uuid,
-    pub pages: Vec<Page>,
+    pub pages: SharedPages,
     pub brief: Brief,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub imported_identity: Option<crate::identity::ImportedIdentity>,
     #[serde(default)]
-    pub pictures: BTreeMap<Uuid, std::sync::Arc<str>>,
+    pub pictures: BTreeMap<Uuid, crate::project_assets::PictureData>,
     #[serde(default)]
     pub reference: Vec<ReferenceItem>,
     #[serde(default)]
@@ -1379,6 +2274,8 @@ pub struct Project {
     pub linked: BTreeMap<Uuid, LinkedDefinition>,
     #[serde(default)]
     pub requests: Vec<PendingRequest>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub document_layer_notes: BTreeMap<Uuid, BTreeMap<Uuid, DocumentLayerNotes>>,
     #[serde(default)]
     pub views: Vec<NamedView>,
     pub decisions: Vec<Decision>,
@@ -1417,6 +2314,45 @@ impl Project {
         }
     }
 
+    pub(crate) fn normalize_document_layout_storage(&mut self) -> Result<()> {
+        // Do not clone untouched page/layout vectors. Only a legacy command
+        // removing the last stored root can leave a now-standalone record.
+        let ready: Vec<_> = self.pages.iter().flat_map(|page| page.sizes.iter()
+            .filter(|layout| layout.needs_document_normalization())
+            .map(|layout| (page.id,layout.id))).collect();
+        for (page,size) in ready {
+            let layout=self.page_mut(page)?.size_mut(size).expect("normalization scope");
+            let code=layout.code().expect("checked standalone code").clone();
+            layout.install_document_source(code)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn prune_document_layer_notes(&mut self) {
+        let pages = &self.pages;
+        self.document_layer_notes.retain(|size, notes| {
+            let Some(code) = pages.iter().find_map(|page| page.size(*size))
+                .and_then(|layout| layout.code()) else { return false };
+            let Ok(index) = code.layer_index() else { return false };
+            notes.retain(|id, note| !note.is_empty()
+                && (index.get(*id).is_some() || code.has_dormant_hook(*id)));
+            !notes.is_empty()
+        });
+    }
+
+    pub(crate) fn prune_slide_deck(&mut self) {
+        let slide_ids: BTreeSet<Uuid> = self
+            .pages
+            .iter()
+            .filter(|page| page.output == OutputType::Slide)
+            .map(|page| page.id)
+            .collect();
+        self.styles
+            .slide_deck
+            .transitions
+            .retain(|page_id, _| slide_ids.contains(page_id));
+    }
+
     pub(crate) fn prune_requests(&mut self) {
         let pages: BTreeMap<Uuid, &Page> = self.pages.iter().map(|page| (page.id, page)).collect();
         let references: BTreeSet<Uuid> = self.reference.iter().map(|item| item.id).collect();
@@ -1440,6 +2376,74 @@ impl Project {
         validate_text(name, "Project name", crate::limits::MAX_NAME_CHARS, true)
     }
 
+    /// Incremental validation for compact root-rectangle edits on one already-validated layout.
+    /// Avoids re-validating every page, layout, request, pointer, and picture across the project.
+    pub fn validate_layout_rects(
+        &self,
+        page_id: Uuid,
+        size_id: Uuid,
+        edited_indices: &[usize],
+    ) -> Result<()> {
+        ensure(
+            self.schema_version == SCHEMA_VERSION,
+            "This project uses an unsupported schema version. The original has not been changed.",
+        )?;
+        let page = self.page(page_id)?;
+        let size = page
+            .size(size_id)
+            .ok_or_else(|| Error("This layout no longer exists.".into()))?;
+        size.validate()?;
+        for &index in edited_indices {
+            let element = size
+                .elements()
+                .get(index)
+                .ok_or_else(|| Error("This layer no longer exists.".into()))?;
+            crate::elements::validate_element_rect(&element.rect)?;
+            ensure(
+                element
+                    .style
+                    .artwork_transform
+                    .is_none_or(|matrix| matrix.fits(element.rect.width, element.rect.height)),
+                "A layer perspective must keep every corner in front of the camera.",
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Incremental validation for a single layout on an already-validated project.
+    pub fn validate_layout(&self, page_id: Uuid, size_id: Uuid) -> Result<()> {
+        ensure(
+            self.schema_version == SCHEMA_VERSION,
+            "This project uses an unsupported schema version. The original has not been changed.",
+        )?;
+        let page = self.page(page_id)?;
+        let size = page
+            .size(size_id)
+            .ok_or_else(|| Error("This layout no longer exists.".into()))?;
+        size.validate()?;
+        let mut ids = BTreeSet::new();
+        let mut element_count = 0_usize;
+        let element_limit = crate::limits::MAX_ELEMENTS * MAX_PAGE_SIZES;
+        crate::elements::validate_elements_with_limit(
+            &size.elements(),
+            self,
+            &mut ids,
+            &mut element_count,
+            element_limit,
+        )?;
+        if !self.linked.is_empty() {
+            let mut layout_links = BTreeMap::new();
+            crate::elements::validate_layout_links(
+                self,
+                size.id,
+                &size.elements(),
+                &mut layout_links,
+                &mut ids,
+            )?;
+        }
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<()> {
         ensure(
             self.schema_version == SCHEMA_VERSION,
@@ -1447,7 +2451,33 @@ impl Project {
         )?;
         Self::validate_name(&self.name)?;
         self.grid_settings.validate()?;
+        ensure(
+            self.ruler_guides.len() <= crate::limits::MAX_RULER_GUIDES,
+            "The project has too many ruler guides.",
+        )?;
+        let mut guide_ids = BTreeSet::new();
+        for guide in &self.ruler_guides {
+            ensure(
+                !guide.id.is_nil() && guide_ids.insert(guide.id) && guide.position.is_finite(),
+                "Ruler guides need unique identifiers and finite positions.",
+            )?;
+        }
         self.styles.validate()?;
+        for (size, layer_notes) in &self.document_layer_notes {
+            let index = self.pages.iter().find_map(|page| page.size(*size))
+                .and_then(|layout| layout.code()).and_then(|code| code.layer_index().ok())
+                .ok_or_else(|| Error("Document layer notes require a valid layout.".into()))?;
+            for (layer, note) in layer_notes {
+                ensure(index.get(*layer).is_some(), "Document layer notes require an existing layer.")?;
+                crate::ElementMeta {
+                    requests: note.requests.clone(),
+                    context: note.context.clone(),
+                    image_source: note.image_source.clone(),
+                    ..Default::default()
+                }.validate()?;
+            }
+        }
+
         ensure_lazy(
             self.requests.len() <= MAX_REQUESTS,
             || format!(
@@ -1603,8 +2633,8 @@ impl Project {
             ensure(ids.insert(page.id), "Project identifiers must be unique.")?;
             validate_text(&page.name, "Page name", crate::limits::MAX_NAME_CHARS, true)?;
             ensure(
-                is_hex_colour(&page.background),
-                "Boundary background must be a hex colour.",
+                crate::limits::is_page_background(&page.background),
+                "Boundary background must be a hex colour or transparent.",
             )?;
             validate_path(&page.path)?;
             ensure(
@@ -1628,11 +2658,11 @@ impl Project {
             }
             for size in &page.sizes {
                 crate::elements::validate_elements_with_limit(
-                    &size.elements, self, &mut ids, &mut element_count, element_limit,
+                    &size.elements(), self, &mut ids, &mut element_count, element_limit,
                 )?;
                 if !self.linked.is_empty() {
                     crate::elements::validate_layout_links(
-                        self, size.id, &size.elements, &mut layout_links, &mut ids,
+                        self, size.id, &size.elements(), &mut layout_links, &mut ids,
                     )?;
                 }
             }
@@ -1774,4 +2804,101 @@ pub(crate) fn validate_path(path: &str) -> Result<()> {
         )?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod shared_code_tests {
+    use super::{BoundaryKind, PageSize, RootElements, SharedSizes};
+    use crate::PageCode;
+    use uuid::Uuid;
+
+    #[test]
+    fn shared_sizes_cow_keeps_untouched_sibling_code_shared() {
+        let html = "a".repeat(1024 * 1024);
+        let css = "b".repeat(1024 * 1024);
+        let js = "c".repeat(1024 * 1024);
+        let mut sizes = SharedSizes::from(vec![
+            crate::StoredPageSize {
+                id: Uuid::new_v4(),
+                label: "Desktop".into(),
+                width: 1440,
+                height: 900,
+                kind: BoundaryKind::Page,
+                x: 0.0,
+                y: 0.0,
+                elements: RootElements::default(),
+                code: None,
+            }.into(),
+            crate::StoredPageSize {
+                id: Uuid::new_v4(),
+                label: "Phone".into(),
+                width: 390,
+                height: 844,
+                kind: BoundaryKind::Page,
+                x: 1500.0,
+                y: 0.0,
+                elements: RootElements::default(),
+                code: Some(PageCode { html, css, js }.into()),
+            }.into(),
+        ]);
+        let snapshot = sizes.clone();
+        let before = snapshot[1].code().unwrap();
+        let (h_ptr, c_ptr, j_ptr) = (
+            before.html.as_ptr(),
+            before.css.as_ptr(),
+            before.js.as_ptr(),
+        );
+        sizes[0].width = 1280;
+        let after = sizes[1].code().unwrap();
+        assert_eq!(after.html.as_ptr(), h_ptr);
+        assert_eq!(after.css.as_ptr(), c_ptr);
+        assert_eq!(after.js.as_ptr(), j_ptr);
+        assert_eq!(
+            serde_json::to_value(after).unwrap(),
+            serde_json::to_value(after.as_ref()).unwrap(),
+        );
+    }
+}
+
+#[cfg(test)]
+mod physical_layout_artwork_tests {
+    use super::*;
+
+    #[test]
+    fn standalone_layouts_never_store_a_parallel_legacy_tree() {
+        let source = crate::SharedPageCode::new(crate::PageCode {
+            html: "<main>Canonical artwork</main>".into(),
+            ..Default::default()
+        });
+        let mut size: PageSize = StoredPageSize {
+            id: Uuid::new_v4(), label: "Desktop".into(), width: 900, height: 650,
+            kind: BoundaryKind::Page, x: 0., y: 0., elements: RootElements::default(),
+            code: Some(source.clone()),
+        }.into();
+        assert!(matches!(&size.artwork, FixtureLayoutArtwork::Document(current) if current.same_snapshot(&source)));
+
+        let mut incoming = serde_json::to_value(&size).unwrap();
+        let native = crate::empty_element(crate::ElementKind::Box, Rect {
+            x: 0., y: 0., width: 20., height: 20.,
+        });
+        incoming["elements"] = serde_json::to_value(vec![native]).unwrap();
+        let historical: PageSize = serde_json::from_value(incoming).unwrap();
+        assert!(matches!(&historical.artwork, FixtureLayoutArtwork::Legacy { elements, code: Some(_) } if elements.len() == 1));
+
+        let mut preview = source.clone();
+        preview.css = "main { opacity: 0.4; }".into();
+        let rendered = size.with_preview_code(preview.clone()).unwrap();
+        assert!(rendered.document_source().unwrap().same_snapshot(&preview));
+        assert!(size.document_source().unwrap().same_snapshot(&source));
+        // Preview drafts cannot reintroduce historical slots despite being
+        // temporary. Fixture-only mutation still exercises validation itself.
+        preview.html = format!(
+            r#"<main><template data-d="{}" data-desegnos-model></template></main>"#,
+            Uuid::new_v4(),
+        );
+        assert!(size.with_preview_code(preview.clone()).is_err());
+        assert!(size.document_source().unwrap().same_snapshot(&source));
+        size.code_mut().unwrap().html = preview.html.clone();
+        assert!(size.validate().unwrap_err().0.contains("cannot use a legacy model placeholder"));
+    }
 }

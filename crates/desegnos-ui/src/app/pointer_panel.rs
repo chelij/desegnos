@@ -38,6 +38,9 @@ impl AppView {
             );
         }
         body = body.child(endpoints);
+        if pointer.has_builtin_web_action() {
+            return body;
+        }
         body = body
             .child(self.fields.surface_input(
                 &format!("pointer-url-{id}"),

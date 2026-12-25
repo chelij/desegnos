@@ -11,6 +11,7 @@
 #include "include/cef_v8.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <condition_variable>
 #include <csignal>
@@ -37,6 +38,7 @@
 #include "include/cef_sandbox_win.h"
 #else
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <unistd.h>
 #endif
 
@@ -76,7 +78,10 @@ constexpr char kEditorUrl[] = "desegnos-canvas://editor/__editor_canvas__";
 constexpr char kBridge[] = "desegnosCanvasIpc";
 constexpr size_t kMaxCommand = 64U * 1024 * 1024;
 constexpr size_t kMaxPaintBytes = 128U * 1024 * 1024;
+constexpr size_t kMaxIpcBytes = 1024U * 1024U;
 constexpr int kMaxView = 16384;
+constexpr size_t kShmSlots = 2;
+constexpr size_t kShmGranularity = 1024U * 1024U;
 
 Dict Parse(const std::string& text) {
   auto value = CefParseJSON(text, JSON_PARSER_RFC);
@@ -131,6 +136,40 @@ class Wire {
     }
     writer_.join();
     fclose(output_);
+    CloseShm();
+  }
+
+  void EnableShm(const fs::path& root) {
+#ifndef _WIN32
+    std::lock_guard lock(mutex_);
+    if (shm_enabled_)
+      return;
+    for (size_t i = 0; i < kShmSlots; ++i) {
+      auto path = root / (".frame-" + std::to_string(i));
+      const int fd =
+          open(path.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+      if (fd < 0) {
+        CloseShmLocked();
+        return;
+      }
+      shm_slots_[i].fd = fd;
+      shm_slots_[i].path = std::move(path);
+    }
+    shm_enabled_ = true;
+#else
+    (void)root;
+#endif
+  }
+
+  void ReleaseSlot(int slot) {
+#ifndef _WIN32
+    if (slot < 0 || static_cast<size_t>(slot) >= kShmSlots)
+      return;
+    std::lock_guard lock(mutex_);
+    shm_slots_[slot].in_use = false;
+#else
+    (void)slot;
+#endif
   }
 
   void Send(const char* event, const std::string& message = {}) {
@@ -141,7 +180,32 @@ class Wire {
     std::lock_guard lock(mutex_);
     if (failed_ || queue_.size() >= 1024)
       return;
-    queue_.push_back({Json(object), {}});
+    queue_.push_back({Json(object), {}, -1, false});
+    available_.notify_one();
+  }
+
+  void SendIpc(const std::string& message) {
+    if (message.size() > kMaxIpcBytes) {
+      Send("error", "CEF IPC payload exceeds 1 MiB limit");
+      return;
+    }
+    SendPayload("ipc", message);
+  }
+
+  void SendPayload(const char* event, const std::string& message) {
+    constexpr size_t kMaxPayloadBytes = 16U * 1024U * 1024U;
+    if (message.size() > kMaxPayloadBytes) {
+      Send("error", "CEF worker payload exceeds limit");
+      return;
+    }
+    auto object = CefDictionaryValue::Create();
+    object->SetString("event", event);
+    object->SetInt("bytes", static_cast<int>(message.size()));
+    std::vector<unsigned char> payload(message.begin(), message.end());
+    std::lock_guard lock(mutex_);
+    if (failed_ || queue_.size() >= 1024)
+      return;
+    queue_.push_back({Json(object), std::move(payload), -1, false});
     available_.notify_one();
   }
 
@@ -155,83 +219,144 @@ class Wire {
     const size_t total = static_cast<size_t>(width) * height * 4;
     if (total > kMaxPaintBytes)
       return;
-    std::lock_guard lock(mutex_);
-    if (failed_)
-      return;
-    bool full = width != previous_width_ || height != previous_height_ ||
-                generation != previous_generation_ || dirty.size() > 256;
-    const auto pending =
-        std::find_if(queue_.begin(), queue_.end(),
-                     [](const auto& packet) { return !packet.bytes.empty(); });
-    if (pending != queue_.end()) {
-      queue_.erase(pending);
-      full = true;
-    }
-    bool added = false;
-    auto rects = CefListValue::Create();
+
+    std::vector<CefRect> selected;
+    selected.reserve(dirty.size() + 1);
+    size_t total_bytes = 0;
+    int serial = 0;
+    int chosen_slot = -1;
+    unsigned char* slot_ptr = nullptr;
     std::vector<unsigned char> bytes;
-    auto append = [&](const CefRect& rect) {
-      if (rect.width <= 0 || rect.height <= 0 || rect.x < 0 || rect.y < 0 ||
-          rect.x >= width || rect.y >= height || rect.width > width - rect.x ||
-          rect.height > height - rect.y)
+
+    {
+      std::lock_guard lock(mutex_);
+      if (failed_ || stopping_)
         return;
-      const size_t row_bytes = static_cast<size_t>(rect.width) * 4;
-      const size_t rect_bytes = row_bytes * rect.height;
-      if (rect_bytes > total - bytes.size())
+      bool full = width != previous_width_ || height != previous_height_ ||
+                  generation != previous_generation_ || dirty.size() > 256;
+      const auto pending =
+          std::find_if(queue_.begin(), queue_.end(),
+                       [](const auto& packet) { return packet.is_paint; });
+      if (pending != queue_.end()) {
+#ifndef _WIN32
+        if (pending->shm_slot >= 0 &&
+            static_cast<size_t>(pending->shm_slot) < kShmSlots) {
+          shm_slots_[pending->shm_slot].in_use = false;
+        }
+#endif
+        if (pending->bytes.capacity() > reusable_bytes_.capacity())
+          reusable_bytes_ = std::move(pending->bytes);
+        queue_.erase(pending);
+        full = true;
+      }
+
+      if (!full) {
+        for (const auto& rect : dirty) {
+          if (rect.width <= 0 || rect.height <= 0 || rect.x < 0 || rect.y < 0 ||
+              rect.x >= width || rect.y >= height ||
+              rect.width > width - rect.x || rect.height > height - rect.y) {
+            full = true;
+            break;
+          }
+          const size_t rect_bytes =
+              static_cast<size_t>(rect.width) * rect.height * 4;
+          if (rect_bytes > total - total_bytes) {
+            full = true;
+            break;
+          }
+          selected.push_back(rect);
+          total_bytes += rect_bytes;
+        }
+      }
+      if (full) {
+        selected.clear();
+        selected.push_back(CefRect(0, 0, width, height));
+        total_bytes = total;
+      }
+      if (selected.empty() || total_bytes == 0)
         return;
+
+#ifndef _WIN32
+      if (shm_enabled_) {
+        for (size_t offset = 0; offset < kShmSlots; ++offset) {
+          const size_t idx = (next_slot_ + offset) % kShmSlots;
+          if (!shm_slots_[idx].in_use &&
+              EnsureSlotCapacityLocked(shm_slots_[idx], total_bytes)) {
+            shm_slots_[idx].in_use = true;
+            chosen_slot = static_cast<int>(idx);
+            slot_ptr = static_cast<unsigned char*>(shm_slots_[idx].map);
+            next_slot_ = (idx + 1) % kShmSlots;
+            break;
+          }
+        }
+      }
+#endif
+      if (chosen_slot < 0)
+        bytes = std::move(reusable_bytes_);
+
+      previous_width_ = width;
+      previous_height_ = height;
+      previous_generation_ = generation;
+      if (paint_serial_ == std::numeric_limits<int>::max())
+        paint_serial_ = 0;
+      serial = ++paint_serial_;
+    }
+
+    unsigned char* destination = slot_ptr;
+    if (chosen_slot < 0) {
+      bytes.resize(total_bytes);
+      destination = bytes.data();
+    }
+
+    auto rects = CefListValue::Create();
+    const auto* source = static_cast<const unsigned char*>(buffer);
+    size_t written = 0;
+    for (const auto& rect : selected) {
       auto coordinates = CefListValue::Create();
       coordinates->SetInt(0, rect.x);
       coordinates->SetInt(1, rect.y);
       coordinates->SetInt(2, rect.width);
       coordinates->SetInt(3, rect.height);
       rects->SetList(rects->GetSize(), coordinates);
-      const size_t start = bytes.size();
-      bytes.resize(start + rect_bytes);
-      const auto* source = static_cast<const unsigned char*>(buffer);
+
+      const size_t row_bytes = static_cast<size_t>(rect.width) * 4;
+      const size_t rect_bytes = row_bytes * rect.height;
       if (rect.x == 0 && rect.width == width) {
-        memcpy(bytes.data() + start,
+        memcpy(destination + written,
                source + static_cast<size_t>(rect.y) * row_bytes, rect_bytes);
       } else {
         for (int row = 0; row < rect.height; ++row) {
           const size_t offset =
               (static_cast<size_t>(rect.y + row) * width + rect.x) * 4;
-          memcpy(bytes.data() + start + row * row_bytes, source + offset,
+          memcpy(destination + written + row * row_bytes, source + offset,
                  row_bytes);
         }
       }
-      added = true;
-    };
-    if (!full) {
-      for (const auto& rect : dirty) {
-        const size_t before = bytes.size();
-        append(rect);
-        if (before == bytes.size()) {
-          full = true;
-          break;
-        }
-      }
+      written += rect_bytes;
     }
-    if (full) {
-      rects->Clear();
-      bytes.clear();
-      append(CefRect(0, 0, width, height));
-    }
-    if (!added || bytes.empty())
-      return;
-    previous_width_ = width;
-    previous_height_ = height;
-    previous_generation_ = generation;
+
     auto event = CefDictionaryValue::Create();
     event->SetString("event", "paint");
-    if (paint_serial_ == std::numeric_limits<int>::max())
-      paint_serial_ = 0;
-    event->SetInt("serial", ++paint_serial_);
+    event->SetInt("serial", serial);
     event->SetInt("generation", generation);
     event->SetInt("width", width);
     event->SetInt("height", height);
-    event->SetInt("bytes", static_cast<int>(bytes.size()));
+    event->SetInt("bytes", static_cast<int>(total_bytes));
     event->SetList("rects", rects);
-    queue_.push_back({Json(event), std::move(bytes)});
+    if (chosen_slot >= 0)
+      event->SetInt("slot", chosen_slot);
+    std::string header = Json(event);
+
+    std::lock_guard lock(mutex_);
+    if (failed_ || stopping_) {
+#ifndef _WIN32
+      if (chosen_slot >= 0)
+        shm_slots_[chosen_slot].in_use = false;
+#endif
+      return;
+    }
+    queue_.push_back(
+        {std::move(header), std::move(bytes), chosen_slot, true});
     available_.notify_one();
   }
 
@@ -239,7 +364,110 @@ class Wire {
   struct Packet {
     std::string header;
     std::vector<unsigned char> bytes;
+    int shm_slot = -1;
+    bool is_paint = false;
   };
+
+#ifndef _WIN32
+  struct ShmSlot {
+    int fd = -1;
+    void* map = nullptr;
+    size_t capacity = 0;
+    bool in_use = false;
+    fs::path path;
+  };
+
+  static bool ReserveSlotBacking(int fd, size_t target) {
+    if (target == 0)
+      return true;
+    const off_t length = static_cast<off_t>(target);
+#ifdef __linux__
+    int err = 0;
+    do {
+      err = posix_fallocate(fd, 0, length);
+    } while (err == EINTR);
+    if (err == 0)
+      return true;
+    if (err != EOPNOTSUPP && err != EINVAL)
+      return false;
+#endif
+    static const unsigned char zeros[65536] = {};
+    size_t offset = 0;
+    while (offset < target) {
+      const size_t chunk = std::min(sizeof(zeros), target - offset);
+      const ssize_t written =
+          pwrite(fd, zeros, chunk, static_cast<off_t>(offset));
+      if (written < 0) {
+        if (errno == EINTR)
+          continue;
+        return false;
+      }
+      if (written == 0)
+        return false;
+      offset += static_cast<size_t>(written);
+    }
+    return true;
+  }
+
+  bool EnsureSlotCapacityLocked(ShmSlot& slot, size_t needed) {
+    if (slot.map && slot.capacity >= needed)
+      return true;
+    size_t target =
+        ((needed + kShmGranularity - 1) / kShmGranularity) * kShmGranularity;
+    if (target > kMaxPaintBytes)
+      target = kMaxPaintBytes;
+    if (target < needed)
+      return false;
+    if (slot.map) {
+      munmap(slot.map, slot.capacity);
+      slot.map = nullptr;
+      slot.capacity = 0;
+    }
+    if (!ReserveSlotBacking(slot.fd, target)) {
+      const int ignored = ftruncate(slot.fd, 0);
+      (void)ignored;
+      return false;
+    }
+    void* mapped =
+        mmap(nullptr, target, PROT_READ | PROT_WRITE, MAP_SHARED, slot.fd, 0);
+    if (mapped == MAP_FAILED) {
+      const int ignored = ftruncate(slot.fd, 0);
+      (void)ignored;
+      return false;
+    }
+    slot.map = mapped;
+    slot.capacity = target;
+    return true;
+  }
+
+  void CloseShmLocked() {
+    for (auto& slot : shm_slots_) {
+      if (slot.map) {
+        munmap(slot.map, slot.capacity);
+        slot.map = nullptr;
+        slot.capacity = 0;
+      }
+      if (slot.fd >= 0) {
+        close(slot.fd);
+        slot.fd = -1;
+      }
+      if (!slot.path.empty()) {
+        std::error_code error;
+        fs::remove(slot.path, error);
+        slot.path.clear();
+      }
+      slot.in_use = false;
+    }
+    shm_enabled_ = false;
+  }
+#endif
+
+  void CloseShm() {
+#ifndef _WIN32
+    std::lock_guard lock(mutex_);
+    CloseShmLocked();
+#endif
+  }
 
   void Write() {
     while (true) {
@@ -252,17 +480,24 @@ class Wire {
         packet = std::move(queue_.front());
         queue_.pop_front();
       }
-      if (fwrite(packet.header.data(), 1, packet.header.size(), output_) !=
-              packet.header.size() ||
-          fputc('\n', output_) == EOF ||
-          (!packet.bytes.empty() &&
-           fwrite(packet.bytes.data(), 1, packet.bytes.size(), output_) !=
-               packet.bytes.size()) ||
-          fflush(output_) != 0) {
+      const bool ok =
+          fwrite(packet.header.data(), 1, packet.header.size(), output_) ==
+              packet.header.size() &&
+          fputc('\n', output_) != EOF &&
+          (packet.bytes.empty() ||
+           fwrite(packet.bytes.data(), 1, packet.bytes.size(), output_) ==
+               packet.bytes.size()) &&
+          fflush(output_) == 0;
+      if (!ok) {
         std::lock_guard lock(mutex_);
         failed_ = true;
         queue_.clear();
         return;
+      }
+      if (!packet.bytes.empty()) {
+        std::lock_guard lock(mutex_);
+        if (packet.bytes.capacity() > reusable_bytes_.capacity())
+          reusable_bytes_ = std::move(packet.bytes);
       }
     }
   }
@@ -271,6 +506,12 @@ class Wire {
   std::mutex mutex_;
   std::condition_variable available_;
   std::deque<Packet> queue_;
+  std::vector<unsigned char> reusable_bytes_;
+#ifndef _WIN32
+  ShmSlot shm_slots_[kShmSlots];
+  size_t next_slot_ = 0;
+  bool shm_enabled_ = false;
+#endif
   bool stopping_ = false;
   bool failed_ = false;
   int paint_serial_ = 0;
@@ -341,6 +582,25 @@ class Mount {
     std::lock_guard lock(mutex_);
     const auto entry = assets_.find(path);
     return entry != assets_.end() ? entry->second : Asset{};
+  }
+
+  // Snapshot data is a private capture artifact, never a generic IPC blob.
+  // Only accept a generated basename in the capture root.
+  bool WriteSnapshot(const std::string& name, CefRefPtr<CefBinaryValue> bytes) {
+    if (!name.starts_with("snapshot-") || !name.ends_with(".png") ||
+        name.size() > 80 || name.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-.") != std::string::npos ||
+        !bytes || !bytes->GetSize() || bytes->GetSize() > kMaxPaintBytes)
+      return false;
+    std::vector<char> data(bytes->GetSize());
+    if (bytes->GetData(data.data(), data.size(), 0) != data.size())
+      return false;
+    const auto path = root_ / fs::u8path(name);
+    std::error_code error;
+    if (fs::exists(path, error) || error) return false;
+    std::ofstream output(path, std::ios::binary | std::ios::trunc);
+    output.write(data.data(), static_cast<std::streamsize>(data.size()));
+    output.close();
+    return output.good();
   }
 
   const std::string& Csp() const { return csp_; }
@@ -444,6 +704,19 @@ class Factory final : public CefSchemeHandlerFactory {
   IMPLEMENT_REFCOUNTING(Factory);
 };
 
+bool IsLoopbackImportHostUrl(const std::string& url) {
+  if (!url.starts_with("http://127.0.0.1:"))
+    return false;
+  const auto path_end = url.find_first_of("?#", 17);
+  const std::string_view base =
+      path_end == std::string::npos
+          ? std::string_view(url)
+          : std::string_view(url).substr(0, path_end);
+  const std::string_view suffix = "/__desegnos_import.html";
+  return base.size() >= 17 + suffix.size() &&
+         base.substr(base.size() - suffix.size()) == suffix;
+}
+
 class Bridge final : public CefV8Handler {
  public:
   bool Execute(const CefString&,
@@ -453,14 +726,20 @@ class Bridge final : public CefV8Handler {
                CefString&) override {
     auto context = CefV8Context::GetEnteredContext();
     auto frame = context ? context->GetFrame() : nullptr;
-    if (frame && frame->IsMain() && frame->GetURL() == kEditorUrl &&
+    const auto url = frame ? frame->GetURL().ToString() : std::string();
+    if (frame && frame->IsMain() &&
+        (url == kEditorUrl || IsLoopbackImportHostUrl(url)) &&
         arguments.size() == 1 && arguments[0]->IsString()) {
       const auto message = arguments[0]->GetStringValue();
-      if (message.size() <= 65536) {
-        auto request = CefProcessMessage::Create(kBridge);
+      const auto utf8 = message.ToString();
+      auto request = CefProcessMessage::Create(kBridge);
+      if (utf8.size() <= kMaxIpcBytes) {
         request->GetArgumentList()->SetString(0, message);
-        frame->SendProcessMessage(PID_BROWSER, request);
+      } else {
+        request->GetArgumentList()->SetString(0, "");
+        request->GetArgumentList()->SetBool(1, true);
       }
+      frame->SendProcessMessage(PID_BROWSER, request);
     }
     result = CefV8Value::CreateUndefined();
     return true;
@@ -523,7 +802,9 @@ class App final : public CefApp, public CefRenderProcessHandler {
   void OnContextCreated(CefRefPtr<CefBrowser>,
                         CefRefPtr<CefFrame> frame,
                         CefRefPtr<CefV8Context> context) override {
-    if (!frame->IsMain() || frame->GetURL() != kEditorUrl)
+    const auto url = frame->GetURL().ToString();
+    if (!frame->IsMain() ||
+        (url != kEditorUrl && !IsLoopbackImportHostUrl(url)))
       return;
     auto ipc = CefV8Value::CreateObject(nullptr, nullptr);
     ipc->SetValue("postMessage",
@@ -562,9 +843,10 @@ struct View {
 bool ReadView(const Dict& command, View& view) {
   const int width = command->GetInt("width");
   const int height = command->GetInt("height");
-  const double scale = command->GetType("scale") == VTYPE_INT
-                           ? command->GetInt("scale")
-                           : command->GetDouble("scale");
+  const char* scale_key = command->HasKey("scale") ? "scale" : "dpr";
+  const double scale = command->GetType(scale_key) == VTYPE_INT
+                           ? command->GetInt(scale_key)
+                           : command->GetDouble(scale_key);
   if (width < 1 || height < 1 || width > kMaxView ||
       height > kMaxView - kViewportFenceDip || !std::isfinite(scale) ||
       scale < 0.25 || scale > 8) {
@@ -586,6 +868,42 @@ uint32_t ViewportColor(int generation) {
   return (static_cast<uint32_t>(generation) ^ 0xa563c9u) & 0xffffffu;
 }
 
+class PdfCallback final : public CefPdfPrintCallback {
+ public:
+  PdfCallback(Wire* wire, std::string id)
+      : wire_(wire), id_(std::move(id)) {}
+
+  void OnPdfPrintFinished(const CefString& path, bool ok) override {
+    auto msg = CefDictionaryValue::Create();
+    msg->SetString("id", id_);
+    msg->SetBool("ok", ok);
+    msg->SetString("path", path);
+    wire_->SendPayload("pdf", Json(msg));
+  }
+
+ private:
+  Wire* const wire_;
+  const std::string id_;
+  IMPLEMENT_REFCOUNTING(PdfCallback);
+};
+
+std::string FindFrameIdByUrl(const Dict& tree, const std::string& target_url) {
+  if (!tree)
+    return {};
+  if (auto frame = tree->GetDictionary("frame")) {
+    if (Get(frame, "url") == target_url)
+      return Get(frame, "id");
+  }
+  if (auto children = tree->GetList("childFrames")) {
+    for (size_t i = 0; i < children->GetSize(); ++i) {
+      auto found = FindFrameIdByUrl(children->GetDictionary(i), target_url);
+      if (!found.empty())
+        return found;
+    }
+  }
+  return {};
+}
+
 class Client final : public CefClient,
                      public CefLifeSpanHandler,
                      public CefRenderHandler,
@@ -594,9 +912,13 @@ class Client final : public CefClient,
                      public CefDevToolsMessageObserver {
  public:
   Client(std::shared_ptr<Mount> mount, Wire* wire, View view, bool dark,
-         bool active)
+         bool active, std::string preview_origin = {},
+         std::string preview_token = {}, bool no_fence = false,
+         int reduced_motion = -1)
       : mount_(std::move(mount)), wire_(wire), view_(view), dark_(dark),
-        active_(active) {}
+        reduced_motion_(reduced_motion), active_(active), preview_origin_(std::move(preview_origin)),
+        preview_token_(std::move(preview_token)),
+        no_fence_(no_fence || !preview_origin_.empty()) {}
 
   CefRefPtr<CefLifeSpanHandler> GetLifeSpanHandler() override { return this; }
   CefRefPtr<CefRenderHandler> GetRenderHandler() override { return this; }
@@ -607,7 +929,12 @@ class Client final : public CefClient,
     browser_ = browser;
     dev_tools_registration_ =
         browser_->GetHost()->AddDevToolsMessageObserver(this);
-    ApplyAppearance();
+    // A known desktop preference must reach Chromium before author
+    // scripts or their first paint. Defer the first load until the real
+    // media emulation command has completed on the blank document.
+    int method = ApplyAppearance();
+    if (reduced_motion_ >= 0)
+      initial_appearance_method_ = method;
     if (!active_)
       ApplyActivation();
     wire_->Send("ready");
@@ -629,17 +956,41 @@ class Client final : public CefClient,
                    static_cast<int>(std::min<size_t>(size, 4096)),
                    static_cast<const char*>(result));
     }
+    if (message_id == initial_appearance_method_) {
+      initial_appearance_method_ = 0;
+      if (pending_initial_load_) {
+        auto pending = pending_initial_load_;
+        pending_initial_load_ = nullptr;
+        Execute(pending);
+      }
+    }
+    if (message_id == preview_escape_method_) {
+      preview_escape_method_ = 0;
+      bool consumed = false;
+      if (success && result) {
+        const auto parsed = Parse(std::string(static_cast<const char*>(result), size));
+        const auto remote = parsed ? parsed->GetDictionary("result") : nullptr;
+        consumed = remote && remote->GetBool("value");
+      }
+      SendPreviewEscape(consumed);
+    }
     if (message_id == resume_method_) {
       resume_method_ = 0;
       if (active_ && browser_)
         SetAnimationRate(1.0);
+    }
+    if (measure_.active && message_id == measure_.message_id) {
+      HandleMeasureResult(success, result, size);
+    }
+    if (snapshot_.active && message_id == snapshot_.message_id) {
+      HandleSnapshotResult(success, result, size);
     }
   }
 
   bool OnBeforePopup(CefRefPtr<CefBrowser>,
                      CefRefPtr<CefFrame>,
                      int,
-                     const CefString&,
+                     const CefString& target_url,
                      const CefString&,
                      cef_window_open_disposition_t,
                      bool,
@@ -649,6 +1000,15 @@ class Client final : public CefClient,
                      CefBrowserSettings&,
                      Dict&,
                      bool*) override {
+    if (!preview_origin_.empty() && !preview_token_.empty()) {
+      auto msg = CefDictionaryValue::Create();
+      msg->SetString("event", "preview-link");
+      msg->SetString("token", preview_token_);
+      msg->SetString("url", target_url);
+      auto value = CefValue::Create();
+      value->SetDictionary(msg);
+      wire_->Send("ipc", CefWriteJSON(value, JSON_WRITER_DEFAULT).ToString());
+    }
     return true;
   }
 
@@ -657,11 +1017,33 @@ class Client final : public CefClient,
                       CefRefPtr<CefRequest> request,
                       bool,
                       bool) override {
-    if (frame->IsMain())
-      return request->GetURL() != kEditorUrl &&
-             request->GetURL() != "about:blank";
-    return EditorPath(request->GetURL()).empty() &&
-           request->GetURL() != "about:blank";
+    const auto url = request->GetURL().ToString();
+    if (frame->IsMain()) {
+      if (no_fence_ && !EditorPath(url).empty())
+        return false;
+      return url != kEditorUrl && url != "about:blank" && !IsPreviewUrl(url);
+    }
+    if (IsPreviewUrl(url))
+      return false;
+    // Native Play has one mounted artwork realm. A real navigation
+    // (including an author listener stopping click propagation) belongs
+    // to the native page router, not a replacement of that child frame.
+    if (!play_token_.empty() && frame->GetParent() && frame->GetParent()->IsMain()) {
+      const auto from = frame->GetURL().ToString();
+      const auto current = EditorPath(from);
+      const auto requested = EditorPath(url);
+      if (!current.empty() && current == play_path_ && requested != current) {
+        auto msg = CefDictionaryValue::Create();
+        msg->SetString("event","canvas-navigation");
+        msg->SetString("token",play_token_);
+        msg->SetString("url",url);
+        auto value=CefValue::Create();
+        value->SetDictionary(msg);
+        wire_->Send("ipc",CefWriteJSON(value,JSON_WRITER_DEFAULT).ToString());
+        return true;
+      }
+    }
+    return EditorPath(url).empty() && url != "about:blank";
   }
 
   CefRefPtr<CefResourceRequestHandler> GetResourceRequestHandler(
@@ -673,8 +1055,9 @@ class Client final : public CefClient,
       const CefString&,
       bool& disable_default) override {
     const auto url = request->GetURL().ToString();
-    disable_default = EditorPath(url).empty() && !url.starts_with("data:") &&
-                      !url.starts_with("blob:") && url != "about:blank";
+    disable_default = EditorPath(url).empty() && !IsPreviewUrl(url) &&
+                      !url.starts_with("data:") && !url.starts_with("blob:") &&
+                      url != "about:blank";
     return nullptr;
   }
 
@@ -697,6 +1080,30 @@ class Client final : public CefClient,
       SetAnimationRate(0.0);
   }
 
+  void OnLoadEnd(CefRefPtr<CefBrowser> browser,
+                 CefRefPtr<CefFrame> frame,
+                 int) override {
+    const auto url = frame->GetURL().ToString();
+    if (frame->IsMain() && (url == kEditorUrl || (no_fence_ && !EditorPath(url).empty()))) {
+      navigating_ = false;
+      if (no_fence_ && url != kEditorUrl) {
+        wire_->Send("load_end", url);
+      }
+      if (browser && active_)
+        browser->GetHost()->Invalidate(PET_VIEW);
+    } else if (frame->IsMain() && IsPreviewUrl(url) && !preview_token_.empty()) {
+      navigating_ = false;
+      auto msg = CefDictionaryValue::Create();
+      msg->SetString("event", "preview-ready");
+      msg->SetString("token", preview_token_);
+      auto value = CefValue::Create();
+      value->SetDictionary(msg);
+      wire_->Send("ipc", CefWriteJSON(value, JSON_WRITER_DEFAULT).ToString());
+      if (browser && active_)
+        browser->GetHost()->Invalidate(PET_VIEW);
+    }
+  }
+
   void OnLoadError(CefRefPtr<CefBrowser>,
                    CefRefPtr<CefFrame> frame,
                    ErrorCode code,
@@ -712,27 +1119,41 @@ class Client final : public CefClient,
                                 CefRefPtr<CefFrame> frame,
                                 CefProcessId source,
                                 CefRefPtr<CefProcessMessage> msg) override {
-    if (source != PID_RENDERER || msg->GetName() != kBridge ||
-        !frame->IsMain() || frame->GetURL() != kEditorUrl)
+    const auto url = frame ? frame->GetURL().ToString() : std::string();
+    const bool trusted_main =
+        frame && frame->IsMain() &&
+        (url == kEditorUrl ||
+         (!preview_origin_.empty() &&
+          url.starts_with(preview_origin_ + "__desegnos_import.html")));
+    if (source != PID_RENDERER || msg->GetName() != kBridge || !trusted_main)
       return false;
     const auto arguments = msg->GetArgumentList();
+    if (arguments->GetSize() >= 2 && arguments->GetType(1) == VTYPE_BOOL &&
+        arguments->GetBool(1)) {
+      wire_->Send("error", "CEF IPC payload exceeds 1 MiB limit");
+      return true;
+    }
     if (arguments->GetSize() == 1 && arguments->GetType(0) == VTYPE_STRING) {
       const auto message = arguments->GetString(0).ToString();
-      if (!message.empty() && message.size() <= 65536)
-        wire_->Send("ipc", message);
+      if (!message.empty()) {
+        if (message.size() <= kMaxIpcBytes)
+          wire_->SendIpc(message);
+        else
+          wire_->Send("error", "CEF IPC payload exceeds 1 MiB limit");
+      }
     }
     return true;
   }
 
   void GetViewRect(CefRefPtr<CefBrowser>, CefRect& rect) override {
-    rect = CefRect(0, 0, view_.width, view_.BrowserHeight());
+    rect = CefRect(0, 0, view_.width, BrowserHeight());
   }
 
   bool GetScreenInfo(CefRefPtr<CefBrowser>, CefScreenInfo& info) override {
     info.device_scale_factor = view_.scale;
     info.depth = 32;
     info.depth_per_component = 8;
-    info.rect = CefRect(0, 0, view_.width, view_.BrowserHeight());
+    info.rect = CefRect(0, 0, view_.width, BrowserHeight());
     info.available_rect = info.rect;
     return true;
   }
@@ -745,12 +1166,12 @@ class Client final : public CefClient,
                int height) override {
     if (!active_)
       return;
-    if (!loaded_ || type != PET_VIEW || width != view_.PaintWidth() ||
-        height != view_.PixelBrowserHeight()) {
+    if (!loaded_ || navigating_ || type != PET_VIEW ||
+        width != view_.PaintWidth() || height != PixelBrowserHeight()) {
       return;
     }
     const int artwork_height = view_.PaintHeight();
-    if (view_generation_) {
+    if (fence_generation_ && view_generation_ == fence_generation_) {
       const int fence_row = artwork_height + (height - artwork_height - 1) / 2;
       const auto* pixel = static_cast<const uint8_t*>(buffer) +
           (static_cast<size_t>(fence_row) * width + width / 2) * 4;
@@ -759,6 +1180,7 @@ class Client final : public CefClient,
         return;
     }
     RectList artwork_dirty;
+    artwork_dirty.reserve(dirty.size());
     for (auto rect : dirty) {
       if (rect.y >= artwork_height)
         continue;
@@ -781,14 +1203,72 @@ class Client final : public CefClient,
         wire_->Send("error", "Invalid CEF canvas file manifest");
       }
     } else if (cmd == "load") {
-      if (Get(command, "url") == kEditorUrl) {
+      if (initial_appearance_method_) {
+        pending_initial_load_ = command;
+        return;
+      }
+      const auto url = Get(command, "url");
+      if (url == kEditorUrl || IsPreviewUrl(url) || (no_fence_ && !EditorPath(url).empty())) {
+        const int next_generation =
+            view_generation_ == std::numeric_limits<int>::max()
+                ? 1
+                : view_generation_ + 1;
+        if (command->HasKey("generation")) {
+          const int requested = command->GetInt("generation");
+          if (requested > view_generation_) {
+            view_generation_ = requested;
+          } else if (loaded_) {
+            view_generation_ = next_generation;
+          }
+        } else if (loaded_) {
+          view_generation_ = next_generation;
+        }
+        fence_generation_ = 0;
+        navigating_ = true;
+        View next{};
+        if (ReadView(command, next)) {
+          ApplyView(next);
+        }
+        if (command->HasKey("dark")) {
+          dark_ = command->GetBool("dark");
+          ApplyAppearance();
+        }
         loaded_ = true;
-        browser_->GetMainFrame()->LoadURL(kEditorUrl);
+        browser_->GetMainFrame()->LoadURL(url);
       }
     } else if (cmd == "script") {
       auto frame = browser_->GetMainFrame();
-      if (frame && frame->GetURL() == kEditorUrl) {
-        frame->ExecuteJavaScript(Get(command, "source"), kEditorUrl, 0);
+      const auto url = frame ? frame->GetURL().ToString() : std::string();
+      if (frame && (url == kEditorUrl ||
+                    (!preview_origin_.empty() &&
+                     url.starts_with(preview_origin_ + "__desegnos_import.html")))) {
+        frame->ExecuteJavaScript(Get(command, "source"), url, 0);
+      }
+    } else if (cmd == "preview_escape") {
+      auto frame = browser_->GetMainFrame();
+      if (frame && IsPreviewUrl(frame->GetURL().ToString()) && !preview_token_.empty() && !preview_escape_method_) {
+        // Only a fixed, side-effect-limited DOM probe on the authorized
+        // preview site. No arbitrary JS/IPC access is granted to page content.
+        auto params = CefDictionaryValue::Create();
+        params->SetString("expression", R"JS((()=>{
+          const visit=d=>{
+            try{
+              const active=[...d.querySelectorAll('[data-d-overlay-active]:popover-open')].pop();
+              if(active){
+                (d.activeElement||active).dispatchEvent(new d.defaultView.KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
+                return true;
+              }
+              for(const f of d.querySelectorAll('iframe')){
+                if(f.getClientRects().length&&f.contentDocument&&visit(f.contentDocument))return true;
+              }
+            }catch{}
+            return false;
+          };
+          return visit(document);
+        })())JS");
+        params->SetBool("returnByValue", true);
+        preview_escape_method_ = host->ExecuteDevToolsMethod(0, "Runtime.evaluate", params);
+        if (!preview_escape_method_) SendPreviewEscape(false);
       }
     } else if (cmd == "viewport") {
       View next{};
@@ -819,17 +1299,96 @@ class Client final : public CefClient,
           "px;background:" + ink +
           ";pointer-events:none;z-index:2147483647'})()", kEditorUrl, 0);
       view_generation_ = generation;
+      fence_generation_ = generation;
       ApplyView(next);
+      host->Invalidate(PET_VIEW);
+    } else if (cmd == "print_pdf") {
+      const auto id = Get(command, "id");
+      const auto path = Get(command, "path");
+      if (path.empty()) {
+        auto msg = CefDictionaryValue::Create();
+        msg->SetString("id", id);
+        msg->SetBool("ok", false);
+        msg->SetString("error", "Missing PDF output path");
+        wire_->SendPayload("pdf", Json(msg));
+        return;
+      }
+      CefPdfPrintSettings settings{};
+      settings.print_background = 1;
+      settings.prefer_css_page_size =
+          command->HasKey("preferCssPageSize")
+              ? (command->GetBool("preferCssPageSize") ? 1 : 0)
+              : 1;
+      settings.margin_type = PDF_PRINT_MARGIN_NONE;
+      const double width = command->GetType("width") == VTYPE_INT
+                               ? command->GetInt("width")
+                               : command->GetDouble("width");
+      const double height = command->GetType("height") == VTYPE_INT
+                                ? command->GetInt("height")
+                                : command->GetDouble("height");
+      if (std::isfinite(width) && width > 0.0)
+        settings.paper_width = width;
+      if (std::isfinite(height) && height > 0.0)
+        settings.paper_height = height;
+      host->PrintToPDF(path, settings, new PdfCallback(wire_, id));
+    } else if (cmd == "measure_placement") {
+      measure_ = {};
+      measure_.active = true;
+      measure_.id = Get(command, "id");
+      measure_.url = Get(command, "url");
+      measure_.source = Get(command, "source");
+      measure_.stage = MeasureStage::GetTree;
+      measure_.message_id =
+          host->ExecuteDevToolsMethod(0, "Page.getFrameTree", nullptr);
+      if (measure_.message_id == 0) {
+        FinishMeasureError("Could not query CEF frame tree");
+      }
+    } else if (cmd == "snapshot_png") {
+      if (!no_fence_ || !preview_origin_.empty()) {
+        wire_->Send("error", "Compositor snapshots require a private capture");
+        return;
+      }
+      snapshot_ = {};
+      snapshot_.active = true;
+      snapshot_.id = Get(command, "id");
+      snapshot_.name = Get(command, "name");
+      // Keep transparent pixels. This is a compositor-only setting;
+      // authored CSS and HTML are not modified.
+      auto color = CefDictionaryValue::Create();
+      color->SetInt("r", 0); color->SetInt("g", 0); color->SetInt("b", 0);
+      color->SetDouble("a", 0.0);
+      auto params = CefDictionaryValue::Create();
+      params->SetDictionary("color", color);
+      snapshot_.message_id = host->ExecuteDevToolsMethod(
+          0, "Emulation.setDefaultBackgroundColorOverride", params);
+      if (!snapshot_.message_id) FinishSnapshot(false, "Could not set transparent capture background");
+    } else if (cmd == "invalidate") {
       host->Invalidate(PET_VIEW);
     } else if (cmd == "appearance") {
       dark_ = command->GetBool("dark");
       ApplyAppearance();
+    } else if (cmd == "reduced_motion") {
+      const int preference = command->GetType("reducedMotion") == VTYPE_BOOL
+          ? (command->GetBool("reducedMotion") ? 1 : 0) : -1;
+      if (preference != reduced_motion_) {
+        reduced_motion_ = preference;
+        const int method = ApplyAppearance();
+        if (initial_appearance_method_) {
+          if (method)
+            initial_appearance_method_ = method;
+          // Otherwise let the outstanding initial command complete.
+        }
+      }
     } else if (cmd == "activation") {
       const bool active = command->GetBool("active");
       if (active_ != active) {
         active_ = active;
         ApplyActivation();
       }
+    } else if (cmd == "play-input") {
+      play_token_=Get(command,"token");
+      play_path_=Get(command,"path");
+      if (!play_path_.empty() && play_path_[0]!='/') play_path_='/'+play_path_;
     } else if (cmd == "focus") {
       host->SetFocus(command->GetBool("focused"));
     } else if (cmd == "capture-lost") {
@@ -918,7 +1477,7 @@ class Client final : public CefClient,
       SetAnimationRate(1.0);
   }
 
-  void ApplyAppearance() {
+  int ApplyAppearance() {
     auto host = browser_->GetHost();
     host->GetRequestContext()->SetChromeColorScheme(
         dark_ ? CEF_COLOR_VARIANT_DARK : CEF_COLOR_VARIANT_LIGHT, 0);
@@ -927,19 +1486,191 @@ class Client final : public CefClient,
     feature->SetString("value", dark_ ? "dark" : "light");
     auto features = CefListValue::Create();
     features->SetDictionary(0, feature);
+    if (reduced_motion_ >= 0) {
+      auto motion = CefDictionaryValue::Create();
+      motion->SetString("name", "prefers-reduced-motion");
+      motion->SetString("value", reduced_motion_ ? "reduce" : "no-preference");
+      features->SetDictionary(1, motion);
+    }
     auto params = CefDictionaryValue::Create();
     params->SetList("features", features);
-    host->ExecuteDevToolsMethod(0, "Emulation.setEmulatedMedia", params);
+    return host->ExecuteDevToolsMethod(0, "Emulation.setEmulatedMedia", params);
+  }
+
+  int BrowserHeight() const {
+    return no_fence_ ? view_.height : view_.BrowserHeight();
+  }
+
+  int PixelBrowserHeight() const {
+    return no_fence_ ? view_.PaintHeight() : view_.PixelBrowserHeight();
+  }
+
+  void SendPreviewEscape(bool consumed) {
+    auto msg=CefDictionaryValue::Create();
+    msg->SetString("event","preview-escape");
+    msg->SetString("token",preview_token_);
+    msg->SetBool("consumed",consumed);
+    auto value=CefValue::Create();
+    value->SetDictionary(msg);
+    wire_->Send("ipc",CefWriteJSON(value,JSON_WRITER_DEFAULT).ToString());
+  }
+
+  bool IsPreviewUrl(const std::string& url) const {
+    return !preview_origin_.empty() && url.starts_with(preview_origin_);
+  }
+
+  enum class MeasureStage { None, GetTree, CreateWorld, Eval };
+  struct PendingMeasure {
+    bool active = false;
+    MeasureStage stage = MeasureStage::None;
+    int message_id = 0;
+    std::string id;
+    std::string url;
+    std::string source;
+  };
+
+  void FinishMeasureError(const std::string& error) {
+    auto msg = CefDictionaryValue::Create();
+    msg->SetString("id", measure_.id);
+    msg->SetBool("ok", false);
+    msg->SetString("error", error);
+    measure_ = {};
+    wire_->SendPayload("eval", Json(msg));
+  }
+
+  void HandleMeasureResult(bool success, const void* result, size_t size) {
+    if (!success || !result || !browser_) {
+      FinishMeasureError("CEF isolated-world evaluation failed");
+      return;
+    }
+    const std::string raw(static_cast<const char*>(result), size);
+    const auto parsed = Parse(raw);
+    if (!parsed) {
+      FinishMeasureError("Invalid CEF DevTools JSON result");
+      return;
+    }
+    auto host = browser_->GetHost();
+    if (measure_.stage == MeasureStage::GetTree) {
+      const auto frame_id =
+          FindFrameIdByUrl(parsed->GetDictionary("frameTree"), measure_.url);
+      if (frame_id.empty()) {
+        FinishMeasureError("Target capture frame not found");
+        return;
+      }
+      auto params = CefDictionaryValue::Create();
+      params->SetString("frameId", frame_id);
+      params->SetString("worldName", "desegnos-capture");
+      params->SetBool("grantUniveralAccess", false);
+      measure_.stage = MeasureStage::CreateWorld;
+      measure_.message_id =
+          host->ExecuteDevToolsMethod(0, "Page.createIsolatedWorld", params);
+      if (measure_.message_id == 0)
+        FinishMeasureError("Could not create CEF isolated world");
+    } else if (measure_.stage == MeasureStage::CreateWorld) {
+      const int context_id = parsed->GetInt("executionContextId");
+      if (context_id <= 0) {
+        FinishMeasureError("Missing CEF isolated execution context");
+        return;
+      }
+      auto params = CefDictionaryValue::Create();
+      params->SetInt("contextId", context_id);
+      params->SetString("expression", measure_.source);
+      params->SetBool("awaitPromise", true);
+      params->SetBool("returnByValue", true);
+      measure_.stage = MeasureStage::Eval;
+      measure_.message_id =
+          host->ExecuteDevToolsMethod(0, "Runtime.evaluate", params);
+      if (measure_.message_id == 0)
+        FinishMeasureError("Could not evaluate placement script in CEF");
+    } else if (measure_.stage == MeasureStage::Eval) {
+      const auto remote = parsed->GetDictionary("result");
+      if (!remote || parsed->HasKey("exceptionDetails")) {
+        FinishMeasureError("Placement script threw an exception");
+        return;
+      }
+      auto msg = CefDictionaryValue::Create();
+      msg->SetString("id", measure_.id);
+      msg->SetBool("ok", true);
+      msg->SetString("value", Get(remote, "value"));
+      measure_ = {};
+      wire_->SendPayload("eval", Json(msg));
+    }
+  }
+
+  struct PendingSnapshot {
+    bool active = false;
+    bool capturing = false;
+    int message_id = 0;
+    std::string id;
+    std::string name;
+  };
+
+  void FinishSnapshot(bool ok, const std::string& error = {}) {
+    auto msg = CefDictionaryValue::Create();
+    msg->SetString("id", snapshot_.id);
+    msg->SetBool("ok", ok);
+    if (!error.empty()) msg->SetString("error", error);
+    snapshot_ = {};
+    wire_->SendPayload("snapshot", Json(msg));
+  }
+
+  void HandleSnapshotResult(bool success, const void* result, size_t size) {
+    if (!success || !browser_) {
+      FinishSnapshot(false, "CEF could not capture the current compositor surface");
+      return;
+    }
+    if (!snapshot_.capturing) {
+      snapshot_.capturing = true;
+      auto params = CefDictionaryValue::Create();
+      params->SetString("format", "png");
+      params->SetBool("fromSurface", true);
+      params->SetBool("captureBeyondViewport", false);
+      params->SetBool("optimizeForSpeed", true);
+      snapshot_.message_id = browser_->GetHost()->ExecuteDevToolsMethod(
+          0, "Page.captureScreenshot", params);
+      if (!snapshot_.message_id) FinishSnapshot(false, "Could not request current compositor surface");
+      return;
+    }
+    // DevTools returns base64, which can be much larger than the generic
+    // JSON wire payload. Bound it and write decoded PNG in the private root.
+    if (!result || size > kMaxPaintBytes / 3 * 4 + 4096) {
+      FinishSnapshot(false, "CEF snapshot exceeded the capture size limit");
+      return;
+    }
+    const auto parsed = Parse(std::string(static_cast<const char*>(result), size));
+    if (!parsed) {
+      FinishSnapshot(false, "CEF returned invalid snapshot data");
+      return;
+    }
+    auto bytes = CefBase64Decode(Get(parsed, "data"));
+    if (!mount_->WriteSnapshot(snapshot_.name, bytes)) {
+      FinishSnapshot(false, "Could not write the private snapshot PNG");
+      return;
+    }
+    FinishSnapshot(true);
   }
 
   const std::shared_ptr<Mount> mount_;
   Wire* const wire_;
   View view_;
   int view_generation_ = 0;
+  int fence_generation_ = 0;
   bool dark_;
+  int reduced_motion_; // -1 = platform default
+  int initial_appearance_method_ = 0;
+  Dict pending_initial_load_;
   bool active_;
+  std::string play_token_;
+  std::string play_path_;
+  std::string preview_origin_;
+  std::string preview_token_;
+  bool no_fence_ = false;
   int resume_method_ = 0;
+  int preview_escape_method_ = 0;
+  PendingMeasure measure_;
+  PendingSnapshot snapshot_;
   bool loaded_ = false;
+  bool navigating_ = false;
   CefRefPtr<CefBrowser> browser_;
   CefRefPtr<CefRegistration> dev_tools_registration_;
   IMPLEMENT_REFCOUNTING(Client);
@@ -1008,6 +1739,8 @@ int RunBrowser(const CefMainArgs& args, CefRefPtr<App> app, void* sandbox) {
     wire.Send("error", "Could not create the private CEF canvas profile");
     return 1;
   }
+  if (init->GetBool("shm"))
+    wire.EnableShm(root);
 
   app->SetInitialDark(init->GetBool("dark"));
   CefSettings settings;
@@ -1031,8 +1764,20 @@ int RunBrowser(const CefMainArgs& args, CefRefPtr<App> app, void* sandbox) {
       init->GetBool("dark") ? CEF_COLOR_VARIANT_DARK : CEF_COLOR_VARIANT_LIGHT,
       0);
   context->RegisterSchemeHandlerFactory(kScheme, kHost, new Factory(mount));
+  std::string preview_origin = Get(init, "previewOrigin");
+  if (!preview_origin.empty() &&
+      (!preview_origin.starts_with("http://127.0.0.1:") ||
+       preview_origin.back() != '/' ||
+       preview_origin.find_first_of("\r\n\t ") != std::string::npos)) {
+    wire.Send("error", "Invalid CEF preview origin");
+    return 1;
+  }
   auto client = CefRefPtr<Client>(new Client(
-      mount, &wire, view, init->GetBool("dark"), init->GetBool("active")));
+      mount, &wire, view, init->GetBool("dark"), init->GetBool("active"),
+      std::move(preview_origin), Get(init, "previewToken"),
+      init->GetBool("noFence"),
+      init->GetType("reducedMotion") == VTYPE_BOOL
+          ? (init->GetBool("reducedMotion") ? 1 : 0) : -1));
 
   CefWindowInfo window;
   window.SetAsWindowless(kNullWindowHandle);
@@ -1059,8 +1804,13 @@ int RunBrowser(const CefMainArgs& args, CefRefPtr<App> app, void* sandbox) {
           wire.Send("error", "Invalid CEF canvas command JSON");
         continue;
       }
-      if (Get(command, "cmd") == "close")
+      const auto cmd = Get(command, "cmd");
+      if (cmd == "close")
         break;
+      if (cmd == "frame_ack") {
+        wire.ReleaseSlot(command->GetInt("slot"));
+        continue;
+      }
       CefPostTask(TID_UI, new CommandTask(client, command));
     }
     auto close = CefDictionaryValue::Create();

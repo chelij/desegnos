@@ -140,7 +140,7 @@ fn insert_update_move_reparent_and_remove_are_one_undo_step_each() {
             .page(page)
             .unwrap()
             .base_size()
-            .elements
+            .elements()
             .len(),
         2
     );
@@ -151,7 +151,7 @@ fn insert_update_move_reparent_and_remove_are_one_undo_step_each() {
             .page(page)
             .unwrap()
             .base_size()
-            .elements
+            .elements()
             .is_empty()
     );
     session.redo().unwrap();
@@ -257,7 +257,7 @@ fn group_and_ungroup_are_one_undo_step_each() {
         .page(page)
         .unwrap()
         .base_size()
-        .elements
+        .elements()
         .iter()
         .map(|element| element.id)
         .collect();
@@ -273,7 +273,7 @@ fn group_and_ungroup_are_one_undo_step_each() {
         )
         .unwrap();
     assert_eq!(step(&session), before + 1);
-    let roots = &session.project().page(page).unwrap().base_size().elements;
+    let roots = &session.project().page(page).unwrap().base_size().elements();
     assert_eq!(roots.len(), 1);
     assert_eq!(roots[0].kind, ElementKind::Group);
     assert_eq!(roots[0].rect, rect(10.0, 10.0, 200.0, 100.0));
@@ -289,7 +289,7 @@ fn group_and_ungroup_are_one_undo_step_each() {
             .page(page)
             .unwrap()
             .base_size()
-            .elements
+            .elements()
             .len(),
         2
     );
@@ -306,7 +306,7 @@ fn group_and_ungroup_are_one_undo_step_each() {
         )
         .unwrap();
     assert_eq!(step(&session), before + 1);
-    let roots = &session.project().page(page).unwrap().base_size().elements;
+    let roots = &session.project().page(page).unwrap().base_size().elements();
     assert_eq!(roots.len(), 2);
     assert_eq!(roots[0].rect, rect(10.0, 10.0, 100.0, 80.0));
     assert_eq!(roots[1].rect, rect(150.0, 50.0, 60.0, 60.0));
@@ -317,12 +317,12 @@ fn group_and_ungroup_are_one_undo_step_each() {
             .page(page)
             .unwrap()
             .base_size()
-            .elements
+            .elements()
             .len(),
         1
     );
     assert_eq!(
-        session.project().page(page).unwrap().base_size().elements[0].kind,
+        session.project().page(page).unwrap().base_size().elements()[0].kind,
         ElementKind::Group
     );
 }
@@ -482,12 +482,12 @@ fn linking_creates_a_named_definition_when_unnamed() {
     let left = Uuid::new_v4();
     let right = Uuid::new_v4();
     let mut start = project();
-    start.pages[0].sizes[0].elements.push(element(
+    start.pages[0].sizes[0].legacy_elements_mut().push(element(
         left,
         ElementKind::Box,
         rect(0.0, 0.0, 50.0, 50.0),
     ));
-    start.pages[0].sizes[0].elements.push(element(
+    start.pages[0].sizes[0].legacy_elements_mut().push(element(
         right,
         ElementKind::Box,
         rect(60.0, 0.0, 50.0, 50.0),
@@ -516,7 +516,7 @@ fn project_with_phone() -> (Project, Uuid, Uuid, Uuid) {
         &project,
         Command::AddPageSize {
             page_id: page,
-            size: PageSize {
+            size: desegnos_core::StoredPageSize {
                 elements: Default::default(),
                 code: None,
                 id: phone,
@@ -526,7 +526,7 @@ fn project_with_phone() -> (Project, Uuid, Uuid, Uuid) {
                 kind: desegnos_core::BoundaryKind::Page,
                 x: 1200.0,
                 y: 0.0,
-            },
+            }.into(),
             moves: vec![],
             reference: vec![],
         },
@@ -537,13 +537,14 @@ fn project_with_phone() -> (Project, Uuid, Uuid, Uuid) {
 
 fn add_page(project: &mut Project, path: &str, sizes: Vec<PageSize>) -> Uuid {
     let id = Uuid::new_v4();
+    let next_num = project.pages.len() + 1;
     project.pages.push(Page {
         id,
-        name: format!("Page {}", project.pages.len() + 1),
+        name: format!("Page {next_num}"),
         path: path.into(),
         included: true,
         output: OutputType::Webpage,
-        sizes,
+        sizes: sizes.into(),
         background: "#ffffff".into(),
         appearance: None,
     });
@@ -551,7 +552,7 @@ fn add_page(project: &mut Project, path: &str, sizes: Vec<PageSize>) -> Uuid {
 }
 
 fn page_size(id: Uuid, label: &str, width: u32, height: u32, x: f64) -> PageSize {
-    PageSize {
+    desegnos_core::StoredPageSize {
         elements: Default::default(),
         code: None,
         id,
@@ -561,14 +562,14 @@ fn page_size(id: Uuid, label: &str, width: u32, height: u32, x: f64) -> PageSize
         kind: BoundaryKind::Page,
         x,
         y: 0.0,
-    }
+    }.into()
 }
 
 #[test]
 fn layout_edit_changes_only_its_owner_and_rejects_foreign_layer_ids() {
     let (project, page, desktop, phone) = project_with_phone();
     let base = project.page(page).unwrap().size(desktop).unwrap();
-    let owner = base.elements[0].id;
+    let owner = base.elements()[0].id;
     let before = serde_json::to_vec(base).unwrap();
     let id = Uuid::new_v4();
     let project = apply(
@@ -589,7 +590,7 @@ fn layout_edit_changes_only_its_owner_and_rejects_foreign_layer_ids() {
             .unwrap()
             .size(desktop)
             .unwrap()
-            .elements
+            .elements()
             .len(),
         1
     );
@@ -624,8 +625,8 @@ fn layout_edit_changes_only_its_owner_and_rejects_foreign_layer_ids() {
         )
         .unwrap();
     let changed = session.project().page(page).unwrap().size(phone).unwrap();
-    assert_eq!(changed.elements[0].rect.x, 40.0);
-    assert_eq!(changed.elements[0].text, "Mobile only");
+    assert_eq!(changed.elements()[0].rect.x, 40.0);
+    assert_eq!(changed.elements()[0].text, "Mobile only");
     assert_eq!(
         serde_json::to_vec(session.project().page(page).unwrap().size(desktop).unwrap()).unwrap(),
         before
@@ -649,7 +650,7 @@ fn adding_and_hiding_a_wide_layer_never_adds_or_packs_it_into_another_layout() {
             .unwrap()
             .size(phone)
             .unwrap()
-            .elements
+            .elements()
             .is_empty()
     );
     let wide = Uuid::new_v4();
@@ -765,7 +766,7 @@ fn cross_page_move_keeps_exact_artwork_and_undo_restores_source_layout() {
                 .unwrap()
                 .size(phone)
                 .unwrap()
-                .elements
+                .elements()
                 .is_empty()
         );
         assert_eq!(
@@ -846,7 +847,7 @@ fn placing_text_and_typing_it_is_one_undo_step() {
             .page(page)
             .unwrap()
             .base_size()
-            .elements
+            .elements()
             .is_empty()
     );
 }
@@ -871,7 +872,10 @@ fn reference_round_trip_preserves_shapes_text_children_pictures_and_history() {
     ] {
         let mut project = project();
         let (picture, uri) = Project::prepare_picture(&uri, 2).unwrap();
-        project.pictures.insert(picture, uri.into());
+        project.pictures.insert(
+            picture,
+            desegnos_core::PictureData::from_data_uri(&uri).unwrap(),
+        );
         let page = page_id(&project);
         let mut original = element(
             Uuid::new_v4(),
@@ -904,7 +908,7 @@ fn reference_round_trip_preserves_shapes_text_children_pictures_and_history() {
             original.image = Some(picture);
         }
         let mut project = insert(&project, vec![original.clone()]).unwrap();
-        let original = project.page(page).unwrap().base_size().elements[0].clone();
+        let original = project.page(page).unwrap().base_size().elements()[0].clone();
         project = apply(
             &project,
             Command::ElementToReference {
@@ -915,7 +919,7 @@ fn reference_round_trip_preserves_shapes_text_children_pictures_and_history() {
             },
         )
         .unwrap();
-        assert!(project.page(page).unwrap().base_size().elements.is_empty());
+        assert!(project.page(page).unwrap().base_size().elements().is_empty());
         assert!(project.requests.is_empty());
         let stored = match &project.reference[0].kind {
             desegnos_core::ReferenceKind::Element { element, .. } => element,
@@ -938,8 +942,8 @@ fn reference_round_trip_preserves_shapes_text_children_pictures_and_history() {
         )
         .unwrap();
         assert_eq!(
-            restored.page(page).unwrap().base_size().elements,
-            vec![original]
+            restored.page(page).unwrap().base_size().elements().as_slice(),
+            &[original]
         );
         assert!(restored.reference.is_empty());
         assert!(
@@ -1014,7 +1018,7 @@ fn reference_keeps_layout_artwork_and_existing_requests() {
     )
     .unwrap();
     assert_eq!(
-        restored.page(page).unwrap().size(phone).unwrap().elements[0],
+        restored.page(page).unwrap().size(phone).unwrap().elements()[0],
         original
     );
     assert_eq!(
@@ -1135,7 +1139,7 @@ fn stack_wraps_a_single_text_layer_and_converts_a_box_in_place() {
         },
     )
     .unwrap();
-    let container = &wrapped.page(page).unwrap().base_size().elements[0];
+    let container = &wrapped.page(page).unwrap().base_size().elements()[0];
     assert_eq!(container.kind, ElementKind::Box);
     assert!(matches!(
         container.layout,
@@ -1166,4 +1170,199 @@ fn stack_wraps_a_single_text_layer_and_converts_a_box_in_place() {
         container.layout,
         desegnos_core::ElementLayout::Stack { .. }
     ));
+}
+
+#[test]
+fn reference_image_in_authored_scope_gains_visible_source_and_keeps_its_name() {
+    use desegnos_core::{PageCode,PendingRequest,PictureData,ReferenceItem,ReferenceKind,RequestTarget};
+    for canonical in [false,true] {
+        let mut project=project();
+        let page=page_id(&project);
+        let size=base_size_id(&project);
+        let present=text(Uuid::new_v4(),"Keep existing heading");
+        let tag=present.id;
+        if !canonical { project.pages[0].sizes[0].legacy_elements_mut().push(present); }
+        let before_css="#heading{font-size:20px}";
+        let before_js="document.querySelector('#heading').onclick=()=>document.title='existing'";
+        project.pages[0].sizes[0].replace_file_code(Some(PageCode {
+            html:format!(r#"<main><h1 data-d="{tag}" id="heading">Keep existing heading</h1></main>"#),
+            css:before_css.into(),js:before_js.into(),
+        }.into()));
+        let svg=br#"<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"><rect width="2" height="2" fill="red"/></svg>"#;
+        let (picture,uri)=Project::prepare_picture_bytes("image/svg+xml",svg,2).unwrap();
+        project.pictures.insert(picture,PictureData::from_data_uri(&uri).unwrap());
+        let reference=Uuid::new_v4();
+        let name="reference-photo.svg";
+        project.reference.push(ReferenceItem {
+            id:reference,rect:rect(-140.,20.,80.,80.),
+            kind:ReferenceKind::Image { picture,name:name.into(),artwork:None },
+        });
+        let request=Uuid::new_v4();
+        project.requests.push(PendingRequest { id:request,boundary_retry_order:vec![],
+            text:"Keep the exact image when moved".into(),attachments:vec![],
+            targets:vec![RequestTarget::Reference{id:reference}],area:None,requested_at:"test".into(),
+        });
+        let mut session=Session::new(project.clone()).unwrap();
+        session.execute(session.project().revision,Command::ReferenceToElement {
+            item_id:reference,page_id:page,size_id:Some(size),rect:rect(220.,130.,90.,90.),
+        }).unwrap();
+        let actual=session.project();
+        assert!(actual.reference.is_empty());
+        let layout=actual.page(page).unwrap().size(size).unwrap();
+        assert_eq!(layout.document_source().is_some(),canonical);
+        let code=layout.code().unwrap();
+        let paths=[format!("assets/{}.svg",picture.simple()),format!("assets/{picture}.svg")];
+        assert!(code.html.contains("Keep existing heading") && paths.iter().any(|path| code.html.contains(path)),
+            "canonical={canonical}, picture={picture}: {}",code.html);
+        let canvas=desegnos_core::CanvasDocument::for_editor_layout(actual,page,size).unwrap();
+        assert!(paths.iter().any(|path| canvas.assets.contains_key(path)
+            && canvas.html.contains(path)),"{} {:?}",canvas.html,canvas.assets.keys());
+        if let Some(browser)=std::env::var_os("DESEGNOS_TEST_CHROMIUM") {
+            let temp=std::env::temp_dir().join(format!("desegnos-reference-artwork-{}",Uuid::new_v4()));
+            for (relative,bytes) in &canvas.assets {
+                let file=temp.join(relative);
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::write(file,bytes.as_slice()).unwrap();
+            }
+            std::fs::write(temp.join("index.css"),&canvas.css).unwrap();
+            let file=temp.join("index.html");
+            let script=r#"<script>window.addEventListener('load',()=>{
+                const image=document.querySelector('img'), box=image.getBoundingClientRect();
+                if(image.naturalWidth===2&&Math.round(box.width)===90&&Math.round(box.height)===90)
+                    document.body.dataset.probe='picture-and-geometry';
+            })</script>"#;
+            let html=if canvas.html.to_ascii_lowercase().contains("</body>") {
+                canvas.html.replace("</body>",&format!("{script}</body>"))
+            } else { format!("{}{script}",canvas.html) };
+            std::fs::write(&file,html).unwrap();
+            let output=std::process::Command::new(browser)
+                .args(["--headless","--disable-gpu","--disable-background-networking","--no-first-run",
+                    "--virtual-time-budget=2000","--dump-dom",
+                    &format!("--user-data-dir={}/profile",temp.display()),&format!("file://{}",file.display())])
+                .output().unwrap();
+            std::fs::remove_dir_all(&temp).unwrap();
+            assert!(output.status.success(),"{}",String::from_utf8_lossy(&output.stderr));
+            let dom=String::from_utf8(output.stdout).unwrap();
+            assert!(dom.contains("data-probe=\"picture-and-geometry\""),"canonical={canonical}: {dom}");
+        }
+        assert!(!code.html.contains("data-desegnos-model"));
+        assert!(code.css.contains(before_css), "canonical={canonical}: {}",code.css);
+        assert_eq!(code.js,before_js);
+        let index=code.layer_index().unwrap();
+        let layer=index.roots()[1];
+        assert_eq!(index.get(layer).unwrap().tag,"img");
+        assert_eq!(actual.requests[0].targets,vec![RequestTarget::Element { page,size:Some(size),id:layer }]);
+        if canonical {
+            assert_eq!(desegnos_core::document_layer_projection(actual,page,size,layer).unwrap()
+                .meta.image_source.as_deref(),Some(name));
+        }
+        session.undo().unwrap();
+        assert_eq!(session.project().pages,project.pages);
+        assert_eq!(session.project().reference,project.reference);
+        assert_eq!(session.project().requests,project.requests);
+    }
+}
+
+#[test]
+fn document_reference_roundtrip_keeps_visible_source_and_undoable_request_ownership() {
+    use base64::Engine;
+    use desegnos_core::{DocumentLayerNotes,PageCode,PendingRequest,ReferenceKind,RequestTarget};
+    let mut project=project();
+    let page=page_id(&project);
+    let size=base_size_id(&project);
+    let button=Uuid::new_v4();
+    let neighbor=Uuid::new_v4();
+    let request_id=Uuid::new_v4();
+    let origin=rect(40.,50.,135.,60.);
+    project.pages[0].sizes[0].replace_file_code(Some(PageCode {
+        html:format!(r#"<!doctype html><main><button id="launch" data-d="{button}" data-d-name="Start">Launch</button>
+            <p id="neighbor" data-d="{neighbor}">Unrelated sibling</p></main>"#),
+        css:"#launch{position:absolute;left:40px;top:50px;width:135px;height:60px;color:rgb(17,23,27)} #neighbor{color:#167ca5}".into(),
+        js:"document.querySelector('#launch').addEventListener('click',()=>document.title='button action');".into(),
+    }.into()));
+    project.document_layer_notes.entry(size).or_default().insert(button,DocumentLayerNotes {
+        image_source:Some("Reference metadata".into()),..Default::default()
+    });
+    project.requests.push(PendingRequest { id:request_id,boundary_retry_order:vec![],text:"Edit Launch".into(),
+        attachments:vec![],targets:vec![RequestTarget::Element { page,size:Some(size),id:button }],
+        area:None,requested_at:"test".into() });
+    let mut raw=std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgba8(2,2).write_to(&mut raw,image::ImageFormat::Png).unwrap();
+    let png=format!("data:image/png;base64,{}",base64::engine::general_purpose::STANDARD.encode(raw.into_inner()));
+    let mut session=Session::new(project.clone()).unwrap();
+    session.execute(session.project().revision,Command::MoveDocumentToReference {
+        page_id:page,size_id:size,layer:button,reference_id:Uuid::new_v4(),origin,rect:rect(-180.,75.,135.,60.),preview_data_uri:png,
+    }).unwrap();
+    let moved=session.project().clone();
+    assert!(moved.pages[0].sizes[0].document_source().is_some());
+    let code=moved.pages[0].sizes[0].document_source().unwrap();
+    assert!(code.layer_index().unwrap().get(button).is_none());
+    assert!(code.html.contains("Unrelated sibling"));
+    let item=&moved.reference[0];
+    let ReferenceKind::Image { picture,artwork:Some(artwork),.. }=&item.kind else {
+        panic!("missing authoritative source");
+    };
+    assert!(moved.has_picture(*picture));
+    assert_eq!(artwork.origin,origin);
+    assert_eq!(artwork.notes[&button].image_source.as_deref(),Some("Reference metadata"));
+    assert_eq!(moved.requests[0].targets,vec![RequestTarget::Reference { id:item.id }]);
+    let saved:Project=serde_json::from_slice(&serde_json::to_vec(&moved).unwrap()).unwrap();
+    assert_eq!(saved,moved);
+    saved.validate().unwrap();
+    let strip_js=code.js.clone();
+    session.execute(session.project().revision,Command::PublishCodeDrafts { layouts:vec![desegnos_core::LayoutCodeDraft {
+        page_id:page,size_id:size,html:None,css:None,js:Some(desegnos_core::CodeDraft {
+            expected:strip_js.clone(),text:format!("{strip_js}\nwindow.unrelatedEdit=true;"),
+        }),
+    }] }).unwrap();
+    let conflicting=session.project().clone();
+    assert!(session.execute(session.project().revision,Command::ReferenceToElement {
+        item_id:item.id,page_id:page,size_id:Some(size),rect:rect(205.,170.,135.,60.),
+    }).unwrap_err().0.contains("changed after moving"));
+    assert_eq!(session.project(),&conflicting);
+    session.undo().unwrap();
+    session.execute(session.project().revision,Command::ReferenceToElement {
+        item_id:item.id,page_id:page,size_id:Some(size),rect:rect(205.,170.,135.,60.),
+    }).unwrap();
+    let result=session.project();
+    let restored=result.pages[0].sizes[0].document_source().unwrap();
+    assert!(restored.layer_index().unwrap().get(button).is_some());
+    assert!(restored.html.contains("Unrelated sibling")&&restored.html.contains("Launch"));
+    assert!(restored.css.contains("#167ca5")&&restored.css.contains("165px")&&restored.css.contains("120px"),"{}",restored.css);
+    assert!(restored.js.contains("button action"),"{}",restored.js);
+    assert_eq!(result.document_layer_notes[&size][&button].image_source.as_deref(),Some("Reference metadata"));
+    assert_eq!(result.requests[0].targets,project.requests[0].targets);
+    assert!(result.reference.is_empty());
+    session.undo().unwrap();
+    assert_eq!(session.project().pages,moved.pages);
+    assert_eq!(session.project().reference,moved.reference);
+    assert_eq!(session.project().requests,moved.requests);
+    session.undo().unwrap();
+    assert_eq!(session.project().pages,project.pages);
+    assert_eq!(session.project().reference,project.reference);
+    assert_eq!(session.project().requests,project.requests);
+}
+
+#[test]
+fn copies_canonical_css_at_the_layout_width_without_unrelated_model_or_rules() {
+    use desegnos_core::PageCode;
+    let mut project=project();
+    let page=page_id(&project);
+    let size=base_size_id(&project);
+    let card=Uuid::new_v4();
+    let adjacent=Uuid::new_v4();
+    project.pages[0].sizes[0].replace_file_code(Some(PageCode {
+        html:format!(r#"<main><button class="cta" data-d-name="Project CTA" data-d="{card}">Download</button>
+           <p data-d="{adjacent}" style="outline:7px dotted red">Keep this exact outside the copied layer</p></main>"#),
+        css:".cta{color:#247381;background:conic-gradient(red,blue)} @media(min-width:700px){.cta{letter-spacing:4px}} .cta:hover{opacity:.5}".into(),
+        js:String::new(),
+    }.into()));
+    assert!(project.has_only_document_layouts());
+    let snapshot=project.clone();
+    let css=desegnos_core::element_css_snippet(&project,page,size,card).unwrap();
+    assert!(css.starts_with(".project-cta {"),"{css}");
+    assert!(css.contains("letter-spacing: 4px;"),"{css}");
+    assert!(css.contains("conic-gradient"),"{css}");
+    assert!(!css.contains("dotted")&&!css.contains("opacity"),"{css}");
+    assert_eq!(project,snapshot);
 }

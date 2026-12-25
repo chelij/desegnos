@@ -1,6 +1,5 @@
 // Matched cold/warm editor canvas compilation on a deterministic offline fixture.
 // Run in the normal editor dev profile: cargo run --locked -p desegnos-core --example canvas_compile_benchmark -- 20
-use base64::{Engine as _, engine::general_purpose::STANDARD};
 use desegnos_core::{
     Appearance, BoundaryKind, CanvasDocument, EditorCanvasCompiler, ElementKind, OutputType, Page,
     PageCode, PageSize, Project, Rect, ReferenceItem, ReferenceKind, Viewport, empty_element,
@@ -8,7 +7,6 @@ use desegnos_core::{
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::hint::black_box;
-use std::sync::Arc;
 use std::time::Instant;
 use uuid::Uuid;
 
@@ -58,10 +56,7 @@ fn fixture() -> Project {
         );
         project.pictures.insert(
             id(5, index),
-            Arc::from(format!(
-                "data:image/svg+xml;base64,{}",
-                STANDARD.encode(svg)
-            )),
+            desegnos_core::PictureData::from_bytes("image/svg+xml", svg.into_bytes()).unwrap(),
         );
     }
     for i in 0..PAGES {
@@ -148,7 +143,7 @@ fn fixture() -> Project {
                 elements.push(element);
             }
             assert_eq!(elements.len(), NODES_PER_LAYOUT);
-            sizes.push(PageSize {
+            sizes.push(desegnos_core::StoredPageSize {
                 id: id(3, artboard_n),
                 label: ["Desktop", "Tablet", "Phone"][variant].into(),
                 width,
@@ -158,7 +153,7 @@ fn fixture() -> Project {
                 y: 1660. * i as f64,
                 elements: elements.into(),
                 code: None,
-            });
+            }.into());
         }
         project.pages.push(Page {
             id: id(2, i),
@@ -170,7 +165,7 @@ fn fixture() -> Project {
             path: route(i),
             included: true,
             output: OutputType::Webpage,
-            sizes,
+            sizes: sizes.into(),
             background: "#ffffff".into(),
             appearance: None,
         });
@@ -278,7 +273,7 @@ fn main() {
             let mut project = model.clone();
             let layout = project.pages[0].sizes[variant].id;
             if kind == "code" {
-                project.pages[0].sizes[variant].code = Some(code(0));
+                project.pages[0].sizes[variant].replace_file_code(Some(code(0).into()));
             }
             let mut warm_compiler = EditorCanvasCompiler::default();
             let first = warm_compiler
@@ -298,9 +293,9 @@ fn main() {
                 project.revision += 1;
                 let size = &mut project.pages[0].sizes[variant];
                 if kind == "geometry" {
-                    size.elements[n % BOXES].rect.x += 1.0 + n as f64 * 0.15;
+                    size.legacy_elements_mut()[n % BOXES].rect.x += 1.0 + n as f64 * 0.15;
                 } else {
-                    size.code = Some(code(n));
+                    size.replace_file_code(Some(code(n).into()));
                 }
                 let warm_snapshot = project.clone();
                 let cold_snapshot = project.clone();

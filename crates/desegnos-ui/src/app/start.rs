@@ -72,10 +72,6 @@ fn edited_ago(edited_at_ms: u64) -> String {
     }
 }
 
-fn pressed(event: &KeyDownEvent) -> bool {
-    matches!(event.keystroke.key.as_str(), "enter" | "space" | " ")
-}
-
 impl AppView {
     fn start_handle(&mut self, key: &str, cx: &mut Context<Self>) -> FocusHandle {
         if let Some(handle) = self.start_focus.get(key) {
@@ -96,8 +92,30 @@ impl AppView {
         cx.notify();
     }
 
+    fn blocks_start_actions(command: &str) -> bool {
+        matches!(
+            command,
+            "new_untitled_project"
+                | "open_project"
+                | "open_recent_project"
+                | "recover_project"
+                | "dismiss_recovery"
+                | "switch_project"
+                | "close_project"
+                | "set_project_location"
+        )
+    }
+
     fn start_busy(&self) -> bool {
-        self.native_busy || !self.pending.is_empty() || !self.native_queue.is_empty()
+        self.native_busy
+            || self
+                .pending
+                .iter()
+                .any(|p| Self::blocks_start_actions(&p.command))
+            || self
+                .native_queue
+                .iter()
+                .any(|(command, _, _)| Self::blocks_start_actions(command))
     }
 
     fn recovery_confirmation(ids: &[String], busy: bool, cx: &Context<Self>) -> Div {
@@ -262,18 +280,12 @@ impl AppView {
                     .text_color(t.text)
                     .truncate()
                     .child(label),
-            )
-            .on_click(cx.listener(move |s, _, _, cx| s.new_project(template, cx)));
+            );
         if busy {
             ui::disabled(tile)
         } else {
             tile.track_focus(&handle)
-                .on_key_down(cx.listener(move |s, event: &KeyDownEvent, _, cx| {
-                    if pressed(event) {
-                        cx.stop_propagation();
-                        s.new_project(template, cx);
-                    }
-                }))
+                .on_click(cx.listener(move |s, _, _, cx| s.new_project(template, cx)))
         }
     }
 
@@ -367,7 +379,7 @@ impl AppView {
             .px(px(theme::SPACE_4))
             .rounded(px(theme::RADIUS_SM))
             .border_1()
-            .border_color(t.accent_mix_32)
+            .border_color(t.accent_border_subtle)
             .bg(t.selected)
             .child(icon("home", 16., t.accent_ink));
         nav = nav.child(if narrow {
@@ -415,23 +427,11 @@ impl AppView {
                 ui::disabled(row)
             } else if action == "new" {
                 row.track_focus(&handle)
-                    .on_key_down(cx.listener(|s, event: &KeyDownEvent, _, cx| {
-                        if pressed(event) {
-                            cx.stop_propagation();
-                            s.new_project(CanvasTemplate::Blank, cx);
-                        }
-                    }))
                     .on_click(cx.listener(|s, _, _, cx| {
                         s.new_project(CanvasTemplate::Blank, cx)
                     }))
             } else {
                 row.track_focus(&handle)
-                    .on_key_down(cx.listener(|s, event: &KeyDownEvent, window, cx| {
-                        if pressed(event) {
-                            cx.stop_propagation();
-                            s.open(window, cx);
-                        }
-                    }))
                     .on_click(cx.listener(|s, _, w, cx| s.open(w, cx)))
             });
         }
@@ -489,12 +489,6 @@ impl AppView {
         };
         preferences = preferences.child(
             summary
-                .on_key_down(cx.listener(|s, event: &KeyDownEvent, _, cx| {
-                    if pressed(event) {
-                        cx.stop_propagation();
-                        s.toggle_start_preferences(cx);
-                    }
-                }))
                 .on_click(cx.listener(|s, _, _, cx| s.toggle_start_preferences(cx))),
         );
         if preferences_open {
@@ -530,16 +524,6 @@ impl AppView {
                 .track_focus(&launch_handle)
                 .child(check.mt(px(1.)))
                 .child("Show start page on launch")
-                .on_key_down(cx.listener(|s, event: &KeyDownEvent, _, cx| {
-                    if matches!(event.keystroke.key.as_str(), "space" | " ") {
-                        cx.stop_propagation();
-                        let value = s
-                            .cache
-                            .get("get_app_settings")
-                            .is_none_or(|settings| settings["showStartPage"] != false);
-                        s.invoke("set_show_start_page", json!({"value":!value}), cx);
-                    }
-                }))
                 .on_click(cx.listener(move |s, _, _, cx| {
                     s.invoke("set_show_start_page", json!({"value":!show_start}), cx)
                 }));
@@ -622,20 +606,27 @@ impl AppView {
                 let name = recovery["name"].as_str().unwrap_or("Untitled").to_owned();
                 let edited = edited_ago(recovery["editedAtMs"].as_u64().unwrap_or(0));
                 let saved = recovery["savedPath"].as_str().map(str::to_owned);
-                let subtitle = match &saved {
-                    Some(path) => format!(
-                        "{edited} · {}",
-                        path.rsplit(['/', '\\']).next().unwrap_or(path)
-                    ),
-                    None => format!("{edited} · Never saved"),
+                let location_label = match &saved {
+                    Some(path) => path.rsplit(['/', '\\']).next().unwrap_or(path).to_owned(),
+                    None => "Never saved".to_owned(),
                 };
                 let mut line = div()
                     .id(SharedString::from(format!("recovery-note-{id}")))
-                    .mt(px(3.))
-                    .truncate()
+                    .mt(px(theme::SPACE_1))
+                    .flex()
+                    .items_center()
+                    .gap(px(theme::SPACE_4))
+                    .min_w(px(0.))
                     .text_size(px(theme::TEXT_SM))
-                    .text_color(t.muted)
-                    .child(subtitle);
+                    .child(div().flex_none().text_color(t.muted).child(edited))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .truncate()
+                            .text_color(t.faint)
+                            .child(location_label),
+                    );
                 if let Some(path) = saved {
                     line = line.tooltip(ui::tip(path));
                 }
@@ -797,18 +788,7 @@ impl AppView {
                 let pin_focused = pin_focus.is_focused(window);
                 let forget_focused = forget_focus.is_focused(window);
                 let row_focused = open_focused || pin_focused || forget_focused;
-                let key_open_path = path.clone();
-                let key_pin_path = path.clone();
-                let key_forget_path = path.clone();
                 let row_path = path.clone();
-                let key_action = |action: &'static str, payload: Value| {
-                    cx.listener(move |s, event: &KeyDownEvent, _, cx| {
-                        if pressed(event) {
-                            cx.stop_propagation();
-                            s.invoke(action, payload.clone(), cx);
-                        }
-                    })
-                };
                 let click_action = |action: &'static str, payload: Value| {
                     cx.listener(move |s, _: &ClickEvent, _, cx| {
                         s.invoke(action, payload.clone(), cx)
@@ -855,10 +835,6 @@ impl AppView {
                                 .track_focus(&open_focus)
                                 .when(open_focused, stateful_focus_ring)
                                 .child(name)
-                                .on_key_down(key_action(
-                                    "open_recent_project",
-                                    json!({"path":key_open_path}),
-                                ))
                                 .on_click(click_action(
                                     "open_recent_project",
                                     json!({"path":open_path}),
@@ -902,10 +878,6 @@ impl AppView {
                                         .tooltip(ui::tip(if pinned { "Unpin" } else { "Pin" }))
                                         .track_focus(&pin_focus)
                                         .when(pin_focused, stateful_focus_ring)
-                                        .on_key_down(key_action(
-                                            "set_recent_project_pin",
-                                            json!({"path":key_pin_path,"pinned":!pinned}),
-                                        ))
                                         .on_click(click_action(
                                             "set_recent_project_pin",
                                             json!({"path":pin_path,"pinned":!pinned}),
@@ -925,10 +897,6 @@ impl AppView {
                                     .tooltip(ui::tip("Remove from recent projects"))
                                     .track_focus(&forget_focus)
                                     .when(forget_focused, stateful_focus_ring)
-                                    .on_key_down(key_action(
-                                        "forget_recent_project",
-                                        json!({"path":key_forget_path}),
-                                    ))
                                     .on_click(click_action(
                                         "forget_recent_project",
                                         json!({"path":forget_path}),
@@ -944,6 +912,67 @@ impl AppView {
                     .gap(px(theme::SPACE_4))
                     .child(heading("Recent"))
                     .child(table),
+            );
+        }
+        if self
+            .cache
+            .get("get_app_settings")
+            .is_some_and(|settings| settings.get("diagnosticsOptIn").is_some_and(Value::is_null))
+        {
+            let saving_diag = self
+                .pending
+                .iter()
+                .any(|job| job.command == "set_diagnostics_opt_in");
+            let enable = ui::button("start-diagnostics-enable", "Turn on", cx);
+            let enable = if saving_diag {
+                ui::disabled(enable)
+            } else {
+                enable.on_click(cx.listener(|s, _, _, cx| {
+                    s.invoke("set_diagnostics_opt_in", json!({"value": true}), cx);
+                }))
+            };
+            let decline = ui::button("start-diagnostics-decline", "Keep off", cx);
+            let decline = if saving_diag {
+                ui::disabled(decline)
+            } else {
+                decline.on_click(cx.listener(|s, _, _, cx| {
+                    s.invoke("set_diagnostics_opt_in", json!({"value": false}), cx);
+                }))
+            };
+            inner = inner.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(theme::SPACE_4))
+                    .p(px(theme::SPACE_4))
+                    .rounded(px(theme::RADIUS_MD))
+                    .border_1()
+                    .border_color(t.border_soft)
+                    .bg(t.surface_raised)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(theme::SPACE_1))
+                            .flex_1()
+                            .min_w(px(220.))
+                            .child(
+                                div()
+                                    .text_size(px(theme::TEXT_SM))
+                                    .font_weight(theme::WEIGHT_SEMIBOLD)
+                                    .text_color(t.text)
+                                    .child("Crash and error reporting"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(theme::TEXT_XS))
+                                    .text_color(t.muted)
+                                    .child("Off by default. Turn it on to save scrubbed crash and error details locally; reports never include prompts, site content, keys, or file paths."),
+                            ),
+                    )
+                    .child(div().flex().items_center().gap(px(theme::SPACE_2)).child(enable).child(decline)),
             );
         }
         let content = div()

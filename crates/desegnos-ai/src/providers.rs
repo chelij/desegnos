@@ -4,7 +4,7 @@ use crate::{
     MAX_OUTPUT_BYTES, MAX_REQUEST_BYTES, ModelInfo, OpenAiClient, ProviderError,
     ProviderProgress, ProviderResponse, ProviderSettings, ReasoningEffort, Result,
     SubmissionOutcome, TokenUsage,
-    sse::{MAX_STREAM_BYTES, SseDecoder},
+    sse::MAX_STREAM_BYTES, transport::{AnthropicUsage, LlmTransport, chat_usage, reasoning_effort_for_turn, route_suffix},
 };
 use desegnos_core::{GenerationCapabilities, GenerationMode, RequirementsSnapshot};
 use serde::{Deserialize, Serialize};
@@ -58,6 +58,10 @@ pub fn custom_endpoint(settings: &ProviderSettings) -> Result<String> {
         .as_deref()
         .unwrap_or("https://api.openai.com/v1")
         .trim();
+    validated_endpoint(value)
+}
+pub(crate) fn validated_endpoint(value: &str) -> Result<String> {
+    let value = value.trim();
     if value.len() > desegnos_core::limits::MAX_HTTP_URL_BYTES
         || value.chars().any(char::is_control)
     {
@@ -340,6 +344,7 @@ fn deepseek_catalogue() -> Vec<ModelInfo> {
         context_window_tokens: DEEPSEEK_CONTEXT_TOKENS,
         long_context_input_usd_per_million: input,
         long_context_output_usd_per_million: output,
+        supports_vision: Some(id != "deepseek-v4-pro"),
         ..Default::default()
     })
     .collect()
@@ -367,6 +372,7 @@ fn priced_model(
         context_window_tokens: context,
         long_context_input_usd_per_million: ceiling.0,
         long_context_output_usd_per_million: ceiling.1,
+        supports_vision: Some(true),
         ..Default::default()
     }]
 }
@@ -499,6 +505,10 @@ impl ProviderClient {
                     &endpoint,
                     endpoint.starts_with("https:"),
                 )?)
+            }
+            _ if !id.spec().fixed_endpoint && settings.endpoint.is_some() => {
+                let endpoint = custom_endpoint(settings)?;
+                Backend::Key(KeyAdapter::build(id, &endpoint, endpoint.starts_with("https:"))?)
             }
             _ => Backend::Key(KeyAdapter::new(id)?),
         };
@@ -662,24 +672,12 @@ impl KeyAdapter {
     }
 
     fn build(id: ProviderId, endpoint: &str, https: bool) -> Result<Self> {
-        let client = crate::net::hardened_client(https)
-            .timeout(DEADLINE)
-            .read_timeout(PROVIDER_IDLE)
-            .connect_timeout(crate::net::CONNECT_TIMEOUT)
-            .build()
-            .map_err(|_| ProviderError::before(ErrorKind::Transport))?;
+        let client = LlmTransport::client(https)?;
         Ok(Self {
             id,
             client,
             endpoint: endpoint.into(),
         })
-    }
-    fn authorized(
-        &self,
-        request: reqwest::RequestBuilder,
-        key: &ApiKey,
-    ) -> Result<reqwest::RequestBuilder> {
-        crate::model_discovery::authorize(self.id, request, key)
     }
     async fn test_access(
         &self,
@@ -728,78 +726,44 @@ impl KeyAdapter {
             return Ok(GenerationPlan::Proceed);
         }
         let body = search_plan_body(
-        request.settings,
-        instructions,
-        request.allow_question,
-        request.image,
-    )?;
-        if body.len() > MAX_REQUEST_BYTES
-            || request.key.appears_in(
-                std::str::from_utf8(&body)
-                    .map_err(|_| ProviderError::before(ErrorKind::InvalidRequirements))?,
-            )
-        {
-            return Err(ProviderError::before(ErrorKind::InputLimit));
-        }
+            self.id,
+            request.settings,
+            instructions,
+            request.allow_question,
+            request.image,
+        )?;
         let path = match self.id {
             ProviderId::OpencodeGo => format!("{}/openai/v1/chat/completions", self.endpoint),
-            _ => format!("{}/chat/completions", self.endpoint),
+            _ => route_suffix(&self.endpoint, "/chat/completions"),
         };
         let deadline = tokio::time::Instant::now() + SEARCH_PLAN_DEADLINE;
-        let request_builder = self
-            .client
-            .post(path)
-            .header("content-type", "application/json")
-            .header("accept", "text/event-stream")
-            .body(body);
-        let request_builder = if self.id == ProviderId::OpencodeGo {
-            request_builder.header("x-opencode-session", format!("ses_{}", uuid::Uuid::new_v4().simple()))
-        } else {
-            request_builder
-        };
-        let request_builder = self.authorized(request_builder, request.key)?;
-        let mut response = crate::retry::send(
-            request_builder,
-            request.cancellation,
-            crate::retry::RetryPolicy::new(deadline, crate::net::PROBE_IDLE, SEARCH_PLAN_MAX_STREAM_BYTES),
+        let session = (self.id == ProviderId::OpencodeGo)
+            .then(|| format!("ses_{}", uuid::Uuid::new_v4().simple()));
+        let mut response = LlmTransport::send_compatible(
+            |body| LlmTransport::post(&self.client, &path, self.id, request.key,
+                session.as_deref(), "text/event-stream", body),
+            body, request.key, request.cancellation,
+            crate::retry::RetryPolicy::new(deadline, PROBE_IDLE, SEARCH_PLAN_MAX_STREAM_BYTES),
             &|_| {},
-        )
-        .await?;
+        ).await?;
         if !response.status().is_success() {
             return Err(read_http_error(&mut response, request.key, request.cancellation, deadline).await);
         }
-        if !is_event_stream(&response) {
+        if !LlmTransport::is_event_stream(&response) {
             return Err(failure(ErrorKind::UnexpectedResponseFormat));
         }
-        let mut decoder = SseDecoder::default();
         let mut stream = SearchPlanStream::new();
-        let mut bytes = 0usize;
-        loop {
-            let chunk = crate::net::next_chunk(
-                &mut response,
-                request.cancellation,
-                deadline,
-                crate::net::PROBE_IDLE,
-            )
-            .await
-            .map_err(|failure| stream.error(failure.kind()))?;
-            let Some(chunk) = chunk else {
-                break;
-            };
-            bytes = bytes
-                .checked_add(chunk.len())
-                .ok_or_else(|| stream.error(ErrorKind::OutputLimit))?;
-            if bytes > SEARCH_PLAN_MAX_STREAM_BYTES {
-                return Err(stream.error(ErrorKind::OutputLimit));
-            }
-            for frame in decoder.push(&chunk)? {
+        let mut frames = LlmTransport::sse(
+            &mut response, request.cancellation, deadline, PROBE_IDLE, SEARCH_PLAN_MAX_STREAM_BYTES,
+        )?;
+        while let Some(batch) = frames.next().await.map_err(|failure| stream.error(failure.kind))? {
+            for frame in batch {
                 if request.key.appears_in(&frame.data) {
                     return Err(stream.error(ErrorKind::Malformed));
                 }
                 stream.accept(&frame.data)?;
             }
         }
-        decoder.finish()?;
         if request.cancellation.is_cancelled() {
             return Err(stream.error(ErrorKind::Cancelled));
         }
@@ -815,69 +779,39 @@ impl KeyAdapter {
         progress: &(dyn Fn(ProviderProgress) + Send + Sync),
     ) -> Result<ProviderResponse> {
         let body = foreign_wire(self.id, &common, s)?;
-        if body.len() > MAX_REQUEST_BYTES
-            || key.appears_in(
-                std::str::from_utf8(&body)
-                    .map_err(|_| ProviderError::before(ErrorKind::InvalidRequirements))?,
-            )
-        {
-            return Err(ProviderError::before(ErrorKind::InputLimit));
-        }
         let path = match self.id.wire_protocol()? {
-            WireProtocol::Anthropic => format!("{}/messages", self.endpoint),
+            WireProtocol::Anthropic => route_suffix(&self.endpoint, "/messages"),
             WireProtocol::Chat { .. } if self.id == ProviderId::OpencodeGo => {
                 format!("{}/openai/v1/chat/completions", self.endpoint)
             }
-            WireProtocol::Chat { .. } => format!("{}/chat/completions", self.endpoint),
+            WireProtocol::Chat { .. } => route_suffix(&self.endpoint, "/chat/completions"),
             WireProtocol::Google => format!(
                 "{}/models/{}:streamGenerateContent?alt=sse",
                 self.endpoint, s.model
             ),
         };
         let deadline = tokio::time::Instant::now() + DEADLINE;
-        let mut request = self
-            .client
-            .post(path)
-            .header("content-type", "application/json")
-            .header("accept", "text/event-stream")
-            .body(body);
-        if self.id == ProviderId::OpencodeGo {
-            request = request.header(
-                "x-opencode-session",
-                format!("ses_{}", common.job_id.simple()),
-            );
-        }
-        let request = self.authorized(request, key)?;
-        let mut response = crate::retry::send(
-            request,
-            cancel,
+        let session = (self.id == ProviderId::OpencodeGo)
+            .then(|| format!("ses_{}", common.job_id.simple()));
+        let mut response = LlmTransport::send_compatible(
+            |body| LlmTransport::post(&self.client, &path, self.id, key,
+                session.as_deref(), "text/event-stream", body),
+            body, key, cancel,
             crate::retry::RetryPolicy::new(deadline, PROVIDER_IDLE, MAX_STREAM_BYTES),
             progress,
-        )
-        .await?;
+        ).await?;
         if !response.status().is_success() {
             return Err(read_http_error(&mut response, key, cancel, deadline).await);
         }
-        if !is_event_stream(&response) {
+        if !LlmTransport::is_event_stream(&response) {
             return Err(failure(ErrorKind::UnexpectedResponseFormat));
         }
-        let mut decoder = SseDecoder::default();
         let mut stream = ForeignStream::new(self.id);
-        let mut bytes = 0usize;
-        loop {
-            let chunk = crate::net::next_chunk(&mut response, cancel, deadline, PROVIDER_IDLE)
-                .await
-                .map_err(|failure| stream.error(failure.kind()))?;
-            let Some(chunk) = chunk else {
-                break;
-            };
-            bytes = bytes
-                .checked_add(chunk.len())
-                .ok_or_else(|| stream.error(ErrorKind::OutputLimit))?;
-            if bytes > MAX_STREAM_BYTES {
-                return Err(stream.error(ErrorKind::OutputLimit));
-            }
-            for frame in decoder.push(&chunk)? {
+        let mut frames = LlmTransport::sse(
+            &mut response, cancel, deadline, PROVIDER_IDLE, MAX_STREAM_BYTES,
+        )?;
+        while let Some(batch) = frames.next().await.map_err(|failure| stream.error(failure.kind))? {
+            for frame in batch {
                 if key.appears_in(&frame.data) {
                     return Err(stream.error(ErrorKind::Malformed));
                 }
@@ -913,14 +847,13 @@ impl KeyAdapter {
                 return Err(stream.error(ErrorKind::Malformed));
             }
             progress(ProviderProgress::stream(
-                bytes,
+                frames.bytes,
                 stream.response_id.clone(),
                 stream.searches,
                 stream.citations,
                 std::mem::take(&mut stream.text_delta),
             ));
         }
-        decoder.finish()?;
         if cancel.is_cancelled() {
             return Err(stream.error(ErrorKind::Cancelled));
         }
@@ -985,18 +918,6 @@ impl KeyAdapter {
     }
 }
 
-fn is_event_stream(response: &crate::retry::RetryResponse) -> bool {
-    response
-        .headers()
-        .get("content-type")
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| {
-            value.split(';')
-                .next()
-                .is_some_and(|media| media.trim().eq_ignore_ascii_case("text/event-stream"))
-        })
-}
-
 fn failure(kind: ErrorKind) -> ProviderError {
     ProviderError::new(kind, SubmissionOutcome::Unknown)
 }
@@ -1011,7 +932,7 @@ pub(crate) fn http_error(status: u16) -> ProviderError {
     error
 }
 
-async fn read_http_error(
+pub(crate) async fn read_http_error(
     response: &mut crate::retry::RetryResponse,
     key: &ApiKey,
     cancel: &CancellationToken,
@@ -1024,6 +945,7 @@ async fn read_http_error(
     } = crate::net::ErrorHead::of(response);
     let body = match crate::net::bounded_body(response, ERROR_BODY_LIMIT, cancel, deadline).await {
         Ok(body) => body,
+        Err(error) if error.kind == ErrorKind::Cancelled => return error,
         Err(_) => {
             return http_error(status).with_provider_metadata(
                 key,
@@ -1238,12 +1160,8 @@ fn chat_body(
     };
     let mut body = json!({"model":s.model,"stream":true,"stream_options":{"include_usage":true},"max_tokens":s.max_output_tokens,
         "messages":[{"role":"system","content":system},{"role":"user","content":content}],"response_format":response_format});
-    if s.reasoning_effort.as_str() != "none" {
-        body["reasoning_effort"] = json!(if id == ProviderId::Deepseek {
-            deepseek_reasoning_effort(&s.reasoning_effort)
-        } else {
-            s.reasoning_effort.as_str()
-        });
+    if let Some(effort) = reasoning_effort_for_turn(id, s) {
+        body["reasoning_effort"] = json!(effort);
     }
     if require_parameters {
         body["provider"] = json!({"require_parameters":true,"allow_fallbacks":false});
@@ -1326,6 +1244,7 @@ pub fn deepseek_reasoning_effort(effort: &ReasoningEffort) -> &'static str {
 }
 
 fn search_plan_body(
+    id: ProviderId,
     settings: &ProviderSettings,
     instructions: &str,
     allow_question: bool,
@@ -1407,8 +1326,8 @@ fn search_plan_body(
         "tools": tools,
         "tool_choice": "auto"
     });
-    if settings.reasoning_effort.as_str() != "none" {
-        body["reasoning_effort"] = json!(settings.reasoning_effort.as_str());
+    if let Some(effort) = reasoning_effort_for_turn(id, settings) {
+        body["reasoning_effort"] = json!(effort);
     }
     crate::schema_wire::serialize_body(&body)
         .map_err(|_| ProviderError::before(ErrorKind::InvalidRequirements))
@@ -1708,7 +1627,7 @@ struct ForeignStream {
     text: String,
     text_delta: String,
     usage: Option<TokenUsage>,
-    anthropic_tokens: [u64; 4],
+    anthropic_tokens: AnthropicUsage,
     blocks: BTreeMap<u64, Block>,
     result: Option<u64>,
     state: StreamState,
@@ -1723,7 +1642,7 @@ impl ForeignStream {
             text: String::new(),
             text_delta: String::new(),
             usage: None,
-            anthropic_tokens: [0; 4],
+            anthropic_tokens: AnthropicUsage::default(),
             blocks: BTreeMap::new(),
             result: None,
             state: StreamState::Open,
@@ -1773,10 +1692,7 @@ impl ForeignStream {
                     .as_str()
                     .filter(|s| s.len() <= 256)
                     .map(str::to_owned);
-                self.usage = Some(anthropic_usage(
-                    &v["message"]["usage"],
-                    &mut self.anthropic_tokens,
-                )?);
+                self.usage = self.anthropic_tokens.absorb(&v["message"]["usage"])?;
             }
             Some("content_block_start") => {
                 let i = v["index"]
@@ -1867,7 +1783,7 @@ impl ForeignStream {
                 {
                     return Err(self.error(ErrorKind::Incomplete));
                 }
-                self.usage = Some(anthropic_usage(&v["usage"], &mut self.anthropic_tokens)?);
+                self.usage = self.anthropic_tokens.absorb(&v["usage"])?;
                 self.state = StreamState::Stopped;
             }
             Some("message_stop") => {
@@ -1974,27 +1890,8 @@ impl ForeignStream {
             }
             self.response_id = Some(id.into());
         }
-        if let Some(usage) = value.get("usage").filter(|usage| !usage.is_null()) {
-            let input = usage["prompt_tokens"]
-                .as_u64()
-                .ok_or_else(|| self.error(ErrorKind::Malformed))?;
-            let output = usage["completion_tokens"]
-                .as_u64()
-                .ok_or_else(|| self.error(ErrorKind::Malformed))?;
-            let total = input
-                .checked_add(output)
-                .ok_or_else(|| self.error(ErrorKind::Malformed))?;
-            if usage
-                .get("total_tokens")
-                .is_some_and(|reported| reported.as_u64() != Some(total))
-            {
-                return Err(self.error(ErrorKind::Malformed));
-            }
-            self.usage = Some(TokenUsage {
-                input_tokens: input,
-                output_tokens: output,
-                total_tokens: total,
-            });
+        if let Some(usage) = chat_usage(&value).map_err(|error| self.error(error.kind))? {
+            self.usage = Some(usage);
         }
         let Some(choice) = single_choice_gate(&value, self.state.stopped()) else {
             return Err(self.error(ErrorKind::Malformed));
@@ -2071,36 +1968,6 @@ impl ForeignStream {
         })
     }
 }
-fn anthropic_usage(v: &Value, counts: &mut [u64; 4]) -> Result<TokenUsage> {
-    for (index, name) in [
-        "input_tokens",
-        "cache_creation_input_tokens",
-        "cache_read_input_tokens",
-        "output_tokens",
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        if let Some(value) = v.get(name) {
-            counts[index] = value
-                .as_u64()
-                .ok_or_else(|| failure(ErrorKind::Malformed))?;
-        }
-    }
-    let input = counts[0]
-        .checked_add(counts[1])
-        .and_then(|v| v.checked_add(counts[2]))
-        .ok_or_else(|| failure(ErrorKind::Malformed))?;
-    let output = counts[3];
-    Ok(TokenUsage {
-        input_tokens: input,
-        output_tokens: output,
-        total_tokens: input
-            .checked_add(output)
-            .ok_or_else(|| failure(ErrorKind::Malformed))?,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2375,10 +2242,10 @@ mod tests {
                 socket.write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{data}",data.len()).as_bytes()).await.unwrap();
                 bytes
             });
-            let snapshot = crate::tests::snapshot(GenerationMode::Strict);
+            let snapshot = crate::tests::snapshot(GenerationMode::Element);
             let schema = desegnos_core::candidate_schema();
             let mut packet =
-                crate::request::request_content(&snapshot, GenerationMode::Strict, &schema)
+                crate::request::request_content(&snapshot, GenerationMode::Element, &schema)
                     .unwrap();
             packet.web_search = false;
             packet.parts.push(RequestPart::Image {
@@ -2417,7 +2284,7 @@ mod tests {
                 KeyAdapter::build(provider, &endpoint, false).unwrap()
             };
             let mut sent =
-                crate::request::request_content(&snapshot, GenerationMode::Strict, &schema)
+                crate::request::request_content(&snapshot, GenerationMode::Element, &schema)
                     .unwrap();
             sent.web_search = false;
             sent.parts.push(RequestPart::Image {
@@ -2805,11 +2672,11 @@ mod tests {
     }
     #[test]
     fn task_content_preserves_documents_metadata_images_and_search_in_each_wire_format() {
-        let snapshot = crate::tests::snapshot(GenerationMode::Strict);
+        let snapshot = crate::tests::snapshot(GenerationMode::Element);
         let schema = desegnos_core::candidate_schema();
         let image_uri = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
         let mut packet =
-            crate::request::request_content(&snapshot, GenerationMode::Strict, &schema).unwrap();
+            crate::request::request_content(&snapshot, GenerationMode::Element, &schema).unwrap();
         packet.parts.push(RequestPart::Image {
             uri: image_uri.into(),
             detail: "low",
@@ -2870,7 +2737,7 @@ mod tests {
 
     #[test]
     fn foreign_preflight_rejects_invalid_settings_packets_and_budgets() {
-        let snapshot = crate::tests::snapshot(GenerationMode::Strict);
+        let snapshot = crate::tests::snapshot(GenerationMode::Element);
         let schema = desegnos_core::candidate_schema();
         for id in [ProviderId::Anthropic, ProviderId::Google] {
             let client = ProviderClient::new(id, OpenAiClient::new().unwrap()).unwrap();
@@ -2884,11 +2751,11 @@ mod tests {
                 )
             };
             let settings = id.defaults();
-            assert!(estimate(&snapshot, GenerationMode::Strict, &settings).is_ok());
+            assert!(estimate(&snapshot, GenerationMode::Element, &settings).is_ok());
             let mut invalid = settings.clone();
             invalid.max_output_tokens = 0;
             assert_eq!(
-                estimate(&snapshot, GenerationMode::Strict, &invalid)
+                estimate(&snapshot, GenerationMode::Element, &invalid)
                     .unwrap_err()
                     .kind,
                 ErrorKind::InvalidSettings
@@ -2896,7 +2763,7 @@ mod tests {
             invalid = settings.clone();
             invalid.spending_limit_usd = f64::NAN;
             assert_eq!(
-                estimate(&snapshot, GenerationMode::Strict, &invalid)
+                estimate(&snapshot, GenerationMode::Element, &invalid)
                     .unwrap_err()
                     .kind,
                 ErrorKind::InvalidSettings
@@ -2904,13 +2771,13 @@ mod tests {
             invalid = settings.clone();
             invalid.spending_limit_usd = 0.000001;
             assert_eq!(
-                estimate(&snapshot, GenerationMode::Strict, &invalid)
+                estimate(&snapshot, GenerationMode::Element, &invalid)
                     .unwrap_err()
                     .kind,
                 ErrorKind::SpendingLimit
             );
             assert_eq!(
-                estimate(&snapshot, GenerationMode::Fuzzy, &settings)
+                estimate(&snapshot, GenerationMode::Page, &settings)
                     .unwrap_err()
                     .kind,
                 ErrorKind::InvalidRequirements
@@ -2918,7 +2785,7 @@ mod tests {
             let mut changed = snapshot.clone();
             changed.markdown.push('!');
             assert_eq!(
-                estimate(&changed, GenerationMode::Strict, &settings)
+                estimate(&changed, GenerationMode::Element, &settings)
                     .unwrap_err()
                     .kind,
                 ErrorKind::InvalidRequirements
@@ -2984,13 +2851,13 @@ mod tests {
                 }),
                 ..id.defaults()
             };
-            let frozen = crate::tests::snapshot(GenerationMode::Strict);
+            let frozen = crate::tests::snapshot(GenerationMode::Element);
             let response = client
                 .generate(
                     crate::GenerationRequest {
                         authentication: AuthenticationMethod::ApiKey,
                         snapshot: &frozen,
-                        mode: GenerationMode::Strict,
+                        mode: GenerationMode::Element,
                         schema: &desegnos_core::candidate_schema(),
                         settings: &settings,
                         key: &ApiKey::new("private-fixture-credential".into()).unwrap(),
@@ -3277,7 +3144,7 @@ mod search_plan_tests {
         let settings = ProviderSettings {
             model: "local-model".into(),
             endpoint: Some(server.endpoint.clone()),
-            reasoning_effort: ReasoningEffort::Other("none".into()),
+            reasoning_effort: ReasoningEffort::Low,
             ..ProviderId::Local.defaults()
         };
         let client = ProviderClient::with_settings(
@@ -3307,6 +3174,7 @@ mod search_plan_tests {
         assert_eq!(wire["tools"][0]["function"]["name"], "search_web");
         assert_eq!(wire["tool_choice"], "auto");
         assert_eq!(wire["max_tokens"], SEARCH_PLAN_MAX_TOKENS);
+        assert!(wire.get("reasoning_effort").is_none());
         assert_eq!(
             wire["messages"][1]["content"],
             "make it feel like Stripe homepage"

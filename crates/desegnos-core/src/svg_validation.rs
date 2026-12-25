@@ -242,9 +242,12 @@ fn apply_scheme_to_condition(
         return match condition {
             MediaCondition::Not(inner) => apply_scheme_to_condition(inner, scheme),
             MediaCondition::Operation { conditions, .. } => {
-                conditions.iter_mut().fold(false, |changed, condition| {
-                    apply_scheme_to_condition(condition, scheme) || changed
-                })
+                let mut changed = false;
+                for condition in conditions {
+                    // Every condition needs rewriting, even if an earlier one matched.
+                    changed |= apply_scheme_to_condition(condition, scheme);
+                }
+                changed
             }
             _ => false,
         };
@@ -270,7 +273,7 @@ mod tests {
     fn svg_scheme_resolution_preserves_other_media_conditions() {
         let source = br#"<svg xmlns="http://www.w3.org/2000/svg"><style><![CDATA[
             @media (prefers-color-scheme: dark) and (min-width: 40px) { rect { fill: red } }
-            @media (prefers-color-scheme: light) { rect { fill: blue } }
+            @media (prefers-color-scheme: light) or (prefers-color-scheme: dark) { rect { fill: blue } }
         ]]></style><rect width="100" height="20"/></svg>"#;
         for scheme in ["dark", "light"] {
             let resolved = super::svg_for_scheme(source, scheme).unwrap();

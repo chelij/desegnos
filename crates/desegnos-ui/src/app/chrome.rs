@@ -37,6 +37,7 @@ impl AppView {
         if panel == "grid" && self.panel != Some(panel) {
             self.reset_grid_draft();
         }
+        if panel=="assets" && self.panel!=Some(panel){self.asset_scroll.set_offset(point(px(0.),px(0.)));}
         self.panel = Some(panel);
         match panel {
             "history" => self.refresh_version_history(cx),
@@ -134,23 +135,6 @@ impl AppView {
         self.cache.get("generation").cloned().unwrap_or(Value::Null)
     }
 
-    fn generation_working(&self) -> bool {
-        matches!(
-            self.generation_job()["status"].as_str(),
-            Some("generating" | "ready" | "blocked" | "applying")
-        ) || self.pending.iter().any(|p| {
-            matches!(
-                p.command.as_str(),
-                "prepare_generation"
-                    | "start_generation"
-                    | "retry_generation"
-                    | "apply_generation"
-                    | "discard_generation"
-                    | "cancel_generation"
-            )
-        })
-    }
-
     pub(super) fn nothing_to_generate(&self) -> bool {
         !(self.workspace["canGenerateFromBrief"] == true
             || self
@@ -161,7 +145,7 @@ impl AppView {
                 .any(|r| !r.text.trim().is_empty()))
     }
 
-    fn toggle_panel(&mut self, panel: &'static str, cx: &mut Context<Self>) {
+    pub(super) fn toggle_panel(&mut self, panel: &'static str, cx: &mut Context<Self>) {
         if self.panel == Some(panel) {
             self.panel = None;
             cx.notify();
@@ -231,7 +215,7 @@ impl AppView {
                 let id = tab["id"].as_str().unwrap_or_default().to_owned();
                 let name = tab["name"].as_str().unwrap_or("Untitled").to_owned();
                 let active = tab["active"] == true;
-                let dirty = tab["dirty"] == true;
+                let dirty = tab["dirty"] == true || self.has_code_drafts_for(&tab["id"]);
                 let group = SharedString::from(format!("project-tab-{id}"));
                 let switch = id.clone();
                 let close = id.clone();
@@ -265,7 +249,13 @@ impl AppView {
                     .gap(px(theme::SPACE_2))
                     .pl(px(theme::SPACE_3))
                     .pr(px(theme::SPACE_2))
+                    .rounded(px(theme::RADIUS_SM))
+                    .border_1()
+                    .border_color(rgba(0x00000000))
                     .cursor_pointer()
+                    .focusable()
+                    .tab_stop(true)
+                    .focus(move |s| s.border_color(t.accent))
                     .tooltip(ui::tip(name.clone()))
                     .child(
                         div()
@@ -292,11 +282,14 @@ impl AppView {
                     );
                 }
                 row = row
-                    .child(label.on_click(cx.listener(move |s, _, _, cx| {
-                        s.flush_properties(cx);
-                        s.home = false;
-                        s.invoke("switch_project", json!({"projectId":switch}), cx);
-                    })))
+                    .child(
+                        label
+                            .on_click(cx.listener(move |s, _, _, cx| {
+                                s.flush_properties(cx);
+                                s.home = false;
+                                s.invoke("switch_project", json!({"projectId":switch}), cx);
+                            })),
+                    )
                     .child(
                         ui::icon_button_sm(
                             SharedString::from(format!("close-tab-{id}")),
@@ -330,22 +323,37 @@ impl AppView {
             )
             .tooltip(ui::tip("Editor menu"))
             .track_focus(&self.menu_focus)
+            .capture_any_mouse_down(cx.listener(|s, e: &MouseDownEvent, window, cx| {
+                if e.button == MouseButton::Left && s.panel != Some("menu") {
+                    s.capture_history_trigger_focus(window, cx);
+                    if s.history_trigger_local { window.prevent_default(); }
+                }
+            }))
             .on_key_down(cx.listener(|s, event: &KeyDownEvent, window, cx| {
                 if s.panel == Some("menu") {
                     return;
                 }
                 let key = normalized(event.keystroke.key.as_str());
-                if matches!(key.as_str(), "down" | "up" | "enter") {
+                if matches!(key.as_str(), "down" | "up") {
                     cx.stop_propagation();
+                    s.capture_history_trigger_focus(window, cx);
                     window.focus(&s.menu_focus);
                     s.open_menu(key == "up", cx);
                 }
             }));
-        bar = bar.child(menu.on_click(cx.listener(|s, _, window, cx| {
+        bar = bar.child(menu.on_click(cx.listener(|s, event: &ClickEvent, window, cx| {
+            let keyboard = matches!(event, ClickEvent::Keyboard(_));
             if s.panel == Some("menu") {
-                s.close_menu(window, cx);
+                if keyboard {
+                    // GPUI delivers Enter/Space once on key-up. While open,
+                    // activate the highlighted row, rather than the trigger.
+                    s.activate_highlighted_menu_row(window, cx);
+                } else {
+                    s.close_menu(window, cx);
+                }
             } else {
-                window.focus(&s.menu_focus);
+                if keyboard { s.capture_history_trigger_focus(window, cx); }
+                if !s.history_trigger_local { window.focus(&s.menu_focus); }
                 s.open_menu(false, cx);
             }
         })));
@@ -356,24 +364,22 @@ impl AppView {
             .gap(px(theme::SPACE_1))
             .ml_auto();
         let dark = gpui_component::Theme::global(cx).is_dark();
-        if on_start || !project_open {
-            actions = actions.child(
-                ui::tinted_icon_button(
-                    "bar-theme",
-                    if dark { "sun" } else { "moon" },
-                    t.muted,
+        actions = actions.child(
+            ui::tinted_icon_button(
+                "bar-theme",
+                if dark { "sun" } else { "moon" },
+                t.muted,
+                cx,
+            )
+            .tooltip(ui::tip(if dark { "Light mode" } else { "Dark mode" }))
+            .on_click(cx.listener(move |s, _, _, cx| {
+                s.invoke(
+                    "set_editor_theme",
+                    json!({"value":if dark {"light"} else {"dark"}}),
                     cx,
-                )
-                    .tooltip(ui::tip(if dark { "Light mode" } else { "Dark mode" }))
-                    .on_click(cx.listener(move |s, _, _, cx| {
-                        s.invoke(
-                            "set_editor_theme",
-                            json!({"value":if dark {"light"} else {"dark"}}),
-                            cx,
-                        );
-                    })),
-            );
-        }
+                );
+            })),
+        );
         let ai_connected = self.ai_connected();
         if project_open {
             let import = ui::labeled_icon("bar-import", "folder", "Import", compact, cx);
@@ -389,40 +395,65 @@ impl AppView {
             );
         }
         if !on_start && project_open {
-            let can_undo = self.workspace["canUndo"] == true && !self.native_busy;
-            let can_redo = self.workspace["canRedo"] == true && !self.native_busy;
+            let local_history = !self.input_router.has_active_gesture()
+                && (self.fields.has_focused_text_input(window, cx) || self.code_has_focus(window, cx)
+                    || self.preview_has_focus(window) || self.cef_inline_editing());
+            let can_undo = local_history || self.can_undo_action();
+            let can_redo = local_history || self.can_redo_action();
             let undo = ui::icon_button("bar-undo", "undo", cx).tooltip(ui::tip(format!(
-                "Undo · {}",
+                "{} · {}",
+                if local_history { "Undo".into() } else { self.history_label(false) },
                 super::actions::shortcut_label("undo")
             )));
             let undo = if can_undo { undo } else { ui::disabled(undo) };
             let undo = if can_undo {
-                undo.on_click(cx.listener(|s, _, _, cx| s.undo(cx)))
+                undo
+                    .capture_any_mouse_down(cx.listener(|_, e: &MouseDownEvent, window, _| {
+                        if e.button == MouseButton::Left {
+                            window.prevent_default();
+                        }
+                    }))
+                    // Focused GPUI buttons already emit one click on Enter/Space.
+                    .on_click(cx.listener(|s, _, window, cx| { s.route_history(false, false, window, cx); }))
             } else {
                 undo
             };
             let redo = ui::icon_button("bar-redo", "redo", cx).tooltip(ui::tip(format!(
-                "Redo · {}",
+                "{} · {}",
+                if local_history { "Redo".into() } else { self.history_label(true) },
                 super::actions::shortcut_label("redo")
             )));
             let redo = if can_redo { redo } else { ui::disabled(redo) };
             let redo = if can_redo {
-                redo.on_click(cx.listener(|s, _, _, cx| s.redo(cx)))
+                redo
+                    .capture_any_mouse_down(cx.listener(|_, e: &MouseDownEvent, window, _| {
+                        if e.button == MouseButton::Left {
+                            window.prevent_default();
+                        }
+                    }))
+                    // Focused GPUI buttons already emit one click on Enter/Space.
+                    .on_click(cx.listener(|s, _, window, cx| { s.route_history(true, false, window, cx); }))
             } else {
                 redo
             };
-            let history = ui::icon_button("bar-history", "history", cx)
-                .tooltip(ui::tip("History and alternatives"));
-            let history = if self.panel == Some("history") {
-                ui::active(history, cx)
+            let (pause_icon, pause_label, pause_tip) = if self.canvas_paused {
+                ("play", "Resume", "Resume live canvas")
             } else {
-                history
+                ("pause", "Pause", "Pause live canvas")
+            };
+            let pause = ui::labeled_icon("bar-pause", pause_icon, pause_label, compact, cx)
+                .when(!compact, |d| d.min_w(px(78.)).justify_center())
+                .tooltip(ui::tip(pause_tip));
+            let pause = if self.canvas_paused {
+                ui::active(pause, cx)
+            } else {
+                pause
             };
             actions = actions
                 .child(undo)
                 .child(redo)
-                .child(history.on_click(
-                    cx.listener(|s, _, _, cx| s.toggle_panel("history", cx)),
+                .child(pause.on_click(
+                    cx.listener(|s, _, _, cx| s.toggle_canvas_pause(cx)),
                 ));
             let preview_open = self.preview_open();
             let playing = self.play.is_some();
@@ -460,9 +491,10 @@ impl AppView {
                 actions.child(export.on_click(cx.listener(|s, _, _, cx| s.show_panel("export", cx))));
         }
         if !ai_connected && !self.showing_settings(SettingsSection::Ai) {
+            let compact_ai = compact
+                || (!on_start && project_open && f32::from(window.viewport_size().width) <= 1360.);
             actions = actions.child(
-                ui::button("bar-connect-ai", "Connect AI", cx)
-                    .px(px(theme::SPACE_4))
+                ui::labeled_icon("bar-connect-ai", "tool-request", "Connect AI", compact_ai, cx)
                     .border_color(rgba(0x00000000))
                     .tooltip(ui::tip("Connect AI to generate"))
                     .on_click(cx.listener(|s, _, _, cx| s.open_settings(SettingsSection::Ai, cx))),
@@ -476,7 +508,6 @@ impl AppView {
         let project = self.workspace["project"].is_object();
         let can_edit = project && !on_start;
         let recovery = self.recoveries();
-        let working = self.generation_working();
         let recent = self
             .cache
             .get("get_recent_projects")
@@ -603,26 +634,7 @@ impl AppView {
         }
         items.push(separator("ai-divider"));
         items.push(menu_item("request-history", "Request history", MenuAction::RequestHistory, !can_edit));
-        let mode = self.session.project().generation_mode;
-        let mut style = menu_item("ai-style", "AI style", MenuAction::Home, !can_edit || working);
-        style.action = None;
-        style.children = vec![
-            checked_menu_item(
-                "generation-mode-fuzzy",
-                "Flexible",
-                MenuAction::SetMode(desegnos_core::GenerationMode::Fuzzy),
-                !can_edit || working,
-                mode == desegnos_core::GenerationMode::Fuzzy,
-            ),
-            checked_menu_item(
-                "generation-mode-strict",
-                "Precise",
-                MenuAction::SetMode(desegnos_core::GenerationMode::Strict),
-                !can_edit || working,
-                mode == desegnos_core::GenerationMode::Strict,
-            ),
-        ];
-        items.push(style);
+        items.push(menu_item("version-history", "Version history", MenuAction::VersionHistory, !can_edit));
         items.push(menu_item(
             "style-guide",
             "Style guide",
@@ -641,6 +653,16 @@ impl AppView {
             MenuAction::ProjectBrief,
             !can_edit,
         ));
+        let menu_history_label = |redo| {
+            if self.history_trigger_local {
+                (if redo { "Redo" } else { "Undo" }).to_owned()
+            } else {
+                self.history_label(redo)
+            }
+        };
+        items.push(menu_item("undo", &menu_history_label(false), MenuAction::Undo, !self.can_undo_action()));
+        items.push(menu_item("redo", &menu_history_label(true), MenuAction::Redo, !self.can_redo_action()));
+        items.push(separator("history-divider"));
         items.push(separator("help-divider"));
         items.push(menu_item("settings", "Settings…", MenuAction::Settings(SettingsSection::General), false));
         items.push(menu_item(
@@ -653,6 +675,12 @@ impl AppView {
             "help",
             "Keyboard shortcuts",
             MenuAction::Help,
+            false,
+        ));
+        items.push(menu_item(
+            "send-feedback",
+            "Send feedback…",
+            MenuAction::SendFeedback,
             false,
         ));
         items
@@ -668,10 +696,22 @@ impl AppView {
         self.menu_sub = None;
         self.menu_active = None;
         self.menu_search.clear();
+        if !matches!(action, MenuAction::Undo | MenuAction::Redo) {
+            self.history_trigger_focus = None;
+            self.history_trigger_local = false;
+        }
         match action {
+            MenuAction::Undo => {
+                self.restore_history_trigger_focus(window);
+                self.route_history(false, false, window, cx);
+            }
+            MenuAction::Redo => {
+                self.restore_history_trigger_focus(window);
+                self.route_history(true, false, window, cx);
+            }
             MenuAction::Home | MenuAction::New => {
                 self.flush_properties(cx);
-                self.web = None;
+                self.close_preview_cef();
                 self.preview_url = None;
                 self.play = None;
                 self.hold_pan = false;
@@ -711,7 +751,6 @@ impl AppView {
                 self.invoke("open_in_browser", json!({"projectId":self.session.project().id}), cx)
             }
             MenuAction::Settings(section) => self.open_settings(section, cx),
-            MenuAction::SetMode(mode) => self.execute(Command::SetGenerationMode { mode }, cx),
             MenuAction::StyleGuide => self.show_panel("style", cx),
             MenuAction::ImportContext => self.show_panel("import", cx),
             MenuAction::ProjectBrief => self.show_panel("project", cx),
@@ -719,11 +758,13 @@ impl AppView {
                 self.clear_request_history_selection();
                 self.show_panel("generation", cx);
             }
+            MenuAction::VersionHistory => self.show_panel("history", cx),
             MenuAction::CheckUpdates => {
                 self.invoke("check_for_updates", json!({}), cx);
                 self.show_panel("updates", cx);
             }
             MenuAction::Help => self.show_panel("help", cx),
+            MenuAction::SendFeedback => self.invoke("open_feedback", json!({}), cx),
         }
         cx.notify();
     }
@@ -747,7 +788,12 @@ impl AppView {
         self.menu_sub = None;
         self.menu_active = None;
         self.menu_search.clear();
-        window.focus(&self.menu_focus);
+        if let Some(focus) = self.history_trigger_focus.take() {
+            window.focus(&focus);
+        } else {
+            window.focus(&self.menu_focus);
+        }
+        self.history_trigger_local = false;
         cx.notify();
     }
 
@@ -790,8 +836,28 @@ impl AppView {
             return;
         }
         if let Some(action) = entry.action.clone() {
-            window.focus(&self.menu_focus);
+            if !matches!(action, MenuAction::Undo | MenuAction::Redo) {
+                window.focus(&self.menu_focus);
+            }
             self.run_menu(action, window, cx);
+        }
+    }
+
+    fn activate_highlighted_menu_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let entries = self.menu_entries();
+        let (level, inline) = match self.menu_sub.as_deref()
+            .and_then(|id| entries.iter().find(|entry| entry.id == id))
+        {
+            Some(entry) => (&entry.children[..], true),
+            None => (&entries[..], false),
+        };
+        let rows = menu_rows(level, inline);
+        if let Some(row) = rows.iter()
+            .find(|row| self.menu_active.as_deref() == Some(row.id.as_str()))
+            .or_else(|| rows.first())
+        {
+            let row = row.clone();
+            self.menu_activate(&row, window, cx);
         }
     }
 
@@ -863,13 +929,14 @@ impl AppView {
                 self.close_menu(window, cx);
                 true
             }
-            "enter" => match rows.get(active.unwrap_or(0)) {
-                Some(row) => {
-                    let entry = row.clone();
-                    self.menu_activate(&entry, window, cx);
-                    true
+            "enter" | "space" if !event.keystroke.modifiers.modified() => {
+                // The focused trigger's keyboard ClickEvent will activate on
+                // key-up. A mouse-open menu preserving a text input's focus
+                // instead uses this key-down route.
+                if !self.menu_focus.is_focused(window) {
+                    self.activate_highlighted_menu_row(window, cx);
                 }
-                None => true,
+                true
             },
             _ => {
                 let modifiers = event.keystroke.modifiers;
@@ -1094,7 +1161,9 @@ impl AppView {
             row = row
                 .active(move |d| d.bg(t.accent_tint))
                 .on_click(cx.listener(move |s, _, w, cx| {
-                    w.focus(&s.menu_focus);
+                    if !matches!(action, MenuAction::Undo | MenuAction::Redo) {
+                        w.focus(&s.menu_focus);
+                    }
                     s.run_menu(action.clone(), w, cx);
                 }));
         }
@@ -1104,6 +1173,8 @@ impl AppView {
 
 #[derive(Clone)]
 pub(super) enum MenuAction {
+    Undo,
+    Redo,
     Home,
     BackToCanvas,
     New,
@@ -1120,13 +1191,14 @@ pub(super) enum MenuAction {
     Export,
     OpenInBrowser,
     Settings(SettingsSection),
-    SetMode(desegnos_core::GenerationMode),
     StyleGuide,
     ImportContext,
     ProjectBrief,
     RequestHistory,
+    VersionHistory,
     CheckUpdates,
     Help,
+    SendFeedback,
 }
 #[derive(Clone)]
 pub(super) struct MenuEntry {
@@ -1159,18 +1231,6 @@ fn menu_item(id: &str, label: &str, action: MenuAction, disabled: bool) -> MenuE
         checked: false,
         separator: false,
         children: vec![],
-    }
-}
-fn checked_menu_item(
-    id: &str,
-    label: &str,
-    action: MenuAction,
-    disabled: bool,
-    checked: bool,
-) -> MenuEntry {
-    MenuEntry {
-        checked,
-        ..menu_item(id, label, action, disabled)
     }
 }
 fn menu_rows(entries: &[MenuEntry], inline: bool) -> Vec<MenuEntry> {

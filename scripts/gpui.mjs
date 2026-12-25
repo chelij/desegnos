@@ -14,23 +14,16 @@ const allowed=new Set(['--release','--hardware','--software','--no-build','--int
 for(const option of options)if(!allowed.has(option))throw Error(`Unknown option: ${option}. Use --release, --hardware, --software or --no-build.`);
 const release=options.has('--release');
 const software=options.has('--software');
-const gpuFailure=/(NoSupportedDeviceFound|Unable to init GPU context|Failed to initialize X11 client)/;
-function launch(binary,environment){
+function launch(binary,launchArgs,environment){
   return new Promise((resolve,reject)=>{
-    let gpu=false;
-    const child=spawn(binary,[],{cwd:root,env:environment,stdio:['inherit','inherit','pipe']});
+    const child=spawn(binary,launchArgs,{cwd:root,env:environment,stdio:'inherit'});
     const forward=signal=>child.kill(signal);
     process.on('SIGINT',forward);process.on('SIGTERM',forward);
-    child.stderr.on('data',chunk=>{
-      const text=chunk.toString();
-      process.stderr.write(chunk);
-      if(gpuFailure.test(text))gpu=true;
-    });
     child.once('error',reject);
     child.once('exit',(code,signal)=>{
       process.off('SIGINT',forward);process.off('SIGTERM',forward);
       if(signal)console.error(`Desegnos stopped (${signal}).`);
-      resolve({code:code??1,gpu});
+      resolve({code:code??1});
     });
   });
 }
@@ -42,7 +35,7 @@ try{
   const directory=join(metadata.target_directory,...(target?[target]:[]),release?'release':'debug');
   if(!options.has('--no-build')){
     await prepareCef({destination:join(directory,'cef'), env});
-    await runCommand('cargo',['build','-p','desegnos-ui','-p','desegnos-desktop',...(release?['--release','--features','custom-protocol']:[])],{cwd:root,env});
+    await runCommand('cargo',['build','-p','desegnos-ui','-p','desegnos-desktop',...(release?['--release']:[])],{cwd:root,env});
   }
   if(command==='build')process.exit(0);
   const suffix=(target ? target.includes('windows') : process.platform==='win32')?'.exe':'';
@@ -62,24 +55,15 @@ try{
       env.GDK_BACKEND='wayland';
       env.XDG_SESSION_TYPE='wayland';
     }
-    env.WEBKIT_DISABLE_DMABUF_RENDERER='1';
     env.DESEGNOS_NATIVE_BINARY=native;
     if(target){env.LIBGL_ALWAYS_SOFTWARE='1';env.GALLIUM_DRIVER='llvmpipe';}
     if(linuxEntry){
-      if(target)delete env.DESEGNOS_HARDWARE_RENDERING;
-      else env.DESEGNOS_HARDWARE_RENDERING='1';
+      if(target)env.DESEGNOS_SOFTWARE_RENDERING='1';
+      else delete env.DESEGNOS_SOFTWARE_RENDERING;
     }
     return env;
   };
-  let result;
-  if(software){
-    result=await launch(entry,environment(true));
-  }else{
-    result=await launch(entry,environment(false));
-    if(result.code!==0&&result.gpu){
-      console.error('Desegnos could not create a GPU context. Retrying with software rendering; run `npm run desktop -- --software` to skip this next time.');
-      result=await launch(entry,environment(true));
-    }
-  }
+  const launchArgs=linuxEntry && software ? ['--software'] : [];
+  const result=await launch(entry,launchArgs,environment(software));
   process.exitCode=result.code;
 }catch(error){console.error(error.message);process.exitCode=error.exitCode??1;}

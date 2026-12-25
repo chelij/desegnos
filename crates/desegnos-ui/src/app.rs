@@ -1,6 +1,6 @@
 use crate::{
     backend::{Backend, Reply, ReplyValue},
-    widgets::{FieldMode, Fields},
+    widgets::FieldMode,
 };
 use desegnos_core::{
     Appearance, CanvasTemplate, Command, Element, ElementKind, ElementPatch, OutputType, Project,
@@ -86,35 +86,6 @@ const EMPTY_CAMERA_X: f64 = crate::theme::SPACE_4 as f64 + 44. + crate::theme::S
 const TOP: f64 = crate::theme::APP_BAR_HEIGHT as f64;
 const BOUNDARY_LABEL_HEIGHT: f64 = 22.;
 const FIRST_PAGE_ACTION_WIDTH: f32 = 104.;
-#[derive(Clone)]
-struct Surface {
-    page: Uuid,
-    size: Uuid,
-    rect: Rect,
-    svg: Arc<str>,
-    generation: u64,
-}
-impl Surface {
-    fn new(
-        key @ (page, size): (Uuid, Uuid),
-        rect: Rect,
-        svg: String,
-        generation: u64,
-        previous: &BTreeMap<(Uuid, Uuid), Surface>,
-    ) -> Self {
-        let (svg, generation) = match previous.get(&key) {
-            Some(old) if old.svg.as_ref() == svg => (old.svg.clone(), old.generation),
-            _ => (Arc::from(svg), generation),
-        };
-        Self {
-            page,
-            size,
-            rect,
-            svg,
-            generation,
-        }
-    }
-}
 
 struct ElementHandle {
     id: Uuid,
@@ -218,7 +189,7 @@ struct Hit {
     index: usize,
     painted: bool,
     editable: bool,
-    visual: Option<Box<desegnos_core::LayerAffine>>,
+    visual: Option<Box<desegnos_core::ArtworkTransform>>,
 }
 
 impl Clone for Hit {
@@ -248,10 +219,6 @@ impl MinimapGeometry {
         !preview && self.project == project.id && self.revision == project.revision
     }
 }
-fn page_run<T>(items: &[T], in_page: impl Fn(&T) -> bool) -> Option<std::ops::Range<usize>> {
-    let start = items.iter().position(&in_page)?;
-    Some(start..start + items[start..].iter().take_while(|item| in_page(item)).count())
-}
 fn page_canvas_has_dependants(project: &Project, page: &desegnos_core::Page) -> bool {
     fn embeds(elements: &[Element], path: &str) -> bool {
         elements.iter().any(|e| {
@@ -260,7 +227,14 @@ fn page_canvas_has_dependants(project: &Project, page: &desegnos_core::Page) -> 
         })
     }
     project.pages.iter().any(|other| {
-        other.id != page.id && other.sizes.iter().any(|layout| embeds(&layout.elements, &page.path))
+        other.id != page.id && other.sizes.iter().any(|layout| {
+            embeds(&layout.elements(), &page.path)
+                || layout.code().is_some_and(|code| {
+                    // If the authored HTML can't be indexed, use the safe
+                    // full preview rather than cache a possibly stale embed.
+                    code.layer_index().map_or(true, |index| index.embeds_page(page))
+                })
+        })
     })
         || project.linked.values().any(|definition| embeds(std::slice::from_ref(&definition.master), &page.path))
         || project.reference.iter().any(|item| {
@@ -269,12 +243,13 @@ fn page_canvas_has_dependants(project: &Project, page: &desegnos_core::Page) -> 
         })
 }
 
+#[cfg(test)]
 fn page_uses_scaled_pictures(project: &Project, page: &desegnos_core::Page) -> bool {
     fn walk(elements: &[Element], project: &Project, visited: &mut BTreeSet<Uuid>) -> bool {
         elements.iter().any(|element| {
             element
                 .image
-                .is_some_and(|picture| project.picture_uri(picture).is_some())
+                .is_some_and(|picture| project.has_picture(picture))
                 || element.kind == ElementKind::Embed
                     && element.url.as_deref().is_some_and(|path| {
                         project
@@ -335,16 +310,12 @@ fn page_local_preview(
     if page_canvas_has_dependants(preview, page) {
         return false;
     }
-    if source.imported_identity.is_some()
-        || preview.imported_identity.is_some()
+    if source.imported_identity != preview.imported_identity
         || !source.linked.is_empty()
         || !preview.linked.is_empty()
         || !source.reference.is_empty()
         || !preview.reference.is_empty()
     {
-        return false;
-    }
-    if page_uses_scaled_pictures(preview, page) {
         return false;
     }
     source.styles == preview.styles
@@ -354,9 +325,11 @@ enum DragItem {
     Boundary(Uuid, desegnos_core::PageSize),
     Reference(desegnos_core::ReferenceItem),
     Draw(&'static str),
+    DeepLayoutPick(Box<canvas_pane::DeepLayoutPick>),
+    StackReorder(Box<property_stack::StackReorder>),
 }
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum CanvasItem {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum CanvasItem {
     Reference(Uuid),
     Pointer(Uuid),
     Request(Uuid),
@@ -367,6 +340,12 @@ enum LayerReveal {
     Boundary(Uuid),
     Item(CanvasItem),
 }
+enum DocumentDragCopy {
+    Pending { revision: u64 },
+    Prepared { plan: desegnos_core::DocumentDragCopyPlan, origins: Vec<(Uuid, scene_quad::SceneQuad)> },
+    Unsupported(String),
+}
+
 struct Drag {
     modifiers: Modifiers,
     item: Option<DragItem>,
@@ -374,13 +353,17 @@ struct Drag {
     start: Point<Pixels>,
     camera: [f64; 3],
     origins: Vec<Hit>,
+    document_quads: BTreeMap<(Uuid, Uuid, Uuid), scene_quad::SceneQuad>,
+    spacing_rects: Vec<Rect>,
+    document_hidden_bases: BTreeMap<(Uuid, Uuid, Uuid), [f64; 4]>,
+    document_group_drop_bounds: BTreeMap<(Uuid, Uuid, Uuid), Rect>,
     copies: Vec<Hit>,
+    document_copy: Option<Box<DocumentDragCopy>>,
     references: Vec<desegnos_core::ReferenceItem>,
     toggle: Option<(Uuid, Uuid, Uuid)>,
     toggle_item: Option<CanvasItem>,
+    click_select: Option<(Uuid, Uuid, Uuid)>,
     resize: Option<(i8, i8)>,
-    flow: Option<canvas_edit::FlowDrag>,
-    browser: bool,
     marquee: bool,
     pan: bool,
     zoom: bool,
@@ -401,10 +384,17 @@ struct TextDraft {
     hugs: bool,
     field: String,
 }
+#[derive(Clone, Copy)]
+struct JobTiming {
+    project: Uuid,
+    started: Instant,
+}
+
 struct Pending {
     command: String,
     args: Value,
     project: Option<Uuid>,
+    workspace_scope: Option<state::WorkspaceReplyScope>,
     started: Instant,
     preview: Option<u64>,
     reply: Receiver<Reply>,
@@ -473,6 +463,12 @@ enum Modal {
     Quit,
     UpdateInstalled,
     CloseProject(String),
+    DiscardCodeDrafts {
+        project: Uuid,
+        session: Value,
+        command: String,
+        args: Value,
+    },
     Confirm {
         title: String,
         command: String,
@@ -480,66 +476,18 @@ enum Modal {
     },
 }
 
-struct WakeSignal {
-    state: RefCell<WakeState>,
-}
+type EyedropperCommit = Rc<dyn Fn(&mut AppView, Option<String>, &mut Context<AppView>)>;
 
-#[derive(Default)]
-struct WakeState {
-    awake: bool,
-    waker: Option<std::task::Waker>,
-}
-
-impl WakeSignal {
-    fn new() -> Self {
-        Self {
-            state: RefCell::new(WakeState::default()),
-        }
-    }
-    fn signal(&self) {
-        let mut state = self.state.borrow_mut();
-        state.awake = true;
-        if let Some(waker) = state.waker.take() {
-            drop(state);
-            waker.wake();
-        }
-    }
-    fn poll(&self, cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
-        let mut state = self.state.borrow_mut();
-        if state.awake {
-            state.awake = false;
-            return std::task::Poll::Ready(());
-        }
-        state.waker = Some(cx.waker().clone());
-        std::task::Poll::Pending
-    }
-    async fn wait(&self, timer: Timer) {
-        let mut timer = Box::pin(timer);
-        std::future::poll_fn(|cx| {
-            if std::future::Future::poll(timer.as_mut(), cx).is_ready() {
-                return std::task::Poll::Ready(());
-            }
-            self.poll(cx)
-        })
-        .await;
-        self.state.borrow_mut().waker = None;
-    }
-}
-
-type TileKey = (Uuid, Uuid, i32, i32, i32);
-
-pub(super) struct UserGuide {
-    pub(super) id: Uuid,
-    pub(super) horizontal: bool,
-    pub(super) position: f64,
+pub(super) struct GuideEdit {
+    token: Uuid,
+    guides: Vec<desegnos_core::RulerGuide>,
 }
 
 pub(super) struct EyedropperState {
     pub(super) key: String,
     pub(super) kind: &'static str,
-    pub(super) commit: Rc<dyn Fn(&mut AppView, Option<String>, &mut Context<AppView>)>,
+    pub(super) commit: EyedropperCommit,
     pub(super) cursor: Option<Point<Pixels>>,
-    pub(super) hex: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -550,19 +498,41 @@ enum DetailMotion {
 
 impl DetailMotion {
     const QUIET: Duration = Duration::from_millis(45);
-
-    fn deadline(self) -> Instant {
-        match self {
-            Self::Zoom(deadline) | Self::Pan(deadline) => deadline,
-        }
-    }
 }
 
-struct CanvasTile {
-    generation: u64,
-    draft: bool,
-    overview_revision: Option<u64>,
-    image: Arc<RenderImage>,
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct TabWorkspaceState {
+    pub show_rulers: bool,
+    pub show_guides: bool,
+    pub canvas_paused: bool,
+    pub camera: [f64; 3],
+    pub needs_fit: bool,
+    pub selected: Option<(Uuid, Uuid, Uuid)>,
+    pub additional: BTreeSet<(Uuid, Uuid, Uuid)>,
+    pub selected_items: BTreeSet<CanvasItem>,
+    pub boundary: Option<(Uuid, Uuid)>,
+    pub reference: Option<Uuid>,
+    pub pointer: Option<Uuid>,
+    pub collapsed_layers: BTreeSet<Uuid>,
+}
+
+impl Default for TabWorkspaceState {
+    fn default() -> Self {
+        Self {
+            show_rulers: true,
+            show_guides: true,
+            canvas_paused: false,
+            camera: [EMPTY_CAMERA_X, TOP, 1.],
+            needs_fit: true,
+            selected: None,
+            additional: BTreeSet::new(),
+            selected_items: BTreeSet::new(),
+            boundary: None,
+            reference: None,
+            pointer: None,
+            collapsed_layers: BTreeSet::new(),
+        }
+    }
 }
 
 pub struct AppView {
@@ -570,33 +540,31 @@ pub struct AppView {
     display_project: Option<Project>,
     preview_generation: u64,
     web_preview_css: Option<((Uuid, Uuid), String)>,
+    web_tint_preview: Vec<((Uuid, Uuid), canvas_overlay::TintPreview)>,
     hits: Vec<Hit>,
+    hit_index: std::collections::HashMap<(Uuid, Uuid, Uuid), usize>,
     hovered_layer: Option<(Uuid, Uuid, Uuid)>,
     canvas_bounds: Cell<(f64, f64, f64, f64)>,
-    surfaces: Vec<Surface>,
+    selection_bar_bounds: Cell<Option<(f64, f64, f64, f64)>>,
+    layer_field_bounds: Cell<Option<(f64, f64, f64, f64)>>,
+    transform_bar_hidden_for: Option<BTreeSet<(Uuid, Uuid, Uuid)>>,
     canvas_evicted: bool,
-    tiles: BTreeMap<TileKey, CanvasTile>,
-    tile_project: Option<Uuid>,
-    painted_tile_level: Option<i32>,
     detail_motion: Option<DetailMotion>,
-    detail_timer_armed: bool,
-    tile_raster: canvas_tiles::TileRaster,
     drag_preview_queued: bool,
     drag_preview_page: Option<Uuid>,
-    drag_dirty_rect: Option<(Uuid, Rect)>,
-    drag_sprite: Option<canvas_tiles::DragSprite>,
-    drag_sprite_epoch: u64,
     last_window_size: Option<(f64, f64)>,
     code: code_drawer::State,
     released_geometry_preview: Option<Uuid>,
+    released_selection: Option<canvas_edit::ReleasedSelection>,
     reference_preview_position: Option<Point<Pixels>>,
-    tile_generation: u64,
     camera: [f64; 3],
     selected: Option<(Uuid, Uuid, Uuid)>,
     additional: BTreeSet<(Uuid, Uuid, Uuid)>,
     selected_items: BTreeSet<CanvasItem>,
     collapsed_layers: BTreeSet<Uuid>,
     layers_scroll: ScrollHandle,
+    properties_scroll: ScrollHandle,
+    asset_scroll: ScrollHandle,
     layer_search: layers::LayerSearch,
     layers_reveal: Option<LayerReveal>,
     layers_reveal_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -605,38 +573,56 @@ pub struct AppView {
     layers_focus: FocusHandle,
     tool: &'static str,
     boundary_kind: &'static str,
-    tool_menu: Option<(&'static str, f32)>,
+    tool_strip_scroll: ScrollHandle,
     focus_text: bool,
     focus_name: bool,
     request_shape: &'static str,
     polygon_points: Vec<desegnos_core::RequestPoint>,
+    polygon_redo: Vec<desegnos_core::RequestPoint>,
+    history_trigger_focus: Option<FocusHandle>,
+    history_trigger_local: bool,
+    nudge_interrupted: bool,
+    history_reveal: Option<Rect>,
+    vector_edit: Option<vector_draw::VectorEditMode>,
     request_cursor: Option<desegnos_core::RequestPoint>,
+    request_variations: u8,
+    variation_previews: BTreeMap<String, Option<Arc<Image>>>,
     paint_format: bool,
     eyedropper: Option<EyedropperState>,
-    user_guides: Vec<UserGuide>,
-    guide_drag: [Option<Uuid>; 2],
+    colour_hover_preview: bool,
+    pending_extracted_styles: Option<desegnos_core::ExtractedStyles>,
+    guide_edit: Option<GuideEdit>,
+    guide_hover: Option<bool>,
     show_rulers: bool,
+    show_guides: bool,
+    tab_workspaces: BTreeMap<Uuid, TabWorkspaceState>,
     play: Option<play::Play>,
     hold_pan: bool,
     hold_zoom: bool,
     panels_hidden: bool,
     dock_layout: dock::Layout,
-    dock_drag: Option<dock::Resize>,
     minimap_preference: &'static str,
     minimap_geometry: RefCell<Option<MinimapGeometry>>,
     boundary: Option<(Uuid, Uuid)>,
+    // The active layout is also used to route clicks and display page
+    // properties. Only deliberate artboard selection arms layout Delete.
+    selected_boundary: Option<(Uuid, Uuid)>,
+    additional_boundaries: BTreeSet<(Uuid, Uuid)>,
     reference: Option<Uuid>,
     pointer: Option<Uuid>,
     pointer_start: Option<desegnos_core::PointerSource>,
-    drag: Option<Drag>,
-    artwork_drag: Option<artwork_transform::ArtworkDrag>,
+    input_router: input_router::InputRouter,
+    image_crop: Option<input_router::ImageCropSession>,
+    artwork_mode: artwork_transform::Mode,
+    artwork_hover: Option<artwork_transform::Pointer>,
     focus: FocusHandle,
     first_page_focus: FocusHandle,
+    behaviour_menu_focus: FocusHandle,
     start_focus: BTreeMap<String, FocusHandle>,
-    web: Option<browser::BrowserView>,
     cef_canvas: canvas_pane::CefCanvas,
-    import_web: Option<browser::BrowserView>,
-    import_html: Option<String>,
+    canvas_paused: bool,
+    import_worker: Option<(Uuid, canvas_worker::Worker)>,
+    import_html: Option<(String, String)>,
     messages: Rc<RefCell<Vec<Value>>>,
     error: Option<String>,
     error_kind: Option<(String, String)>,
@@ -658,7 +644,6 @@ pub struct AppView {
     start_discard: Option<Vec<String>>,
     palette_active: Option<String>,
     palette_opens: u64,
-    palette_open: bool,
     recent_commands: Vec<String>,
     preview_epoch: u64,
     needs_fit: bool,
@@ -681,41 +666,42 @@ pub struct AppView {
     modal: Option<Modal>,
     save_conflict: Option<Value>,
     grid_draft: Option<grid::GridDraft>,
-    fields: Fields,
-    property_fields: property_fields::PropertyFields,
+    fields: property_fields::FormFields,
+    position_anchor: properties::PositionAnchor,
+    position_anchor_focus: FocusHandle,
     native_queue: VecDeque<(String, Value, Option<Uuid>)>,
     native_busy: bool,
     last_poll: Instant,
     last_autosave: Instant,
-    job_started: BTreeMap<Uuid, Instant>,
-    wake: Rc<WakeSignal>,
+    job_started: BTreeMap<Uuid, JobTiming>,
     preview_url: Option<String>,
     preview_wait: Option<Instant>,
     preview_failed: bool,
     preview_page: Option<Uuid>,
     preview_revision: Option<u64>,
+    preview_cef: Option<preview_cef::PreviewCef>,
+    preview_retiring: Vec<std::thread::JoinHandle<()>>,
     import_images: BTreeMap<String, Arc<Image>>,
     asset_thumbnails: BTreeMap<Uuid, Option<Arc<Image>>>,
-    reference_images: BTreeMap<Uuid, (Arc<str>, Option<Arc<Image>>)>,
+    reference_images: BTreeMap<Uuid, (desegnos_core::PictureData, Option<Arc<Image>>)>,
     asset_loading: usize,
     inline_text: Option<(Uuid, Uuid, Uuid)>,
+    inline_rich_expected: Option<String>,
+    inline_deferred_native: Option<(String,Value,Uuid)>,
+    inline_format: Option<inline_text::InlineFormat>,
+    inline_format_panel: Option<inline_text::InlineFormatPanel>,
     text_draft: Option<TextDraft>,
     request_draft: Option<RequestDraft>,
-    saved_request_drafts: BTreeMap<Uuid, BTreeMap<Uuid, requests::ElementRequestDraft>>,
+    inline_chat_scroll: (gpui::ScrollHandle, Option<(Uuid, usize)>),
+    suspended_requests: BTreeMap<requests::RequestDraftOwner, requests::SuspendedRequest>,
+    saved_request_drafts: BTreeMap<Uuid, BTreeMap<requests::ElementDraftKey, requests::ElementRequestDraft>>,
     request_drafts_loaded: BTreeSet<Uuid>,
-    open_element_request: Option<Uuid>,
     width_preview: Option<(Uuid, Uuid, u32)>,
-    width_slider: Option<responsive::WidthSlider>,
     allow_close: bool,
     usage: usage::Usage,
     usage_flushed: Instant,
-    grouping: bool,
-    history_group: usize,
-    redo_group: usize,
-    context_menu: Option<Point<Pixels>>,
     context_handles: [FocusHandle; 11],
     context_search: (String, Option<Instant>),
-    paste_choice: Option<paste::PasteChoice>,
     paste_default: Option<paste::PasteMode>,
     paste_count: usize,
     fill_picker: Option<Entity<gpui_component::color_picker::ColorPickerState>>,
@@ -725,13 +711,8 @@ pub struct AppView {
     layer_handles: [FocusHandle; 8],
     reference_handles: [FocusHandle; 4],
     brief_handles: [FocusHandle; 4],
-    reference_resize: Option<(desegnos_core::ReferenceItem, i8, i8)>,
-    minimap_drag: bool,
     grid_image: Rc<RefCell<Option<grid::GridImage>>>,
     slider_preview_queued: bool,
-    canvas_pictures: BTreeMap<(Uuid, u32), Option<Arc<str>>>,
-    canvas_picture_jobs: canvas_tiles::PictureJobs,
-    canvas_picture_scale: Option<f64>,
 }
 fn default_export_path() -> Option<String> {
     dirs::document_dir()
@@ -740,33 +721,32 @@ fn default_export_path() -> Option<String> {
 }
 
 impl AppView {
+    fn home_session() -> Session {
+        Session::new(Project::blank("Untitled".into(), Appearance::Light).unwrap()).unwrap()
+    }
+
     pub fn new(backend: Backend, applied_interface_size: Option<u64>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut app = Self {
-            session: Session::new(Project::blank("Untitled".into(), Appearance::Light).unwrap())
-                .unwrap(),
+            session: Self::home_session(),
             display_project: None,
             preview_generation: 0,
             web_preview_css: None,
+            web_tint_preview: vec![],
             hits: vec![],
+            hit_index: std::collections::HashMap::new(),
             hovered_layer: None,
             canvas_bounds: Cell::default(),
-            surfaces: vec![],
+            selection_bar_bounds: Cell::new(None),
+            layer_field_bounds: Cell::new(None),
+            transform_bar_hidden_for: None,
             canvas_evicted: true,
-            tiles: BTreeMap::new(),
-            tile_project: None,
-            painted_tile_level: None,
             detail_motion: None,
-            detail_timer_armed: false,
-            tile_generation: 0,
-            tile_raster: canvas_tiles::TileRaster::default(),
             drag_preview_queued: false,
             drag_preview_page: None,
-            drag_dirty_rect: None,
-            drag_sprite: None,
-            drag_sprite_epoch: 0,
             last_window_size: None,
             code: Default::default(),
             released_geometry_preview: None,
+            released_selection: None,
             reference_preview_position: None,
             camera: [EMPTY_CAMERA_X, TOP, 1.],
             selected: None,
@@ -774,6 +754,8 @@ impl AppView {
             selected_items: BTreeSet::new(),
             collapsed_layers: BTreeSet::new(),
             layers_scroll: ScrollHandle::default(),
+            properties_scroll: ScrollHandle::default(),
+            asset_scroll: ScrollHandle::default(),
             layer_search: layers::LayerSearch::default(),
             layers_reveal: None,
             layers_reveal_bounds: Rc::default(),
@@ -782,37 +764,53 @@ impl AppView {
             layers_focus: cx.focus_handle(),
             tool: "select",
             boundary_kind: "page",
-            tool_menu: None,
+            tool_strip_scroll: ScrollHandle::default(),
             focus_text: false,
             focus_name: false,
             request_shape: "pick",
             polygon_points: vec![],
+            polygon_redo: vec![],
+            history_trigger_focus: None,
+            history_trigger_local: false,
+            nudge_interrupted: true,
+            history_reveal: None,
+            vector_edit: None,
             request_cursor: None,
+            request_variations: 1,
+            variation_previews: BTreeMap::new(),
             paint_format: false,
             eyedropper: None,
-            user_guides: vec![],
-            guide_drag: [None; 2],
+            colour_hover_preview: false,
+            pending_extracted_styles: None,
+            guide_edit: None,
+            guide_hover: None,
             show_rulers: true,
+            show_guides: true,
+            tab_workspaces: BTreeMap::new(),
             play: None,
             hold_pan: false,
             hold_zoom: false,
             panels_hidden: false,
             dock_layout: dock::Layout::default(),
-            dock_drag: None,
             minimap_preference: "auto",
             minimap_geometry: RefCell::new(None),
             boundary: None,
+            selected_boundary: None,
+            additional_boundaries: BTreeSet::new(),
             reference: None,
             pointer: None,
             pointer_start: None,
-            drag: None,
-            artwork_drag: None,
+            input_router: input_router::InputRouter::default(),
+            image_crop: None,
+            artwork_mode: Default::default(),
+            artwork_hover: None,
             focus: cx.focus_handle(),
             first_page_focus: cx.focus_handle().tab_stop(true),
+            behaviour_menu_focus: cx.focus_handle(),
             start_focus: BTreeMap::new(),
-            web: None,
             cef_canvas: Default::default(),
-            import_web: None,
+            canvas_paused: false,
+            import_worker: None,
             import_html: None,
             messages: Rc::default(),
             error: None,
@@ -835,7 +833,6 @@ impl AppView {
             start_discard: None,
             palette_active: None,
             palette_opens: 0,
-            palette_open: false,
             recent_commands: vec![],
             preview_epoch: 0,
             needs_fit: true,
@@ -854,45 +851,46 @@ impl AppView {
             applied_interface_size,
             menu_search: String::new(),
             menu_search_at: Instant::now(),
-            menu_focus: cx.focus_handle(),
+            menu_focus: cx.focus_handle().tab_stop(true),
             modal: None,
             save_conflict: None,
             grid_draft: None,
-            fields: Fields::default(),
-            property_fields: property_fields::PropertyFields::default(),
+            fields: property_fields::FormFields::default(),
+            position_anchor: Default::default(),
+            position_anchor_focus: cx.focus_handle().tab_stop(true),
             native_queue: VecDeque::new(),
             native_busy: false,
             last_poll: Instant::now(),
             last_autosave: Instant::now(),
             job_started: BTreeMap::new(),
-            wake: Rc::new(WakeSignal::new()),
             preview_url: None,
             preview_wait: None,
             preview_failed: false,
             preview_page: None,
             preview_revision: None,
+            preview_cef: None,
+            preview_retiring: Vec::new(),
             import_images: BTreeMap::new(),
             asset_thumbnails: BTreeMap::new(),
             reference_images: BTreeMap::new(),
             asset_loading: 0,
             inline_text: None,
+            inline_rich_expected: None,
+            inline_deferred_native: None,
+            inline_format: None,
+            inline_format_panel: None,
             text_draft: None,
             request_draft: None,
+            inline_chat_scroll: Default::default(),
+            suspended_requests: BTreeMap::new(),
             saved_request_drafts: BTreeMap::new(),
             request_drafts_loaded: BTreeSet::new(),
-            open_element_request: None,
             width_preview: None,
-            width_slider: None,
             allow_close: false,
             usage: usage::Usage::default(),
             usage_flushed: Instant::now(),
-            grouping: false,
-            history_group: 0,
-            redo_group: 0,
-            context_menu: None,
             context_handles: std::array::from_fn(|_| cx.focus_handle()),
             context_search: (String::new(), None),
-            paste_choice: None,
             paste_default: None,
             paste_count: 0,
             fill_picker: None,
@@ -902,30 +900,34 @@ impl AppView {
             layer_handles: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             reference_handles: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             brief_handles: std::array::from_fn(|_| cx.focus_handle()),
-            reference_resize: None,
-            minimap_drag: false,
             grid_image: Rc::default(),
             slider_preview_queued: false,
-            canvas_pictures: BTreeMap::new(),
-            canvas_picture_jobs: canvas_tiles::PictureJobs::default(),
-            canvas_picture_scale: None,
         };
         app.usage.start(usage::now_ms());
         AppView::bind_palette_edges(cx);
         window.focus(&app.focus);
+        cx.on_blur(&app.focus,window,|app,_,cx|{app.clear_camera_holds(cx);app.cef_cancel_play_input();}).detach();
         cx.observe_window_activation(window, |app, window, cx| {
+            if !window.is_window_active() {
+                app.clear_camera_holds(cx);
+                app.cancel_active_gesture(window, cx);
+            }
             app.cef_canvas.set_active(window.is_window_active());
+            if let Some(preview) = &app.preview_cef {
+                preview.worker.set_active(window.is_window_active());
+            }
             app.refresh_code_focus(window, cx);
         })
         .detach();
         cx.on_app_quit(|app, _| {
             // The save/discard dialog can quit without closing the window first.
+            app.shutdown_preview_cef();
             app.cef_canvas.shutdown();
             std::future::ready(())
         })
         .detach();
         let entity = cx.entity().downgrade();
-        window.on_window_should_close(cx, move |_, cx| {
+        window.on_window_should_close(cx, move |window, cx| {
             entity
                 .update(cx, |app, cx| {
                     if !app.allow_close {
@@ -933,17 +935,20 @@ impl AppView {
                     }
                     app.flush_usage(cx);
                     if !app.allow_close
-                        && (app.workspace["anyDirty"].as_bool().unwrap_or(false) || app.working())
+                        && (app.workspace["anyDirty"].as_bool().unwrap_or(false)
+                            || app.code.has_drafts(None)
+                            || app.working())
                     {
                         app.cache.remove("identity-unavailable");
                         app.invoke("get_identity_analysis", json!({}), cx);
                         app.modal = Some(Modal::Quit);
+                        window.focus(&app.focus);
                         cx.notify();
                         return false;
                     }
-                    app.web = None;
+                    app.shutdown_preview_cef();
                     app.cef_canvas.shutdown();
-                    app.import_web = None;
+                    app.import_worker = None;
                     crate::platform::sync_browser();
                     true
                 })
@@ -951,13 +956,73 @@ impl AppView {
         });
         let undo_entity = cx.entity().downgrade();
         cx.intercept_keystrokes(move |event, window, cx| {
-            if !Self::is_history_shortcut(&event.keystroke) {
+            let preview_tab = undo_entity
+                .update(cx, |app, _| {
+                    let mods = event.keystroke.modifiers;
+                    if app.play.is_some()&&app.focus.is_focused(window)
+                        && event.keystroke.key.eq_ignore_ascii_case("tab")
+                        && !mods.control&&!mods.alt&&!mods.platform
+                    {
+                        app.cef_key(&event.keystroke,false,window);
+                        return true;
+                    }
+                    if app.preview_has_focus(window)
+                        && event.keystroke.key.eq_ignore_ascii_case("tab")
+                        && !mods.control
+                        && !mods.alt
+                        && !mods.platform
+                    {
+                        if let Some(p) = &app.preview_cef {
+                            p.send_key(&event.keystroke, false);
+                        }
+                        return true;
+                    }
+                    false
+                })
+                .unwrap_or(false);
+            if preview_tab {
+                cx.stop_propagation();
                 return;
             }
+            let code_completion = undo_entity.update(cx,|app,cx|
+                app.code_completion_key(&event.keystroke,window,cx)).unwrap_or(false);
+            if code_completion{cx.stop_propagation();return;}
+            let composer_tab = undo_entity
+                .update(cx, |app, cx| {
+                    let mods = event.keystroke.modifiers;
+                    if event.keystroke.key.eq_ignore_ascii_case("tab")
+                        && !mods.control
+                        && !mods.alt
+                        && !mods.platform
+                        && !mods.function
+                        && app.fields.cycle_composer_focus(mods.shift, window)
+                    {
+                        cx.notify();
+                        return true;
+                    }
+                    false
+                })
+                .unwrap_or(false);
+            if composer_tab {
+                cx.stop_propagation();
+                return;
+            }
+            if let Some(action)=["nextProject","previousProject","preferences","toggleCode"].into_iter().find(|a|actions::action_matches(a,&event.keystroke)){
+                let handled=undo_entity.update(cx,|app,cx|{
+                    if app.play.is_some()&&matches!(action,"toggleCode"|"preferences"){return false}
+                    if app.preview_has_focus(window)||app.modal.is_some()||app.choosing_file()||app.input_router.has_active_gesture()
+                        ||!app.input_router.overlays.is_empty(){return false}
+                    if action=="toggleCode"&&(app.home||app.workspace["project"].is_null()){return false}
+                    app.perform(action,"",window,cx)
+                }).unwrap_or(false);
+                if handled{cx.stop_propagation();return;}
+            }
+            let Some(redo) = Self::history_shortcut_kind(&event.keystroke) else {
+                return;
+            };
             let handled = undo_entity
                 .update(cx, |app, cx| {
-                    !app.code_has_focus(window, cx)
-                        && app.history_shortcut(event.keystroke.modifiers.shift, cx)
+                    app.route_history(redo, true, window, cx)
                 })
                 .unwrap_or(false);
             if handled {
@@ -965,16 +1030,13 @@ impl AppView {
             }
         })
         .detach();
-        let wake = app.wake.clone();
+        let wake = app.backend.wake_signal();
         cx.spawn_in(window, async move |entity, cx| {
             let mut browser_backlog = false;
             loop {
                 let delay = entity
                     .update(cx, |app, _| {
-                        if !app.pending.is_empty()
-                            || app.native_busy
-                            || app.web.is_some()
-                            || app.import_web.is_some()
+                        if app.import_worker.is_some()
                             || app.preview_wait.is_some()
                             || app.working()
                             || app.cache.get("ai").is_some_and(|v| {
@@ -982,11 +1044,15 @@ impl AppView {
                             })
                         {
                             Duration::from_millis(8)
+                        } else if !app.pending.is_empty()
+                            || !app.notices.is_empty()
+                        {
+                            Duration::from_millis(100)
                         } else {
-                            Duration::from_millis(24)
+                            Duration::from_millis(500)
                         }
                     })
-                    .unwrap_or(Duration::from_millis(8));
+                    .unwrap_or(Duration::from_millis(500));
                 if browser_backlog {
                     // A GTK batch hit its budget. Yield before resuming the queue.
                     Timer::after(Duration::from_millis(1)).await;
@@ -1000,6 +1066,14 @@ impl AppView {
                         for row in rows {
                             app.browser_message(row, cx);
                         }
+                        // Platform SettingsChanged may arrive while CEF is
+                        // idle or an entrance is in its delay. The existing
+                        // event/idle pump forwards only actual changes.
+                        let reduced = crate::platform::reduced_motion_preference();
+                        if let Some(preview) = &mut app.preview_cef {
+                            preview.worker.sync_reduced_motion(reduced);
+                        }
+                        app.cef_canvas.sync_reduced_motion(reduced);
                         app.poll(cx);
                     })
                     .is_err()
@@ -1023,6 +1097,14 @@ impl AppView {
         app
     }
     fn execute(&mut self, command: Command, cx: &mut Context<Self>) {
+        self.execute_with_release(command, None, cx);
+    }
+    fn execute_with_release(
+        &mut self,
+        command: Command,
+        release: Option<Uuid>,
+        cx: &mut Context<Self>,
+    ) {
         if let Command::RenameProject { name } = command {
             self.invoke(
                 "rename_project",
@@ -1033,8 +1115,11 @@ impl AppView {
         }
         let project = self.session.project();
         let mut args = json!({"revision":project.revision,"command":command});
-        if command.geometry_page().is_some() {
+        if command.geometry_page().is_some() || matches!(command,Command::MoveDocumentToReference { .. }|Command::SetAppearOnScroll{..}) {
             args["projectId"] = json!(project.id);
+        }
+        if let Some(release) = release {
+            args["_selectionRelease"] = json!(release);
         }
         self.invoke("edit_project", args, cx);
     }
@@ -1096,7 +1181,7 @@ impl AppView {
         self.preview_epoch += 1;
         self.preview_wait = None;
         self.preview_failed = false;
-        self.web = None;
+        self.close_preview_cef();
         self.preview_url = None;
         let p = self.session.project();
         self.invoke(
@@ -1115,17 +1200,21 @@ impl AppView {
                 .any(|(name, args, _)| name == "prepare_export" && args["preview"] == true)
     }
     pub(super) fn preview_open(&self) -> bool {
-        self.web.is_some() || self.preview_url.is_some() || self.preview_pending()
+        self.preview_cef.is_some()
+            || self.preview_url.is_some()
+            || self.preview_pending()
     }
     fn dismiss_preview(&mut self, cx: &mut Context<Self>) {
-        self.floating.cancel();
+        if self.input_router.floating_panel_drag().is_some() {
+            self.input_router.take_gesture();
+        }
         self.preview_epoch += 1;
         self.preview_wait = None;
         self.preview_failed = false;
         self.native_queue
             .retain(|(name, args, _)| !(name == "prepare_export" && args["preview"] == true));
         self.cache.remove("playing-preview");
-        self.web = None;
+        self.close_preview_cef();
         self.preview_url = None;
         self.invoke("close_preview", json!({}), cx);
         cx.notify();
@@ -1147,19 +1236,6 @@ impl AppView {
             height: height - f64::from(crate::theme::STATUS_BAR_HEIGHT) - 12. - top,
         }, window)
     }
-    fn preview_bounds(&self, window: &Window) -> wry::Rect {
-        const BAR: f64 = 36.;
-        // Leave the GPUI resize handles outside the native child surface.
-        const INSET: f64 = 8.;
-        let rect = self.preview_rect(window);
-        wry::Rect {
-            position: wry::dpi::LogicalPosition::new(rect.x + INSET, rect.y + BAR + 1.).into(),
-            size: wry::dpi::LogicalSize::new(
-                (rect.width - 2. * INSET).max(1.),
-                (rect.height - BAR - INSET - 1.).max(1.),
-            ).into(),
-        }
-    }
     fn canvas_project(&self) -> &Project {
         self.display_project
             .as_ref()
@@ -1172,148 +1248,87 @@ impl AppView {
         self.canvas_evicted = false;
         self.display_project = None;
         self.web_preview_css = None;
+        self.reset_tint_preview();
         self.drag_preview_page = None;
-        self.drag_dirty_rect = None;
         self.released_geometry_preview = None;
         self.minimap_geometry.borrow_mut().take();
-        let project = self
-            .width_preview
-            .and_then(|(page, size, width)| {
-                responsive::preview(self.session.project(), page, size, width)
-            })
-            .unwrap_or_else(|| self.session.project().clone());
-        self.refresh_canvas(&project);
-        if self.width_preview.is_some() {
+        let preview = self.width_preview.and_then(|(page, size, width)| {
+            responsive::preview(self.session.project(), page, size, width)
+        });
+        if let Some(project) = preview {
+            self.refresh_canvas(&project);
             self.preview_generation = self.preview_generation.wrapping_add(1).max(1);
             self.display_project = Some(project);
-        }
-    }
-    fn refresh_geometry_page(&mut self, page_id: Uuid, size_id: Option<Uuid>) {
-        let project = self.session.project();
-        if self.play.is_some()
-            || self.width_preview.is_some()
-            || self.display_project.is_some()
-            || project.imported_identity.is_some()
-        {
-            self.refresh();
-            return;
-        }
-        let Some(page) = project.pages.iter().find(|page| page.id == page_id) else {
-            self.refresh();
-            return;
-        };
-        if page_canvas_has_dependants(project, page) || page_uses_scaled_pictures(project, page) {
-            self.refresh();
-            return;
-        }
-        let generation = self.tile_generation + 1;
-        if let Some(replacement) = Self::rebuild_layouts(
-            project, page_id, size_id, &self.surfaces, &self.hits, generation,
-        ) {
-            self.apply_page_rebuild(generation, replacement);
         } else {
-            self.refresh();
+            self.refresh_canvas_current();
+        }
+        self.sync_interaction_state_preview();
+    }
+
+    pub(super) fn sync_interaction_state_preview(&mut self) {
+        self.web_preview_css = None;
+        self.reset_tint_preview();
+        self.update_interaction_state_preview();
+    }
+
+    fn refresh_measured_state_preview(&mut self) {
+        if !self.colour_hover_preview && !self.preview_open() && self.play.is_none() && self.width_preview.is_none() {
+            self.update_interaction_state_preview();
         }
     }
 
-    fn rebuild_page(
-        project: &Project,
-        page_id: Uuid,
-        current_surfaces: &[Surface],
-        current_hits: &[Hit],
-        generation: u64,
-    ) -> Option<(
-        std::ops::Range<usize>,
-        Vec<Surface>,
-        std::ops::Range<usize>,
-        Vec<Hit>,
-    )> {
-        Self::rebuild_layouts(project, page_id, None, current_surfaces, current_hits, generation)
-    }
-
-    fn rebuild_layouts(
-        project: &Project,
-        page_id: Uuid,
-        size_id: Option<Uuid>,
-        current_surfaces: &[Surface],
-        current_hits: &[Hit],
-        generation: u64,
-    ) -> Option<(
-        std::ops::Range<usize>,
-        Vec<Surface>,
-        std::ops::Range<usize>,
-        Vec<Hit>,
-    )> {
-        let page = project.pages.iter().find(|page| page.id == page_id)?;
-        let sizes = match size_id {
-            Some(id) => std::slice::from_ref(page.size(id)?),
-            None => page.sizes.as_slice(),
+    fn update_interaction_state_preview(&mut self) {
+        let state = self.interaction_state();
+        if state == "default" {
+            return;
+        }
+        let hits = self.selection();
+        let Some(first) = hits.first() else {
+            return;
         };
-        let surface_range = page_run(current_surfaces, |surface| {
-            surface.page == page_id
-                && !surface.size.is_nil()
-                && size_id.is_none_or(|id| surface.size == id)
-        })?;
-        let hit_range = page_run(current_hits, |hit| {
-            hit.page == page_id && size_id.is_none_or(|id| hit.size == id)
-        })?;
-        let previous: BTreeMap<(Uuid, Uuid), Surface> = current_surfaces[surface_range.clone()]
+        let page_id = first.page;
+        let size_id = first.size;
+        let targets: Vec<Uuid> = hits
             .iter()
-            .map(|surface| ((surface.page, surface.size), surface.clone()))
+            .filter(|h| h.page == page_id && h.size == size_id)
+            .map(|h| h.element.id)
             .collect();
-        let (mut surfaces, mut hits) = (Vec::new(), Vec::new());
-        Self::build_layout_surfaces(
-            project,
-            page,
-            sizes,
-            &previous,
-            generation,
-            (&mut surfaces, &mut hits),
-            |_| {},
-        );
-        if surfaces.len() != sizes.len() {
-            return None;
-        }
-        Some((surface_range, surfaces, hit_range, hits))
-    }
-
-    fn apply_page_rebuild(
-        &mut self,
-        generation: u64,
-        (surface_range, surfaces, hit_range, hits): (
-            std::ops::Range<usize>,
-            Vec<Surface>,
-            std::ops::Range<usize>,
-            Vec<Hit>,
-        ),
-    ) {
-        self.tile_generation = generation;
-        self.surfaces.splice(surface_range, surfaces);
-        self.hits.splice(hit_range, hits);
-    }
-
-    fn refresh_page_in_place(&mut self, project: &Project, page_id: Uuid) -> bool {
-        let generation = self.tile_generation + 1;
-        let Some(replacement) =
-            Self::rebuild_page(project, page_id, &self.surfaces, &self.hits, generation)
+        let Some((size_width, code)) = self
+            .session
+            .project()
+            .page(page_id)
+            .ok()
+            .and_then(|p| p.size(size_id))
+            .and_then(|s| Some((f64::from(s.width), s.code()?)))
         else {
-            return false;
+            return;
         };
-        self.apply_page_rebuild(generation, replacement);
-        true
+        self.web_preview_css = self.interaction_preview_css(
+            page_id, size_id, &code.html,
+            &code.css,
+            &targets,
+            state,
+            size_width,
+        );
+    }
+
+    fn refresh_geometry_page(&mut self, _page_id: Uuid, _size_id: Option<Uuid>) {
+        self.refresh();
+    }
+
+    fn rebuild_hit_index(&mut self) {
+        self.hit_index.clear();
+        self.hit_index.reserve(self.hits.len());
+        for (idx, hit) in self.hits.iter().enumerate() {
+            self.hit_index.insert((hit.page, hit.element.id, hit.size), idx);
+        }
     }
 
     fn show_preview(&mut self, preview: Project, page: Option<Uuid>) {
         if self.home {
             return;
         }
-        let in_place = page.is_some_and(|page| {
-            (self.display_project.is_none() || self.drag_preview_page == Some(page))
-                && self.refresh_page_in_place(&preview, page)
-        });
-        if !in_place {
-            self.refresh_canvas(&preview);
-        }
+        self.refresh_canvas(&preview);
         self.drag_preview_page = page;
         self.preview_generation = self.preview_generation.wrapping_add(1).max(1);
         self.display_project = Some(preview);
@@ -1328,85 +1343,91 @@ impl AppView {
         Some(project)
     }
 
-    fn refresh_canvas(&mut self, project: &Project) {
-        let scaled = self.canvas_pictures_for(project);
-        let canvas_project;
-        let project = if scaled.is_empty() {
-            project
-        } else {
-            canvas_project = {
-                let mut copy = project.clone();
-                for (id, uri) in scaled {
-                    copy.pictures.insert(id, uri);
-                }
-                copy
-            };
-            &canvas_project
-        };
-        let mut hits = std::mem::take(&mut self.hits);
-        hits.clear();
+    fn build_layout_hits(
+        project: &Project,
+        page: &desegnos_core::Page,
+        sizes: &[desegnos_core::PageSize],
+        hits: &mut Vec<Hit>,
+        mut play_elements: impl FnMut(&mut [Element]),
+    ) {
+        for size in sizes {
+            let mut elements = desegnos_core::editor_layout_elements(project, page, size.id);
+            play_elements(&mut elements);
+            let forest = Arc::new(elements);
+            let start = hits.len();
+            Self::collect_layout_hits(&forest, page.id, size, hits);
+            let bounds = desegnos_core::canvas_layout_bounds(
+                project,
+                page,
+                size,
+                forest.as_slice(),
+            );
+            Self::apply_layout_hit_bounds(&mut hits[start..], size, &bounds);
+        }
+    }
+
+    fn refresh_canvas_current(&mut self) {
+        let project = self.display_project.as_ref().unwrap_or_else(|| self.session.project());
         self.reference_images.retain(|id, (source, _)| {
-            project.pictures.get(id).is_some_and(|uri| Arc::ptr_eq(uri, source))
+            project
+                .pictures
+                .get(id)
+                .is_some_and(|pic| pic.ptr_eq(source))
                 && project.reference.iter().any(|item| {
                     matches!(&item.kind, desegnos_core::ReferenceKind::Image { picture, .. } if picture == id)
                 })
         });
-        self.tile_generation += 1;
-        let previous = std::mem::take(&mut self.surfaces)
-            .into_iter()
-            .map(|surface| ((surface.page, surface.size), surface))
-            .collect::<BTreeMap<_, _>>();
-        let mut surfaces = Vec::with_capacity(previous.len());
+        let playing = self.play.is_some();
+        let mut next_hits = Vec::new();
         for page in &project.pages {
-            Self::build_page_surfaces(
-                project, page, &previous, self.tile_generation, (&mut surfaces, &mut hits),
-                |elements| self.play_elements(project, page.id, elements),
-            );
+            Self::build_layout_hits(project, page, &page.sizes, &mut next_hits, |elements| {
+                if playing {
+                    self.play_elements(project, page.id, elements);
+                }
+            });
         }
-        for item in &project.reference {
-            if matches!(item.kind, desegnos_core::ReferenceKind::Element { .. })
-                && let Ok(snapshot) = desegnos_core::reference_canvas_snapshot(project, item.id)
-            {
-                surfaces.push(Surface::new(
-                    (item.id, Uuid::nil()),
-                    item.rect,
-                    snapshot.svg,
-                    self.tile_generation,
-                    &previous,
-                ));
-            }
-        }
-        self.surfaces = surfaces;
-        self.hits = hits;
-    }
-    fn build_page_surfaces(
-        project: &Project,
-        page: &desegnos_core::Page,
-        previous: &BTreeMap<(Uuid, Uuid), Surface>,
-        generation: u64,
-        output: (&mut Vec<Surface>, &mut Vec<Hit>),
-        play_elements: impl FnMut(&mut [Element]),
-    ) {
-        Self::build_layout_surfaces(project, page, &page.sizes, previous, generation, output, play_elements);
+        self.cef_canvas.apply_cached_live_bounds(&mut next_hits);
+        self.hits = next_hits;
+        self.rebuild_hit_index();
     }
 
-    fn build_layout_surfaces(
-        project: &Project,
-        page: &desegnos_core::Page,
-        sizes: &[desegnos_core::PageSize],
-        previous: &BTreeMap<(Uuid, Uuid), Surface>,
-        generation: u64,
-        (surfaces, hits): (&mut Vec<Surface>, &mut Vec<Hit>),
-        mut play_elements: impl FnMut(&mut [Element]),
+    fn refresh_canvas(&mut self, project: &Project) {
+        self.reference_images.retain(|id, (source, _)| {
+            project
+                .pictures
+                .get(id)
+                .is_some_and(|pic| pic.ptr_eq(source))
+                && project.reference.iter().any(|item| {
+                    matches!(&item.kind, desegnos_core::ReferenceKind::Image { picture, .. } if picture == id)
+                })
+        });
+        let playing = self.play.is_some();
+        let mut next_hits = Vec::new();
+        for page in &project.pages {
+            Self::build_layout_hits(project, page, &page.sizes, &mut next_hits, |elements| {
+                if playing {
+                    self.play_elements(project, page.id, elements);
+                }
+            });
+        }
+        self.cef_canvas.apply_cached_live_bounds(&mut next_hits);
+        self.hits = next_hits;
+        self.rebuild_hit_index();
+    }
+
+    fn collect_layout_hits(
+        forest: &Arc<Vec<Element>>,
+        page: Uuid,
+        size: &desegnos_core::PageSize,
+        hits: &mut Vec<Hit>,
     ) {
         fn walk(
             elements: &[Element],
             forest: &Arc<Vec<Element>>,
             path: &mut Vec<usize>,
-            page: Uuid,
-            size: Uuid,
+            artboard: (Uuid, Uuid),
             origin: (f64, f64),
-            ancestry: (Option<Uuid>, bool, bool, desegnos_core::LayerAffine),
+            ancestry: (Option<Uuid>, bool, bool, desegnos_core::ArtworkTransform),
             out: &mut Vec<Hit>,
         ) {
             for (index, e) in elements.iter().enumerate() {
@@ -1424,8 +1445,8 @@ impl AppView {
                 };
                 path.push(index);
                 out.push(Hit {
-                    page,
-                    size,
+                    page: artboard.0,
+                    size: artboard.1,
                     element: ElementHandle::shared(forest.clone(), path, e.id),
                     rect,
                     parent: ancestry.0,
@@ -1438,8 +1459,7 @@ impl AppView {
                     &e.children,
                     forest,
                     path,
-                    page,
-                    size,
+                    artboard,
                     (rect.x, rect.y),
                     (Some(e.id), painted, editable, visual),
                     out,
@@ -1447,150 +1467,38 @@ impl AppView {
                 path.pop();
             }
         }
-        for size in sizes {
-            let mut elements = desegnos_core::resolve_layout_elements(project, page, size.id);
-            play_elements(&mut elements);
-            let forest = Arc::new(elements);
-            let start = hits.len();
-            walk(
-                forest.as_slice(),
-                &forest,
-                &mut Vec::new(),
-                page.id,
-                size.id,
-                (size.x, size.y),
-                (None, true, true, desegnos_core::LayerAffine::IDENTITY),
-                hits,
-            );
-            let Ok(snapshot) = desegnos_core::canvas_snapshot_for_elements_borrowed(
-                project,
-                page.id,
-                size.id,
-                forest.as_slice(),
-            ) else {
-                hits.truncate(start);
-                continue;
-            };
-            surfaces.push(Surface::new(
-                (page.id, size.id),
-                size.rect(),
-                snapshot.svg,
-                generation,
-                previous,
-            ));
-            for hit in &mut hits[start..] {
-                if let Some(rect) = snapshot.bounds.get(&hit.element.id) {
-                    hit.rect = Rect {
-                        x: rect.x + size.x,
-                        y: rect.y + size.y,
-                        ..*rect
-                    };
-                }
-            }
-        }
+        walk(
+            forest,
+            forest,
+            &mut Vec::new(),
+            (page, size.id),
+            (size.x, size.y),
+            (None, true, true, desegnos_core::ArtworkTransform::IDENTITY),
+            hits,
+        );
     }
 
-    fn canvas_picture_scale(&self) -> f64 {
-        2f64.powi(self.camera[2].log2().ceil() as i32)
-    }
-
-    fn canvas_picture_widths(project: &Project) -> BTreeMap<Uuid, f64> {
-        fn walk(elements: &[Element], widths: &mut BTreeMap<Uuid, f64>, instances: bool) {
-            for element in elements {
-                // A linked instance only changes position; its picture and width
-                // come from the master, which is visited once below.
-                if instances && element.link.is_some() {
-                    continue;
-                }
-                if let Some(id) = element.image {
-                    let entry = widths.entry(id).or_insert(0.);
-                    *entry = entry.max(element.rect.width);
-                }
-                walk(&element.children, widths, instances);
+    fn apply_layout_hit_bounds(
+        hits: &mut [Hit],
+        size: &desegnos_core::PageSize,
+        bounds: &BTreeMap<Uuid, Rect>,
+    ) {
+        for hit in hits {
+            if let Some(rect) = bounds.get(&hit.element.id) {
+                hit.rect = Rect {
+                    x: rect.x + size.x,
+                    y: rect.y + size.y,
+                    ..*rect
+                };
             }
-        }
-        let mut widths = BTreeMap::new();
-        for layout in project.pages.iter().flat_map(|page| &page.sizes) {
-            walk(&layout.elements, &mut widths, true);
-        }
-        for item in &project.reference {
-            if let desegnos_core::ReferenceKind::Element { element } = &item.kind {
-                walk(std::slice::from_ref(element.as_ref()), &mut widths, false);
-            }
-        }
-        for definition in project.linked.values() {
-            walk(std::slice::from_ref(&definition.master), &mut widths, false);
-        }
-        widths
-    }
-
-    fn canvas_pictures_for(&mut self, project: &Project) -> BTreeMap<Uuid, Arc<str>> {
-        let widths = Self::canvas_picture_widths(project);
-        let scale = self.canvas_picture_scale();
-        self.canvas_picture_scale = (!widths.is_empty()).then_some(scale);
-        let mut scaled = BTreeMap::new();
-        for (id, width) in widths {
-            let bucket = ((width * scale).ceil() as u32)
-                .max(64)
-                .next_power_of_two()
-                .min(4096);
-            let key = (id, bucket);
-            match self.canvas_pictures.get(&key) {
-                Some(Some(uri)) => {
-                    scaled.insert(id, uri.clone());
-                }
-                Some(None) => {}
-                None => {
-                    if project.picture_uri(id).is_some() {
-                        self.canvas_picture_jobs.request(key);
-                    } else {
-                        self.canvas_pictures.insert(key, None);
-                    }
-                }
-            }
-        }
-        scaled
-    }
-
-    fn scale_canvas_pictures(&mut self, cx: &mut Context<Self>) {
-        let (epoch, jobs) = self.canvas_picture_jobs.start_pending();
-        for key in jobs {
-            let (id, bucket) = key;
-            let Some(uri) = self.session.project().picture_uri(id) else {
-                self.canvas_picture_jobs.finish(epoch, key, false);
-                self.canvas_pictures.insert(key, None);
-                continue;
-            };
-            cx.spawn(async move |app, cx| {
-                let copy = cx
-                    .background_executor()
-                    .spawn(async move {
-                        desegnos_core::scaled_to_width(&uri, bucket)
-                            .ok()
-                            .flatten()
-                            .map(Arc::from)
-                    })
-                    .await;
-                let _ = app.update(cx, |s, cx| {
-                    let resized = copy.is_some();
-                    if s.canvas_picture_jobs.finish(epoch, key, resized) {
-                        s.canvas_pictures.insert(key, copy);
-                        if resized {
-                            cx.notify();
-                        }
-                    }
-                });
-            })
-            .detach();
         }
     }
 
     fn hit(&self) -> Option<&Hit> {
-        self.selected.and_then(|(p, e, s)| {
-            self.hits
-                .iter()
-                .find(|h| h.page == p && h.element.id == e && h.size == s)
-        })
+        let key = self.selected?;
+        self.hit_index
+            .get(&key)
+            .and_then(|&idx| self.hits.get(idx))
     }
     fn fit(&mut self, window: &Window) {
         let mut x0 = f64::INFINITY;
@@ -1677,6 +1585,8 @@ impl AppView {
         if disabled {
             crate::ui::disabled(button)
         } else {
+            // GPUI's focused clickable element emits one keyboard click on
+            // Enter/Space release. A parallel key-down action runs twice.
             button.on_click(cx.listener(move |s, _, w, cx| action(s, w, cx)))
         }
     }
@@ -1793,16 +1703,21 @@ impl AppView {
             .rounded(px(crate::theme::RADIUS_XL))
             .bg(t.surface)
             .shadow(t.shadow_2())
-            .overflow_y_scroll();
+            .overflow_y_scroll()
+            .track_scroll(&self.tool_strip_scroll)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation());
         card = card.child(
             self.strip_button("tool-select", "tool-select", self.tool == "select", cx)
-                .tooltip(crate::ui::tip("Select · V"))
+                .tooltip(crate::ui::tip(actions::action_tooltip("selectTool","Select")))
                 .on_click(cx.listener(|s, _, _, cx| {
                     s.set_tool("select");
                     cx.notify();
                 })),
         );
-        let boundary_top = TOP as f32 + crate::theme::SPACE_4 + crate::theme::SPACE_2 + 34.;
+        let boundary_top = TOP as f32 + 20. + crate::theme::SPACE_4 + crate::theme::SPACE_2 + 34.;
         card = card.child(
             div()
                 .relative()
@@ -1814,7 +1729,8 @@ impl AppView {
                         cx,
                     )
                     .tooltip(crate::ui::tip(format!(
-                        "Boundary · B · {}",
+                        "Boundary · {} · {}",
+                        actions::shortcut_label("boundaryTool"),
                         match self.boundary_kind {
                             "slide" => "Slide",
                             "image" => "Image",
@@ -1837,7 +1753,12 @@ impl AppView {
                             }
                         )))
                         .on_click(cx.listener(move |s, _, _, cx| {
-                            s.tool_menu = Some(("boundary", boundary_top));
+                            s.input_router.overlays.push(
+                                input_router::OverlaySurface::ToolMenu {
+                                    group: "boundary",
+                                    top: boundary_top,
+                                },
+                            );
                             cx.notify();
                         })),
                 ),
@@ -1848,7 +1769,7 @@ impl AppView {
                 .relative()
                 .child(
                     self.strip_button("tool-request", "tool-request", self.tool == "request", cx)
-                        .tooltip(crate::ui::tip("Request · F"))
+                        .tooltip(crate::ui::tip(actions::action_tooltip("requestTool","Request")))
                         .on_click(cx.listener(|s, _, _, cx| {
                             s.set_tool("request");
                             cx.notify();
@@ -1867,20 +1788,25 @@ impl AppView {
                             }
                         )))
                         .on_click(cx.listener(move |s, _, _, cx| {
-                            s.tool_menu = Some(("request", request_top));
+                            s.input_router.overlays.push(
+                                input_router::OverlaySurface::ToolMenu {
+                                    group: "request",
+                                    top: request_top,
+                                },
+                            );
                             cx.notify();
                         })),
                 ),
         );
         card = card.child(
             self.strip_button("tool-text", "tool-text", self.tool == "text", cx)
-                .tooltip(crate::ui::tip("Text · T"))
+                .tooltip(crate::ui::tip(actions::action_tooltip("textTool","Text")))
                 .on_click(cx.listener(|s, _, _, cx| {
                     s.set_tool("text");
                     cx.notify();
                 })),
         );
-        let shape_top = request_top + 34.;
+        let shape_top = request_top + 68.;
         card = card.child(
             div()
                 .relative()
@@ -1898,11 +1824,9 @@ impl AppView {
                             "line" => "Line",
                             _ => "Rectangle",
                         },
-                        match shape {
-                            "ellipse" => "O",
-                            "line" => "L",
-                            _ => "R",
-                        }
+                        actions::shortcut_label(match shape {
+                            "ellipse"=>"ellipseTool","line"=>"lineTool",_=>"rectTool"
+                        })
                     )))
                     .on_click(cx.listener(move |s, _, _, cx| {
                         s.set_tool(shape);
@@ -1912,23 +1836,7 @@ impl AppView {
                     })),
                 )
                 .child(
-                    div()
-                        .id("tool-shape-flyout")
-                        .absolute()
-                        .right(px(-3.))
-                        .bottom(px(-3.))
-                        .w(px(16.))
-                        .h(px(16.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded_br(px(3.))
-                        .border_1()
-                        .border_color(t.border_soft)
-                        .bg(t.surface_raised)
-                        .cursor_pointer()
-                        .hover(move |d| d.bg(t.surface_muted))
-                        .child(icon("tool-caret", 8., t.muted))
+                    self.strip_flyout("tool-shape-flyout", "tool-caret", cx)
                         .tooltip(crate::ui::tip(format!(
                             "Shape tools · {}",
                             match shape {
@@ -1938,29 +1846,60 @@ impl AppView {
                             }
                         )))
                         .on_click(cx.listener(move |s, _, _, cx| {
-                            s.tool_menu = Some(("shape", shape_top));
+                            s.input_router.overlays.push(
+                                input_router::OverlaySurface::ToolMenu {
+                                    group: "shape",
+                                    top: shape_top,
+                                },
+                            );
                             cx.notify();
                         })),
                 ),
         );
         card = card.child(
-            self.strip_button("tool-image", "tool-image", false, cx)
-                .tooltip(crate::ui::tip("Image · Ctrl+Shift+I"))
-                .on_click(cx.listener(|s, _, _, cx| s.pick_image(cx))),
+            self.strip_button("tool-pen", "tool-pen", self.tool == "pen", cx)
+                .tooltip(crate::ui::tip(actions::action_tooltip("penTool","Pen")))
+                .on_click(cx.listener(|s, _, _, cx| {
+                    s.begin_pen_tool(cx);
+                })),
         );
         card = card.child(
-            self.strip_button("tool-insert", "insert", self.panel == Some("insert"), cx)
-                .tooltip(crate::ui::tip("Insert · Ctrl+I"))
-                .on_click(cx.listener(|s, _, _, cx| s.show_panel("insert", cx))),
+            self.strip_button("tool-points", "tool-points", self.tool == "points", cx)
+                .tooltip(crate::ui::tip(actions::action_tooltip("pointEditorTool","Point editor")))
+                .on_click(cx.listener(|s, _, _, cx| {
+                    s.begin_point_editor_tool(cx);
+                })),
         );
-        for (tool, id, name, title) in [
-            ("pointer", "tool-pointer", "tool-pointer", "Pointer · P"),
-            ("note", "tool-note", "tool-note", "Note · N"),
-            ("pan", "tool-pan", "tool-pan", "Pan · H"),
+        let image_shortcut = actions::shortcut_label("imageTool");
+        let image_tip = if image_shortcut.is_empty() {
+            "Image".into()
+        } else {
+            format!("Image · {image_shortcut}")
+        };
+        card = card.child(
+            self.strip_button("tool-image", "tool-image", false, cx)
+                .tooltip(crate::ui::tip(image_tip))
+                .on_click(cx.listener(|s, _, _, cx| s.pick_image(cx))),
+        );
+        let insert_shortcut = actions::shortcut_label("insert");
+        let insert_tip = if insert_shortcut.is_empty() {
+            "Insert".into()
+        } else {
+            format!("Insert · {insert_shortcut}")
+        };
+        card = card.child(
+            self.strip_button("tool-insert", "insert", self.panel == Some("insert"), cx)
+                .tooltip(crate::ui::tip(insert_tip))
+                .on_click(cx.listener(|s, _, _, cx| s.toggle_panel("insert", cx))),
+        );
+        for (tool,id,name,action,title) in [
+            ("pointer","tool-pointer","tool-pointer","pointerTool","Pointer"),
+            ("note","tool-note","tool-note","noteTool","Note"),
+            ("pan","tool-pan","tool-pan","panTool","Pan"),
         ] {
             card = card.child(
                 self.strip_button(id, name, self.tool == tool, cx)
-                    .tooltip(crate::ui::tip(title))
+                    .tooltip(crate::ui::tip(actions::action_tooltip(action,title)))
                     .on_click(cx.listener(move |s, _, _, cx| {
                         s.set_tool(tool);
                         cx.notify();
@@ -1979,26 +1918,9 @@ impl AppView {
             .size_full()
     }
 
-    pub(super) fn render_tool_menu(&self, cx: &Context<Self>) -> Option<Stateful<Div>> {
-        let (kind, top) = self.tool_menu?;
+    pub(super) fn render_tool_menu(&self, window: &Window, cx: &Context<Self>) -> Option<Stateful<Div>> {
+        let (kind, base_top) = self.input_router.overlays.tool_menu()?;
         let t = crate::theme::tokens(cx);
-        let mut popup = div()
-            .id("tool-menu")
-            .absolute()
-            .left(px(58.))
-            .top(px(top))
-            .w(px(190.))
-            .flex()
-            .flex_col()
-            .gap(px(1.))
-            .p(px(crate::theme::SPACE_2))
-            .border_1()
-            .border_color(t.border)
-            .rounded(px(crate::theme::RADIUS_LG))
-            .bg(t.surface_raised)
-            .shadow(t.shadow_2())
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation());
         let items: Vec<(&'static str, &'static str, bool)> = match kind {
             "boundary" => vec![
                 ("page", "Page", self.boundary_kind == "page"),
@@ -2018,6 +1940,32 @@ impl AppView {
                 ("line", "Line", self.active_shape() == "line"),
             ],
         };
+        let menu_height = items.len() as f32 * (crate::theme::CONTROL_MD + 1.)
+            + crate::theme::SPACE_2 * 2.
+            + 2.;
+        let top = tool_flyout_top(
+            base_top,
+            f32::from(self.tool_strip_scroll.offset().y),
+            menu_height,
+            f32::from(window.viewport_size().height),
+        );
+        let mut popup = div()
+            .id("tool-menu")
+            .absolute()
+            .left(px(78.))
+            .top(px(top))
+            .w(px(190.))
+            .flex()
+            .flex_col()
+            .gap(px(1.))
+            .p(px(crate::theme::SPACE_2))
+            .border_1()
+            .border_color(t.border)
+            .rounded(px(crate::theme::RADIUS_LG))
+            .bg(t.surface_raised)
+            .shadow(t.shadow_2())
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation());
         for (value, label, checked) in items {
             let icon_name = match (kind, value) {
                 ("boundary", "page") => "canvas",
@@ -2089,7 +2037,7 @@ impl AppView {
                             s.cache.insert("remembered-shape".into(), json!(value));
                         }
                     }
-                    s.tool_menu = None;
+                    s.input_router.overlays.close_tool_menu();
                     cx.notify();
                 }));
             popup = popup.child(row);
@@ -2099,7 +2047,7 @@ impl AppView {
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|s, _, _, cx| {
-                        s.tool_menu = None;
+                        s.input_router.overlays.close_tool_menu();
                         cx.notify();
                     }),
                 )
@@ -2107,24 +2055,45 @@ impl AppView {
         )
     }
 
-    fn canvas_cursor(&self) -> CursorStyle {
-        if let Some(cursor) = self.artwork_drag_cursor() {
-            return cursor;
+    fn custom_tool_cursor_active(&self) -> bool {
+        if self.presenting()
+            || self.modal.is_some()
+            || self.input_router.overlays.canvas_context_menu().is_some()
+            || self.input_router.overlays.tool_menu().is_some()
+            || self.hold_pan
+            || self.hold_zoom
+            || self.input_router.canvas_drag().is_some()
+        {
+            return false;
         }
-        if self.hold_pan || self.drag.as_ref().is_some_and(|d| d.pan) {
-            return CursorStyle::ClosedHand;
+        self.eyedropper.is_some()
+            || matches!(
+                self.tool,
+                "rectangle" | "ellipse" | "line" | "boundary" | "request" | "pointer" | "note" | "insert"
+            )
+    }
+
+    fn canvas_cursor(&self) -> CursorStyle {
+        self.resolve_canvas_cursor()
+    }
+
+    pub(super) fn cursor_tool_icon(&self) -> Option<&'static str> {
+        if !self.custom_tool_cursor_active() {
+            return None;
         }
         if self.eyedropper.is_some() {
-            return CursorStyle::Crosshair;
-        }
-        if self.paint_format {
-            return CursorStyle::DragCopy;
+            return Some("eyedropper");
         }
         match self.tool {
-            "pan" => CursorStyle::OpenHand,
-            "request" | "boundary" | "pointer" | "text" | "image" | "insert" | "rectangle"
-            | "ellipse" | "line" => CursorStyle::Crosshair,
-            _ => CursorStyle::Arrow,
+            "rectangle" => Some("tool-rect"),
+            "insert" => Some("plus"),
+            "ellipse" => Some("tool-ellipse"),
+            "line" => Some("tool-line"),
+            "boundary" => Some("tool-boundary"),
+            "request" => Some(self.request_icon()),
+            "pointer" => Some("tool-pointer"),
+            "note" => Some("tool-note"),
+            _ => None,
         }
     }
 
@@ -2133,7 +2102,7 @@ impl AppView {
         if !f32::from(d.x).is_finite() || !f32::from(d.y).is_finite() {
             return;
         }
-        self.cef_wheel(e);
+        if self.cef_wheel(e){cx.stop_propagation();return;}
         if e.modifiers.control {
             if view::zoom_camera_for_wheel(&mut self.camera, e.position, d.y) {
                 self.detail_motion = Some(DetailMotion::Zoom(Instant::now() + DetailMotion::QUIET));
@@ -2156,45 +2125,27 @@ impl AppView {
         self.detail_motion = (self.camera[2] > 1.)
             .then(|| DetailMotion::Pan(Instant::now() + DetailMotion::QUIET));
     }
-
-    fn arm_detail_refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.detail_timer_armed {
-            return;
-        }
-        let Some(mut deadline) = self.detail_motion.map(DetailMotion::deadline) else {
-            return;
-        };
-        self.detail_timer_armed = true;
-        cx.spawn_in(window, async move |app, cx| {
-            loop {
-                Timer::after(deadline.saturating_duration_since(Instant::now())).await;
-                let Ok(Some(next)) = app.update_in(cx, |s, window, cx| {
-                    // Motion may have moved the deadline. Wait for quiet without a
-                    // redundant foreground frame while a drag/wheel burst continues.
-                    if let Some(next) = s.detail_motion.map(DetailMotion::deadline)
-                        && next > Instant::now()
-                    {
-                        return Some(next);
-                    }
-                    s.detail_timer_armed = false;
-                    window.refresh();
-                    cx.notify();
-                    None
-                }) else {
-                    break;
-                };
-                deadline = next;
-            }
-        })
-        .detach();
-    }
 }
 
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.fields.composer_rings.clear();
+        if let Some(bounds) = self.history_reveal.take() {
+            let (left, top, width, height) = self.surface_box(window);
+            let [pan_x, pan_y, zoom] = self.camera;
+            let (x, y) = (pan_x + (bounds.x + bounds.width / 2.) * zoom, pan_y + (bounds.y + bounds.height / 2.) * zoom);
+            if !(left..=left + width).contains(&x) || !(top..=top + height).contains(&y) {
+                self.camera = self.fit_camera(window, bounds);
+                self.needs_fit = false;
+            }
+        }
+        // Keep the thumb at the release position until the edit reply updates Properties.
+        if self.fields.slider_released.is_some() && !self.properties_busy() {
+            self.fields.slider_released = None;
+        }
         static FRAME_TIMING: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let profile = (*FRAME_TIMING.get_or_init(|| std::env::var_os("DESEGNOS_FRAME_TIMING").is_some())
-            && self.drag.as_ref().is_some_and(|drag| drag.pan)).then(Instant::now);
+            && self.input_router.canvas_drag().is_some_and(|drag| drag.pan)).then(Instant::now);
         if !self.home
             && (window.focused(cx).is_none()
                 || window
@@ -2216,8 +2167,6 @@ impl Render for AppView {
         if gpui_component::Theme::global(cx).mode != mode {
             gpui_component::Theme::change(mode, Some(window), cx);
             crate::theme::apply_fonts(cx);
-            #[cfg(target_os = "linux")]
-            browser::sync_gtk_color_scheme(mode == gpui_component::ThemeMode::Dark);
         }
         self.dock_layout.dock_width = self.dock_layout.dock_width.clamp(
             200.,
@@ -2233,7 +2182,9 @@ impl Render for AppView {
             format!(
                 "{}{} — Desegnos",
                 self.session.project().name,
-                if self.workspace["dirty"] == true {
+                if self.workspace["dirty"] == true
+                    || self.code.has_drafts(Some(self.session.project().id))
+                {
                     " •"
                 } else {
                     ""
@@ -2250,30 +2201,8 @@ impl Render for AppView {
             self.fit(window);
             self.needs_fit = false;
         }
-        let picture_refresh = self.canvas_picture_jobs.take_refresh();
-        if !self.home
-            && (picture_refresh
-                || self
-                    .canvas_picture_scale
-                    .is_some_and(|used| used != self.canvas_picture_scale()))
-        {
-            let project = match &self.display_project {
-                Some(project) => project.clone(),
-                None => self.session.project().clone(),
-            };
-            self.refresh_canvas(&project);
-        }
-        if !self.home {
-            self.scale_canvas_pictures(cx);
-        }
         if self.presenting() {
-            self.cef_canvas.hide();
             return self.render_presentation(window, cx).into_any_element();
-        }
-        #[cfg(target_os = "linux")]
-        if self.preview_open() || self.import_web.is_some() {
-            browser::sync_gtk_color_scheme(gpui_component::Theme::global(cx).mode
-                == gpui_component::ThemeMode::Dark);
         }
         self.open_preview(window, cx);
         self.open_import_browser(window, cx);
@@ -2284,26 +2213,15 @@ impl Render for AppView {
             let had_canvas = !std::mem::replace(&mut self.canvas_evicted, true);
             if self.cef_canvas.close(window) || had_canvas {
                 self.hits = Vec::new();
-                self.surfaces = Vec::new();
-                self.clear_drag_sprite(Some(window));
+                self.hit_index.clear();
                 if let Some(grid) = self.grid_image.borrow_mut().take() {
                     grid.retire(window);
                 }
                 self.display_project = None;
                 self.drag_preview_page = None;
-                self.drag_dirty_rect = None;
                 self.minimap_geometry.borrow_mut().take();
-                self.canvas_picture_jobs.reset();
-                self.canvas_pictures.clear();
-                self.canvas_picture_scale = None;
-                self.tile_project = None;
                 self.detail_motion = None;
-                self.tile_raster.discard();
-                for (_, tile) in std::mem::take(&mut self.tiles) {
-                    let _ = window.drop_image(tile.image);
-                }
                 window.request_atlas_upload_trim();
-                self.painted_tile_level = None;
                 // Let the renderer retire the previous scene's image textures
                 // even when Home has no further input or animation.
                 window.on_next_frame(|window, _| {
@@ -2322,9 +2240,7 @@ impl Render for AppView {
             self.camera = view::scale_camera_for_resize(self.camera, old_box, new_box);
         }
         self.last_window_size = Some((width, height));
-        if let Some(web) = &self.web {
-            let _ = web.set_bounds(self.preview_bounds(window));
-        }
+        self.sync_preview_cef_size(window);
         let mut root = div()
             .id("desegnos-editor")
             .size_full()
@@ -2336,31 +2252,41 @@ impl Render for AppView {
             .font_family(crate::theme::FONT_UI)
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
+            .capture_key_up(cx.listener(Self::release_camera_hold))
             .on_key_up(cx.listener(Self::key_up))
-            .on_mouse_move(cx.listener(Self::movement))
+            .on_mouse_move(cx.listener(|s,e,w,cx|{
+                // During Play only the hit-tested canvas child may send
+                // browser motion; motion over native chrome just leaves it.
+                if s.play.is_some(){s.cef_cancel_play_pointer();}else{s.movement(e,w,cx);}
+            }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|s, _, window, cx| {
-                    s.minimap_drag = false;
+                cx.listener(|s, _, _, cx| {
+                    if s.input_router.is_minimap_pan() {
+                        s.input_router.take_gesture();
+                        cx.notify();
+                    }
                     s.finish_dock_resize(cx);
-                    s.settle_slider_preview(cx);
-                    s.settle_scrub(window, cx);
                 }),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
-                cx.listener(|s, _, window, cx| {
-                    s.minimap_drag = false;
+                cx.listener(|s, _, _, cx| {
+                    if s.input_router.is_minimap_pan() {
+                        s.input_router.take_gesture();
+                        cx.notify();
+                    }
                     s.finish_dock_resize(cx);
-                    s.settle_slider_preview(cx);
-                    s.settle_scrub(window, cx);
                 }),
             );
+        root = root.child(self.input_router_capture(cx));
         let [x, y, z] = self.camera;
         let canvas_width = (width - LEFT - self.right_inset(width)).max(100.);
         let canvas_height = (height - TOP - 24.).max(100.);
         self.canvas_bounds
             .set((LEFT, TOP, LEFT + canvas_width, TOP + canvas_height));
+        self.selection_bar_bounds.set(None);
+        self.layer_field_bounds.set(None);
         let canvas = div()
             .absolute()
             .left(px(LEFT as f32))
@@ -2371,6 +2297,9 @@ impl Render for AppView {
             .cursor(self.canvas_cursor());
         let mut canvas = canvas
             .id("canvas-interaction")
+            .on_mouse_move(cx.listener(|s,e,w,cx|{
+                if s.play.is_some(){s.movement(e,w,cx);cx.stop_propagation();}
+            }))
             .on_drop::<ExternalPaths>(cx.listener(|s, paths: &ExternalPaths, w, cx| {
                 s.drop_files(paths.paths().to_vec(), w.mouse_position(), cx)
             }))
@@ -2379,14 +2308,14 @@ impl Render for AppView {
             .on_mouse_down(MouseButton::Right, cx.listener(Self::context_click))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::up))
             .on_mouse_up(MouseButton::Middle, cx.listener(Self::up))
-            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::up))
-            .on_mouse_up_out(MouseButton::Middle, cx.listener(Self::up))
+            .on_mouse_up(MouseButton::Right, cx.listener(Self::up))
+            .on_mouse_up_out(MouseButton::Right, cx.listener(Self::up_out))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::up_out))
+            .on_mouse_up_out(MouseButton::Middle, cx.listener(Self::up_out))
             .on_scroll_wheel(cx.listener(Self::scroll_canvas));
         let web_artwork = self.sync_cef_canvas(window, cx);
         self.sync_cef_code_highlights(web_artwork, window);
-        if web_artwork.is_none() {
-            canvas = canvas.child(self.render_grid());
-        }
+        self.sync_cef_inspected_styles(web_artwork);
         if self.tool == "select"
             && !self.hold_pan
             && !self.hold_zoom
@@ -2405,19 +2334,6 @@ impl Render for AppView {
             .track_focus(&self.first_page_focus)
             .when(focused, move |d| d.border_2().border_color(t.focus))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_key_down(cx.listener(|s, event: &KeyDownEvent, window, cx| {
-                let modifiers = event.keystroke.modifiers;
-                if !event.is_held
-                    && matches!(event.keystroke.key.as_str(), "enter" | "space" | " ")
-                    && !modifiers.control
-                    && !modifiers.platform
-                    && !modifiers.alt
-                    && !modifiers.shift
-                {
-                    cx.stop_propagation();
-                    s.activate_add_page(window, cx);
-                }
-            }))
             .on_click(cx.listener(|s, _, window, cx| s.activate_add_page(window, cx)));
             canvas = canvas.child(
                 div()
@@ -2429,7 +2345,8 @@ impl Render for AppView {
         }
         let layer_selection = self.selection();
         let mut active_element_boundaries: BTreeSet<(Uuid, Uuid)> = BTreeSet::new();
-        if let Some(drag) = self.drag.as_ref().filter(|d| {
+        let mut spacing_guide = None;
+        if let Some(drag) = self.input_router.canvas_drag().filter(|d| {
             !d.pan && !d.zoom && !d.marquee && d.dx.abs() + d.dy.abs() > 2.
         }) {
             if let Some(DragItem::Reference(item)) = &drag.item
@@ -2444,18 +2361,18 @@ impl Render for AppView {
                 if let Some((page, size)) = self.boundary_for_rect(moved) {
                     active_element_boundaries.insert((page, size.id));
                 }
-            } else if drag.item.is_none() && !layer_selection.is_empty() {
-                if let Some(bounds) = transform::bounds(&layer_selection)
-                    && let Some((page, size)) = self.boundary_for_rect(bounds)
-                {
-                    active_element_boundaries.insert((page, size.id));
-                }
+            } else if drag.item.is_none()
+                && let Some(bounds) = transform::bounds(&layer_selection)
+                && let Some((page, size)) = self.boundary_for_rect(bounds)
+            {
+                active_element_boundaries.insert((page, size.id));
             }
         } else {
             active_element_boundaries
                 .extend(layer_selection.iter().map(|hit| (hit.page, hit.size)));
         }
         let mut accent_labels: BTreeSet<(Uuid, Uuid)> = self.boundary.into_iter().collect();
+        accent_labels.extend(self.additional_boundaries.iter().copied());
         accent_labels.extend(active_element_boundaries.iter().copied());
         let boundary_outline = if layer_selection.is_empty()
             && self.selected_items.is_empty()
@@ -2469,14 +2386,15 @@ impl Render for AppView {
         let t = crate::theme::tokens(cx);
         for p in &self.canvas_project().pages {
             for size in &p.sizes {
-                let (page_id, drag_size) = (p.id, size.clone());
+                if self.play.as_ref().is_some_and(|play|(play.boundary,play.size)!=(p.id,size.id)){continue;}
+                let (page_id, drag_size) = (p.id, boundary_layout::geometry(size));
                 let tint = if accent_labels.contains(&(p.id, size.id)) {
                     t.accent_ink
                 } else {
                     t.muted
                 };
-                canvas = canvas
-                    .child(
+                if self.play.is_none() {
+                    canvas = canvas.child(
                         div()
                             .absolute()
                             .left(px((x - LEFT + size.x * z) as f32))
@@ -2489,82 +2407,49 @@ impl Render for AppView {
                                 MouseButton::Left,
                                 cx.listener(move |s, e: &MouseDownEvent, w, cx| {
                                     s.flush_properties(cx);
-                                    s.boundary = Some((page_id, drag_size.id));
-                                    s.selected = None;
-                                    s.additional.clear();
-                                    s.selected_items.clear();
-                                    s.reference = None;
-                                    s.pointer = None;
-                                    w.focus(&s.focus);
-                                    s.begin_item_drag(
-                                        e,
-                                        DragItem::Boundary(page_id, drag_size.clone()),
-                                    );
+                                    if e.modifiers.shift {
+                                        s.select_boundary_additive(page_id, drag_size.id);
+                                        w.focus(&s.focus);
+                                    } else {
+                                        s.select_boundary(page_id, drag_size.id);
+                                        w.focus(&s.focus);
+                                        s.begin_item_drag(
+                                            e,
+                                            DragItem::Boundary(page_id, drag_size.clone()),
+                                        );
+                                    }
                                     cx.stop_propagation();
                                     cx.notify();
                                 }),
                             ),
-                    )
-                    .child(
-                        div()
-                            .absolute()
-                            .left(px((x - LEFT + size.x * z) as f32))
-                            .top(px((y - TOP + size.y * z) as f32))
-                            .w(px((size.width as f64 * z) as f32))
-                            .h(px((size.height as f64 * z) as f32))
-                            .bg(color(&p.background)),
                     );
+                }
+                canvas = canvas.child(
+                    div()
+                        .absolute()
+                        .left(px((x - LEFT + size.x * z) as f32))
+                        .top(px((y - TOP + size.y * z) as f32))
+                        .w(px((size.width as f64 * z) as f32))
+                        .h(px((size.height as f64 * z) as f32))
+                        .bg(color(&p.background)),
+                );
             }
         }
-        let tiles = self.visible_tiles(width, height, window, cx, web_artwork);
+        let cached_overviews = if self.play.is_some(){Vec::new()}else{self.cef_canvas.cached_overview_images(self.canvas_project())};
         let browser_images = self.cef_canvas.images();
-        let mut foreground = None;
-        if let Some(sprite) = &self.drag_sprite
-            && let Some(img) = &sprite.image
-        {
-            let live_rect = if let Some(settled) = sprite.settled_rect {
-                Some(settled)
-            } else if let Some(drag) = &self.drag {
-                let ((dx, dy), _) = self.drag_translation(drag);
-                Some(if let Some(corner) = drag.resize {
-                    let (after, _) =
-                        self.drag_resize_rect(drag, sprite.origin_bounds, corner, dx, dy);
-                    let sx = after.width / sprite.origin_bounds.width.max(1.);
-                    let sy = after.height / sprite.origin_bounds.height.max(1.);
-                    Rect {
-                        x: after.x + (sprite.padded_bounds.x - sprite.origin_bounds.x) * sx,
-                        y: after.y + (sprite.padded_bounds.y - sprite.origin_bounds.y) * sy,
-                        width: (sprite.padded_bounds.width * sx).max(1.),
-                        height: (sprite.padded_bounds.height * sy).max(1.),
-                    }
-                } else {
-                    Rect {
-                        x: sprite.padded_bounds.x + dx,
-                        y: sprite.padded_bounds.y + dy,
-                        width: sprite.padded_bounds.width,
-                        height: sprite.padded_bounds.height,
-                    }
-                })
-            } else {
-                None
-            };
-            if let Some(live_rect) = live_rect {
-                foreground = Some((img.clone(), live_rect));
-            }
-        }
-        canvas = canvas.child(canvas_tiles::paint_canvas_layers(
-            tiles, browser_images, foreground, [x - LEFT, y - TOP], z,
+        canvas = canvas.child(canvas_pane::paint_browser_layers(
+            cached_overviews, browser_images, [x - LEFT, y - TOP], z,
         ));
-        if web_artwork.is_some() {
-            canvas = canvas.child(self.render_grid());
-        }
-        let drop_target = self.drag.as_ref()
+        canvas = canvas.child(self.render_grid());
+        let drop_target = self.input_router.canvas_drag()
             .filter(|drag| !drag.pan && !drag.marquee && drag.item.is_none() && drag.resize.is_none()
                 && drag.dx.abs() + drag.dy.abs() > 2.)
             .and_then(|drag| self.drag_target(drag))
             .map(|(page, size)| (page, size.id));
+        let t = crate::theme::tokens(cx);
         for p in &self.canvas_project().pages {
             for size in &p.sizes {
+                if self.play.as_ref().is_some_and(|play|(play.boundary,play.size)!=(p.id,size.id)){continue;}
                 let selected = boundary_outline == Some((p.id, size.id));
                 let (left, top) = (
                     (x - LEFT + size.x * z) as f32,
@@ -2584,9 +2469,9 @@ impl Render for AppView {
                         .h(px(h + 2.))
                         .border_1()
                         .border_color(if drop_target == Some((p.id, size.id)) {
-                            rgb(0x0d99ff)
+                            t.canvas_selection
                         } else if element_active {
-                            rgba(0x0d99ff8c)
+                            t.canvas_hover
                         } else {
                             chrome_color(0xe6e6e6, cx)
                         }),
@@ -2600,18 +2485,35 @@ impl Render for AppView {
                             .w(px(w + 6.))
                             .h(px(h + 6.))
                             .border_1()
-                            .border_color(rgb(0x0d99ff)),
+                            .border_color(t.canvas_selection),
                     );
                 }
             }
         }
-        if let Some(drag) = self.drag.as_ref().filter(|d| {
+        if let Some(drag)=self.input_router.canvas_drag()
+            && drag.dx.abs()+drag.dy.abs()>2.
+            && let Some(DragItem::StackReorder(plan))=&drag.item
+            && let Some((a,b))=plan.line(((f64::from(drag.start.x)+drag.dx-drag.camera[0])/drag.camera[2],(f64::from(drag.start.y)+drag.dy-drag.camera[1])/drag.camera[2]))
+        {
+            let from=point(px((x+a.0*z)as f32),px((y+a.1*z)as f32));
+            let to=point(px((x+b.0*z)as f32),px((y+b.1*z)as f32));
+            let ink=t.canvas_selection;
+            canvas=canvas.child(gpui::canvas(|_,_,_|{},move|_,_,window,_|{
+                let mut path=PathBuilder::stroke(px(3.));
+                path.move_to(from);path.line_to(to);
+                if let Ok(path)=path.build(){window.paint_path(path,ink);}
+            }).absolute().inset_0());
+        }
+        if let Some(drag) = self.input_router.canvas_drag().filter(|d| {
             !d.pan
                 && !d.marquee
                 && d.item.is_none()
                 && d.dx.abs() + d.dy.abs() > 2.
         }) {
-            let guides = self.drag_guides(drag);
+            let (guides, spacing) = if drag.resize.is_none() {
+                let result = self.drag_snap_result(drag);
+                (result.guides, result.spacing)
+            } else { (self.drag_guides(drag), None) };
             for (axis, coordinate) in guides.into_iter().enumerate() {
                 if let Some(coordinate) = coordinate {
                     canvas = canvas.child(
@@ -2633,6 +2535,7 @@ impl Render for AppView {
                     );
                 }
             }
+            spacing_guide = spacing;
         }
         let layer_outline = |rect: Rect| {
             div()
@@ -2651,18 +2554,57 @@ impl Render for AppView {
         for rect in self.code_highlight_rects(window) {
             canvas = canvas.child(layer_outline(rect).border_color(accent).bg(Hsla::from(accent).alpha(0.15)));
         }
-        let hovered = self.hovered_layer.and_then(|(page, element, size)| {
+        let hover_target = self.input_router.overlays.canvas_context_menu().and_then(|menu| menu.stack.as_ref())
+            .map_or(self.hovered_layer, |stack| stack.cursor.and_then(|i| stack.candidates.get(i)).copied());
+        let hovered = hover_target.and_then(|(page, element, size)| {
             self.hits
                 .iter()
                 .find(|h| h.page == page && h.element.id == element && h.size == size)
         });
+        let outlines = self.selection();
         if self.play.is_none()
+            && self.input_router.canvas_drag().is_none()
             && self.tool != "transform"
             && let Some(h) = hovered
+            && !self.cef_canvas.is_hidden_in_dom((h.page, h.size), h.element.id)
+            && !outlines.iter().any(|selection| selection.element.id == h.element.id)
         {
-            canvas = canvas.child(layer_outline(h.rect).border_color(rgba(0x0d99ff8c)));
+            let quad = self.scene_quad_for(h);
+            let [tl, tr, br, bl] = quad.corners;
+            let axis_aligned = (tr.1 - tl.1).abs() < 1e-3 && (bl.0 - tl.0).abs() < 1e-3;
+            if axis_aligned {
+                canvas = canvas.child(layer_outline(quad.aabb()).border_color(t.canvas_hover));
+            } else {
+                let hover_color = t.canvas_hover;
+                let pts = quad.corners.map(|(wx, wy)| {
+                    (x - LEFT + wx * z, y - TOP + wy * z)
+                });
+                canvas = canvas.child(
+                    gpui::canvas(
+                        move |_, _, _| pts,
+                        move |bounds, pts, window, _| {
+                            let mut path = PathBuilder::stroke(px(1.5));
+                            let origin = |idx: usize| {
+                                point(
+                                    bounds.origin.x + px(pts[idx].0 as f32),
+                                    bounds.origin.y + px(pts[idx].1 as f32),
+                                )
+                            };
+                            path.move_to(origin(0));
+                            path.line_to(origin(1));
+                            path.line_to(origin(2));
+                            path.line_to(origin(3));
+                            path.close();
+                            if let Ok(built) = path.build() {
+                                window.paint_path(built, hover_color);
+                            }
+                        },
+                    )
+                    .absolute()
+                    .inset_0(),
+                );
+            }
         }
-        let outlines = self.selection();
         let items = self.selection_layer_count()
             + self
                 .selected_items
@@ -2671,12 +2613,17 @@ impl Render for AppView {
                 .count();
         if items <= 1 && self.tool != "transform" {
             for h in outlines {
-                canvas = canvas.child(layer_outline(h.rect).border_color(rgb(0x0d99ff)));
+                if !h.editable
+                    && !self.cef_canvas.is_hidden_in_dom((h.page, h.size), h.element.id)
+                {
+                    canvas = canvas.child(layer_outline(h.rect).border_color(t.canvas_selection));
+                }
             }
         }
         if let Some(editor) = self.inline_text_editor(window, cx) {
             canvas = canvas.child(editor);
         }
+        if let Some(bar) = self.inline_format_bar(window,cx) { canvas=canvas.child(bar); }
         if let Some(editor) = self.text_draft_editor(window, cx) {
             canvas = canvas.child(editor);
         }
@@ -2688,13 +2635,13 @@ impl Render for AppView {
                     .top(px(top as f32))
                     .w(px(width as f32))
                     .h(px(height as f32))
-                    .bg(rgba(0x0d99ff1a))
+                    .bg(t.canvas_selection_fill)
                     .border_1()
                     .border_dashed()
-                    .border_color(rgb(0x0d99ff)),
+                    .border_color(t.canvas_selection),
             );
         }
-        if let Some(d) = self.drag.as_ref().filter(|d| {
+        if let Some(d) = self.input_router.canvas_drag().filter(|d| {
             d.marquee
                 || matches!(d.item, Some(DragItem::Draw(tool)) if !matches!(tool,"request"|"line"))
         }) {
@@ -2718,6 +2665,24 @@ impl Render for AppView {
                     rect.height * z,
                 )
             };
+            let parametric=matches!(d.item,Some(DragItem::Draw("insert"))).then(||self.cache.get("insert-kind").and_then(Value::as_str)).flatten()
+                .and_then(|kind|match kind{"polygon"=>Some(desegnos_core::ParametricKind::Polygon),"star"=>Some(desegnos_core::ParametricKind::Star),_=>None});
+            if let Some(kind)=parametric && let Ok(path)=transform::parametric_draw_intent(kind,rect,d,false).path(){
+                let ink=t.canvas_selection;let fill=t.canvas_selection_fill;
+                canvas=canvas.child(gpui::canvas(|_,_,_|{},move|bounds,_,window,_|{
+                    let outline=|builder:&mut gpui::PathBuilder|{
+                        for (i,node) in path.nodes.iter().enumerate(){
+                            let p=point(bounds.left()+bounds.size.width*node.x as f32,bounds.top()+bounds.size.height*node.y as f32);
+                            if i==0{builder.move_to(p);}else{builder.line_to(p);}
+                        }
+                        if let Some(first)=path.nodes.first(){builder.line_to(point(bounds.left()+bounds.size.width*first.x as f32,bounds.top()+bounds.size.height*first.y as f32));}
+                    };
+                    let mut shape=gpui::PathBuilder::fill();outline(&mut shape);
+                    if let Ok(p)=shape.build(){window.paint_path(p,fill);}
+                    let mut edge=gpui::PathBuilder::stroke(px(1.0));outline(&mut edge);
+                    if let Ok(p)=edge.build(){window.paint_path(p,ink);}
+                }).absolute().left(px((left-LEFT) as f32)).top(px((top-TOP) as f32)).w(px(width as f32)).h(px(height as f32)));
+            }else{
             canvas = canvas.child(
                 div()
                     .absolute()
@@ -2725,14 +2690,15 @@ impl Render for AppView {
                     .top(px((top - TOP) as f32))
                     .w(px(width as f32))
                     .h(px(height as f32))
-                    .bg(rgba(0x0d99ff18))
+                    .bg(t.canvas_selection_fill)
                     .border_1()
-                    .border_color(rgb(0x0d99ff)),
+                    .border_color(t.canvas_selection),
             );
+            }
         }
         if let Some(d) = self
-            .drag
-            .as_ref()
+            .input_router
+            .canvas_drag()
             .filter(|d| matches!(d.item, Some(DragItem::Draw("boundary"))))
         {
             let rect = self.drawn(d);
@@ -2759,8 +2725,8 @@ impl Render for AppView {
             );
         }
         if let Some(d) = self
-            .drag
-            .as_ref()
+            .input_router
+            .canvas_drag()
             .filter(|d| matches!(d.item, Some(DragItem::Draw("line"))))
         {
             let (rect, rotation) = self.drawn_line(d);
@@ -2782,7 +2748,7 @@ impl Render for AppView {
                         path.move_to(from);
                         path.line_to(to);
                         if let Ok(path) = path.build() {
-                            window.paint_path(path, rgb(0x0d99ff));
+                            window.paint_path(path, t.canvas_selection);
                         }
                     },
                 )
@@ -2790,27 +2756,165 @@ impl Render for AppView {
                 .size_full(),
             );
         }
-        canvas = canvas.child(self.render_canvas_items(window, cx));
-        canvas = canvas.children(self.request_draft_editors(window, cx));
-        if self.tool == "transform" {
-            canvas = canvas.child(self.render_artwork_handles(cx));
-            canvas = canvas.child(self.render_selection_bar(window, cx));
-        } else {
-            canvas = canvas.child(self.render_selection_chrome(window, cx));
+        if self.play.is_none() {
+            canvas = canvas.child(self.render_canvas_items(window, cx));
+            canvas = canvas.children(self.render_request_outline(cx));
+            if self.tool == "transform" {
+                canvas = canvas.child(self.render_artwork_handles(cx));
+                canvas = canvas.child(self.render_selection_bar(window, cx));
+            } else {
+                canvas = canvas.child(self.render_selection_chrome(window, cx));
+            }
+            if let Some(guide) = spacing_guide {
+                let horizontal = guide.axis == 0;
+                let axis_origin = if horizontal { x - LEFT } else { y - TOP };
+                let cross_origin = if horizontal { y - TOP } else { x - LEFT };
+                let edge_start = (cross_origin + guide.cross_extent.0 * z) as f32;
+                let edge_end = (cross_origin + guide.cross_extent.1 * z) as f32;
+                let centers_close = ((guide.spans[0].0 + guide.spans[0].1
+                    - guide.spans[1].0 - guide.spans[1].1) * 0.5 * z).abs()
+                    < if horizontal { 56. } else { 20. };
+                // Put the bracket and its label outside all three shapes
+                // whenever the viewport allows. The true measured spans are
+                // unchanged; no resize handle or border can cross the label.
+                let cross_limit = if horizontal { height as f32 } else { width as f32 };
+                let axis_limit = if horizontal { width as f32 } else { height as f32 };
+                let label_depth = if horizontal { 21. } else { 58. };
+                let stack_step = if horizontal { 20. } else { 54. };
+                let depth = 12. + label_depth + if centers_close { stack_step } else { 0. };
+                let before = edge_start >= depth;
+                let after = cross_limit - edge_end >= depth;
+                let label_before = before || !after && edge_start >= cross_limit - edge_end;
+                let cross = if before {
+                    edge_start - 10.
+                } else if after {
+                    edge_end + 10.
+                } else {
+                    // Zoomed/clipped rows may leave no outside margin. Render
+                    // above selection chrome so text remains readable.
+                    ((cross_origin + guide.cross * z) as f32)
+                        .clamp(0., cross_limit.max(0.))
+                };
+                let pink = rgb(0xf04a88);
+                for (index, (a,b)) in guide.spans.into_iter().enumerate() {
+                    let start = (axis_origin + a * z) as f32;
+                    let end = (axis_origin + b * z) as f32;
+                    if end < 0. || start > axis_limit { continue; }
+                    let midpoint = (start + end) * 0.5;
+                    let (left, top, w, h) = if horizontal {
+                        (start, cross, (end-start).max(1.), 1.)
+                    } else {
+                        (cross, start, 1., (end-start).max(1.))
+                    };
+                    canvas = canvas.child(div().absolute().left(px(left)).top(px(top))
+                        .w(px(w)).h(px(h)).bg(pink));
+                    for edge in [start,end] {
+                        let (left,top,w,h) = if horizontal {
+                            (edge,cross-4.,1.,9.)
+                        } else {
+                            (cross-4.,edge,9.,1.)
+                        };
+                        canvas = canvas.child(div().absolute().left(px(left)).top(px(top))
+                            .w(px(w)).h(px(h)).bg(pink));
+                    }
+                    let value = b-a;
+                    let label = if (value-value.round()).abs() < 0.005 {
+                        format!("{value:.0} px")
+                    } else { format!("{value:.1} px") };
+                    let alternate = if centers_close && index == 1 { stack_step } else { 0. };
+                    let label_cross = if label_before {
+                        cross-label_depth-alternate
+                    } else { cross+6.+alternate };
+                    let (left,top) = if horizontal {
+                        ((midpoint-26.).clamp(0., (width as f32-52.).max(0.)), label_cross.clamp(0., (height as f32-18.).max(0.)))
+                    } else {
+                        (label_cross.clamp(0., (width as f32-52.).max(0.)), (midpoint-9.).clamp(0., (height as f32-18.).max(0.)))
+                    };
+                    canvas = canvas.child(div().absolute().left(px(left)).top(px(top))
+                        .min_w(px(52.)).h(px(18.)).flex().items_center().justify_center()
+                        .rounded(px(3.)).bg(pink).text_color(rgb(0x200b18))
+                        .text_size(px(10.)).child(label));
+                }
+            }
+            self.sync_vector_edit_from_project();
+            if let Some(overlay) = self.render_vector_edit_overlay(cx) {
+                canvas = canvas.child(overlay);
+            }
+            // A Request composer is interactive chrome, not artwork.
+            // Its input and actions must stay above selection handles.
+            canvas = canvas.children(self.render_inline_variation_frames(window, cx));
+            canvas = canvas.children(self.request_draft_editors(window, cx));
+            if let Some(bar) = self.render_inline_edit_bar(window, cx) {
+                canvas = canvas.child(bar);
+            }
         }
-        if let Some(bar) = self.render_inline_edit_bar(window, cx) {
-            canvas = canvas.child(bar);
+        if self.input_router.artwork_drag().is_none()
+            && self.canvas_cursor() == CursorStyle::None
+            && !self.pointer_over_floating_toolbar(window.mouse_position())
+            && let Some(artwork_transform::Pointer::Rotate(angle)) = self.artwork_hover
+        {
+            let local = window.mouse_position() - point(px(LEFT as f32), px(TOP as f32));
+            canvas = canvas.child(artwork_transform::rotation_pointer(local, angle));
         }
-        if self.show_rulers && !self.presenting() {
+        if let Some(tool_icon) = self.cursor_tool_icon() {
+            let pos = window.mouse_position();
+            let (left, top, right, bottom) = self.canvas_bounds.get();
+            let mx = f64::from(pos.x);
+            let my = f64::from(pos.y);
+            if (left..right).contains(&mx) && (top..bottom).contains(&my) {
+                let lx = (mx - LEFT) as f32;
+                let ly = (my - TOP) as f32;
+                let hotspot = gpui::canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, _| {
+                        let cx = bounds.origin.x + px(9.);
+                        let cy = bounds.origin.y + px(9.);
+                        for (w, color) in [(3.0, rgb(0xffffff)), (1.2, rgb(0x111111))] {
+                            let mut h = PathBuilder::stroke(px(w));
+                            h.move_to(point(cx - px(7.), cy));
+                            h.line_to(point(cx + px(7.), cy));
+                            if let Ok(path) = h.build() {
+                                window.paint_path(path, color);
+                            }
+                            let mut v = PathBuilder::stroke(px(w));
+                            v.move_to(point(cx, cy - px(7.)));
+                            v.line_to(point(cx, cy + px(7.)));
+                            if let Ok(path) = v.build() {
+                                window.paint_path(path, color);
+                            }
+                        }
+                    },
+                )
+                .absolute()
+                .left(px(lx - 9.))
+                .top(px(ly - 9.))
+                .w(px(18.))
+                .h(px(18.));
+                canvas = canvas.child(hotspot).child(
+                    div()
+                        .absolute()
+                        .left(px(lx + 5.))
+                        .top(px(ly + 5.))
+                        .child(icon(tool_icon, 13., rgb(0xffffff))),
+                ).child(
+                    div()
+                        .absolute()
+                        .left(px(lx + 4.))
+                        .top(px(ly + 4.))
+                        .child(icon(tool_icon, 13., rgb(0x111111))),
+                );
+            }
+        }
+        if (self.show_rulers || self.show_guides) && !self.presenting() {
             canvas = self.render_rulers_and_guides(canvas, canvas_width, canvas_height, cx);
         }
         if let Some(dropper) = &self.eyedropper
             && let Some(pos) = dropper.cursor
         {
             let t = crate::theme::tokens(cx);
-            let hex = dropper.hex.as_deref().unwrap_or("—");
-            let swatch_color = dropper
-                .hex
+            let sampled = self.sample_canvas_hex(pos);
+            let hex = sampled.as_deref().unwrap_or("—");
+            let swatch_color = sampled
                 .as_deref()
                 .and_then(|h| <Hsla as gpui_component::Colorize>::parse_hex(h).ok())
                 .unwrap_or_else(|| t.surface_raised.into());
@@ -2856,9 +2960,16 @@ impl Render for AppView {
             let t = crate::theme::tokens(cx);
             let preview_rect = self.preview_rect(window);
             let failed = self.preview_failed;
-            let loading = !failed && (self.web.is_none() || self.preview_wait.is_some());
-            let detached = self.web.as_ref().is_some_and(|web| web.detached());
+            let loading = !failed
+                && (self.preview_cef.is_none() || self.preview_wait.is_some());
+            let detached = false;
             let mut content = div().relative().flex_1().min_h(px(0.));
+            if !failed
+                && !loading
+                && let Some(cef_surface) = self.render_cef_preview_surface(preview_rect, cx)
+            {
+                content = content.child(cef_surface);
+            }
             if loading {
                 content = content.child(
                     div()
@@ -2932,7 +3043,7 @@ impl Render for AppView {
         root = root.child(self.render_header(window, cx));
         if !self.panels_hidden {
             root = root.child(self.render_tool_strip(window, cx));
-            if let Some(menu) = self.render_tool_menu(cx) {
+            if let Some(menu) = self.render_tool_menu(window, cx) {
                 root = root.child(menu);
             }
         }
@@ -2964,11 +3075,16 @@ impl Render for AppView {
         }
         root = root.child(self.render_layer_menu(window, cx));
         let root = self.render_overlay(div().size_full().child(root), window, cx);
-        let root = if let Some(cursor) = self.artwork_drag_cursor() {
-            root.child(gpui::canvas(
+        let root = if let Some(pointer) = self.artwork_drag_pointer() {
+            let root = root.child(gpui::canvas(
                 |_, _, _| (),
-                move |_, _, window, _| window.set_window_cursor_style(cursor),
-            ).absolute().size_0())
+                move |_, _, window, _| window.set_window_cursor_style(pointer.native()),
+            ).absolute().size_0());
+            if let artwork_transform::Pointer::Rotate(angle) = pointer {
+                root.child(artwork_transform::rotation_pointer(window.mouse_position(), angle))
+            } else {
+                root
+            }
         } else {
             root
         };
@@ -3013,14 +3129,14 @@ mod activity;
 mod ai_models;
 mod ai_panels;
 mod assets;
+mod logo_library;
 mod boundary_layout;
-mod browser;
 mod canvas_edit;
 mod canvas_items;
 mod canvas_pane;
+mod preview_cef;
 mod canvas_worker;
 mod canvas_overlay;
-mod canvas_tiles;
 mod chrome;
 mod clipboard;
 pub(super) mod code_drawer;
@@ -3028,11 +3144,18 @@ mod code_targets;
 mod dock;
 mod files;
 mod gestures;
+mod input_router;
+mod undo_router;
+mod scene_quad;
+mod snap_solver;
 mod grid;
 mod identity_review;
 mod imports;
 mod inline_text;
 mod insert;
+mod vector_draw;
+mod vector_boolean;
+mod starter_blocks;
 mod layers;
 mod number_expression;
 mod palette;
@@ -3049,6 +3172,15 @@ mod property_code;
 mod property_colour;
 mod property_fields;
 mod property_font;
+mod property_typography;
+mod property_grid;
+mod property_stack;
+mod property_ratio;
+mod property_pivot;
+mod property_photo;
+mod property_fill_overlay;
+mod property_mask;
+mod property_stroke;
 mod request_geometry;
 mod request_markers;
 mod requests;
@@ -3065,6 +3197,18 @@ mod artwork_transform;
 mod usage;
 mod view;
 
+fn tool_flyout_top(
+    base_top: f32,
+    scroll_offset_y: f32,
+    menu_height: f32,
+    viewport_height: f32,
+) -> f32 {
+    let min_top = TOP as f32 + 8.;
+    let max_top =
+        (viewport_height - menu_height - crate::theme::STATUS_BAR_HEIGHT - 8.).max(min_top);
+    (base_top + scroll_offset_y).clamp(min_top, max_top)
+}
+
 fn chrome_color(light: u32, cx: &App) -> Rgba {
     let t = crate::theme::tokens(cx);
     match light {
@@ -3074,13 +3218,11 @@ fn chrome_color(light: u32, cx: &App) -> Rgba {
         0xe6e6e6 | 0xe0e0e0 | 0xe9e9e9 => t.surface_sunken,
         0xd4d4d4 => t.border,
         0xd9d9d9 => t.border_soft,
-        0xdbeefe => t.selected,
         0x999999 | 0xb3b3b3 => t.faint,
         0x666666 => t.muted,
         0x1e1e1e | 0x222222 => t.text,
         0x9a2424 => t.danger,
         0xffeeee => t.danger_tint,
-        0x7a2fd6 => t.annotation,
         _ => rgb(light),
     }
 }
@@ -3095,41 +3237,7 @@ mod preview_tests {
     use desegnos_core::{
         Appearance, CanvasTemplate, LinkedDefinition, ReferenceItem, ReferenceKind,
     };
-    use std::{collections::BTreeMap, sync::Arc};
     use uuid::Uuid;
-
-    #[test]
-    fn picture_widths_use_independent_artwork_and_the_linked_master_not_instance_data() {
-        let mut project = Project::untitled(
-            "Picture widths".into(), desegnos_core::Appearance::Light,
-            desegnos_core::CanvasTemplate::Website,
-        ).unwrap();
-        let picture = Uuid::new_v4();
-        let stale = Uuid::new_v4();
-        let another = Uuid::new_v4();
-        let definition = Uuid::new_v4();
-        let picture_element = |id, width| {
-            let mut element = empty_element(ElementKind::Image, Rect {
-                x: 0., y: 0., width, height: 200.,
-            });
-            element.image = Some(id);
-            element
-        };
-        project.linked.insert(definition, desegnos_core::LinkedDefinition {
-            id: definition,
-            name: "Linked picture".into(),
-            master: picture_element(picture, 860.),
-        });
-        let mut instance = picture_element(stale, 920.);
-        instance.link = Some(definition);
-        project.pages[0].sizes[0].elements.push(instance);
-        project.pages[0].sizes[1].elements.push(picture_element(picture, 245.));
-        project.pages[0].sizes[2].elements.push(picture_element(another, 320.));
-        assert_eq!(
-            AppView::canvas_picture_widths(&project),
-            BTreeMap::from([(picture, 860.), (another, 320.)]),
-        );
-    }
 
     fn two_page_project() -> (Project, Vec<Uuid>) {
         let mut project =
@@ -3171,7 +3279,7 @@ mod preview_tests {
     }
 
     fn move_first_box(project: &Project, page_id: Uuid) -> Command {
-        let element = &project.page(page_id).unwrap().base_size().elements[0];
+        let element = &project.page(page_id).unwrap().base_size().elements()[0];
         Command::UpdateElements {
             page_id,
             patches: vec![ElementPatch {
@@ -3193,7 +3301,7 @@ mod preview_tests {
         let preview = project.apply(project.revision, first.clone()).unwrap();
         assert!(page_local_preview(&project, &preview, pages[0], false));
         let mut also_changed = preview.clone();
-        also_changed.pages[1].sizes[0].elements[0].rect.y += 1.;
+        also_changed.pages[1].sizes[0].legacy_elements_mut()[0].rect.y += 1.;
         assert!(!page_local_preview(&project, &also_changed, pages[0], false));
 
         assert_eq!(geometry_command_page(&[first.clone(), first]), Some(pages[0]));
@@ -3215,6 +3323,27 @@ mod preview_tests {
     }
 
     #[test]
+    fn source_only_untagged_embed_keeps_dependent_canvas_fresh() {
+        let (mut project, pages) = two_page_project();
+        let target = project.page(pages[0]).unwrap().clone();
+        let path = desegnos_core::page_file(&target);
+        let parent = &mut project.pages.iter_mut().find(|page| page.id == pages[1]).unwrap().sizes[0];
+        parent.replace_legacy_elements(Default::default());
+        parent.replace_file_code(Some(desegnos_core::PageCode {
+            html: format!(r#"<iframe src="./{path}?from=preview#artwork"></iframe>"#),
+            css: String::new(),
+            js: String::new(),
+        }.into()));
+        assert!(super::page_canvas_has_dependants(&project, &target));
+        let command = move_first_box(&project, target.id);
+        let preview = project.apply(project.revision, command).unwrap();
+        assert!(!page_local_preview(&project, &preview, target.id, false));
+        let parent = &mut project.pages.iter_mut().find(|page| page.id == pages[1]).unwrap().sizes[0];
+        parent.code_mut().unwrap().html = format!(r#"<iframe src="https://example.invalid/{path}"></iframe><!-- <iframe src="{path}"></iframe> -->"#);
+        assert!(!super::page_canvas_has_dependants(&project, &target));
+    }
+
+    #[test]
     fn dependent_and_project_wide_inputs_keep_the_full_preview() {
         let (mut project, pages) = two_page_project();
         let mut embed = empty_element(
@@ -3227,7 +3356,7 @@ mod preview_tests {
             },
         );
         embed.url = Some(project.page(pages[0]).unwrap().path.clone());
-        project.pages[1].sizes[0].elements.push(embed);
+        project.pages[1].sizes[0].legacy_elements_mut().push(embed);
         let command = move_first_box(&project, pages[0]);
         let preview = project.apply(project.revision, command).unwrap();
         assert!(!page_local_preview(&project, &preview, pages[0], false));
@@ -3258,10 +3387,13 @@ mod preview_tests {
         let preview = linked.apply(linked.revision, command).unwrap();
         assert!(!page_local_preview(&linked, &preview, pages[0], false));
 
+        let sample_gif = || {
+            desegnos_core::PictureData::from_bytes("image/gif", b"GIF89a\x01\x00\x01\x00\x00\x00\x00;".to_vec()).unwrap()
+        };
         let (mut pictured_elsewhere, pages) = two_page_project();
         pictured_elsewhere
             .pictures
-            .insert(Uuid::new_v4(), Arc::from("data:image/png;base64,AA=="));
+            .insert(Uuid::new_v4(), sample_gif());
         let command = move_first_box(&pictured_elsewhere, pages[0]);
         let preview = pictured_elsewhere
             .apply(pictured_elsewhere.revision, command)
@@ -3277,7 +3409,7 @@ mod preview_tests {
         let picture = Uuid::new_v4();
         pictured_here
             .pictures
-            .insert(picture, Arc::from("data:image/png;base64,AA=="));
+            .insert(picture, sample_gif());
         let mut image = empty_element(
             ElementKind::Image,
             Rect {
@@ -3288,12 +3420,12 @@ mod preview_tests {
             },
         );
         image.image = Some(picture);
-        pictured_here.pages[0].sizes[0].elements.push(image);
+        pictured_here.pages[0].sizes[0].legacy_elements_mut().push(image);
         let command = move_first_box(&pictured_here, pages[0]);
         let preview = pictured_here
             .apply(pictured_here.revision, command)
             .unwrap();
-        assert!(!page_local_preview(
+        assert!(page_local_preview(
             &pictured_here,
             &preview,
             pages[0],
@@ -3312,7 +3444,7 @@ mod preview_tests {
         let picture = Uuid::new_v4();
         embedded_picture
             .pictures
-            .insert(picture, Arc::from("data:image/png;base64,AA=="));
+            .insert(picture, sample_gif());
         let mut image = empty_element(
             ElementKind::Image,
             Rect {
@@ -3323,7 +3455,7 @@ mod preview_tests {
             },
         );
         image.image = Some(picture);
-        embedded_picture.pages[1].sizes[0].elements.push(image);
+        embedded_picture.pages[1].sizes[0].legacy_elements_mut().push(image);
         let mut embed = empty_element(
             ElementKind::Embed,
             Rect {
@@ -3334,12 +3466,12 @@ mod preview_tests {
             },
         );
         embed.url = Some(embedded_picture.page(pages[1]).unwrap().path.clone());
-        embedded_picture.pages[0].sizes[0].elements.push(embed);
+        embedded_picture.pages[0].sizes[0].legacy_elements_mut().push(embed);
         let command = move_first_box(&embedded_picture, pages[0]);
         let preview = embedded_picture
             .apply(embedded_picture.revision, command)
             .unwrap();
-        assert!(!page_local_preview(
+        assert!(page_local_preview(
             &embedded_picture,
             &preview,
             pages[0],
@@ -3348,6 +3480,35 @@ mod preview_tests {
         assert!(super::page_uses_scaled_pictures(
             &preview,
             preview.page(pages[0]).unwrap()
+        ));
+
+        let (mut with_identity, pages) = two_page_project();
+        with_identity.imported_identity = Some(desegnos_core::ImportedIdentity {
+            source_name: "brand.zip".into(),
+            source_sha256: "b".repeat(64),
+            summary: "Brand".into(),
+            assets: vec![],
+            photos: vec![],
+            content: vec![],
+            pages: vec![],
+        });
+        let command = move_first_box(&with_identity, pages[0]);
+        let preview = with_identity
+            .apply(with_identity.revision, command)
+            .unwrap();
+        assert!(page_local_preview(
+            &with_identity,
+            &preview,
+            pages[0],
+            false
+        ));
+        let mut changed_identity = preview.clone();
+        changed_identity.imported_identity.as_mut().unwrap().summary = "Changed".into();
+        assert!(!page_local_preview(
+            &with_identity,
+            &changed_identity,
+            pages[0],
+            false
         ));
 
         let (mut referenced, pages) = two_page_project();
@@ -3392,30 +3553,7 @@ mod preview_tests {
         };
         assert!(AppView::preview_project(&project, vec![missing]).is_none());
         assert_eq!(project.revision, revision);
-        assert_eq!(project.pages[0].sizes[0].elements[0].rect.x, 10.);
-    }
-
-    #[test]
-    fn failed_snapshot_discards_only_new_hits() {
-        let (project, _) = two_page_project();
-        let page = &project.pages[0];
-        let mut extra = page.clone();
-        let mut invalid_size = extra.sizes[0].clone();
-        invalid_size.id = Uuid::new_v4();
-        extra.sizes.push(invalid_size);
-        let (mut surfaces, mut hits) = (Vec::new(), Vec::new());
-        let previous = BTreeMap::new();
-        AppView::build_page_surfaces(&project, page, &previous, 1, (&mut surfaces, &mut hits), |_| {});
-        let expected = hits.len();
-        let expected_surfaces = surfaces.len();
-        assert!(expected > 0);
-        AppView::build_page_surfaces(&project, &extra, &previous, 1, (&mut surfaces, &mut hits), |_| {});
-        assert_eq!(surfaces.len(), 2 * expected_surfaces);
-        assert_eq!(hits.len(), 2 * expected);
-        assert!(hits[..expected].iter().zip(&hits[expected..]).all(|(a, b)|
-            a.element.id == b.element.id && a.size == b.size && a.rect == b.rect
-                && a.painted == b.painted && a.editable == b.editable
-        ));
+        assert_eq!(project.pages[0].sizes[0].elements()[0].rect.x, 10.);
     }
 
     #[test]
@@ -3493,15 +3631,8 @@ mod preview_tests {
             )
             .unwrap();
         let page = project.page(page_id).unwrap();
-        let (mut surfaces, mut hits) = (Vec::new(), Vec::new());
-        AppView::build_page_surfaces(
-            &project,
-            page,
-            &BTreeMap::new(),
-            1,
-            (&mut surfaces, &mut hits),
-            |_| {},
-        );
+        let mut hits = Vec::new();
+        AppView::build_layout_hits(&project, page, &page.sizes, &mut hits, |_| {});
         let child_hit = hits
             .iter()
             .find(|hit| hit.element.id == child_id)
@@ -3530,134 +3661,147 @@ mod preview_tests {
         assert_eq!(group_hit.element.children.len(), 1);
         assert_eq!(group_hit.element.children[0].id, child_id);
         assert_eq!(group_hit.element.children[0].children[0].id, grandchild_id);
-        let expected_hits = hits.len();
-        let expected_surfaces = surfaces.len();
-        let mut extra = page.clone();
-        let mut invalid_size = extra.sizes[0].clone();
-        invalid_size.id = Uuid::new_v4();
-        extra.sizes.push(invalid_size);
-        AppView::build_page_surfaces(
-            &project,
-            &extra,
-            &BTreeMap::new(),
-            2,
-            (&mut surfaces, &mut hits),
-            |_| {},
-        );
-        assert_eq!(surfaces.len(), 2 * expected_surfaces);
-        assert_eq!(hits.len(), 2 * expected_hits);
-        let reset_child = hits[expected_hits..]
-            .iter()
-            .find(|hit| hit.element.id == child_id)
-            .unwrap();
-        assert_eq!(reset_child.element.children[0].id, grandchild_id);
-        assert_eq!(reset_child.parent, Some(group_id));
     }
 
     #[test]
-    fn one_page_rebuild_matches_full_surfaces_and_hits() {
-        let (project, pages) = two_page_project();
-        let (mut surfaces, mut hits) = (Vec::new(), Vec::new());
-        let empty = BTreeMap::new();
-        for page in &project.pages {
-            AppView::build_page_surfaces(
-                &project,
-                page,
-                &empty,
-                1,
-                (&mut surfaces, &mut hits),
-                |_| {},
-            );
-        }
-        let other = surfaces
-            .iter()
-            .find(|surface| surface.page == pages[1])
-            .unwrap()
-            .clone();
-        let old_hit = hits
-            .iter()
-            .find(|hit| hit.page == pages[0])
-            .unwrap()
-            .clone();
+    fn stack_hit_bounds_update_without_building_svg_surfaces() {
+        let mut project = Project::untitled(
+            "Stack Gap CEF".into(),
+            Appearance::Light,
+            CanvasTemplate::Website,
+        )
+        .unwrap();
+        let page_id = project.pages[0].id;
+        project.pages[0].sizes.truncate(1);
+        project.pages[0].sizes[0].x = 0.;
+        project.pages[0].sizes[0].y = 0.;
+        let size_id = project.pages[0].sizes[0].id;
 
-        let command = move_first_box(&project, pages[0]);
-        let preview = project.apply(project.revision, command).unwrap();
-        let (surface_range, new_surfaces, hit_range, new_hits) =
-            AppView::rebuild_page(&preview, pages[0], &surfaces, &hits, 2).unwrap();
-
-        let previous = surfaces
-            .iter()
-            .map(|surface| ((surface.page, surface.size), surface.clone()))
-            .collect::<BTreeMap<_, _>>();
-        let (mut full_surfaces, mut full_hits) = (Vec::new(), Vec::new());
-        for page in &preview.pages {
-            AppView::build_page_surfaces(
-                &preview,
-                page,
-                &previous,
-                2,
-                (&mut full_surfaces, &mut full_hits),
-                |_| {},
-            );
-        }
-
-        surfaces.splice(surface_range, new_surfaces);
-        hits.splice(hit_range, new_hits);
-        assert_eq!(surfaces.len(), full_surfaces.len());
-        for (a, b) in surfaces.iter().zip(&full_surfaces) {
-            assert_eq!(
-                (
-                    a.page,
-                    a.size,
-                    a.rect,
-                    a.svg.as_ref(),
-                    a.generation
-                ),
-                (
-                    b.page,
-                    b.size,
-                    b.rect,
-                    b.svg.as_ref(),
-                    b.generation
-                )
-            );
-        }
-        assert_eq!(hits.len(), full_hits.len());
-        for (a, b) in hits.iter().zip(&full_hits) {
-            assert_eq!(
-                (
-                    a.page,
-                    a.size,
-                    a.rect,
-                    &a.element,
-                    a.parent,
-                    a.index,
-                    a.painted,
-                    a.editable
-                ),
-                (
-                    b.page,
-                    b.size,
-                    b.rect,
-                    &b.element,
-                    b.parent,
-                    b.index,
-                    b.painted,
-                    b.editable
-                )
-            );
-        }
-
-        let kept = surfaces
-            .iter()
-            .find(|surface| surface.page == pages[1])
+        let mut stack = empty_element(
+            ElementKind::Box,
+            Rect {
+                x: 20.,
+                y: 20.,
+                width: 300.,
+                height: 100.,
+            },
+        );
+        stack.layout = desegnos_core::ElementLayout::Stack {
+            direction: desegnos_core::StackDirection::Row,
+            gap: 8.,
+            padding: 0.,
+            align: desegnos_core::StackAlign::Start,
+            justify: desegnos_core::StackJustify::Start,
+            wrap: false,
+        };
+        let stack_id = stack.id;
+        let child1 = empty_element(
+            ElementKind::Box,
+            Rect {
+                x: 0.,
+                y: 0.,
+                width: 90.,
+                height: 50.,
+            },
+        );
+        let child2 = empty_element(
+            ElementKind::Box,
+            Rect {
+                x: 0.,
+                y: 0.,
+                width: 90.,
+                height: 50.,
+            },
+        );
+        let child2_id = child2.id;
+        stack.children = vec![child1, child2];
+        project = project
+            .apply(
+                project.revision,
+                Command::InsertElements {
+                    page_id,
+                    parent_id: None,
+                    index: 0,
+                    elements: vec![stack],
+                    picture_data_uri: None,
+                    size_id: Some(size_id),
+                },
+            )
             .unwrap();
-        assert!(Arc::ptr_eq(&other.svg, &kept.svg));
-        assert_eq!(other.generation, kept.generation);
-        let moved = hits
+
+        let mut hits = Vec::new();
+        AppView::build_layout_hits(&project, &project.pages[0], &project.pages[0].sizes, &mut hits, |_| {});
+        let initial_x = hits
             .iter()
-            .find(|hit| hit.page == pages[0] && hit.element.id == old_hit.element.id)
+            .find(|h| h.element.id == child2_id)
+            .unwrap()
+            .rect
+            .x;
+        assert_eq!(initial_x, 118.);
+
+        let edited = project
+            .apply(
+                project.revision,
+                Command::UpdateElements {
+                    page_id,
+                    patches: vec![desegnos_core::ElementPatch {
+                        id: stack_id,
+                        layout: Some(desegnos_core::ElementLayout::Stack {
+                            direction: desegnos_core::StackDirection::Row,
+                            gap: 16.,
+                            padding: 0.,
+                            align: desegnos_core::StackAlign::Start,
+                            justify: desegnos_core::StackJustify::Start,
+                            wrap: false,
+                        }),
+                        ..desegnos_core::ElementPatch::default()
+                    }],
+                },
+            )
             .unwrap();
-        assert_eq!(moved.rect.x, old_hit.rect.x + 80.);
+        let mut edited_hits = Vec::new();
+        AppView::build_layout_hits(&edited, &edited.pages[0], &edited.pages[0].sizes, &mut edited_hits, |_| {});
+        let updated_x = edited_hits
+            .iter()
+            .find(|h| h.element.id == child2_id)
+            .unwrap()
+            .rect
+            .x;
+        assert_eq!(updated_x, 126.);
+    }
+
+    #[test]
+    fn tool_flyout_top_tracks_scroll_offset_and_clamps_to_viewport() {
+        let base_top =
+            super::TOP as f32 + 20. + crate::theme::SPACE_4 + crate::theme::SPACE_2 + 136.;
+        let menu_height = 97.;
+        let min_top = super::TOP as f32 + 8.;
+
+        // Unscrolled in a tall viewport stays anchored at base_top.
+        assert_eq!(
+            super::tool_flyout_top(base_top, 0., menu_height, 900.),
+            base_top
+        );
+
+        // Scrolling the tool strip down (negative GPUI offset.y) shifts the flyout up.
+        assert_eq!(
+            super::tool_flyout_top(base_top, -64., menu_height, 900.),
+            base_top - 64.
+        );
+
+        // Scrolling far enough clamps at TOP + 8.
+        assert_eq!(
+            super::tool_flyout_top(base_top, -500., menu_height, 900.),
+            min_top
+        );
+
+        // In a short viewport, clamps cleanly above the status bar.
+        let short_viewport = 260.;
+        let expected_max =
+            (short_viewport - menu_height - crate::theme::STATUS_BAR_HEIGHT - 8.).max(min_top);
+        assert_eq!(
+            super::tool_flyout_top(base_top, 0., menu_height, short_viewport),
+            expected_max
+        );
     }
 }

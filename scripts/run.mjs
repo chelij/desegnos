@@ -6,7 +6,7 @@ import { toolchainEnvironment } from './toolchain.mjs';
 let preparedGpui;
 export async function runCommand(program, args, { env = toolchainEnvironment(), capture = false, cwd } = {}) {
   const root = fileURLToPath(new URL('../', import.meta.url));
-  const workspaceCommand = ['cargo', 'tauri'].includes(program) || program === process.execPath && args[0]?.endsWith('/tauri.js');
+  const workspaceCommand = program === 'cargo';
   if (workspaceCommand && !args.some(arg => ['--help','-h','--version','-V'].includes(arg)) && resolve(cwd ?? process.cwd()) === resolve(root)) {
     preparedGpui ??= runCommand(process.execPath, [resolve(root, 'scripts/prepare-gpui.mjs')], {env, cwd: root});
     await preparedGpui;
@@ -24,10 +24,8 @@ export async function runCommand(program, args, { env = toolchainEnvironment(), 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const [program, ...args] = process.argv.slice(2);
   const env = toolchainEnvironment();
-  if (program === 'tauri' && env.CI === '1') env.CI = 'true';
   try {
-    if (!program) throw new Error('Usage: node scripts/run.mjs <cargo|tauri|program> [...args]');
-    await runCommand(program === 'tauri' ? process.execPath : program,
-      program === 'tauri' ? ['node_modules/@tauri-apps/cli/tauri.js', ...args] : args, { env });
+    if (!program) throw new Error('Usage: node scripts/run.mjs <cargo|program> [...args]');
+    await runCommand(program, args, { env });
   } catch (error) { console.error(error.message); process.exitCode = error.exitCode ?? 1; }
 }

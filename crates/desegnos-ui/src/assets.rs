@@ -19,6 +19,9 @@ impl AssetSource for Assets {
         if let Some((_, bytes)) = WORDMARKS.iter().find(|(name, _)| *name == path) {
             return Ok(Some(Cow::Borrowed(*bytes)));
         }
+        if let Some(slug)=path.strip_prefix("ui-icons/").and_then(|name|name.strip_suffix(".svg")){
+            return Ok(desegnos_core::lucide_icon(slug).map(|entry|Cow::Owned(entry.preview_svg().into_bytes())));
+        }
         if path.starts_with("icons/") {
             return Ok(crate::icons::ICONS
                 .iter()
@@ -41,6 +44,9 @@ impl AssetSource for Assets {
                 )
                 .filter(|name| name.starts_with(path)),
         );
+        if path.starts_with("ui-icons/"){
+            names.extend(desegnos_core::lucide_icons().iter().map(|icon|SharedString::from(format!("ui-icons/{}.svg",icon.slug))).filter(|name|name.starts_with(path)));
+        }
         Ok(names)
     }
 }

@@ -50,6 +50,7 @@ pub const ICONS: &[(&str, &[u8])] = &[
     ("padding-more", include_bytes!("../assets/icons/padding-more.svg")),
     ("paperclip", include_bytes!("../assets/icons/paperclip.svg")),
     ("paste", include_bytes!("../assets/icons/paste.svg")),
+    ("pause", include_bytes!("../assets/icons/pause.svg")),
     ("phone", include_bytes!("../assets/icons/phone.svg")),
     ("pin", include_bytes!("../assets/icons/pin.svg")),
     ("play", include_bytes!("../assets/icons/play.svg")),
@@ -77,6 +78,8 @@ pub const ICONS: &[(&str, &[u8])] = &[
     ("tool-image", include_bytes!("../assets/icons/tool-image.svg")),
     ("tool-insert", include_bytes!("../assets/icons/tool-insert.svg")),
     ("tool-line", include_bytes!("../assets/icons/tool-line.svg")),
+    ("tool-pen", include_bytes!("../assets/icons/tool-pen.svg")),
+    ("tool-points", include_bytes!("../assets/icons/tool-points.svg")),
     ("tool-note", include_bytes!("../assets/icons/tool-note.svg")),
     ("tool-pan", include_bytes!("../assets/icons/tool-pan.svg")),
     ("tool-pick", include_bytes!("../assets/icons/tool-pick.svg")),
@@ -97,6 +100,14 @@ pub fn icon(name: &str, size: f32, color: Rgba) -> Svg {
     svg()
         .path(SharedString::from(format!("icons/{name}.svg")))
         .flex_none()
+        .w(px(size))
+        .h(px(size))
+        .text_color(color)
+}
+
+pub fn component_icon(name: &str, size: f32, color: Rgba) -> gpui_component::Icon {
+    gpui_component::Icon::empty()
+        .path(SharedString::from(format!("icons/{name}.svg")))
         .w(px(size))
         .h(px(size))
         .text_color(color)

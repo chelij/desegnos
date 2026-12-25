@@ -10,7 +10,7 @@ const TEXT_COLOUR: &str = "#1a1a1a";
 pub(super) const DARK_TEXT_COLOUR: &str = "#f2f2f2";
 
 impl AppView {
-    fn shape_fill(&self, background: &str) -> Option<String> {
+    pub(super) fn shape_fill(&self, background: &str) -> Option<String> {
         let Some(picked) = self.picked("fill") else {
             return Some(SHAPE_FILL.to_owned());
         };
@@ -64,10 +64,48 @@ impl AppView {
         element
     }
     pub(super) fn set_tool(&mut self, tool: &'static str) {
+        self.hold_pan=false;
+        self.hold_zoom=false;
+        self.cef_canvas.cancel_deep_layout_pick();
+        self.eyedropper=None;
+        self.dismiss_modifier_menus();
+        self.nudge_interrupted |= self.tool != tool;
         self.tool = tool;
-        self.artwork_drag = None;
+        self.polygon_redo.clear();
+        if self.input_router.canvas_drag().is_some()
+            || self.input_router.artwork_drag().is_some()
+            || self.input_router.select_rotate_drag().is_some()
+            || self.input_router.corner_radius_drag().is_some()
+            || self.input_router.image_crop_drag().is_some()
+        {
+            self.input_router.take_gesture();
+        }
+        self.image_crop = None;
+        self.artwork_mode = Default::default();
+        self.artwork_hover = None;
+        clear_transient_tool_state(
+            tool,
+            &mut self.polygon_points,
+            &mut self.request_cursor,
+            &mut self.pointer_start,
+            &mut self.cache,
+        );
+        if self
+            .input_router
+            .overlays
+            .canvas_context_menu()
+            .is_some_and(|menu| menu.artwork)
+        {
+            self.input_router.overlays.close_canvas_context_menu();
+        }
+        if tool != "transform" {
+            self.transform_bar_hidden_for = None;
+        }
         if tool != "request" && self.request_draft.take().is_some() {
             self.fields.reset("request-draft");
+        }
+        if !matches!(tool,"pen"|"clip-shape"|"points"){
+            self.vector_edit=None;
         }
     }
     pub(super) fn begin_item_drag(&mut self, e: &MouseDownEvent, item: DragItem) {
@@ -76,15 +114,19 @@ impl AppView {
         } else {
             vec![]
         };
-        let copies = transform::copied_hits(&origins);
-        self.drag = Some(Drag {
+        let mut drag = Drag {
             modifiers: e.modifiers,
             item: Some(item.clone()),
             points: vec![transform::request_point(self.camera, e.position)],
             start: e.position,
             camera: self.camera,
+            document_quads: self.document_gesture_quads(&origins),
+            spacing_rects: Vec::new(),
+            document_hidden_bases: self.document_gesture_hidden_bases(&origins),
+            document_group_drop_bounds: Default::default(),
+            document_copy: self.document_copy_candidate(&origins),
             origins,
-            copies,
+            copies: vec![],
             references: if matches!(item, DragItem::Reference(_)) {
                 self.selected_references()
             } else {
@@ -92,15 +134,278 @@ impl AppView {
             },
             toggle: None,
             toggle_item: None,
+            click_select: None,
             resize: None,
-            flow: None,
-            browser: false,
             marquee: false,
             pan: false,
             zoom: false,
             dx: 0.,
             dy: 0.,
-        });
+        };
+        sync_drag_copies(&mut drag);
+        self.start_gesture(e.button, super::input_router::GestureKind::Canvas(drag));
+    }
+
+    /// Discards and rolls back any active pointer gesture when switching or closing
+    /// project tabs (without needing a `Window` handle).
+    pub(super) fn discard_active_gesture_for_tab_switch(&mut self) {
+        self.eyedropper=None;
+        self.hold_pan=false;
+        self.hold_zoom=false;
+        let Some(session) = self.input_router.take_gesture() else {
+            return;
+        };
+        match session.kind {
+            super::input_router::GestureKind::FloatingPanel(drag) => {
+                self.floating
+                    .restore_rect(drag.gesture.panel, drag.prev_rect, drag.was_resized);
+            }
+            super::input_router::GestureKind::DockResize(drag) => {
+                self.dock_layout = drag.prev_layout;
+                self.dock_layout.split = None;
+            }
+            super::input_router::GestureKind::RequestCard(drag) => {
+                if let Some(prev) = drag.prev_cached_pos {
+                    self.cache.insert(drag.key, prev);
+                } else {
+                    self.cache.remove(&drag.key);
+                }
+            }
+            super::input_router::GestureKind::VectorNode(drag) => {
+                if let Some(super::vector_draw::VectorEditMode::EditNodes {
+                    nodes,
+                    point_selection,
+                    compound,
+                    snap_guides,
+                    dirty,
+                    ..
+                }) = self.vector_edit.as_mut()
+                {
+                    *nodes = drag.prev_nodes;
+                    *point_selection = drag.prev_selection;
+                    *compound=drag.prev_compound;
+                    *snap_guides = [None, None];
+                    *dirty = drag.prev_dirty;
+                }
+            }
+            super::input_router::GestureKind::VectorDrawHandle(drag) => {
+                match self.vector_edit.as_mut() {
+                    Some(super::vector_draw::VectorEditMode::DrawPen {
+                        nodes,
+                        snap_guides,
+                        ..
+                    })
+                    | Some(super::vector_draw::VectorEditMode::DrawClip {
+                        nodes,
+                        snap_guides,
+                        ..
+                    }) => {
+                        *nodes = drag.prev_nodes;
+                        *snap_guides = [None, None];
+                    }
+                    _ => {}
+                }
+            }
+            super::input_router::GestureKind::PropertySlider(_) => {
+                self.fields.slider_released = None;
+            }
+            super::input_router::GestureKind::Artwork(_) => {
+                self.artwork_hover = None;
+            }
+            super::input_router::GestureKind::ReferenceResize(_) => {
+                self.reference_preview_position = None;
+            }
+            super::input_router::GestureKind::Canvas(_) => {
+                self.drag_preview_page = None;
+            }
+            _ => {}
+        }
+        self.display_project = None;
+        self.web_preview_css = None;
+    }
+
+    /// Cancels and rolls back the single active pointer `GestureSession` on
+    /// `InputRouter` with zero Undo entries and exact pre-gesture restoration.
+    pub(super) fn cancel_active_gesture(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(session) = self.input_router.take_gesture() else {
+            return false;
+        };
+        let baseline = session.baseline;
+        let mut needs_refresh = false;
+
+        match session.kind {
+            super::input_router::GestureKind::PropertySlider(drag) => {
+                self.cancel_property_slider(drag, cx);
+                return true;
+            }
+            super::input_router::GestureKind::PropertyScrub(scrub) => {
+                self.cancel_property_scrub(scrub, Some(window), cx);
+                return true;
+            }
+            super::input_router::GestureKind::FloatingPanel(drag) => {
+                self.floating
+                    .restore_rect(drag.gesture.panel, drag.prev_rect, drag.was_resized);
+            }
+            super::input_router::GestureKind::DockResize(drag) => {
+                self.dock_layout = drag.prev_layout;
+                self.dock_layout.split = None;
+                self.camera = baseline.camera;
+            }
+            super::input_router::GestureKind::MinimapPan => {
+                self.camera = baseline.camera;
+            }
+            super::input_router::GestureKind::RulerGuide(_) => {}
+            super::input_router::GestureKind::ReferenceResize(_) => {
+                self.reference_preview_position = None;
+                if self.display_project.is_some() {
+                    self.display_project = None;
+                    needs_refresh = true;
+                }
+            }
+            super::input_router::GestureKind::Artwork(_) => {
+                self.artwork_hover = None;
+            }
+            super::input_router::GestureKind::SelectRotate(_) => {
+                self.artwork_hover = None;
+                self.display_project = None;
+                self.web_preview_css = None;
+                needs_refresh = true;
+            }
+            super::input_router::GestureKind::CornerRadius(_) => {
+                self.display_project = None;
+                self.web_preview_css = None;
+                needs_refresh = true;
+            }
+            super::input_router::GestureKind::ImageCrop(drag) => {
+                if let Some(crop) = self.image_crop.as_mut() {
+                    crop.fx = drag.drag_orig_fx;
+                    crop.fy = drag.drag_orig_fy;
+                }
+                self.display_project = None;
+                self.web_preview_css = None;
+                needs_refresh = true;
+            }
+            super::input_router::GestureKind::RequestCard(drag) => {
+                if let Some(prev) = drag.prev_cached_pos {
+                    self.cache.insert(drag.key, prev);
+                } else {
+                    self.cache.remove(&drag.key);
+                }
+            }
+            super::input_router::GestureKind::VectorNode(drag) => {
+                self.cancel_vector_node_drag(drag, cx);
+                return true;
+            }
+            super::input_router::GestureKind::VectorDrawHandle(drag) => {
+                self.cancel_vector_draw_handle_drag(drag, cx);
+                return true;
+            }
+            super::input_router::GestureKind::Canvas(drag) => {
+                if drag.pan {
+                    self.camera = baseline.camera;
+                }
+                self.display_project = None;
+                self.drag_preview_page = None;
+                self.web_preview_css = None;
+                needs_refresh = true;
+            }
+        }
+        if needs_refresh {
+            self.refresh();
+        }
+        cx.notify();
+        true
+    }
+
+    pub(super) fn resolve_canvas_cursor(&self) -> CursorStyle {
+        if let Some(pointer) = self.artwork_drag_pointer() {
+            return pointer.native();
+        }
+        if self.input_router.select_rotate_drag().is_some() {
+            return CursorStyle::None;
+        }
+        if self.input_router.corner_radius_drag().is_some() {
+            return CursorStyle::Crosshair;
+        }
+        if self.input_router.image_crop_drag().is_some() {
+            return CursorStyle::ClosedHand;
+        }
+        if let Some(guides) = self.input_router.ruler_guide_drag() {
+            if guides[1].is_some() {
+                return CursorStyle::ResizeUpDown;
+            }
+            if guides[0].is_some() {
+                return CursorStyle::ResizeLeftRight;
+            }
+        }
+        if let Some(cursor) =
+            drag_cursor_style(self.input_router.canvas_drag(), self.hold_pan, self.hold_zoom)
+        {
+            return cursor;
+        }
+        if self.custom_tool_cursor_active() {
+            return CursorStyle::None;
+        }
+        if self.paint_format {
+            return CursorStyle::DragCopy;
+        }
+        if let Some(vector_edit) = &self.vector_edit {
+            return match vector_edit {
+                super::vector_draw::VectorEditMode::DrawPen {
+                    nodes,
+                    hover_target: Some(cue),
+                    ..
+                } if nodes.is_empty() => match cue.kind {
+                    super::vector_draw::PenHoverKind::AnchorDrag => CursorStyle::OpenHand,
+                    super::vector_draw::PenHoverKind::SegmentInsert => CursorStyle::Crosshair,
+                    super::vector_draw::PenHoverKind::SelectPath => CursorStyle::PointingHand,
+                },
+                super::vector_draw::VectorEditMode::DrawPen { .. }
+                | super::vector_draw::VectorEditMode::DrawClip { .. } => CursorStyle::Crosshair,
+                super::vector_draw::VectorEditMode::EditNodes { .. }
+                    if self.input_router.vector_node_drag().is_some() =>
+                {
+                    if self.input_router.vector_node_drag().is_some_and(|d|matches!(d.target,super::vector_draw::NodeDragTarget::Marquee)){CursorStyle::Crosshair}else{CursorStyle::ClosedHand}
+                }
+                super::vector_draw::VectorEditMode::EditNodes {
+                    hover_node: true, ..
+                } => CursorStyle::OpenHand,
+                super::vector_draw::VectorEditMode::EditNodes {
+                    hover_segment: Some(_),
+                    ..
+                } => CursorStyle::Crosshair,
+                super::vector_draw::VectorEditMode::EditNodes { .. } => CursorStyle::Crosshair,
+            };
+        }
+        match self.tool {
+            "pan" => CursorStyle::OpenHand,
+            "text" => CursorStyle::IBeam,
+            "select"
+                if self.input_router.overlays.canvas_context_menu().is_none()
+                    && matches!(self.artwork_hover, Some(artwork_transform::Pointer::Rotate(_))) =>
+            {
+                CursorStyle::None
+            }
+            "select"
+                if self.input_router.overlays.canvas_context_menu().is_none()
+                    && self.guide_hover.is_some() =>
+            {
+                if self.guide_hover == Some(true) {
+                    CursorStyle::ResizeUpDown
+                } else {
+                    CursorStyle::ResizeLeftRight
+                }
+            }
+            "transform" if self.input_router.overlays.canvas_context_menu().is_none() => self
+                .artwork_hover
+                .map_or(CursorStyle::Arrow, artwork_transform::Pointer::native),
+            "image" | "insert" | "pen" | "clip-shape" => CursorStyle::Crosshair,
+            _ => CursorStyle::Arrow,
+        }
     }
     pub(super) fn item_gesture(&self, item: &DragItem, drag: &Drag) -> Vec<Command> {
         let dx = drag.dx / drag.camera[2];
@@ -120,6 +425,14 @@ impl AppView {
                     width: size.width as f64,
                     height: size.height as f64,
                 };
+                let (x_guides, y_guides) = if drag.modifiers.control
+                    || drag.modifiers.platform
+                    || !self.session.project().grid_settings.snap
+                {
+                    (vec![], vec![])
+                } else {
+                    self.ruler_guide_targets()
+                };
                 let (x, y) = self.snap_point((rect.x, rect.y), Some(size.id));
                 let snapped = super::boundary_layout::snap_boundary_rect(
                     rect,
@@ -130,6 +443,8 @@ impl AppView {
                         fallback: Rect { x, y, ..rect },
                         corner: None,
                         from_centre: false,
+                        x_guides: &x_guides,
+                        y_guides: &y_guides,
                     },
                 );
                 size.x = snapped.x;
@@ -153,7 +468,7 @@ impl AppView {
                 title: None,
                 color: None,
             }],
-            DragItem::Draw(_) => vec![],
+            DragItem::Draw(_) | DragItem::DeepLayoutPick(_) | DragItem::StackReorder(_) => vec![],
         }
     }
     pub(super) fn finish_draw(
@@ -182,17 +497,12 @@ impl AppView {
             }
             let page_id = Uuid::new_v4();
             let size_id = Uuid::new_v4();
-            let size = PageSize {
-                id: size_id,
-                label: desegnos_core::size_label(rect.width as u32).into(),
-                width: rect.width.round().clamp(1., 40000.) as u32,
-                height: rect.height.round().clamp(1., 40000.) as u32,
-                kind,
-                x: rect.x,
-                y: rect.y,
-                elements: Default::default(),
-                code: None,
-            };
+            let size = desegnos_core::PageSize::new_document(
+                size_id, desegnos_core::size_label(rect.width as u32).into(),
+                rect.width.round().clamp(1., 40000.) as u32,
+                rect.height.round().clamp(1., 40000.) as u32,
+                kind, rect.x, rect.y,
+            );
             let command = super::layers::boundary_command(
                 self.session.project(),
                 prefix,
@@ -290,6 +600,9 @@ impl AppView {
             if self.request_draft.is_some() {
                 return;
             }
+        } else if tool == "insert" {
+            self.place_armed_element(rect, click, drag, cx);
+            return;
         } else if tool == "text"
             && let Some((page, size)) = self.boundary_at(x, y)
         {
@@ -412,5 +725,253 @@ impl AppView {
             }
         }
         self.tool = "select";
+    }
+}
+
+fn clear_transient_tool_state(
+    tool: &'static str,
+    polygon_points: &mut Vec<desegnos_core::RequestPoint>,
+    request_cursor: &mut Option<desegnos_core::RequestPoint>,
+    pointer_start: &mut Option<desegnos_core::PointerSource>,
+    cache: &mut BTreeMap<String, Value>,
+) {
+    polygon_points.clear();
+    *request_cursor = None;
+    *pointer_start = None;
+    if tool != "insert" {
+        cache.remove("insert-kind");
+        cache.remove("insert-icon");
+    }
+    cache.remove("file-drop-target");
+}
+
+pub(super) fn sync_drag_copies(drag: &mut Drag) {
+    if drag.item.is_none() && drag.document_copy.is_none()
+        && drag.modifiers.alt
+        && drag.resize.is_none()
+        && !drag.pan
+        && !drag.zoom
+        && !drag.origins.is_empty()
+    {
+        if drag.copies.is_empty() {
+            drag.copies = transform::copied_hits(&drag.origins);
+        }
+    } else if !drag.copies.is_empty() {
+        drag.copies.clear();
+    }
+}
+
+pub(super) fn drag_cursor_style(
+    drag: Option<&Drag>,
+    hold_pan: bool,
+    hold_zoom: bool,
+) -> Option<CursorStyle> {
+    if drag.is_some_and(|d| d.pan) {
+        return Some(CursorStyle::ClosedHand);
+    }
+    if hold_pan {
+        return Some(CursorStyle::OpenHand);
+    }
+    if hold_zoom || drag.is_some_and(|d| d.zoom) {
+        return Some(CursorStyle::ResizeLeftRight);
+    }
+    if let Some(dir) = drag.and_then(|d| d.resize) {
+        return Some(AppView::resize_cursor(dir));
+    }
+    if drag.is_some_and(|d| {
+        d.modifiers.alt && (!d.copies.is_empty()
+            || matches!(d.document_copy.as_deref(), Some(DocumentDragCopy::Prepared { .. })))
+    }) {
+        return Some(CursorStyle::DragCopy);
+    }
+    if drag.is_some_and(|d|matches!(d.item,Some(DragItem::DeepLayoutPick(_)))) {
+        return Some(CursorStyle::Arrow);
+    }
+    if drag.is_some_and(|d| {
+        !d.origins.is_empty()
+            || d.item
+                .as_ref()
+                .is_some_and(|item| !matches!(item, DragItem::Draw(_)))
+    }) {
+        return Some(CursorStyle::ClosedHand);
+    }
+    if drag.is_some() {
+        return Some(CursorStyle::Crosshair);
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{clear_transient_tool_state, drag_cursor_style, sync_drag_copies};
+    use crate::app::{Drag, DragItem, ElementHandle, Hit};
+    use desegnos_core::{ElementKind, PointerSource, Rect, RequestPoint, empty_element};
+    use gpui::{CursorStyle, Modifiers, Point, px};
+    use serde_json::{Value, json};
+    use std::collections::BTreeMap;
+    use uuid::Uuid;
+
+    fn sample_hit() -> Hit {
+        let rect = Rect {
+            x: 10.,
+            y: 20.,
+            width: 80.,
+            height: 40.,
+        };
+        let element = empty_element(ElementKind::Box, rect);
+        Hit {
+            page: Uuid::nil(),
+            size: Uuid::nil(),
+            element: ElementHandle::owned(element),
+            rect,
+            parent: None,
+            index: 0,
+            painted: true,
+            editable: true,
+            visual: None,
+        }
+    }
+
+    fn base_drag() -> Drag {
+        Drag {
+            modifiers: Modifiers::default(),
+            item: None,
+            points: vec![],
+            start: Point::new(px(0.), px(0.)),
+            camera: [0., 0., 1.],
+            origins: vec![],
+            document_quads: Default::default(),
+            spacing_rects: Vec::new(),
+            document_hidden_bases: Default::default(),
+            document_group_drop_bounds: Default::default(),
+            copies: vec![],
+            document_copy: None,
+            references: vec![],
+            toggle: None,
+            toggle_item: None,
+            click_select: None,
+            resize: None,
+            marquee: false,
+            pan: false,
+            zoom: false,
+            dx: 0.,
+            dy: 0.,
+        }
+    }
+
+    #[test]
+    fn normal_move_shows_closed_hand_and_alt_shows_drag_copy() {
+        let mut drag = base_drag();
+        drag.origins = vec![sample_hit()];
+        sync_drag_copies(&mut drag);
+        assert!(drag.copies.is_empty());
+        assert_eq!(
+            drag_cursor_style(Some(&drag), false, false),
+            Some(CursorStyle::ClosedHand)
+        );
+
+        drag.modifiers.alt = true;
+        sync_drag_copies(&mut drag);
+        assert_eq!(drag.copies.len(), 1);
+        assert_eq!(
+            drag_cursor_style(Some(&drag), false, false),
+            Some(CursorStyle::DragCopy)
+        );
+
+        drag.modifiers.alt = false;
+        sync_drag_copies(&mut drag);
+        assert!(drag.copies.is_empty());
+        assert_eq!(
+            drag_cursor_style(Some(&drag), false, false),
+            Some(CursorStyle::ClosedHand)
+        );
+    }
+
+    #[test]
+    fn drawing_tools_show_crosshair_and_space_pan_distinguishes_hover_from_drag() {
+        for tool in [
+            "rectangle",
+            "text",
+            "ellipse",
+            "line",
+            "boundary",
+            "request",
+            "note",
+            "insert",
+        ] {
+            let mut drag = base_drag();
+            drag.item = Some(DragItem::Draw(tool));
+            assert_eq!(
+                drag_cursor_style(Some(&drag), false, false),
+                Some(CursorStyle::Crosshair),
+                "{tool}"
+            );
+        }
+
+        assert_eq!(drag_cursor_style(None, true, false), Some(CursorStyle::OpenHand));
+        let mut pan_drag = base_drag();
+        pan_drag.pan = true;
+        assert_eq!(
+            drag_cursor_style(Some(&pan_drag), true, false),
+            Some(CursorStyle::ClosedHand)
+        );
+    }
+
+    #[test]
+    fn switching_tools_clears_polygon_pointer_and_armed_insert_state() {
+        let mut polygon_points = vec![RequestPoint { x: 1., y: 2. }];
+        let mut request_cursor = Some(RequestPoint { x: 3., y: 4. });
+        let mut pointer_start = Some(PointerSource::Boundary {
+            page_id: Uuid::nil(),
+            size_id: None,
+        });
+        let mut cache: BTreeMap<String, Value> = BTreeMap::from([
+            ("insert-kind".into(), json!("button")),
+            ("file-drop-target".into(), json!({"page": "1"})),
+        ]);
+
+        clear_transient_tool_state(
+            "select",
+            &mut polygon_points,
+            &mut request_cursor,
+            &mut pointer_start,
+            &mut cache,
+        );
+        assert!(polygon_points.is_empty());
+        assert!(request_cursor.is_none());
+        assert!(pointer_start.is_none());
+        assert!(!cache.contains_key("insert-kind"));
+        assert!(!cache.contains_key("file-drop-target"));
+    }
+
+    #[test]
+    fn tab_workspace_state_isolates_paused_canvas_and_rulers_per_project() {
+        let mut tabs: BTreeMap<Uuid, crate::app::TabWorkspaceState> = BTreeMap::new();
+        let tab_a = Uuid::new_v4();
+        let tab_b = Uuid::new_v4();
+        let sel_a = Some((Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()));
+        tabs.insert(
+            tab_a,
+            crate::app::TabWorkspaceState {
+                show_rulers: false,
+                show_guides: true,
+                canvas_paused: true,
+                camera: [120.0, 80.0, 1.5],
+                needs_fit: false,
+                selected: sel_a,
+                ..Default::default()
+            },
+        );
+        let b_state = tabs.get(&tab_b).cloned().unwrap_or_default();
+        assert!(b_state.show_rulers);
+        assert!(b_state.show_guides);
+        assert!(!b_state.canvas_paused);
+        assert!(b_state.needs_fit);
+        assert_eq!(b_state.selected, None);
+        let a_state = tabs.get(&tab_a).cloned().unwrap_or_default();
+        assert!(!a_state.show_rulers);
+        assert!(a_state.canvas_paused);
+        assert_eq!(a_state.camera, [120.0, 80.0, 1.5]);
+        assert_eq!(a_state.selected, sel_a);
     }
 }

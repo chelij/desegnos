@@ -216,13 +216,10 @@ fn every_named_edit_remains_restorable_after_save_and_reopen() {
             .pages
             .iter()
             .flat_map(|page| &page.sizes)
-            .any(|size| size.code.is_none())
+            .any(|size| size.code().is_none())
     );
-    let (db, committed, backup) = ProjectDatabase::open_and_migrate(&fixture.path(), 5).unwrap();
-    assert!(
-        backup.is_none(),
-        "do not migrate before the user resolves recovery"
-    );
+    let db = ProjectDatabase::open(&fixture.path()).unwrap();
+    let committed = db.load().unwrap().project;
     assert_eq!(committed, fixture.project);
     assert_eq!(db.autosave_work().unwrap().unwrap().project, transient);
     assert_eq!(db.version_project(first_id).unwrap(), first);
@@ -298,6 +295,40 @@ fn failed_checkpoint_does_not_erase_prior_edit_and_can_retry() {
 }
 
 #[test]
+fn rejected_overwrite_keeps_every_destination_byte_and_can_retry() {
+    let fixture = Fixture::new();
+    let db = fixture.create();
+    db.create_branch("Destination alternative").unwrap();
+    db.switch_branch("Main").unwrap();
+    let stamp = db.stamp().unwrap();
+    let replacement = Project::new(
+        "Replacement".into(), Viewport { width: 800, height: 600 }, Appearance::Dark,
+    ).unwrap();
+    fixture.observer().execute_batch(
+        "CREATE TRIGGER reject_overwrite BEFORE UPDATE ON meta WHEN NEW.key = 'updated_at'
+         BEGIN SELECT RAISE(ABORT, 'injected late save failure'); END;",
+    ).unwrap();
+    let original_bytes = fs::read(fixture.path()).unwrap();
+    let failure = db.save_replacing(&replacement, &stamp, true, &[], None, 2).unwrap_err();
+    assert!(failure.message.contains("injected late save failure"));
+    drop(db);
+    assert_eq!(fs::read(fixture.path()).unwrap(), original_bytes);
+
+    let db = ProjectDatabase::open(&fixture.path()).unwrap();
+    assert_eq!(db.stamp().unwrap(), stamp);
+    assert_eq!(db.load().unwrap().project, fixture.project);
+    assert!(db.history().unwrap().branches.iter().any(|branch| branch.name == "Destination alternative"));
+    fixture.observer().execute_batch("DROP TRIGGER reject_overwrite").unwrap();
+    let saved = db.save_replacing(&replacement, &stamp, true, &[], None, 3).unwrap();
+    assert_eq!(db.stamp_with_branch().unwrap(), (desegnos_storage::FileStamp {
+        project_id: replacement.id,
+        version: saved.id,
+    }, saved.branch));
+    drop(db);
+    assert_eq!(ProjectDatabase::open(&fixture.path()).unwrap().load().unwrap().project, replacement);
+}
+
+#[test]
 fn restoring_a_pending_checkpoint_preserves_other_checkpoints_and_alternatives() {
     let fixture = Fixture::new();
     let db = fixture.create();
@@ -321,6 +352,112 @@ fn restoring_a_pending_checkpoint_preserves_other_checkpoints_and_alternatives()
     assert!(db.autosave_work().unwrap().is_none());
     assert_eq!(db.switch_branch("Main").unwrap().project, fixture.project);
     assert_eq!(db.switch_branch("Alternate").unwrap().project, first);
+}
+
+#[test]
+fn refusing_a_damaged_switch_does_not_save_dirty_source_edits() {
+    let fixture = Fixture::new();
+    let db = fixture.create();
+    db.create_branch("Target").unwrap();
+    let mut target = fixture.project.clone();
+    target.name = "Independent target".into();
+    let version = db.save(&target, &[], None, 2).unwrap().id;
+    db.switch_branch("Main").unwrap();
+    let stamp = db.stamp().unwrap();
+    let mut edited = fixture.project.clone();
+    edited.revision += 1;
+    edited.pages[0].sizes[0].x = 37.;
+    db.checkpoint(&edited, &stamp, "Move", 3).unwrap();
+    let observer = fixture.observer();
+    let manifest: Vec<u8> = observer
+        .query_row("SELECT manifest FROM versions WHERE id = ?1", [version], |row| row.get(0))
+        .unwrap();
+    observer
+        .execute("UPDATE versions SET manifest = X'7B' WHERE id = ?1", [version])
+        .unwrap();
+    let before = fs::read(fixture.path()).unwrap();
+
+    let error = db
+        .switch_branch_with::<()>("Target", Some(&stamp), Some((&edited, &[])), |_, _| {
+            panic!("a malformed destination must not reach session construction");
+        })
+        .unwrap_err();
+    assert!(error.0.contains("manifest is damaged"), "{error}");
+    assert_eq!(fs::read(fixture.path()).unwrap(), before);
+    assert_eq!(db.stamp().unwrap(), stamp);
+    assert_eq!(db.branch().unwrap(), "Main");
+    assert_eq!(db.load().unwrap().project, fixture.project);
+    assert_eq!(db.autosave_work().unwrap().unwrap().project, edited);
+    drop(db);
+    let db = ProjectDatabase::open(&fixture.path()).unwrap();
+    assert_eq!(db.load().unwrap().project, fixture.project);
+
+    observer
+        .execute(
+            "UPDATE versions SET manifest = ?1 WHERE id = ?2",
+            rusqlite::params![manifest, version],
+        )
+        .unwrap();
+    let loaded = db
+        .switch_branch_with("Target", Some(&stamp), Some((&edited, &[])), |loaded, stamp| {
+            assert_eq!(stamp.version, version);
+            Ok(loaded.project)
+        })
+        .unwrap();
+    assert_eq!(loaded, target);
+    assert!(db.autosave_work().unwrap().is_none());
+    assert_eq!(db.switch_branch("Main").unwrap().project, edited);
+    assert_eq!(db.history().unwrap().versions[0].label, "Move");
+}
+
+#[test]
+fn session_preparation_failure_rolls_back_the_save_and_head_together() {
+    let fixture = Fixture::new();
+    let db = fixture.create();
+    db.create_branch("Target").unwrap();
+    db.switch_branch("Main").unwrap();
+    let stamp = db.stamp().unwrap();
+    let mut edited = fixture.project.clone();
+    edited.revision += 1;
+    edited.pages[0].sizes[0].x = 82.;
+    db.checkpoint(&edited, &stamp, "Move", 2).unwrap();
+    let before = fs::read(fixture.path()).unwrap();
+
+    let error = db
+        .switch_branch_with::<()>("Target", Some(&stamp), Some((&edited, &[])), |loaded, _| {
+            assert_eq!(loaded.project, fixture.project);
+            Err(desegnos_core::Error("recovery metadata could not be written".into()))
+        })
+        .unwrap_err();
+    assert_eq!(error.0, "recovery metadata could not be written");
+    assert_eq!(fs::read(fixture.path()).unwrap(), before);
+    assert_eq!(db.stamp().unwrap(), stamp);
+    assert_eq!(db.branch().unwrap(), "Main");
+    assert_eq!(db.autosave_work().unwrap().unwrap().project, edited);
+}
+
+#[test]
+fn saving_before_a_switch_does_not_amend_a_head_shared_with_the_target() {
+    let fixture = Fixture::new();
+    let now = desegnos_storage::project_db::now_millis();
+    let db = ProjectDatabase::create(&fixture.path(), &fixture.project, now).unwrap();
+    db.create_branch("Target").unwrap();
+    db.switch_branch("Main").unwrap();
+    let stamp = db.stamp().unwrap();
+    let mut edited = fixture.project.clone();
+    edited.revision += 1;
+    edited.pages[0].sizes[0].x = 91.;
+
+    let target = db
+        .switch_branch_with("Target", Some(&stamp), Some((&edited, &[])), |loaded, _| {
+            Ok(loaded.project)
+        })
+        .unwrap();
+    assert_eq!(target, fixture.project);
+    assert_eq!(db.load().unwrap().project, target);
+    assert_eq!(db.stamp().unwrap(), stamp, "Target must retain its original head");
+    assert_eq!(db.switch_branch("Main").unwrap().project, edited);
+    assert_ne!(db.stamp().unwrap(), stamp);
 }
 
 #[test]

@@ -17,7 +17,7 @@ fn canvas_edits_preserve_fixed_geometry_and_synchronize_hug() {
     project.pages[0].sizes[0].kind = BoundaryKind::Screen;
     let page_id = project.pages[0].id;
     let size_id = project.pages[0].base_size_id();
-    project.pages[0].sizes[0].elements = (0..640)
+    project.pages[0].sizes[0].replace_legacy_elements((0..640)
         .map(|i| {
             empty_element(
                 ElementKind::Box,
@@ -29,11 +29,11 @@ fn canvas_edits_preserve_fixed_geometry_and_synchronize_hug() {
                 },
             )
         })
-        .collect();
+        .collect());
     project.validate().unwrap();
     for count in [1, 640] {
         let moves: Vec<_> = project.pages[0].sizes[0]
-            .elements
+            .elements()
             .iter()
             .take(count)
             .enumerate()
@@ -58,11 +58,11 @@ fn canvas_edits_preserve_fixed_geometry_and_synchronize_hug() {
                     },
                 )
                 .unwrap();
-            assert_eq!(changed.pages[0].sizes[0].elements.len(), 640);
-            assert_eq!(changed.pages[0].sizes[0].elements[0].rect.x, 8.0);
+            assert_eq!(changed.pages[0].sizes[0].elements().len(), 640);
+            assert_eq!(changed.pages[0].sizes[0].elements()[0].rect.x, 8.0);
         }
     }
-    let mut copies = project.pages[0].sizes[0].elements[..320].to_vec();
+    let mut copies = project.pages[0].sizes[0].elements()[..320].to_vec();
     for element in &mut copies {
         element.id = uuid::Uuid::new_v4();
     }
@@ -80,7 +80,7 @@ fn canvas_edits_preserve_fixed_geometry_and_synchronize_hug() {
                 },
             )
             .unwrap();
-        assert_eq!(changed.pages[0].sizes[0].elements.len(), 960);
+        assert_eq!(changed.pages[0].sizes[0].elements().len(), 960);
     }
     let mut child = empty_element(
         ElementKind::Box,
@@ -106,7 +106,7 @@ fn canvas_edits_preserve_fixed_geometry_and_synchronize_hug() {
     child.id = uuid::Uuid::new_v4();
     child.children = vec![parent.clone()];
     let inner_id = parent.children[0].id;
-    project.pages[0].sizes[0].elements = Vec::new().into();
+    project.pages[0].sizes[0].replace_legacy_elements(Vec::new().into());
     let inserted = project
         .apply(
             project.revision,
@@ -120,7 +120,7 @@ fn canvas_edits_preserve_fixed_geometry_and_synchronize_hug() {
             },
         )
         .unwrap();
-    let fixed = &inserted.pages[0].sizes[0].elements[0];
+    let fixed = &inserted.pages[0].sizes[0].elements()[0];
     assert_eq!(fixed.children[0].rect.width, 60.0);
     assert_eq!(fixed.children[0].rect.height, 40.0);
     assert_eq!(fixed.rect.width, 40.0, "fixed ancestor stays fixed");
@@ -144,7 +144,7 @@ fn canvas_edits_preserve_fixed_geometry_and_synchronize_hug() {
             },
         )
         .unwrap();
-    let fixed = &changed.pages[0].sizes[0].elements[0];
+    let fixed = &changed.pages[0].sizes[0].elements()[0];
     assert_eq!(fixed.children[0].rect.width, 72.0);
     assert_eq!(fixed.children[0].rect.height, 38.0);
     assert_eq!(fixed.rect.width, 40.0, "fixed ancestor stays fixed");

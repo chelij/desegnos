@@ -105,17 +105,9 @@ fn rows(project: &Project) -> Vec<(Uuid, PageSize, Rect)> {
 /// Geometry-only copy for placement and pointer motion; authored code is not
 /// needed by these consumers and can be much larger than a layout rectangle.
 pub(super) fn geometry(size: &PageSize) -> PageSize {
-    PageSize {
-        id: size.id,
-        label: size.label.clone(),
-        width: size.width,
-        height: size.height,
-        kind: size.kind,
-        x: size.x,
-        y: size.y,
-        elements: Default::default(),
-        code: None,
-    }
+    PageSize::new_layout_draft(
+        size.id, size.label.clone(), size.width, size.height, size.kind, size.x, size.y,
+    )
 }
 
 pub(super) fn page_geometry(page: &desegnos_core::Page) -> desegnos_core::Page {
@@ -146,103 +138,41 @@ pub(super) fn boundary_rects(project: &Project) -> Vec<(Uuid, Rect)> {
         .collect()
 }
 
-pub(super) struct BoundarySnap {
+pub(super) struct BoundarySnap<'a> {
     pub(super) exclude: Option<Uuid>,
     pub(super) fallback: Rect,
     pub(super) corner: Option<(bool, bool)>,
     pub(super) from_centre: bool,
+    pub(super) x_guides: &'a [f64],
+    pub(super) y_guides: &'a [f64],
 }
 
 pub(super) fn snap_boundary_rect(
     rect: Rect,
     boundaries: &[(Uuid, Rect)],
     threshold: f64,
-    options: BoundarySnap,
+    options: BoundarySnap<'_>,
 ) -> Rect {
-    let mut result = options.fallback;
-    for axis in 0..2 {
-        let (start, length) = if axis == 0 {
-            (rect.x, rect.width)
-        } else {
-            (rect.y, rect.height)
-        };
-        let direction = match options.corner {
-            Some(corner) => {
-                let high = if axis == 0 { corner.0 } else { corner.1 };
-                if high { 1. } else { -1. }
-            }
-            None => 0.,
-        };
-        let moving = if direction == 0. {
-            vec![0., 0.5, 1.]
-        } else {
-            vec![if direction > 0. { 1. } else { 0. }]
-        };
-        let mut best: Option<f64> = None;
-        for (id, boundary) in boundaries {
-            if options.exclude == Some(*id) {
-                continue;
-            }
-            let (edge_start, edge_length) = if axis == 0 {
-                (boundary.x, boundary.width)
-            } else {
-                (boundary.y, boundary.height)
-            };
-            for edge in [0., 0.5, 1.] {
-                let value = edge_start + edge_length * edge;
-                for moving_edge in &moving {
-                    let offset = value - start - length * moving_edge;
-                    let growth = offset * direction * if options.from_centre { 2. } else { 1. };
-                    if length + growth < 1. {
-                        continue;
-                    }
-                    if offset.abs() <= threshold
-                        && best.is_none_or(|best| offset.abs() < best.abs())
-                    {
-                        best = Some(offset);
-                    }
-                }
-            }
-        }
-        let Some(offset) = best else {
-            continue;
-        };
-        if axis == 0 {
-            result.x = rect.x;
-            result.width = rect.width;
-        } else {
-            result.y = rect.y;
-            result.height = rect.height;
-        }
-        if direction == 0. {
-            if axis == 0 {
-                result.x += offset;
-            } else {
-                result.y += offset;
-            }
-            continue;
-        }
-        let growth = direction * offset * if options.from_centre { 2. } else { 1. };
-        if axis == 0 {
-            result.width += growth;
-        } else {
-            result.height += growth;
-        }
-        if options.from_centre {
-            if axis == 0 {
-                result.x -= direction * offset;
-            } else {
-                result.y -= direction * offset;
-            }
-        } else if direction < 0. {
-            if axis == 0 {
-                result.x += offset;
-            } else {
-                result.y += offset;
-            }
+    let mut targets = super::snap_solver::SnapTargets::default();
+    for (id, boundary) in boundaries {
+        if options.exclude != Some(*id) {
+            targets.add_rect(*boundary);
         }
     }
-    result
+    for &x in options.x_guides {
+        targets.add_x_guide(x);
+    }
+    for &y in options.y_guides {
+        targets.add_y_guide(y);
+    }
+    super::snap_solver::solve_boundary(
+        rect,
+        options.fallback,
+        options.corner,
+        options.from_centre,
+        &targets,
+        threshold,
+    )
 }
 
 fn separate(rects: &mut [Rect], anchor: usize, gap: f64) {
@@ -314,14 +244,10 @@ pub(super) fn place_added(
         }
     }
     let rect = rects[anchor];
-    (
-        PageSize {
-            x: rect.x,
-            y: rect.y,
-            ..size.clone()
-        },
-        moves,
-    )
+    let mut placed = size.clone();
+    placed.x = rect.x;
+    placed.y = rect.y;
+    (placed, moves)
 }
 
 pub(super) fn place(
@@ -427,4 +353,34 @@ pub(super) fn place(
         }
     }
     (placements, reference)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BoundarySnap, snap_boundary_rect};
+    use desegnos_core::Rect;
+
+    #[test]
+    fn boundary_bottom_snaps_precisely_to_ruler_guide_before_grid_fallback() {
+        let raw = Rect {
+            x: 0.,
+            y: -5.78,
+            width: 1440.,
+            height: 900.,
+        };
+        let snapped = snap_boundary_rect(
+            raw,
+            &[],
+            6.,
+            BoundarySnap {
+                exclude: None,
+                fallback: Rect { y: -8., ..raw },
+                corner: None,
+                from_centre: false,
+                x_guides: &[],
+                y_guides: &[900.],
+            },
+        );
+        assert_eq!(snapped.y, 0.);
+    }
 }

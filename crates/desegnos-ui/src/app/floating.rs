@@ -122,18 +122,27 @@ fn transform(r: Rect, handle: Handle, delta: [f64; 2], limits: Limits, min_heigh
 }
 
 #[derive(Clone, Copy)]
-struct Gesture {
-    panel: &'static str,
+pub(super) struct Gesture {
+    pub(super) panel: &'static str,
     handle: Handle,
     start: Point<Pixels>,
     rect: Rect,
     min_height: f64,
 }
 
+impl Gesture {
+    pub(super) fn active_cursor(self) -> CursorStyle {
+        match self.handle {
+            Handle::Move => CursorStyle::ClosedHand,
+            handle => handle.cursor(),
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct FloatingPanels {
     rects: BTreeMap<&'static str, Rect>,
-    gesture: Option<Gesture>,
+    resized: std::collections::BTreeSet<&'static str>,
 }
 
 impl FloatingPanels {
@@ -145,92 +154,80 @@ impl FloatingPanels {
         }
     }
 
+    fn resolve(&self, panel: &str, default: Rect, limits: Limits) -> Rect {
+        let base = match self.rects.get(panel).copied() {
+            Some(stored) if self.resized.contains(panel) => stored,
+            Some(stored) => Rect {
+                x: stored.x,
+                y: stored.y,
+                width: default.width,
+                height: default.height,
+            },
+            None => default,
+        };
+        limits.clamp(base, Self::min_height(panel))
+    }
+
     pub(super) fn rect(&self, panel: &str, default: Rect, window: &Window) -> Rect {
-        Limits::viewport(window).clamp(
-            self.rects.get(panel).copied().unwrap_or(default),
-            Self::min_height(panel),
-        )
+        self.resolve(panel, default, Limits::viewport(window))
     }
 
-    pub(super) fn dragging(&self) -> bool {
-        self.gesture.is_some()
+    pub(super) fn stored_rect(&self, panel: &str) -> Option<Rect> {
+        self.rects.get(panel).copied()
     }
 
-    pub(super) fn cancel(&mut self) -> bool {
-        self.gesture.take().is_some()
+    pub(super) fn is_resized(&self, panel: &str) -> bool {
+        self.resized.contains(panel)
     }
 
-    fn update(&mut self, at: Point<Pixels>, window: &Window) {
-        if let Some(gesture) = self.gesture {
-            let delta = at - gesture.start;
-            self.rects.insert(
-                gesture.panel,
-                transform(
-                    gesture.rect,
-                    gesture.handle,
-                    [delta.x.into(), delta.y.into()],
-                    Limits::viewport(window),
-                    gesture.min_height,
-                ),
-            );
+    pub(super) fn restore_rect(
+        &mut self,
+        panel: &'static str,
+        prev_rect: Option<Rect>,
+        was_resized: bool,
+    ) {
+        match prev_rect {
+            Some(rect) => {
+                self.rects.insert(panel, rect);
+            }
+            None => {
+                self.rects.remove(panel);
+            }
         }
+        if was_resized {
+            self.resized.insert(panel);
+        } else {
+            self.resized.remove(panel);
+        }
+    }
+
+    fn apply_gesture(&mut self, gesture: Gesture, delta: [f64; 2], limits: Limits) {
+        if !matches!(gesture.handle, Handle::Move) {
+            self.resized.insert(gesture.panel);
+        }
+        self.rects.insert(
+            gesture.panel,
+            transform(
+                gesture.rect,
+                gesture.handle,
+                delta,
+                limits,
+                gesture.min_height,
+            ),
+        );
+    }
+
+    pub(super) fn apply_pointer(&mut self, gesture: Gesture, at: Point<Pixels>, window: &Window) {
+        let delta = at - gesture.start;
+        self.apply_gesture(
+            gesture,
+            [delta.x.into(), delta.y.into()],
+            Limits::viewport(window),
+        );
     }
 }
 
 impl AppView {
-    // Window-level capture owns the active gesture, even when the pointer leaves
-    // the card. No canvas mouse move or mouse up is dispatched for that gesture.
-    pub(super) fn floating_input(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
-        let app = cx.weak_entity();
-        let cursor = self.floating.gesture.map(|g| match g.handle {
-            Handle::Move => CursorStyle::ClosedHand,
-            handle => handle.cursor(),
-        });
-        gpui::canvas(
-            |_, _, _| (),
-            move |_, _, window, _| {
-                if let Some(cursor) = cursor {
-                    window.set_window_cursor_style(cursor);
-                }
-                let movement = app.clone();
-                window.on_mouse_event(move |e: &MouseMoveEvent, phase, window, cx| {
-                    let Some(app) = movement
-                        .upgrade()
-                        .filter(|app| phase.capture() && app.read(cx).floating.dragging())
-                    else {
-                        return;
-                    };
-                    app.update(cx, |s, cx| {
-                        if e.pressed_button == Some(MouseButton::Left) {
-                            s.floating.update(e.position, window);
-                        } else {
-                            s.floating.cancel();
-                        }
-                        cx.stop_propagation();
-                        cx.notify();
-                    });
-                });
-                window.on_mouse_event(move |e: &MouseUpEvent, phase, window, cx| {
-                    if e.button != MouseButton::Left || !phase.capture() {
-                        return;
-                    }
-                    let Some(app) = app.upgrade().filter(|app| app.read(cx).floating.dragging())
-                    else {
-                        return;
-                    };
-                    app.update(cx, |s, cx| {
-                        s.floating.update(e.position, window);
-                        s.floating.cancel();
-                        cx.stop_propagation();
-                        cx.notify();
-                    });
-                });
-            },
-        )
-        .absolute()
-        .size_0()
-    }
-
     fn float_grip(
         &self,
         el: Div,
@@ -241,9 +238,9 @@ impl AppView {
     ) -> Div {
         let cursor = if matches!(handle, Handle::Move)
             && self
-                .floating
-                .gesture
-                .is_some_and(|g| g.panel == id && matches!(g.handle, Handle::Move))
+                .input_router
+                .floating_panel_drag()
+                .is_some_and(|d| d.gesture.panel == id && matches!(d.gesture.handle, Handle::Move))
         {
             CursorStyle::ClosedHand
         } else {
@@ -253,13 +250,25 @@ impl AppView {
             MouseButton::Left,
             cx.listener(move |s, e: &MouseDownEvent, window, cx| {
                 window.focus(&s.focus);
-                s.floating.gesture = Some(Gesture {
+                let prev_rect = s.floating.stored_rect(id);
+                let was_resized = s.floating.is_resized(id);
+                let gesture = Gesture {
                     panel: id,
                     handle,
                     rect,
                     start: e.position,
                     min_height: FloatingPanels::min_height(id),
-                });
+                };
+                s.start_gesture(
+                    MouseButton::Left,
+                    super::input_router::GestureKind::FloatingPanel(
+                        super::input_router::FloatingPanelDrag {
+                            gesture,
+                            prev_rect,
+                            was_resized,
+                        },
+                    ),
+                );
                 cx.stop_propagation();
                 cx.notify();
             }),
@@ -396,5 +405,46 @@ mod tests {
         assert_eq!((r.x + r.width, r.y + r.height), (v.right, v.bottom));
         let r2 = transform(r, Handle::Resize(-1, 1), [400., -400.], v, MIN_HEIGHT);
         assert_eq!(r, r2);
+    }
+
+    #[test]
+    fn move_preserves_auto_fit_height_while_explicit_resize_takes_precedence() {
+        use super::{FloatingPanels, Gesture};
+        let limits = Limits::new(1280., 900.);
+        let mut panels = FloatingPanels::default();
+        let initial = Rect { x: 500., y: 60., width: 380., height: 540. };
+        assert_eq!(panels.resolve("grid", initial, limits).height, 540.);
+
+        // Dragging the title bar moves position only; adding guides still grows height.
+        panels.apply_gesture(
+            Gesture {
+                panel: "grid",
+                handle: Handle::Move,
+                start: gpui::point(gpui::px(0.), gpui::px(0.)),
+                rect: initial,
+                min_height: MIN_HEIGHT,
+            },
+            [-120., 40.],
+            limits,
+        );
+        let with_guides = Rect { x: 500., y: 60., width: 380., height: 648. };
+        let after_move = panels.resolve("grid", with_guides, limits);
+        assert_eq!((after_move.x, after_move.y), (380., 100.));
+        assert_eq!(after_move.height, 648.);
+
+        // Explicit resize locks the user's chosen height even when default auto-fit changes.
+        panels.apply_gesture(
+            Gesture {
+                panel: "grid",
+                handle: Handle::Resize(0, 1),
+                start: gpui::point(gpui::px(0.), gpui::px(0.)),
+                rect: after_move,
+                min_height: MIN_HEIGHT,
+            },
+            [0., -200.],
+            limits,
+        );
+        let after_resize = panels.resolve("grid", with_guides, limits);
+        assert_eq!(after_resize.height, 448.);
     }
 }

@@ -323,7 +323,7 @@ fn reversible_moves_keep_revisions_monotonic_through_undo_and_redo() {
             .unwrap()
             .size(size_id)
             .unwrap()
-            .elements
+            .elements()
             .iter()
             .position(|element| element.id == id)
             .unwrap();

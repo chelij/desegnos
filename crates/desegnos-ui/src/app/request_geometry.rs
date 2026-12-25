@@ -98,10 +98,12 @@ fn mostly_inside(shape: &RequestShape, r: Rect) -> bool {
 
 impl AppView {
     pub(super) fn covered_targets(&self, area: &RequestArea) -> Vec<RequestTarget> {
+        let same_layout = |page, size| area.page.is_none_or(|owner| owner == page)
+            && area.size.is_none_or(|owner| owner == size);
         let covered = self
             .hits
             .iter()
-            .filter(|h| h.painted && mostly_inside(&area.shape, h.rect))
+            .filter(|h| h.painted && same_layout(h.page, h.size) && mostly_inside(&area.shape, h.rect))
             .map(|h| (h.page, h.element.id, h.size))
             .collect::<BTreeSet<_>>();
         let mut targets = vec![];
@@ -138,7 +140,7 @@ impl AppView {
                 continue;
             }
             for size in &page.sizes {
-                if mostly_inside(
+                if same_layout(page.id, size.id) && mostly_inside(
                     &area.shape,
                     size.rect(),
                 ) {
@@ -192,6 +194,12 @@ impl AppView {
             .unwrap_or((None, None));
         let area = RequestArea { page, size, shape };
         let targets = self.covered_targets(&area);
+        self.open_area_request(area, targets, cx);
+    }
+
+    fn open_area_request(&mut self, area: RequestArea, targets: Vec<RequestTarget>, cx: &mut Context<Self>) {
+        self.input_router.overlays.close_element_request();
+        self.cache.remove("editing-request");
         self.cache.insert("request-targets".into(), json!(targets));
         self.cache.insert("request-area".into(), json!(area));
         self.request_draft = Some(RequestDraft {
@@ -224,8 +232,6 @@ impl AppView {
         if !targets.contains(&target) {
             targets.push(target);
         }
-        self.cache.insert("request-targets".into(), json!(targets));
-        self.cache.insert("request-area".into(), json!(area));
-        self.show_panel("request", cx);
+        self.open_area_request(area, targets, cx);
     }
 }

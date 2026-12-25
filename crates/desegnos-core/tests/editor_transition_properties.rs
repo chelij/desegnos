@@ -183,7 +183,7 @@ fn rectangle_edit_change_set_must_include_derived_fit_changes_without_touching_s
             .iter()
             .zip(&authoritative.pages[0].sizes[1..])
         {
-            assert!(prior.elements.ptr_eq(&after.elements));
+            assert!(prior.elements().ptr_eq(&after.elements()));
             assert_eq!(
                 serde_json::to_vec(prior).unwrap(),
                 serde_json::to_vec(after).unwrap()

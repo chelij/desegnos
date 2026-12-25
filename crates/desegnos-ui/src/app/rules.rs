@@ -1,6 +1,6 @@
 use super::*;
 use desegnos_core::Scope;
-use gpui_component::select::{Select, SelectEvent};
+use gpui_component::select::SelectEvent;
 
 impl AppView {
     fn scope_name(&self, scope: &Scope) -> String {
@@ -237,7 +237,7 @@ impl AppView {
                     cx,
                 ))
                 .child("Applies to")
-                .child(Select::new(&state).w_full());
+                .child(crate::ui::select(&state, None).w_full());
         }
         content = content.child(self.fields.surface_input(
             "rule-input-value",

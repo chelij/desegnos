@@ -43,6 +43,47 @@ fn project() -> Project {
 }
 
 #[test]
+fn ruler_guides_survive_saved_and_recovery_heads_without_changing_artwork() {
+    let directory = TempDir::new("ruler-guides");
+    let path = directory.path("Guides.desegnos");
+    let original = project();
+    assert!(!split_project(&original).unwrap().contains_key("ruler-guides"));
+
+    let guides = vec![
+        desegnos_core::RulerGuide { id: Uuid::new_v4(), horizontal: true, position: 145.5 },
+        desegnos_core::RulerGuide { id: Uuid::new_v4(), horizontal: false, position: -80. },
+    ];
+    let mut session = Session::new(original.clone()).unwrap();
+    session.execute(0, Command::SetRulerGuides { guides: guides.clone() }).unwrap();
+    let edited = session.project().clone();
+    assert_eq!(edited.pages, original.pages);
+    assert_eq!(edited.grid_settings, original.grid_settings);
+    session.undo().unwrap();
+    assert!(session.project().ruler_guides.is_empty());
+    session.redo().unwrap();
+    assert_eq!(session.project().ruler_guides, guides);
+    assert!(edited.apply(edited.revision, Command::SetRulerGuides {
+        guides: vec![guides[0], guides[0]],
+    }).is_err());
+    assert!(edited.apply(edited.revision, Command::SetRulerGuides {
+        guides: vec![desegnos_core::RulerGuide { position: f64::INFINITY, ..guides[0] }],
+    }).is_err());
+
+    let db = ProjectDatabase::create(&path, &original, 0).unwrap();
+    db.autosave(&edited, 10).unwrap();
+    assert_eq!(db.autosave_work().unwrap().unwrap().project.ruler_guides, guides);
+    assert!(db.load().unwrap().project.ruler_guides.is_empty(), "Autosave must not replace the saved head");
+    db.save(&edited, &[], Some("Changed ruler guides"), 20).unwrap();
+    drop(db);
+    let reopened = ProjectDatabase::open(&path).unwrap();
+    assert_eq!(reopened.load().unwrap().project.ruler_guides, guides);
+    let cleared = edited.apply(edited.revision, Command::SetRulerGuides { guides: vec![] }).unwrap();
+    reopened.save(&cleared, &[], Some("Cleared ruler guides"), 30).unwrap();
+    drop(reopened);
+    assert!(ProjectDatabase::open(&path).unwrap().load().unwrap().project.ruler_guides.is_empty());
+}
+
+#[test]
 fn opening_v14_layouts_is_byte_exact_and_save_appends_a_v15_head() {
     let temporary = TempDir::new("layout-migration");
     let path = temporary.path("Legacy.desegnos");
@@ -79,23 +120,17 @@ fn opening_v14_layouts_is_byte_exact_and_save_appends_a_v15_head() {
     assert!(db.autosave(&loaded.project, loaded.created_at + 1).is_err());
     assert_eq!(&fs::read(&path).unwrap(), bytes);
     let base = &loaded.project.pages[0].sizes[0];
-    assert!(base.code.is_some());
-    assert_eq!(base.code.as_ref(), Some(&source_code));
+    assert!(base.code().is_some());
+    assert_eq!(base.code().map(|source| source.as_ref()), Some(&source_code));
     let parts = split_project(&loaded.project).unwrap();
     let html_part = desegnos_storage::project_parts::code_html_part(base.id);
     assert_eq!(
         parts[&html_part],
         desegnos_storage::project_parts::PartData::Code(
-            base.code.as_ref().unwrap().html.as_bytes().to_vec()
+            base.code().unwrap().html.as_bytes().to_vec()
         )
     );
-    assert!(
-        parts
-            .get(&desegnos_storage::project_parts::code_html_part(
-                source_page
-            ))
-            .is_none()
-    );
+    assert!(!parts.contains_key(&desegnos_storage::project_parts::code_html_part(source_page)));
     assert_eq!(join_project(&parts).unwrap(), loaded.project);
 
     let saved = db
@@ -139,7 +174,7 @@ fn phase2_v15_database_loads_without_rewriting_its_history() {
             historical.pages[0]
                 .sizes
                 .iter()
-                .all(|size| size.elements.len() == 1 && size.code.is_some())
+                .all(|size| size.elements().len() == 1 && size.code().is_some())
         );
     }
 
@@ -169,7 +204,7 @@ fn phase2_v15_database_loads_without_rewriting_its_history() {
         serde_json::json!({})
     );
     for size in &page.sizes {
-        let code = size.code.as_ref().unwrap();
+        let code = size.code().unwrap();
         assert_eq!(blob(&code_html_part(size.id)), code.html.as_bytes());
         assert_eq!(blob(&code_css_part(size.id)), code.css.as_bytes());
     }
@@ -215,7 +250,7 @@ fn v15_legacy_markers_must_be_neutral_even_with_escaped_keys() {
 
     let mut project = project();
     let page = &mut project.pages[0];
-    page.sizes[0].elements.push(empty_element(
+    page.sizes[0].legacy_elements_mut().push(empty_element(
         ElementKind::Box,
         Rect {
             x: 0.,
@@ -269,19 +304,18 @@ fn warm_autosave_tracks_the_edited_layout_root_and_exact_code() {
     let db = ProjectDatabase::create(&temporary.path("Working.desegnos"), &migrated, 1).unwrap();
     let mut changed = migrated.clone();
     changed.revision += 1;
-    changed.pages[0].sizes[1].elements[0].rect.x += 1.;
+    changed.pages[0].sizes[1].legacy_elements_mut()[0].rect.x += 1.;
     db.autosave(&changed, 2).unwrap();
     let mut changed_again = changed.clone();
     changed_again.revision += 1;
-    changed_again.pages[0].sizes[1].elements[0].rect.x += 1.;
+    changed_again.pages[0].sizes[1].legacy_elements_mut()[0].rect.x += 1.;
     changed_again.pages[0].sizes[1]
-        .code
-        .as_mut()
+        .code_mut()
         .unwrap()
         .css
         .push_str("\r\n/* 你好 */  \r\n");
     // This script is also the byte representation of the empty identity part.
-    changed_again.pages[0].sizes[1].code.as_mut().unwrap().js = "null".into();
+    changed_again.pages[0].sizes[1].code_mut().unwrap().js = "null".into();
     db.autosave(&changed_again, 3).unwrap();
     let recovered = db.autosave_work().unwrap().unwrap().project;
     assert_eq!(recovered, changed_again);
@@ -357,8 +391,11 @@ fn saved_linked_picture_reopens_without_pruning_its_shared_image_bytes() {
         },
     );
     copy.link = Some(definition_id);
-    project.pages[0].sizes[0].elements.push(copy);
-    project.pictures.insert(picture, uri.into());
+    project.pages[0].sizes[0].legacy_elements_mut().push(copy);
+    project.pictures.insert(
+        picture,
+        desegnos_core::PictureData::from_data_uri(&uri).unwrap(),
+    );
     project.validate().unwrap();
     let database = ProjectDatabase::create(&path, &project, now_millis()).unwrap();
     drop(database);
@@ -381,9 +418,9 @@ fn generated_attachment_picture_survives_acceptance_save_reopen_and_export() {
     let path = directory.path("picture.desegnos");
     let uri = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
     let mut project = project_with_element();
-    project.pages[0].sizes[0].elements[0].kind = ElementKind::Box;
+    project.pages[0].sizes[0].legacy_elements_mut()[0].kind = ElementKind::Box;
     let page = project.pages[0].id;
-    let element = project.pages[0].sizes[0].elements[0].id;
+    let element = project.pages[0].sizes[0].elements()[0].id;
     let request_id = Uuid::new_v4();
     project.requests.push(PendingRequest {
         boundary_retry_order: Vec::new(),
@@ -448,9 +485,9 @@ fn generated_attachment_picture_survives_acceptance_save_reopen_and_export() {
         .apply_generation(&snapshot, &reply, &[], &Default::default())
         .unwrap();
     let applied = session.project().clone();
-    assert_eq!(applied.pictures[&picture_id].as_ref(), uri);
+    assert_eq!(applied.pictures[&picture_id].data_uri().as_ref(), uri);
     assert_eq!(
-        applied.pages[0].sizes[0].elements[0].children[0].image,
+        applied.pages[0].sizes[0].elements()[0].children[0].image,
         Some(picture_id)
     );
     assert!(applied.requests.is_empty());
@@ -459,7 +496,7 @@ fn generated_attachment_picture_survives_acceptance_save_reopen_and_export() {
     assert_eq!(session.project().requests, project.requests);
     drop(ProjectDatabase::create(&path, &applied, now_millis()).unwrap());
     let reopened = desegnos_storage::load_project(&path).unwrap();
-    assert_eq!(reopened.pictures[&picture_id].as_ref(), uri);
+    assert_eq!(reopened.pictures[&picture_id].data_uri().as_ref(), uri);
     let bytes = reopened.picture_bytes(picture_id).unwrap().1;
     let bundle = desegnos_core::direct_export_bundle(&reopened, &[]).unwrap();
     assert!(
@@ -506,7 +543,7 @@ fn screen_project_keeps_sizes_content_history_and_web_export() {
     );
 
     let mut edited = loaded.clone();
-    edited.pages[0].sizes[0].elements[0].text = "Edited in the unified Page editor".into();
+    edited.pages[0].sizes[0].legacy_elements_mut()[0].text = "Edited in the unified Page editor".into();
     database
         .save(
             &edited,
@@ -547,7 +584,7 @@ fn a_blank_untitled_canvas_saves_and_its_first_boundary_becomes_home() {
         Command::AddCanvasPage {
             name: "Home".into(),
             path: "/".into(),
-            size: PageSize {
+            size: desegnos_core::StoredPageSize {
                 id: Uuid::new_v4(),
                 label: "Desktop".into(),
                 width: 1440,
@@ -557,7 +594,7 @@ fn a_blank_untitled_canvas_saves_and_its_first_boundary_becomes_home() {
                 y: 0.0,
                 elements: Default::default(),
                 code: None,
-            },
+            }.into(),
             moves: vec![],
             reference: vec![],
         },
@@ -605,7 +642,7 @@ fn split_and_join_round_trip_and_unchanged_parts_keep_their_hash() {
     );
 
     let mut edited = project.clone();
-    edited.pages[0].sizes[0].elements[0].text = "Edited text".into();
+    edited.pages[0].sizes[0].legacy_elements_mut()[0].text = "Edited text".into();
     let edited_parts = split_project(&edited).unwrap();
     assert_ne!(
         digest(parts[boundary].json().unwrap()),
@@ -998,40 +1035,40 @@ fn autosave_reads_without_the_writing_lock() {
 }
 
 #[test]
-fn legacy_project_auto_migrates_with_backup_and_round_trips_exact_code_bytes() {
+fn explicit_document_migration_retains_history_and_exact_code_bytes() {
     let directory = TempDir::new("code-migration");
     let path = directory.path("legacy.desegnos");
     let legacy = project_with_element();
-    assert!(legacy.pages[0].sizes[0].code.is_none());
+    assert!(legacy.pages[0].sizes[0].code().is_none());
     let db = ProjectDatabase::create(&path, &legacy, now_millis()).unwrap();
     drop(db);
 
     let t0 = now_millis() + 10_000;
-    let (db, migrated, backup) = ProjectDatabase::open_and_migrate(&path, t0).unwrap();
-    let backup = backup.expect("legacy project should write a backup file before migrating");
-    assert!(backup.exists(), "backup file must exist on disk");
-    assert!(
-        desegnos_storage::load_project(&backup).unwrap().pages[0].sizes[0]
-            .code
-            .is_none(),
-        "backup preserves original unmigrated project"
-    );
+    // Opening a legacy project is non-destructive: file stays untouched until explicit Save.
+    let original_bytes = fs::read(&path).unwrap();
+    let db = ProjectDatabase::open_preserving_checkpoint(&path).unwrap();
+    let loaded = db.load().unwrap();
+    assert!(loaded.project.pages[0].sizes[0].code().is_none());
+    let mut migrated = desegnos_core::prepare_document_projects(&loaded.project).unwrap();
+    assert!(migrated.has_only_document_layouts());
+    assert!(fs::read(&path).unwrap() == original_bytes);
+    migrated.revision = migrated.revision.saturating_add(1);
+    db.save(&migrated, &[], Some("Migrated to HTML/CSS/JS"), t0).unwrap();
+    assert_eq!(db.version_project(loaded.version).unwrap(), legacy);
     let page_id = migrated.home_page_id;
     let initial_code = migrated.page(page_id).unwrap().sizes[0]
-        .code
-        .clone()
+        .code().cloned()
         .unwrap();
     assert!(!initial_code.html.is_empty());
     assert!(!initial_code.css.is_empty());
 
-    // Re-opening after migration is a no-op with no second backup.
+    // Re-opening after explicit save preserves exact code bytes.
     drop(db);
-    let (db, reopened, second_backup) =
-        ProjectDatabase::open_and_migrate(&path, t0 + 1_000).unwrap();
-    assert!(second_backup.is_none());
+    let db = ProjectDatabase::open(&path).unwrap();
+    let reopened = db.load().unwrap().project;
     assert_eq!(
-        reopened.page(page_id).unwrap().sizes[0].code,
-        Some(initial_code.clone())
+        reopened.page(page_id).unwrap().sizes[0].code(),
+        Some(&initial_code)
     );
 
     // Edit CSS with custom @keyframes + JS, verify autosave, crash recovery, save, and history.
@@ -1049,15 +1086,14 @@ fn legacy_project_auto_migrates_with_backup_and_round_trips_exact_code_bytes() {
         css: patched_css.clone(),
         js: custom_js.clone(),
     };
-    edited.pages[0].sizes[0].code = Some(updated_code.clone());
+    edited.pages[0].sizes[0].replace_file_code(Some(updated_code.clone().into()));
     edited.revision += 1;
 
     db.autosave(&edited, t0 + 2_000).unwrap();
     let recovered = db.autosave_work().unwrap().expect("autosave recovery");
     assert_eq!(
         recovered.project.page(page_id).unwrap().sizes[0]
-            .code
-            .as_ref(),
+            .code().map(|source| source.as_ref()),
         Some(&updated_code),
         "autosave recovery preserves exact HTML/CSS/JS bytes"
     );
@@ -1071,7 +1107,7 @@ fn legacy_project_auto_migrates_with_backup_and_round_trips_exact_code_bytes() {
     .unwrap();
     let reloaded = db.load().unwrap().project;
     assert_eq!(
-        reloaded.page(page_id).unwrap().sizes[0].code.as_ref(),
+        reloaded.page(page_id).unwrap().sizes[0].code().map(|source| source.as_ref()),
         Some(&updated_code),
         "saved version preserves exact HTML/CSS/JS bytes"
     );
@@ -1084,4 +1120,352 @@ fn legacy_project_auto_migrates_with_backup_and_round_trips_exact_code_bytes() {
         .versions
         .iter()
         .any(|v| v.label == "Added bounce animation"));
+}
+
+#[test]
+fn restore_and_compact_fold_wal_and_leave_single_file() {
+    let directory = TempDir::new("wal-restore-compact");
+    let path = directory.path("single-file.desegnos");
+    let mut project = project_with_element();
+    let db = ProjectDatabase::create(&path, &project, 1000).unwrap();
+    let v1 = db.history().unwrap().versions[0].id;
+
+    project.name = "Second".into();
+    project.revision += 1;
+    db.save(&project, &[], Some("Second"), 1_000_000).unwrap();
+
+    // Activate WAL via CheckpointQueue, flush it, then drop the writer before restore/compact.
+    let queue = desegnos_storage::CheckpointQueue::start(&db, |_| {}).unwrap();
+    project.name = "Autosaved".into();
+    project.revision += 1;
+    queue.enqueue_autosave(&project, 1_001_000).unwrap();
+    queue.flush().unwrap();
+    drop(queue);
+
+    let wal = path.with_file_name("single-file.desegnos-wal");
+    let shm = path.with_file_name("single-file.desegnos-shm");
+
+    // Restore folds WAL back to DELETE and removes sidecars.
+    let restored = db.restore(v1, 2_000_000).unwrap();
+    assert_eq!(restored.name, "Storage");
+    assert!(!wal.exists(), "restore must remove -wal sidecar");
+    assert!(!shm.exists(), "restore must remove -shm sidecar");
+
+    // Subsequent autosave can reopen WAL cleanly, and compact folds it back to a single file.
+    let queue2 = desegnos_storage::CheckpointQueue::start(&db, |_| {}).unwrap();
+    let mut edited = restored.clone();
+    edited.name = "After restore".into();
+    edited.revision += 1;
+    queue2.enqueue_autosave(&edited, 2_001_000).unwrap();
+    queue2.flush().unwrap();
+    drop(queue2);
+
+    db.compact(3_000_000).unwrap();
+    assert!(!wal.exists(), "compact must remove -wal sidecar");
+    assert!(!shm.exists(), "compact must remove -shm sidecar");
+    drop(db);
+
+    let reopened = ProjectDatabase::open(&path).unwrap().load().unwrap().project;
+    assert_eq!(reopened.name, "Storage");
+}
+
+#[test]
+fn canonical_projection_preflight_never_rewrites_v14_or_v15_database() {
+    use desegnos_core::{CanvasDocument, LegacyLayoutProjection};
+    let temporary = TempDir::new("canonical-projection-preflight");
+    let legacy = temporary.path("Legacy.desegnos");
+    let bytes = include_bytes!("../../../tests/fixtures/layout-v14-migration.sqlite");
+    fs::write(&legacy, bytes).unwrap();
+    let legacy_db = ProjectDatabase::open(&legacy).unwrap();
+    let migrated = legacy_db.load().unwrap();
+    assert_eq!(migrated.source_schema, 14);
+    let current = temporary.path("Current.desegnos");
+    let current_db = ProjectDatabase::create(&current, &migrated.project, 1).unwrap();
+    let saved = current_db.load().unwrap();
+    assert_eq!(saved.source_schema, 15);
+    let v15_bytes = fs::read(&current).unwrap();
+
+    for project in [&migrated.project, &saved.project] {
+        let ordinary = &project.pages[0];
+        let candidate = desegnos_core::prepare_document_projects(project).unwrap();
+        for size in &ordinary.sizes {
+            let projection = LegacyLayoutProjection::prepare(project, ordinary.id, size.id).unwrap();
+            let reference = CanvasDocument::for_editor_layout(project, ordinary.id, size.id).unwrap();
+            let painted_candidate = CanvasDocument::for_editor_layout(&candidate, ordinary.id, size.id).unwrap();
+            if let Some(old_source) = size.code()
+                && projection.code.html == old_source.html
+            {
+                // Author source can now remain exactly as written when
+                // the only compiled differences are asset linker scaffolding.
+                // Recompile that source with no old artwork tree and prove
+                // the original browser markup is still produced byte-for-byte.
+                let mut render_only = project.clone();
+                let layout = render_only.pages[0].sizes.iter_mut().find(|layout| layout.id==size.id).unwrap();
+                layout.replace_legacy_elements(Default::default());
+                layout.replace_file_code(Some(projection.code.clone()));
+                let painted = CanvasDocument::for_editor_layout(&render_only, ordinary.id, size.id).unwrap();
+                assert_eq!(painted.html,reference.html);
+            } else {
+                assert_eq!(projection.code.html, reference.html);
+            }
+            // A fallback for a project token must stay live, not become a
+            // frozen authored override inside the persisted source.
+            assert_eq!(painted_candidate.css, reference.css);
+            assert_eq!(projection.assets, reference.assets);
+            assert!(!projection.code.layer_index().unwrap().roots().is_empty());
+            if let Some(code) = &size.code() {
+                assert_eq!(projection.code.js, code.js);
+            }
+        }
+    }
+
+    drop(current_db);
+    drop(legacy_db);
+    assert_eq!(&fs::read(&legacy).unwrap(), bytes);
+    assert_eq!(fs::read(&current).unwrap(), v15_bytes);
+}
+
+#[test]
+fn document_only_layout_commands_persist_no_model_and_recover_exact_source() {
+    use desegnos_core::{CodeDraft, LayoutCodeDraft};
+    use desegnos_storage::project_parts::{
+        PartData, boundary_part, code_css_part, code_html_part, code_js_part,
+    };
+    use std::collections::BTreeMap;
+
+    let tmp = TempDir::new("document-only-roundtrip");
+    let path = tmp.path("Editing.desegnos");
+    let mut project = project();
+    let page = project.home_page_id;
+    let desktop = project.pages[0].base_size_id();
+    let phone = Uuid::new_v4();
+    let phone_code = PageCode {
+        html: "<main>Untouched mobile</main>".into(),
+        css: "main { color: #123456 }".into(),
+        js: "/* mobile */".into(),
+    };
+    let phone_layout: desegnos_core::PageSize = desegnos_core::StoredPageSize {
+        id: phone, label: "Phone".into(), width: 390, height: 844,
+        kind: BoundaryKind::Page, x: 1000., y: 0.,
+        elements: Default::default(), code: Some(phone_code.into()),
+    }.into();
+    project.pages[0].sizes.push(phone_layout.clone());
+    let db = ProjectDatabase::create(&path, &project, 1).unwrap();
+    let mut session = Session::new(project.clone()).unwrap();
+    let parent = Uuid::new_v4();
+    let child = Uuid::new_v4();
+    let code0 = PageCode {
+        html: format!("<main data-d='{parent}'>Café</main>"),
+        css: "/* preserve line endings */\r\nmain { display:grid; }\r\n".into(),
+        js: "/* original */".into(),
+    };
+    session.execute(session.project().revision, Command::SetLayoutCode {
+        page_id: page, size_id: desktop, code: code0.clone(),
+    }).unwrap();
+    session.execute(session.project().revision, Command::InsertLayoutCodeElement {
+        page_id: page, size_id: desktop, parent_id: Some(parent.to_string()),
+        element_id: child.to_string(), tag: "p".into(), text: "Résumé".into(),
+        rect: Rect { x: 20., y: 30., width: 140., height: 44. },
+    }).unwrap();
+    session.execute(session.project().revision, Command::PatchLayoutCss {
+        page_id: page, size_id: desktop, selector_id: child.to_string(),
+        breakpoint_max_width: None,
+        declarations: BTreeMap::from([("color".into(), Some("#11aa77".into()))]),
+    }).unwrap();
+    let initial = session.project().pages[0].sizes[0].code().unwrap().clone();
+    assert_eq!(initial.layer_index().unwrap().get(child).unwrap().parent, Some(parent));
+    assert!(initial.css.starts_with(&code0.css));
+    assert!(initial.css.contains("#11aa77"));
+    let original_revision = session.project().revision;
+    let before_failed_draft = session.project().clone();
+    let draft = |css_expected: String, js_expected: String| LayoutCodeDraft {
+        page_id: page, size_id: desktop,
+        html: Some(CodeDraft {
+            expected: initial.html.clone(), text: initial.html.replace("Café", "Updated café"),
+        }),
+        css: Some(CodeDraft {
+            expected: css_expected, text: format!("{}\n/* Last edit */\r\n", initial.css),
+        }),
+        js: Some(CodeDraft {
+            expected: js_expected, text: "document.body.dataset.done = '🌷';\r\n".into(),
+        }),
+    };
+    let first = draft(initial.css.clone(), initial.js.clone());
+    let blocked = LayoutCodeDraft {
+        page_id: page, size_id: phone, html: None, css: None,
+        js: Some(CodeDraft { expected: "stale".into(), text: "unexpected edit".into() }),
+    };
+    assert!(session.execute(original_revision, Command::ApplyCodeDrafts {
+        layouts: vec![first.clone(), blocked],
+    }).unwrap_err().to_string().contains("Phone (JS)"));
+    assert_eq!(session.project(), &before_failed_draft);
+
+    session.execute(original_revision, Command::ApplyCodeDrafts { layouts: vec![first] }).unwrap();
+    let updated = session.project().clone();
+    let layout = &updated.pages[0].sizes[0];
+    assert!(matches!(layout.artwork(), desegnos_core::LayoutArtwork::Document(_)));
+    assert!(layout.elements().is_empty());
+    assert_eq!(&updated.pages[0].sizes[1], &phone_layout);
+    let final_code = layout.code().unwrap();
+    assert!(final_code.html.contains("Updated café"));
+    assert!(final_code.css.ends_with("/* Last edit */\r\n"));
+    assert_eq!(final_code.js, "document.body.dataset.done = '🌷';\r\n");
+
+    let parts = split_project(&updated).unwrap();
+    let PartData::Json(boundary) = &parts[&boundary_part(0, page)] else { panic!("missing boundary") };
+    let json: serde_json::Value = serde_json::from_slice(boundary).unwrap();
+    assert!(json["sizes"][0].get("elements").is_none());
+    for (key, text) in [
+        (code_html_part(desktop), &final_code.html),
+        (code_css_part(desktop), &final_code.css),
+        (code_js_part(desktop), &final_code.js),
+    ] {
+        assert_eq!(parts[&key], PartData::Code(text.as_bytes().to_vec()));
+    }
+
+    session.undo().unwrap();
+    assert_eq!(session.project().pages[0].sizes[0].code(), Some(&initial));
+    session.redo().unwrap();
+    assert_eq!(&session.project().pages, &updated.pages);
+    // The editor stores pending work outside the user's saved file. A direct
+    // ProjectDatabase::autosave writes its target, so exercise recovery on a copy.
+    let work_path = tmp.path("Pending.desegnos");
+    fs::copy(&path, &work_path).unwrap();
+    let original_digest = digest(&fs::read(&path).unwrap());
+    let work = ProjectDatabase::open(&work_path).unwrap();
+    work.autosave(&updated, 2).unwrap();
+    assert_eq!(digest(&fs::read(&path).unwrap()), original_digest);
+    assert_eq!(work.load().unwrap().project, project);
+    assert_eq!(work.autosave_work().unwrap().unwrap().project, updated);
+    db.save(&updated, &[], Some("Edited document"), 3).unwrap();
+    drop(db);
+    let reopened = ProjectDatabase::open(&path).unwrap().load().unwrap().project;
+    assert_eq!(reopened, updated);
+    let rendered = desegnos_core::CanvasDocument::for_editor_layout(&reopened, page, desktop).unwrap();
+    assert!(rendered.html.contains("Updated café"));
+    assert!(rendered.css.contains("#11aa77"));
+    assert!(rendered.patch_script(page).contains("document.body.dataset.done"));
+}
+
+#[test]
+fn canonical_candidate_leaves_real_v14_and_v15_bytes_intact_until_explicit_save() {
+    let directory = TempDir::new("document-first-save-original-fixtures");
+    for (name, payload) in [
+        ("v14", include_bytes!("../../../tests/fixtures/layout-v14-migration.sqlite").as_slice()),
+        ("v15", include_bytes!("../../../tests/fixtures/layout-phase2-v15.sqlite").as_slice()),
+    ] {
+        let path = directory.path(&format!("{name}.desegnos"));
+        std::fs::write(&path, payload).unwrap();
+        let file = ProjectDatabase::open(&path).unwrap();
+        let loaded = file.load().unwrap();
+        let stamp = file.stamp().unwrap();
+        let historical = file.version_project(stamp.version).unwrap();
+        let anchor = file.saved_manifest_anchor(&stamp).unwrap();
+        let mut candidate = desegnos_core::prepare_document_projects(&loaded.project)
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+        assert_eq!(std::fs::read(&path).unwrap(), payload);
+        for page in &candidate.pages {
+            for layout in &page.sizes {
+                assert!(layout.elements().is_empty(), "{name}: {}", layout.label);
+                let code = layout.code().unwrap();
+                assert!(!code.html.contains("data-desegnos-model"));
+                assert!(code.layer_index().is_ok());
+            }
+        }
+        candidate.revision += 1;
+        file.save_checked_with_private_history(
+            &candidate, Some(&stamp), &[], Some("Document conversion"), 21, None, Some(&anchor),
+        ).unwrap();
+        drop(file);
+        let reopened = ProjectDatabase::open(&path).unwrap();
+        assert_eq!(reopened.load().unwrap().project, candidate);
+        assert_eq!(reopened.version_project(stamp.version).unwrap(), historical);
+    }
+}
+
+#[test]
+fn dormant_legacy_image_survives_first_save_recovery_and_explicit_show() {
+    for nested in [false, true] {
+        verify_recovered_legacy_image(nested);
+    }
+}
+
+fn verify_recovered_legacy_image(nested: bool) {
+    use desegnos_core::{CanvasDocument, ElementPatch};
+    let folder = TempDir::new("recovered-hidden-image");
+    let path = folder.path("Fixture.desegnos");
+    let mut legacy = project();
+    let page = legacy.home_page_id;
+    let size = legacy.pages[0].base_size_id();
+    let parent = nested.then(|| {
+        let mut frame = empty_element(ElementKind::Box, Rect { x: 0., y: 0., width: 300., height: 200. });
+        frame.name = Some("Card".into());
+        let id = frame.id;
+        legacy = apply(&legacy, Command::InsertElements {
+            page_id:page, size_id:Some(size), parent_id:None,index:0,elements:vec![frame],picture_data_uri:None,
+        });
+        id
+    });
+    let mut image = empty_element(ElementKind::Image, Rect { x: 24., y: 30., width: 80., height: 80. });
+    image.name = Some("Recovered hidden asset".into());
+    let id = image.id;
+    let (picture, uri) = Project::prepare_picture(
+        "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", 100,
+    ).unwrap();
+    let mut legacy = apply(&legacy, Command::InsertElements {
+        page_id:page, size_id:Some(size), parent_id:parent,index:0,elements:vec![image],picture_data_uri:Some(uri),
+    });
+    let bytes = legacy.picture_bytes(picture).unwrap().1;
+    legacy.pages[0].sizes[0].replace_file_code(Some(PageCode {
+        html: parent.map_or_else(|| "<main><p id='keep'>Authored layout</p></main>".into(), |id|
+            format!("<main><section data-d='{id}'><p id='keep'>Authored layout</p></section></main>")),
+        css:"#keep{color:navy}".into(),
+        js:"document.body.dataset.count=document.querySelector('main').children.length;".into(),
+    }.into()));
+    let db = ProjectDatabase::create(&path, &legacy, 1).unwrap();
+    drop(db);
+    let original = fs::read(&path).unwrap();
+    let db = ProjectDatabase::open_preserving_checkpoint(&path).unwrap();
+    let old = db.load().unwrap();
+    let stamp = db.stamp().unwrap();
+    let anchor = db.saved_manifest_anchor(&stamp).unwrap();
+    let mut migrated = desegnos_core::prepare_document_projects(&old.project).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), original);
+    let dormant = |project: &Project| project.pages[0].sizes[0].document_source().unwrap().clone();
+    let archive = dormant(&migrated);
+    assert!(archive.dormant_layers()[&id].html.contains(&picture.simple().to_string()));
+    assert_eq!(archive.dormant_layers()[&id].parent, parent);
+    assert!(!archive.html.contains(&id.to_string()));
+    assert!(!CanvasDocument::for_editor_layout(&migrated,page,size).unwrap().assets.values().any(|asset| asset.as_slice() == bytes.as_slice()));
+    migrated.revision += 1;
+    db.save_checked_with_private_history(
+        &migrated, Some(&stamp), &[], Some("First explicit Save"), 12_000, None, Some(&anchor),
+    ).unwrap();
+    drop(db);
+
+    let db = ProjectDatabase::open(&path).unwrap();
+    let saved = db.load().unwrap().project;
+    assert_eq!(dormant(&saved), archive);
+    assert_eq!(db.version_project(old.version).unwrap(), legacy);
+    let renamed = apply(&saved, Command::UpdateElements { page_id:page, patches:vec![ElementPatch {
+        id, size_id:Some(size), name:Some(Some("Keep bytes in recovery".into())), ..Default::default()
+    }] });
+    db.autosave(&renamed, 3).unwrap();
+    assert_eq!(dormant(&db.load().unwrap().project), archive);
+    let recovered = db.autosave_work().unwrap().unwrap().project;
+    assert_eq!(recovered, renamed);
+    assert_eq!(recovered.picture_bytes(picture).unwrap().1, bytes);
+    let mut session = Session::new(recovered.clone()).unwrap();
+    session.execute(session.project().revision, Command::UpdateElements { page_id:page, patches:vec![ElementPatch {
+        id, size_id:Some(size), visible:Some(true), ..Default::default()
+    }] }).unwrap();
+    let live = dormant(session.project());
+    assert!(live.dormant_layers().is_empty());
+    assert_eq!(live.layer_index().unwrap().get(id).unwrap().parent, parent);
+    let drawn = CanvasDocument::for_editor_layout(session.project(),page,size).unwrap();
+    assert!(drawn.html.contains(&id.to_string()));
+    assert!(drawn.assets.values().any(|asset| asset.as_slice()==bytes.as_slice()));
+    session.undo().unwrap();
+    assert_eq!(dormant(session.project()), dormant(&recovered));
+    assert_eq!(session.project().picture_bytes(picture).unwrap().1, bytes);
 }

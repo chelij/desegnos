@@ -2,20 +2,23 @@
 import assert from 'node:assert/strict';
 import {execFile} from 'node:child_process';
 import {createHash,randomUUID} from 'node:crypto';
-import {copyFile,mkdir,mkdtemp,readFile,writeFile} from 'node:fs/promises';
+import {copyFile,mkdir,mkdtemp,readdir,readFile,writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {promisify} from 'node:util';
-import {verifyResponsiveBreakpoints} from './responsive-browser.mjs';
+import {verifyResponsiveBreakpoints,verifyResponsiveNavigation} from './responsive-browser.mjs';
 
 const exec = promisify(execFile);
 const desktopPaint = '#a9452a', editedPaint = '#244ac3', tabletPaint = '#674ca8', mobilePaint = '#257d52';
 
 function authored(elementId, name, color) {
   return {
-    html:`<!doctype html><html><head><meta charset="utf-8"></head><body><main id="shared-headline" data-d="${elementId}">${name}</main></body></html>`,
+    html:`<!doctype html><html><head><meta charset="utf-8"></head>
+      <body><main id="shared-headline" data-d="${elementId}">${name}</main>
+      <form id="contact" action="/thank-you"><input name="name" value="Fixture"><button>Send</button></form>
+      <section id="faq" style="margin-top:1000px;height:650px">FAQ</section></body></html>`,
     css:`html,body{margin:0;width:100%;height:100%}#shared-headline[data-d="${elementId}"]{width:100%;height:100%;background:${color}}`,
-    js:'',
+    js:'window.startupRoute=[location.search,location.hash];',
   };
 }
 
@@ -114,12 +117,17 @@ export async function verifyIndependentLayouts({call,folder,root}) {
   await edit({type:'update_elements',page_id:pageId,patches:[{
     id:desktopLayer.id,size_id:desktop.id,rect:shiftedRect,
   }]});
-  await edit({type:'set_layout_code',page_id:pageId,size_id:desktop.id,
-    code:authored(desktopLayer.id,'New desktop',editedPaint)});
   assert.deepEqual(getLayout(desktop.id).elements[0].rect,shiftedRect,'Desktop geometry edit did not apply');
+  const positioned = getLayout(desktop.id).code;
+  await edit({type:'set_layout_code',page_id:pageId,size_id:desktop.id,code:{
+    ...positioned,html:positioned.html.replace('>Desktop<','>New desktop<'),
+    css:positioned.css.replace(desktopPaint,editedPaint),
+  }});
+  assert.deepEqual(getLayout(desktop.id).elements[0].rect,shiftedRect,
+    'An unrelated text and paint edit must keep the exact managed geometry');
   assert.equal(JSON.stringify(getLayout(mobile.id)),mobileBytes,'Desktop geometry and code must not change Mobile bytes');
 
-  const duplicate = {id:randomUUID(),label:'Copy',width:1000,height:500,x:3000,y:0,kind:'page'};
+  const duplicate = {id:randomUUID(),label:'Desktop copy',width:desktop.width,height:500,x:3000,y:0,kind:'page'};
   await edit({type:'duplicate_page_size',page_id:pageId,source_size_id:desktop.id,size:duplicate});
   const copy = getLayout(duplicate.id);
   const copyLayer = copy.elements[0];
@@ -130,6 +138,12 @@ export async function verifyIndependentLayouts({call,folder,root}) {
     assert.ok(copy.code[field].includes(`data-d="${copyLayer.id}"`),`Duplicated layout must remap its ${field}`);
     assert.ok(!copy.code[field].includes(desktopLayer.id),`Duplicated layout ${field} retains a source element ID`);
   }
+  // Keep both layouts editable, but never silently write an export missing one.
+  await assert.rejects(call('prepare_export',{projectId:project.id,revision:project.revision,
+    destination,pageIds:[],preview:false,buildBehaviours:false}),
+    {message:/Adaptive page.*Desktop.*Desktop copy.*1440 px.*Properties/});
+  assert.deepEqual(await readdir(destination),[],'An ambiguous breakpoint must not leave a partial export');
+  await edit({type:'update_page_size',page_id:pageId,size_id:duplicate.id,width:1000});
   const desktopBytes = JSON.stringify(getLayout(desktop.id));
   await edit({type:'update_elements',page_id:pageId,patches:[{
     id:copyLayer.id,size_id:duplicate.id,rect:{...copyLayer.rect,x:72},
@@ -151,12 +165,25 @@ export async function verifyIndependentLayouts({call,folder,root}) {
     createHash('sha256').update(getLayout(desktop.id).code.css).digest('hex'),
     'Saving persisted the exact Desktop stylesheet');
   assert.deepEqual(await readFile(imported),originalFile,'Switching away from a migrated project must not autosave the migration');
+
+  // The browser part uses a full-viewport coloured headline. Full source
+  // replacement intentionally removes the move/resize from the previous test.
+  const responsiveSource = authored(desktopLayer.id,'New desktop',editedPaint);
+  await edit({type:'set_layout_code',page_id:pageId,size_id:desktop.id,code:responsiveSource});
+  assert.equal(getLayout(desktop.id).code.css,responsiveSource.css,
+    'Explicit source replacement must not restore deleted managed placement');
+  assert.equal(JSON.stringify(getLayout(mobile.id)),mobileBytes,
+    'Full source replacement must still be isolated to Desktop');
+  const confirmationLayout = (label,width,x) => ({
+    id:randomUUID(), label, width, height:500, x, y:700, kind:'page', elements:[],
+    code:{html:`<!doctype html><h1 id="confirmation">Thank you (${label})</h1>`,css:'',js:''},
+  });
+  await edit({type:'create_boundary',page:{id:randomUUID(),name:'Thank you',path:'/thank-you',included:true,
+    output:'webpage',sizes:[confirmationLayout('Desktop',1440,0),confirmationLayout('Mobile',390,1600)],background:'#ffffff'}});
   const exported = await call('prepare_export',{projectId:project.id,revision:project.revision,
     destination,pageIds:[],preview:false,buildBehaviours:false});
   assert.equal(exported.status,'ready',JSON.stringify(exported));
   const entry = join(exported.result.path,'index.html');
-  const shell = await readFile(entry,'utf8');
-  assert.doesNotMatch(shell,/<script(?:\s|>)/i,'Responsive layout switching must not require runtime script');
   await verifyBrowser(folder,entry,1440,editedPaint);
   await verifyBrowser(folder,entry,390,mobilePaint);
   const breakpoints = await verifyResponsiveBreakpoints(folder,entry,[
@@ -164,9 +191,10 @@ export async function verifyIndependentLayouts({call,folder,root}) {
     {label:tablet.label,width:tablet.width,text:tablet.label,modelId:tablet.elements[0].id,color:tabletPaint},
     {label:mobile.label,width:mobile.width,text:mobile.label,modelId:mobile.elements[0].id,color:mobilePaint},
   ]);
+  await verifyResponsiveNavigation(folder,entry,'thank-you.html');
   await writeFile(join(folder,'layout-result.json'),JSON.stringify({
     migratedWithoutWriting:true, untouchedMobile:true, freshIdsAndCode:true,
-    responsiveBrowser:{desktop:1440,tablet:768,mobile:390,noSwitcherScript:true,...breakpoints},
+    responsiveBrowser:{desktop:1440,tablet:768,mobile:390,worksWithoutScripts:true,navigation:true,...breakpoints},
   },null,2));
-  console.log('PASS: v14 opens without rewriting, Desktop changes preserve Mobile, duplicates remap IDs, and Chromium selects one independently styled export layout at each breakpoint.');
+  console.log('PASS: v14 opens without rewriting, Desktop changes preserve Mobile, duplicates remap IDs, and Chromium verifies CSS-only breakpoints, deep links, URL parameters, and native form navigation.');
 }

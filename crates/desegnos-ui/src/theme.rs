@@ -29,8 +29,6 @@ pub const TEXT_SM: f32 = 12.;
 pub const TEXT_MD: f32 = 13.;
 pub const TEXT_LG: f32 = 15.;
 
-pub const TRACKING_LABEL: f32 = 0.04;
-
 pub const WEIGHT_REGULAR: FontWeight = FontWeight::NORMAL;
 pub const WEIGHT_MEDIUM: FontWeight = FontWeight::MEDIUM;
 pub const WEIGHT_SEMIBOLD: FontWeight = FontWeight::SEMIBOLD;
@@ -43,6 +41,7 @@ pub const ICON_MD: f32 = 16.;
 
 pub const PROPS_ROW: f32 = SPACE_4;
 pub const PROPS_FIELD: f32 = 26.;
+pub const POPUP_PADDING: f32 = SPACE_4;
 
 pub const APP_BAR_HEIGHT: f32 = 44.;
 pub const STATUS_BAR_HEIGHT: f32 = 24.;
@@ -72,26 +71,10 @@ pub fn apply_fonts(cx: &mut App) {
 
 pub fn tracked(
     text: impl Into<SharedString>,
-    font_size_px: f32,
-    tracking_em: f32,
+    _font_size_px: f32,
+    _tracking_em: f32,
 ) -> impl IntoElement {
-    let text = text.into();
-    let spacing = px(font_size_px * tracking_em);
-    let simple = text.chars().count() <= 32
-        && text.chars().all(|ch| {
-            ch.is_ascii_graphic()
-                || ch == ' '
-                || matches!(ch, '→' | '×' | '·' | '…' | '–' | '—' | '“' | '”' | '‘' | '’')
-        });
-    let mut row = div();
-    if simple {
-        row = row
-            .flex()
-            .children(text.chars().map(move |ch| div().mr(spacing).child(ch.to_string())));
-    } else {
-        row = row.child(text);
-    }
-    row
+    div().child(text.into())
 }
 
 pub struct Tokens {
@@ -130,10 +113,13 @@ pub struct Tokens {
     pub start_rail: Rgba,
     pub start_dot: Rgba,
     pub canvas_dot: Rgba,
-    pub accent_mix_32: Rgba,
-    pub accent_mix_45: Rgba,
-    pub accent_mix_40: Rgba,
-    pub accent_mix_14: Rgba,
+    pub accent_border_subtle: Rgba,
+    pub accent_hover_tint: Rgba,
+    pub accent_border: Rgba,
+    pub accent_fill_subtle: Rgba,
+    pub canvas_selection: Rgba,
+    pub canvas_hover: Rgba,
+    pub canvas_selection_fill: Rgba,
     pub minimap_page: Rgba,
     pub minimap_reference: Rgba,
 }
@@ -209,8 +195,8 @@ pub static LIGHT: LazyLock<Tokens> = LazyLock::new(|| {
     let success = rgb(0x166534);
     let warning = rgb(0x8a5a00);
     let danger = rgb(0xb3261e);
-    let accent_mix_32 = alpha(accent, 0.32);
-    let accent_mix_45 = alpha(accent, 0.45);
+    let accent_border_subtle = alpha(accent, 0.32);
+    let accent_hover_tint = alpha(accent, 0.45);
     Tokens {
         background: rgb(0xf5f5f5),
         surface,
@@ -247,10 +233,13 @@ pub static LIGHT: LazyLock<Tokens> = LazyLock::new(|| {
         start_rail: rgb(0xf0f0f0),
         start_dot: alpha(rgb(0xe6e6e6), 0.3),
         canvas_dot: alpha(rgb(0xe6e6e6), 0.3),
-        accent_mix_32,
-        accent_mix_45,
-        accent_mix_40: alpha(accent, 0.4),
-        accent_mix_14: alpha(accent, 0.14),
+        accent_border_subtle,
+        accent_hover_tint,
+        accent_border: alpha(accent, 0.4),
+        accent_fill_subtle: alpha(accent, 0.14),
+        canvas_selection: accent,
+        canvas_hover: alpha(accent, 0.55),
+        canvas_selection_fill: alpha(accent, 0.10),
         minimap_page: alpha(rgb(0x1e1e1e), 0.18),
         minimap_reference: alpha(rgb(0x666666), 0.3),
     }
@@ -263,8 +252,8 @@ pub static DARK: LazyLock<Tokens> = LazyLock::new(|| {
     let success = rgb(0x8ed3a5);
     let warning = rgb(0xe5c26a);
     let danger = rgb(0xffb0b0);
-    let accent_mix_32 = alpha(accent, 0.32);
-    let accent_mix_45 = alpha(accent, 0.45);
+    let accent_border_subtle = alpha(accent, 0.32);
+    let accent_hover_tint = alpha(accent, 0.45);
     Tokens {
         background: rgb(0x1e1e1e),
         surface: rgb(0x2c2c2c),
@@ -301,10 +290,13 @@ pub static DARK: LazyLock<Tokens> = LazyLock::new(|| {
         start_rail: rgb(0x1e1e1e),
         start_dot: alpha(rgb(0x383838), 0.45),
         canvas_dot: alpha(rgb(0x383838), 0.45),
-        accent_mix_32,
-        accent_mix_45,
-        accent_mix_40: alpha(accent, 0.4),
-        accent_mix_14: alpha(accent, 0.14),
+        accent_border_subtle,
+        accent_hover_tint,
+        accent_border: alpha(accent, 0.4),
+        accent_fill_subtle: alpha(accent, 0.14),
+        canvas_selection: accent,
+        canvas_hover: alpha(accent, 0.55),
+        canvas_selection_fill: alpha(accent, 0.10),
         minimap_page: alpha(rgb(0xe6e6e6), 0.18),
         minimap_reference: alpha(rgb(0xb3b3b3), 0.3),
     }

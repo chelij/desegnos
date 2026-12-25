@@ -158,6 +158,34 @@ fn apply_operations(
     )
 }
 
+fn size_is_document(project: &Project, page: Uuid, size: Uuid) -> bool {
+    project.page(page).ok().and_then(|page| page.size(size))
+        .is_some_and(|layout| layout.document_source().is_some())
+}
+
+fn document_generation_owner(project: &Project, scope: &RequestScope, id: Uuid) -> Result<Option<(Uuid, Uuid)>> {
+    let mut matches = scope.target_sizes.iter().flat_map(|(&page, sizes)| sizes.iter()
+        .copied().map(move |size| (page, size)))
+        .filter(|(page, size)| size_is_document(project, *page, *size)
+            && !project.element_subtree_ids_in_layout(*page, *size, id).is_empty());
+    let Some((page, size)) = matches.next() else {
+        // Existing hook outside the assigned scope must not fall back to a
+        // legacy writer or be mistaken for a missing editable model layer.
+        if project.pages.iter().any(|p| p.sizes.iter().any(|s|
+            crate::Project::document_layout_has_layer(s, id))) {
+            return Err(Error("The document artwork belongs to a different layout.".into()));
+        }
+        return Ok(None);
+    };
+    ensure(matches.next().is_none(), "Choose the exact document layout for this layer.")?;
+    let layout = project.page(page)?.size(size).expect("checked document owner");
+    let index = layout.document_source().expect("checked document source").layer_index()?;
+    ensure(!index.locked_by_ancestry(id), "A request cannot change locked document artwork.")?;
+    ensure(crate::DocumentComponentIndex::for_layout(project, page, size)?.binding(id).is_none(),
+        "Edit shared component artwork explicitly; this request cannot change other instances.")?;
+    Ok(Some((page, size)))
+}
+
 pub(crate) struct OperationImages<'a> {
     pub(crate) requests: &'a [GeneratedImage],
     pub(crate) generated: &'a BTreeMap<String, Uuid>,
@@ -289,20 +317,20 @@ pub(crate) fn apply_operations_with_sources(
                     if !scope.allowed.contains(id) {
                         return Err(out_of_scope(Some(*id), "The generation result changed a layer outside its request."));
                     }
-                    let (page, size, _) = project
-                        .element_with_size(*id)
+                    let (page, size) = document_generation_owner(project, scope, *id)?
+                        .or_else(|| project.element_with_size(*id).map(|(page, size, _)| (page.id, size.id)))
                         .ok_or_else(|| Error("This layer no longer exists.".into()))?;
                     touched.insert(*id);
                     (
                         crate::model::PointerSource::Element {
-                            page_id: page.id,
+                            page_id: page,
                             element_id: *id,
-                            size_id: Some(size.id),
+                            size_id: Some(size),
                         },
                         crate::model::PointerTarget::Element {
-                            page_id: page.id,
+                            page_id: page,
                             element_id: *id,
-                            size_id: Some(size.id),
+                            size_id: Some(size),
                         },
                     )
                 } else {
@@ -348,6 +376,17 @@ pub(crate) fn apply_operations_with_sources(
                 for patch in patches {
                     if !scope.allowed.contains(&patch.element_id) {
                         return Err(out_of_scope(Some(patch.element_id), "The generation result changed a layer outside its request."));
+                    }
+                    if let Some((page, size)) = document_generation_owner(project, scope, patch.element_id)? {
+                        ensure(patch.size_id.is_none_or(|id| id == size),
+                            "The generation result changed a different layout.")?;
+                        ensure(patch.rect.is_none(),
+                            "Move document artwork through the measured canvas geometry tool.")?;
+                        let mut edit = patch.clone().patch();
+                        edit.size_id = Some(size);
+                        project.update_elements(page, vec![edit])?;
+                        touched.insert(patch.element_id);
+                        continue;
                     }
                     let (page, layout, current) = project
                         .element_with_size(patch.element_id)
@@ -402,27 +441,35 @@ pub(crate) fn apply_operations_with_sources(
                         ),
                     ));
                 }
-                let parent = project
-                    .editable_element_mut(*parent_id)
-                    .ok_or_else(|| Error("This box no longer exists.".into()))?;
-                ensure(
-                    parent.kind.holds_children(),
-                    "Only a box or a group can hold elements.",
-                )?;
-                let at = index
-                    .unwrap_or(parent.children.len())
-                    .min(parent.children.len());
+                let standalone = project.element_with_size(*parent_id)
+                    .filter(|(_, _, parent)| parent.link.is_none())
+                    .map(|(page, layout, parent)| (page.id, layout.id, parent.children.len()));
                 crate::elements::collect_ids(std::slice::from_ref(&built), &mut touched);
-                parent.children.insert(at, built);
+                if let Some((page,size,count)) = standalone {
+                    project.insert_visible_elements(
+                        page, Some(*parent_id), index.unwrap_or(count), vec![built], None, Some(size),
+                    )?;
+                } else {
+                    let parent = project.editable_element_mut(*parent_id)
+                        .ok_or_else(|| Error("This box no longer exists.".into()))?;
+                    ensure(parent.kind.holds_children(), "Only a box or group can hold elements.")?;
+                    let at = index.unwrap_or(parent.children.len()).min(parent.children.len());
+                    parent.children.insert(at,built);
+                }
             }
             ElementOperation::Remove { element_id } => {
                 if !scope.allowed.contains(element_id) {
                     return Err(out_of_scope(Some(*element_id), "The generation result removed a layer outside its request."));
                 }
-                ensure(
-                    project.remove_editable_element(*element_id),
-                    "This layer no longer exists.",
-                )?;
+                if let Some((page, size)) = document_generation_owner(project, scope, *element_id)? {
+                    // A root may not be removed if the request does not own
+                    // every document descendant that deletion would take.
+                    ensure(project.element_subtree_ids_in_layout(page, size, *element_id).is_subset(&scope.allowed),
+                        "This document layer contains artwork outside the request.")?;
+                    project.remove_document_layers(page, size, &[*element_id])?;
+                } else {
+                    ensure(project.remove_editable_element(*element_id), "This layer no longer exists.")?;
+                }
             }
             ElementOperation::InsertInBoundary {
                 page_id,
@@ -476,13 +523,16 @@ pub(crate) fn apply_operations_with_sources(
                             crate::limits::MAX_VIEWPORT_SIDE
                         ),
                     )?;
-                    project
-                        .page_mut(*page_id)?
-                        .sizes
-                        .iter_mut()
-                        .find(|item| item.id == layout_id)
-                        .expect("the size exists")
-                        .height = height as u32;
+                    let layout = project.page_mut(*page_id)?.size_mut(layout_id).expect("the size exists");
+                    layout.height = height as u32;
+                    if let Some(source) = layout.code() {
+                        let mut edit = crate::DocTransaction::begin(source);
+                        edit.edit_code(|code| {
+                            crate::page_code::resize_generated_boundary(code,None,Some(height),None);
+                            Ok(())
+                        })?;
+                        layout.install_document_source(edit.commit(source)?)?;
+                    }
                 }
                 if let Some(area) = &scope.area
                     && !area_allows(area, &built.rect)
@@ -496,14 +546,10 @@ pub(crate) fn apply_operations_with_sources(
                     ));
                 }
                 crate::elements::collect_ids(std::slice::from_ref(&built), &mut touched);
-                project.insert_elements(
-                    *page_id,
-                    None,
-                    if *behind == Some(true) { 0 } else { usize::MAX },
-                    vec![built],
-                    None,
-                    Some(layout_id),
-                )?;
+                let index = if *behind == Some(true) { 0 } else { usize::MAX };
+                // The same visible insertion is needed for a compatibility
+                // layout with authored HTML: a model-only addition won't paint.
+                project.insert_visible_elements(*page_id, None, index, vec![built], None, Some(layout_id))?;
             }
             ElementOperation::AddReference { item } => {
                 let area = scope
@@ -548,13 +594,16 @@ fn record_request_history(
     job_id: Uuid,
 ) {
     for id in ids {
-        let Some(element) = project.element_mut(*id) else {
-            continue;
-        };
-        if element.meta.requests.len() >= crate::limits::MAX_ELEMENT_REQUESTS {
-            element.meta.requests.remove(0);
+        let document = project.layout_owner(*id).filter(|&(page,size)| size_is_document(project, page, size));
+        let records = if let Some((_, size)) = document {
+            &mut project.document_layer_notes.entry(size).or_default().entry(*id).or_default().requests
+        } else if let Some(element) = project.element_mut(*id) {
+            &mut element.meta.requests
+        } else { continue; };
+        if records.len() >= crate::limits::MAX_ELEMENT_REQUESTS {
+            records.remove(0);
         }
-        element.meta.requests.push(RequestRecord {
+        records.push(RequestRecord {
             id: Uuid::new_v4(),
             prompt: request.text.clone(),
             attachments: request.attachments.clone(),
@@ -652,7 +701,7 @@ pub(crate) fn untouched_boundaries(
                 if !received.contains(page)
                     && project
                         .page(*page)
-                        .is_ok_and(|page| size.and_then(|id| page.size(id)).unwrap_or_else(|| page.base_size()).elements.is_empty()) =>
+                        .is_ok_and(|page| size.and_then(|id| page.size(id)).unwrap_or_else(|| page.base_size()).elements().is_empty()) =>
             {
                 Some(*page)
             }
@@ -1002,9 +1051,8 @@ pub fn apply_generation_output(
         let Some(uri) = generated_pictures.get(&image.key.to_lowercase()) else {
             continue;
         };
-        let picture = crate::project_assets::store_picture_uri(uri)?;
-        next.pictures
-            .insert(picture, std::sync::Arc::from(uri.as_str()));
+        let (picture, data) = crate::project_assets::store_picture_data(uri)?;
+        next.pictures.insert(picture, data);
         generated.insert(image.key.to_lowercase(), picture);
     }
     apply_page_operations(&mut next, project, candidate)?;
@@ -1057,11 +1105,16 @@ pub fn apply_generation_output(
     let mut used = crate::element_edit::used_default_names(&next);
     for page in &mut next.pages {
         for layout in &mut page.sizes {
-            crate::element_edit::assign_default_names(&mut layout.elements, &mut used);
+            if let Some(roots)=layout.legacy_model_mut() {
+                crate::element_edit::assign_default_names(roots, &mut used);
+            }
         }
     }
     if !snapshot.licensed_images.is_empty() {
         next.prune_unreferenced_pictures();
+    }
+    if !next.document_layer_notes.is_empty() {
+        next.prune_document_layer_notes();
     }
     next.validate()?;
     crate::text_layout::sync_layout_fit_rects(project, &mut next);
@@ -1113,4 +1166,160 @@ impl Project {
 
 fn same_topic(first: &str, second: &str) -> bool {
     first.trim().to_lowercase() == second.trim().to_lowercase()
+}
+
+#[cfg(test)]
+mod document_scope_tests {
+    use super::*;
+    use crate::{Appearance, GenerationMode, PageCode, PendingRequest, Rect, RequestTarget, Viewport};
+
+    #[test]
+    fn adding_below_a_document_page_updates_its_rendered_height_not_other_layouts() {
+        let mut project=Project::new("Grow document".into(),Viewport { width:900,height:650 },Appearance::Light).unwrap();
+        project.generation_mode=GenerationMode::Page;
+        let page=project.home_page_id;
+        let size=project.pages[0].base_size_id();
+        let mut other=project.pages[0].sizes[0].clone();
+        other.id=Uuid::new_v4();
+        other.width=390;
+        project.pages[0].sizes.push(other);
+        project=crate::prepare_document_projects(&project).unwrap();
+        let untouched=project.pages[0].sizes[1].clone();
+        let request=PendingRequest {
+            id:Uuid::new_v4(),text:"Add footer".into(),attachments:vec![],
+            targets:vec![RequestTarget::Boundary { page,size:Some(size) }],
+            area:None,requested_at:"test".into(),boundary_retry_order:vec![],
+        };
+        let scope=scope_for(&project,Some(&request),Some(page));
+        let element:ElementDraft=serde_json::from_value(serde_json::json!({
+            "kind":"text","rect":{"x":35,"y":630,"width":210,"height":80},"text":"Visible footer"
+        })).unwrap();
+        apply_operations_with_sources(
+            &mut project,&scope,None,&[ElementOperation::InsertInBoundary {
+                page_id:page,size_id:Some(size),behind:None,element:Box::new(element),
+            }],
+            OperationImages { requests:&[],generated:&BTreeMap::new() },&mut vec![],
+        ).unwrap();
+        let layout=&project.pages[0].sizes[0];
+        let code=layout.document_source().unwrap();
+        assert_eq!(layout.height,710);
+        assert!(code.css.contains("height:calc(710 * var(--desegnos-unit))"),"{}",code.css);
+        assert!(code.html.contains("Visible footer"));
+        assert_eq!(project.pages[0].sizes[1],untouched);
+    }
+
+    #[test]
+    fn generation_in_legacy_authored_boundary_inserts_visible_source() {
+        let mut project=Project::new("Old authored layout".into(),Viewport {
+            width:900,height:650,
+        },Appearance::Light).unwrap();
+        project.generation_mode=GenerationMode::Page;
+        let page=project.home_page_id;
+        let size=project.pages[0].base_size_id();
+        let prior=crate::empty_element(ElementKind::Box,Rect { x:30.,y:40.,width:150.,height:90. });
+        let id=prior.id;
+        project.pages[0].sizes[0].legacy_elements_mut().push(prior);
+        project.pages[0].sizes[0].replace_file_code(Some(PageCode {
+            html:format!(r#"<main><section data-d="{id}" id="keep">Existing authored art</section></main>"#),
+            css:"#keep{color:navy}".into(),
+            js:"document.querySelector('#keep').onclick=()=>document.title='Keep'".into(),
+        }.into()));
+        let css=project.pages[0].sizes[0].code().unwrap().css.clone();
+        let js=project.pages[0].sizes[0].code().unwrap().js.clone();
+        let request=PendingRequest {
+            id:Uuid::new_v4(),text:"Add one card".into(),attachments:vec![],
+            targets:vec![RequestTarget::Boundary { page,size:Some(size) }],
+            area:None,requested_at:"test".into(),boundary_retry_order:vec![],
+        };
+        let scope=scope_for(&project,Some(&request),Some(page));
+        let element:ElementDraft=serde_json::from_value(serde_json::json!({
+            "kind":"text","rect":{"x":205,"y":60,"width":180,"height":70},"text":"Rendered new copy"
+        })).unwrap();
+        let touched=apply_operations_with_sources(
+            &mut project,&scope,None,&[ElementOperation::InsertInBoundary {
+                page_id:page,size_id:Some(size),behind:None,element:Box::new(element),
+            }],
+            OperationImages { requests:&[],generated:&BTreeMap::new() },&mut vec![],
+        ).unwrap();
+        assert_eq!(touched.len(),1);
+        let code=project.pages[0].sizes[0].code().unwrap();
+        assert!(code.html.contains("Existing authored art") && code.html.contains("Rendered new copy"));
+        assert_eq!(code.css.matches(&css).count(),1,"{}",code.css);
+        assert_eq!(code.js,js);
+        assert!(!code.html.contains("data-desegnos-model"));
+        assert!(code.layer_index().unwrap().get(*touched.first().unwrap()).is_some());
+        let child:ElementDraft=serde_json::from_value(serde_json::json!({
+            "kind":"text","rect":{"x":9,"y":12,"width":112,"height":38},"text":"Visible nested copy"
+        })).unwrap();
+        let touched=apply_operations_with_sources(
+            &mut project,&scope,Some(id),&[ElementOperation::Insert {
+                parent_id:id,index:None,element:Box::new(child),
+            }],
+            OperationImages { requests:&[],generated:&BTreeMap::new() },&mut vec![],
+        ).unwrap();
+        let code=project.pages[0].sizes[0].code().unwrap();
+        assert!(code.html.contains("Visible nested copy"));
+        let index=code.layer_index().unwrap();
+        assert_eq!(index.get(*touched.first().unwrap()).unwrap().parent,Some(id));
+        assert_eq!(code.js,js);
+    }
+
+    #[test]
+    fn document_generation_changes_only_its_owned_subtree_and_never_restores_model_artwork() {
+        let mut project = Project::new("Scoped source".into(), Viewport { width: 900, height: 600 }, Appearance::Light).unwrap();
+        project.generation_mode = GenerationMode::Element;
+        let [root, child, sibling, phone_root] = std::array::from_fn(|_| Uuid::new_v4());
+        let page = project.pages[0].id;
+        let size = project.pages[0].base_size_id();
+        let source = |html| PageCode { html, css: ".base{color:#274899}".into(), js: String::new() };
+        project.pages[0].sizes[0].replace_file_code(Some(source(format!(
+            r#"<main><section data-d="{root}"><button class="base" data-d="{child}">Edit me</button></section><p data-d="{sibling}">Keep desktop</p></main>"#
+        )).into()));
+        let mut phone = project.pages[0].sizes[0].clone();
+        phone.id = Uuid::new_v4();
+        phone.width = 390;
+        phone.label = "Phone".into();
+        phone.replace_file_code(Some(source(format!(r#"<main><p data-d="{phone_root}">Keep phone</p></main>"#)).into()));
+        let unchanged = phone.clone();
+        project.pages[0].sizes.push(phone);
+        let request = PendingRequest {
+            id: Uuid::new_v4(), text: "Change the button".into(), attachments: vec![],
+            targets: vec![RequestTarget::Element { page, size: Some(size), id: root }],
+            area: None, requested_at: "test".into(), boundary_retry_order: vec![],
+        };
+        let scope = scope_for(&project, Some(&request), Some(page));
+        assert_eq!(scope.allowed, BTreeSet::from([root, child]));
+        let update = |id, size_id, rect| ElementOperation::Update { patches: vec![
+            serde_json::from_value(serde_json::json!({
+                "elementId": id, "sizeId": size_id, "text": "Updated title", "rect": rect,
+            })).unwrap(),
+        ] };
+        let run = |project: &mut Project, operation| apply_operations_with_sources(
+            project, &scope, Some(root), &[operation],
+            OperationImages { requests: &[], generated: &BTreeMap::new() }, &mut vec![],
+        );
+        for impossible in [
+            update(sibling, Some(size), None::<Rect>),
+            update(phone_root, Some(unchanged.id), None),
+            update(child, Some(unchanged.id), None),
+            update(child, Some(size), Some(Rect { x: 10., y: 14., width: 50., height: 50. })),
+        ] {
+            let before = project.clone();
+            assert!(run(&mut project, impossible).is_err());
+            assert_eq!(project, before);
+        }
+        let touched = run(&mut project, update(child, Some(size), None)).unwrap();
+        assert!(touched.contains(&child));
+        let result = project.page(page).unwrap().size(size).unwrap().document_source().unwrap();
+        assert!(result.html.contains("Updated title") && result.html.contains("Keep desktop"));
+        assert_eq!(project.page(page).unwrap().size(unchanged.id).unwrap(), &unchanged);
+        assert!(project.has_only_document_layouts());
+        record_request_history(&mut project, &touched, &request, "Updated", Uuid::new_v4());
+        assert_eq!(project.document_layer_notes[&size][&child].requests[0].prompt, request.text);
+        run(&mut project, ElementOperation::Remove { element_id: child }).unwrap();
+        assert!(project.has_only_document_layouts());
+        let result = project.page(page).unwrap().size(size).unwrap().document_source().unwrap();
+        assert!(result.layer_index().unwrap().get(child).is_none());
+        assert!(result.html.contains("Keep desktop"));
+    }
 }

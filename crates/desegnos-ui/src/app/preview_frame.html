@@ -1,0 +1,51 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Preview</title>
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; height: 100vh; padding: 12px; overflow: hidden;
+    display: grid; place-items: center;
+    background: var(--background); color: var(--ink);
+    font: 12px system-ui, sans-serif;
+  }
+  main {
+    width: min(100%, var(--frame-width));
+    height: min(100%, var(--frame-height));
+    display: flex; flex-direction: column;
+  }
+  output { flex: none; text-align: center; line-height: 24px; font-variant-numeric: tabular-nums; }
+  section { display: flex; flex: 1; min-height: 0; border: 1px solid var(--border); background: white; }
+  iframe { display: block; width: 100%; min-width: 0; border: 0; }
+</style>
+<main>
+  <output aria-label="Preview resolution"></output>
+  <section><iframe title="Website preview" sandbox="allow-scripts allow-forms allow-popups allow-modals"></iframe></section>
+</main>
+<script>
+  const {url, token, limits: [width, height], background, border, ink} = /* preview config */;
+  const root = document.documentElement.style;
+  root.setProperty("--frame-width", (width + 2) + "px");
+  root.setProperty("--frame-height", (height + 26) + "px");
+  root.setProperty("--background", background);
+  root.setProperty("--border", border);
+  root.setProperty("--ink", ink);
+  const frame = document.querySelector("iframe");
+  const size = document.querySelector("output");
+  new ResizeObserver(() => {
+    size.value = `${frame.clientWidth} × ${frame.clientHeight} px`;
+  }).observe(frame);
+  const send = event => window.ipc.postMessage(JSON.stringify({event, token}));
+  addEventListener("keydown", event => {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      send("preview-escape");
+    }
+  }, true);
+  addEventListener("message", event => {
+    if (event.source !== frame.contentWindow || event.origin !== "null") return;
+    if (event.data === "desegnos:preview-escape") send("preview-escape");
+    if (event.data === "desegnos:preview-ready") send("preview-ready");
+  });
+  frame.src = url;
+</script>

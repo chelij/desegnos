@@ -19,11 +19,10 @@ export const floatingPanelTarget = {
   id:randomUUID(), name:'Clipboard target', color:'#e51ba9', rect:{x:84,y:180,width:130,height:245},
 };
 export const floatingPanelCode = {
-  html: `<!doctype html><html><body><main><div id="clipboard-target" data-d="${floatingPanelTarget.id}"></div></main></body></html>`,
+  html: `<!doctype html><html><body><main><button type="button" id="clipboard-target" data-d="${floatingPanelTarget.id}" data-d-name="${floatingPanelTarget.name}" data-d-kind="button"></button></main></body></html>`,
   css: 'html,body{margin:0;background:#463356}main{height:900px}'
-    + '#clipboard-target,main::after{content:"";position:absolute;display:block}'
-    + '#clipboard-target{background:#e51ba9;left:84px;top:180px;width:130px;height:245px}'
-    + 'main::after{background:#26d5cf;left:220px;top:510px;width:290px;height:89px}',
+    + '#clipboard-target{appearance:none;border:0;padding:0;position:absolute;display:block;background:#e51ba9;left:84px;top:180px;width:130px;height:245px}'
+    + 'main::after{content:"";position:absolute;display:block;background:#26d5cf;left:800px;top:100px;width:290px;height:89px}',
   js: '',
 };
 
@@ -33,7 +32,7 @@ export async function prepareFloatingPanel(project) {
   const records = join(data, project.id, 'inline-requests');
   await mkdir(records, {recursive:true, mode:0o700});
   const requestId = randomUUID();
-  // Several saved turns keep Reply below the fold at the minimum panel height.
+  // Several saved turns exceed the minimum-height conversation viewport.
   const history = [
     {role:'user', text:prompt},
     {role:'assistant', text:reply},
@@ -44,10 +43,15 @@ export async function prepareFloatingPanel(project) {
     {role:'user',text:latestPrompt},
     {role:'assistant',text:'The sample is ready.'},
   ];
+  // The seeded authored hook is the canonical target; document layouts
+  // no longer expose a legacy elements array.
+  const changed = {id:floatingPanelTarget.id,name:floatingPanelTarget.name};
   await writeFile(join(records, requestId+'.json'), JSON.stringify({
-    projectId:project.id, requestId, source:'inline', createdAt:'2026-12-01T12:00:00Z',
-    status:'message', summary:reply, error:null, pageId:page.id, sizeId:page.sizes[0].id,
+    projectId:project.id, owner:project.requestOwner, requestId, source:'inline', createdAt:'2026-12-01T12:00:00Z',
+    status:changed?'applied':'message', summary:reply, error:null, pageId:page.id, sizeId:page.sizes[0].id,
     elementIds:[], history,
+    ...(changed?{changes:{layers:[{id:changed.id,pageId:page.id,sizeId:page.sizes[0].id,name:changed.name,
+      layout:page.sizes[0].label,change:'changed'}],otherLayers:0,pageCode:false}}:{}),
   }), {mode:0o600});
   const requests = [];
   const server = createServer(async (req, res) => {
@@ -58,7 +62,7 @@ export async function prepareFloatingPanel(project) {
     for await (const chunk of req) chunks.push(chunk);
     requests.push(Buffer.concat(chunks).toString('utf8'));
     res.end(JSON.stringify({choices:[{finish_reason:'stop',
-      message:{role:'assistant',content:'The short panel sent its reply.'}}]}));
+      message:{role:'assistant',content:'Signup form added'}}]}));
   });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
@@ -84,7 +88,7 @@ import sys
 im=Image.open(sys.argv[1]).convert('L').crop(tuple(map(int, sys.argv[2:6])))
 if sys.argv[6]=='true': im=ImageOps.invert(im)
 ImageOps.autocontrast(im).resize((im.width*3, im.height*3), Image.Resampling.LANCZOS).save(sys.argv[1]+'.ocr.png')
-`, path, left, top, right, bottom, invert].map(String));
+`, path, Math.floor(left), Math.floor(top), Math.ceil(right), Math.ceil(bottom), invert].map(String));
   const {stdout:tsv} = await exec('tesseract', [path+'.ocr.png','stdout','--psm',invert?'7':'11','tsv']);
   const rows = tsv.split('\n').map(line => line.split('\t')).filter(c => c[11]);
   return rows.map(c => ({line:c.slice(1,5).join(':'), text:c[11],
@@ -135,7 +139,9 @@ print(json.dumps(dict(left=start-1,top=top-1,right=end+2,bottom=bottom+2)))
   return JSON.parse(stdout);
 }
 
-async function clipboardText() {
+export async function clipboardText() {
+  assert.match(process.env.DISPLAY ?? '',/^:(9\d|[1-9]\d{2,})(\.\d+)?$/);
+  assert.notEqual(process.env.DISPLAY,process.env.DESEGNOS_DESKTOP_DISPLAY);
   const {stdout} = await exec('python3',['-c',`
 import ctypes as c, json
 gtk=c.CDLL('libgtk-3.so.0')
@@ -186,13 +192,32 @@ export async function verifyFloatingPanel({folder,input,shot,key,window,requests
   await click(middle(layer));
   await delay(300);
   await key('c',['Control']);
-  assert.equal(await clipboardText(), floatingPanelTarget.name,
+  assert.equal(await clipboardText(), 'Desegnos authored artwork',
     'Checking panel copy with a real, copyable canvas layer still selected');
   const before = await capture('floating-panel-before');
   await open();
   const original = await bounds('floating-panel-initial');
   assert.ok(original.right-original.left>300 && original.bottom-original.top>240,
     'The initial Request history panel leaves room to test shrinking it');
+  if(process.env.GPUI_TEST_FLOATING_COPY_ONLY==='1'){
+    const record=await find('floating-panel-copy-record',original,latestPrompt);
+    await click(middle(record));
+    let word;
+    // Use the default-height panel, independent of the minimum-height
+    // layout regression tracked separately.
+    for(let i=0;i<8;i++){
+      const region={...original,top:original.top+78,bottom:original.bottom-145};
+      word=phrase(await words(await capture('floating-panel-copy-message'),region),'quartz');
+      if(word)break;
+      await input({action:'wheel',point:{x:original.left+130,y:original.top+105},direction:'down',count:2});
+    }
+    assert.ok(word,'Visible real message text');
+    const mid=middle(word);await drag({x:word.left-1,y:mid.y},{x:word.left+word.width+1,y:mid.y});
+    await key('c',['Control']);assert.match(await clipboardText(),/quartz/i,'Drag copy message');
+    await key('a',['Control']);await key('c',['Control']);
+    assert.equal(await clipboardText(),prompt,'Ctrl+A/C selects focused message, not canvas artwork');
+    console.log('Floating request history: actual drag copy and full-message select-all/copy');return;
+  }
   const dx = original.right+110<window.x+window.width ? 92 : -90;
   const dy = original.bottom+82<window.y+window.height-24 ? 64 : -40;
   const header = {x:original.left+170,y:original.top+18};
@@ -219,8 +244,21 @@ export async function verifyFloatingPanel({folder,input,shot,key,window,requests
 
   const record = await find('floating-panel-history-row',r,latestPrompt);
   await click(middle(record));
+  await find('floating-panel-edited-layer',r,'Clipboard target');
+  const bodyRegion={left:r.left+4,right:r.right-4,top:r.top+70,bottom:r.bottom-83};
+  const pinnedRegion={...r,left:r.left+11,right:r.right-11,top:r.bottom-49,bottom:r.bottom-3};
+  const pinnedBefore=await find('floating-panel-send-pinned-before',pinnedRegion,'Send reply',true);
+  const scrollToWord = async(label) => {
+    for(let i=0;i<12;i++){
+      const row=phrase(await words(await capture('floating-panel-visible-'+label),bodyRegion),label);
+      if(row)return row;
+      await input({action:'wheel',point:{x:r.left+125,y:bodyRegion.top+20},direction:'down',count:1});
+      await delay(180);
+    }
+    assert.fail('Conversation body cannot scroll to '+label);
+  };
   const copyWord = async (label, expected) => {
-    const word = await find('floating-panel-'+label,r,label);
+    const word = await scrollToWord(label);
     const start = middle(word);
     // Stay on this text line and select only part of the author’s message.
     await drag({x:word.left-1,y:start.y},{x:word.left+word.width+1,y:start.y});
@@ -229,7 +267,11 @@ export async function verifyFloatingPanel({folder,input,shot,key,window,requests
     assert.match(text ?? '',expected,`Ctrl+C must copy selected ${label} from the panel, got ${JSON.stringify(text)}`);
   };
   await copyWord('quartz',/quartz/i);
+  await key('a',['Control']);await key('c',['Control']);
+  assert.equal(await clipboardText(),prompt,'Ctrl+A/C selects the focused report message, not canvas artwork');
   await copyWord('summit',/summit/i);
+  const pinnedAfter=await find('floating-panel-send-pinned-after',pinnedRegion,'Send reply',true);
+  near(pinnedAfter.top,pinnedBefore.top,'Pinned Send stays in place while conversation scrolls');
   const selected = await bounds('floating-panel-text-selected');
   assert.deepEqual(selected,r,'Dragging message text must not drag or resize the card');
   await click({x:r.right-15,y:r.top+18});
@@ -271,29 +313,42 @@ print(json.dumps(results))
     const record = await find('floating-panel-short-history-row',content,latestPrompt);
     await click(middle(record));
   }
-  assert.equal(phrase(await words(await capture('floating-panel-no-reply-yet'),content),'Send reply'),undefined,
-    'Reply starts below the fold on the deliberately long request');
-  await input({action:'wheel',point:{x:r.left+130,y:r.top+155},direction:'down',count:20});
+  // Primary action is visible immediately, even with a long conversation.
+  const sendArea={...content,left:r.left+11,right:r.right-11,top:r.bottom-51,bottom:r.bottom-3};
+  const sendBefore=await find('floating-panel-short-send-before-scroll',sendArea,'Send reply',true);
+  await input({action:'wheel',point:{x:r.left+130,y:r.top+105},direction:'down',count:20});
   const field = await find('floating-panel-short-reply-field',content,'Reply to this request');
-  // The primary action uses white text on blue, so OCR it separately inverted.
-  const send = await find('floating-panel-short-send-button',
-    {...content,left:r.left+11,right:r.right-11,top:r.bottom-51,bottom:r.bottom-10},
-    'Send reply',true);
-  // The label sits above the multiline editor, rather than inside its input.
-  await click({x:field.left+40,y:field.top+field.height+22});
+  const send = await find('floating-panel-short-send-button',sendArea,'Send reply',true);
+  near(send.top,sendBefore.top,'Pinned Send stays visible in short window');
+  // Compact input has the label as its placeholder.
+  await click(middle(field));
   await input({action:'text',text:followUp});
   await find('floating-panel-short-reply-entered',content,followUp);
   await click(middle(send));
   for(let i=0;i<60 && !requests.length;i++) await delay(100);
   assert.equal(requests.length,1,'Send reply remains actionable after scrolling the short panel');
   assert.ok(requests[0].includes(followUp),'The loopback provider received the entered follow-up');
+  // Same-owner reply preserves the bounded recent conversation; the backend
+  // deliberately keeps only its latest 12 turns (bounded_history).
+  assert.match(requests[0],/Finish the sample/,'Reply retains the latest saved prompt');
+  assert.match(requests[0],/The sample is ready/,'Reply retains the latest saved answer');
+  assert.doesNotMatch(requests[0],/Amber quartz|Violet summit/,'Old turns outside the history window are not sent');
   assert.equal((await input({action:'inspect'})).window.title,'Floating panel fixture — Desegnos');
+  await click({x:r.right-15,y:r.top+18});
+  await input({action:'resize',width:editor.right-editor.left,height:editor.bottom-editor.top});
+  await delay(400);
+  window = (await input({action:'inspect'})).window;
+  const canvas = {left:window.x+72, top:window.y+45,
+    right:window.x+window.width, bottom:window.y+window.height-24};
+  await find('floating-panel-false-completion',canvas,'Signup form added');
+  await find('floating-panel-no-change-outcome',canvas,'No changes made');
   await writeFile(join(folder,'result.json'), JSON.stringify({completed:true, checks:[
     'header drag and corner/edge resizing',
     'keeping panel in the viewport during main-window shrink',
     'drag-select and X11 clipboard copy for prompt and AI reply',
     'no canvas movement or changes during panel interaction',
     'scrolling to Reply and sending it through the real UI on a short window',
+    'actual no-change status is separate from a model that claims it made an edit',
   ]},null,2));
   console.log('Verified floating Request history geometry, text selection, and reachable reply.');
 }

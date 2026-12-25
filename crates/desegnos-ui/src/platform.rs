@@ -1,11 +1,9 @@
 pub fn init() -> anyhow::Result<()> {
     #[cfg(target_os = "linux")]
-    {
-        gtk::init().map_err(|e| anyhow::anyhow!("Couldn't start the desktop interface: {e}"))?;
-        portal::start();
-    }
+    portal::start();
     Ok(())
 }
+
 pub fn supports_interface_size() -> bool {
     #[cfg(target_os = "linux")]
     {
@@ -17,199 +15,215 @@ pub fn supports_interface_size() -> bool {
     }
 }
 
-pub fn pump_browser() -> bool {
+/// The live button state from X11, independent of an individual motion event.
+/// Other backends use their own event state.
+pub fn x11_primary_button_down() -> Option<bool> {
     #[cfg(target_os = "linux")]
     {
-        use std::time::{Duration, Instant};
-        let deadline = Instant::now() + Duration::from_millis(2);
-        // Leave a turn for GPUI even if GTK keeps receiving events.
-        for _ in 0..128 {
-            if !gtk::events_pending() {
-                return false;
-            }
-            gtk::main_iteration_do(false);
-            if Instant::now() >= deadline {
-                break;
+        if supports_interface_size() {
+            return x11_pointer_primary_down();
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn x11_pointer_primary_down() -> Option<bool> {
+    use std::cell::RefCell;
+    use x11rb::connection::Connection as _;
+    use x11rb::protocol::xproto::{ConnectionExt as _, KeyButMask};
+    use x11rb::rust_connection::RustConnection;
+
+    thread_local! {
+        static X11: RefCell<Option<(RustConnection, u32)>> = const { RefCell::new(None) };
+    }
+
+    X11.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        if guard.is_none() {
+            let (conn, screen_num) = RustConnection::connect(None).ok()?;
+            let root = conn.setup().roots.get(screen_num)?.root;
+            *guard = Some((conn, root));
+        }
+        let reply = {
+            let (conn, root) = guard.as_ref()?;
+            conn.query_pointer(*root).ok().and_then(|c| c.reply().ok())
+        };
+        match reply {
+            Some(reply) => Some(reply.mask.contains(KeyButMask::BUTTON1)),
+            None => {
+                *guard = None;
+                None
             }
         }
-        gtk::events_pending()
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        false
-    }
+    })
 }
+
+/// Confirm an already-armed temporary in-app camera hold on X11 before
+/// starting a new canvas gesture. Alt/IME and window-manager grabs can
+/// consume a key-up. This is a one-shot query of the named key only, not a
+/// keyboard hook or a motion/polling loop; event handling remains primary.
+/// Other backends return unknown, leaving their native key-up path intact.
+pub fn x11_shortcut_key_down(key:&str)->Option<bool>{
+    #[cfg(target_os="linux")]
+    {
+        if supports_interface_size(){
+            return x11_physical_key_down(key)
+        }
+    }
+    let _=key;
+    None
+}
+
+#[cfg(target_os="linux")]
+fn x11_physical_key_down(key:&str)->Option<bool>{
+    use std::cell::RefCell;
+    use x11rb::connection::Connection as _;
+    use x11rb::protocol::xproto::ConnectionExt as _;
+    use x11rb::rust_connection::RustConnection;
+    let symbol=match key{
+        "space"=>u32::from(b' '),
+        s if s.len()==1&&s.as_bytes()[0].is_ascii()=>u32::from(s.as_bytes()[0].to_ascii_lowercase()),
+        _=>return None,
+    };
+    let alternate=if (b'a'..=b'z').contains(&(symbol as u8)){symbol-32}else{symbol};
+    thread_local!{
+        static X11_KEYS:RefCell<Option<RustConnection>>=const{RefCell::new(None)};
+    }
+    X11_KEYS.with(|slot|{
+        let mut guard=slot.borrow_mut();
+        if guard.is_none(){*guard=Some(RustConnection::connect(None).ok()?.0);}
+        let state=(||{
+            let conn=guard.as_ref()?;
+            let first=conn.setup().min_keycode;
+            let count=conn.setup().max_keycode.checked_sub(first)?.checked_add(1)?;
+            let mapping=conn.get_keyboard_mapping(first,count).ok()?;
+            let down=conn.query_keymap().ok()?;
+            let mapping=mapping.reply().ok()?;
+            let down=down.reply().ok()?;
+            let stride=usize::from(mapping.keysyms_per_keycode);
+            if stride==0{return None}
+            let mut known=false;
+            for (row,syms) in mapping.keysyms.chunks(stride).enumerate(){
+                if !syms.iter().any(|s|*s==symbol||*s==alternate){continue}
+                known=true;
+                let code=usize::from(first)+row;
+                if down.keys.get(code/8).is_some_and(|bits|bits&(1<<(code%8))!=0){
+                    return Some(true)
+                }
+            }
+            known.then_some(false)
+        })();
+        if state.is_none(){*guard=None;}
+        state
+    })
+}
+
+pub fn pump_browser() -> bool {
+    false
+}
+
 #[cfg(target_os = "linux")]
 pub fn prefers_reduced_motion() -> bool {
-    use gtk::prelude::GtkSettingsExt;
-    let gtk_enable_animations =
-        gtk::Settings::default().map(|settings| settings.is_gtk_enable_animations());
-    reduced_motion(gtk_enable_animations, portal::preference())
+    reduced_motion(None, portal::preference())
 }
+
 #[cfg(target_os = "linux")]
 fn reduced_motion(gtk_enable_animations: Option<bool>, portal: Option<bool>) -> bool {
     gtk_enable_animations == Some(false) || portal == Some(true)
 }
+
 #[cfg(not(target_os = "linux"))]
 pub fn prefers_reduced_motion() -> bool {
     false
 }
-pub fn sync_browser() {
+
+/// A known desktop preference, distinct from an unknown preference on a
+/// system with no settings portal. Do not override Chromium's own OS media
+/// defaults on platforms where Desegnos has not read a preference.
+pub fn reduced_motion_preference() -> Option<bool> {
     #[cfg(target_os = "linux")]
-    {
-        if let Some(display) = gtk::gdk::Display::default() {
-            display.sync();
-        }
-    }
+    { portal::preference() }
+    #[cfg(not(target_os = "linux"))]
+    { None }
 }
+
+pub fn sync_browser() {}
+
 #[cfg(target_os = "linux")]
 mod portal {
-    use gtk::prelude::*;
-    use gtk::{gio, glib};
-    use std::cell::{Cell, RefCell};
+    use std::sync::atomic::{AtomicU8, Ordering};
+    use zbus::zvariant::Value;
 
     const BUS_NAME: &str = "org.freedesktop.portal.Desktop";
     const OBJECT_PATH: &str = "/org/freedesktop/portal/desktop";
     const INTERFACE: &str = "org.freedesktop.portal.Settings";
     const NAMESPACE: &str = "org.freedesktop.appearance";
     const KEY: &str = "reduced-motion";
-    const PROXY_FLAGS: gio::DBusProxyFlags = gio::DBusProxyFlags::DO_NOT_AUTO_START_AT_CONSTRUCTION;
-    const CALL_FLAGS: gio::DBusCallFlags = gio::DBusCallFlags::NONE;
-    const READ_TIMEOUT_MS: i32 = 2_000;
 
-    thread_local! {
-        static PREFERENCE: Cell<(u64, Option<bool>)> = const { Cell::new((0, None)) };
-        static PROXY: RefCell<Option<gio::DBusProxy>> = const { RefCell::new(None) };
-    }
+    // 0 = unknown, 1 = false, 2 = true
+    static PREFERENCE: AtomicU8 = AtomicU8::new(0);
 
     pub(super) fn start() {
-        gio::DBusProxy::for_bus(
-            gio::BusType::Session,
-            PROXY_FLAGS,
-            None,
-            BUS_NAME,
-            OBJECT_PATH,
-            INTERFACE,
-            gio::Cancellable::NONE,
-            move |result| {
-                let Ok(proxy) = result else {
+        let _ = std::thread::Builder::new()
+            .name("desegnos-portal-settings".into())
+            .spawn(|| {
+                let Ok(conn) = zbus::blocking::Connection::session() else {
                     return;
                 };
-                PROXY.with(|slot| *slot.borrow_mut() = Some(proxy.clone()));
-                watch(&proxy);
-                read();
-            },
-        );
-    }
-
-    fn watch(proxy: &gio::DBusProxy) {
-        let _ = proxy.connect_local("g-signal", false, move |values| {
-            let (parameters, preceding) = values.split_last()?;
-            let signal = preceding.last()?.get::<String>().ok()?;
-            if signal == "SettingChanged"
-                && let Some(parameters) = parameters.get::<glib::Variant>().ok()
-                && let Some(reduced) = changed_setting(&parameters)
-            {
-                set(Some(reduced));
-            }
-            None
-        });
-        let _ = proxy.connect_g_name_owner_notify(move |proxy| {
-            if proxy.name_owner().is_some() {
-                mark_changed();
-                read();
-            } else {
-                set(None);
-            }
-        });
-    }
-
-    fn changed_setting(parameters: &glib::Variant) -> Option<bool> {
-        let (namespace, key, value) = parameters.get::<(String, String, glib::Variant)>()?;
-        if namespace == NAMESPACE && key == KEY {
-            parse_reduced_motion(&value)
-        } else {
-            None
-        }
-    }
-
-    fn read() {
-        let Some(proxy) = PROXY.with(|slot| slot.borrow().clone()) else {
-            return;
-        };
-        let owner = proxy.name_owner();
-        let request_revision = revision();
-        let parameters = (NAMESPACE, KEY).to_variant();
-        let reply_proxy = proxy.clone();
-        proxy.call(
-            "Read",
-            Some(&parameters),
-            CALL_FLAGS,
-            READ_TIMEOUT_MS,
-            gio::Cancellable::NONE,
-            move |result| {
-                if revision() != request_revision {
+                let Ok(proxy) = zbus::blocking::Proxy::new(&conn, BUS_NAME, OBJECT_PATH, INTERFACE)
+                else {
                     return;
-                }
-                if let Some(owner) = owner.as_deref()
-                    && reply_proxy.name_owner().as_deref() != Some(owner)
+                };
+                if let Ok(reply) =
+                    proxy.call::<_, _, zbus::zvariant::OwnedValue>("Read", &(NAMESPACE, KEY))
+                    && let Some(reduced) = parse_reduced_motion(&Value::from(reply))
                 {
-                    return;
-                }
-                let Ok(value) = result else {
-                    return;
-                };
-                if let Some(reduced) = parse_call_result(&value) {
                     set(Some(reduced));
                 }
-            },
-        );
+                let Ok(signals) = proxy.receive_signal("SettingChanged") else {
+                    return;
+                };
+                for signal in signals {
+                    if let Ok((ns, key, value)) =
+                        signal.body().deserialize::<(String, String, zbus::zvariant::OwnedValue)>()
+                        && ns == NAMESPACE
+                        && key == KEY
+                        && let Some(reduced) = parse_reduced_motion(&Value::from(value))
+                    {
+                        set(Some(reduced));
+                    }
+                }
+            });
     }
 
-    fn parse_call_result(value: &glib::Variant) -> Option<bool> {
-        let (value,) = value.get::<(glib::Variant,)>()?;
-        parse_reduced_motion(&value)
-    }
-
-    fn parse_reduced_motion(value: &glib::Variant) -> Option<bool> {
-        let mut value = value.clone();
+    fn parse_reduced_motion(value: &Value<'_>) -> Option<bool> {
+        let mut current = value;
         for _ in 0..8 {
-            if value.type_() == glib::VariantTy::VARIANT {
-                value = value.get::<glib::Variant>()?;
-                continue;
+            match current {
+                Value::Value(inner) => current = inner,
+                Value::U32(n) => return Some(*n == 1),
+                _ => return None,
             }
-            if value.type_() != glib::VariantTy::UINT32 {
-                return None;
-            }
-            return Some(value.get::<u32>()? == 1);
         }
         None
     }
 
-    fn cached() -> (u64, Option<bool>) {
-        PREFERENCE.with(|cell| cell.get())
-    }
-
-    fn store(value: (u64, Option<bool>)) {
-        PREFERENCE.with(|cell| cell.set(value));
-    }
-
-    fn revision() -> u64 {
-        cached().0
-    }
-
-    fn mark_changed() {
-        let (revision, preference) = cached();
-        store((revision.wrapping_add(1), preference));
-    }
-
     fn set(preference: Option<bool>) {
-        let revision = revision().wrapping_add(1);
-        store((revision, preference));
+        let code = match preference {
+            None => 0,
+            Some(false) => 1,
+            Some(true) => 2,
+        };
+        PREFERENCE.store(code, Ordering::Relaxed);
     }
 
     pub(super) fn preference() -> Option<bool> {
-        cached().1
+        match PREFERENCE.load(Ordering::Relaxed) {
+            1 => Some(false),
+            2 => Some(true),
+            _ => None,
+        }
     }
 
     #[cfg(test)]
@@ -217,42 +231,26 @@ mod portal {
         use super::*;
         use crate::platform::reduced_motion;
 
-        fn variant(text: &str) -> glib::Variant {
-            glib::Variant::parse(None, text).expect("valid GVariant text")
-        }
-
         #[test]
         fn reads_plain_and_nested_unsigned_values() {
-            assert_eq!(parse_reduced_motion(&variant("uint32 1")), Some(true));
-            assert_eq!(parse_reduced_motion(&variant("uint32 0")), Some(false));
-            assert_eq!(parse_reduced_motion(&variant("<uint32 1>")), Some(true));
-            assert_eq!(parse_reduced_motion(&variant("<<uint32 1>>")), Some(true));
+            assert_eq!(parse_reduced_motion(&Value::U32(1)), Some(true));
+            assert_eq!(parse_reduced_motion(&Value::U32(0)), Some(false));
+            assert_eq!(
+                parse_reduced_motion(&Value::Value(Box::new(Value::U32(1)))),
+                Some(true)
+            );
+            assert_eq!(
+                parse_reduced_motion(&Value::Value(Box::new(Value::Value(Box::new(
+                    Value::U32(1)
+                ))))),
+                Some(true)
+            );
         }
 
         #[test]
         fn unknown_values_mean_no_preference() {
-            assert_eq!(parse_reduced_motion(&variant("uint32 2")), Some(false));
-            assert_eq!(parse_reduced_motion(&variant("'1'")), None);
-        }
-
-        #[test]
-        fn method_replies_are_unwrapped_from_their_tuple() {
-            let reply = variant("(<uint32 1>,)");
-            assert_eq!(parse_call_result(&reply), Some(true));
-            assert_eq!(parse_call_result(&variant("()")), None);
-            assert_eq!(parse_call_result(&variant("('1',)")), None);
-        }
-
-        #[test]
-        fn setting_changed_checks_the_parameter_tuple() {
-            let parameters =
-                variant("('org.freedesktop.appearance', 'reduced-motion', <uint32 1>)");
-            assert_eq!(changed_setting(&parameters), Some(true));
-            assert_eq!(
-                changed_setting(&variant("('org.freedesktop.appearance', 'reduced-motion')")),
-                None
-            );
-            assert_eq!(changed_setting(&variant("(uint32 1,)")), None);
+            assert_eq!(parse_reduced_motion(&Value::U32(2)), Some(false));
+            assert_eq!(parse_reduced_motion(&Value::Str("1".into())), None);
         }
 
         #[test]

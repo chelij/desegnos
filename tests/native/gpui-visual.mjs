@@ -220,7 +220,7 @@ async function waitForRequest(text, predicate, label) {
     assertRunning();
     try {
       seen = (await readInlineRequests()).map(record => ({
-        ...record, text:record.history.find(turn=>turn.role==='user')?.text,
+        ...record, text:record.history.findLast(turn=>turn.role==='user')?.text,
       }));
       const match = seen.find(request => request.text === text && predicate(request));
       if (match) return match;
@@ -460,6 +460,24 @@ try {
         'The request area targets the same ellipse assigned in the two-layer request');
     }
   });
+
+  // The shape shortcut must open an area draft rather than an empty legacy panel.
+  await key('Escape');
+  await type('v');
+  await click(460, 170);
+  await delay(250);
+  await key('F', ['Shift']);
+  await delay(600);
+  await type('Add a dot inside this ellipse outline');
+  await key('Return');
+  const shapeRequest = await waitForRequest('Add a dot inside this ellipse outline',
+    request => request.elementIds.length === 1 && request.pageId && request.sizeId
+      && request.areaRect?.width > 0 && request.areaRect?.height > 0, 'Shape outline shortcut');
+  if (pickedLayers) assert.ok(pickedLayers.elementIds.includes(shapeRequest.elementIds[0]));
+  assert.deepEqual(shapeRequest.areaRect, {x:328,y:40,width:120,height:96},
+    'Request from a shape sends the actual offset ellipse bounds');
+  console.log('PASS: Shift+F submits the selected shape’s page-local area.');
+  await key('Escape');
 
   await step('14-Select-the-text-layer-by-clicking-the-Select-button-and-move.png', async () => {
     await key('Escape');

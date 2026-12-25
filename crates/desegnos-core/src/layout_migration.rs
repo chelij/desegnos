@@ -2,9 +2,9 @@
 
 use crate::{
     Element, Error, PageCode, PageSize, Project, Result,
-    elements::resolve_elements,
-    model::{PlayAction, PointerSource, PointerTarget, RequestTarget},
 };
+#[cfg(feature = "legacy-layout-fixtures")]
+use crate::model::{PlayAction, PointerSource, PointerTarget, RequestTarget};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -12,16 +12,30 @@ use std::{
 };
 use uuid::Uuid;
 
+mod detached_play;
+mod document_open;
+pub(crate) mod document_projection;
 mod legacy_v14;
 mod v15_defaults;
 
 pub const LEGACY_LAYOUT_SCHEMA_VERSION: u32 = 14;
+pub use detached_play::detached_native_play_swap;
+pub use document_open::prepare_document_open;
+pub(crate) use document_open::{native_free_swap_is_transferable, promote_unblocked_layouts, swap_can_use_document_runtime};
+pub const LEGACY_LAYOUT_FIXTURES: bool = cfg!(feature = "legacy-layout-fixtures");
+
+#[cfg(feature = "legacy-layout-fixtures")]
 pub use legacy_v14::decode_v14_layouts as migrate_v14_json;
+#[cfg(not(feature = "legacy-layout-fixtures"))]
+pub fn migrate_v14_json(_: serde_json::Value) -> Result<Project> {
+    Err(Error("This project uses an older layout format. Open it in an earlier version of Desegnos.".into()))
+}
 pub use v15_defaults::{
     boundary_needs_reserved_field_scan, normalize_v15_boundary, normalize_v15_header,
 };
 
 type Ids = BTreeMap<Uuid, Uuid>;
+#[cfg(feature = "legacy-layout-fixtures")]
 type LayoutIds = BTreeMap<(Uuid, Uuid), Ids>;
 type Edit = (Range<usize>, String);
 
@@ -59,6 +73,12 @@ pub fn duplicate_layout(
     source_id: Uuid,
     destination: PageSize,
 ) -> Result<PageSize> {
+    duplicate_layout_with_ids(project, page_id, source_id, destination).map(|(layout, _)| layout)
+}
+
+pub(crate) fn duplicate_layout_with_ids(
+    project: &Project, page_id: Uuid, source_id: Uuid, destination: PageSize,
+) -> Result<(PageSize, Ids)> {
     destination.validate()?;
     let page = project.page(page_id)?;
     let source = page
@@ -68,14 +88,7 @@ pub fn duplicate_layout(
     if used.contains(&destination.id) {
         return Err(Error("Size identifiers must be unique.".into()));
     }
-    Ok(copy_content(
-        project,
-        page_id,
-        source,
-        destination,
-        fixed,
-        used,
-    ))
+    copy_content(project, page_id, source, destination, fixed, used)
 }
 
 /// Stage an explicitly requested copy to an existing layout. Keep the destination's
@@ -97,14 +110,8 @@ pub fn copy_into_layout(
         .size(destination_id)
         .ok_or_else(|| Error("This size is not part of the boundary.".into()))?;
     let (fixed, used) = copy_ids(project);
-    Ok(copy_content(
-        project,
-        page_id,
-        source,
-        destination.clone(),
-        fixed,
-        used,
-    ))
+    copy_content(project, page_id, source, destination.clone(), fixed, used)
+        .map(|(destination, _)| destination)
 }
 
 fn copy_ids(project: &Project) -> (BTreeSet<Uuid>, BTreeSet<Uuid>) {
@@ -112,8 +119,11 @@ fn copy_ids(project: &Project) -> (BTreeSet<Uuid>, BTreeSet<Uuid>) {
     let mut used = fixed.clone();
     for page in &project.pages {
         for size in &page.sizes {
-            collect_ids(&size.elements, &mut used);
-            used.extend(code_ids(size.code.as_ref()));
+            collect_ids(&size.elements(), &mut used);
+            used.extend(code_ids(size.code().map(|source| source.as_ref())));
+            if let Some(code) = size.code() {
+                used.extend(code.dormant_ids().iter().copied());
+            }
         }
     }
     (fixed, used)
@@ -126,22 +136,92 @@ fn copy_content(
     mut destination: PageSize,
     mut fixed: BTreeSet<Uuid>,
     mut used: BTreeSet<Uuid>,
-) -> PageSize {
+) -> Result<(PageSize, Ids)> {
     fixed.insert(destination.id);
     used.insert(destination.id);
     let reserved = used.clone();
-    materialize(
-        &mut destination,
-        resolve_elements(project, &source.elements),
-        source.code.as_ref(),
-        project.id,
-        page_id,
-        false,
-        &mut used,
-        &reserved,
-        &fixed,
-    );
-    destination
+    let ids = if let Some(from) = source.document_source() {
+        // Document layout copies do not go through the legacy Element
+        // materializer at all. Allocate all IDs first and then rewrite the
+        // visible source and its editor-only archive from the same map.
+        let ids = copy_document_ids(project.id, page_id, destination.id, from, &fixed, &reserved, &mut used)?;
+        let mapped = |id| ids.get(id).copied()
+            .ok_or_else(|| Error(format!("The copied layout is missing logical layer {id}.")));
+        let groups = from.logical_groups().iter().map(|(group, members)| {
+            Ok((mapped(group)?, members.iter().map(mapped).collect::<Result<Vec<_>>>()?))
+        }).collect::<Result<crate::LogicalGroups>>()?;
+        let mut dormant = crate::DormantLayers::new();
+        for (root, fragment) in from.dormant_layers() {
+            let code = rewrite_code(&PageCode {
+                html: fragment.html.clone(), css: fragment.css.clone(), js: String::new(),
+            }, &ids);
+            dormant.insert(mapped(root)?, crate::DormantLayerSource {
+                html: code.html, css: code.css, order: fragment.order,
+                parent: fragment.parent.as_ref().map(mapped).transpose()?,
+            });
+        }
+        let code = crate::SharedPageCode::new(rewrite_code(from, &ids))
+            .with_private_layer_metadata(from.private_layer_metadata().iter().map(|(id,properties)|
+                Ok((mapped(id)?,properties.clone()))).collect::<Result<_>>()?)?
+            .with_logical_groups(groups)?.with_dormant_layers(dormant)?;
+        code.layer_index()?;
+        // Adapt replaces a destination; no pre-existing fallback tree can
+        // remain alongside the copied document.
+        destination.install_document_source(code)?;
+        ids
+    } else {
+        #[cfg(feature = "legacy-layout-fixtures")]
+        {
+            materialize(
+                &mut destination,
+                crate::elements::resolve_elements(project, &source.elements()),
+                source.code().map(|source| source.as_ref()),
+                project.id, page_id, false, &mut used, &reserved, &fixed,
+            )
+        }
+        #[cfg(not(feature = "legacy-layout-fixtures"))]
+        return Err(Error("This layout uses an older artwork format.".into()));
+    };
+    // Generated units describe the containing artboard. Keeping the old
+    // divisor exported a 100px copied layer as ~27px on a 390px board.
+    // Adapt only the generated scaffolding, never author breakpoints or CSS.
+    let width = (source.width != destination.width).then_some(destination.width);
+    let kind = (source.kind != destination.kind).then_some(destination.kind);
+    let height = (source.height != destination.height || kind.is_some())
+        .then_some(f64::from(destination.height));
+    if (width.is_some() || height.is_some())
+        && let Some(before) = destination.document_source()
+    {
+        let mut transaction = crate::DocTransaction::begin(before);
+        transaction.edit_code(|code| {
+            crate::page_code::resize_generated_boundary(code, width, height, kind);
+            Ok(())
+        })?;
+        let resized = transaction.commit(before)?;
+        destination.install_document_source(resized)?;
+    }
+    Ok((destination, ids))
+}
+
+fn copy_document_ids(
+    project: Uuid, page: Uuid, destination: Uuid, source: &crate::SharedPageCode,
+    fixed: &BTreeSet<Uuid>, reserved: &BTreeSet<Uuid>, used: &mut BTreeSet<Uuid>,
+) -> Result<Ids> {
+    let mut map = Ids::new();
+    for old in code_ids(Some(source)).into_iter().filter(|id| !fixed.contains(id)) {
+        let id = std::iter::once(legacy_layout_element_id(project, page, destination, old))
+            .chain((1..=u64::MAX).map(|attempt| derived_id(project, page, destination, old, attempt)))
+            .find(|id| !reserved.contains(id) && used.insert(*id))
+            .ok_or_else(|| Error("No unused document layer ID is available.".into()))?;
+        map.insert(old, id);
+    }
+    for &old in source.dormant_ids() {
+        let id = (0..=u64::MAX).map(|attempt| derived_id(project, page, destination, old, attempt))
+            .find(|id| !reserved.contains(id) && used.insert(*id))
+            .ok_or_else(|| Error("No unused recovered layer ID is available.".into()))?;
+        map.insert(old, id);
+    }
+    Ok(map)
 }
 
 fn collect_ids(elements: &[Element], ids: &mut BTreeSet<Uuid>) {
@@ -186,6 +266,7 @@ fn non_element_ids_without_references(project: &Project) -> BTreeSet<Uuid> {
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(feature = "legacy-layout-fixtures")]
 fn materialize(
     size: &mut PageSize,
     mut roots: Vec<Element>,
@@ -228,11 +309,12 @@ fn materialize(
         }
     }
     let code = code.map(|code| rewrite_code(code, &map));
-    size.elements = roots.into();
-    size.code = code;
+    size.replace_legacy_elements(roots.into());
+    size.replace_file_code(code.map(Into::into));
     map
 }
 
+#[cfg(feature = "legacy-layout-fixtures")]
 fn remap_project_targets(project: &mut Project, maps: &LayoutIds, bases: &BTreeMap<Uuid, Uuid>) {
     let lookup =
         |page, size: Option<Uuid>| maps.get(&(page, size.or_else(|| bases.get(&page).copied())?));
@@ -297,6 +379,9 @@ fn remap_project_targets(project: &mut Project, maps: &LayoutIds, bases: &BTreeM
                 action(element);
                 action(with_element);
             }
+            Some(PlayAction::OpenOverlay{settings})=>{
+                if let Some(close)=settings.close.as_mut(){action(close)}
+            }
             _ => {}
         }
     }
@@ -328,8 +413,15 @@ fn rewrite_code(code: &PageCode, ids: &Ids) -> PageCode {
     let mut edits = Vec::new();
     visit_html(&code.html, |name, span| {
         let value = &code.html[span.clone()];
-        let next = if hook(name) {
+        let next = if hook(name) || name.eq_ignore_ascii_case(b"data-d-vector-clip") {
             replace_id(value, ids)
+        } else if name.eq_ignore_ascii_case(b"id") {
+            replace_resource_id(value, ids)
+        } else if [b"href".as_slice(), b"xlink:href"].iter().any(|attr| name.eq_ignore_ascii_case(attr)) {
+            value.strip_prefix('#').and_then(|id| replace_resource_id(id, ids)).map(|id| format!("#{id}"))
+        } else if [b"style".as_slice(), b"fill", b"stroke", b"clip-path", b"filter", b"mask"].iter().any(|attr| name.eq_ignore_ascii_case(attr)) {
+            let new = splice(value, selector_edits(value, ids));
+            (new != value).then_some(new)
         } else if name.eq_ignore_ascii_case(b"class") {
             let new = rewrite_classes(value, ids);
             (new != value).then_some(new)
@@ -367,6 +459,15 @@ fn replace_id(old: &str, ids: &Ids) -> Option<String> {
         value.make_ascii_uppercase();
     }
     Some(value)
+}
+
+fn replace_resource_id(token: &str, ids: &Ids) -> Option<String> {
+    for prefix in ["d-clip-", "d-grad-", "d-inset-"] {
+        if let Some(id) = token.strip_prefix(prefix) {
+            return replace_id(id, ids).map(|value| format!("{prefix}{value}"));
+        }
+    }
+    None
 }
 
 fn rewrite_classes(source: &str, ids: &Ids) -> String {
@@ -520,6 +621,106 @@ fn visit_html(html: &str, mut visit: impl FnMut(&[u8], Range<usize>)) {
     }
 }
 
+/// Detach a removed pin from real CSS values, including SVG presentation
+/// attributes, without editing text, selectors, comments, or JavaScript.
+pub(crate) fn detach_document_colour(code: &mut PageCode, pin: Uuid, literal: &str) {
+    let property = format!("--colour-{pin}");
+    code.css = inline_colour_var(&code.css, &property, literal);
+    let mut html_edits = Vec::new();
+    visit_html(&code.html, |name, span| {
+        if [b"<style>".as_slice(), b"style", b"fill", b"stroke", b"color", b"stop-color",
+            b"flood-color", b"lighting-color", b"data-d-inactive-tint"].iter().any(|attr| name.eq_ignore_ascii_case(attr))
+        {
+            let before = &code.html[span.clone()];
+            let after = inline_colour_var(before, &property, literal);
+            if before != after { html_edits.push((span, after)); }
+        }
+    });
+    if !html_edits.is_empty() { code.html = splice(&code.html, html_edits); }
+}
+
+/// Rename a human-readable project token rather than changing its UUID
+/// binding. Keep CSS fallback arguments, author overrides, text and URLs.
+pub(crate) fn rename_document_colour_alias(code:&mut PageCode,old:&str,new:&str){
+    fn rename(css:&str,old:&str,new:&str)->String{
+        if !css.contains(old){return css.to_owned()}
+        let b=css.as_bytes();let mut i=0;let mut edits=Vec::new();
+        let ident=|c:u8|c.is_ascii_alphanumeric()||matches!(c,b'-'|b'_')||!c.is_ascii();
+        while let Some(&byte)=b.get(i){
+            if has(b,i,b"/*"){i=(find(b,i+2,b"*/")+2).min(b.len());}
+            else if matches!(byte,b'\''|b'"'){i=(quote_end(b,i+1,byte,true)+1).min(b.len());}
+            else if byte==b'\\'{i+=2}
+            else if has(b,i,b"url("){i=css_call_end(b,i+4).unwrap_or(b.len());}
+            else if b.get(i..i+old.len())==Some(old.as_bytes())&&(i==0||!ident(b[i-1]))
+                &&b.get(i+old.len()).is_none_or(|c|!ident(*c)){
+                edits.push((i..i+old.len(),new.to_owned()));i+=old.len();
+            }else{i+=1}
+        }
+        splice(css,edits)
+    }
+    code.css=rename(&code.css,old,new);
+    let mut edits=Vec::new();
+    visit_html(&code.html,|name,span|{
+        if [b"<style>".as_slice(),b"style",b"fill",b"stroke",b"color",b"stop-color",b"flood-color",b"lighting-color",b"data-d-inactive-tint"].iter().any(|attr|name.eq_ignore_ascii_case(attr)){
+            let before=&code.html[span.clone()];let after=rename(before,old,new);
+            if before!=after{edits.push((span,after));}
+        }
+    });
+    if !edits.is_empty(){code.html=splice(&code.html,edits);}
+}
+
+fn inline_colour_var(css: &str, property: &str, literal: &str) -> String {
+    if !css.contains(property) { return css.to_owned(); }
+    let bytes = css.as_bytes();
+    let identifier = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_') || !c.is_ascii();
+    let mut edits = Vec::new();
+    let mut at = 0;
+    while let Some(&byte) = bytes.get(at) {
+        if has(bytes, at, b"/*") {
+            at = (find(bytes, at + 2, b"*/") + 2).min(bytes.len());
+        } else if matches!(byte, b'\'' | b'"') {
+            at = (quote_end(bytes, at + 1, byte, true) + 1).min(bytes.len());
+        } else if byte == b'\\' {
+            at += 2;
+        } else if at == 0 || !identifier(bytes[at - 1]) {
+            if has(bytes, at, b"url(") {
+                at = css_call_end(bytes, at + 4).unwrap_or(bytes.len());
+            } else if has(bytes, at, b"var(") {
+                let argument_start = whitespace(bytes, at + 4);
+                let argument_end = take(bytes, argument_start, identifier);
+                let after = whitespace(bytes, argument_end);
+                if bytes.get(argument_start..argument_end) == Some(property.as_bytes())
+                    && matches!(bytes.get(after), Some(b')' | b','))
+                    && let Some(end) = css_call_end(bytes, at + 4)
+                {
+                    edits.push((at..end, literal.to_owned()));
+                    at = end;
+                } else { at += 4; }
+            } else { at += 1; }
+        } else { at += 1; }
+    }
+    splice(css, edits)
+}
+
+fn css_call_end(bytes: &[u8], mut at: usize) -> Option<usize> {
+    let mut depth = 1usize;
+    while let Some(&byte) = bytes.get(at) {
+        match byte {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 { return Some(at + 1); }
+            }
+            b'\'' | b'"' => at = quote_end(bytes, at + 1, byte, true),
+            b'\\' => at += 1,
+            b'/' if has(bytes, at, b"/*") => at = (find(bytes, at + 2, b"*/") + 1).min(bytes.len()),
+            _ => {}
+        }
+        at += 1;
+    }
+    None
+}
+
 fn selector_edits(source: &str, ids: &Ids) -> Vec<Edit> {
     let b = source.as_bytes();
     let mut edits = Vec::new();
@@ -527,12 +728,36 @@ fn selector_edits(source: &str, ids: &Ids) -> Vec<Edit> {
     while let Some(&byte) = b.get(at) {
         match byte {
             b'/' if has(b, at, b"/*") => {
-                at = (find(b, at + 2, b"*/") + 2).min(b.len());
+                let end = find(b, at + 2, b"*/");
+                let body = &source[at + 2..end];
+                let trimmed = body.trim_start();
+                for prefix in ["desegnos-position:", "desegnos:vector-clip "] {
+                    if let Some(tail) = trimmed.strip_prefix(prefix)
+                        && let Some(id) = tail.split_whitespace().next()
+                        && let Some(replacement) = replace_id(id, ids)
+                    {
+                        let start = at + 2 + (body.len() - trimmed.len()) + prefix.len()
+                            + (tail.len() - tail.trim_start().len());
+                        edits.push((start..start + id.len(), replacement));
+                    }
+                }
+                at = (end + 2).min(b.len());
                 continue;
             }
             b'u' | b'U' if has(b, at, b"url(") => {
-                // A filename is not a selector, including in an unquoted URL.
-                at = (find(b, at + 4, b")") + 1).min(b.len());
+                let end = find(b, at + 4, b")");
+                // Only the reserved internal fragment identifiers are remapped;
+                // picture URLs, stylesheets and authored URLs are untouched.
+                let raw = &source[at + 4..end];
+                let fragment = raw.trim().trim_matches(['"', '\'']);
+                if let Some(id) = fragment.strip_prefix('#')
+                    && let Some(next) = replace_resource_id(id, ids)
+                    && let Some(offset) = raw.find(fragment)
+                {
+                    let start = at + 4 + offset + 1;
+                    edits.push((start..start + id.len(), next));
+                }
+                at = (end + 1).min(b.len());
                 continue;
             }
             b'\'' | b'"' => {
@@ -732,14 +957,14 @@ mod tests {
             let expected = &value["layouts"][index];
             assert_eq!(json!(size.id), expected["sizeId"]);
             check_tree(
-                &size.elements,
+                &size.elements(),
                 expected["resolvedRoots"].as_array().unwrap(),
                 &mut ids,
             );
         }
-        assert_eq!(json!(page.sizes[0].code), old["code"]);
+        assert_eq!(json!(page.sizes[0].code()), old["code"]);
         let mobile = &page.sizes[2];
-        let mobile_card = mobile.elements[1].id;
+        let mobile_card = mobile.elements()[1].id;
         let tablet = &page.sizes[1];
         assert!(matches!(
             project.requests[0].targets[0],
@@ -749,14 +974,14 @@ mod tests {
         assert!(matches!(
             project.pointers[0].from,
             PointerSource::Element { size_id: Some(size), element_id, .. }
-                if size == tablet.id && element_id == tablet.elements[0].id
+                if size == tablet.id && element_id == tablet.elements()[0].id
         ));
         assert!(matches!(
             project.pointers[0].to,
             PointerTarget::Element { size_id: Some(size), element_id, .. }
                 if size == mobile.id && element_id == mobile_card
         ));
-        let code = mobile.code.as_ref().unwrap();
+        let code = mobile.code().unwrap();
         assert!(
             code.html
                 .contains(&format!("id=\"card\" data-desegnos-id=\"{mobile_card}\""))
@@ -849,19 +1074,19 @@ mod tests {
         assert_eq!(serde_json::to_vec(&page.sizes[0]).unwrap(), other_bytes);
         let mut old_ids = BTreeSet::new();
         let mut copy_ids = BTreeSet::new();
-        collect_ids(&old.elements, &mut old_ids);
-        collect_ids(&copy.elements, &mut copy_ids);
+        collect_ids(&old.elements(), &mut old_ids);
+        collect_ids(&copy.elements(), &mut copy_ids);
         assert_eq!(old_ids.len(), copy_ids.len());
         assert!(old_ids.is_disjoint(&copy_ids));
-        assert!(code_ids(old.code.as_ref()).is_disjoint(&code_ids(copy.code.as_ref())));
-        assert!(copy.code.unwrap().html.contains("id=\"heading\""));
+        assert!(code_ids(old.code().map(|source| source.as_ref())).is_disjoint(&code_ids(copy.code().map(|source| source.as_ref()))));
+        assert!(copy.code().unwrap().html.contains("id=\"heading\""));
     }
 
     #[test]
     fn v15_rejects_duplicate_ids_and_wrong_layout_targets() {
         let project = migrate_v14_json(fixture()["project"].clone()).unwrap();
         let mut wrong = project.clone();
-        wrong.pages[0].sizes[2].elements[0].id = wrong.pages[0].sizes[0].elements[0].id;
+        wrong.pages[0].sizes[2].legacy_elements_mut()[0].id = wrong.pages[0].sizes[0].elements()[0].id;
         assert!(
             wrong
                 .validate()

@@ -1,0 +1,983 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 3843063..12c8a40 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -455,7 +455,7 @@ version = "1"
+ optional = true
+ 
+ [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies.ashpd]
+-version = "0.11"
++version = "0.12"
+ features = ["async-std"]
+ optional = true
+ default-features = false
+@@ -599,7 +599,7 @@ version = "=0.26.0"
+ version = "=0.2.0"
+ 
+ [target.'cfg(target_os = "macos")'.dependencies.core-foundation]
+-version = "=0.10.0"
++version = "0.10"
+ 
+ [target.'cfg(target_os = "macos")'.dependencies.core-foundation-sys]
+ version = "0.8.6"
+diff --git a/src/app.rs b/src/app.rs
+index d4bd779..870a204 100644
+--- a/src/app.rs
++++ b/src/app.rs
+@@ -1940,6 +1940,13 @@ impl App {
+         self.active_drag.is_some()
+     }
+ 
++    /// Returns true if the active drag payload has type `T`.
++    pub fn has_active_drag_of<T: 'static>(&self) -> bool {
++        self.active_drag
++            .as_ref()
++            .is_some_and(|drag| drag.value.as_ref().type_id() == TypeId::of::<T>())
++    }
++
+     /// Gets the cursor style of the currently active drag operation.
+     pub fn active_drag_cursor_style(&self) -> Option<CursorStyle> {
+         self.active_drag.as_ref().and_then(|drag| drag.cursor_style)
+diff --git a/src/platform/blade/blade_atlas.rs b/src/platform/blade/blade_atlas.rs
+index 9b9299d..5f298a9 100644
+--- a/src/platform/blade/blade_atlas.rs
++++ b/src/platform/blade/blade_atlas.rs
+@@ -25,6 +25,10 @@ struct BladeAtlasState {
+     tiles_by_key: FxHashMap<AtlasKey, AtlasTile>,
+     initializations: Vec<AtlasTextureId>,
+     uploads: Vec<PendingUpload>,
++    retired_pending: Vec<AtlasTextureId>,
++    retired_submitted: Vec<AtlasTextureId>,
++    upload_trim_requested: bool,
++    copied_uploads_this_frame: bool,
+ }
+ 
+ #[cfg(gles)]
+@@ -54,15 +58,31 @@ impl BladeAtlas {
+             tiles_by_key: Default::default(),
+             initializations: Vec::new(),
+             uploads: Vec::new(),
++            retired_pending: Vec::new(),
++            retired_submitted: Vec::new(),
++            upload_trim_requested: false,
++            copied_uploads_this_frame: false,
+         }))
+     }
+ 
++    // The preceding submission has completed. Do not release memory
++    // referenced by either the current submission or the next one.
++    pub fn reclaim_upload_belt(&self) {
++        let mut lock = self.0.lock();
++        if lock.upload_trim_requested && !lock.copied_uploads_this_frame && lock.uploads.is_empty() {
++            lock.upload_trim_requested = false;
++            let state = &mut *lock;
++            state.upload_belt.destroy(&state.gpu);
++        }
++    }
++
+     pub(crate) fn destroy(&self) {
+         self.0.lock().destroy();
+     }
+ 
+     pub fn before_frame(&self, gpu_encoder: &mut gpu::CommandEncoder) {
+         let mut lock = self.0.lock();
++        lock.copied_uploads_this_frame = !lock.uploads.is_empty();
+         lock.flush(gpu_encoder);
+     }
+ 
+@@ -71,12 +91,31 @@ impl BladeAtlas {
+         lock.upload_belt.flush(sync_point);
+     }
+ 
+-    pub fn get_texture_info(&self, id: AtlasTextureId) -> BladeTextureInfo {
+-        let lock = self.0.lock();
+-        let texture = &lock.storage[id];
+-        BladeTextureInfo {
+-            raw_view: texture.raw_view,
++    // Called after submitting the current scene and waiting for the preceding one.
++    pub fn reclaim_retired(&self) {
++        let mut lock = self.0.lock();
++        for id in std::mem::take(&mut lock.retired_submitted) {
++            if let Some(mut texture) = lock.storage[id.kind].textures[id.index as usize].take() {
++                texture.destroy(&lock.gpu);
++                lock.storage[id.kind].free_list.push(id.index as usize);
++            }
+         }
++        lock.retired_submitted = std::mem::take(&mut lock.retired_pending);
++    }
++
++    pub fn get_texture_info(&self, id: AtlasTextureId) -> BladeTextureInfo {
++        let mut lock = self.0.lock();
++        let texture = &lock.storage[id];
++        let raw_view = texture.raw_view;
++        // A retained scene can still present an old slot. Track that use in the
++        // current submission, so its fence also protects the texture.
++        if texture.live_atlas_keys == 0
++            && let Some(index) = lock.retired_submitted.iter().position(|retired| *retired == id)
++        {
++            lock.retired_submitted.swap_remove(index);
++            lock.retired_pending.push(id);
++        }
++        BladeTextureInfo { raw_view }
+     }
+ }
+ 
+@@ -101,6 +140,10 @@ impl PlatformAtlas for BladeAtlas {
+         }
+     }
+ 
++    fn request_upload_trim(&self) {
++        self.0.lock().upload_trim_requested = true;
++    }
++
+     fn remove(&self, key: &AtlasKey) {
+         let mut lock = self.0.lock();
+ 
+@@ -112,15 +155,10 @@ impl PlatformAtlas for BladeAtlas {
+             return;
+         };
+ 
+-        if let Some(mut texture) = texture_slot.take() {
++        if let Some(texture) = texture_slot.as_mut() {
+             texture.decrement_ref_count();
+             if texture.is_unreferenced() {
+-                lock.storage[id.kind]
+-                    .free_list
+-                    .push(texture.id.index as usize);
+-                texture.destroy(&lock.gpu);
+-            } else {
+-                *texture_slot = Some(texture);
++                lock.retired_pending.push(id);
+             }
+         }
+     }
+@@ -134,6 +172,7 @@ impl BladeAtlasState {
+             if let Some(tile) = textures
+                 .iter_mut()
+                 .rev()
++                .filter(|texture| texture.live_atlas_keys != 0)
+                 .find_map(|texture| texture.allocate(size))
+             {
+                 return tile;
+@@ -333,8 +372,8 @@ impl BladeAtlasTexture {
+     }
+ 
+     fn destroy(&mut self, gpu: &gpu::Context) {
+-        gpu.destroy_texture(self.raw);
+         gpu.destroy_texture_view(self.raw_view);
++        gpu.destroy_texture(self.raw);
+     }
+ 
+     fn bytes_per_pixel(&self) -> u8 {
+diff --git a/src/platform/blade/blade_renderer.rs b/src/platform/blade/blade_renderer.rs
+index d00fbdc..46f2847 100644
+--- a/src/platform/blade/blade_renderer.rs
++++ b/src/platform/blade/blade_renderer.rs
+@@ -914,7 +914,9 @@ impl BladeRenderer {
+         self.atlas.after_frame(&sync_point);
+ 
+         self.wait_for_gpu();
++        self.atlas.reclaim_retired();
+         self.last_sync_point = Some(sync_point);
++        self.atlas.reclaim_upload_belt();
+     }
+ }
+ 
+diff --git a/src/platform/blade/shaders.wgsl b/src/platform/blade/shaders.wgsl
+index 1de8ad4..39ed2e9 100644
+--- a/src/platform/blade/shaders.wgsl
++++ b/src/platform/blade/shaders.wgsl
+@@ -1227,7 +1227,13 @@ fn vs_poly_sprite(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index
+ 
+ @fragment
+ fn fs_poly_sprite(input: PolySpriteVarying) -> @location(0) vec4<f32> {
+-    let sample = textureSample(t_sprite, s_sprite, input.tile_position);
++    let tile = b_poly_sprites[input.sprite_id].tile;
++    let origin = vec2<f32>(tile.bounds.origin);
++    let size = vec2<f32>(tile.bounds.size);
++    let atlas_size = vec2<f32>(textureDimensions(t_sprite, 0));
++    let first_texel = (origin + vec2<f32>(0.5)) / atlas_size;
++    let last_texel = (origin + size - vec2<f32>(0.5)) / atlas_size;
++    let sample = textureSample(t_sprite, s_sprite, clamp(input.tile_position, first_texel, last_texel));
+     // Alpha clip after using the derivatives.
+     if (any(input.clip_distances < vec4<f32>(0.0))) {
+         return vec4<f32>(0.0);
+diff --git a/src/platform/linux/wayland/client.rs b/src/platform/linux/wayland/client.rs
+index 1ebdda3..c41e7f5 100644
+--- a/src/platform/linux/wayland/client.rs
++++ b/src/platform/linux/wayland/client.rs
+@@ -110,7 +110,6 @@ pub struct Globals {
+         Option<zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1>,
+     pub wm_base: xdg_wm_base::XdgWmBase,
+     pub shm: wl_shm::WlShm,
+-    pub seat: wl_seat::WlSeat,
+     pub viewporter: Option<wp_viewporter::WpViewporter>,
+     pub fractional_scale_manager:
+         Option<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1>,
+@@ -122,10 +121,9 @@ pub struct Globals {
+ 
+ impl Globals {
+     fn new(
+-        globals: GlobalList,
++        globals: &GlobalList,
+         executor: ForegroundExecutor,
+         qh: QueueHandle<WaylandClientStatePtr>,
+-        seat: wl_seat::WlSeat,
+     ) -> Self {
+         Globals {
+             activation: globals.bind(&qh, 1..=1, ()).ok(),
+@@ -147,7 +145,6 @@ impl Globals {
+                 .ok(),
+             primary_selection_manager: globals.bind(&qh, 1..=1, ()).ok(),
+             shm: globals.bind(&qh, 1..=1, ()).unwrap(),
+-            seat,
+             wm_base: globals.bind(&qh, 2..=5, ()).unwrap(),
+             viewporter: globals.bind(&qh, 1..=1, ()).ok(),
+             fractional_scale_manager: globals.bind(&qh, 1..=1, ()).ok(),
+@@ -194,7 +191,9 @@ pub(crate) struct WaylandClientState {
+     serial_tracker: SerialTracker,
+     globals: Globals,
+     gpu_context: BladeContext,
+-    wl_seat: wl_seat::WlSeat, // TODO: Multi seat support
++    // GPUI represents one seat. Registry order is the stable fallback; Wayland
++    // does not distinguish a physical seat from a virtual one in wl_seat.
++    active_seat: Option<(u32, wl_seat::WlSeat)>,
+     wl_pointer: Option<wl_pointer::WlPointer>,
+     wl_keyboard: Option<wl_keyboard::WlKeyboard>,
+     cursor_shape_device: Option<wp_cursor_shape_device_v1::WpCursorShapeDeviceV1>,
+@@ -280,8 +279,13 @@ impl WaylandClientStatePtr {
+             .expect("The pointer should always be valid when dispatching in wayland")
+     }
+ 
+-    pub fn get_serial(&self, kind: SerialKind) -> u32 {
+-        self.0.upgrade().unwrap().borrow().serial_tracker.get(kind)
++    pub fn seat_serial(&self, kind: SerialKind) -> Option<(wl_seat::WlSeat, u32)> {
++        let client = self.get_client();
++        let state = client.borrow();
++        state
++            .active_seat
++            .as_ref()
++            .map(|(_, seat)| (seat.clone(), state.serial_tracker.get(kind)))
+     }
+ 
+     pub fn set_pending_activation(&self, window: ObjectId) {
+@@ -415,19 +419,115 @@ impl Drop for WaylandClient {
+ 
+ const WL_DATA_DEVICE_MANAGER_VERSION: u32 = 3;
+ 
+-fn wl_seat_version(version: u32) -> u32 {
+-    // We rely on the wl_pointer.frame event
+-    const WL_SEAT_MIN_VERSION: u32 = 5;
+-    const WL_SEAT_MAX_VERSION: u32 = 9;
++fn wl_seat_version(version: u32) -> Option<u32> {
++    // We rely on wl_pointer.frame and wl_seat.release (both >= 5).
++    (version >= 5).then_some(version.min(9))
++}
+ 
+-    if version < WL_SEAT_MIN_VERSION {
+-        panic!(
+-            "wl_seat below required version: {} < {}",
+-            version, WL_SEAT_MIN_VERSION
+-        );
++impl WaylandClientState {
++    fn bind_seat(
++        &mut self,
++        registry: &wl_registry::WlRegistry,
++        contents: &GlobalListContents,
++        qh: &QueueHandle<WaylandClientStatePtr>,
++    ) {
++        if self.active_seat.is_some() {
++            return;
++        }
++        let first_seat = contents.with_list(|globals| {
++            globals.iter().find_map(|global| {
++                if global.interface == "wl_seat" {
++                    wl_seat_version(global.version).map(|version| (global.name, version))
++                } else {
++                    None
++                }
++            })
++        });
++        let Some((name, version)) = first_seat else {
++            return;
++        };
++        let seat = registry.bind::<wl_seat::WlSeat, _, _>(name, version, qh, ());
++        self.data_device = self
++            .globals
++            .data_device_manager
++            .as_ref()
++            .map(|manager| manager.get_data_device(&seat, qh, ()));
++        self.primary_selection = self
++            .globals
++            .primary_selection_manager
++            .as_ref()
++            .map(|manager| manager.get_device(&seat, qh, ()));
++        self.active_seat = Some((name, seat));
+     }
+ 
+-    version.clamp(WL_SEAT_MIN_VERSION, WL_SEAT_MAX_VERSION)
++    fn release_pointer(&mut self) -> Option<(WaylandWindowStatePtr, Option<PlatformInput>)> {
++        if let Some(cursor) = self.cursor_shape_device.take() {
++            cursor.destroy();
++        }
++        if let Some(pointer) = self.wl_pointer.take() {
++            pointer.release();
++        }
++
++        let window = self.mouse_focused_window.take();
++        let location = self.mouse_location.take();
++        let pressed_button = self.button_pressed.take();
++        self.continuous_scroll_delta = None;
++        self.discrete_scroll_delta = None;
++        self.scroll_event_received = false;
++        self.axis_source = AxisSource::Wheel;
++        self.click.last_mouse_button = None;
++        self.click.current_count = 0;
++
++        window.map(|window| {
++            (
++                window,
++                location.map(|position| {
++                    PlatformInput::MouseExited(MouseExitEvent {
++                        position,
++                        pressed_button,
++                        modifiers: self.modifiers,
++                    })
++                }),
++            )
++        })
++    }
++
++    fn release_keyboard(&mut self) -> Option<WaylandWindowStatePtr> {
++        if let Some(text_input) = self.text_input.take() {
++            text_input.destroy();
++        }
++        if let Some(keyboard) = self.wl_keyboard.take() {
++            keyboard.release();
++        }
++        self.repeat.current_id += 1;
++        self.repeat.current_keycode = None;
++        self.enter_token = None;
++        self.keymap_state = None;
++        self.compose_state = None;
++        self.pre_edit_text = None;
++        self.ime_pre_edit = None;
++        self.composing = false;
++        self.modifiers = Modifiers::default();
++        self.capslock = Capslock { on: false };
++        self.keyboard_focused_window.take()
++    }
++}
++
++fn finish_input_release(
++    pointer: Option<(WaylandWindowStatePtr, Option<PlatformInput>)>,
++    keyboard: Option<WaylandWindowStatePtr>,
++) {
++    // Callbacks can re-enter the platform, so run them after dropping the state borrow.
++    if let Some((window, input)) = pointer {
++        if let Some(input) = input {
++            window.handle_input(input);
++        }
++        window.set_hovered(false);
++    }
++    if let Some(window) = keyboard {
++        window.handle_ime(ImeInput::DeleteText);
++        window.set_focused(false);
++    }
+ }
+ 
+ fn wl_output_version(version: u32) -> u32 {
+@@ -452,20 +552,11 @@ impl WaylandClient {
+             registry_queue_init::<WaylandClientStatePtr>(&conn).unwrap();
+         let qh = event_queue.handle();
+ 
+-        let mut seat: Option<wl_seat::WlSeat> = None;
+         #[allow(clippy::mutable_key_type)]
+         let mut in_progress_outputs = HashMap::default();
+         globals.contents().with_list(|list| {
+             for global in list {
+                 match &global.interface[..] {
+-                    "wl_seat" => {
+-                        seat = Some(globals.registry().bind::<wl_seat::WlSeat, _, _>(
+-                            global.name,
+-                            wl_seat_version(global.version),
+-                            &qh,
+-                            (),
+-                        ));
+-                    }
+                     "wl_output" => {
+                         let output = globals.registry().bind::<wl_output::WlOutput, _, _>(
+                             global.name,
+@@ -500,25 +591,9 @@ impl WaylandClient {
+ 
+         let gpu_context = BladeContext::new().expect("Unable to init GPU context");
+ 
+-        let seat = seat.unwrap();
+-        let globals = Globals::new(
+-            globals,
+-            common.foreground_executor.clone(),
+-            qh.clone(),
+-            seat.clone(),
+-        );
++        let gpui_globals = Globals::new(&globals, common.foreground_executor.clone(), qh.clone());
+ 
+-        let data_device = globals
+-            .data_device_manager
+-            .as_ref()
+-            .map(|data_device_manager| data_device_manager.get_data_device(&seat, &qh, ()));
+-
+-        let primary_selection = globals
+-            .primary_selection_manager
+-            .as_ref()
+-            .map(|primary_selection_manager| primary_selection_manager.get_device(&seat, &qh, ()));
+-
+-        let mut cursor = Cursor::new(&conn, &globals, 24);
++        let mut cursor = Cursor::new(&conn, &gpui_globals, 24);
+ 
+         handle
+             .insert_source(XDPEventSource::new(&common.background_executor), {
+@@ -552,14 +627,14 @@ impl WaylandClient {
+ 
+         let mut state = Rc::new(RefCell::new(WaylandClientState {
+             serial_tracker: SerialTracker::new(),
+-            globals,
++            globals: gpui_globals,
+             gpu_context,
+-            wl_seat: seat,
++            active_seat: None,
+             wl_pointer: None,
+             wl_keyboard: None,
+             cursor_shape_device: None,
+-            data_device,
+-            primary_selection,
++            data_device: None,
++            primary_selection: None,
+             text_input: None,
+             pre_edit_text: None,
+             ime_pre_edit: None,
+@@ -617,6 +692,10 @@ impl WaylandClient {
+             event_loop: Some(event_loop),
+         }));
+ 
++        state
++            .borrow_mut()
++            .bind_seat(globals.registry(), globals.contents(), &qh);
++
+         WaylandSource::new(conn, event_queue)
+             .insert(handle)
+             .unwrap();
+@@ -744,14 +823,15 @@ impl LinuxClient for WaylandClient {
+ 
+     fn open_uri(&self, uri: &str) {
+         let mut state = self.0.borrow_mut();
+-        if let (Some(activation), Some(window)) = (
++        if let (Some(activation), Some(window), Some((_, seat))) = (
+             state.globals.activation.clone(),
+             state.mouse_focused_window.clone(),
++            state.active_seat.clone(),
+         ) {
+             state.pending_activation = Some(PendingActivation::Uri(uri.to_string()));
+             let token = activation.get_activation_token(&state.globals.qh, ());
+             let serial = state.serial_tracker.get(SerialKind::MousePress);
+-            token.set_serial(serial, &state.wl_seat);
++            token.set_serial(serial, &seat);
+             token.set_surface(&window.surface());
+             token.commit();
+         } else {
+@@ -762,14 +842,15 @@ impl LinuxClient for WaylandClient {
+ 
+     fn reveal_path(&self, path: PathBuf) {
+         let mut state = self.0.borrow_mut();
+-        if let (Some(activation), Some(window)) = (
++        if let (Some(activation), Some(window), Some((_, seat))) = (
+             state.globals.activation.clone(),
+             state.mouse_focused_window.clone(),
++            state.active_seat.clone(),
+         ) {
+             state.pending_activation = Some(PendingActivation::Path(path));
+             let token = activation.get_activation_token(&state.globals.qh, ());
+             let serial = state.serial_tracker.get(SerialKind::MousePress);
+-            token.set_serial(serial, &state.wl_seat);
++            token.set_serial(serial, &seat);
+             token.set_surface(&window.surface());
+             token.commit();
+         } else {
+@@ -883,7 +964,7 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for WaylandClientStat
+         this: &mut Self,
+         registry: &wl_registry::WlRegistry,
+         event: wl_registry::Event,
+-        _: &GlobalListContents,
++        contents: &GlobalListContents,
+         _: &Connection,
+         qh: &QueueHandle<Self>,
+     ) {
+@@ -896,21 +977,7 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for WaylandClientStat
+                 interface,
+                 version,
+             } => match &interface[..] {
+-                "wl_seat" => {
+-                    if let Some(wl_pointer) = state.wl_pointer.take() {
+-                        wl_pointer.release();
+-                    }
+-                    if let Some(wl_keyboard) = state.wl_keyboard.take() {
+-                        wl_keyboard.release();
+-                    }
+-                    state.wl_seat.release();
+-                    state.wl_seat = registry.bind::<wl_seat::WlSeat, _, _>(
+-                        name,
+-                        wl_seat_version(version),
+-                        qh,
+-                        (),
+-                    );
+-                }
++                "wl_seat" => state.bind_seat(registry, contents, qh),
+                 "wl_output" => {
+                     let output = registry.bind::<wl_output::WlOutput, _, _>(
+                         name,
+@@ -925,8 +992,43 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for WaylandClientStat
+                 }
+                 _ => {}
+             },
+-            wl_registry::Event::GlobalRemove { name: _ } => {
+-                // TODO: handle global removal
++            wl_registry::Event::GlobalRemove { name } => {
++                if !state
++                    .active_seat
++                    .as_ref()
++                    .is_some_and(|(id, _)| *id == name)
++                {
++                    return;
++                }
++
++                let pointer = state.release_pointer();
++                let keyboard = state.release_keyboard();
++                if let Some(device) = state.data_device.take() {
++                    device.release();
++                }
++                if let Some(device) = state.primary_selection.take() {
++                    device.destroy();
++                }
++                if let Some(offer) = state.primary_data_offer.take() {
++                    offer.inner.destroy();
++                }
++                for offer in state.data_offers.drain(..) {
++                    if offer.inner.is_alive() {
++                        offer.inner.destroy();
++                    }
++                }
++                state.clipboard.set_offer(None);
++                state.clipboard.set_primary_offer(None);
++                state.drag.data_offer = None;
++                state.drag.window = None;
++                state.serial_tracker = SerialTracker::new();
++                if let Some((_, seat)) = state.active_seat.take() {
++                    seat.release();
++                }
++                state.bind_seat(registry, contents, qh);
++                drop(state);
++                finish_input_release(pointer, keyboard);
++                this.handle_keyboard_layout_change();
+             }
+             _ => {}
+         }
+@@ -1151,35 +1253,43 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandClientStatePtr {
+         {
+             let client = state.get_client();
+             let mut state = client.borrow_mut();
+-            if capabilities.contains(wl_seat::Capability::Keyboard) {
+-                let keyboard = seat.get_keyboard(qh, ());
+-
+-                state.text_input = state
+-                    .globals
+-                    .text_input_manager
+-                    .as_ref()
+-                    .map(|text_input_manager| text_input_manager.get_text_input(seat, qh, ()));
+-
+-                if let Some(wl_keyboard) = &state.wl_keyboard {
+-                    wl_keyboard.release();
+-                }
+-
+-                state.wl_keyboard = Some(keyboard);
++            if !state
++                .active_seat
++                .as_ref()
++                .is_some_and(|(_, active)| active == seat)
++            {
++                return;
+             }
+-            if capabilities.contains(wl_seat::Capability::Pointer) {
+-                let pointer = seat.get_pointer(qh, ());
+-                state.cursor_shape_device = state
+-                    .globals
+-                    .cursor_shape_manager
+-                    .as_ref()
+-                    .map(|cursor_shape_manager| cursor_shape_manager.get_pointer(&pointer, qh, ()));
+ 
+-                if let Some(wl_pointer) = &state.wl_pointer {
+-                    wl_pointer.release();
++            let keyboard = if capabilities.contains(wl_seat::Capability::Keyboard) {
++                if state.wl_keyboard.is_none() {
++                    state.wl_keyboard = Some(seat.get_keyboard(qh, ()));
++                    state.text_input = state
++                        .globals
++                        .text_input_manager
++                        .as_ref()
++                        .map(|manager| manager.get_text_input(seat, qh, ()));
+                 }
+-
+-                state.wl_pointer = Some(pointer);
+-            }
++                None
++            } else {
++                state.release_keyboard()
++            };
++            let pointer = if capabilities.contains(wl_seat::Capability::Pointer) {
++                if state.wl_pointer.is_none() {
++                    let pointer = seat.get_pointer(qh, ());
++                    state.cursor_shape_device = state
++                        .globals
++                        .cursor_shape_manager
++                        .as_ref()
++                        .map(|manager| manager.get_pointer(&pointer, qh, ()));
++                    state.wl_pointer = Some(pointer);
++                }
++                None
++            } else {
++                state.release_pointer()
++            };
++            drop(state);
++            finish_input_release(pointer, keyboard);
+         }
+     }
+ }
+@@ -1187,7 +1297,7 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandClientStatePtr {
+ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
+     fn event(
+         this: &mut Self,
+-        _: &wl_keyboard::WlKeyboard,
++        keyboard: &wl_keyboard::WlKeyboard,
+         event: wl_keyboard::Event,
+         _: &(),
+         _: &Connection,
+@@ -1195,6 +1305,10 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
+     ) {
+         let mut client = this.get_client();
+         let mut state = client.borrow_mut();
++        if state.wl_keyboard.as_ref() != Some(keyboard) {
++            return;
++        }
++
+         match event {
+             wl_keyboard::Event::RepeatInfo { rate, delay } => {
+                 state.repeat.characters_per_second = rate as u32;
+@@ -1420,6 +1534,10 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WaylandClientStatePtr {
+     ) {
+         let client = this.get_client();
+         let mut state = client.borrow_mut();
++        if state.text_input.as_ref() != Some(text_input) {
++            return;
++        }
++
+         match event {
+             zwp_text_input_v3::Event::Enter { .. } => {
+                 drop(state);
+@@ -1521,6 +1639,10 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
+         let mut client = this.get_client();
+         let mut state = client.borrow_mut();
+ 
++        if state.wl_pointer.as_ref() != Some(wl_pointer) {
++            return;
++        }
++
+         match event {
+             wl_pointer::Event::Enter {
+                 serial,
+@@ -1861,7 +1983,7 @@ impl Dispatch<zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1, ObjectId>
+ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
+     fn event(
+         this: &mut Self,
+-        _: &wl_data_device::WlDataDevice,
++        device: &wl_data_device::WlDataDevice,
+         event: wl_data_device::Event,
+         _: &(),
+         _: &Connection,
+@@ -1870,6 +1992,10 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
+         let client = this.get_client();
+         let mut state = client.borrow_mut();
+ 
++        if state.data_device.as_ref() != Some(device) {
++            return;
++        }
++
+         match event {
+             // Clipboard
+             wl_data_device::Event::DataOffer { id: data_offer } => {
+@@ -1923,6 +2049,7 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
+                     });
+ 
+                     let this = this.clone();
++                    let device = device.clone();
+                     state
+                         .common
+                         .foreground_executor
+@@ -1955,6 +2082,9 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
+ 
+                             let client = this.get_client();
+                             let mut state = client.borrow_mut();
++                            if state.data_device.as_ref() != Some(&device) {
++                                return;
++                            }
+                             state.drag.data_offer = Some(data_offer);
+                             state.drag.window = Some(drag_window.clone());
+                             state.drag.position = position;
+@@ -2077,7 +2207,7 @@ impl Dispatch<zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1, ()>
+ {
+     fn event(
+         this: &mut Self,
+-        _: &zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1,
++        device: &zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1,
+         event: zwp_primary_selection_device_v1::Event,
+         _: &(),
+         _: &Connection,
+@@ -2086,6 +2216,10 @@ impl Dispatch<zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1, ()>
+         let client = this.get_client();
+         let mut state = client.borrow_mut();
+ 
++        if state.primary_selection.as_ref() != Some(device) {
++            return;
++        }
++
+         match event {
+             zwp_primary_selection_device_v1::Event::DataOffer { offer } => {
+                 let old_offer = state.primary_data_offer.replace(DataOffer::new(offer));
+diff --git a/src/platform/linux/wayland/window.rs b/src/platform/linux/wayland/window.rs
+index aa3b714..cead8ba 100644
+--- a/src/platform/linux/wayland/window.rs
++++ b/src/platform/linux/wayland/window.rs
+@@ -915,14 +915,16 @@ impl PlatformWindow for WaylandWindow {
+         // Try to request an activation token. Even though the activation is likely going to be rejected,
+         // KWin and Mutter can use the app_id to visually indicate we're requesting attention.
+         let state = self.borrow();
+-        if let (Some(activation), Some(app_id)) = (&state.globals.activation, state.app_id.clone())
+-        {
++        if let (Some(activation), Some(app_id), Some((seat, serial))) = (
++            &state.globals.activation,
++            state.app_id.clone(),
++            state.client.seat_serial(SerialKind::MousePress),
++        ) {
+             state.client.set_pending_activation(state.surface.id());
+             let token = activation.get_activation_token(&state.globals.qh, ());
+             // The serial isn't exactly important here, since the activation is probably going to be rejected anyway.
+-            let serial = state.client.get_serial(SerialKind::MousePress);
+             token.set_app_id(app_id);
+-            token.set_serial(serial, &state.globals.seat);
++            token.set_serial(serial, &seat);
+             token.set_surface(&state.surface);
+             token.commit();
+         }
+@@ -1034,28 +1036,28 @@ impl PlatformWindow for WaylandWindow {
+ 
+     fn show_window_menu(&self, position: Point<Pixels>) {
+         let state = self.borrow();
+-        let serial = state.client.get_serial(SerialKind::MousePress);
+-        state.toplevel.show_window_menu(
+-            &state.globals.seat,
+-            serial,
+-            position.x.0 as i32,
+-            position.y.0 as i32,
+-        );
++        let Some((seat, serial)) = state.client.seat_serial(SerialKind::MousePress) else {
++            return;
++        };
++        state
++            .toplevel
++            .show_window_menu(&seat, serial, position.x.0 as i32, position.y.0 as i32);
+     }
+ 
+     fn start_window_move(&self) {
+         let state = self.borrow();
+-        let serial = state.client.get_serial(SerialKind::MousePress);
+-        state.toplevel._move(&state.globals.seat, serial);
++        let Some((seat, serial)) = state.client.seat_serial(SerialKind::MousePress) else {
++            return;
++        };
++        state.toplevel._move(&seat, serial);
+     }
+ 
+     fn start_window_resize(&self, edge: crate::ResizeEdge) {
+         let state = self.borrow();
+-        state.toplevel.resize(
+-            &state.globals.seat,
+-            state.client.get_serial(SerialKind::MousePress),
+-            edge.to_xdg(),
+-        )
++        let Some((seat, serial)) = state.client.seat_serial(SerialKind::MousePress) else {
++            return;
++        };
++        state.toplevel.resize(&seat, serial, edge.to_xdg());
+     }
+ 
+     fn window_decorations(&self) -> Decorations {
+diff --git a/src/platform/linux/x11/client.rs b/src/platform/linux/x11/client.rs
+index fa9d018..ab457f1 100644
+--- a/src/platform/linux/x11/client.rs
++++ b/src/platform/linux/x11/client.rs
+@@ -146,6 +146,7 @@ pub struct Xdnd {
+     drag_type: u32,
+     retrieved: bool,
+     position: Point<Pixels>,
++    paths: Option<crate::ExternalPaths>,
+ }
+ 
+ #[derive(Debug)]
+@@ -416,6 +417,12 @@ impl X11Client {
+         let resource_database = x11rb::resource_manager::new_from_default(&xcb_connection)
+             .context("Failed to create resource database")?;
+         let scale_factor = get_scale_factor(&xcb_connection, &resource_database, x_root_index);
++        // An explicit environment override retains its existing, absolute meaning.
++        let scale_factor = if std::env::var_os(GPUI_X11_SCALE_FACTOR_ENV).is_some_and(|value| !value.is_empty()) {
++            scale_factor
++        } else {
++            scale_factor * crate::platform::X11_APPLICATION_UI_SCALE.get().copied().unwrap_or(1.0)
++        };
+         let cursor_handle = cursor::Handle::new(&xcb_connection, x_root_index, &resource_database)
+             .context("Failed to initialize cursor theme handler")?
+             .reply()
+@@ -840,7 +847,14 @@ impl X11Client {
+                         state.xdnd_state.other_window,
+                     );
+                     let position = state.xdnd_state.position;
++                    let paths = state.xdnd_state.paths.take();
+                     drop(state);
++                    if let Some(paths) = paths {
++                        window.handle_input(PlatformInput::FileDrop(FileDropEvent::Entered {
++                            position,
++                            paths,
++                        }));
++                    }
+                     window
+                         .handle_input(PlatformInput::FileDrop(FileDropEvent::Submit { position }));
+                     self.0.borrow_mut().xdnd_state = Xdnd::default();
+@@ -867,12 +881,16 @@ impl X11Client {
+                 if let Ok(file_list) = str::from_utf8(&reply.value) {
+                     let paths: SmallVec<[_; 2]> = file_list
+                         .lines()
++                        .map(str::trim)
++                        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+                         .filter_map(|path| Url::parse(path).log_err())
+                         .filter_map(|url| url.to_file_path().log_err())
+                         .collect();
++                    let external = crate::ExternalPaths(paths);
++                    state.xdnd_state.paths = Some(external.clone());
+                     let input = PlatformInput::FileDrop(FileDropEvent::Entered {
+                         position: state.xdnd_state.position,
+-                        paths: crate::ExternalPaths(paths),
++                        paths: external,
+                     });
+                     drop(state);
+                     window.handle_input(input);
+@@ -1604,6 +1622,9 @@ impl LinuxClient for X11Client {
+             return;
+         };
+ 
++        // Drain setup events already buffered inside XCB before polling its socket.
++        let connection = self.0.borrow().xcb_connection.clone();
++        self.process_x11_events(&connection).log_err();
+         event_loop.run(None, &mut self.clone(), |_| {}).log_err();
+     }
+ 
+diff --git a/src/platform/linux/x11/window.rs b/src/platform/linux/x11/window.rs
+index fe197a6..01bcb26 100644
+--- a/src/platform/linux/x11/window.rs
++++ b/src/platform/linux/x11/window.rs
+@@ -313,7 +313,10 @@ impl rwh::HasDisplayHandle for RawWindow {
+ 
+ impl rwh::HasWindowHandle for X11Window {
+     fn window_handle(&self) -> Result<rwh::WindowHandle<'_>, rwh::HandleError> {
+-        unimplemented!()
++        let id = NonZeroU32::new(self.0.x_window).ok_or(rwh::HandleError::Unavailable)?;
++        let handle = rwh::XlibWindowHandle::new(id.get().into());
++        // The X11 window is owned by self and remains live for this borrow.
++        Ok(unsafe { rwh::WindowHandle::borrow_raw(handle.into()) })
+     }
+ }
+ impl rwh::HasDisplayHandle for X11Window {
+diff --git a/src/platform.rs b/src/platform.rs
+index 047a005..0a05a24 100644
+--- a/src/platform.rs
++++ b/src/platform.rs
+@@ -120,6 +120,17 @@ pub(crate) fn current_platform(headless: bool) -> Rc<dyn Platform> {
+     }
+ }
+ 
++#[cfg(all(target_os = "linux", feature = "x11"))]
++static X11_APPLICATION_UI_SCALE: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
++
++/// Sets an app-specific UI multiplier before the Linux X11 backend is initialized.
++#[cfg(all(target_os = "linux", feature = "x11"))]
++pub fn set_x11_application_ui_scale(factor: f32) {
++    if (0.9..=1.5).contains(&factor) {
++        let _ = X11_APPLICATION_UI_SCALE.set(factor);
++    }
++}
++
+ /// Return which compositor we're guessing we'll use.
+ /// Does not attempt to connect to the given compositor
+ #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+@@ -766,6 +777,7 @@ pub(crate) trait PlatformAtlas: Send + Sync {
+         build: &mut dyn FnMut() -> Result<Option<(Size<DevicePixels>, Cow<'a, [u8]>)>>,
+     ) -> Result<Option<AtlasTile>>;
+     fn remove(&self, key: &AtlasKey);
++    fn request_upload_trim(&self) {}
+ }
+ 
+ struct AtlasTextureList<T> {
+diff --git a/src/taffy.rs b/src/taffy.rs
+index 29b4ce6..edd7848 100644
+--- a/src/taffy.rs
++++ b/src/taffy.rs
+@@ -309,7 +309,7 @@ impl ToTaffy<taffy::style::Style> for Style {
+             unit: &Option<u16>,
+         ) -> Vec<taffy::GridTemplateComponent<T>> {
+             // grid-template-columns: repeat(<number>, minmax(0, 1fr));
+-            unit.map(|count| vec![repeat(count, vec![minmax(length(0.0), fr(1.0))])])
++            unit.map(|count| vec![repeat(count, vec![minmax(length(0.0_f32), fr(1.0_f32))])])
+                 .unwrap_or_default()
+         }
+ 
+diff --git a/src/window.rs b/src/window.rs
+index 6d74a0e..34fd03f 100644
+--- a/src/window.rs
++++ b/src/window.rs
+@@ -2774,6 +2774,19 @@ impl Window {
+         });
+     }
+ 
++    /// Returns the input-blocking bounds of deferred popovers during paint.
++    #[cfg(target_os = "linux")]
++    pub fn deferred_occlusion_bounds(&self) -> impl Iterator<Item = Bounds<Pixels>> + '_ {
++        self.invalidator.debug_assert_paint();
++        self.next_frame.deferred_draws.iter().flat_map(|draw| {
++            let range = draw.prepaint_range.start.hitboxes_index..draw.prepaint_range.end.hitboxes_index;
++            self.next_frame.hitboxes[range].iter().filter_map(|hitbox| {
++                matches!(hitbox.behavior, HitboxBehavior::BlockMouse)
++                    .then(|| hitbox.bounds.intersect(&hitbox.content_mask.bounds))
++            })
++        })
++    }
++
+     /// Creates a new painting layer for the specified bounds. A "layer" is a batch
+     /// of geometry that are non-overlapping and have the same draw order. This is typically used
+     /// for performance reasons.
+@@ -3194,6 +3207,11 @@ impl Window {
+         });
+     }
+ 
++    /// Release idle image upload buffers without removing live images.
++    pub fn request_atlas_upload_trim(&self) {
++        self.sprite_atlas.request_upload_trim();
++    }
++
+     /// Removes an image from the sprite atlas.
+     pub fn drop_image(&mut self, data: Arc<RenderImage>) -> Result<()> {
+         for frame_index in 0..data.frame_count() {

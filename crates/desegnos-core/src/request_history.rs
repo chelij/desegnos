@@ -122,7 +122,7 @@ fn newest_first(record: &EarlierRequest) -> (std::cmp::Reverse<i64>, std::cmp::R
 }
 
 pub fn compact_request_history(records: &mut Vec<EarlierRequest>) {
-    records.sort_by_key(|r| newest_first(r));
+    records.sort_by_key(newest_first);
     let mut counts = std::collections::BTreeMap::new();
     let mut seen = std::collections::BTreeSet::new();
     records.retain(|r| {

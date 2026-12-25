@@ -2,7 +2,7 @@
   "name": "desegnos",
   "private": true,
   "type": "module",
-  "license": "GPL-3.0-only",
+  "license": "SEE LICENSE IN LICENSE",
   "scripts": {
     "dev": "node scripts/gpui.mjs",
     "build": "node scripts/gpui.mjs build --release",
@@ -14,8 +14,5 @@
     "test:vault": "node scripts/test-vault.mjs",
     "test:editor": "node scripts/test-editor.mjs",
     "gpui": "node scripts/gpui.mjs"
-  },
-  "devDependencies": {
-    "@tauri-apps/cli": "2.12.3"
   }
 }

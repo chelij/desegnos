@@ -6,21 +6,67 @@ use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use uuid::Uuid;
 
-pub(crate) fn layer_trees<'a>(
-    page: &'a Page,
+pub(crate) fn layer_trees(
+    page: &Page,
     size_id: Option<Uuid>,
-) -> impl Iterator<Item = &'a [crate::Element]> {
+) -> impl Iterator<Item = &[crate::Element]> {
     page.sizes.iter()
         .filter(move |size| size_id.is_none_or(|id| id == size.id))
-        .map(|size| size.elements.as_slice())
+        .map(|size| size.elements().as_slice())
 }
 
-pub(crate) fn layer_on_page<'a>(
-    page: &'a Page,
+pub(crate) fn layer_on_page(
+    page: &Page,
     size_id: Option<Uuid>,
     id: Uuid,
-) -> Option<&'a crate::Element> {
+) -> Option<&crate::Element> {
     layer_trees(page, size_id).find_map(|roots| crate::elements::find_element(roots, id))
+}
+
+fn document_layer_on_page(
+    page: &Page,
+    size_id: Option<Uuid>,
+    id: Uuid,
+) -> Option<crate::LayerIndexEntry> {
+    page.sizes.iter()
+        .filter(|layout| size_id.is_none_or(|size| layout.id == size))
+        .find_map(|layout| {
+            document_pointer_index(layout)?.get(id).cloned()
+        })
+}
+
+pub(crate) fn document_pointer_index(layout: &crate::PageSize) -> Option<std::sync::Arc<crate::LayerIndex>> {
+    if !layout.elements().is_empty() {
+        return None;
+    }
+    layout.code()?.layer_index().ok()
+}
+
+fn layer_label(page: &Page, size: Option<Uuid>, id: Uuid) -> Option<String> {
+    layer_on_page(page, size, id).map(|layer| layer.label()).or_else(|| {
+        document_layer_on_page(page, size, id).map(|layer| layer.name.unwrap_or(layer.tag))
+    })
+}
+
+/// Resolve a visible editor hook and its display label inside an optional
+/// owning scope. Archived records can still carry v14's unaliased ID.
+pub fn editor_layer_description(
+    project: &Project, page_id: Option<Uuid>, size_id: Option<Uuid>, id: Uuid,
+) -> Option<(Uuid, Uuid, String)> {
+    let mut layouts = project.pages.iter().filter(|page| page_id.is_none_or(|id| id == page.id))
+        .flat_map(|page| page.sizes.iter().map(move |size| (page, size)))
+        .filter(|(_, size)| size_id.is_none_or(|id| id == size.id))
+        .filter_map(|(page, size)| {
+            layer_label(page, Some(size.id), id).or_else(|| {
+                if (page_id, size_id) != (Some(page.id), Some(size.id)) || size.id == page.base_size_id() {
+                    return None;
+                }
+                let alias = crate::legacy_layout_element_id(project.id, page.id, size.id, id);
+                layer_label(page, Some(size.id), alias)
+            }).map(|label| (page.id, size.id, label))
+        });
+    let description = layouts.next()?;
+    layouts.next().is_none().then_some(description)
 }
 
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
@@ -44,7 +90,7 @@ pub struct PointerStateView {
 }
 
 pub fn pointer_needs_classifying(pointer: &Pointer) -> bool {
-    !pointer.is_behaviour()
+    !pointer.has_builtin_web_action() && !pointer.is_behaviour()
         && !pointer.comment.trim().is_empty()
         && pointer.play_comment != pointer.comment
 }
@@ -83,7 +129,7 @@ pub fn pointer_target_description(
             let Some(page) = project.pages.iter().find(|page| page.id == *page_id) else {
                 return "A layer on a page that no longer exists.".into();
             };
-            let Some(element) = layer_on_page(page, *size_id, *element_id) else {
+            let Some(label) = layer_label(page, *size_id, *element_id) else {
                 return format!(
                     "A layer on {} ({}) that no longer exists.",
                     page.name, page.path
@@ -91,7 +137,7 @@ pub fn pointer_target_description(
             };
             format!(
                 "layer \"{}\" on page {} ({}). The layer {permission}.",
-                short(&element.label(), 400),
+                short(&label, 400),
                 page.name,
                 page.path
             )
@@ -132,7 +178,7 @@ pub fn pointer_target_value(
             size_id,
         } => {
             let page = project.pages.iter().find(|page| page.id == *page_id);
-            let element = page.and_then(|page| layer_on_page(page, *size_id, *element_id));
+            let label = page.and_then(|page| layer_label(page, *size_id, *element_id));
             serde_json::json!({
                 "kind": "element",
                 "pageId": page_id,
@@ -140,7 +186,7 @@ pub fn pointer_target_value(
                 "pageName": page.map(|page| page.name.clone()),
                 "path": page.map(|page| page.path.clone()),
                 "elementId": element_id,
-                "label": element.map(|element| element.label()),
+                "label": label,
                 "editable": editable,
             })
         }
@@ -276,6 +322,15 @@ impl Project {
     pub fn pointers_touching(&self, page_id: Uuid, element_id: Uuid) -> Vec<&Pointer> {
         let ids = self.element_subtree_ids(element_id);
         let layout = self.layout_owner(element_id);
+        self.pointers_touching_owned(page_id, layout, &ids)
+    }
+
+    pub fn pointers_touching_in_layout(&self, page_id: Uuid, size_id: Uuid, element_id: Uuid) -> Vec<&Pointer> {
+        let ids = self.element_subtree_ids_in_layout(page_id, size_id, element_id);
+        self.pointers_touching_owned(page_id, Some((page_id,size_id)), &ids)
+    }
+
+    fn pointers_touching_owned(&self, page_id: Uuid, layout: Option<(Uuid, Uuid)>, ids: &BTreeSet<Uuid>) -> Vec<&Pointer> {
         let within = |size: Option<Uuid>| {
             size.is_none_or(|size| layout == Some((page_id, size)))
         };
@@ -327,7 +382,7 @@ impl Project {
             let mut groups = HashMap::<_, Vec<_>>::new();
             for (index, pointer) in self.pointers.iter().enumerate() {
                 let comment = pointer.comment.trim();
-                if !comment.is_empty() {
+                if !comment.is_empty() && !pointer.has_builtin_web_action() {
                     groups
                         .entry((&pointer.from, pointer.is_behaviour()))
                         .or_default()
@@ -337,7 +392,7 @@ impl Project {
             groups.retain(|_, group| group.windows(2).any(|pair| pair[0].1 != pair[1].1));
             for (index, first) in self.pointers.iter().enumerate() {
                 let comment = first.comment.trim();
-                if comment.is_empty() {
+                if comment.is_empty() || first.has_builtin_web_action() {
                     continue;
                 }
                 let Some(group) = groups.get(&(&first.from, first.is_behaviour())) else {
@@ -390,6 +445,8 @@ impl Project {
                 };
                 let state = if broken {
                     PointerState::Broken
+                } else if pointer.has_builtin_web_action() {
+                    PointerState::Wired
                 } else if !clash_with.is_empty() {
                     PointerState::Contradicts
                 } else if code_changed {
@@ -421,11 +478,11 @@ pub fn source_description(project: &Project, source: &PointerSource) -> String {
             size_id,
         } => {
             let page = project.pages.iter().find(|page| page.id == *page_id);
-            let element = page.and_then(|page| layer_on_page(page, *size_id, *element_id));
-            match (page, element) {
-                (Some(page), Some(element)) => format!(
+            let label = page.and_then(|page| layer_label(page, *size_id, *element_id));
+            match (page, label) {
+                (Some(page), Some(label)) => format!(
                     "layer \"{}\" on page {} ({})",
-                    short(&element.label(), 400),
+                    short(&label, 400),
                     page.name,
                     page.path
                 ),
@@ -478,6 +535,9 @@ fn indexed_element_missing(
     size: Option<Uuid>,
     id: Uuid,
 ) -> bool {
+    if document_layer_on_page(page, size, id).is_some() {
+        return false;
+    }
     let roots = || layer_trees(page, size);
     if roots().any(|roots| roots.iter().take(8).any(|element| element.id == id)) {
         return false;
@@ -513,6 +573,7 @@ impl crate::model::Pointer {
     pub fn is_broken(&self, project: &Project) -> bool {
         self.is_broken_with(project, |page, size_id, id| {
             layer_on_page(page, size_id, id).is_none()
+                && document_layer_on_page(page, size_id, id).is_none()
         })
     }
     fn is_broken_with(
@@ -542,6 +603,29 @@ impl crate::model::Pointer {
             ),
         }
     }
+    pub fn play_action_for_layer(&self, page: Uuid, size: Uuid, layer: Uuid) -> Option<&crate::PlayAction> {
+        if matches!(self.from, PointerSource::Element { page_id, element_id, size_id }
+            if page_id == page && element_id == layer && size_id.is_none_or(|id| id == size))
+        {
+            self.play.as_ref()
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn source_size(&self) -> Option<Uuid> {
+        match self.from {
+            PointerSource::Element { size_id, .. } | PointerSource::Boundary { size_id, .. } => size_id,
+        }
+    }
+
+    pub(crate) fn target_size(&self) -> Option<Uuid> {
+        match self.to {
+            PointerTarget::Element { size_id, .. } | PointerTarget::Boundary { size_id, .. } => size_id,
+            _ => None,
+        }
+    }
+
     pub(crate) fn source_endpoint(&self) -> (Uuid, Option<Uuid>) {
         match self.from {
             crate::model::PointerSource::Element {
@@ -676,7 +760,7 @@ mod conflict_tests {
             crate::Rect { x: 0., y: 0., width: 100., height: 100. },
         );
         group.children = elements;
-        page.sizes[0].elements = vec![group].into();
+        page.sizes[0].replace_legacy_elements(vec![group].into());
         let item_id = Uuid::from_u128(19);
         let url = "https://example.test/".to_owned();
         project.reference.push(crate::model::ReferenceItem {
@@ -708,7 +792,7 @@ mod conflict_tests {
             states.into_iter().filter(|view| view.state == PointerState::Broken).count()
         };
         assert_eq!(check(&project), 0);
-        project.pages[0].sizes[0].elements[0].children.pop();
+        project.pages[0].sizes[0].legacy_elements_mut()[0].children.pop();
         assert_eq!(check(&project), 1);
         project.reference.clear();
         assert_eq!(check(&project), 87);
@@ -729,7 +813,7 @@ mod conflict_tests {
             x: 0., y: 0., width: 20., height: 20.,
         });
         let id = layer.id;
-        page.sizes[2].elements.push(layer);
+        page.sizes[2].legacy_elements_mut().push(layer);
         let mut pointer = Pointer {
             id: Uuid::new_v4(),
             from: PointerSource::Boundary { page_id, size_id: Some(mobile) },
