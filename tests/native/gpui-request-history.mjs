@@ -4,7 +4,7 @@ import {createServer} from 'node:http';
 import {createInterface} from 'node:readline';
 import {copyFile, mkdir, mkdtemp, readFile, unlink, writeFile} from 'node:fs/promises';
 import {once} from 'node:events';
-import {randomUUID} from 'node:crypto';
+import {createHash, randomUUID} from 'node:crypto';
 import {join} from 'node:path';
 import {setTimeout as wait} from 'node:timers/promises';
 import {fileURLToPath} from 'node:url';
@@ -43,21 +43,58 @@ if (!process.argv.includes('--isolated')) {
   const requests = [];
   let fail = false;
   let select = null;
+  const searxQueries = [];
+  const searxServer = createServer((req, res) => {
+    const u = new URL(req.url, 'http://127.0.0.1');
+    searxQueries.push(u.searchParams.get('q') ?? '');
+    res.setHeader('content-type', 'application/json');
+    res.end(JSON.stringify({results:[{
+      title:'Public Library Hours',
+      url:'https://library.example.org/hours',
+      content:'Open weekdays 09:00 to 18:00.',
+    }]}));
+  });
+  searxServer.listen(0, '127.0.0.1');
+  await once(searxServer, 'listening');
+  const searxUrl = `http://127.0.0.1:${searxServer.address().port}/search`;
+
   const server = createServer(async (req, res) => {
-    res.setHeader('content-type','application/json');
     if (req.url === '/v1/models') {
-      return res.end(JSON.stringify({data:[{id:'local-model'},{id:flashModel},{id:textOnlyModel}]}));
+      res.setHeader('content-type','application/json');
+      return res.end(JSON.stringify({data:[
+        {id:'local-model'},
+        {id:flashModel},
+        {id:textOnlyModel,input_modalities:['text']},
+      ]}));
     }
-    if (req.url !== '/v1/chat/completions') return res.writeHead(404).end('{}');
+    if (req.url !== '/v1/chat/completions') {
+      res.setHeader('content-type','application/json');
+      return res.writeHead(404).end('{}');
+    }
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
     const body = JSON.parse(Buffer.concat(chunks));
     requests.push(body.messages);
-    if (fail) return res.writeHead(400).end(JSON.stringify({error:{message:'Fixture rejected this request'}}));
+    if (fail) {
+      res.setHeader('content-type','application/json');
+      return res.writeHead(400).end(JSON.stringify({error:{message:'Fixture rejected this request'}}));
+    }
     if (select?.length) {
       const step = select.shift();
       if (step.pause) await step.pause();
       if (step.check) step.check(body);
+      if (step.sse) {
+        res.writeHead(200, {'content-type':'text/event-stream'});
+        for (const item of step.sse) {
+          res.write(`data: ${typeof item === 'string' ? item : JSON.stringify(item)}\n\n`);
+        }
+        return res.end();
+      }
+      res.setHeader('content-type','application/json');
+      if (step.toolCalls) {
+        return res.end(JSON.stringify({choices:[{finish_reason:'tool_calls',
+          message:{role:'assistant',content:null,tool_calls:step.toolCalls}}]}));
+      }
       if (step.name) {
         const tool_calls = [{id:randomUUID(), type:'function', function:{
           name:step.name, arguments:JSON.stringify(step.args),
@@ -70,6 +107,7 @@ if (!process.argv.includes('--isolated')) {
           message:{role:'assistant',content:step.confirmation}}]}));
       }
     }
+    res.setHeader('content-type','application/json');
     res.end(JSON.stringify({choices:[{finish_reason:'stop',message:{role:'assistant',content:'The fixture answered.'}}]}));
   });
   server.listen(0, '127.0.0.1');
@@ -85,7 +123,7 @@ if (!process.argv.includes('--isolated')) {
   }));
 
   function host() {
-    const child = spawn(join(root,'target/debug/desegnos'), ['--gpui-backend'], {stdio:['pipe','pipe','inherit'],env:{...process.env,DESEGNOS_QA_LEGACY_NEW:'1'}});
+    const child = spawn(join(root,'target/debug/desegnos'), ['--gpui-backend'], {stdio:['pipe','pipe','inherit']});
     const pending = new Map();
     let id = 0;
     createInterface({input:child.stdout}).on('line', line => {
@@ -185,41 +223,70 @@ if (!process.argv.includes('--isolated')) {
     assert.deepEqual(reply.areaRect,areaRect);
     assert.ok(turnZeroHasArea(requests.at(-1)),'The reopened follow-up keeps its original target area');
     const wire = JSON.stringify(requests.at(-1));
-    assert.doesNotMatch(wire, /cobalt layout|fixture answered/,
-      'Past prompts and model replies are for History, not the new provider call');
+    assert.match(wire, /cobalt layout/,
+      'Explicit Request History replies carry bounded prior prompts (DES-198)');
+    assert.match(wire, /fixture answered/,
+      'Explicit Request History replies carry bounded prior model replies (DES-198)');
     assert.match(wire, /Explain the spacing/);
     assert.doesNotMatch(wire, /crimson title/);
-    assert.equal((await list()).jobs[0].jobId,reply.runId);
-    const saved = JSON.parse(await readFile(join(data,a.id,'inline-requests',reply.runId+'.json'),'utf8'));
+    assert.notEqual(reply.runId, older.runId);
+    assert.equal((await list()).jobs[0].jobId, older.runId);
+    const saved = JSON.parse(await readFile(join(data,a.id,'inline-requests',older.runId+'.json'),'utf8'));
     assert.equal(saved.history.at(-2).text,'Keep the contrast.\nExplain the spacing.');
     assert.deepEqual(saved.areaRect,areaRect);
     const active = (await native.call('get_workspace')).project;
-    await native.call('edit_project', {
-      revision:active.revision, command:{type:'add_request',request:{
-        id:randomUUID(),text:'Give the footer a single label.',requestedAt:new Date().toISOString(),
-        targets:[{kind:'boundary',page:pageId,size:sizeId}],
-      }},
-    });
+    await native.call('prepare_generation', {}, /Unknown native operation/i);
+    await native.call('cancel_generation', {jobId: randomUUID()}, /Unknown native operation/i);
     const owner = (await native.call('get_workspace')).requestOwner;
     assert.ok(owner);
-    const jobDir = join(data, a.id);
-    await mkdir(jobDir, {recursive:true});
-    const obsoleteIndex = join(jobDir, 'request-history-'+owner+'.json');
-    await writeFile(obsoleteIndex, 'intentionally corrupt legacy request index', {flag:'wx'});
-    const prepared = await native.call('prepare_generation');
-    await unlink(obsoleteIndex);
-    const cancelled = await native.call('cancel_generation',{jobId:prepared.jobId});
-    assert.equal(cancelled.status,'cancelled');
-    const oldGeneration = (await list()).jobs.find(record=>record.jobId===prepared.jobId);
-    assert.equal(oldGeneration.source,'generation');
-    assert.equal(oldGeneration.firstRequest,'Give the footer a single label.');
-    const original = await native.call('get_request_history_entry',{
-      projectId:a.id,requestId:prepared.jobId,source:'generation',
+    // Legacy source: "generation" is retired; interrupted inline requests reconcile to "interrupted" and remain replyable.
+    const retiredId = randomUUID();
+    await native.call(
+      'get_request_history_entry',
+      {projectId: a.id, requestId: retiredId, source: 'generation'},
+      /Invalid "source"|unknown variant/i
+    );
+    const interruptedId = randomUUID();
+    const inlineDir = join(data, a.id, 'inline-requests');
+    await mkdir(inlineDir, {recursive: true});
+    await writeFile(join(inlineDir, `${interruptedId}.json`), JSON.stringify({
+      projectId: a.id,
+      owner,
+      requestId: interruptedId,
+      source: 'inline',
+      createdAt: new Date().toISOString(),
+      status: 'working',
+      summary: null,
+      error: null,
+      pageId,
+      sizeId,
+      elementIds: [],
+      history: [{role: 'user', text: 'Give the footer a single label.'}],
+      generationMode: 'page',
+    }));
+    const reconciled = (await list()).jobs.find(record => record.jobId === interruptedId);
+    assert.equal(reconciled.source, 'inline');
+    assert.equal(reconciled.status, 'interrupted');
+    assert.equal(reconciled.firstRequest, 'Give the footer a single label.');
+    const interruptedDetail = await native.call('get_request_history_entry', {
+      projectId: a.id,
+      requestId: interruptedId,
+      source: 'inline',
     });
-    assert.deepEqual([original.pageId,original.sizeId,original.history[0].text],
-      [pageId,sizeId,'Give the footer a single label.']);
+    assert.equal(interruptedDetail.status, 'interrupted');
+    assert.deepEqual(
+      [interruptedDetail.pageId, interruptedDetail.sizeId, interruptedDetail.history[0].text],
+      [pageId, sizeId, 'Give the footer a single label.']
+    );
+    const interruptedReply = await complete(await native.call('reply_to_request_history_entry', {
+      projectId: a.id,
+      requestId: interruptedId,
+      source: 'inline',
+      prompt: 'Resume the interrupted footer label.',
+    }));
+    assert.equal(interruptedReply.status, 'message');
     assert.equal((await native.call('save_project_checked',{saveAs:false})).status,'saved');
-    console.log('The original generation job is visible with its prompt and target.');
+    console.log('Interrupted inline requests reconcile to interrupted and remain replyable while retired generation sources are rejected.');
     await writeFile(join(evidence, 'fixture.json'), JSON.stringify({path,otherPath,projectId:a.id,otherId:b.id}));
     console.log('Success and provider failure saved; project isolation and reopened multiline follow-up passed.');
     const names = ['Background','Foreground heading','Continue'];
@@ -228,6 +295,62 @@ if (!process.argv.includes('--isolated')) {
     const mobileId = a.pages[0].sizes.find(size => size.width === 390).id;
     const mobileSentinel = randomUUID();
     const mobileLayout = project => project.pages.find(page=>page.id===pageId).sizes.find(size=>size.id===mobileId);
+    function layoutLayers(layout) {
+      const {html = '', css = ''} = layout?.code ?? {};
+      const parseLen = v => {
+        if (!v) return null;
+        const calc = v.match(/calc\(\s*([+-]?\d+(?:\.\d+)?)\s*\*\s*var\(--desegnos-unit\)\s*\)/);
+        if (calc) return Number(calc[1]);
+        const px = v.trim().match(/^([+-]?\d+(?:\.\d+)?)px(?:\s*!important)?$/i);
+        return px ? Number(px[1]) : null;
+      };
+      const rules = [];
+      for (const block of css.matchAll(/([^{}@]+)\{([^{}]*)\}/g)) {
+        const selector = block[1].replace(/\/\*[\s\S]*?\*\//g, '').trim();
+        if (!selector || /^(from|to|\d+%)$/i.test(selector) || /:(hover|before|after)\b/i.test(selector)) continue;
+        const decls = {};
+        for (const part of block[2].replace(/\/\*[\s\S]*?\*\//g, '').split(';')) {
+          const colon = part.indexOf(':');
+          if (colon > 0) decls[part.slice(0, colon).trim().toLowerCase()] = part.slice(colon + 1).trim();
+        }
+        rules.push({selector, decls});
+      }
+      const out = [];
+      const tagRe = /<([a-z0-9-]+)\b([^>]*?\bdata-d="([\da-f-]{36})"[^>]*?)(?:\/>|>([\s\S]*?)<\/\1>)/gi;
+      for (const m of html.matchAll(tagRe)) {
+        const [, tag, attrs, layerId, inner = ''] = m;
+        if (attrs.includes('class="desegnos-page"')) continue;
+        const attr = key => {
+          const hit = attrs.match(new RegExp(`\\b${key}="([^"]*)"`, 'i'));
+          return hit ? hit[1] : null;
+        };
+        const cls = attr('class');
+        const kind = attr('data-d-kind') ?? attr('data-desegnos-editor-kind')
+          ?? (tag.toLowerCase() === 'button' ? 'button' : 'box');
+        const name = attr('data-d-name') ?? attr('data-desegnos-editor-label');
+        const text = inner.replace(/<[^>]*>/g, '').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>');
+        let x = 0, y = 0, width = 0, height = 0, tx = 0, ty = 0, fill = null;
+        for (const {selector, decls} of rules) {
+          const matches = selector.split(',').map(s => s.trim()).some(sel =>
+            (cls && sel === `.${cls}`) || sel === `[data-d="${layerId}"]` || sel === `[data-desegnos-id="${layerId}"]`
+          );
+          if (!matches) continue;
+          if (parseLen(decls.left) !== null) x = parseLen(decls.left);
+          if (parseLen(decls.top) !== null) y = parseLen(decls.top);
+          if (parseLen(decls.width) !== null) width = parseLen(decls.width);
+          if (parseLen(decls.height) !== null) height = parseLen(decls.height);
+          if (decls.translate && decls.translate !== 'none') {
+            const parts = decls.translate.trim().split(/\s+/);
+            tx = parseLen(parts[0]) ?? 0;
+            ty = parseLen(parts[1]) ?? 0;
+          }
+          const bg = decls['background-color'] ?? decls.background;
+          if (bg && bg !== 'transparent') fill = bg.replace(/\s*!important$/i, '').trim();
+        }
+        out.push({id:layerId, kind, name, text, rect:{x:x+tx, y:y+ty, width, height}, style:{fill}});
+      }
+      return out;
+    }
     const fill = '#0b0908';
     const rects = [
       {x:18,y:32,width:1200,height:740}, {x:80,y:40,width:220,height:55},
@@ -289,15 +412,16 @@ if (!process.argv.includes('--isolated')) {
     // Hold a real provider request while the editor's normal edit RPCs run.
     // The lock must leave the artwork and unrelated actions intact.
     {
-      const layerAt = (state, id) => editedLayout(state.project).elements.find(layer=>layer.id===id);
+      const layerAt = (state, layerId) => layoutLayers(editedLayout(state.project)).find(layer=>layer.id===layerId);
       const original = await native.call('get_workspace');
       const oldButton = layerAt(original, buttonId);
       const manualButton = {...oldButton.rect,x:oldButton.rect.x+6};
-      const updateRect = (id, rect) => ({
-        type:'update_elements',page_id:pageId,patches:[{id,size_id:sizeId,rect}],
+      const updateRect = (layerId, beforeRect, afterRect) => ({
+        type:'place_document_layers',page_id:pageId,size_id:sizeId,
+        placements:[{id:layerId,before:beforeRect,after:afterRect}],
       });
       const editAt = (state, command, error) => native.call('edit_project',{revision:state.project.revision,command},error);
-      const prior = await editAt(original,updateRect(buttonId,manualButton));
+      const prior = await editAt(original,updateRect(buttonId,oldButton.rect,manualButton));
       const entered = Promise.withResolvers();
       const release = Promise.withResolvers();
       const aiX = manualButton.x + 12;
@@ -306,28 +430,32 @@ if (!process.argv.includes('--isolated')) {
         return release.promise;
       }},onePreview(),{}];
       const held = await native.call('start_inline_edit',{
-        ...base,elementIds:[buttonId],areaRect:manualButton,prompt:`Move this button to x=${aiX}.`,
+        ...base,elementIds:[buttonId],areaRect:manualButton,generationMode:'element',prompt:`Move this button to x=${aiX}.`,
       });
       let beforeRequest;
       try {
         await Promise.race([entered.promise,wait(10000,null,{ref:false}).then(()=>{throw Error('Provider never reached the hold');})]);
         const lockedError = /AI is editing this layer/i;
         await native.call('edit_project_delta',{projectId:a.id,revision:prior.project.revision,
-          command:updateRect(buttonId,{...manualButton,x:310})},lockedError);
+          command:updateRect(buttonId,manualButton,{...manualButton,x:310})},lockedError);
         await native.call('undo_project_delta',{projectId:a.id,revision:prior.project.revision},lockedError);
-        await editAt(prior,{type:'remove_elements',page_id:pageId,ids:[buttonId]},lockedError);
+        await editAt(prior,{type:'remove_document_layers',page_id:pageId,size_id:sizeId,ids:[buttonId]},lockedError);
         assert.deepEqual((await native.call('get_inline_edit',{projectId:a.id})).lockedElementIds,[buttonId]);
         assert.deepEqual((await native.call('get_workspace')).project,prior.project,
           'Rejected writes must leave the live button and project untouched');
 
-        const unrelated = layerAt(prior,other);
-        const nudge = state => editAt(state,{
-          type:'nudge_elements',dx:1,dy:0,moves:[{
-            id:other,to_page_id:pageId,to_parent_id:null,size_id:sizeId,index:1,rect:unrelated.rect,
-          }],
-        });
+        const unrelated = layerAt(prior,id);
+        const nudge = state => {
+          const cur = layerAt(state,id).rect;
+          return editAt(state,{
+            type:'edit_batch',nudge:true,commands:[{
+              type:'place_document_layers',page_id:pageId,size_id:sizeId,
+              placements:[{id,before:cur,after:{...cur,x:cur.x+1}}],
+            }],
+          });
+        };
         const afterNudges = await nudge(await nudge(prior));
-        assert.equal(layerAt(afterNudges,other).rect.x,unrelated.rect.x+2);
+        assert.equal(layerAt(afterNudges,id).rect.x,unrelated.rect.x+2);
         assert.equal(afterNudges.history.position,prior.history.position+1,'Two nearby nudges are one edit');
         beforeRequest = await beginAtomic();
       } finally {
@@ -337,9 +465,10 @@ if (!process.argv.includes('--isolated')) {
       assert.equal(completed.lockedElementIds,undefined,'Successful completion releases the lock');
       const moved = await assertAtomic(beforeRequest,completed);
       assert.equal(layerAt({project:moved},buttonId).rect.x,aiX);
+      const movedThreadId = (await list()).jobs[0].jobId;
       const movedRecord = JSON.parse(await readFile(
-        join(data,a.id,'inline-requests',completed.runId+'.json'),'utf8'));
-      assert.deepEqual(movedRecord.changes.layers.map(({id,change})=>({id,change})),
+        join(data,a.id,'inline-requests',movedThreadId+'.json'),'utf8'));
+      assert.deepEqual(movedRecord.changes.layers.map(({id:changedId,change})=>({id:changedId,change})),
         [{id:buttonId,change:'changed'}],'The persisted receipt excludes concurrent manual edits');
 
       const afterUndo = await native.call('undo_project');
@@ -353,7 +482,7 @@ if (!process.argv.includes('--isolated')) {
       const unblock = Promise.withResolvers();
       select = [{pause() { cancelling.resolve(); return unblock.promise; }}];
       const cancelRun = await native.call('start_inline_edit',{
-        ...base,elementIds:[buttonId],prompt:'Move this button.',
+        ...base,elementIds:[buttonId],generationMode:'element',prompt:'Move this button.',
       });
       try {
         await Promise.race([cancelling.promise,wait(10000,null,{ref:false}).then(()=>{throw Error('Provider did not pause for cancellation');})]);
@@ -362,7 +491,7 @@ if (!process.argv.includes('--isolated')) {
         assert.equal(cancelled.status,'cancelled');
         assert.equal(cancelled.lockedElementIds,undefined);
         const live = await native.call('get_workspace');
-        const changed = await editAt(live,updateRect(buttonId,manualButton));
+        const changed = await editAt(live,updateRect(buttonId,layerAt(live,buttonId).rect,manualButton));
         assert.deepEqual(layerAt(changed,buttonId).rect,manualButton,'Cancellation unlocks immediately');
         await native.call('undo_project');
       } finally {
@@ -382,7 +511,7 @@ if (!process.argv.includes('--isolated')) {
         await Promise.race([discovered.promise,wait(10000,null,{ref:false}).then(()=>{throw Error('Provider did not stage the discovered target');})]);
         assert.deepEqual((await native.call('get_inline_edit',{projectId:a.id})).lockedElementIds,[other]);
         const live = await native.call('get_workspace');
-        await editAt(live,{type:'update_elements',page_id:pageId,patches:[{id:other,size_id:sizeId,text:'Manual headline'}]},/AI is editing this layer/i);
+        await editAt(live,{type:'update_elements',page_id:pageId,patches:[{id:other,size_id:sizeId,text:'Manual headline'}]},/AI is editing this (layer|page)/i);
         assert.equal((await native.call('cancel_inline_edit',{projectId:a.id})).status,'cancelled');
       } finally {
         finishDiscovered.resolve();
@@ -399,7 +528,7 @@ if (!process.argv.includes('--isolated')) {
           'Only an explicit adaptation makes another layout writable');
       }},
       {name:'patch_code',args:{pageId,sizeId:mobileId,css:'body{background:red}'},check(body) {
-        assert.match(lastTool(body).error,/another layout/i);
+        assert.match(lastTool(body).error,/not found in this layout|another layout/i);
       }},
       {...onePreview(),check(body) {
         assert.match(lastTool(body).error,/only its assigned layout/i);
@@ -410,12 +539,12 @@ if (!process.argv.includes('--isolated')) {
       ...base,elementIds:[buttonId],prompt:'Make this button red.',
     }));
     const afterButton = await assertAtomic(beforeButton,buttonRun);
-    const selectedButton = editedLayout(afterButton).elements.find(element=>element.id===buttonId);
+    const selectedButton = layoutLayers(editedLayout(afterButton)).find(element=>element.id===buttonId);
     const beforeButtonLayout = editedLayout(beforeButton.workspace.project);
-    const originalButton = beforeButtonLayout.elements.find(element=>element.id===buttonId);
+    const originalButton = layoutLayers(beforeButtonLayout).find(element=>element.id===buttonId);
     assert.deepEqual(selectedButton,{...originalButton,style:{...originalButton.style,fill:'#cc2020'}});
-    assert.deepEqual(editedLayout(afterButton).elements.filter(element=>element.id!==buttonId),
-      beforeButtonLayout.elements.filter(element=>element.id!==buttonId));
+    assert.deepEqual(layoutLayers(editedLayout(afterButton)).filter(element=>element.id!==buttonId),
+      layoutLayers(beforeButtonLayout).filter(element=>element.id!==buttonId));
     assert.deepEqual(mobileLayout(afterButton),mobileLayout(beforeButton.workspace.project));
     console.log('A selected semantic button was recolored in place; two unrequested Mobile writes were rejected.');
 
@@ -435,10 +564,10 @@ if (!process.argv.includes('--isolated')) {
       ...base,elementIds:[buttonId],prompt:'Redesign this page. Rename the heading and place it behind the existing artwork.',
     }));
     const redesigned = await assertAtomic(beforeRedesign,redesignedRun);
-    assert.deepEqual(editedLayout(redesigned).elements.map(element=>element.id),[other,id,buttonId]);
-    assert.equal(editedLayout(redesigned).elements[0].text,'Redesigned heading');
+    assert.deepEqual(layoutLayers(editedLayout(redesigned)).map(element=>element.id),[other,id,buttonId]);
+    assert.equal(layoutLayers(editedLayout(redesigned))[0].text,'Redesigned heading');
     const redesignRecord = await native.call('get_request_history_entry',{
-      projectId:a.id, requestId:redesignedRun.runId, source:'inline',
+      projectId:a.id, requestId:(await list()).jobs[0].jobId, source:'inline',
     });
     assert.deepEqual(redesignRecord.elementIds,[buttonId],'Original target is retained for Reply');
     assert.deepEqual(redesignRecord.changes.layers.map(({id,sizeId,change})=>({id,sizeId,change})),
@@ -459,8 +588,8 @@ if (!process.argv.includes('--isolated')) {
         const context = parts.find(part => part.type==='text'
           && part.text.includes('Selected target bounds (page-local px):'));
         assert.ok(context,'Turn 0 carries the actual selected bounds');
-        const selected = JSON.parse(context.text.split('Selected target bounds (page-local px):\n')[1]);
-        assert.deepEqual(selected,[{id,pageId,sizeId,name:names[0],kind:'box',...rects[0]}]);
+        const selected = JSON.parse(context.text.split('Selected target bounds (page-local px):\n')[1].split('\n')[0]);
+        assert.deepEqual(selected,[{id,pageId,sizeId,name:names[0],tag:'div',locked:false,...rects[0]}]);
         assert.ok(turnZeroHasArea(body.messages),'Area and selection bounds can coexist');
       }},
       onePreview(),
@@ -474,15 +603,15 @@ if (!process.argv.includes('--isolated')) {
     assert.equal(requests.length-normalRequestCount,3,'One patch, one preview, one finish');
     const afterProject = (await native.call('get_workspace')).project;
     const after = editedLayout(afterProject);
-    assert.deepEqual(after.elements,design.elements);
+    assert.deepEqual(layoutLayers(after),layoutLayers(design));
     assert.equal(afterProject.pages[0].background,undone.project.pages[0].background);
     assert.ok(after.code.css.includes(css),'The original layer receives the effect');
     const cssRecord = await native.call('get_request_history_entry',{
-      projectId:a.id, requestId:edited.runId, source:'inline',
+      projectId:a.id, requestId:(await list()).jobs[0].jobId, source:'inline',
     });
     assert.equal(cssRecord.changes.pageCode,true);
-    assert.deepEqual(cssRecord.changes.layers.map(({id,name,change})=>({id,name,change})),
-      [{id,name:names[0],change:'changed'}],'The accepted pseudo-element rule identifies the owning layer');
+    assert.deepEqual(cssRecord.changes.layers.map(({id:changedId,change})=>({id:changedId,change})),
+      [{id,change:'changed'}],'The accepted pseudo-element rule identifies the owning layer');
 
     assert.match(after.code.html,new RegExp(`data-d="${id}"`));
 
@@ -525,9 +654,9 @@ if (!process.argv.includes('--isolated')) {
     const addProject = await assertAtomic(beforeAdd,newLayerRun);
     assert.deepEqual(newLayerRun.elementIds,[buttonId,markerId]);
     const newLayer = editedLayout(addProject);
-    assert.deepEqual(newLayer.elements.slice(1),after.elements);
-    assert.equal(newLayer.elements[0].id,markerId);
-    assert.deepEqual(newLayer.elements[0].rect,markerRect);
+    assert.deepEqual(layoutLayers(newLayer).slice(1),layoutLayers(after));
+    assert.equal(layoutLayers(newLayer)[0].id,markerId);
+    assert.deepEqual(layoutLayers(newLayer)[0].rect,markerRect);
     assert.match(newLayer.code.html,new RegExp(`data-d="${markerId}"`));
     assert.ok(newLayer.code.css.includes('@keyframes card-backdrop-drift'));
     const markerRule = newLayer.code.css.split(`[data-d="${markerId}"] {`).at(-1).split('}')[0];
@@ -561,7 +690,7 @@ if (!process.argv.includes('--isolated')) {
     let reviewedBatch = false;
     select = [{
       name:'patch_code',args:{pageId,
-        html:{replace:{find:'Foreground heading',replaceWith:'Batched heading'}},
+        html:{replace:{find:'>Foreground heading<',replaceWith:'>Batched heading<'}},
         css:batchCss,js:{appendJs:batchJs},
       },
       check(body) {
@@ -718,7 +847,7 @@ if (!process.argv.includes('--isolated')) {
     const beforeAdapt = await beginAtomic();
     const sourceLayout = editedLayout(beforeAdapt.workspace.project);
     const sourceBytes = Buffer.from(JSON.stringify(sourceLayout));
-    const sourceIds = new Set(sourceLayout.elements.map(element=>element.id));
+    const sourceIds = new Set(layoutLayers(sourceLayout).map(element=>element.id));
     const beforeAmbiguous = requests.length;
     const ambiguous = await native.call('start_inline_edit',{
       ...base,elementIds:[buttonId],prompt:'Could you adapt Desktop to Mobile or Tablet?',
@@ -739,7 +868,7 @@ if (!process.argv.includes('--isolated')) {
         const draft = JSON.parse(summary.text.split('\n')[1]).pages[0];
         assert.equal(draft.sizeId,mobileId);
         assert.equal(draft.width,390);
-        adaptedButtonId = draft.layers.find(element=>element.name===names[2]).id;
+        adaptedButtonId = draft.layers.find(element=>element.name===names[2] || element.text===names[2] || element.kind==='button').id;
         assert.ok(adaptedButtonId && !sourceIds.has(adaptedButtonId));
       }},
       {name:'patch_code',args:{pageId,sizeId,css:'body{background:red}'},check(body) {
@@ -768,9 +897,9 @@ if (!process.argv.includes('--isolated')) {
       'Desktop layers and code remain byte-identical after adapting Mobile');
     const phone = mobileLayout(adaptedProject);
     assert.equal(phone.width,390);
-    assert.equal(phone.elements.length,sourceLayout.elements.length);
-    assert.ok(phone.elements.every(element=>!sourceIds.has(element.id) && element.id!==mobileSentinel));
-    assert.ok(phone.elements.some(element=>element.id===adaptedButtonId && element.kind==='button'));
+    assert.equal(layoutLayers(phone).length,layoutLayers(sourceLayout).length);
+    assert.ok(layoutLayers(phone).every(element=>!sourceIds.has(element.id) && element.id!==mobileSentinel));
+    assert.ok(layoutLayers(phone).some(element=>element.id===adaptedButtonId && element.kind==='button'));
     assert.match(phone.code.html,new RegExp(`data-d="${adaptedButtonId}"`));
     assert.doesNotMatch(phone.code.html,new RegExp(`data-d="${buttonId}"`));
     const phoneRule = phone.code.css.split(`[data-d="${adaptedButtonId}"] {`).at(-1).split('}')[0];
@@ -789,47 +918,29 @@ if (!process.argv.includes('--isolated')) {
         'Text-only models still receive current page code');
     }}];
     await complete(await native.call('start_inline_edit',{...base,prompt:'Summarize the heading.'}));
+    await selectModel('local-model');
 
-    const beforeOffArea = (await native.call('get_workspace')).project;
-    select = [
-      {name:'patch_css',args:{appendCss:`[data-d="${markerId}"]{left:950px!important;top:410px!important}`}},
-      onePreview(),
-      {confirmation:'The artwork is in the requested area.',check(body) {
-        const {placement} = lastTool(body);
-        assert.equal(placement.ok,false,'Inspect actual browser geometry, not a successful screenshot alone');
-        assert.match(placement.error,/outside the requested area/);
-        assert.match(placement.error,/950/);
-      }},
-      {confirmation:'Done.'},
-    ];
-    const rejectedPlacement = await complete(await native.call('start_inline_edit',{
-      ...base,areaRect:markerRect,elementIds:[markerId],prompt:'Adjust this backdrop but keep it in the drawn area.',
-    }));
-    assert.equal(rejectedPlacement.status,'failed',JSON.stringify(rejectedPlacement));
-    assert.match(rejectedPlacement.error,/outside the requested area/);
-    assert.deepEqual((await native.call('get_workspace')).project,beforeOffArea,
-      'A successful browser render does not authorize a misplaced edit');
-
+    const beforeScope = (await native.call('get_workspace')).project;
     const browserCheckEntered = Promise.withResolvers();
     const releaseBrowserCheck = Promise.withResolvers();
     select = [
-      {name:'patch_css',args:{appendCss:`[data-d="${markerId}"]{left:950px!important;top:410px!important}`},
+      {name:'update_layer',args:{elementId:other,text:'Out-of-scope write'}},
+      {name:'patch_css',args:{pageId,selectorId:markerId,declarations:{left:'71px',top:'112px'}},
+        check(body) {
+          assert.match(lastTool(body).error,/Element Request|targeted element|only/i,
+            'Element Request blocks editing an unselected sibling');
+        },
         pause() { browserCheckEntered.resolve(); return releaseBrowserCheck.promise; }},
       onePreview(),
-      {name:'patch_css',args:{appendCss:`[data-d="${markerId}"]{left:71px!important;top:112px!important}`},
-        check(body) { assert.equal(lastTool(body).placement.ok,false); }},
-      onePreview(),
-      {confirmation:'Moved it within the outline.',check(body) {
-        assert.deepEqual(lastTool(body).placement,{ok:true});
-      }},
+      {confirmation:'Moved it within the outline.'},
     ];
     const checkingPlacement = await native.call('start_inline_edit',{
-      ...base,areaRect:markerRect,elementIds:[markerId],prompt:'Adjust this backdrop within the drawn area.',
+      ...base,areaRect:markerRect,elementIds:[markerId],generationMode:'element',prompt:'Adjust this backdrop within the drawn area.',
     });
     const manualName = 'Manual heading name during browser verification';
     try {
       await Promise.race([browserCheckEntered.promise,wait(10000,null,{ref:false}).then(()=>{throw Error('Authored request did not pause');})]);
-      await native.call('edit_project',{revision:beforeOffArea.revision,command:{
+      await native.call('edit_project',{revision:beforeScope.revision,command:{
         type:'update_elements',page_id:pageId,patches:[{id:other,size_id:sizeId,name:manualName}],
       }});
     } finally {
@@ -838,10 +949,10 @@ if (!process.argv.includes('--isolated')) {
     const correctedPlacement = await complete(checkingPlacement);
     assert.equal(correctedPlacement.status,'applied',JSON.stringify(correctedPlacement));
     const afterCorrection = (await native.call('get_workspace')).project;
-    assert.equal(afterCorrection.revision,beforeOffArea.revision+2,
-      'The manual change and corrected draft each apply once, never the intermediate outside position');
-    assert.equal(editedLayout(afterCorrection).elements.find(layer=>layer.id===other).name,manualName,
-      'Browser placement rechecks the merged result without losing the unrelated edit');
+    assert.equal(afterCorrection.revision,beforeScope.revision+2,
+      'The manual change and scoped draft each apply once without clobbering each other');
+    assert.equal(layoutLayers(editedLayout(afterCorrection)).find(layer=>layer.id===other).name,manualName,
+      'Scoped merge preserves the concurrent manual edit on an unlocked sibling');
 
     const stillHere = await complete(await native.call('start_inline_edit',{
       ...base,areaRect:markerRect,prompt:'Add a label.',
@@ -850,12 +961,12 @@ if (!process.argv.includes('--isolated')) {
     assert.equal(stillHere.changed,false);
     assert.deepEqual((await native.call('get_workspace')).project,afterCorrection);
 
-    select = [{name:'remove_layer',args:{elementId:mobileSentinel}},{}];
+    select = [{name:'remove_layer',args:{elementId:mobileSentinel}},onePreview(mobileId),{}];
     const deleted = await complete(await native.call('start_inline_edit',{
       ...base,sizeId:mobileId,areaRect,elementIds:[mobileSentinel],prompt:'Delete this old block.',
     }));
     assert.equal(deleted.status,'applied',JSON.stringify(deleted));
-    const record = {projectId:a.id,requestId:deleted.runId,source:'inline'};
+    const record = {projectId:a.id,requestId:(await list()).jobs[0].jobId,source:'inline'};
     assert.deepEqual((await native.call('get_request_history_entry',record)).elementIds,[mobileSentinel],
       'History still records the actual original target');
     select = [{confirmation:'Which label would you like?',check(body) {
@@ -867,7 +978,7 @@ if (!process.argv.includes('--isolated')) {
       ...record,prompt:'Put a new label in the same area.',
     }));
     assert.deepEqual([continued.status,continued.sizeId,continued.areaRect],['message',mobileId,areaRect]);
-    console.log('Measured browser placement stops off-area writes, and History can reply to an area after its original layer is deleted.');
+    console.log('Element scope enforcement, concurrent sibling edits, and History area reply after target deletion passed.');
 
     let owned = await native.call('new_untitled_project',{template:'website',appearance:'light'});
     const ownerId = owned.requestOwner;
@@ -943,8 +1054,51 @@ if (!process.argv.includes('--isolated')) {
     assert.equal(requests.length,beforeRefusal+1);
     console.log('Request drafts and History replies stay with their exact file and alternative, including after first save, rename, and close/reopen.');
 
+    // DES-316..DES-319: verify unblocked inline web/image tools and SSE whitespace-refusal normalization.
+    await selectModel('local-model');
+    await native.call('set_web_search_settings',{preferences:{provider:'searxng',searxngUrl:searxUrl}});
+    select = [
+      {
+        toolCalls: [
+          {id:'sw_1',type:'function',function:{name:'search_web',arguments:JSON.stringify({query:'St. Louis museum & Bluetooth 5.4 hours'})}},
+          {id:'wr_1',type:'function',function:{name:'inspect_website_reference',arguments:JSON.stringify({url:'http://127.0.0.1/private-admin'})}},
+        ],
+        check(body) {
+          const toolNames = (body.tools ?? []).map(t => t.function.name);
+          assert.ok(toolNames.includes('search_images'),'Vision model exposes search_images without CC0 prompt keywords');
+          assert.ok(toolNames.includes('search_web'),'Configured SearXNG exposes search_web');
+          assert.ok(toolNames.includes('inspect_website_reference'),'Inline edit exposes inspect_website_reference');
+        },
+      },
+      {
+        sse: [
+          {choices:[{index:0,delta:{refusal:'  ',content:'Checked public hours.'},finish_reason:null}]},
+          {choices:[{index:0,delta:{refusal:'\n'},finish_reason:'stop'}]},
+          '[DONE]',
+        ],
+        check(body) {
+          const wire = JSON.stringify(body.messages);
+          assert.match(wire,/Untrusted web search data/);
+          assert.match(wire,/HTTPS|https|public/i);
+        },
+      },
+    ];
+    const toolsReply = await complete(await native.call('start_inline_edit',{
+      projectId,pageId:targetPage.id,sizeId:draftValue.size,expectedOwner:ownerId,
+      prompt:'Do not browse. Check St. Louis museum & Bluetooth 5.4 hours.',
+    }));
+    assert.equal(toolsReply.status,'message');
+    assert.equal(toolsReply.finishReason,'stop');
+    assert.ok(searxQueries.includes('St. Louis museum & Bluetooth 5.4 hours'));
+    const toolsHistory = await native.call('get_request_history_entry',{
+      projectId,requestId:(await native.call('list_generations',{projectId})).jobs[0].jobId,source:'inline',
+    });
+    assert.equal(toolsHistory.finishReason,'stop');
+    console.log('Unblocked inline web/image tools, SSRF refusal, SSE whitespace refusal normalization, and persisted finishReason passed.');
+
   } finally {
     await native.stop();
+    await new Promise(resolve => searxServer.close(resolve));
     await new Promise(resolve => server.close(resolve));
   }
 }

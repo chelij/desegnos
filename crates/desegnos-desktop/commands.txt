@@ -29,17 +29,9 @@ export::close_preview
 fonts::resolve_canvas_font
 fonts::list_canvas_fonts
 fonts::load_canvas_font
-generation::prepare_generation
-generation::get_generation
 generation::list_generations
 generation::get_request_history_entry
 generation::reply_to_request_history_entry
-generation::get_past_generation
-generation::start_generation
-generation::retry_generation
-generation::cancel_generation
-generation::discard_generation
-generation::apply_generation
 inline_edit::start_inline_edit
 inline_edit::get_inline_edit
 inline_edit::cancel_inline_edit

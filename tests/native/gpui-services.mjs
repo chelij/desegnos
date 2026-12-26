@@ -56,7 +56,8 @@ if(!process.argv.includes('--isolated')){
   assert.equal((await call('get_app_settings')).editorUiScale,null);
   let searchSettings=await call('get_web_search_settings');
   assert.equal(searchSettings.preferences.provider,'automatic');
-  assert.equal(searchSettings.automaticProvider,'temporary');
+  assert.equal(searchSettings.automaticProvider,null);
+  await assert.rejects(call('search_web_reference',{query:'unconfigured automatic',context:randomUUID()}),e=>/No web search provider is configured/i.test(e.message));
   await assert.rejects(call('set_web_search_settings',{preferences:{provider:'searxng',searxngUrl:'https://name:password@search.example'}}));
   await assert.rejects(call('set_web_search_settings',{preferences:{provider:'temporary'},key:'fixture-must-not-be-saved'}));
   let searchPath;

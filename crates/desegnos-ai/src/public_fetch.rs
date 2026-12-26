@@ -29,6 +29,7 @@ pub(crate) enum FetchError {
     TooLarge,
     Stalled,
     TooManyRedirects,
+    Cancelled,
 }
 impl std::fmt::Display for FetchError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -51,6 +52,7 @@ impl std::fmt::Display for FetchError {
             Self::TooLarge => "is too large",
             Self::Stalled => "stopped responding",
             Self::TooManyRedirects => "redirected too many times",
+            Self::Cancelled => "was cancelled",
         })
     }
 }
@@ -91,8 +93,23 @@ impl PublicFetcher {
         &self,
         request: FetchRequest<'_>,
     ) -> Result<(Vec<u8>, String, Url), FetchError> {
+        self.document_with_cancel(request, &crate::CancellationToken::default())
+            .await
+    }
+
+    pub async fn document_with_cancel(
+        &self,
+        request: FetchRequest<'_>,
+        cancellation: &crate::CancellationToken,
+    ) -> Result<(Vec<u8>, String, Url), FetchError> {
+        if cancellation.is_cancelled() {
+            return Err(FetchError::Cancelled);
+        }
         let mut url = Url::parse(request.url).map_err(|_| FetchError::InvalidAddress)?;
         for _ in 0..=2 {
+            if cancellation.is_cancelled() {
+                return Err(FetchError::Cancelled);
+            }
             if request
                 .host_lock
                 .is_some_and(|host| url.host_str() != Some(host))
@@ -108,8 +125,10 @@ impl PublicFetcher {
                 .ok_or(FetchError::NoHost)?
                 .trim_matches(['[', ']']);
             let port = url.port_or_known_default().ok_or(FetchError::NoPort)?;
-            let addresses: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
+            let addresses: Vec<SocketAddr> = cancellation
+                .run_until_cancelled(tokio::net::lookup_host((host, port)))
                 .await
+                .ok_or(FetchError::Cancelled)?
                 .map_err(|_| FetchError::NotFound)?
                 .take(MAX_RESOLVED_ADDRESSES + 1)
                 .collect();
@@ -127,11 +146,15 @@ impl PublicFetcher {
                 .connect_timeout(crate::net::PUBLIC_CONNECT_TIMEOUT)
                 .build()
                 .map_err(|_| FetchError::CouldNotRequest)?;
-            let mut response = client
-                .get(url.clone())
-                .header("Accept", request.mimes.join(","))
-                .send()
+            let mut response = cancellation
+                .run_until_cancelled(
+                    client
+                        .get(url.clone())
+                        .header("Accept", request.mimes.join(","))
+                        .send(),
+                )
                 .await
+                .ok_or(FetchError::Cancelled)?
                 .map_err(|_| FetchError::NoResponse)?;
             if response.status().is_redirection() {
                 url = url
@@ -168,11 +191,12 @@ impl PublicFetcher {
             let bytes = crate::net::bounded_body(
                 &mut response,
                 request.limit,
-                &crate::CancellationToken::default(),
+                cancellation,
                 tokio::time::Instant::now() + crate::net::PUBLIC_FETCH_TIMEOUT,
             )
             .await
             .map_err(|error| match error.kind {
+                crate::ErrorKind::Cancelled => FetchError::Cancelled,
                 crate::ErrorKind::OutputLimit => FetchError::TooLarge,
                 _ => FetchError::Stalled,
             })?

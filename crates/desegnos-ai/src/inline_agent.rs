@@ -29,9 +29,36 @@ pub struct AgentToolCall {
 #[derive(Debug, Clone)]
 pub struct AgentTurnResponse {
     pub content: Option<String>,
+    pub refusal: Option<String>,
     pub tool_calls: Vec<AgentToolCall>,
     pub finish_reason: Option<String>,
     pub usage: Option<TokenUsage>,
+    pub usage_complete: bool,
+}
+
+impl AgentTurnResponse {
+    pub fn is_refusal(&self) -> bool {
+        if self.refusal.is_some() {
+            return true;
+        }
+        self.finish_reason.as_deref().is_some_and(|reason| {
+            matches!(
+                reason.to_ascii_lowercase().as_str(),
+                "refusal"
+                    | "content_filter"
+                    | "safety"
+                    | "prohibited_content"
+                    | "blocklist"
+                    | "spii"
+            )
+        })
+    }
+
+    pub fn is_length_cutoff(&self) -> bool {
+        self.finish_reason.as_deref().is_some_and(|reason| {
+            reason.eq_ignore_ascii_case("length") || reason.eq_ignore_ascii_case("max_tokens")
+        })
+    }
 }
 
 pub fn png_to_preview_data_uri(png_bytes: &[u8], max_edge: u32) -> Option<String> {
@@ -335,11 +362,20 @@ fn parse_anthropic_response(parsed: &Value) -> Result<AgentTurnResponse, String>
         other => other.to_owned(),
     });
 
+    let refusal = (finish_reason.as_deref() == Some("refusal"))
+        .then(|| content.clone().unwrap_or_default());
+    let usage = AnthropicUsage::default()
+        .absorb(&parsed["usage"])
+        .map_err(inline_error)?;
+    let usage_complete = usage.is_some();
+
     Ok(AgentTurnResponse {
         content,
+        refusal,
         tool_calls,
         finish_reason,
-        usage: AnthropicUsage::default().absorb(&parsed["usage"]).map_err(inline_error)?,
+        usage,
+        usage_complete,
     })
 }
 
@@ -354,6 +390,15 @@ fn parse_openai_response(parsed: &Value) -> Result<AgentTurnResponse, String> {
         .map(str::trim)
         .filter(|text| !text.is_empty())
         .map(str::to_owned);
+
+    let refusal = match message.get("refusal") {
+        Some(Value::String(text)) => {
+            let trimmed = text.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        }
+        Some(other) if !other.is_null() => Some(other.to_string()),
+        _ => None,
+    };
 
     let mut tool_calls = Vec::new();
     if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
@@ -382,16 +427,23 @@ fn parse_openai_response(parsed: &Value) -> Result<AgentTurnResponse, String> {
         }
     }
 
-    let finish_reason = parsed
+    let mut finish_reason = parsed
         .pointer("/choices/0/finish_reason")
         .and_then(Value::as_str)
         .map(str::to_owned);
+    if refusal.is_some() && matches!(finish_reason.as_deref(), None | Some("stop")) {
+        finish_reason = Some("refusal".to_owned());
+    }
+    let usage = chat_usage(parsed).map_err(inline_error)?;
+    let usage_complete = usage.is_some();
 
     Ok(AgentTurnResponse {
         content,
+        refusal,
         tool_calls,
         finish_reason,
-        usage: chat_usage(parsed).map_err(inline_error)?,
+        usage,
+        usage_complete,
     })
 }
 
@@ -406,9 +458,12 @@ struct PartialToolCall {
 #[derive(Default)]
 struct OpenAiStreamAssembler {
     content: String,
+    refusal: String,
+    saw_refusal: bool,
     tool_calls: std::collections::BTreeMap<usize, PartialToolCall>,
     finish_reason: Option<String>,
     usage: Option<TokenUsage>,
+    saw_usage: bool,
     saw_event: bool,
 }
 
@@ -426,6 +481,7 @@ impl OpenAiStreamAssembler {
         self.saw_event = true;
         if let Some(usage) = chat_usage(&parsed).map_err(inline_error)? {
             self.usage = Some(usage);
+            self.saw_usage = true;
         }
         if let Some(choice) = parsed.pointer("/choices/0") {
             if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str)
@@ -436,6 +492,17 @@ impl OpenAiStreamAssembler {
             if let Some(delta) = choice.get("delta") {
                 if let Some(text) = delta.get("content").and_then(Value::as_str) {
                     self.content.push_str(text);
+                }
+                match delta.get("refusal") {
+                    Some(Value::String(text)) if !text.is_empty() => {
+                        self.saw_refusal = true;
+                        self.refusal.push_str(text);
+                    }
+                    Some(other) if !other.is_null() && !other.is_string() => {
+                        self.saw_refusal = true;
+                        self.refusal.push_str(&other.to_string());
+                    }
+                    _ => {}
                 }
                 if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
                     for call in calls {
@@ -477,6 +544,16 @@ impl OpenAiStreamAssembler {
             let trimmed = self.content.trim();
             (!trimmed.is_empty()).then(|| trimmed.to_owned())
         };
+        let refusal = if self.saw_refusal {
+            let trimmed = self.refusal.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        } else {
+            None
+        };
+        let mut finish_reason = self.finish_reason;
+        if refusal.is_some() && matches!(finish_reason.as_deref(), None | Some("stop")) {
+            finish_reason = Some("refusal".to_owned());
+        }
         let tool_calls = self
             .tool_calls
             .into_values()
@@ -496,11 +573,14 @@ impl OpenAiStreamAssembler {
                 extra_content: call.extra_content,
             })
             .collect();
+        let usage_complete = self.saw_usage && self.usage.is_some();
         Ok(AgentTurnResponse {
             content,
+            refusal,
             tool_calls,
-            finish_reason: self.finish_reason,
+            finish_reason,
             usage: self.usage,
+            usage_complete,
         })
     }
 }
@@ -521,6 +601,7 @@ struct AnthropicStreamAssembler {
     finish_reason: Option<String>,
     counters: AnthropicUsage,
     usage: Option<TokenUsage>,
+    saw_delta_usage: bool,
     saw_event: bool,
 }
 
@@ -543,6 +624,16 @@ impl AnthropicStreamAssembler {
             }
             "message_start" => {
                 self.saw_event = true;
+                if let Some(reason) = parsed.pointer("/message/stop_reason").and_then(Value::as_str)
+                    && !reason.is_empty()
+                {
+                    self.finish_reason = Some(match reason {
+                        "tool_use" => "tool_calls".to_owned(),
+                        "end_turn" => "stop".to_owned(),
+                        "max_tokens" => "length".to_owned(),
+                        other => other.to_owned(),
+                    });
+                }
                 self.usage = self.counters.absorb(&parsed["message"]["usage"]).map_err(inline_error)?;
             }
             "content_block_start" => {
@@ -637,7 +728,14 @@ impl AnthropicStreamAssembler {
                         other => other.to_owned(),
                     });
                 }
+                let delta_has_output = parsed
+                    .pointer("/usage/output_tokens")
+                    .and_then(Value::as_u64)
+                    .is_some();
                 self.usage = self.counters.absorb(&parsed["usage"]).map_err(inline_error)?;
+                if delta_has_output && self.usage.is_some() {
+                    self.saw_delta_usage = true;
+                }
             }
             _ => {}
         }
@@ -686,12 +784,54 @@ impl AnthropicStreamAssembler {
                 }
             }
         }
+        let content = (!text_parts.is_empty()).then(|| text_parts.join("\n"));
+        let refusal = (self.finish_reason.as_deref() == Some("refusal"))
+            .then(|| content.clone().unwrap_or_default());
+        let usage_complete = self.saw_delta_usage && self.usage.is_some();
         Ok(AgentTurnResponse {
-            content: (!text_parts.is_empty()).then(|| text_parts.join("\n")),
+            content,
+            refusal,
             tool_calls,
             finish_reason: self.finish_reason,
             usage: self.usage,
+            usage_complete,
         })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct TurnFailure {
+    pub message: String,
+    pub usage: Option<TokenUsage>,
+    pub usage_complete: bool,
+    pub finish_reason: Option<String>,
+    pub charged: bool,
+}
+
+impl TurnFailure {
+    fn uncharged(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            usage: None,
+            usage_complete: false,
+            finish_reason: None,
+            charged: false,
+        }
+    }
+
+    fn charged(
+        message: impl Into<String>,
+        usage: Option<TokenUsage>,
+        usage_complete: bool,
+        finish_reason: Option<String>,
+    ) -> Self {
+        Self {
+            message: message.into(),
+            usage,
+            usage_complete,
+            finish_reason,
+            charged: true,
+        }
     }
 }
 
@@ -704,19 +844,43 @@ pub async fn run_tool_turn(
     tools: &[Value],
     cancellation: &CancellationToken,
 ) -> Result<AgentTurnResponse, String> {
+    run_tool_turn_accounted(
+        provider,
+        settings,
+        key,
+        session_id,
+        messages,
+        tools,
+        cancellation,
+    )
+    .await
+    .map_err(|err| err.message)
+}
+
+pub async fn run_tool_turn_accounted(
+    provider: ProviderId,
+    settings: &ProviderSettings,
+    key: &ApiKey,
+    session_id: &str,
+    messages: &[Value],
+    tools: &[Value],
+    cancellation: &CancellationToken,
+) -> Result<AgentTurnResponse, TurnFailure> {
     if cancellation.is_cancelled() {
-        return Err("Cancelled.".into());
+        return Err(TurnFailure::uncharged("Cancelled."));
     }
-    let url = provider_endpoint_url(provider, settings)?;
+    let url = provider_endpoint_url(provider, settings).map_err(TurnFailure::uncharged)?;
     let timeout = turn_timeout(provider);
-    let client = LlmTransport::client(url.starts_with("https:")).map_err(inline_error)?;
+    let client = LlmTransport::client(url.starts_with("https:"))
+        .map_err(inline_error)
+        .map_err(TurnFailure::uncharged)?;
     let body = if provider == ProviderId::Anthropic {
         build_anthropic_body(settings, messages, tools)
     } else {
         build_openai_turn_body(provider, settings, messages, tools)
     };
     let body = serde_json::to_vec(&body)
-        .map_err(|_| "Could not encode the AI request.".to_owned())?;
+        .map_err(|_| TurnFailure::uncharged("Could not encode the AI request."))?;
     // Gemini's official Chat Completions endpoint uses Bearer auth. Native
     // Gemini generation uses its Google API key header and native SSE schema.
     let auth = if provider == ProviderId::Google { ProviderId::Openai } else { provider };
@@ -727,50 +891,191 @@ pub async fn run_tool_turn(
             (provider == ProviderId::OpencodeGo).then_some(session_id),
             "text/event-stream, application/json", payload),
         body, key, cancellation, policy, &|_| {},
-    ).await.map_err(inline_error)?;
+    )
+    .await
+    .map_err(inline_error)
+    .map_err(TurnFailure::uncharged)?;
     if !response.status().is_success() {
         let error = crate::providers::read_http_error(&mut response, key, cancellation, deadline).await;
-        return Err(inline_error(error));
+        return Err(TurnFailure::uncharged(inline_error(error)));
     }
     if LlmTransport::is_event_stream(&response) {
         let mut openai = OpenAiStreamAssembler::default();
         let mut anthropic = AnthropicStreamAssembler::default();
+        let mut saw_key_in_wire = false;
         let mut frames = LlmTransport::sse(
             &mut response, cancellation, deadline, timeout, MAX_RESPONSE_BYTES,
-        ).map_err(inline_error)?;
-        while let Some(batch) = frames.next().await.map_err(inline_error)? {
+        )
+        .map_err(inline_error)
+        .map_err(TurnFailure::uncharged)?;
+        loop {
+            let batch = match frames.next().await {
+                Ok(Some(batch)) => batch,
+                Ok(None) => break,
+                Err(error) => {
+                    let (usage, complete, reason) = if provider == ProviderId::Anthropic {
+                        (
+                            anthropic.usage,
+                            anthropic.saw_delta_usage && anthropic.finish_reason.is_some() && anthropic.usage.is_some(),
+                            anthropic.finish_reason,
+                        )
+                    } else {
+                        (
+                            openai.usage,
+                            openai.saw_usage && openai.finish_reason.is_some() && openai.usage.is_some(),
+                            openai.finish_reason,
+                        )
+                    };
+                    let msg = if cancellation.is_cancelled() {
+                        "Cancelled.".to_owned()
+                    } else if saw_key_in_wire {
+                        "AI provider returned a credential in its response.".to_owned()
+                    } else {
+                        crate::scrub_diagnostic_reply(&inline_error(error), Some(key))
+                    };
+                    return Err(TurnFailure::charged(msg, usage, complete, reason));
+                }
+            };
             for frame in batch {
                 if key.appears_in(&frame.data) {
-                    return Err("AI provider returned a credential in its response.".into());
+                    saw_key_in_wire = true;
                 }
-                if provider == ProviderId::Anthropic {
+                let feed_result = if provider == ProviderId::Anthropic {
                     anthropic.feed_data(&frame.data)
                 } else {
                     openai.feed_data(&frame.data)
-                }.map_err(|detail| crate::scrub_diagnostic_reply(&detail, Some(key)))?;
+                };
+                if let Err(detail) = feed_result {
+                    let (usage, complete, reason) = if provider == ProviderId::Anthropic {
+                        (
+                            anthropic.usage,
+                            anthropic.saw_delta_usage && anthropic.finish_reason.is_some() && anthropic.usage.is_some(),
+                            anthropic.finish_reason,
+                        )
+                    } else {
+                        (
+                            openai.usage,
+                            openai.saw_usage && openai.finish_reason.is_some() && openai.usage.is_some(),
+                            openai.finish_reason,
+                        )
+                    };
+                    let msg = if saw_key_in_wire || key.appears_in(&detail) {
+                        "AI provider returned a credential in its response.".to_owned()
+                    } else {
+                        crate::scrub_diagnostic_reply(&detail, Some(key))
+                    };
+                    return Err(TurnFailure::charged(msg, usage, complete, reason));
+                }
             }
         }
+        let (partial_usage, partial_complete, partial_reason) = if provider == ProviderId::Anthropic {
+            (
+                anthropic.usage,
+                anthropic.saw_delta_usage && anthropic.finish_reason.is_some() && anthropic.usage.is_some(),
+                anthropic.finish_reason.clone(),
+            )
+        } else {
+            (
+                openai.usage,
+                openai.saw_usage && openai.finish_reason.is_some() && openai.usage.is_some(),
+                openai.finish_reason.clone(),
+            )
+        };
         let turn = if provider == ProviderId::Anthropic {
             anthropic.finish()
         } else {
             openai.finish()
         };
-        return turn.and_then(|turn| check_turn_reply(turn, key));
+        return match turn {
+            Ok(turn) => {
+                if saw_key_in_wire || turn_contains_key(&turn, key) {
+                    let clean_reason = turn
+                        .finish_reason
+                        .as_deref()
+                        .map(|r| crate::scrub_diagnostic_reply(r, Some(key)));
+                    Err(TurnFailure::charged(
+                        "AI provider returned a credential in its response.",
+                        turn.usage,
+                        turn.usage_complete,
+                        clean_reason,
+                    ))
+                } else {
+                    Ok(turn)
+                }
+            }
+            Err(detail) => {
+                let msg = if saw_key_in_wire || key.appears_in(&detail) {
+                    "AI provider returned a credential in its response.".to_owned()
+                } else {
+                    crate::scrub_diagnostic_reply(&detail, Some(key))
+                };
+                let clean_reason = partial_reason
+                    .as_deref()
+                    .map(|r| crate::scrub_diagnostic_reply(r, Some(key)));
+                Err(TurnFailure::charged(msg, partial_usage, partial_complete, clean_reason))
+            }
+        };
     }
 
     let bytes = crate::net::bounded_body(&mut response, MAX_RESPONSE_BYTES, cancellation, deadline)
-        .await.map_err(inline_error)?;
-    let parsed: Value = serde_json::from_slice(&bytes)
-        .map_err(|_| "AI provider returned invalid JSON.".to_owned())?;
-    if key.appears_in(&parsed.to_string()) {
-        return Err("AI provider returned a credential in its response.".into());
-    }
-    (if provider == ProviderId::Anthropic {
+        .await
+        .map_err(|error| TurnFailure::charged(inline_error(error), None, false, None))?;
+    let raw_has_key = key.appears_in(&String::from_utf8_lossy(&bytes));
+    let parsed: Value = serde_json::from_slice(&bytes).map_err(|_| {
+        TurnFailure::charged(
+            if raw_has_key {
+                "AI provider returned a credential in its response."
+            } else {
+                "AI provider returned invalid JSON."
+            },
+            None,
+            false,
+            None,
+        )
+    })?;
+    let json_has_key = raw_has_key || key.appears_in(&parsed.to_string());
+    let turn_res = if provider == ProviderId::Anthropic {
         parse_anthropic_response(&parsed)
     } else {
         parse_openai_response(&parsed)
-    }).map_err(|detail| crate::scrub_diagnostic_reply(&detail, Some(key)))
-        .and_then(|turn| check_turn_reply(turn, key))
+    };
+    let fallback_usage = if provider == ProviderId::Anthropic {
+        AnthropicUsage::default().absorb(&parsed["usage"]).ok().flatten()
+    } else {
+        chat_usage(&parsed).ok().flatten()
+    };
+    match turn_res {
+        Ok(turn) => {
+            if json_has_key || turn_contains_key(&turn, key) {
+                let clean_reason = turn
+                    .finish_reason
+                    .as_deref()
+                    .map(|r| crate::scrub_diagnostic_reply(r, Some(key)));
+                let merged_usage = turn.usage.or(fallback_usage);
+                Err(TurnFailure::charged(
+                    "AI provider returned a credential in its response.",
+                    merged_usage,
+                    turn.usage_complete || fallback_usage.is_some(),
+                    clean_reason,
+                ))
+            } else {
+                Ok(turn)
+            }
+        }
+        Err(detail) => {
+            let msg = if json_has_key || key.appears_in(&detail) {
+                "AI provider returned a credential in its response.".to_owned()
+            } else {
+                crate::scrub_diagnostic_reply(&detail, Some(key))
+            };
+            Err(TurnFailure::charged(
+                msg,
+                fallback_usage,
+                fallback_usage.is_some(),
+                None,
+            ))
+        }
+    }
 }
 
 fn inline_error(error: crate::ProviderError) -> String {
@@ -781,15 +1086,19 @@ fn inline_error(error: crate::ProviderError) -> String {
     }
 }
 
-fn check_turn_reply(turn: AgentTurnResponse, key: &ApiKey) -> Result<AgentTurnResponse, String> {
-    if turn.content.as_deref().is_some_and(|text| key.appears_in(text))
-        || turn.tool_calls.iter().any(|call|
-            [&call.id, &call.name, &call.arguments].into_iter().any(|val| key.appears_in(val))
-                || call.extra_content.as_ref().is_some_and(|extra| key.appears_in(&extra.to_string())))
-    {
-        return Err("AI provider returned a credential in its response.".into());
-    }
-    Ok(turn)
+fn turn_contains_key(turn: &AgentTurnResponse, key: &ApiKey) -> bool {
+    turn.content.as_deref().is_some_and(|text| key.appears_in(text))
+        || turn.refusal.as_deref().is_some_and(|text| key.appears_in(text))
+        || turn.finish_reason.as_deref().is_some_and(|text| key.appears_in(text))
+        || turn.tool_calls.iter().any(|call| {
+            [&call.id, &call.name, &call.arguments]
+                .into_iter()
+                .any(|val| key.appears_in(val))
+                || call
+                    .extra_content
+                    .as_ref()
+                    .is_some_and(|extra| key.appears_in(&extra.to_string()))
+        })
 }
 
 #[cfg(test)]
@@ -1063,6 +1372,84 @@ mod tests {
     }
 
     #[test]
+    fn openai_and_anthropic_refusals_and_length_cutoffs_are_classified_explicitly() {
+        let oa_refusal = parse_openai_response(&json!({
+            "choices": [{
+                "finish_reason": "stop",
+                "message": {"role": "assistant", "content": null, "refusal": "Policy block"}
+            }]
+        }))
+        .unwrap();
+        assert!(oa_refusal.is_refusal());
+        assert!(!oa_refusal.is_length_cutoff());
+        assert_eq!(oa_refusal.finish_reason.as_deref(), Some("refusal"));
+        assert_eq!(oa_refusal.refusal.as_deref(), Some("Policy block"));
+
+        let oa_empty_refusal_field = parse_openai_response(&json!({
+            "choices": [{
+                "finish_reason": "stop",
+                "message": {"role": "assistant", "content": "Done", "refusal": ""}
+            }]
+        }))
+        .unwrap();
+        assert!(!oa_empty_refusal_field.is_refusal());
+        assert_eq!(oa_empty_refusal_field.finish_reason.as_deref(), Some("stop"));
+
+        let oa_filter = parse_openai_response(&json!({
+            "choices": [{
+                "finish_reason": "content_filter",
+                "message": {"role": "assistant", "content": null}
+            }]
+        }))
+        .unwrap();
+        assert!(oa_filter.is_refusal());
+
+        let mut decoder = SseDecoder::default();
+        let mut oa_sse = OpenAiStreamAssembler::default();
+        for chunk in [
+            "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"refusal\":\"Cannot \"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"refusal\":\"fulfill.\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        ] {
+            drain_sse_events(&mut decoder, chunk.as_bytes(), |d| oa_sse.feed_data(d)).unwrap();
+        }
+        let oa_sse_resp = oa_sse.finish().unwrap();
+        assert!(oa_sse_resp.is_refusal());
+        assert_eq!(oa_sse_resp.finish_reason.as_deref(), Some("refusal"));
+        assert_eq!(oa_sse_resp.refusal.as_deref(), Some("Cannot fulfill."));
+
+        let ant_refusal = parse_anthropic_response(&json!({
+            "stop_reason": "refusal",
+            "content": [{"type": "text", "text": "Declined"}],
+            "usage": {"input_tokens": 10, "output_tokens": 2}
+        }))
+        .unwrap();
+        assert!(ant_refusal.is_refusal());
+        assert_eq!(ant_refusal.finish_reason.as_deref(), Some("refusal"));
+
+        let mut ant_decoder = SseDecoder::default();
+        let mut ant_sse = AnthropicStreamAssembler::default();
+        for chunk in [
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":12,\"output_tokens\":0}}}\n\n",
+            "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"},\"usage\":{\"output_tokens\":1}}\n\n",
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+        ] {
+            drain_sse_events(&mut ant_decoder, chunk.as_bytes(), |d| ant_sse.feed_data(d)).unwrap();
+        }
+        let ant_sse_resp = ant_sse.finish().unwrap();
+        assert!(ant_sse_resp.is_refusal());
+        assert_eq!(ant_sse_resp.finish_reason.as_deref(), Some("refusal"));
+
+        let ant_max = parse_anthropic_response(&json!({
+            "stop_reason": "max_tokens",
+            "content": [{"type": "text", "text": "Cut off"}],
+            "usage": {"input_tokens": 10, "output_tokens": 64}
+        }))
+        .unwrap();
+        assert!(ant_max.is_length_cutoff());
+    }
+
+    #[test]
     fn sse_preserves_multibyte_utf8_split_at_every_byte_boundary() {
         let sample = "Teks café 🌷";
         let oa_stream = format!(
@@ -1254,5 +1641,200 @@ mod tests {
         .unwrap_err();
         assert_eq!(err, "Cancelled.");
         server.abort();
+    }
+
+    #[test]
+    fn whitespace_only_sse_refusal_matches_json_normal_stop() {
+        let mut assembler = OpenAiStreamAssembler::default();
+        assembler
+            .feed_data(r#"{"choices":[{"delta":{"refusal":"   ","content":"Updated."},"finish_reason":null}]}"#)
+            .unwrap();
+        assembler
+            .feed_data(r#"{"choices":[{"delta":{"refusal":"\n\t"},"finish_reason":"stop"}]}"#)
+            .unwrap();
+        let turn = assembler.finish().unwrap();
+        assert_eq!(turn.refusal, None);
+        assert_eq!(turn.finish_reason.as_deref(), Some("stop"));
+        assert!(!turn.is_refusal());
+        assert_eq!(turn.content.as_deref(), Some("Updated."));
+
+        let json_turn = parse_openai_response(&json!({
+            "choices": [{
+                "message": {"role": "assistant", "content": "Updated.", "refusal": "   "},
+                "finish_reason": "stop"
+            }]
+        }))
+        .unwrap();
+        assert_eq!(json_turn.refusal, None);
+        assert_eq!(json_turn.finish_reason.as_deref(), Some("stop"));
+        assert!(!json_turn.is_refusal());
+    }
+
+    #[tokio::test]
+    async fn split_chunk_sse_and_json_credential_echo_preserve_charged_usage_without_leaking_key() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            // 1. JSON refusal echoing full key
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let mut b1 = [0u8; 4096];
+            let _ = s1.read(&mut b1).await;
+            let json_body = r#"{"choices":[{"message":{"role":"assistant","content":null,"refusal":"Blocked key sk-secret-echo-987654"},"finish_reason":"stop"}],"usage":{"prompt_tokens":40,"completion_tokens":10,"total_tokens":50}}"#;
+            let r1 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                json_body.len(),
+                json_body
+            );
+            s1.write_all(r1.as_bytes()).await.unwrap();
+            drop(s1);
+
+            // 2. SSE refusal splitting key across two delta chunks
+            let (mut s2, _) = listener.accept().await.unwrap();
+            let mut b2 = [0u8; 4096];
+            let _ = s2.read(&mut b2).await;
+            let sse_body = concat!(
+                "data: {\"choices\":[{\"delta\":{\"refusal\":\"Echo sk-secret-\"},\"finish_reason\":null}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"refusal\":\"echo-987654\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":60,\"completion_tokens\":15,\"total_tokens\":75}}\n\n",
+                "data: [DONE]\n\n"
+            );
+            let r2 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                sse_body.len(),
+                sse_body
+            );
+            s2.write_all(r2.as_bytes()).await.unwrap();
+        });
+
+        let mut settings = ProviderSettings::default();
+        settings.endpoint = Some(format!("http://{addr}/v1"));
+        settings.model = "test-model".into();
+        let key = ApiKey::new("sk-secret-echo-987654".to_string()).unwrap();
+
+        let err1 = run_tool_turn_accounted(
+            ProviderId::Custom,
+            &settings,
+            &key,
+            "ses_echo_1",
+            &[json!({"role": "user", "content": "hi"})],
+            &[],
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(err1.charged);
+        assert_eq!(err1.usage.map(|u| u.total_tokens), Some(50));
+        assert_eq!(err1.finish_reason.as_deref(), Some("refusal"));
+        assert!(!err1.message.contains("sk-secret-echo-987654"));
+
+        let err2 = run_tool_turn_accounted(
+            ProviderId::Custom,
+            &settings,
+            &key,
+            "ses_echo_2",
+            &[json!({"role": "user", "content": "hi"})],
+            &[],
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(err2.charged);
+        assert!(err2.usage_complete);
+        assert_eq!(err2.usage.map(|u| u.total_tokens), Some(75));
+        assert_eq!(err2.finish_reason.as_deref(), Some("refusal"));
+        assert!(!err2.message.contains("sk-secret-echo-987654"));
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn anthropic_mid_stream_eof_marks_provisional_message_start_usage_incomplete() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let partial_sse = concat!(
+                "event: message_start\n",
+                "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"stop_reason\":null,\"usage\":{\"input_tokens\":600,\"output_tokens\":0}}}\n\n",
+                "event: content_block_start\n",
+                "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+                "event: content_block_delta\n",
+                "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Drafting hero...\"}}\n\n"
+            );
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                partial_sse.len(),
+                partial_sse
+            );
+            sock.write_all(head.as_bytes()).await.unwrap();
+        });
+
+        let mut settings = ProviderSettings::default();
+        settings.endpoint = Some(format!("http://{addr}/v1"));
+        settings.model = "claude-sonnet-4-5".into();
+        settings.spending_limit_usd = 0.01;
+        settings.pricing = Some(crate::ModelPricing {
+            model: "claude-sonnet-4-5".into(),
+            input_usd_per_million: 3.0,
+            output_usd_per_million: 15.0,
+            request_usd: 0.0,
+            image_usd: 0.0,
+        });
+        let key = ApiKey::new("sk-ant-partial-eof-key".into()).unwrap();
+
+        let err = run_tool_turn_accounted(
+            ProviderId::Anthropic,
+            &settings,
+            &key,
+            "ses_ant_eof",
+            &[json!({"role": "user", "content": "Design 3 options"})],
+            &[],
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.charged);
+        assert_eq!(err.finish_reason, None);
+        assert_eq!(
+            err.usage,
+            Some(TokenUsage {
+                input_tokens: 600,
+                output_tokens: 0,
+                total_tokens: 600,
+            })
+        );
+        assert!(
+            !err.usage_complete,
+            "provisional message_start usage without message_delta must be marked incomplete"
+        );
+
+        let mut token_spend = crate::LlmSpend::new(&settings);
+        token_spend.record_accounted(err.usage, err.usage_complete);
+        let stop = token_spend
+            .stop_before("variation 2")
+            .expect("incomplete token usage must latch spending-cap uncertainty");
+        assert!(stop.contains("did not report token usage"), "unexpected stop reason: {stop}");
+
+        // Flat-fee-only and free-model controls remain unaffected by missing output token deltas.
+        let mut flat_settings = settings.clone();
+        flat_settings.pricing = Some(crate::ModelPricing {
+            model: "claude-sonnet-4-5".into(),
+            input_usd_per_million: 0.0,
+            output_usd_per_million: 0.0,
+            request_usd: 0.004,
+            image_usd: 0.0,
+        });
+        let mut flat_spend = crate::LlmSpend::new(&flat_settings);
+        flat_spend.record_accounted(err.usage, err.usage_complete);
+        assert_eq!(flat_spend.stop_before("variation 2"), None);
+
+        server.await.unwrap();
     }
 }

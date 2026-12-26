@@ -335,11 +335,15 @@ impl<'a> LlmSpend<'a> {
         }
     }
     pub fn record(&mut self, usage: Option<TokenUsage>) {
+        self.record_accounted(usage, usage.is_some());
+    }
+    pub fn record_accounted(&mut self, usage: Option<TokenUsage>, complete: bool) {
         if let Some(usage) = usage {
             self.usage.input_tokens = self.usage.input_tokens.saturating_add(usage.input_tokens);
             self.usage.output_tokens = self.usage.output_tokens.saturating_add(usage.output_tokens);
             self.usage.total_tokens = self.usage.total_tokens.saturating_add(usage.total_tokens);
-        } else if self.token_priced {
+        }
+        if self.token_priced && (usage.is_none() || !complete) {
             self.missing_usage = true;
         }
         let zero = TokenUsage { input_tokens: 0, output_tokens: 0, total_tokens: 0 };
@@ -354,21 +358,20 @@ impl<'a> LlmSpend<'a> {
             return None;
         }
         let limit_label = format_usd(limit);
+        // Arithmetic on decimal rates can round an exact limit a few ulps below
+        // its configured value. A relative tolerance doesn't charge a free turn.
+        if self.actual_usd >= limit || limit - self.actual_usd <= limit * 8.0 * f64::EPSILON {
+            return Some(format!(
+                "Stopped before {next} because estimated spend (${:.4}) reached the {limit_label} spending limit.",
+                self.actual_usd,
+            ));
+        }
         if self.missing_usage {
             return Some(format!(
                 "Stopped before {next} because the provider did not report token usage to enforce your {limit_label} spending limit."
             ));
         }
-        // Arithmetic on decimal rates can round an exact limit a few ulps below
-        // its configured value. A relative tolerance doesn't charge a free turn.
-        (self.actual_usd >= limit
-            || limit - self.actual_usd <= limit * 8.0 * f64::EPSILON)
-            .then(|| {
-                format!(
-                    "Stopped before {next} because estimated spend (${:.4}) reached the {limit_label} spending limit.",
-                    self.actual_usd,
-                )
-            })
+        None
     }
 }
 

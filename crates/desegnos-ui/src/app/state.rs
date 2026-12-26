@@ -20,9 +20,7 @@ impl WorkspaceReplyScope {
 
     fn tracks(command: &str) -> bool {
         matches!(command,
-            "prepare_generation" | "start_generation" | "retry_generation" | "get_generation"
-            | "list_generations" | "get_past_generation" | "apply_generation"
-            | "cancel_generation" | "discard_generation" | "get_request_history_entry"
+            "list_generations" | "get_request_history_entry"
             | "reply_to_request_history_entry" | "get_inline_edit" | "get_export_job")
     }
 }
@@ -121,7 +119,6 @@ impl AppView {
                 | "switch_project"
                 | "close_project"
                 | "import_context"
-                | "apply_generation"
                 | "restore_version"
                 | "switch_alternative"
                 | "create_alternative"
@@ -161,8 +158,6 @@ impl AppView {
                 | "recover_project"
                 | "import_context"
                 | "import_website_pages"
-                | "apply_generation"
-                | "prepare_generation"
                 | "prepare_export"
                 | "start_inline_edit"
                 | "apply_inline_variation"
@@ -174,10 +169,8 @@ impl AppView {
         )
     }
     fn send_native(&mut self, command: &str, mut args: Value, cx: &mut Context<Self>) {
-        if matches!(
-            command,
-            "start_generation" | "retry_generation" | "start_export"
-        ) && let Some(id) = args["jobId"]
+        if command == "start_export"
+            && let Some(id) = args["jobId"]
             .as_str()
             .and_then(|id| Uuid::parse_str(id).ok())
         {
@@ -227,8 +220,6 @@ impl AppView {
             project: matches!(
                 command,
                 "prepare_website_import_url"
-                    | "search_web_reference"
-                    | "inspect_website_reference"
                     | "pick_website_import_source"
                     | "prepare_identity_selection"
                     | "analyze_identity"
@@ -370,7 +361,6 @@ impl AppView {
                 "edit_project"
                     | "rename_project"
                     | "import_context"
-                    | "prepare_generation"
                     | "prepare_export"
             ) {
                 args["revision"] = json!(self.session.project().revision);
@@ -396,7 +386,6 @@ impl AppView {
     }
 
     pub(super) fn poll(&mut self, cx: &mut Context<Self>) {
-        let mut generation_notice = None;
         let mut inline_edit_notice = false;
         let mut checkpoint_notice = None;
         while let Ok((name, value)) = self.backend.events.try_recv() {
@@ -407,14 +396,6 @@ impl AppView {
             if name == "update-progress" {
                 self.cache.insert(name, value);
                 cx.notify();
-            } else if name == "generation-updated"
-                && let (Some(project), Some(job)) = (
-                    value["projectId"].as_str(),
-                    value["jobId"].as_str(),
-                )
-                && project == self.session.project().id.to_string()
-            {
-                generation_notice = Some((project.to_owned(), job.to_owned()));
             } else if name == "inline-edit-updated"
                 && value["projectId"].as_str() == Some(&self.session.project().id.to_string())
             {
@@ -549,17 +530,6 @@ impl AppView {
                         cx.notify();
                         continue;
                     }
-                    if matches!(name.as_str(), "search_web_reference" | "inspect_website_reference") {
-                        if self.panel == Some("request")
-                            && self.cache.get("web-reference-context") == args.get("context")
-                        {
-                            self.cache.insert("web-reference-error".into(), json!(
-                                error["message"].as_str().unwrap_or("The website reference could not be prepared.")
-                            ));
-                        }
-                        cx.notify();
-                        continue;
-                    }
                     if name == "record_usage" {
                         eprintln!(
                             "Could not record editor activity: {}",
@@ -590,56 +560,7 @@ impl AppView {
                         .as_str()
                         .map(str::to_owned)
                         .unwrap_or_else(|| error.to_string());
-                    if name == "prepare_generation"
-                        && error["code"] == "generationQuestion"
-                        && error["projectId"].is_string()
-                    {
-                        let project_id = error["projectId"].as_str().unwrap_or_default();
-                        self.cache.insert(
-                            format!("generation-question:{project_id}"),
-                            error.clone(),
-                        );
-                        if project_id == self.session.project().id.to_string() {
-                            self.show_panel("generation", cx);
-                        }
-                        self.native_busy = false;
-                        self.next_native(cx);
-                        continue;
-                    }
-                    if name == "prepare_generation"
-                        && error["code"] == "generationSearchNeedsImage"
-                        && args["projectId"] == json!(self.session.project().id)
-                    {
-                        let mut approved = args.clone();
-                        approved["allowImageDownload"] = json!(true);
-                        self.modal = Some(Modal::Confirm {
-                            title: message.clone(),
-                            command: "prepare_generation".into(),
-                            args: approved,
-                        });
-                        self.native_busy = false;
-                        self.next_native(cx);
-                        continue;
-                    }
-                    if name == "prepare_generation"
-                        && error["code"] == "generationReviewPending"
-                        && args["projectId"] == json!(self.session.project().id)
-                    {
-                        self.error = Some(message.clone());
-                        self.error_kind = Some((message, "generationReviewPending".into()));
-                        self.show_panel("generation", cx);
-                        self.native_busy = false;
-                        self.next_native(cx);
-                        continue;
-                    }
-                    if name == "apply_generation" && self.generation_job()["jobId"] == args["jobId"] {
-                        self.cache.insert("generation-apply-error".into(), Value::String(message));
-                        self.show_panel("generation", cx);
-                        self.native_busy = false;
-                        self.next_native(cx);
-                        continue;
-                    }
-                    if matches!(name.as_str(), "get_generation" | "list_generations")
+                    if name == "list_generations"
                         && args["projectId"] == json!(self.session.project().id)
                     {
                         self.cache.insert(format!("{name}-error"), Value::String(message));
@@ -755,15 +676,6 @@ impl AppView {
                 cx,
             );
         }
-        if let Some((project_id, job_id)) = generation_notice
-            && project_id == self.session.project().id.to_string()
-            && !self.cache.get("generation").is_some_and(|value| {
-                value["jobId"] == json!(job_id)
-                    && matches!(value["status"].as_str(), Some("applied" | "discarded"))
-            })
-        {
-            self.poll_generation(cx);
-        }
         if let Some(value) = checkpoint_notice
             && value["projectId"] == json!(self.session.project().id)
         {
@@ -820,12 +732,7 @@ impl AppView {
         }
         if self.last_poll.elapsed() > Duration::from_millis(400) {
             self.last_poll = Instant::now();
-            if self.pending.iter().any(|p| {
-                matches!(
-                    p.command.as_str(),
-                    "prepare_generation" | "start_export" | "start_generation" | "retry_generation"
-                )
-            }) {
+            if self.pending.iter().any(|p| p.command == "start_export") {
                 cx.notify();
             }
             if self
@@ -846,12 +753,6 @@ impl AppView {
                 && !self.pending.iter().any(|p| p.command == "get_inline_edit")
             {
                 self.invoke("get_inline_edit", json!({"projectId":self.session.project().id}), cx);
-            }
-            let generating = self.cache.get("generation").is_some_and(|v| {
-                matches!(v["status"].as_str(), Some("generating" | "applying"))
-            });
-            if generating {
-                self.poll_generation(cx);
             }
             let export_project = self.cache.get("export").and_then(|v| {
                 (v["status"] == "sending").then(|| v["projectId"].clone())
@@ -880,15 +781,6 @@ impl AppView {
             }
         }
         self.prune_notices(cx);
-    }
-    fn poll_generation(&mut self, cx: &mut Context<Self>) {
-        if !self.pending.iter().any(|p| p.command == "get_generation") {
-            self.invoke(
-                "get_generation",
-                json!({"projectId":self.session.project().id}),
-                cx,
-            );
-        }
     }
 
     fn removal_message(&self, command: &Value) -> Option<String> {
@@ -984,10 +876,6 @@ impl AppView {
             cx.notify();
             return;
         }
-        if matches!(name, "search_web_reference" | "inspect_website_reference") {
-            self.receive_web_reference(name, &args, value, cx);
-            return;
-        }
 
         if name == "install_update" {
             self.modal = Some(Modal::UpdateInstalled);
@@ -1031,9 +919,7 @@ impl AppView {
         let previous_scope = WorkspaceReplyScope::current(&self.workspace);
         let previous_draft_owner = matches!(name, "rename_alternative" | "delete_alternative")
             .then(|| requests::RequestDraftOwner::new(previous_project, &self.workspace));
-        if matches!(name, "get_generation" | "list_generations" | "get_past_generation")
-            && args["projectId"] != json!(previous_project)
-        {
+        if name == "list_generations" && args["projectId"] != json!(previous_project) {
             return;
         }
         if matches!(name, "list_generations" | "get_request_history_entry" | "reply_to_request_history_entry")
@@ -1174,24 +1060,8 @@ impl AppView {
             self.cache.remove("export");
             self.cache.remove(&format!("export:{}", self.session.project().id));
         }
-        if matches!(name, "get_generation" | "list_generations") {
-            self.cache.remove(&format!("{name}-error"));
-            if name == "get_generation" && value.is_null() {
-                self.cache.remove("generation");
-                self.cache.remove(&format!("generation:{}", self.session.project().id));
-            }
-        }
-        if matches!(name, "apply_generation" | "discard_generation" | "cancel_generation")
-            && self.error_kind.as_ref().is_some_and(|(_, kind)| kind == "generationReviewPending")
-        {
-            self.error = None;
-            self.error_seen = None;
-            self.error_kind = None;
-        }
-        if name == "apply_generation" {
-            self.cache.remove("generation-apply-error");
-            self.invoke("get_generation", json!({"projectId":self.session.project().id}), cx);
-            self.refresh_request_history("generation", &args["jobId"], cx);
+        if name == "list_generations" {
+            self.cache.remove("list_generations-error");
         }
         if matches!(
             name,
@@ -1274,104 +1144,25 @@ impl AppView {
                 }
             }
         }
-        let generation_reply = matches!(
+        if matches!(
             name,
-            "prepare_generation"
-                | "start_generation"
-                | "retry_generation"
-                | "get_generation"
-                | "cancel_generation"
-                | "discard_generation"
-        );
-        if (generation_reply
-            || matches!(
-                name,
-                "prepare_export"
-                    | "keep_pointer_code"
-                    | "start_export"
-                    | "get_export_job"
-                    | "cancel_export"
-            ))
+            "prepare_export"
+                | "keep_pointer_code"
+                | "start_export"
+                | "get_export_job"
+                | "cancel_export"
+        )
             && value["projectId"].is_string()
             && args["preview"] != true
         {
-            let kind = if name.contains("export") || name == "keep_pointer_code" {
-                "export"
-            } else {
-                "generation"
-            };
             self.cache.insert(
-                format!("{kind}:{}", value["projectId"].as_str().unwrap()),
+                format!("export:{}", value["projectId"].as_str().unwrap()),
                 value.clone(),
             );
             if value["projectId"] != json!(self.session.project().id) {
                 cx.notify();
                 return;
             }
-        }
-        if generation_reply && !value.is_null() {
-            let previous = self.cache.get("generation").cloned().unwrap_or_default();
-            self.cache.insert("generation".into(), value.clone());
-            if previous["jobId"] != value["jobId"] || previous["status"] != value["status"] {
-                self.refresh_request_history("generation", &value["jobId"], cx);
-            }
-            if name != "get_generation" {
-                self.cache.remove("generation-apply-error");
-            }
-            if name == "prepare_generation" {
-                if value["projectId"].is_string() {
-                    self.cache.remove(&format!(
-                        "generation-question:{}",
-                        value["projectId"].as_str().unwrap_or_default()
-                    ));
-                }
-                self.invoke("start_generation", json!({"jobId":value["jobId"]}), cx);
-            }
-            if matches!(name, "start_generation" | "retry_generation") {
-                self.modal = None;
-                if let Some(id) = value["jobId"]
-                    .as_str()
-                    .and_then(|id| Uuid::parse_str(id).ok())
-                {
-                    let started = args["jobId"]
-                        .as_str()
-                        .and_then(|old| Uuid::parse_str(old).ok())
-                        .and_then(|old| self.job_started.get(&old).copied())
-                        .unwrap_or_else(|| JobTiming {
-                            project: self.session.project().id, started: Instant::now(),
-                        });
-                    self.job_started.entry(id).or_insert(started);
-                }
-            }
-            if name == "get_generation"
-                && value["status"] == "ready"
-                && previous["status"] == "generating"
-            {
-                let attempts = value["attempts"].as_array().map_or(0, Vec::len);
-                let key = format!(
-                    "{}:{attempts}",
-                    value["jobId"].as_str().unwrap_or_default()
-                );
-                let mut applied = self
-                    .cache
-                    .get("applied-generations")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
-                if !applied.contains(&json!(key)) {
-                    applied.push(json!(key));
-                    self.cache
-                        .insert("applied-generations".into(), json!(applied));
-                    self.invoke(
-                        "apply_generation",
-                        json!({"jobId":value["jobId"],"acceptedDecisionIndices":json!([])}),
-                        cx,
-                    );
-                }
-            }
-        }
-        if generation_reply {
-            self.cache.remove("get_past_generation");
         }
         if matches!(
             name,
@@ -1452,7 +1243,6 @@ impl AppView {
                 | "save_untitled_project"
                 | "save_project_copy"
                 | "resolve_save_conflict"
-                | "apply_generation"
         ) {
             self.invoke("get_recent_projects", json!({}), cx);
         }
@@ -1948,7 +1738,7 @@ impl AppView {
                 self.fields.reset("export-folder");
                 self.cache.remove("export-folder-watch");
                 self.cache.remove("export-error");
-                for key in ["inline-edit", "generation-apply-error", "get_generation-error", "list_generations-error", "list_generations", "get_past_generation", "request-list-first"] {
+                for key in ["inline-edit", "list_generations-error", "list_generations", "request-list-first"] {
                     self.cache.remove(key);
                 }
                 self.fields.clear();
@@ -1976,13 +1766,11 @@ impl AppView {
                 }
                 self.play = None;
                 self.cache.remove("playing-preview");
-                for kind in ["generation", "export"] {
-                    let key = format!("{kind}:{}", self.session.project().id);
-                    if let Some(job) = self.cache.get(&key).cloned() {
-                        self.cache.insert(kind.into(), job);
-                    } else {
-                        self.cache.remove(kind);
-                    }
+                let export_key = format!("export:{}", self.session.project().id);
+                if let Some(job) = self.cache.get(&export_key).cloned() {
+                    self.cache.insert("export".into(), job);
+                } else {
+                    self.cache.remove("export");
                 }
                 self.pointer_start = None;
                 self.close_preview_cef();
@@ -2079,13 +1867,12 @@ impl AppView {
         self.workspace = view.clone();
     }
     fn clear_job_view(&mut self, project: Uuid) {
-        for kind in ["generation", "export", "generation-question", "inline-dismissed"] {
+        for kind in ["export", "inline-dismissed"] {
             self.cache.remove(&format!("{kind}:{project}"));
         }
         for key in [
-            "generation", "export", "inline-edit", "inline-edit-refreshed-run",
-            "get_generation", "list_generations", "get_past_generation",
-            "get_generation-error", "list_generations-error", "generation-apply-error",
+            "export", "inline-edit", "inline-edit-refreshed-run",
+            "list_generations", "list_generations-error",
             "get_export_job", "export-error", "request-list-first",
         ] {
             self.cache.remove(key);
@@ -2098,7 +1885,7 @@ impl AppView {
         self.suspended_requests.retain(|owner, _| owner.project != project);
         self.forget_closed_request_drafts(project);
         self.job_started.retain(|_, timing| timing.project != project);
-        for kind in ["generation", "export", "generation-question", "inline-dismissed", "sent-element-requests"] {
+        for kind in ["export", "inline-dismissed", "sent-element-requests"] {
             self.cache.remove(&format!("{kind}:{project}"));
         }
         let id = json!(project);
@@ -2178,11 +1965,7 @@ impl AppView {
             || self.pending.iter().any(|p| {
                 matches!(
                     p.command.as_str(),
-                    "prepare_generation"
-                        | "start_generation"
-                        | "retry_generation"
-                        | "start_export"
-                        | "analyze_identity"
+                    "start_export" | "analyze_identity"
                 )
             })
             || self.cache.get("identity-analysis").is_some_and(|v| {
@@ -2192,14 +1975,8 @@ impl AppView {
                 )
             })
             || self.cache.iter().any(|(key, value)| {
-                (key.starts_with("generation:")
-                    || key.starts_with("export:")
-                    || key == "generation"
-                    || key == "export")
-                    && matches!(
-                        value["status"].as_str(),
-                        Some("generating" | "applying" | "sending")
-                    )
+                (key.starts_with("export:") || key == "export")
+                    && value["status"].as_str() == Some("sending")
             })
     }
     pub(super) fn save(&mut self, cx: &mut Context<Self>) {
@@ -2342,7 +2119,6 @@ fn advertises_picture_cache(command: &str) -> bool {
     !matches!(
         command,
         "get_workspace"
-            | "get_generation"
             | "list_generations"
             | "get_request_history_entry"
             | "reply_to_request_history_entry"
@@ -2382,7 +2158,6 @@ mod tests {
             "save_project_copy",
             "import_context",
             "import_website_pages",
-            "apply_generation",
             "keep_pointer_code",
             "recover_project",
             "get_future_workspace_reply",
@@ -2392,7 +2167,7 @@ mod tests {
         for command in [
             "get_workspace",
             "get_app_settings",
-            "get_generation",
+            "list_generations",
             "get_export_job",
             "get_identity_analysis",
             "get_ai_settings",

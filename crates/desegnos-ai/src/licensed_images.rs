@@ -21,215 +21,6 @@ const MAX_TOTAL_OBJECT_REQUESTS: usize = 18;
 const MAX_METADATA_BYTES: usize = 512 * 1024;
 const MAX_CANDIDATE_EDGE: u32 = 1600;
 
-fn license_terms() -> &'static [&'static str] {
-    &[
-        "cc0",
-        "cc-0",
-        "public domain",
-        "creative commons",
-        "royalty free",
-        "royalty-free",
-    ]
-}
-
-pub fn is_licensed_image_query(query: &str) -> bool {
-    let lower = query.to_ascii_lowercase();
-    let license = [
-        "cc0",
-        "cc-0",
-        "public domain",
-        "creative commons",
-        "royalty free",
-        "royalty-free",
-    ]
-    .iter()
-    .any(|term| lower.contains(term));
-    if !license {
-        return false;
-    }
-    let image_words = [
-        "image",
-        "images",
-        "photo",
-        "photos",
-        "photograph",
-        "picture",
-        "pictures",
-        "illustration",
-        "illustrations",
-        "graphic",
-        "graphics",
-        "background",
-        "backgrounds",
-        "texture",
-        "textures",
-        "pattern",
-        "patterns",
-        "wallpaper",
-        "banner",
-        "poster",
-        "artwork",
-        "drawing",
-        "painting",
-        "mockup",
-        "thumbnail",
-    ];
-    let words: Vec<_> = lower
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|word| !word.is_empty())
-        .collect();
-    let exact_license = matches!(
-        lower.trim(),
-        "cc0" | "cc-0" | "public domain" | "creative commons" | "royalty free" | "royalty-free"
-    );
-    exact_license || words.iter().any(|word| image_words.contains(word))
-}
-
-fn without_quoted_spans(text: &str) -> String {
-    let mut visible = String::with_capacity(text.len());
-    let mut closing: Option<char> = None;
-    let mut previous = ' ';
-    for c in text.chars() {
-        if let Some(end) = closing {
-            if c == end || (end == '\'' && c == '’') || (end == '"' && c == '”') {
-                closing = None;
-                visible.push(' ');
-            }
-            previous = c;
-            continue;
-        }
-        let opens = match c {
-            '"' => Some('"'),
-            '“' => Some('”'),
-            '`' => Some('`'),
-            '‘' => Some('’'),
-            '\'' if !previous.is_alphanumeric() => Some('\''),
-            _ => None,
-        };
-        if let Some(end) = opens {
-            closing = Some(end);
-            visible.push(' ');
-        } else {
-            visible.push(c);
-        }
-        previous = c;
-    }
-    visible
-}
-
-fn negated_or_upload_only(lower: &str) -> bool {
-    let Some(license_at) = license_terms()
-        .iter()
-        .filter_map(|term| lower.find(term))
-        .min()
-    else {
-        return true;
-    };
-    let before_license = &lower[..license_at];
-    if [
-        "do not",
-        "don't",
-        "never",
-        "without",
-        "avoid",
-        "instead of",
-        "rather than",
-        "not ",
-        "no ",
-    ]
-    .iter()
-    .any(|phrase| before_license.contains(phrase))
-    {
-        return true;
-    }
-    [
-        "uploaded",
-        "upload",
-        "attached",
-        "attachment",
-        "this picture",
-        "this image",
-        "this photo",
-        "provided picture",
-        "provided image",
-        "provided photo",
-        "selected picture",
-        "selected image",
-        "selected photo",
-        "reference picture",
-        "reference image",
-        "reference photo",
-    ]
-    .iter()
-    .any(|phrase| lower.contains(phrase))
-}
-
-fn question_or_meta(lower: &str) -> bool {
-    let first = lower
-        .split(|c: char| !c.is_alphanumeric() && c != '-')
-        .find(|word| !word.is_empty())
-        .unwrap_or_default();
-    matches!(
-        first,
-        "what" | "which" | "who" | "how" | "why" | "is" | "are" | "does" | "do" | "can"
-            | "could" | "should" | "explain" | "compare" | "describe"
-    ) || ["license for", "licensing", "copyright", "legal"]
-        .iter()
-        .any(|phrase| lower.contains(phrase))
-}
-
-/// Returns a catalogue query only for strict, positive, unquoted licensed-image intent.
-///
-/// Each request is examined on its own so literal copy or a negated sentence cannot borrow
-/// intent from another request. Attachments and uploaded pictures stay local.
-pub fn strict_licensed_image_query(text: &str) -> Option<String> {
-    let text = text.trim().chars().take(2_000).collect::<String>();
-    if text.is_empty() {
-        return None;
-    }
-    for segment in text
-        .split(['.', '!', '?', '\n', '\r', ';'])
-        .map(str::trim)
-        .filter(|segment| !segment.is_empty())
-    {
-        let visible = without_quoted_spans(segment);
-        if !is_licensed_image_query(&visible) {
-            continue;
-        }
-        let lower = visible.to_ascii_lowercase();
-        if negated_or_upload_only(&lower) || question_or_meta(&lower) {
-            continue;
-        }
-        if lower.contains('@')
-            || ["://", "www.", "private", "confidential", "do not search", "don't search", "don't browse", "do not browse"]
-                .iter().any(|marker| lower.contains(marker))
-            || ["set the headline", "change the headline", "set the caption", "change the caption",
-                "set the label", "change the label", "write ", "say ", "type ", "name the "]
-                .iter().any(|prefix| lower.starts_with(prefix))
-        {
-            continue;
-        }
-        let mut start = 0;
-        if let Some(at) = lower.find(" with ") {
-            let after = at + " with ".len();
-            if is_licensed_image_query(&lower[after..]) {
-                start = after;
-            }
-        }
-        let end = [" that ", " so ", " because ", " but ", ","].iter()
-            .filter_map(|separator| lower[start..].find(separator).map(|at| start + at))
-            .min().unwrap_or(visible.len());
-        let query = visible[start..end].split_whitespace().collect::<Vec<_>>().join(" ");
-        if query.chars().count() > 180 || !is_licensed_image_query(&query) {
-            continue;
-        }
-        if !query.is_empty() {
-            return Some(query);
-        }
-    }
-    None
-}
-
 fn catalog_queries(query: &str) -> Vec<String> {
     let words: Vec<String> = query
         .to_ascii_lowercase()
@@ -407,27 +198,40 @@ impl LicensedImageCatalog {
             .map_err(|_| "The Met object address is unavailable.".to_owned())
     }
 
-    async fn document(&self, url: &Url, mimes: &[&str], limit: usize) -> Result<Vec<u8>, String> {
+    async fn document(
+        &self,
+        url: &Url,
+        mimes: &[&str],
+        limit: usize,
+        cancellation: &CancellationToken,
+    ) -> Result<Vec<u8>, String> {
         let (bytes, _, _) = self
             .fetcher
-            .document(FetchRequest {
-                url: url.as_str(),
-                mimes,
-                limit,
-                host_lock: url.host_str(),
-            })
+            .document_with_cancel(
+                FetchRequest {
+                    url: url.as_str(),
+                    mimes,
+                    limit,
+                    host_lock: url.host_str(),
+                },
+                cancellation,
+            )
             .await
             .map_err(|why| format!("The Met catalogue source {why}."))?;
         Ok(bytes)
     }
 
-    async fn object_ids(&self, query: &str) -> Result<Vec<u64>, String> {
+    async fn object_ids(
+        &self,
+        query: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<Vec<u64>, String> {
         let url = self.search_url(query)?;
         if !self.listed(&url) {
             return Err("The Met catalogue search left its official host.".into());
         }
         let bytes = self
-            .document(&url, &["application/json"], MAX_METADATA_BYTES)
+            .document(&url, &["application/json"], MAX_METADATA_BYTES, cancellation)
             .await?;
         let reply: MetSearch = serde_json::from_slice(&bytes)
             .map_err(|_| "The Met catalogue returned an invalid search reply.".to_owned())?;
@@ -440,13 +244,17 @@ impl LicensedImageCatalog {
             .collect())
     }
 
-    async fn object(&self, object_id: u64) -> Result<MetObject, String> {
+    async fn object(
+        &self,
+        object_id: u64,
+        cancellation: &CancellationToken,
+    ) -> Result<MetObject, String> {
         let url = self.object_url(object_id)?;
         if !self.listed(&url) {
             return Err("The Met object lookup left its official host.".into());
         }
         let bytes = self
-            .document(&url, &["application/json"], MAX_METADATA_BYTES)
+            .document(&url, &["application/json"], MAX_METADATA_BYTES, cancellation)
             .await?;
         let object: MetObject = serde_json::from_slice(&bytes)
             .map_err(|_| "The Met catalogue returned an invalid object reply.".to_owned())?;
@@ -456,26 +264,53 @@ impl LicensedImageCatalog {
         Ok(object)
     }
 
-    async fn candidate(&self, object: MetObject) -> Option<LicensedImageCandidate> {
-        if !object.is_public_domain {
+    async fn candidate(
+        &self,
+        object: MetObject,
+        cancellation: &CancellationToken,
+    ) -> Option<LicensedImageCandidate> {
+        if !object.is_public_domain || cancellation.is_cancelled() {
             return None;
         }
         let mut uri = None;
         for address in [&object.primary_image_small, &object.primary_image] {
+            if cancellation.is_cancelled() {
+                return None;
+            }
             let trimmed = address.trim();
             if trimmed.is_empty() {
                 continue;
             }
             let Ok(image_url) = Url::parse(trimmed) else { continue; };
             if !self.museum_image(&image_url) { continue; }
-            let Ok((bytes, mime, final_url)) = self.fetcher.document(FetchRequest {
-                url: image_url.as_str(), mimes: &["image/jpeg", "image/png"],
-                limit: MAX_WEBSITE_FILE_BYTES, host_lock: image_url.host_str(),
-            }).await else { continue; };
+            let Ok((bytes, mime, final_url)) = self
+                .fetcher
+                .document_with_cancel(
+                    FetchRequest {
+                        url: image_url.as_str(),
+                        mimes: &["image/jpeg", "image/png"],
+                        limit: MAX_WEBSITE_FILE_BYTES,
+                        host_lock: image_url.host_str(),
+                    },
+                    cancellation,
+                )
+                .await
+            else {
+                if cancellation.is_cancelled() {
+                    return None;
+                }
+                continue;
+            };
+            if cancellation.is_cancelled() {
+                return None;
+            }
             if self.museum_image(&final_url) {
                 uri = normalized_data_uri(&bytes, &mime);
                 if uri.is_some() { break; }
             }
+        }
+        if cancellation.is_cancelled() {
+            return None;
         }
         let uri = uri?;
         let (id, stored) = desegnos_core::Project::prepare_picture(&uri, 1440).ok()?;
@@ -506,7 +341,7 @@ impl LicensedImageCatalog {
         query: &str,
         cancellation: &CancellationToken,
     ) -> Vec<LicensedImageCandidate> {
-        if !is_licensed_image_query(query) {
+        if query.trim().is_empty() {
             return Vec::new();
         }
         let queries = catalog_queries(query);
@@ -534,9 +369,15 @@ impl LicensedImageCatalog {
             {
                 break;
             }
-            let Ok(ids) = self.object_ids(trimmed).await else {
+            let Ok(ids) = self.object_ids(trimmed, cancellation).await else {
+                if cancellation.is_cancelled() {
+                    return Vec::new();
+                }
                 continue;
             };
+            if cancellation.is_cancelled() {
+                return Vec::new();
+            }
             let remaining_total = MAX_TOTAL_OBJECT_REQUESTS.saturating_sub(total_requested);
             let batch_limit = MAX_OBJECT_REQUESTS_PER_QUERY.min(remaining_total);
             let mut batch = Vec::with_capacity(batch_limit);
@@ -552,28 +393,62 @@ impl LicensedImageCatalog {
             let mut object_tasks = tokio::task::JoinSet::new();
             for (idx, id) in batch.into_iter().enumerate() {
                 let catalog = self.clone();
-                object_tasks.spawn(async move { (idx, catalog.object(id).await) });
+                let cancel = cancellation.clone();
+                object_tasks.spawn(async move { (idx, catalog.object(id, &cancel).await) });
             }
             let mut fetched = Vec::new();
-            while let Some(joined) = object_tasks.join_next().await {
-                if let Ok((idx, Ok(obj))) = joined
-                    && obj.is_public_domain
-                {
-                    fetched.push((idx, obj));
+            loop {
+                tokio::select! {
+                    biased;
+                    () = cancellation.cancelled() => {
+                        object_tasks.abort_all();
+                        while object_tasks.join_next().await.is_some() {}
+                        return Vec::new();
+                    }
+                    joined = object_tasks.join_next() => {
+                        let Some(joined) = joined else {
+                            break;
+                        };
+                        if let Ok((idx, Ok(obj))) = joined
+                            && obj.is_public_domain
+                        {
+                            fetched.push((idx, obj));
+                        }
+                    }
                 }
+            }
+            if cancellation.is_cancelled() {
+                return Vec::new();
             }
             fetched.sort_by_key(|(idx, _)| *idx);
             let needed = MAX_LICENSED_IMAGE_CANDIDATES.saturating_sub(candidates.len());
             let mut download_tasks = tokio::task::JoinSet::new();
             for (idx, obj) in fetched.into_iter().take(needed) {
                 let catalog = self.clone();
-                download_tasks.spawn(async move { (idx, catalog.candidate(obj).await) });
+                let cancel = cancellation.clone();
+                download_tasks.spawn(async move { (idx, catalog.candidate(obj, &cancel).await) });
             }
             let mut downloaded = Vec::new();
-            while let Some(joined) = download_tasks.join_next().await {
-                if let Ok((idx, Some(candidate))) = joined {
-                    downloaded.push((idx, candidate));
+            loop {
+                tokio::select! {
+                    biased;
+                    () = cancellation.cancelled() => {
+                        download_tasks.abort_all();
+                        while download_tasks.join_next().await.is_some() {}
+                        return Vec::new();
+                    }
+                    joined = download_tasks.join_next() => {
+                        let Some(joined) = joined else {
+                            break;
+                        };
+                        if let Ok((idx, Some(candidate))) = joined {
+                            downloaded.push((idx, candidate));
+                        }
+                    }
                 }
+            }
+            if cancellation.is_cancelled() {
+                return Vec::new();
             }
             downloaded.sort_by_key(|(idx, _)| *idx);
             for (_, candidate) in downloaded {
@@ -689,53 +564,25 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[test]
-    fn screenshot_cc0_background_request_is_strict_licensed_image_intent_without_search_words() {
-        let request = "Replace the existing background with a CC0-licensed black-and-white low-noise photograph.";
-        let query = strict_licensed_image_query(request).unwrap();
-        assert_eq!(query, "a CC0-licensed black-and-white low-noise photograph");
-        assert!(is_licensed_image_query(&query));
-        let catalogue_queries = catalog_queries(&query);
-        assert!(catalogue_queries.iter().any(|query| query == "black white low noise"));
-        assert!(catalogue_queries.iter().all(|query| !query.contains("replace")));
-        assert!(catalogue_queries.iter().all(|query| !query.contains("existing")));
-        assert!(catalogue_queries.iter().all(|query| !query.contains("licensed")));
-        assert_eq!(
-            strict_licensed_image_query("cc0 low-noise black-and-white photograph"),
-            Some("cc0 low-noise black-and-white photograph".into())
-        );
-    }
-
-    #[test]
-    fn ordinary_local_edits_and_ambiguous_or_negated_text_do_not_start_a_licensed_search() {
-        for request in [
-            "Replace the background with a soft grey gradient.",
-            "Fill this box with a headline.",
-            "Change the search box label.",
-            "Use the uploaded CC0 photograph.",
-            "Do not use a CC0 photograph here.",
-            "What does this CC0 photograph licence mean?",
-            "Set the headline to \"CC0 black-and-white photograph\".",
-            "Search the web for current public train times.",
-            "Set the headline to CC0 photograph",
-            "Set the headline to `CC0 photograph`",
-            "Replace the background with a CC0 photo from https://example.com/my-doc",
-            "Replace the background with a CC0 photo of our confidential prototype",
-            "Replace the background with a CC0 photo, do not browse",
-        ] {
-            assert_eq!(strict_licensed_image_query(request), None, "{request}");
-        }
-    }
-
-    #[test]
-    fn detects_only_explicit_licensed_image_queries() {
-        assert!(is_licensed_image_query("fancy black and white background image cc0"));
-        assert!(is_licensed_image_query("cc0"));
-        assert!(is_licensed_image_query("public domain photo of a lighthouse"));
-        assert!(!is_licensed_image_query("current public train times"));
-        assert!(!is_licensed_image_query("creative commons music"));
+    fn catalog_queries_normalize_natural_prompts_without_keyword_blocks() {
         assert_eq!(
             catalog_queries("fancy black and white background image cc0"),
             vec!["black white".to_owned(), "abstract pattern".to_owned()]
+        );
+        assert!(
+            catalog_queries("misty mountain hero photo")
+                .iter()
+                .any(|query| query == "misty mountain hero")
+        );
+        assert!(
+            catalog_queries("courthouse for legal practice")
+                .iter()
+                .any(|query| query == "courthouse legal practice")
+        );
+        assert!(
+            catalog_queries("candlelit private dining room")
+                .iter()
+                .any(|query| query == "candlelit private dining room")
         );
     }
 
@@ -819,6 +666,174 @@ mod tests {
             .search_terms(&["black white".into()], &excluded, &CancellationToken::new())
             .await;
         assert!(after_exclude.is_empty());
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn cancelling_during_search_or_metadata_dispatches_zero_subsequent_requests() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let mut png = Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(24, 24)
+            .write_to(&mut png, ImageFormat::Png)
+            .unwrap();
+        let png = png.into_inner();
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let captured = seen.clone();
+        let (search_arrived_tx, search_arrived_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_search_tx, release_search_rx) = tokio::sync::oneshot::channel::<()>();
+        let (meta_arrived_tx, meta_arrived_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_meta_tx, release_meta_rx) = tokio::sync::oneshot::channel::<()>();
+        let phase = Arc::new(std::sync::atomic::AtomicUsize::new(1));
+        let server_phase = phase.clone();
+        let image_url = origin.join("/images/primary.png").unwrap().to_string();
+
+        let search_arrived = Arc::new(Mutex::new(Some(search_arrived_tx)));
+        let release_search = Arc::new(Mutex::new(Some(release_search_rx)));
+        let meta_arrived = Arc::new(Mutex::new(Some(meta_arrived_tx)));
+        let release_meta = Arc::new(Mutex::new(Some(release_meta_rx)));
+
+        let task = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let captured = captured.clone();
+                let png = png.clone();
+                let image_url = image_url.clone();
+                let current_phase = server_phase.load(std::sync::atomic::Ordering::SeqCst);
+                let search_arrived = search_arrived.clone();
+                let release_search = release_search.clone();
+                let meta_arrived = meta_arrived.clone();
+                let release_meta = release_meta.clone();
+                tokio::spawn(async move {
+                    let mut bytes = vec![0; 8192];
+                    let Ok(size) = socket.read(&mut bytes).await else { return; };
+                    if size == 0 {
+                        return;
+                    }
+                    let request = String::from_utf8_lossy(&bytes[..size]).to_string();
+                    let path = request.split_whitespace().nth(1).unwrap_or_default().to_string();
+                    captured.lock().unwrap().push(format!("p{current_phase}:{path}"));
+                    if current_phase == 1 && path.starts_with("/public/collection/v1.1/search") {
+                        let tx = search_arrived.lock().unwrap().take();
+                        if let Some(tx) = tx {
+                            let _ = tx.send(());
+                        }
+                        let rx = release_search.lock().unwrap().take();
+                        if let Some(rx) = rx {
+                            let _ = rx.await;
+                        }
+                    } else if current_phase == 2 && path.starts_with("/public/collection/v1/objects/") {
+                        let tx = meta_arrived.lock().unwrap().take();
+                        if let Some(tx) = tx {
+                            let _ = tx.send(());
+                        }
+                        let rx = release_meta.lock().unwrap().take();
+                        if let Some(rx) = rx {
+                            let _ = rx.await;
+                        }
+                    }
+                    let (mime, body) = if path.starts_with("/public/collection/v1.1/search") {
+                        (
+                            "application/json",
+                            b"{\"total\":10,\"objectIDs\":[1,2,3,4,5,6,7,8,9,10]}".to_vec(),
+                        )
+                    } else if path.starts_with("/public/collection/v1/objects/") {
+                        let id: u64 = path
+                            .rsplit('/')
+                            .next()
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or(1);
+                        (
+                            "application/json",
+                            format!(
+                                r#"{{"objectID":{id},"isPublicDomain":true,"primaryImage":"{image_url}","title":"Item {id}"}}"#
+                            )
+                            .into_bytes(),
+                        )
+                    } else {
+                        ("image/png", png)
+                    };
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    if socket.write_all(header.as_bytes()).await.is_ok() {
+                        let _ = socket.write_all(&body).await;
+                    }
+                });
+            }
+        });
+
+        // Phase 1: Cancel while the initial /search GET is held in flight -> 0 metadata & 0 image GETs.
+        let catalog = LicensedImageCatalog::for_fixture(&origin).unwrap();
+        let cancel1 = CancellationToken::new();
+        let c1 = cancel1.clone();
+        let cat1 = catalog.clone();
+        let run1 = tokio::spawn(async move {
+            cat1.search_terms(
+                &["mountain hero".into(), "fallback term".into()],
+                &BTreeSet::new(),
+                &c1,
+            )
+            .await
+        });
+        search_arrived_rx.await.unwrap();
+        cancel1.cancel();
+        let out1 = tokio::time::timeout(std::time::Duration::from_secs(1), run1)
+            .await
+            .expect("cancelled search must return promptly without waiting for held server")
+            .unwrap();
+        assert!(out1.is_empty());
+        let _ = release_search_tx.send(());
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        {
+            let reqs = seen.lock().unwrap();
+            let p1: Vec<_> = reqs.iter().filter(|r| r.starts_with("p1:")).collect();
+            assert_eq!(
+                p1.len(),
+                1,
+                "cancelling during initial search must dispatch 0 subsequent metadata or image requests, got {p1:?}"
+            );
+            assert!(p1[0].contains("/public/collection/v1.1/search"));
+        }
+
+        // Phase 2: Cancel while /objects/* metadata GETs are in flight -> 0 /images/* and no second /search GET.
+        phase.store(2, std::sync::atomic::Ordering::SeqCst);
+        let cancel2 = CancellationToken::new();
+        let c2 = cancel2.clone();
+        let cat2 = catalog.clone();
+        let run2 = tokio::spawn(async move {
+            cat2.search_terms(
+                &["harbor sunset".into(), "second query".into()],
+                &BTreeSet::new(),
+                &c2,
+            )
+            .await
+        });
+        meta_arrived_rx.await.unwrap();
+        cancel2.cancel();
+        let out2 = tokio::time::timeout(std::time::Duration::from_secs(1), run2)
+            .await
+            .expect("cancelled metadata lookup must abort JoinSet promptly")
+            .unwrap();
+        assert!(out2.is_empty());
+        let _ = release_meta_tx.send(());
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        {
+            let reqs = seen.lock().unwrap();
+            let p2: Vec<_> = reqs.iter().filter(|r| r.starts_with("p2:")).collect();
+            assert!(
+                !p2.iter().any(|r| r.contains("/images/")),
+                "cancelling during metadata lookup must dispatch 0 image downloads, got {p2:?}"
+            );
+            assert_eq!(
+                p2.iter()
+                    .filter(|r| r.contains("/public/collection/v1.1/search"))
+                    .count(),
+                1,
+                "cancelling during metadata lookup must not start the next query term, got {p2:?}"
+            );
+        }
+
         task.abort();
     }
 }

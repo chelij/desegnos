@@ -221,8 +221,8 @@ pub use requirements::{
     ImageGenerationCapability,
     LICENSED_IMAGE_LICENSE, LicensedImageCandidate, MAX_GENERATION_SEARCH_QUERIES,
     MAX_GENERATION_SEARCH_SOURCES, MAX_LICENSED_IMAGE_CANDIDATES, RequestImage,
-    RequirementsSnapshot, WebSearchSource, current_requirements_heading,
-    explicit_online_search_query, fenced_json, format_design_tokens_for_prompt,
+    RequirementsSnapshot, WebSearchSource, current_requirements_heading, fenced_json,
+    format_design_tokens_for_prompt,
 };
 pub use session::{ExecutionWork, HistoryEntry, PreparedEditorEdit, PreparedGeneration, Session};
 pub use request_lock::{RequestLayerLock, RequestLayerTarget};

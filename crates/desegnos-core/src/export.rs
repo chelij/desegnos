@@ -89,6 +89,61 @@ fn document_behaviour_structure(
     (!docs.is_empty()).then(|| serde_json::json!(docs))
 }
 
+fn document_initially_hidden_ids(size: &crate::model::PageSize) -> Vec<Uuid> {
+    let Some(code) = size.code() else {
+        return Vec::new();
+    };
+    let Ok(index) = code.layer_index() else {
+        return Vec::new();
+    };
+    let logical_hidden: BTreeSet<Uuid> = code
+        .logical_groups()
+        .iter()
+        .filter(|(id, _)| index.hides_logical_members(**id))
+        .flat_map(|(&group, _)| index.logical_paint_roots(group))
+        .collect();
+    let doc = dom_query::Document::from(code.html.as_str());
+    let mut hidden = Vec::new();
+    for &id in index.document_order() {
+        let html_hidden = index.get(id).is_some_and(|entry| entry.html_hidden);
+        let inline_display_none = doc
+            .select(&format!("[data-d=\"{id}\"],[data-desegnos-id=\"{id}\"]"))
+            .first()
+            .attr("style")
+            .is_some_and(|style| {
+                style.split(';').any(|decl| {
+                    decl.split_once(':').is_some_and(|(prop, val)| {
+                        prop.trim().eq_ignore_ascii_case("display")
+                            && (val
+                                .trim()
+                                .trim_end_matches("!important")
+                                .trim()
+                                .eq_ignore_ascii_case("none")
+                                || val.contains("--desegnos-initial-display"))
+                    })
+                })
+            });
+        if html_hidden || logical_hidden.contains(&id) || inline_display_none {
+            hidden.push(id);
+        }
+    }
+    hidden
+}
+
+fn pointer_scoped_size(pointer: &Pointer) -> Option<Uuid> {
+    let (source_page, _) = pointer.source_endpoint();
+    pointer.source_size().or_else(|| {
+        pointer
+            .target_endpoint()
+            .filter(|(target_page, _)| *target_page == source_page)
+            .and_then(|_| pointer.target_size())
+    })
+}
+
+fn escape_js_selector_attr(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('"', "\\\"").replace('\'', "\\'")
+}
+
 pub fn behaviour_fingerprint(project: &Project, pointer: &Pointer) -> String {
     let source = (pointer.source_endpoint(), pointer.source_size());
     let target = pointer.target_endpoint().map(|endpoint| (endpoint, pointer.target_size()));
@@ -529,15 +584,28 @@ fn plan_export_for(
                 }
             }
             collect_attachments(&elements, &mut references_json, &mut allowed_urls);
-            sizes.push(serde_json::json!({
+            let doc_hooks = if elements.is_empty() && size.code().is_some_and(|c| !c.has_model_slots()) {
+                document_behaviour_structure(page, Some(size.id), None, true)
+            } else {
+                None
+            };
+            let mut size_entry = serde_json::json!({
                 "sizeId": size.id,
                 "label": size.label,
                 "width": size.width,
                 "height": size.height,
                 "kind": size.kind,
                 "elements": elements.iter().map(element_subtree).collect::<Vec<_>>(),
-                "initiallyHiddenIds": web_codegen::initially_hidden_ids(&elements),
-            }));
+                "initiallyHiddenIds": if doc_hooks.is_some() {
+                    document_initially_hidden_ids(size)
+                } else {
+                    web_codegen::initially_hidden_ids(&elements)
+                },
+            });
+            if let Some(hooks) = doc_hooks {
+                size_entry["documentHooks"] = hooks;
+            }
+            sizes.push(size_entry);
         }
         let touching: Vec<&Pointer> = project
             .pointers
@@ -768,10 +836,10 @@ fn mode_name(mode: GenerationMode) -> &'static str {
 }
 
 fn export_markdown(mode: GenerationMode, design: &serde_json::Value) -> String {
-    let instructions = "The HTML and CSS are generated deterministically from the element tree. \
+    let instructions = "The HTML and CSS are generated deterministically from the layout. \
 A pointer whose source and target are the same layer or boundary is that layer's own behaviour: implement its comment. It may read and change anything on its page and use any browser API. \
 Do not generate or rewrite markup or styles. Implement ONLY the requested pointer comments \
-in plain JavaScript. Find elements only by the exact data-desegnos-id values in the packet, never by guessing visible text, punctuation or separators; use document.querySelector('[data-desegnos-id=\"<element-or-page-id>\"]') hooks. \
+in plain JavaScript. Find elements only by the exact layer or page UUIDs in the packet (from sizes[].elements or sizes[].documentHooks), never by guessing visible text, punctuation or separators; use document.querySelector('[data-d=\"<element-or-page-id>\"], [data-desegnos-id=\"<element-or-page-id>\"]') hooks so canonical data-d and legacy data-desegnos-id elements both match once without binding duplicate listeners on wrapped controls. \
 Each size lists initiallyHiddenIds; design visibility is an initial inline display:var(--desegnos-initial-display), so show with el.style.display='' or an explicit display value and hide with el.style.display='none', or first clear that initial inline display before using el.hidden/removeAttribute('hidden') or a display class. Once cleared or replaced, inline display opts out of design visibility at all sizes, while normal class display still follows the size layout. Hidden ancestors must also be shown. Checkbox/radio IDs identify their label wrapper; access its input control with querySelector('input'). \
 For each web/app boundary, judge from its background and content colours whether light or dark mode suits it better. Return pages entries with pageId and colorScheme (light or dark). Return empty shared.css. Put all behaviour in shared.js. \
 Every pointer must have a self-contained block wrapped in /* desegnos-pointer:<pointerId> */ \
@@ -1271,6 +1339,7 @@ fn deterministic_bundle(
     }
     render_web_files(project, plan, &behaviours, schemes, &mut files, target, None)?;
     if plan.pages.iter().any(|page| page.output.needs_ai()) {
+        let ai_page_count = plan.pages.iter().filter(|page| page.output.needs_ai()).count();
         let mut js = String::new();
         for (id, code) in &behaviours {
             check_script(&code.js, plan)?;
@@ -1280,8 +1349,71 @@ fn deterministic_bundle(
                 .find(|pointer| pointer.id == *id)
                 .expect("cached pointer");
             let (page, element) = pointer.source_endpoint();
-            let source = element.unwrap_or(page);
-            js.push_str(&format!("/* desegnos-pointer:{id} */\n(() => {{\nif (!document.querySelector('[data-desegnos-id=\"{source}\"]')) return;\n{}\n}})();\n/* /desegnos-pointer:{id} */\n", code.js));
+            let scoped_size = pointer_scoped_size(pointer);
+            if let WebTarget::Canvas {
+                page: canvas_page,
+                size: canvas_size,
+                ..
+            } = target
+                && (page != canvas_page || scoped_size.is_some_and(|s| s != canvas_size))
+            {
+                continue;
+            }
+            let planned = plan.pages.iter().find(|p| p.page_id == page);
+            let page_model = project.page(page).ok();
+            let multi_layout_site =
+                matches!(target, WebTarget::Site) && page_model.is_some_and(|pm| pm.sizes.len() > 1);
+            let expected_css: Vec<String> = match (planned, page_model) {
+                (Some(planned), Some(pm)) if multi_layout_site => pm
+                    .sizes
+                    .iter()
+                    .filter(|sz| scoped_size.is_none_or(|req| sz.id == req))
+                    .map(|sz| responsive_export::layout_files(&planned.file, sz.id.as_u128()).css)
+                    .collect(),
+                (Some(planned), _) => planned.companion_file.iter().cloned().collect(),
+                _ => Vec::new(),
+            };
+            let link_selector = expected_css
+                .iter()
+                .map(|css| format!("link[href=\"{}\"]", escape_js_selector_attr(css)))
+                .collect::<Vec<_>>()
+                .join(",");
+            let mut guards = String::new();
+            match element {
+                Some(el) => {
+                    let need_css_guard = matches!(target, WebTarget::Site)
+                        && !link_selector.is_empty()
+                        && ((multi_layout_site && scoped_size.is_some()) || ai_page_count > 1);
+                    if need_css_guard {
+                        guards.push_str(&format!(
+                            "if (!document.querySelector('{link_selector}')) return;\n"
+                        ));
+                    }
+                    guards.push_str(&format!(
+                        "if (!document.querySelector('[data-desegnos-id=\"{el}\"],[data-d=\"{el}\"]')) return;\n"
+                    ));
+                }
+                None => {
+                    if multi_layout_site && scoped_size.is_some() && !link_selector.is_empty() {
+                        guards.push_str(&format!(
+                            "if (!document.querySelector('{link_selector}')) return;\n"
+                        ));
+                    }
+                    if link_selector.is_empty() {
+                        guards.push_str(&format!(
+                            "if (!document.querySelector('[data-desegnos-id=\"{page}\"],[data-d=\"{page}\"]')) return;\n"
+                        ));
+                    } else {
+                        guards.push_str(&format!(
+                            "if (!document.querySelector('[data-desegnos-id=\"{page}\"],[data-d=\"{page}\"],{link_selector}')) return;\n"
+                        ));
+                    }
+                }
+            }
+            js.push_str(&format!(
+                "/* desegnos-pointer:{id} */\n(() => {{\n{guards}{}\n}})();\n/* /desegnos-pointer:{id} */\n",
+                code.js
+            ));
         }
         if !js.is_empty() {
             files.insert(BEHAVIOURS_FILE.into(), js.into_bytes());
@@ -1671,9 +1803,13 @@ pub(crate) fn render_web_files(
                 for (id,behaviour) in behaviours{
                     let Some(pointer)=project.pointers.iter().find(|p|p.id==*id)else{continue};
                     let (source_page,source)=pointer.source_endpoint();
-                    let hook=source.unwrap_or(source_page);
-                    if doc.select(&format!("[data-desegnos-id='{hook}']")).exists()
-                        &&!crate::document_stack::gap_safe_generated_behaviour(&behaviour.js){
+                    if source_page != page.id { continue; }
+                    if pointer_scoped_size(pointer).is_some_and(|s| s != target.layout.id) { continue; }
+                    let runs_here = match source {
+                        Some(hook) => doc.select(&format!("[data-desegnos-id='{hook}'],[data-d='{hook}']")).exists(),
+                        None => true,
+                    };
+                    if runs_here && !crate::document_stack::gap_safe_generated_behaviour(&behaviour.js) {
                         return Err(Error(format!("{} / {}: a generated interaction has unverified layout effects with negative Stack gap. Remove the interaction or set overlap in Code before exporting.",page.name,target.layout.label)));
                     }
                 }
@@ -3220,5 +3356,250 @@ button.addEventListener('click',()=>{{target.hidden=!target.hidden;}});"#
         // Local @font-face or Archivo/system-ui never injects Google Fonts.
         let local_css = "@font-face { font-family: 'CustomFace'; src: url(a.woff2); } h1 { font-family: 'CustomFace', Archivo, system-ui; }";
         assert!(inject_google_fonts_links(authored_html, &[], local_css).is_none());
+    }
+
+    #[test]
+    fn canonical_data_d_behaviours_plan_scope_and_guard_independent_layouts() {
+        let mut project = Project::untitled_document(
+            "Canonical Behaviours".into(),
+            Appearance::Light,
+            crate::CanvasTemplate::Website,
+        )
+        .unwrap();
+        let home_id = project.pages[0].id;
+        project.pages[0].sizes.truncate(2);
+        let desktop_id = project.pages[0].sizes[0].id;
+        let phone_id = project.pages[0].sizes[1].id;
+
+        let mut about = project.pages[0].clone();
+        about.id = Uuid::new_v4();
+        about.name = "About".into();
+        about.path = "/about".into();
+        about.sizes.truncate(1);
+        about.sizes[0].id = Uuid::new_v4();
+        about.sizes[0].y = 1400.0;
+        let about_id = about.id;
+        let about_size_id = about.sizes[0].id;
+
+        let shared_btn = Uuid::new_v4();
+        let hidden_panel = Uuid::new_v4();
+        let about_box = Uuid::new_v4();
+
+        project.pages[0].sizes[0]
+            .install_document_source(
+                crate::PageCode {
+                    html: format!(
+                        r#"<!doctype html><html><body><main class="desegnos-page"><button type="button" data-d="{shared_btn}" data-d-name="CTA">Open</button><div data-d="{hidden_panel}" hidden>Drawer</div></main></body></html>"#
+                    ),
+                    css: String::new(),
+                    js: String::new(),
+                }
+                .into(),
+            )
+            .unwrap();
+        project.pages[0].sizes[1]
+            .install_document_source(
+                crate::PageCode {
+                    html: format!(
+                        r#"<!doctype html><html><body><main class="desegnos-page"><button type="button" data-d="{shared_btn}" data-d-name="Phone CTA">Open Mobile</button><div data-d="{hidden_panel}" style="display: none">Phone Drawer</div></main></body></html>"#
+                    ),
+                    css: String::new(),
+                    js: String::new(),
+                }
+                .into(),
+            )
+            .unwrap();
+        about.sizes[0]
+            .install_document_source(
+                crate::PageCode {
+                    html: format!(
+                        r#"<!doctype html><html><body><main class="desegnos-page"><div data-d="{about_box}">About</div></main></body></html>"#
+                    ),
+                    css: String::new(),
+                    js: String::new(),
+                }
+                .into(),
+            )
+            .unwrap();
+        project.pages.push(about);
+
+        let desktop_ptr = Uuid::new_v4();
+        let boundary_ptr = Uuid::new_v4();
+        project.pointers.push(Pointer {
+            id: desktop_ptr,
+            from: PointerSource::Element {
+                page_id: home_id,
+                element_id: shared_btn,
+                size_id: Some(desktop_id),
+            },
+            to: PointerTarget::Element {
+                page_id: home_id,
+                element_id: hidden_panel,
+                size_id: Some(desktop_id),
+            },
+            comment: "Clicking CTA reveals Drawer on Desktop.".into(),
+            kind: crate::model::PointerKind::Change,
+            wiring: None,
+            play: None,
+            play_comment: String::new(),
+        });
+        project.pointers.push(Pointer {
+            id: boundary_ptr,
+            from: PointerSource::Boundary {
+                page_id: home_id,
+                size_id: None,
+            },
+            to: PointerTarget::Boundary {
+                page_id: home_id,
+                size_id: None,
+            },
+            comment: "Track keyboard shortcut on Home.".into(),
+            kind: crate::model::PointerKind::Change,
+            wiring: None,
+            play: None,
+            play_comment: String::new(),
+        });
+
+        let plan = plan_export(&project, &[], Uuid::new_v4()).unwrap();
+        assert!(plan.markdown.contains("[data-d=\"<element-or-page-id>\"], [data-desegnos-id=\"<element-or-page-id>\"]"));
+        let design_raw = plan
+            .markdown
+            .split("## Design\n```json\n")
+            .nth(1)
+            .unwrap()
+            .split("\n```\n")
+            .next()
+            .unwrap();
+        let design: serde_json::Value = serde_json::from_str(design_raw).unwrap();
+        let home_sizes = design["pages"][0]["sizes"].as_array().unwrap();
+        assert_eq!(home_sizes[0]["initiallyHiddenIds"], serde_json::json!([hidden_panel]));
+        assert_eq!(home_sizes[1]["initiallyHiddenIds"], serde_json::json!([hidden_panel]));
+        assert!(home_sizes[0]["documentHooks"].to_string().contains(&shared_btn.to_string()));
+
+        let reply = ExportReply {
+            job_id: plan.job_id,
+            requirements_sha256: plan.sha256.clone(),
+            summary: "Compiled canonical behaviours.".into(),
+            pages: vec![
+                ExportReplyPage { page_id: home_id, color_scheme: "light".into() },
+                ExportReplyPage { page_id: about_id, color_scheme: "light".into() },
+            ],
+            shared: ExportReplyShared {
+                css: String::new(),
+                js: format!(
+                    "/* desegnos-pointer:{desktop_ptr} */\nwindow.__desktopBtn = 1;\n/* /desegnos-pointer:{desktop_ptr} */\n/* desegnos-pointer:{boundary_ptr} */\nwindow.__homeBoundary = 1;\n/* /desegnos-pointer:{boundary_ptr} */"
+                ),
+            },
+            pointers: vec![
+                ExportReplyPointer { pointer_id: desktop_ptr, implemented: true },
+                ExportReplyPointer { pointer_id: boundary_ptr, implemented: true },
+            ],
+        };
+
+        let bundle = crate::ai_export_bundle(&project, &plan, &reply).unwrap();
+        let js = std::str::from_utf8(&bundle.files["behaviours.js"]).unwrap();
+        let desktop_css = responsive_export::layout_files("index.html", desktop_id.as_u128()).css;
+        let phone_css = responsive_export::layout_files("index.html", phone_id.as_u128()).css;
+        assert!(
+            js.contains(&format!("if (!document.querySelector('link[href=\"{desktop_css}\"]')) return;")),
+            "Desktop-scoped pointer must guard against same-ID Phone frame: {js}"
+        );
+        assert!(
+            js.contains(&format!(
+                "if (!document.querySelector('[data-desegnos-id=\"{shared_btn}\"],[data-d=\"{shared_btn}\"]')) return;"
+            )),
+            "Canonical data-d hook must be accepted by runtime guard: {js}"
+        );
+        assert!(
+            js.contains(&format!(
+                "if (!document.querySelector('[data-desegnos-id=\"{home_id}\"],[data-d=\"{home_id}\"],link[href=\"{desktop_css}\"],link[href=\"{phone_css}\"]')) return;"
+            )),
+            "Canonical boundary pointer must match Home stylesheet links without running on About: {js}"
+        );
+
+        project.last_export = Some(ExportRecord {
+            id: Uuid::new_v4(),
+            project_id: project.id,
+            version: 1,
+            destination: "/tmp/canonical-behaviours".into(),
+            exported_at: "now".into(),
+            pages: bundle.pages,
+            pointers: bundle.pointers,
+            behaviours: bundle.behaviours,
+        });
+
+        let desktop_canvas = crate::CanvasDocument::for_editor_layout(&project, home_id, desktop_id).unwrap();
+        let desktop_canvas_js = std::str::from_utf8(desktop_canvas.file("index.html", "behaviours.js").unwrap()).unwrap();
+        assert!(desktop_canvas_js.contains(&desktop_ptr.to_string()));
+        assert!(desktop_canvas_js.contains(&boundary_ptr.to_string()));
+
+        let phone_canvas = crate::CanvasDocument::for_editor_layout(&project, home_id, phone_id).unwrap();
+        let phone_canvas_js = std::str::from_utf8(phone_canvas.file("index.html", "behaviours.js").unwrap()).unwrap();
+        assert!(!phone_canvas_js.contains(&desktop_ptr.to_string()), "Desktop-scoped behaviour must not emit into Phone Play canvas");
+        assert!(phone_canvas_js.contains(&boundary_ptr.to_string()));
+
+        let about_canvas = crate::CanvasDocument::for_editor_layout(&project, about_id, about_size_id).unwrap();
+        assert!(about_canvas.js.is_empty(), "Home behaviours must not emit into About Play canvas");
+    }
+
+    #[test]
+    fn negative_stack_gap_rejects_unverified_behaviour_on_canonical_data_d_and_boundary() {
+        let mut project = Project::untitled_document(
+            "Negative Gap Canonical".into(),
+            Appearance::Light,
+            crate::CanvasTemplate::AppScreen,
+        )
+        .unwrap();
+        let page_id = project.pages[0].id;
+        let desktop_id = project.pages[0].sizes[0].id;
+        let btn_id = Uuid::new_v4();
+        let stack_id = Uuid::new_v4();
+        project.pages[0].sizes[0].replace_file_code(Some(
+            crate::PageCode {
+                html: format!(
+                    r#"<!doctype html><html><body><main class="desegnos-page"><div class="stack" data-d="{stack_id}"><button type="button" data-d="{btn_id}">Toggle</button></div></main></body></html>"#
+                ),
+                css: "/* desegnos-negative-stack-gap: 1 */\n.stack > * + * { margin-top: -12px; }".into(),
+                js: String::new(),
+            }
+            .into(),
+        ));
+
+        let ptr_id = Uuid::new_v4();
+        project.pointers.push(Pointer {
+            id: ptr_id,
+            from: PointerSource::Element {
+                page_id,
+                element_id: btn_id,
+                size_id: Some(desktop_id),
+            },
+            to: PointerTarget::Element {
+                page_id,
+                element_id: btn_id,
+                size_id: Some(desktop_id),
+            },
+            comment: "Mutate layout height dynamically.".into(),
+            kind: crate::model::PointerKind::Change,
+            wiring: None,
+            play: None,
+            play_comment: String::new(),
+        });
+
+        let plan = plan_export(&project, &[], Uuid::new_v4()).unwrap();
+        let reply = ExportReply {
+            job_id: plan.job_id,
+            requirements_sha256: plan.sha256.clone(),
+            summary: "Unsafe script.".into(),
+            pages: vec![ExportReplyPage { page_id, color_scheme: "light".into() }],
+            shared: ExportReplyShared {
+                css: String::new(),
+                js: format!(
+                    "/* desegnos-pointer:{ptr_id} */\ndocument.body.style.height = '1200px';\n/* /desegnos-pointer:{ptr_id} */"
+                ),
+            },
+            pointers: vec![ExportReplyPointer { pointer_id: ptr_id, implemented: true }],
+        };
+        let err = crate::ai_export_bundle(&project, &plan, &reply).unwrap_err().to_string();
+        assert!(err.contains("negative Stack gap"), "expected negative Stack gap refusal on data-d, got: {err}");
     }
 }

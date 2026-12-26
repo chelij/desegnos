@@ -8,9 +8,6 @@ use desegnos_ai::{
     ApiKey, CancellationToken, CredentialManager, CredentialStorage,
     web_reference::{self, WebSearchResult, WebsiteDesignReference},
 };
-use desegnos_core::{
-    MAX_GENERATION_SEARCH_QUERIES, MAX_GENERATION_SEARCH_SOURCES, WebSearchSource,
-};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -33,7 +30,7 @@ impl Default for WebSearchState {
     }
 }
 
-#[derive(Default, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 enum SearchProvider {
     #[default]
@@ -56,7 +53,7 @@ pub struct SearchSettingsView {
     preferences: SearchPreferences,
     key_saved: bool,
     vault_error: Option<String>,
-    automatic_provider: SearchProvider,
+    automatic_provider: Option<SearchProvider>,
     environment_firecrawl_key: bool,
 }
 
@@ -67,10 +64,10 @@ fn settings_view(
     let status = credentials.status();
     let url = std::env::var("DESEGNOS_SEARXNG_URL").unwrap_or_default();
     let key = std::env::var("FIRECRAWL_API_KEY").unwrap_or_default();
-    let automatic_provider = match backend(&url, &key) {
-        Backend::Searxng(_) => SearchProvider::Searxng,
-        Backend::Firecrawl(_) => SearchProvider::Firecrawl,
-        Backend::Temporary => SearchProvider::Temporary,
+    let automatic_provider = match automatic_backend(&url, &key) {
+        Some(Backend::Searxng(_)) => Some(SearchProvider::Searxng),
+        Some(Backend::Firecrawl(_)) => Some(SearchProvider::Firecrawl),
+        Some(Backend::Temporary) | None => None,
     };
     SearchSettingsView {
         preferences,
@@ -212,74 +209,34 @@ enum Backend<'a> {
     Temporary,
 }
 
-fn backend<'a>(searxng: &'a str, key: &'a str) -> Backend<'a> {
+fn automatic_backend<'a>(searxng: &'a str, key: &'a str) -> Option<Backend<'a>> {
     let url = searxng.trim();
     let key = key.trim();
     if !url.is_empty() {
-        Backend::Searxng(url)
+        Some(Backend::Searxng(url))
     } else if !key.is_empty() {
-        Backend::Firecrawl(key)
+        Some(Backend::Firecrawl(key))
     } else {
-        Backend::Temporary
+        None
     }
 }
 
 pub(crate) fn implicit_search_configured(directory: &Path) -> bool {
     let Ok(pref) = project_location::read_web_search(directory) else { return false; };
     match pref.provider {
-        SearchProvider::Automatic => ["DESEGNOS_SEARXNG_URL", "FIRECRAWL_API_KEY"]
-            .iter().any(|key| std::env::var(key).is_ok_and(|value| !value.trim().is_empty())),
-        _ => true,
+        SearchProvider::Automatic => {
+            let url = std::env::var("DESEGNOS_SEARXNG_URL").unwrap_or_default();
+            let key = std::env::var("FIRECRAWL_API_KEY").unwrap_or_default();
+            automatic_backend(&url, &key).is_some()
+        }
+        SearchProvider::Temporary => cfg!(target_os = "linux"),
+        SearchProvider::Searxng | SearchProvider::Firecrawl => true,
     }
 }
 
 pub(crate) enum ConfiguredSearch {
     Results(Vec<WebSearchResult>),
     NeedsImage,
-}
-
-pub(crate) enum GenerationSearch {
-    Sources(Vec<WebSearchSource>),
-    NeedsImage,
-}
-
-pub(crate) async fn generation_search_sources(
-    state: &WebSearchState,
-    directory: &Path,
-    queries: &[String],
-    allow_image_download: bool,
-    cancel: &CancellationToken,
-) -> Result<GenerationSearch, String> {
-    let mut sources = Vec::new();
-    let mut seen = std::collections::BTreeSet::new();
-    for query in queries.iter().take(MAX_GENERATION_SEARCH_QUERIES) {
-        let results = match search_configured(
-            state,
-            directory,
-            query,
-            allow_image_download,
-            cancel,
-        )
-        .await?
-        {
-            ConfiguredSearch::Results(results) => results,
-            ConfiguredSearch::NeedsImage => return Ok(GenerationSearch::NeedsImage),
-        };
-        for result in results {
-            if !seen.insert(result.url.clone()) {
-                continue;
-            }
-            sources.push(WebSearchSource {
-                title: result.title,
-                url: result.url,
-                snippet: result.snippet,
-            });
-            if sources.len() == MAX_GENERATION_SEARCH_SOURCES {
-                return Ok(GenerationSearch::Sources(sources));
-            }
-        }
-    }
-    Ok(GenerationSearch::Sources(sources))
 }
 
 pub(crate) async fn search_configured(
@@ -294,7 +251,9 @@ pub(crate) async fn search_configured(
     let automatic_url = std::env::var("DESEGNOS_SEARXNG_URL").unwrap_or_default();
     let automatic_key = std::env::var("FIRECRAWL_API_KEY").unwrap_or_default();
     let provider = match preferences.provider {
-        SearchProvider::Automatic => backend(&automatic_url, &automatic_key),
+        SearchProvider::Automatic => automatic_backend(&automatic_url, &automatic_key).ok_or(
+            "No web search provider is configured. Choose My SearXNG, Firecrawl, or Temporary SearXNG in Settings → Web Search.",
+        )?,
         SearchProvider::Searxng => Backend::Searxng(
             preferences
                 .searxng_url
@@ -412,22 +371,22 @@ include!(concat!(env!("OUT_DIR"), "/gpui_rpc_web_reference.rs"));
 
 #[cfg(test)]
 mod tests {
-    use super::{Backend, backend};
+    use super::{Backend, automatic_backend};
     #[test]
-    fn temporary_only_when_both_configured_backends_are_empty() {
-        assert_eq!(backend(" ", " "), Backend::Temporary);
-        assert_eq!(backend(" ", "key"), Backend::Firecrawl("key"));
+    fn automatic_backend_is_none_until_launch_environment_configures_one() {
+        assert_eq!(automatic_backend(" ", " "), None);
+        assert_eq!(automatic_backend(" ", "key"), Some(Backend::Firecrawl("key")));
         assert_eq!(
-            backend("https://search.example", ""),
-            Backend::Searxng("https://search.example")
+            automatic_backend("https://search.example", ""),
+            Some(Backend::Searxng("https://search.example"))
         );
         assert_eq!(
-            backend("https://search.example", "key"),
-            Backend::Searxng("https://search.example")
+            automatic_backend("https://search.example", "key"),
+            Some(Backend::Searxng("https://search.example"))
         );
         assert_eq!(
-            backend("invalid-config-is-not-empty", ""),
-            Backend::Searxng("invalid-config-is-not-empty")
+            automatic_backend("invalid-config-is-not-empty", ""),
+            Some(Backend::Searxng("invalid-config-is-not-empty"))
         );
     }
 }

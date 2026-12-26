@@ -57,8 +57,7 @@ fn scope_label(project: &Project, job: &Value) -> String {
 
 pub(in crate::app) fn request_status(status: &str) -> &'static str {
     match status {
-        "working" | "prepared" | "generating" => "Running",
-        "applying" => "Applying",
+        "working" => "Running",
         "ready" => "Ready to review",
         "applied" => "Applied",
         "message" => "No changes made",
@@ -334,18 +333,12 @@ impl AppView {
                         .text_color(t.danger),
                 );
             }
-            if args["source"] == "generation"
-                && self.generation_job()["jobId"] == args["requestId"]
-                && matches!(status, "ready" | "blocked" | "unknown")
-            {
-                content = self.generation_review(content, window, cx);
-            }
             // Keep metadata available without squeezing the Back and
             // status controls out of a narrow header.
             if let Some(when) = time_text.filter(|_| narrow) {
                 content = content.child(div().text_xs().text_color(t.faint).child(when));
             }
-            if matches!(status, "working" | "prepared" | "generating" | "applying") {
+            if status == "working" {
                 return (Some(top_bar), content, None);
             }
             if entry["owner"].is_null() {
@@ -357,10 +350,9 @@ impl AppView {
                     .into_any_element();
                 return (Some(top_bar), content, Some(note));
             }
-            if entry["source"] == "generation" && entry["pageId"].is_null()
-                || !entry["history"]
-                    .as_array()
-                    .is_some_and(|turns| turns.iter().any(|turn| turn["role"] == "user"))
+            if !entry["history"]
+                .as_array()
+                .is_some_and(|turns| turns.iter().any(|turn| turn["role"] == "user"))
             {
                 let note = div()
                     .w_full()
@@ -548,17 +540,6 @@ impl AppView {
                             .child("Loading requests…"),
                     )
                 } else {
-                    self.generation_review(content, window, cx)
-                },
-                None,
-            );
-        };
-        if jobs.is_empty() {
-            return (
-                None,
-                if self.session.project().latest_generation.is_some() {
-                    self.generation_review(content, window, cx)
-                } else {
                     content.child(
                         div()
                             .text_sm()
@@ -566,6 +547,18 @@ impl AppView {
                             .child("No requests for this project yet."),
                     )
                 },
+                None,
+            );
+        };
+        if jobs.is_empty() {
+            return (
+                None,
+                content.child(
+                    div()
+                        .text_sm()
+                        .text_color(t.muted)
+                        .child("No requests for this project yet."),
+                ),
                 None,
             );
         }

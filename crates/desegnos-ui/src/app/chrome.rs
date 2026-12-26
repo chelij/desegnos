@@ -43,11 +43,6 @@ impl AppView {
             "history" => self.refresh_version_history(cx),
             "generation" => {
                 self.invoke(
-                    "get_generation",
-                    json!({"projectId":self.session.project().id}),
-                    cx,
-                );
-                self.invoke(
                     "list_generations",
                     json!({"projectId":self.session.project().id}),
                     cx,
@@ -129,20 +124,6 @@ impl AppView {
         self.cache
             .get("ai")
             .is_some_and(|ai| ai["credential"]["configured"] == true)
-    }
-
-    pub(super) fn generation_job(&self) -> Value {
-        self.cache.get("generation").cloned().unwrap_or(Value::Null)
-    }
-
-    pub(super) fn nothing_to_generate(&self) -> bool {
-        !(self.workspace["canGenerateFromBrief"] == true
-            || self
-                .session
-                .project()
-                .requests
-                .iter()
-                .any(|r| !r.text.trim().is_empty()))
     }
 
     pub(super) fn toggle_panel(&mut self, panel: &'static str, cx: &mut Context<Self>) {

@@ -144,12 +144,6 @@ pub fn signed_out_notice(authentication: AuthenticationMethod) -> String {
     )
 }
 
-pub fn unsaved_cancel_notice(error: &str) -> String {
-    format!(
-        "Cancelled and late output blocked, but its local cancellation record could not be saved: {error} Restore writable storage. A submitted request may still incur a charge; restart will mark it uncertain and never resubmit automatically."
-    )
-}
-
 pub fn interrupted_notice(subject: &str) -> String {
     format!(
         "{subject} was interrupted. Its outcome may be uncertain; it will not be sent again automatically. Review before explicitly trying again."

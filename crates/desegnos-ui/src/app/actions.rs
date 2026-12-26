@@ -532,8 +532,6 @@ impl AppView {
                 self.toggle_play(window, cx);
             } else if self.preview_open() {
                 self.preview(window, cx);
-            } else if let Some(id) = self.cancellable_generation() {
-                self.invoke("cancel_generation", json!({"jobId":id}), cx);
             } else if self.image_crop.is_some() {
                 self.cancel_image_crop(window, cx);
             } else if escape_exits_tool(self.tool) {
@@ -653,19 +651,6 @@ impl AppView {
         self.cef_key(&event.keystroke, false, window);
     }
 
-    fn cancellable_generation(&self) -> Option<Value> {
-        if let Some(id) = self.pending.iter().find_map(|p| {
-            matches!(p.command.as_str(), "start_generation" | "retry_generation")
-                .then(|| p.args["jobId"].clone())
-                .filter(|id| id.is_string())
-        }) {
-            return Some(id);
-        }
-        let job = self.cache.get("generation")?;
-        matches!(job["status"].as_str(), Some("prepared" | "generating"))
-            .then(|| job["jobId"].clone())
-            .filter(|id| id.is_string())
-    }
     pub(super) fn can_action(&self, action: &str) -> bool {
         if (self.home || self.workspace["project"].is_null())
             && binding_for(action).is_none_or(|binding| binding["withoutProject"] != true)

@@ -1,6 +1,6 @@
 # Architecture Invariants
 
-Load this document before modifying workspace/delta/undo replies, picture decoding or tile rendering, autosave/recovery, per-layout ownership, or generation clarifications.
+Load this document before modifying workspace/delta/undo replies, picture decoding or tile rendering, autosave/recovery, or per-layout ownership.
 
 ## Editor data flow
 
@@ -20,9 +20,3 @@ Load this document before modifying workspace/delta/undo replies, picture decodi
 - `npm run desktop` renders with GPU (Vulkan); `--software` is the fallback (native checks force software on purpose).
 - Rasterize each boundary once per batch (parse, draw surface, decode pictures once, then cut tiles); never run one `resvg` pass per tile.
 - Run picture scaling and local import re-encoding (`2x DEFAULT_PICTURE_WIDTH` ceiling, matching website import) on the background executor; never decode on the UI thread or store camera originals.
-
-## Generation clarifications
-
-- Open-ended requests may pause after one bounded planner round with a short question (max 2 questions before proceeding). Planner runs only on `local` and `opencodeGo` (API-key auth); other providers and requests explicitly asking for online search generate directly.
-- Questions never create a job, add a request, or touch the canvas. Freeze selected element ids, reference ids, project id, and revision in `generation/<project>/clarification.json`; an answer or "Generate anyway" resumes those exact targets.
-- Store bounded user-authored request/question/answer turns per project, include them in the next planner prompt and final frozen requirements, and keep normal scope validation/review unchanged (answers do not expand target scope).
