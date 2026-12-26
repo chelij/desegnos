@@ -290,14 +290,6 @@ impl AppView {
                         crate::ui::primary_button("confirm-operation", "Continue", cx).on_click(
                             cx.listener(move |s, _, _, cx| {
                                 s.modal = None;
-                                if command == "search_web_reference"
-                                    && (s.panel != Some("request")
-                                        || s.cache.get("web-reference-context")
-                                            != args.get("context"))
-                                {
-                                    cx.notify();
-                                    return;
-                                }
                                 s.invoke(&command, args.clone(), cx);
                             }),
                         ),
@@ -442,11 +434,6 @@ impl AppView {
             "aiSettings" => Some(NoticeAction {
                 label: "AI settings".into(),
                 kind: NoticeActionKind::AiSettings,
-                disabled: false,
-            }),
-            "generationReviewPending" => Some(NoticeAction {
-                label: "Open review".into(),
-                kind: NoticeActionKind::GenerationReview,
                 disabled: false,
             }),
             "saveLocation" => Some(NoticeAction {
@@ -706,12 +693,6 @@ impl AppView {
                 self.error_seen = None;
                 self.error_kind = None;
                 self.open_settings(SettingsSection::Ai, cx);
-            }
-            NoticeActionKind::GenerationReview => {
-                self.error = None;
-                self.error_seen = None;
-                self.error_kind = None;
-                self.show_panel("generation", cx);
             }
             NoticeActionKind::ChooseLocation => {
                 self.error = None;
@@ -1243,106 +1224,6 @@ impl AppView {
             );
         banner.into_any_element()
     }
-    fn generation_review(&self, mut content: Stateful<Div>, window: &mut Window, cx: &mut Context<Self>) -> Stateful<Div> {
-        let project = self.session.project();
-        let saved = project.latest_generation.as_ref();
-        let job = self.cache.get("generation").filter(|job| job["projectId"] == json!(project.id));
-        let status = job.and_then(|job| job["status"].as_str());
-        let recorded = saved.filter(|saved| {
-            job.is_none_or(|job| job["jobId"] == json!(saved.job_id))
-        });
-        let status_text = match status {
-            Some("prepared" | "generating") => "Generating…",
-            Some("applying") => "Applying…",
-            Some("ready") => "Ready to review",
-            Some("applied") => "Applied",
-            Some("blocked") => "Needs attention",
-            Some("failed") => "Failed",
-            Some("cancelled") => "Cancelled",
-            Some("discarded") => "Discarded",
-            Some("unknown") => "Outcome unknown",
-            _ => match recorded.map(|saved| saved.application_status) {
-                Some(desegnos_core::GenerationApplicationStatus::Draft) => "Draft",
-                Some(desegnos_core::GenerationApplicationStatus::Applied) => "Applied",
-                Some(desegnos_core::GenerationApplicationStatus::Undone) => "Undone",
-                None if self.pending.iter().any(|p| p.command == "get_generation") => "Loading…",
-                None => "No saved generation",
-            },
-        };
-        let t = crate::theme::tokens(cx);
-        let status_color = match status {
-            Some("failed") => t.danger,
-            Some("blocked" | "cancelled" | "unknown") => t.warning,
-            Some("applied") => t.success,
-            Some("prepared" | "generating" | "applying" | "ready") => t.accent_ink,
-            _ => t.muted,
-        };
-        content = content.child(
-            div()
-                .text_xs()
-                .font_weight(crate::theme::WEIGHT_MEDIUM)
-                .text_color(status_color)
-                .child(status_text),
-        );
-        let summary = job
-            .and_then(|job| job["candidate"]["summary"].as_str())
-            .filter(|text| !text.trim().is_empty())
-            .or_else(|| recorded.map(|saved| saved.summary.as_str()));
-        if let Some(summary) = summary {
-            content = content.child(selectable_text("generation-review-summary", summary, window, cx).text_sm());
-        }
-        let message = self.cache.get("get_generation-error").and_then(Value::as_str).or_else(|| {
-            job.filter(|_| matches!(status, Some("failed" | "blocked" | "unknown" | "cancelled")))
-                .and_then(|job| job["message"].as_str())
-        });
-        let fallback_message = match status {
-            Some("unknown") => Some("The outcome is uncertain and may have been charged. Your work is safe."),
-            Some("cancelled") => Some("Generation was cancelled. If a request reached the provider, it may still be charged."),
-            _ => None,
-        };
-        if let Some(message) = message.filter(|text| !text.trim().is_empty()).or(fallback_message) {
-            let message_color = if matches!(status, Some("unknown" | "cancelled")) {
-                t.warning
-            } else {
-                t.danger
-            };
-            content = content.child(selectable_text("generation-review-error", message, window, cx).text_sm().text_color(message_color));
-        }
-        if let Some(job) = job
-            && matches!(status, Some("ready" | "blocked" | "failed" | "unknown"))
-        {
-            let id = job["jobId"].clone();
-            let applying = self.pending.iter().any(|p| p.command == "apply_generation");
-            let mut actions = div().flex().gap_2();
-            if status == Some("ready") {
-                let apply_id = id.clone();
-                actions = actions.child(self.panel_button(
-                    "generation-review-apply",
-                    if applying { "Applying…" } else { "Apply" },
-                    true,
-                    applying,
-                    move |s, _, cx| {
-                        if !s.pending.iter().any(|p| p.command == "apply_generation") {
-                            s.invoke("apply_generation", json!({"jobId": apply_id, "acceptedDecisionIndices": []}), cx);
-                        }
-                    },
-                    cx,
-                ));
-            }
-            actions = actions.child(self.panel_button(
-                "generation-review-discard",
-                "Discard",
-                false,
-                applying,
-                move |s, _, cx| {
-                    s.invoke("discard_generation", json!({"jobId": id}), cx);
-                },
-                cx,
-            ));
-            content = content.child(actions);
-        }
-        content
-    }
 
     fn render_panel(
         &mut self,
@@ -1698,7 +1579,7 @@ impl AppView {
             default.x = (vw - width) / 2.;
             default.y = (vh - height) / 2.;
         }
-        if matches!(panel, "generation" | "request") && !self.home {
+        if panel == "generation" && !self.home {
             let anchor = self.selection().first()
                 .and_then(|h| self.request_target_rect(&desegnos_core::RequestTarget::Element {
                     page: h.page, size: Some(h.size), id: h.element.id,

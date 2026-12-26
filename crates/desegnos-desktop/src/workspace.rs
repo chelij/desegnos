@@ -3,7 +3,7 @@ use crate::native_files::{
 };
 use crate::project_history::ProjectHistoryView;
 use desegnos_core::{
-    Appearance, CanvasTemplate, Command, GenerationCandidate, GeometryDelta, Project, RequirementsSnapshot,
+    Appearance, CanvasTemplate, Command, GeometryDelta, Project, RequirementsSnapshot,
     Session,
     limits::{AUTOSAVE_INTERVAL_MS, MAX_NAME_CHARS},
 };
@@ -910,38 +910,6 @@ impl Workspace {
                 },
             )
         })
-    }
-
-    pub(super) fn record_generated(
-        &mut self,
-        snapshot: &RequirementsSnapshot,
-        candidate: &GenerationCandidate,
-        attempt_ordinal: usize,
-    ) -> NativeResult<()> {
-        self.with_session(|session| session.record_generation(snapshot, candidate, attempt_ordinal))
-    }
-
-    pub(super) fn apply_generated(
-        &mut self,
-        snapshot: &RequirementsSnapshot,
-        candidate: &GenerationCandidate,
-        accepted_decision_indices: &[usize],
-        generated_pictures: &std::collections::BTreeMap<String, String>,
-    ) -> NativeResult<crate::request_log::RequestChanges> {
-        let open = self
-            .active
-            .as_mut()
-            .ok_or("Create or open a project first.")?;
-        let before = open.session.project().clone();
-        if let Some(prepared) = open.session.prepare_generation_artwork(
-            snapshot, candidate, accepted_decision_indices, generated_pictures,
-        ).map_err(message)? {
-            if starts_document_artwork(&before, prepared.project()) {
-                open.prepare_private_document_transition(&self.directory)?;
-            }
-            open.commit_ai(|session, checkpoint| session.commit_prepared_generation(prepared, checkpoint))?;
-        }
-        Ok(crate::request_log::RequestChanges::between(&before, open.session.project()))
     }
 
     pub(super) fn inline_edit_scope(&self) -> NativeResult<(Uuid, Option<String>)> {
@@ -2857,8 +2825,6 @@ pub fn close_project(
             let closed = project_id.or_else(|| state.session().map(|session| session.project().id));
             state.close_tab(project_id, discard)?;
             if let Some(id) = closed {
-                app.state::<Mutex<crate::generation::GenerationService>>()
-                    .locked().evict_closed_project(id);
                 app.state::<Mutex<crate::export::ExportService>>()
                     .locked().evict_closed_project(id);
             }

@@ -937,57 +937,6 @@ impl AppView {
 }
 
 impl AppView {
-    pub(super) fn receive_web_reference(
-        &mut self, name: &str, args: &Value, value: Value, cx: &mut Context<Self>,
-    ) {
-        if self.panel != Some("request")
-            || self.cache.get("web-reference-context") != args.get("context")
-        {
-            return;
-        }
-        if name == "search_web_reference" {
-            if value["status"] == "needsImage" {
-                let mut approved_args = args.clone();
-                approved_args["allowImageDownload"] = json!(true);
-                self.modal = Some(Modal::Confirm {
-                    title: "Download the SearXNG container image? Desegnos caches it locally and only runs it during searches.".into(),
-                    command: "search_web_reference".into(),
-                    args: approved_args,
-                });
-            } else if value["status"] == "results" {
-                self.cache.insert("web-reference-results".into(), value["results"].clone());
-            }
-        } else {
-            let mut attachments: Vec<desegnos_core::RequestAttachment> = self.cache
-                .get("request-attachments").cloned()
-                .and_then(|value| serde_json::from_value(value).ok())
-                .unwrap_or_default();
-            if attachments.len() >= desegnos_core::limits::MAX_REQUEST_ATTACHMENTS {
-                self.set_notice("Remove an attachment before adding a website reference.", false, cx);
-                return;
-            }
-            let attachment = desegnos_core::RequestAttachment {
-                id: Uuid::new_v4().simple().to_string()[..12].into(),
-                name: value["title"].as_str().unwrap_or("Website reference").chars()
-                    .take(desegnos_core::limits::MAX_NAME_CHARS).collect(),
-                kind: desegnos_core::AttachmentKind::WebsiteReference,
-                data_uri: None,
-                text: value["summary"].as_str().map(str::to_owned),
-                url: value["url"].as_str().map(str::to_owned),
-            };
-            if let Err(error) = attachment.validate() {
-                self.cache.insert("web-reference-error".into(), json!(error.to_string()));
-            } else {
-                if !attachments.iter().any(|item| item.kind == attachment.kind && item.url == attachment.url) {
-                    attachments.push(attachment);
-                    self.cache.insert("request-attachments".into(), json!(attachments));
-                }
-                self.set_notice("Website reference attached. Save the request to include it in Generate.", false, cx);
-            }
-        }
-        cx.notify();
-    }
-
     pub(super) fn begin_request_on_selection(&mut self, cx: &mut Context<Self>) {
         let mut targets = self
             .selection()

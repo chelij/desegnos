@@ -175,7 +175,7 @@ mod tests {
         let failure = UsageEvent {
             t: 1,
             kind: UsageKind::Command,
-            name: "prepare_generation".into(),
+            name: "prepare_export".into(),
             detail: Some("x".repeat(200)),
             count: None,
             ms: Some(12),

@@ -95,11 +95,10 @@ pub(crate) fn move_owner(
     })
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum RequestSource {
     Inline,
-    Generation,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -114,6 +113,10 @@ pub struct RequestDetail {
     pub(crate) status: String,
     pub(crate) summary: Option<String>,
     pub(crate) error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) finish_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) variation_finish_reasons: Vec<Option<String>>,
     pub(crate) page_id: Option<Uuid>,
     pub(crate) size_id: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -158,6 +161,12 @@ impl RequestDetail {
             status: view.status.clone(),
             summary: view.summary.clone(),
             error: view.error.clone(),
+            finish_reason: view.finish_reason.clone(),
+            variation_finish_reasons: view
+                .variations
+                .iter()
+                .map(|variation| variation.finish_reason.clone())
+                .collect(),
             page_id: view.page_id,
             size_id: view.size_id,
             area_rect: view.area_rect,
@@ -295,51 +304,4 @@ pub(crate) fn for_each(
         }
     }
     Ok(skipped)
-}
-
-#[derive(Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct FrozenTarget {
-    pub(crate) page_id: Option<Uuid>,
-    pub(crate) size_id: Option<Uuid>,
-    pub(crate) element_id: Option<Uuid>,
-}
-
-#[derive(Deserialize)]
-pub(crate) struct FrozenRequest {
-    pub(crate) text: String,
-    #[serde(default)]
-    pub(crate) targets: Vec<FrozenTarget>,
-    pub(crate) area: Option<FrozenArea>,
-}
-
-#[derive(Deserialize)]
-pub(crate) struct FrozenArea {
-    pub(crate) page: Option<Uuid>,
-    pub(crate) size: Option<Uuid>,
-}
-
-pub(crate) fn frozen_requests(markdown: &str) -> Vec<FrozenRequest> {
-    #[derive(Deserialize)]
-    struct Packet {
-        requests: Vec<FrozenRequest>,
-    }
-    let Some((_, text)) = markdown.split_once("\n## Boundaries and requests\n") else {
-        return Vec::new();
-    };
-    let mut lines = text.split_inclusive('\n');
-    for line in lines.by_ref() {
-        let Some(fence) = line
-            .trim_end()
-            .strip_suffix("json")
-            .filter(|s| s.len() >= 3 && s.bytes().all(|b| b == b'`'))
-        else {
-            continue;
-        };
-        let body: String = lines.take_while(|line| line.trim_end() != fence).collect();
-        return serde_json::from_str::<Packet>(&body)
-            .map(|p| p.requests)
-            .unwrap_or_default();
-    }
-    Vec::new()
 }

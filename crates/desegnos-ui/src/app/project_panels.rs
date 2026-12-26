@@ -846,7 +846,7 @@ impl AppView {
         let busy = self.pending.iter().any(|job| matches!(job.command.as_str(),
             "get_web_search_settings" | "set_web_search_settings" | "remove_web_search_key"));
         content = content.child(div().text_sm().text_color(t.muted).child(
-            "Used when you click Search web on a request. The search provider gets only the phrase you enter.",
+            "When a provider is configured, Requests can search the web using a query chosen by the AI model.",
         ));
         if let Some(error) = self.cache.get("web-search-settings-error").and_then(Value::as_str) {
             content = content.child(
@@ -883,11 +883,11 @@ impl AppView {
         let description = match selected.as_str() {
             "searxng" => "Enter your instance’s base URL and enable JSON results on that instance.",
             "firecrawl" => "The API key is stored in your system credential vault, not in project files. Searches may use Firecrawl credits.",
-            "temporary" => "On Linux, starts SearXNG for each search and closes it afterward. The first download needs your approval.",
+            "temporary" => "On Linux, runs a cached docker.io/searxng/searxng:latest image in rootless Podman for each search and stops it afterward. Pull the image first; Desegnos will not download it automatically.",
             _ => match view["automaticProvider"].as_str() {
                 Some("searxng") => "Automatic uses the SearXNG URL configured at launch.",
                 Some("firecrawl") => "Automatic uses the Firecrawl key configured at launch.",
-                _ => "No provider configured at launch. Automatic uses temporary SearXNG on Linux.",
+                _ => "No search provider was configured at launch. Web search is off until you choose a provider above and click Save.",
             },
         };
         content = content.child(div().text_sm().text_color(t.muted).child(description));

@@ -46,7 +46,6 @@ pub use crate::native_rpc::{InProcessReply, dispatch_in_process};
 struct Services {
     workspace: workspace::Workspace,
     settings: ai_settings::AiSettingsStore,
-    generation: generation::GenerationService,
     identity: identity::IdentityService,
     exports: export::ExportService,
 }
@@ -62,7 +61,6 @@ impl Services {
         Ok(Self {
             settings: ai_settings::AiSettingsStore::initialize(data, guard.clone())
                 .map_err(|_| data_location::Problem::unusable(data))?,
-            generation: generation::GenerationService::initialize(data, guard.clone()),
             identity: identity::IdentityService::initialize(data, guard.clone()),
             exports: export::ExportService::initialize(data, guard),
             workspace,
@@ -107,7 +105,6 @@ pub fn initialize_host(
         services.settings.chatgpt_directory(),
     ));
     app.manage(std::sync::Mutex::new(services.settings));
-    app.manage(std::sync::Mutex::new(services.generation));
     app.manage(std::sync::Mutex::new(services.identity));
     app.manage(std::sync::Mutex::new(inline_edit::InlineEditState::default()));
     let _ = shutdown::install(app.clone());

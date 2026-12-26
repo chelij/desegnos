@@ -236,13 +236,6 @@ fn emit_ui_or_stdout(event: &str, value: Value) {
     }
 }
 
-pub(crate) fn notify_generation(project_id: Uuid, job_id: Uuid) {
-    emit_ui_or_stdout(
-        "generation-updated",
-        json!({"projectId": project_id, "jobId": job_id}),
-    );
-}
-
 pub(crate) fn notify_inline_edit(project_id: Uuid) {
     emit_ui_or_stdout("inline-edit-updated", json!({"projectId": project_id}));
 }

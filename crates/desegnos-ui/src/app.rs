@@ -408,7 +408,6 @@ enum NoticeVariant {
 #[derive(Clone)]
 enum NoticeActionKind {
     AiSettings,
-    GenerationReview,
     ChooseLocation,
     CopyLink(String),
     CopyCrashLink(String),
@@ -1541,24 +1540,8 @@ impl AppView {
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         let disabled = match id {
-            "generation" => {
-                self.nothing_to_generate()
-                    || self.pending.iter().any(|p| {
-                        matches!(
-                            p.command.as_str(),
-                            "prepare_generation" | "start_generation" | "retry_generation"
-                        )
-                    })
-                    || self.cache.get("generation").is_some_and(|v| {
-                        matches!(v["status"].as_str(), Some("generating" | "applying"))
-                    })
-            }
             "undo" => self.workspace["canUndo"] != true || self.native_busy,
             "redo" => self.workspace["canRedo"] != true || self.native_busy,
-            "start-generation" => self
-                .pending
-                .iter()
-                .any(|p| matches!(p.command.as_str(), "start_generation" | "retry_generation")),
             "start-export" => self.pending.iter().any(|p| p.command == "start_export"),
             "rename-project-submit" => {
                 self.fields.value("rename-project", cx).trim().is_empty()

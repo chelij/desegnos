@@ -1,7 +1,6 @@
 use crate::{
     ai_settings::{AiSettingsView, SettingsState, settings_view},
     export::ExportService,
-    generation::GenerationService,
     identity::IdentityService,
     native_files::{LockExt, NativeResult},
 };
@@ -168,7 +167,6 @@ pub async fn retry_chatgpt_secure_storage(
 }
 
 pub async fn sign_out_chatgpt(
-    generation: State<'_, Mutex<crate::generation::GenerationService>>,
     identity: State<'_, Mutex<crate::identity::IdentityService>>,
     exports: State<'_, Mutex<crate::export::ExportService>>,
     state: SettingsState<'_>,
@@ -193,7 +191,7 @@ pub async fn sign_out_chatgpt(
                 *epoch = epoch
                     .checked_add(1)
                     .ok_or("Account access state must be restarted before signing out.")?;
-                cancel_account(&generation, &identity, &exports, account_id)
+                cancel_account(&identity, &exports, account_id)
             };
             let (view, warning) = sign_out_after_cancellation(cancellation, async {
                 manager
@@ -235,13 +233,11 @@ pub fn open_chatgpt_usage() -> Result<(), crate::native_error::NativeFailure> {
 }
 
 fn cancel_account(
-    generation: &Mutex<GenerationService>,
     identity: &Mutex<IdentityService>,
     exports: &Mutex<ExportService>,
     account_id: Uuid,
 ) -> Result<(), String> {
     let results = [
-        generation.locked().cancel_account(account_id),
         identity.locked().cancel_account(account_id),
         {
             exports.locked().cancel_account(account_id);

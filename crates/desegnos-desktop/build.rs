@@ -61,7 +61,6 @@ fn generate_gpui_dispatch(paths: &[&str], out: &std::path::Path) {
                     "State"
                         | "WorkspaceState"
                         | "SettingsState"
-                        | "GenerationState"
                         | "InlineHistoryState"
                         | "InlineState"
                         | "ExportState"
