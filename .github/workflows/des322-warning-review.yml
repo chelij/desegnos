@@ -34,25 +34,31 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends pkg-config libdbus-1-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcb-randr0-dev libxcb-render0-dev libxcb-xinput-dev libvulkan-dev
+          sudo apt-get install -y --no-install-recommends pkg-config libdbus-1-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcb-randr0-dev libxcb-render0-dev libxcb-xinput-dev libvulkan-dev libwayland-dev
+          pkg-config --exists wayland-client
       - name: Prepare pinned Rust and GPUI
+        id: prepare
         run: |
           rustup toolchain install
           rustup target add ${{ matrix.target }}
           rustc -vV
+          test "$(rustc -vV | sed -n 's/^host: //p' | tr -d '\r')" = "${{ matrix.target }}"
           node scripts/prepare-gpui.mjs
       - uses: Swatinem/rust-cache@v2
         with:
           key: des322-${{ matrix.target }}
       - name: Normal workspace and all targets (default features)
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
         run: |
           set -o pipefail
           cargo check --locked --workspace --all-targets --message-format=json | python scripts/check-repo-policy.py warnings
       - name: Workspace all targets and all features
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
         run: |
           set -o pipefail
           cargo check --locked --workspace --all-targets --all-features --message-format=json | python scripts/check-repo-policy.py warnings
       - name: Desktop alternate features
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
         run: |
           set -o pipefail
           cargo check --locked -p desegnos-desktop --no-default-features --all-targets --message-format=json | python scripts/check-repo-policy.py warnings

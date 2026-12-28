@@ -1,0 +1,2 @@
+# Git patches apply to LF Cargo registry sources on every platform.
+scripts/patches/*.patch text eol=lf
