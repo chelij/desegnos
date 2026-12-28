@@ -2670,7 +2670,7 @@ impl AppView {
         commands: Vec<Command>,
         history_boundary: bool,
         destinations: SelectionDestinations,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let [first, rest @ ..] = commands.as_slice() else {
@@ -2790,6 +2790,7 @@ fn layer_handle_shown(corner: (i8, i8), elements: bool) -> bool {
     elements || (corner.0 != 0 && corner.1 != 0)
 }
 
+#[cfg(test)]
 fn layer_handle_at(rect: Rect, point: (f64, f64), tolerance: f64, elements: bool) -> Option<(i8, i8)> {
     // When a small layer's handles overlap its center at low zoom, clicking
     // near the center should drag the layer instead of grabbing a resize handle.
@@ -3127,6 +3128,9 @@ impl AppView {
             let hover = crate::theme::tokens(cx);
             button = button
                 .cursor_pointer()
+                .focusable()
+                .tab_stop(true)
+                .focus(move |s| s.border_color(hover.accent))
                 .hover(move |d| d.bg(hover.surface_muted))
                 .active(move |d| d.bg(hover.surface_sunken))
                 .on_click(cx.listener(move |s, _, w, cx| action(s, w, cx)));
@@ -4515,7 +4519,7 @@ impl AppView {
         cx.spawn_in(window, async move |app,cx| {
             for _ in 0..100 {
                 Timer::after(std::time::Duration::from_millis(30)).await;
-                let pending = app.update_in(cx, |view,_,cx| {
+                let pending = app.update_in(cx, |view,_,_| {
                     let matches = view.input_router.overlays.canvas_context_menu()
                         .and_then(|m|m.stack.as_ref()).is_some_and(|s|
                             s.loading && s.generation==generation);
@@ -4630,8 +4634,10 @@ impl AppView {
         }
         let selection = self.selection();
         let copyable = !selection.is_empty() || self.has_copyable_items();
-        let same_page =
-            !selection.is_empty() && selection.iter().all(|hit| hit.page == selection[0].page);
+        let same_page = !selection.is_empty()
+            && selection
+                .iter()
+                .all(|hit| hit.page == selection[0].page && hit.size == selection[0].size);
         let ungroup = self.ungroup_target().is_some();
         let focused_boundary = self.boundary.is_some();
         let mut entries=vec![
@@ -4908,8 +4914,10 @@ impl AppView {
     }
 }
 
+#[cfg(test)]
 const SELECT_ROTATE_REACH: f64 = 25.;
 
+#[cfg(test)]
 pub(super) fn select_rotate_corner_at(
     bounds: Rect,
     world: (f64, f64),
@@ -5071,7 +5079,6 @@ impl AppView {
                     page: hit.page, size: hit.size, id: hit.element.id,
                     rotation, next_rotation: rotation,
                     flip_x: hit.element.style.flip_x, flip_y: hit.element.style.flip_y,
-                    artwork_matrix: hit.element.style.artwork_transform.map(|m| m.css()),
                     document_quad,
                 })
             })
@@ -6275,6 +6282,7 @@ fn context_action_label(action: &str) -> (String, String) {
     })
 }
 
+#[cfg(test)]
 pub(super) fn drag_button_held(pressed_button: Option<MouseButton>, is_pan: bool) -> bool {
     if is_pan {
         matches!(
@@ -6286,6 +6294,7 @@ pub(super) fn drag_button_held(pressed_button: Option<MouseButton>, is_pan: bool
     }
 }
 
+#[cfg(test)]
 pub(super) fn captured_canvas_move_lost_release(
     window_active: bool,
     pressed_button: Option<MouseButton>,
@@ -6305,6 +6314,7 @@ pub(super) fn captured_canvas_move_lost_release(
     }
 }
 
+#[cfg(test)]
 pub(super) fn marquee_hit_keys(
     hits: &[Hit],
     drag: &Drag,
@@ -7198,7 +7208,7 @@ mod tests {
 
     #[test]
     fn soft_grid_snap_pulls_near_grid_lines_and_allows_small_movements_between_them() {
-        use super::soft_snap_to_grid;
+        use super::super::snap_solver::soft_snap_to_grid;
 
         // 64px grid, 6px threshold: near 64 -> snaps to 64.
         assert_eq!(soft_snap_to_grid(61.0, 64.0, 0.0, 6.0), Some(64.0));
@@ -7217,7 +7227,7 @@ mod tests {
 
     #[test]
     fn soft_grid_span_snap_matches_left_and_right_sides_without_center_hijacking_thin_elements() {
-        use super::soft_snap_span_to_grid;
+        use super::super::snap_solver::soft_snap_span_to_grid;
 
         // 100px wide box on 64px grid, 6px threshold:
         // Left edge at 61 -> snaps +3 to 64.
@@ -7232,21 +7242,6 @@ mod tests {
         // None of left (35) or right (135) are within 6px of 0/64/128/192 -> free.
         assert_eq!(soft_snap_span_to_grid(35.0, 100.0, 64.0, 0.0, 6.0), None);
     }
-}
-
-pub(super) fn soft_snap_to_grid(value: f64, step: f64, origin: f64, tolerance: f64) -> Option<f64> {
-    super::snap_solver::soft_snap_to_grid(value, step, origin, tolerance)
-}
-
-/// Soft-snaps either outer side (start or end) of a bounding-box span to the closest grid line.
-pub(super) fn soft_snap_span_to_grid(
-    start: f64,
-    length: f64,
-    step: f64,
-    origin: f64,
-    tolerance: f64,
-) -> Option<f64> {
-    super::snap_solver::soft_snap_span_to_grid(start, length, step, origin, tolerance)
 }
 
 pub(super) fn snap_guide_position(origin: f64, coordinate: f64, step: f64) -> f64 {

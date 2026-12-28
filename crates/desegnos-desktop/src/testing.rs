@@ -1,4 +1,4 @@
-use std::{io, path::Path};
+use std::io;
 
 #[cfg(feature = "native-tests")]
 fn openai_endpoint() -> Option<String> {
@@ -144,23 +144,4 @@ pub async fn open_authorization(url: &str) -> Result<(), String> {
     })
     .await
     .map_err(|_| "The isolated OAuth browser fixture stopped.".to_owned())?
-}
-
-pub fn capture_benchmark_output(
-    directory: &Path,
-    ordinal: usize,
-    text: &str,
-) -> Result<(), String> {
-    #[cfg(feature = "native-tests")]
-    if std::env::var("DESEGNOS_GENERATION_BENCHMARK").as_deref() == Ok("1") {
-        crate::native_files::private_directory(directory, "generation record")?;
-        desegnos_storage::write_text(
-            &directory.join(format!("provider-output-{ordinal}.txt")),
-            text,
-        )
-        .map_err(|error| error.to_string())?;
-    }
-    #[cfg(not(feature = "native-tests"))]
-    let _ = (directory, ordinal, text);
-    Ok(())
 }

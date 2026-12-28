@@ -1219,9 +1219,34 @@ impl AppView {
                 ));
 
         }
-        header = header.child(self.button("inline-conflicts-copy", "Copy changes", move |_, _, cx| {
-            cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
-        }, cx));
+        let copied_label = if self
+            .cache
+            .get("inline-conflicts-copied")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            "Copied"
+        } else {
+            "Copy changes"
+        };
+        header = header.child(self.button(
+            "inline-conflicts-copy",
+            copied_label,
+            move |s, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
+                s.cache.insert("inline-conflicts-copied".into(), json!(true));
+                cx.spawn(async move |view, cx| {
+                    Timer::after(Duration::from_millis(1600)).await;
+                    let _ = view.update(cx, |s, cx| {
+                        s.cache.remove("inline-conflicts-copied");
+                        cx.notify();
+                    });
+                })
+                .detach();
+                cx.notify();
+            },
+            cx,
+        ));
         div().flex().flex_col().gap_2().child(header).child(list)
     }
 
@@ -1344,13 +1369,19 @@ impl AppView {
             + if conflicts_open { conflict_height + 28. }
                 else if !conflicts.is_empty() { 40. }
                 else { 0. };
-        let max_left = (view_width - card_width - 8.).max(8.);
-        let max_top = (view_height - est_height - 8.).max(8.);
+        let min_left = if self.panels_hidden {
+            8.
+        } else {
+            f64::from(super::tool_flyout_left(self.show_rulers))
+        };
+        let min_top = if self.show_rulers { 28. } else { 8. };
+        let max_left = (view_width - card_width - 8.).max(min_left);
+        let max_top = (view_height - est_height - 8.).max(min_top);
         let (left, top) = if let Some(pos) = self.cache.get("inline-bar-pos").and_then(Value::as_array)
             && pos.len() == 2
             && let (Some(px_x), Some(px_y)) = (pos[0].as_f64(), pos[1].as_f64())
         {
-            (px_x.clamp(8., max_left), px_y.clamp(8., max_top))
+            (px_x.clamp(min_left, max_left), px_y.clamp(min_top, max_top))
         } else if let Some(bounds) = anchor_bounds {
             let target_left = to_x - LEFT + bounds.x * zoom;
             let target_right = target_left + bounds.width * zoom;
@@ -1361,18 +1392,18 @@ impl AppView {
             let right = target_right + 12.;
             let left_side = target_left - card_width - 12.;
             if below + est_height <= view_height - 8. {
-                (target_left.clamp(8., max_left), below.max(8.))
-            } else if above >= 8. {
-                (target_left.clamp(8., max_left), above)
+                (target_left.clamp(min_left, max_left), below.max(min_top))
+            } else if above >= min_top {
+                (target_left.clamp(min_left, max_left), above)
             } else if right + card_width <= view_width - 8. {
-                (right, target_top.clamp(8., max_top))
-            } else if left_side >= 8. {
-                (left_side, target_top.clamp(8., max_top))
+                (right.max(min_left), target_top.clamp(min_top, max_top))
+            } else if left_side >= min_left {
+                (left_side, target_top.clamp(min_top, max_top))
             } else {
-                (12., max_top)
+                (min_left, max_top)
             }
         } else {
-            (((view_width - card_width) / 2.).max(8.), max_top)
+            (((view_width - card_width) / 2.).max(min_left), max_top)
         };
         let mut card = div()
             .flex()

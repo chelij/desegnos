@@ -2700,12 +2700,18 @@ pub(crate) fn with_logical_group_visibility(html: &str, id: Uuid, visible: bool)
 pub fn document_group_play_visibility(source: &crate::SharedPageCode, id: Uuid, visible: bool) -> Result<crate::SharedPageCode> {
     crate::validation::ensure(source.logical_groups().contains_key(&id), "This is not a logical document group.")?;
     let mut draft = source.clone();
-    if source.private_layer_metadata().get(&id).is_some_and(|properties|properties.visible.is_some()) {
-        draft.html=with_private_editor_visibility(&draft.html,id,visible)?;
-        let mut metadata=source.private_layer_metadata().clone();
-        let properties=metadata.get_mut(&id).expect("private layer visibility");
-        properties.visible=Some(visible);
-        properties.logical_hidden=Some(!visible);
+    let is_virtual = source.layer_index()?.get(id).is_some_and(|entry| entry.virtual_group);
+    if is_virtual || source.private_layer_metadata().get(&id).is_some_and(|properties|properties.visible.is_some()) {
+        if !is_virtual {
+            draft.html = with_private_editor_visibility(&draft.html, id, visible)?;
+        }
+        let mut metadata = source.private_layer_metadata().clone();
+        let properties = metadata.entry(id).or_default();
+        if is_virtual && properties.kind.is_none() {
+            properties.kind = Some("group".into());
+        }
+        properties.visible = Some(visible);
+        properties.logical_hidden = Some(!visible);
         return draft.with_private_layer_metadata(metadata);
     }
     draft.html = with_logical_group_visibility(&draft.html, id, visible)?;

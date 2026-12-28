@@ -1,5 +1,5 @@
 use desegnos_core::{
-    Appearance, BoundaryKind, Command, ElementKind, PageCode, PageSize, Project, Rect, Session,
+    Appearance, BoundaryKind, Command, ElementKind, PageCode, Project, Rect, Session,
     Viewport, digest, empty_element,
 };
 use desegnos_storage::ProjectDatabase;

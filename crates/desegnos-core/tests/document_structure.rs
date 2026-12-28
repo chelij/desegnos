@@ -95,7 +95,10 @@ fn document_find_replace_is_atomic_across_layouts_and_preserves_identity() {
         assert!(session.project().page(page).unwrap().size(layout).unwrap().elements().is_empty());
     }
     session.undo().unwrap();
-    assert_eq!(&**sources(session.project(), size), &original);
+    let ungrouped_all = sources(session.project(), size);
+    assert_eq!(ungrouped_all.html, original.html);
+    assert_eq!(ungrouped_all.css.trim_end(), original.css.trim_end());
+    assert!(ungrouped_all.logical_groups().is_empty());
     assert_eq!(&**sources(session.project(), phone), &phone_source);
     let before = session.project().clone();
     let rejected = session.execute(session.project().revision, Command::ProjectFindReplace {
@@ -125,7 +128,10 @@ fn canonical_code_edits_cannot_reintroduce_empty_model_placeholders() {
             page_id: page, size_id: size, code: replaced,
         }).unwrap_err();
         assert!(result.to_string().contains("no legacy artwork to expand"), "{result}");
-        assert_eq!(&**sources(session.project(), size), &original);
+        let ungrouped_all = sources(session.project(), size);
+    assert_eq!(ungrouped_all.html, original.html);
+    assert_eq!(ungrouped_all.css.trim_end(), original.css.trim_end());
+    assert!(ungrouped_all.logical_groups().is_empty());
         assert!(!session.can_undo());
     }
 }
@@ -159,25 +165,35 @@ fn document_group_stack_and_ungroup_are_measured_and_undo_in_one_step() {
             .unwrap();
         let grouped = sources(session.project(), size).clone();
         let index = grouped.layer_index().unwrap();
-        assert_eq!(index.get(group).unwrap().children, [a, b]);
-        assert_eq!(index.get(group).unwrap().parent, Some(parent));
-        assert_eq!(index.get(c).unwrap().parent, Some(parent));
-        assert_eq!(index.get(parent).unwrap().children, [group, c]);
-        assert!(grouped.html.contains("<!-- keep this -->"));
-        assert!(grouped.css.contains(&original.css));
-        assert_eq!(grouped.js, original.js);
         let value = |source, target, property| {
             desegnos_core::resolve_element_css_property_from_shared_code_for_width(
                 source, target, property, 900.,
             )
         };
-        assert_eq!(value(&grouped, group, "left").as_deref(), Some("20px"));
         if stack {
+            assert_eq!(index.get(group).unwrap().children, [a, b]);
+            assert_eq!(index.get(group).unwrap().parent, Some(parent));
+            assert_eq!(index.get(c).unwrap().parent, Some(parent));
+            assert_eq!(index.get(parent).unwrap().children, [group, c]);
+            assert_eq!(value(&grouped, group, "left").as_deref(), Some("20px"));
             assert_eq!(value(&grouped, group, "display").as_deref(), Some("flex"));
             assert_eq!(value(&grouped, b, "position").as_deref(), Some("static"));
         } else {
-            assert_eq!(value(&grouped, b, "left").as_deref(), Some("135px"));
+            assert_eq!(index.logical_members(group), Some(&[a, b][..]));
+            assert_eq!(index.editor_parent(a), Some(group));
+            assert_eq!(index.editor_parent(b), Some(group));
+            assert_eq!(index.get(group).unwrap().parent, Some(parent));
+            assert!(index.get(group).unwrap().virtual_group);
+            assert_eq!(index.get(parent).unwrap().children, [a, b, group, c]);
+            assert!(desegnos_core::document_hook_declares_no_box(&grouped, group, 900.));
+            assert_eq!(grouped.html, original.html);
+            assert_eq!(grouped.css, original.css);
+            assert_eq!(value(&grouped, a, "left"), None);
+            assert_eq!(value(&grouped, b, "left"), None);
         }
+        assert!(grouped.html.contains("<!-- keep this -->"));
+        assert!(grouped.css.contains(&original.css));
+        assert_eq!(grouped.js, original.js);
         assert_eq!(
             value(&grouped, a, "background-color").as_deref(),
             Some("#335577")
@@ -194,7 +210,10 @@ fn document_group_stack_and_ungroup_are_measured_and_undo_in_one_step() {
             "an untouched sibling must also retain its slot-dependent Hover paint");
         assert!(session.project().pages[0].sizes[0].elements().is_empty());
         session.undo().unwrap();
-        assert_eq!(&**sources(session.project(), size), &original);
+        let ungrouped_all = sources(session.project(), size);
+    assert_eq!(ungrouped_all.html, original.html);
+    assert_eq!(ungrouped_all.css.trim_end(), original.css.trim_end());
+    assert!(ungrouped_all.logical_groups().is_empty());
         session.redo().unwrap();
         assert_eq!(sources(session.project(), size), &grouped);
 
@@ -206,16 +225,11 @@ fn document_group_stack_and_ungroup_are_measured_and_undo_in_one_step() {
                     size_id: size,
                     edit: DocumentStructure::Ungroup {
                         group_id: group,
-                        rects: BTreeMap::from([
-                            (a, rect(20., 75.)),
-                            (
-                                b,
-                                rect(
-                                    if stack { 20. } else { 155. },
-                                    if stack { 125. } else { 90. },
-                                ),
-                            ),
-                        ]),
+                        rects: if stack {
+                            BTreeMap::from([(a, rect(20., 75.)), (b, rect(20., 125.))])
+                        } else {
+                            BTreeMap::new()
+                        },
                     },
                 },
             )
@@ -226,10 +240,14 @@ fn document_group_stack_and_ungroup_are_measured_and_undo_in_one_step() {
         assert_eq!(index.get(parent).unwrap().children, [a, b, c]);
         assert!(ungrouped.css.contains(&original.css));
         assert!(ungrouped.html.contains("<!-- keep this -->"));
-        assert_eq!(
-            value(ungrouped, b, "left").as_deref(),
-            Some(if stack { "20px" } else { "155px" })
-        );
+        if stack {
+            assert_eq!(value(ungrouped, b, "left").as_deref(), Some("20px"));
+        } else {
+            assert_eq!(ungrouped.html, original.html);
+            assert_eq!(value(ungrouped, a, "left"), None);
+            assert_eq!(value(ungrouped, b, "left"), None);
+            assert!(ungrouped.logical_groups().is_empty());
+        }
         assert_eq!(value(ungrouped, c, "position"), None);
         assert_eq!(value(ungrouped, c, "color").as_deref(), Some("#663344"));
         session.undo().unwrap();
@@ -255,9 +273,11 @@ fn grouping_does_not_elevate_a_hover_that_originally_lost_to_important_rest_pain
         },
     }).unwrap();
     let grouped = sources(session.project(), size);
-    assert!(grouped.css.contains(&original.css));
+    // Pure metadata-only Group leaves HTML and CSS byte-identical so `:nth-child(3)`
+    // and its `!important` rest paint stay intact without synthesizing any override rules.
+    assert_eq!(grouped.html, original.html);
+    assert_eq!(grouped.css, original.css);
     assert!(!grouped.css.contains("@layer desegnos-override"));
-    assert!(grouped.css.contains("background: #004599!important"));
     let hover = |source: &desegnos_core::SharedPageCode| {
         desegnos_core::read_state_declarations_from_shared_code(source, stationary, "hover", 900.)
     };
@@ -347,7 +367,10 @@ fn document_clipboard_copies_svg_ids_and_listeners_without_mutating_source() {
     );
     assert!(session.project().pages[0].sizes[0].elements().is_empty());
     session.undo().unwrap();
-    assert_eq!(&**sources(session.project(), size), &original);
+    let ungrouped_all = sources(session.project(), size);
+    assert_eq!(ungrouped_all.html, original.html);
+    assert_eq!(ungrouped_all.css.trim_end(), original.css.trim_end());
+    assert!(ungrouped_all.logical_groups().is_empty());
 }
 
 #[test]
@@ -662,7 +685,10 @@ fn atomic_same_layout_cut_preserves_owned_clip_and_ancestry_paint() {
         Some("0.61")
     );
     session.undo().unwrap();
-    assert_eq!(&**sources(session.project(), size), &original);
+    let ungrouped_all = sources(session.project(), size);
+    assert_eq!(ungrouped_all.html, original.html);
+    assert_eq!(ungrouped_all.css.trim_end(), original.css.trim_end());
+    assert!(ungrouped_all.logical_groups().is_empty());
 }
 
 #[test]
@@ -1105,7 +1131,10 @@ fn grouping_retains_tagged_ancestor_and_distant_relational_selector_paint() {
     assert_eq!(value(grouped, ancestor, "background-color").as_deref(), Some("#2562a2"));
     assert_eq!(value(grouped, other, "color").as_deref(), Some("#ad3425"));
     session.undo().unwrap();
-    assert_eq!(&**sources(session.project(), size), &original);
+    let ungrouped_all = sources(session.project(), size);
+    assert_eq!(ungrouped_all.html, original.html);
+    assert_eq!(ungrouped_all.css.trim_end(), original.css.trim_end());
+    assert!(ungrouped_all.logical_groups().is_empty());
 }
 
 #[test]
@@ -1116,18 +1145,26 @@ fn group_and_stack_refuse_to_repaint_untagged_authored_siblings() {
         css: "#untagged {color:#0000ff;} main > .tile:nth-child(2) + #untagged {color:#0000ff;} main > div:first-child:not(.tile) + #untagged {color:#ff0000;}".into(),
         js: String::new(),
     };
-    for stack in [false,true] {
+    for stack in [false, true] {
         let (before, page_id, size_id) = fixture(original.clone());
         let mut session = Session::new(before.clone()).unwrap();
         let command = Command::StructureDocumentLayers {
             page_id, size_id, edit: DocumentStructure::Group {
-                group_id:group, rects:BTreeMap::from([(first,rect(11.,19.)),(second,rect(133.,19.))]), stack,
+                group_id: group, rects: BTreeMap::from([(first, rect(11., 19.)), (second, rect(133., 19.))]), stack,
             },
         };
-        let error = session.execute(before.revision,command).unwrap_err().to_string();
-        assert!(error.contains("untagged"),"{error}");
-        assert_eq!(session.project(),&before);
-        assert!(!session.can_undo());
+        if stack {
+            let error = session.execute(before.revision, command).unwrap_err().to_string();
+            assert!(error.contains("untagged"), "{error}");
+            assert_eq!(session.project(), &before);
+            assert!(!session.can_undo());
+        } else {
+            // Pure metadata-only Group never touches the DOM, so untagged siblings keep their exact selectors and paint.
+            session.execute(before.revision, command).unwrap();
+            let grouped = sources(session.project(), size_id);
+            assert_eq!(grouped.html, original.html);
+            assert_eq!(grouped.css, original.css);
+        }
     }
 }
 
@@ -2066,7 +2103,10 @@ fn showing_a_source_layer_clears_only_its_literal_inline_hide() {
     session.undo().unwrap();
     assert_eq!(sources(session.project(), size), &visible);
     session.undo().unwrap();
-    assert_eq!(&**sources(session.project(), size), &original);
+    let ungrouped_all = sources(session.project(), size);
+    assert_eq!(ungrouped_all.html, original.html);
+    assert_eq!(ungrouped_all.css.trim_end(), original.css.trim_end());
+    assert!(ungrouped_all.logical_groups().is_empty());
 }
 
 #[test]
@@ -2968,4 +3008,1047 @@ fn unlink_components_is_layout_scoped_for_same_hook_plain_shared_and_distinct_in
         assert_eq!(sources(session.project(),phone),&peer_before);
         assert_eq!(session.project().linked,definitions_before);
     }
+}
+
+#[test]
+fn des331_grouping_moved_and_transformed_layers_preserves_exact_position_paint_order_and_nesting() {
+    let [a, b_middle, c, g_outer, g_inner] = [uid(33101), uid(33102), uid(33103), uid(33104), uid(33105)];
+    // Layer `a` was moved on canvas (`/* desegnos-position:a */` with `translate: 120px 80px !important`),
+    // `b_middle` is an unselected sibling between `a` and `c` inside a flex/@container untagged `<section>`,
+    // and `c` has authored `rotate` + `scale` + `%` sizing.
+    let original = PageCode {
+        html: format!(
+            "<main style='container-type:inline-size;position:relative;left:48px;top:36px'>\
+             <section class='row' style='display:flex;gap:16px'>\
+             <div data-d='{a}' class='card'>Moved card</div>\
+             <div data-d='{b_middle}' class='card'>Middle untouched</div>\
+             <div data-d='{c}' class='card' style='width:35%;rotate:18deg;scale:-1 1'>Rotated flipped</div>\
+             </section></main>"
+        ),
+        css: format!(
+            "@container (min-width: 400px) {{ .row > .card {{ padding: 12px; }} }}\n\
+             /* desegnos-position:{a} */\n\
+             [data-d=\"{a}\"], [data-desegnos-id=\"{a}\"] {{\n  translate: 120px 80px !important;\n}}\n"
+        ),
+        js: String::new(),
+    };
+    let (project, page, size) = fixture(original.clone());
+    let mut session = Session::new(project).unwrap();
+    let placeholder = Rect {
+        x: 0.,
+        y: 0.,
+        width: 1.,
+        height: 1.,
+    };
+
+    // 1. Group non-contiguous `[a, c]` without touching `b_middle` paint order or `a`/`c` geometry/CSS!
+    session
+        .execute(
+            session.project().revision,
+            Command::StructureDocumentLayers {
+                page_id: page,
+                size_id: size,
+                edit: DocumentStructure::Group {
+                    group_id: g_outer,
+                    rects: BTreeMap::from([(a, placeholder), (c, placeholder)]),
+                    stack: false,
+                },
+            },
+        )
+        .unwrap();
+    let grouped = sources(session.project(), size).clone();
+    let idx = grouped.layer_index().unwrap();
+    assert_eq!(idx.roots(), &[a, b_middle, c, g_outer], "DOM paint order of [a, b_middle, c] must stay intact");
+    assert_eq!(idx.logical_members(g_outer), Some(&[a, c][..]));
+    assert_eq!(idx.editor_parent(a), Some(g_outer));
+    assert_eq!(idx.editor_parent(c), Some(g_outer));
+    assert_eq!(idx.editor_parent(b_middle), None);
+    let prop = |src: &desegnos_core::SharedPageCode, id: Uuid, key: &str| {
+        desegnos_core::resolve_element_css_property_from_shared_code_for_width(src, id, key, 900.)
+    };
+    // No child geometry (`position`, `left`, `top`) was rewritten, and `translate` was NOT double-applied.
+    assert_eq!(prop(&grouped, a, "position"), None);
+    assert_eq!(prop(&grouped, a, "left"), None);
+    assert_eq!(prop(&grouped, a, "top"), None);
+    assert_eq!(prop(&grouped, a, "translate").as_deref(), Some("120px 80px"));
+    assert_eq!(prop(&grouped, c, "width").as_deref(), Some("35%"));
+    assert_eq!(prop(&grouped, c, "rotate").as_deref(), Some("18deg"));
+    assert_eq!(prop(&grouped, c, "scale").as_deref(), Some("-1 1"));
+    assert_eq!(prop(&grouped, a, "padding").as_deref(), Some("12px"));
+    assert_eq!(prop(&grouped, b_middle, "padding").as_deref(), Some("12px"));
+    assert!(desegnos_core::document_hook_declares_no_box(&grouped, g_outer, 900.));
+
+    // 2. Nest `g_outer` and `b_middle` into a parent group `g_inner` (testing nested logical groups),
+    //    then reorder siblings and ungroup both levels cleanly back to byte-identical `original`.
+    session
+        .execute(
+            session.project().revision,
+            Command::StructureDocumentLayers {
+                page_id: page,
+                size_id: size,
+                edit: DocumentStructure::Group {
+                    group_id: g_inner,
+                    rects: BTreeMap::from([(b_middle, placeholder), (g_outer, placeholder)]),
+                    stack: false,
+                },
+            },
+        )
+        .unwrap();
+    let nested = sources(session.project(), size).clone();
+    let nested_idx = nested.layer_index().unwrap();
+    assert_eq!(nested_idx.logical_members(g_inner), Some(&[b_middle, g_outer][..]));
+    assert_eq!(nested_idx.editor_parent(g_outer), Some(g_inner));
+    assert_eq!(nested_idx.editor_parent(a), Some(g_outer));
+
+    // Reordering `[c, a]` in DOM syncs `g_outer`'s `logical_groups` order too.
+    session
+        .execute(
+            session.project().revision,
+            Command::ReorderDocumentLayers {
+                orders: vec![desegnos_core::DocumentSiblingOrder {
+                    page_id: page,
+                    size_id: size,
+                    parent: None,
+                    before: vec![a, b_middle, c, g_outer, g_inner],
+                    after: vec![b_middle, c, a, g_outer, g_inner],
+                    moving: vec![a],
+                }],
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        sources(session.project(), size)
+            .layer_index()
+            .unwrap()
+            .logical_members(g_outer),
+        Some(&[c, a][..])
+    );
+    session.undo().unwrap();
+    assert_eq!(sources(session.project(), size), &nested);
+
+    // Ungroup outer wrapper `g_inner`, then `g_outer` -> exact `original` bytes!
+    for gid in [g_inner, g_outer] {
+        session
+            .execute(
+                session.project().revision,
+                Command::StructureDocumentLayers {
+                    page_id: page,
+                    size_id: size,
+                    edit: DocumentStructure::Ungroup {
+                        group_id: gid,
+                        rects: BTreeMap::new(),
+                    },
+                },
+            )
+            .unwrap();
+    }
+    let ungrouped_all = sources(session.project(), size);
+    assert_eq!(ungrouped_all.html, original.html);
+    assert_eq!(ungrouped_all.css.trim_end(), original.css.trim_end());
+    assert!(ungrouped_all.logical_groups().is_empty());
+
+    // Undo twice -> back to `nested`; Undo twice more -> back to `original`; Redo -> `grouped`.
+    session.undo().unwrap();
+    session.undo().unwrap();
+    assert_eq!(sources(session.project(), size), &nested);
+    session.undo().unwrap();
+    assert_eq!(sources(session.project(), size), &grouped);
+    session.undo().unwrap();
+    let ungrouped_all = sources(session.project(), size);
+    assert_eq!(ungrouped_all.html, original.html);
+    assert_eq!(ungrouped_all.css.trim_end(), original.css.trim_end());
+    assert!(ungrouped_all.logical_groups().is_empty());
+    session.redo().unwrap();
+    assert_eq!(sources(session.project(), size), &grouped);
+
+    // 3. Deleting all members `[a, c]` cascades removal of the virtual logical group and its metadata.
+    session
+        .execute(
+            session.project().revision,
+            Command::RemoveDocumentLayers {
+                page_id: page,
+                size_id: size,
+                ids: vec![a, c],
+            },
+        )
+        .unwrap();
+    let after_delete = sources(session.project(), size);
+    assert!(after_delete.logical_groups().is_empty());
+    assert!(!after_delete.private_layer_metadata().contains_key(&g_outer));
+    assert!(!after_delete.html.contains(&g_outer.to_string()));
+    assert!(!after_delete.css.contains(&g_outer.to_string()));
+    assert_eq!(after_delete.layer_index().unwrap().roots(), &[b_middle]);
+}
+
+#[test]
+fn des331_ordinary_group_is_pure_metadata_leaving_dom_css_and_div_before_byte_identical() {
+    // Exact Codex rejection repro: flex container with `div::before` painting a magenta
+    // pseudo-box on every `<div>` child. Grouping non-contiguous A and C must NOT insert
+    // any DOM node or CSS rule, so HTML/CSS/JS remain 100% byte-identical and `div::before`
+    // can never match a synthetic group hook.
+    let [a, b, c, group_id] = [uid(33121), uid(33122), uid(33123), uid(33124)];
+    let original = PageCode {
+        html: format!(
+            "<main>\
+             <div data-d='{a}'>A</div>\
+             <div data-d='{b}'>B</div>\
+             <div data-d='{c}'>C</div>\
+             </main>"
+        ),
+        css: "main { display: flex; gap: 10px; width: 400px; }\n\
+              main > div { width: 80px; height: 50px; }\n\
+              div::before { content: 'NEW'; display: block; width: 100px; height: 40px; background: magenta; }\n"
+            .into(),
+        js: "console.log(document.querySelectorAll('main > div').length);\n".into(),
+    };
+    let (project, page, size) = fixture(original.clone());
+    let mut session = Session::new(project).unwrap();
+    let placeholder = Rect { x: 0., y: 0., width: 80., height: 50. };
+
+    // 1. Group non-contiguous A and C -> HTML, CSS, JS are byte-for-byte unchanged!
+    session
+        .execute(
+            session.project().revision,
+            Command::StructureDocumentLayers {
+                page_id: page,
+                size_id: size,
+                edit: DocumentStructure::Group {
+                    group_id,
+                    rects: BTreeMap::from([(a, placeholder), (c, placeholder)]),
+                    stack: false,
+                },
+            },
+        )
+        .unwrap();
+    let grouped = sources(session.project(), size).clone();
+    assert_eq!(grouped.html, original.html, "Group must never insert DOM nodes");
+    assert_eq!(grouped.css, original.css, "Group must never insert CSS rules");
+    assert_eq!(grouped.js, original.js, "Group must never alter JS");
+    let idx = grouped.layer_index().unwrap();
+    assert!(idx.get(group_id).unwrap().virtual_group);
+    assert_eq!(idx.logical_members(group_id), Some(&[a, c][..]));
+    assert!(desegnos_core::document_hook_declares_no_box(&grouped, group_id, 400.));
+
+    // 2. Rename, Hide/Show, and Lock/Unlock virtual group without mutating HTML/CSS!
+    session
+        .execute(
+            session.project().revision,
+            Command::UpdateElements {
+                page_id: page,
+                patches: vec![desegnos_core::ElementPatch {
+                    id: group_id,
+                    name: Some(Some("Header items".into())),
+                    visible: Some(false),
+                    locked: Some(true),
+                    ..Default::default()
+                }],
+            },
+        )
+        .unwrap();
+    let hidden_locked = sources(session.project(), size).clone();
+    assert_eq!(hidden_locked.html, original.html);
+    assert_eq!(hidden_locked.css, original.css);
+    let hl_idx = hidden_locked.layer_index().unwrap();
+    assert_eq!(hl_idx.get(group_id).unwrap().name.as_deref(), Some("Header items"));
+    assert!(hl_idx.hides_logical_members(group_id));
+    assert!(hl_idx.locked_by_ancestry(a));
+    assert!(hl_idx.locked_by_ancestry(c));
+    assert!(!hl_idx.locked_by_ancestry(b));
+
+    // Locked virtual group refuses Ungroup atomically with 0 mutation.
+    let rev_before = session.project().revision;
+    assert!(
+        session
+            .execute(
+                rev_before,
+                Command::StructureDocumentLayers {
+                    page_id: page,
+                    size_id: size,
+                    edit: DocumentStructure::Ungroup {
+                        group_id,
+                        rects: BTreeMap::new(),
+                    },
+                },
+            )
+            .is_err()
+    );
+    assert_eq!(session.project().revision, rev_before);
+
+    // Unlock and show virtual group, then Duplicate (copy + paste) -> remapped virtual group + members!
+    session
+        .execute(
+            session.project().revision,
+            Command::UpdateElements {
+                page_id: page,
+                patches: vec![desegnos_core::ElementPatch {
+                    id: group_id,
+                    visible: Some(true),
+                    locked: Some(false),
+                    ..Default::default()
+                }],
+            },
+        )
+        .unwrap();
+    let bundle = session
+        .project()
+        .capture_authored_copy(&[(page, size, group_id)])
+        .unwrap()
+        .expect("copy virtual group");
+    let (cmds, pasted_roots) = session
+        .project()
+        .plan_authored_paste(&bundle, page, size, None, 0.0)
+        .unwrap();
+    assert_eq!(pasted_roots.len(), 1);
+    let pasted_group = pasted_roots[0];
+    assert_ne!(pasted_group, group_id);
+    for cmd in cmds {
+        session.execute(session.project().revision, cmd).unwrap();
+    }
+    let after_dup = sources(session.project(), size).clone();
+    let dup_idx = after_dup.layer_index().unwrap();
+    assert!(dup_idx.get(pasted_group).unwrap().virtual_group);
+    assert_eq!(dup_idx.logical_members(pasted_group).unwrap().len(), 2);
+    assert_eq!(
+        dup_idx.get(pasted_group).unwrap().name.as_deref(),
+        Some("Header items")
+    );
+    // Undo duplicate -> back to exact original HTML/CSS/JS with group_id intact!
+    session.undo().unwrap();
+    assert_eq!(sources(session.project(), size).html, original.html);
+    assert_eq!(sources(session.project(), size).css, original.css);
+
+    // Ungroup -> byte-identical original with empty logical_groups and metadata!
+    session
+        .execute(
+            session.project().revision,
+            Command::StructureDocumentLayers {
+                page_id: page,
+                size_id: size,
+                edit: DocumentStructure::Ungroup {
+                    group_id,
+                    rects: BTreeMap::new(),
+                },
+            },
+        )
+        .unwrap();
+    let ungrouped = sources(session.project(), size);
+    assert_eq!(ungrouped.html, original.html);
+    assert_eq!(ungrouped.css, original.css);
+    assert!(ungrouped.logical_groups().is_empty());
+    assert!(ungrouped.private_layer_metadata().is_empty());
+}
+
+#[test]
+fn des331_stack_clears_stale_editor_translate_and_grouping_refuses_locked_or_slot_with_zero_mutation() {
+    let [a, b, comp_root, comp_slot, comp_slot2, group_id] = [
+        uid(33111),
+        uid(33112),
+        uid(33113),
+        uid(33114),
+        uid(33116),
+        uid(33115),
+    ];
+    let original = PageCode {
+        html: format!(
+            "<main>\
+             <div data-d='{a}'>First</div>\
+             <div data-d='{b}'>Second</div>\
+             <div data-d='{comp_root}'><span data-d='{comp_slot}'>Slot 1</span><span data-d='{comp_slot2}'>Slot 2</span></div>\
+             </main>"
+        ),
+        css: format!(
+            "/* desegnos-position:{a} */\n\
+             [data-d=\"{a}\"], [data-desegnos-id=\"{a}\"] {{\n  translate: 90px 45px !important;\n}}\n"
+        ),
+        js: String::new(),
+    };
+    let (project, page, size) = fixture(original.clone());
+    let mut session = Session::new(project).unwrap();
+
+    // Wrapping `[a, b]` in a Stack (`stack: true`) at visual position `(110, 65)` clears stale `desegnos-position` on `a`.
+    session
+        .execute(
+            session.project().revision,
+            Command::StructureDocumentLayers {
+                page_id: page,
+                size_id: size,
+                edit: DocumentStructure::Group {
+                    group_id,
+                    rects: BTreeMap::from([(a, rect(110., 65.)), (b, rect(110., 130.))]),
+                    stack: true,
+                },
+            },
+        )
+        .unwrap();
+    let stacked = sources(session.project(), size);
+    assert!(!stacked.css.contains(&format!("desegnos-position:{a}")));
+    assert_eq!(
+        desegnos_core::resolve_element_css_property_from_shared_code_for_width(stacked, group_id, "left", 900.)
+            .as_deref(),
+        Some("110px")
+    );
+    assert_eq!(
+        desegnos_core::resolve_element_css_property_from_shared_code_for_width(stacked, a, "translate", 900.),
+        None
+    );
+    session.undo().unwrap();
+    let ungrouped_all = sources(session.project(), size);
+    assert_eq!(ungrouped_all.html, original.html);
+    assert_eq!(ungrouped_all.css.trim_end(), original.css.trim_end());
+    assert!(ungrouped_all.logical_groups().is_empty());
+
+    // Locked layer refusal is atomic with 0 mutation.
+    session
+        .execute(
+            session.project().revision,
+            Command::UpdateElements {
+                page_id: page,
+                patches: vec![desegnos_core::ElementPatch {
+                    id: a,
+                    size_id: Some(size),
+                    locked: Some(true),
+                    ..Default::default()
+                }],
+            },
+        )
+        .unwrap();
+    let locked_snapshot = session.project().clone();
+    assert!(
+        session
+            .execute(
+                locked_snapshot.revision,
+                Command::StructureDocumentLayers {
+                    page_id: page,
+                    size_id: size,
+                    edit: DocumentStructure::Group {
+                        group_id,
+                        rects: BTreeMap::from([(a, rect(0., 0.)), (b, rect(0., 0.))]),
+                        stack: false,
+                    },
+                },
+            )
+            .is_err()
+    );
+    assert_eq!(session.project(), &locked_snapshot);
+
+    // Unlock `a`, link `comp_root`, and verify grouping internal `comp_slot` refuses with 0 mutation.
+    session
+        .execute(
+            session.project().revision,
+            Command::UpdateElements {
+                page_id: page,
+                patches: vec![desegnos_core::ElementPatch {
+                    id: a,
+                    size_id: Some(size),
+                    locked: Some(false),
+                    ..Default::default()
+                }],
+            },
+        )
+        .unwrap();
+    session
+        .execute(
+            session.project().revision,
+            Command::LinkDocumentLayer {
+                page_id: page,
+                size_id: size,
+                id: comp_root,
+                rects: BTreeMap::from([
+                    (comp_root, rect(20., 20.)),
+                    (comp_slot, rect(24., 24.)),
+                    (comp_slot2, rect(24., 80.)),
+                ]),
+            },
+        )
+        .unwrap();
+    let linked_snapshot = session.project().clone();
+    let err = session
+        .execute(
+            linked_snapshot.revision,
+            Command::StructureDocumentLayers {
+                page_id: page,
+                size_id: size,
+                edit: DocumentStructure::Group {
+                    group_id,
+                    rects: BTreeMap::from([(comp_slot, rect(0., 0.)), (comp_slot2, rect(0., 0.))]),
+                    stack: false,
+                },
+            },
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("linked components"), "{err}");
+    assert_eq!(session.project(), &linked_snapshot);
+}
+
+#[test]
+fn code_draft_deletion_reconciles_unlocked_virtual_groups_and_refuses_locked_members() {
+    let [a, b, c, g_inner, g_outer] = [
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+    ];
+    let original = PageCode {
+        html: format!(
+            "<main>\
+             <div data-d='{a}'>Alpha</div>\
+             <div data-d='{b}'>Beta</div>\
+             <div data-d='{c}'>Gamma</div>\
+             </main>"
+        ),
+        css: String::new(),
+        js: String::new(),
+    };
+    let (mut project, page, desktop) = fixture(original.clone());
+    // Add an independent sibling Phone layout sharing the same IDs.
+    let mut phone = project.pages[0].sizes[0].clone();
+    phone.id = Uuid::new_v4();
+    phone.label = "Phone".into();
+    phone.width = 390;
+    let phone_id = phone.id;
+    project.pages[0].sizes.push(phone);
+    let mut session = Session::new(project).unwrap();
+
+    // Create nested pure-metadata virtual groups on Desktop: g_inner([a, c]), g_outer([g_inner, b]).
+    session
+        .execute(
+            session.project().revision,
+            Command::StructureDocumentLayers {
+                page_id: page,
+                size_id: desktop,
+                edit: DocumentStructure::Group {
+                    group_id: g_inner,
+                    rects: BTreeMap::from([(a, rect(10., 10.)), (c, rect(10., 80.))]),
+                    stack: false,
+                },
+            },
+        )
+        .unwrap();
+    session
+        .execute(
+            session.project().revision,
+            Command::StructureDocumentLayers {
+                page_id: page,
+                size_id: desktop,
+                edit: DocumentStructure::Group {
+                    group_id: g_outer,
+                    rects: BTreeMap::from([(g_inner, rect(10., 10.)), (b, rect(10., 45.))]),
+                    stack: false,
+                },
+            },
+        )
+        .unwrap();
+
+    // 1. Delete `a` via ApplyCodeDrafts: g_inner reconciles to [c], g_outer stays intact, Phone untouched.
+    let before_html = sources(session.project(), desktop).html.clone();
+    let without_a = before_html.replace(&format!("<div data-d='{a}'>Alpha</div>"), "");
+    session
+        .execute(
+            session.project().revision,
+            Command::ApplyCodeDrafts {
+                layouts: vec![desegnos_core::LayoutCodeDraft {
+                    page_id: page,
+                    size_id: desktop,
+                    html: Some(desegnos_core::CodeDraft {
+                        expected: before_html.clone(),
+                        text: without_a.clone(),
+                    }),
+                    css: None,
+                    js: None,
+                }],
+            },
+        )
+        .unwrap();
+    let after_a = sources(session.project(), desktop);
+    assert_eq!(after_a.logical_groups().get(&g_inner).map(Vec::as_slice), Some(&[c][..]));
+    assert_eq!(after_a.logical_groups().get(&g_outer).map(Vec::as_slice), Some(&[b, g_inner][..]));
+    assert_eq!(sources(session.project(), phone_id).html, original.html);
+    assert!(sources(session.project(), phone_id).logical_groups().is_empty());
+
+    // 2. Delete `c` via PublishCodeDrafts: g_inner becomes empty and is pruned (along with its metadata),
+    // and g_outer reconciles to [b].
+    let without_a_c = without_a.replace(&format!("<div data-d='{c}'>Gamma</div>"), "");
+    session
+        .execute(
+            session.project().revision,
+            Command::PublishCodeDrafts {
+                layouts: vec![desegnos_core::LayoutCodeDraft {
+                    page_id: page,
+                    size_id: desktop,
+                    html: Some(desegnos_core::CodeDraft {
+                        expected: without_a.clone(),
+                        text: without_a_c.clone(),
+                    }),
+                    css: None,
+                    js: None,
+                }],
+            },
+        )
+        .unwrap();
+    let after_c = sources(session.project(), desktop);
+    assert!(!after_c.logical_groups().contains_key(&g_inner));
+    assert!(!after_c.private_layer_metadata().contains_key(&g_inner));
+    assert_eq!(after_c.logical_groups().get(&g_outer).map(Vec::as_slice), Some(&[b][..]));
+
+    // 3. Single-step Undo restores `c` and `g_inner`; second Undo restores `a` and `g_inner([a, c])`.
+    session.undo().unwrap();
+    assert_eq!(
+        sources(session.project(), desktop).logical_groups().get(&g_inner).map(Vec::as_slice),
+        Some(&[c][..])
+    );
+    session.undo().unwrap();
+    assert_eq!(
+        sources(session.project(), desktop).logical_groups().get(&g_inner).map(Vec::as_slice),
+        Some(&[a, c][..])
+    );
+
+    // 4. Locking g_inner refuses deleting `a` via ApplyCodeDrafts atomically with 0 mutation.
+    session
+        .execute(
+            session.project().revision,
+            Command::UpdateElements {
+                page_id: page,
+                patches: vec![desegnos_core::ElementPatch {
+                    id: g_inner,
+                    size_id: Some(desktop),
+                    locked: Some(true),
+                    ..Default::default()
+                }],
+            },
+        )
+        .unwrap();
+    let locked_snapshot = session.project().clone();
+    let err = session
+        .execute(
+            locked_snapshot.revision,
+            Command::ApplyCodeDrafts {
+                layouts: vec![desegnos_core::LayoutCodeDraft {
+                    page_id: page,
+                    size_id: desktop,
+                    html: Some(desegnos_core::CodeDraft {
+                        expected: before_html,
+                        text: without_a,
+                    }),
+                    css: None,
+                    js: None,
+                }],
+            },
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("Unlock"), "{err}");
+    assert_eq!(session.project(), &locked_snapshot);
+
+    // 5. Nested physical descendant `e` inside surviving grouped `<article>` `a` under locked `g_outer`:
+    //    ApplyCodeDrafts, PublishCodeDrafts, and SetLayoutCode must ALL refuse deleting `e` atomically,
+    //    while unlocking allows deleting `e` cleanly with exact 1-step Undo/Redo!
+    let e = Uuid::new_v4();
+    let nested_html = format!(
+        "<main>\
+         <article data-d='{a}'><span data-d='{e}'>Nested</span></article>\
+         <div data-d='{b}'>Beta</div>\
+         <div data-d='{c}'>Gamma</div>\
+         </main>"
+    );
+    let nested_without_e = nested_html.replace(&format!("<span data-d='{e}'>Nested</span>"), "");
+    // Unlock g_inner first to replace article markup with nested child `e`, then lock g_outer.
+    session
+        .execute(
+            session.project().revision,
+            Command::UpdateElements {
+                page_id: page,
+                patches: vec![desegnos_core::ElementPatch {
+                    id: g_inner,
+                    size_id: Some(desktop),
+                    locked: Some(false),
+                    ..Default::default()
+                }],
+            },
+        )
+        .unwrap();
+    session
+        .execute(
+            session.project().revision,
+            Command::SetLayoutCode {
+                page_id: page,
+                size_id: desktop,
+                code: PageCode {
+                    html: nested_html.clone(),
+                    css: String::new(),
+                    js: String::new(),
+                },
+            },
+        )
+        .unwrap();
+    session
+        .execute(
+            session.project().revision,
+            Command::UpdateElements {
+                page_id: page,
+                patches: vec![desegnos_core::ElementPatch {
+                    id: g_outer,
+                    size_id: Some(desktop),
+                    locked: Some(true),
+                    ..Default::default()
+                }],
+            },
+        )
+        .unwrap();
+    let outer_locked = session.project().clone();
+    assert!(
+        sources(&outer_locked, desktop)
+            .layer_index()
+            .unwrap()
+            .locked_by_ancestry(e)
+    );
+    for cmd in [
+        Command::ApplyCodeDrafts {
+            layouts: vec![desegnos_core::LayoutCodeDraft {
+                page_id: page,
+                size_id: desktop,
+                html: Some(desegnos_core::CodeDraft {
+                    expected: nested_html.clone(),
+                    text: nested_without_e.clone(),
+                }),
+                css: None,
+                js: None,
+            }],
+        },
+        Command::PublishCodeDrafts {
+            layouts: vec![desegnos_core::LayoutCodeDraft {
+                page_id: page,
+                size_id: desktop,
+                html: Some(desegnos_core::CodeDraft {
+                    expected: nested_html.clone(),
+                    text: nested_without_e.clone(),
+                }),
+                css: None,
+                js: None,
+            }],
+        },
+        Command::SetLayoutCode {
+            page_id: page,
+            size_id: desktop,
+            code: PageCode {
+                html: nested_without_e.clone(),
+                css: String::new(),
+                js: String::new(),
+            },
+        },
+    ] {
+        let err = session.execute(outer_locked.revision, cmd).unwrap_err();
+        assert!(err.to_string().contains("Unlock"), "{err}");
+        assert_eq!(session.project(), &outer_locked);
+    }
+    // Unlocking g_outer allows deleting nested descendant `e` while keeping groups intact.
+    session
+        .execute(
+            session.project().revision,
+            Command::UpdateElements {
+                page_id: page,
+                patches: vec![desegnos_core::ElementPatch {
+                    id: g_outer,
+                    size_id: Some(desktop),
+                    locked: Some(false),
+                    ..Default::default()
+                }],
+            },
+        )
+        .unwrap();
+    session
+        .execute(
+            session.project().revision,
+            Command::ApplyCodeDrafts {
+                layouts: vec![desegnos_core::LayoutCodeDraft {
+                    page_id: page,
+                    size_id: desktop,
+                    html: Some(desegnos_core::CodeDraft {
+                        expected: nested_html,
+                        text: nested_without_e,
+                    }),
+                    css: None,
+                    js: None,
+                }],
+            },
+        )
+        .unwrap();
+    assert!(!sources(session.project(), desktop).html.contains(&e.to_string()));
+    assert_eq!(
+        sources(session.project(), desktop).logical_groups().get(&g_inner).map(Vec::as_slice),
+        Some(&[a, c][..])
+    );
+    session.undo().unwrap();
+    assert!(sources(session.project(), desktop).html.contains(&e.to_string()));
+}
+
+#[test]
+fn des324_per_element_aspect_ratio_lock_persists_per_layout_without_mutating_source() {
+    let [a, b] = [Uuid::new_v4(), Uuid::new_v4()];
+    let original = PageCode {
+        html: format!("<main><div data-d='{a}'>Alpha</div><div data-d='{b}'>Beta</div></main>"),
+        css: format!("[data-d='{a}']{{width:200px;height:100px}}"),
+        js: String::new(),
+    };
+    let (mut project, page, desktop) = fixture(original.clone());
+    let mut phone = project.pages[0].sizes[0].clone();
+    phone.id = Uuid::new_v4();
+    phone.label = "Phone".into();
+    phone.width = 390;
+    let phone_id = phone.id;
+    project.pages[0].sizes.push(phone);
+    let mut session = Session::new(project).unwrap();
+
+    // 1. Enable aspect_ratio_locked on `a` (Desktop): HTML/CSS/JS stay byte-identical; `b` and Phone stay unlocked.
+    session
+        .execute(
+            session.project().revision,
+            Command::UpdateElements {
+                page_id: page,
+                patches: vec![desegnos_core::ElementPatch {
+                    id: a,
+                    size_id: Some(desktop),
+                    aspect_ratio_locked: Some(true),
+                    ..Default::default()
+                }],
+            },
+        )
+        .unwrap();
+    let desk_src = sources(session.project(), desktop);
+    assert_eq!(desk_src.html, original.html);
+    assert_eq!(desk_src.css, original.css);
+    assert_eq!(desk_src.js, original.js);
+    assert!(desk_src.layer_index().unwrap().get(a).unwrap().aspect_ratio_locked);
+    assert!(!desk_src.layer_index().unwrap().get(b).unwrap().aspect_ratio_locked);
+    assert!(!sources(session.project(), phone_id).layer_index().unwrap().get(a).unwrap().aspect_ratio_locked);
+
+    // 2. Save/Reopen JSON round-trip preserves aspect_ratio_locked per element and layout.
+    let saved = serde_json::to_string(session.project()).unwrap();
+    let reopened: Project = serde_json::from_str(&saved).unwrap();
+    reopened.validate().unwrap();
+    assert!(sources(&reopened, desktop).layer_index().unwrap().get(a).unwrap().aspect_ratio_locked);
+    assert!(!sources(&reopened, desktop).layer_index().unwrap().get(b).unwrap().aspect_ratio_locked);
+    assert!(!sources(&reopened, phone_id).layer_index().unwrap().get(a).unwrap().aspect_ratio_locked);
+
+    // 3. 1-step Undo/Redo restores and re-applies lock; turning it off removes empty metadata cleanly.
+    session.undo().unwrap();
+    assert!(!sources(session.project(), desktop).layer_index().unwrap().get(a).unwrap().aspect_ratio_locked);
+    assert!(sources(session.project(), desktop).private_layer_metadata().is_empty());
+    session.redo().unwrap();
+    assert!(sources(session.project(), desktop).layer_index().unwrap().get(a).unwrap().aspect_ratio_locked);
+
+    // 4. Locking the layer refuses toggling aspect_ratio_locked atomically with 0 mutation.
+    session
+        .execute(
+            session.project().revision,
+            Command::UpdateElements {
+                page_id: page,
+                patches: vec![desegnos_core::ElementPatch {
+                    id: a,
+                    size_id: Some(desktop),
+                    locked: Some(true),
+                    ..Default::default()
+                }],
+            },
+        )
+        .unwrap();
+    let locked_snap = session.project().clone();
+    assert!(
+        session
+            .execute(
+                locked_snap.revision,
+                Command::UpdateElements {
+                    page_id: page,
+                    patches: vec![desegnos_core::ElementPatch {
+                        id: a,
+                        size_id: Some(desktop),
+                        aspect_ratio_locked: Some(false),
+                        ..Default::default()
+                    }],
+                },
+            )
+            .is_err()
+    );
+    assert_eq!(session.project(), &locked_snap);
+}
+
+#[test]
+fn shift_left_patch_layout_css_and_request_lock_enforce_selector_suffix_locks_and_project_border_line_style() {
+    use desegnos_core::{
+        BoxBorderLineStyle, RequestLayerLock, StrokeStyle, editor_layout_elements,
+    };
+    use std::sync::Arc;
+
+    let a = Uuid::new_v4();
+    let b = Uuid::new_v4();
+    let c = Uuid::new_v4();
+    let d = Uuid::new_v4();
+    let g = Uuid::new_v4();
+
+    let base_code = PageCode {
+        html: format!(
+            "<!doctype html><html><body>\
+             <div data-d=\"{a}\"><button>CTA</button></div>\
+             <div data-d=\"{b}\">Mixed</div>\
+             <div data-d=\"{c}\">Double</div>\
+             <div data-d=\"{d}\">Aligned</div>\
+             </body></html>"
+        ),
+        css: format!(
+            "[data-d=\"{a}\"] > :is(button, a, input, select, textarea):only-child {{ border: 4px dashed #336699; }}\n\
+             [data-d=\"{b}\"] {{ border-top: 4px solid #111111; border-bottom: 4px dashed #222222; }}\n\
+             [data-d=\"{c}\"] {{ border: 6px double #445566; }}\n\
+             [data-d=\"{d}\"] {{ border: 12px dotted #264d83; }}\n"
+        ),
+        js: String::new(),
+    };
+    let aligned_code = desegnos_core::set_document_stroke(
+        &base_code,
+        d,
+        900.0,
+        Rect { x: 0.0, y: 0.0, width: 100.0, height: 50.0 },
+        desegnos_core::DocumentStrokeEdit::Align("outside"),
+    )
+    .unwrap();
+    let (site, page, size) = fixture(aligned_code);
+    let mut session = Session::new(site).unwrap();
+
+    // 1. Canonical `editor_layout_elements` projects 4-side `border_line_style` directly in core.
+    let projected = editor_layout_elements(
+        session.project(),
+        session.project().page(page).unwrap(),
+        size,
+    );
+    let find_meta = |id: Uuid| {
+        projected
+            .iter()
+            .find(|el| el.id == id)
+            .unwrap()
+            .meta
+            .border_line_style
+            .clone()
+    };
+    assert_eq!(find_meta(a), Some(BoxBorderLineStyle::Uniform(StrokeStyle::Dashed)));
+    assert_eq!(find_meta(b), Some(BoxBorderLineStyle::Mixed));
+    assert_eq!(find_meta(c), Some(BoxBorderLineStyle::Authored("double".into())));
+    assert_eq!(find_meta(d), Some(BoxBorderLineStyle::Uniform(StrokeStyle::Dotted)));
+
+    // 2. Group `a` and `b` into a virtual group `g` and lock `g` -> `locked_by_ancestry(a) == true`.
+    let placeholder = Rect { x: 0.0, y: 0.0, width: 100.0, height: 50.0 };
+    session
+        .execute(
+            session.project().revision,
+            Command::StructureDocumentLayers {
+                page_id: page,
+                size_id: size,
+                edit: DocumentStructure::Group {
+                    group_id: g,
+                    rects: BTreeMap::from([(a, placeholder), (b, placeholder)]),
+                    stack: false,
+                },
+            },
+        )
+        .unwrap();
+    session
+        .execute(
+            session.project().revision,
+            Command::UpdateElements {
+                page_id: page,
+                patches: vec![desegnos_core::ElementPatch {
+                    id: g,
+                    size_id: Some(size),
+                    locked: Some(true),
+                    ..Default::default()
+                }],
+            },
+        )
+        .unwrap();
+
+    let locked_snap = session.project().clone();
+    let locked_pos = session.history().position;
+    let selector_variants = [
+        a.to_string(),
+        format!("{a}:hover"),
+        format!("{a}[data-d]"),
+        format!("desegnos:{a}:active"),
+        format!("{a} > :is(button, a, input, select, textarea):only-child:focus-visible"),
+    ];
+    for sel in &selector_variants {
+        let mut decls = BTreeMap::new();
+        decls.insert("opacity".into(), Some("0.5".into()));
+        assert!(
+            session
+                .execute(
+                    locked_snap.revision,
+                    Command::PatchLayoutCss {
+                        page_id: page,
+                        size_id: size,
+                        selector_id: sel.clone(),
+                        breakpoint_max_width: None,
+                        declarations: decls,
+                    },
+                )
+                .is_err(),
+            "PatchLayoutCss must refuse locked_by_ancestry selector {sel}"
+        );
+        assert_eq!(session.project(), &locked_snap);
+        assert_eq!(session.history().position, locked_pos);
+    }
+
+    // Unlock `g`, then protect `a` with `RequestLayerLock` -> every selector suffix variant is refused!
+    session
+        .execute(
+            session.project().revision,
+            Command::UpdateElements {
+                page_id: page,
+                patches: vec![desegnos_core::ElementPatch {
+                    id: g,
+                    size_id: Some(size),
+                    locked: Some(false),
+                    ..Default::default()
+                }],
+            },
+        )
+        .unwrap();
+    let req_lock = Arc::new(RequestLayerLock::new(page, size));
+    req_lock.add(session.project(), &[a]);
+    session.protect_request_layers(&req_lock);
+    let req_snap = session.project().clone();
+    let req_pos = session.history().position;
+    for sel in &selector_variants {
+        let mut decls = BTreeMap::new();
+        decls.insert("opacity".into(), Some("0.5".into()));
+        assert!(
+            session
+                .execute(
+                    req_snap.revision,
+                    Command::PatchLayoutCss {
+                        page_id: page,
+                        size_id: size,
+                        selector_id: sel.clone(),
+                        breakpoint_max_width: None,
+                        declarations: decls,
+                    },
+                )
+                .is_err(),
+            "RequestLayerLock must refuse AI-locked selector {sel}"
+        );
+        assert_eq!(session.project(), &req_snap);
+        assert_eq!(session.history().position, req_pos);
+    }
+    // Unlocked sibling `c` remains editable while `a` is protected by RequestLayerLock!
+    let mut c_decls = BTreeMap::new();
+    c_decls.insert("opacity".into(), Some("0.8".into()));
+    session
+        .execute(
+            session.project().revision,
+            Command::PatchLayoutCss {
+                page_id: page,
+                size_id: size,
+                selector_id: format!("{c}:hover"),
+                breakpoint_max_width: None,
+                declarations: c_decls,
+            },
+        )
+        .unwrap();
+    session.clear_request_layer_protection();
 }

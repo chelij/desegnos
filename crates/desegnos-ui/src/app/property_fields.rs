@@ -6,6 +6,8 @@ use gpui_component::{
 };
 
 pub(super) type Commit = Rc<dyn Fn(&mut AppView, &str, &mut Context<AppView>)>;
+pub(super) type SelectCommit =
+    Rc<dyn Fn(&mut AppView, &str, &mut Window, &mut Context<AppView>)>;
 pub(super) type Resolve = Rc<dyn Fn(&str, &str) -> Option<String>>;
 pub(super) type SliderCommit = Rc<dyn Fn(&mut AppView, f64, &mut Context<AppView>)>;
 pub(super) type SliderPreview = Rc<dyn Fn(&AppView, f64) -> Option<(Project, Option<Uuid>)>>;
@@ -19,6 +21,7 @@ pub(super) struct FieldRule {
     empty_default: Option<&'static str>,
     min: Option<f64>,
     max: Option<f64>,
+    step: f64,
     normalise: Option<Rc<dyn Fn(f64) -> f64>>,
 }
 
@@ -34,6 +37,7 @@ impl FieldRule {
             empty_default: None,
             min: None,
             max: None,
+            step: 1.0,
             normalise: None,
         }
     }
@@ -103,9 +107,16 @@ impl FieldRule {
         self
     }
 
-    fn range(mut self, min: Option<f64>, max: Option<f64>) -> Self {
+    pub(super) fn range(mut self, min: Option<f64>, max: Option<f64>) -> Self {
         self.min = min;
         self.max = max;
+        self
+    }
+
+    pub(super) fn step(mut self, step: f64) -> Self {
+        if step.is_finite() && step > 0.0 {
+            self.step = step;
+        }
         self
     }
 
@@ -122,6 +133,29 @@ fn within(value: f64, min: Option<f64>, max: Option<f64>) -> bool {
 fn clamp_number(value: f64, min: Option<f64>, max: Option<f64>) -> f64 {
     let value = min.map_or(value, |min| value.max(min));
     max.map_or(value, |max| value.min(max))
+}
+
+pub(super) fn step_number_value(
+    current: f64,
+    dir: f64,
+    base_step: f64,
+    shift: bool,
+    min: Option<f64>,
+    max: Option<f64>,
+    normalise: Option<&Rc<dyn Fn(f64) -> f64>>,
+) -> f64 {
+    let step = if shift { base_step * 10.0 } else { base_step };
+    let raw = current + dir * step;
+    let quantized = if base_step >= 1.0 && (current - current.round()).abs() <= 1e-6 {
+        raw.round()
+    } else {
+        (raw * 1_000_000.0).round() / 1_000_000.0
+    };
+    let mut next = clamp_number(quantized, min, max);
+    if let Some(normalise) = normalise {
+        next = normalise(next);
+    }
+    next
 }
 
 fn number_constraint(min: Option<f64>, max: Option<f64>) -> String {
@@ -158,6 +192,7 @@ pub(super) struct PropertyInput {
     pub(super) enter_commits: bool,
     pub(super) wheel_commit: Option<Task<()>>,
     pub(super) rule: Option<FieldRule>,
+    pub(super) locked: bool,
 }
 
 pub(super) struct Scrub {
@@ -207,13 +242,15 @@ fn sync_property_input_state(
     initial_matches_value: bool,
     current_matches_initial: bool,
     current_matches_value: bool,
-    focused: bool,
     previewing: bool,
 ) -> (bool, bool) {
     if previewing || initial_matches_value {
         return (false, false);
     }
-    let replaced = !focused && current_matches_initial;
+    // Focus is not a draft. A coupled edit may commit after Tab has
+    // already focused this pristine field. Adopt the authoritative value
+    // without overwriting any text the user has actually changed.
+    let replaced = current_matches_initial;
     (replaced, replaced || current_matches_value)
 }
 
@@ -267,6 +304,7 @@ impl SliderDrag {
         self.rail.value(x - self.grab_offset)
     }
 
+    #[cfg(test)]
     fn stage_motion(&mut self, x: Pixels) -> bool {
         let value = self.value_at(x);
         if self.observed_release.is_some() || self.pending_motion.unwrap_or(self.value) == value {
@@ -276,6 +314,7 @@ impl SliderDrag {
         true
     }
 
+    #[cfg(test)]
     fn confirm_motion(&mut self, primary_down: Option<bool>) -> Option<Instant> {
         let value = self.pending_motion.take()?;
         if primary_down == Some(false) {
@@ -359,7 +398,8 @@ enum LabelledField {
 #[derive(Default)]
 pub(super) struct FormFields {
     values: BTreeMap<String, crate::widgets::Field>,
-    choices: BTreeMap<String, crate::widgets::Choice>,
+    pub(super) choices: BTreeMap<String, crate::widgets::Choice>,
+    pub(super) select_commits: BTreeMap<String, SelectCommit>,
     pub(super) inputs: BTreeMap<String, PropertyInput>,
     scrub_previews: BTreeMap<String, SliderPreview>,
     pub(super) pickers: BTreeMap<String, super::property_colour::PropertyColourPicker>,
@@ -367,10 +407,12 @@ pub(super) struct FormFields {
     pub(super) attachment_images: BTreeMap<String, Option<Arc<Image>>>,
     pub(super) images_loading: usize,
     sliders: BTreeMap<&'static str, PropertySlider>,
-    segment_focus: BTreeMap<String, FocusHandle>,
+    pub(super) segment_focus: BTreeMap<String, FocusHandle>,
     pub(super) composer_rings: Vec<Vec<FocusHandle>>,
     pub(super) appearance_menu_scroll: ScrollHandle,
     pub(super) slider_released: Option<(&'static str, f64)>,
+    pub(super) presenting_properties: bool,
+    pub(super) presenting_element_locked: bool,
     pub(super) flow_layer_cache: Option<(Uuid, u64, Arc<BTreeSet<Uuid>>)>,
     pub(super) constraints: BTreeMap<String, (u64, SharedString)>,
     pub(super) constraint_attempt: u64,
@@ -420,6 +462,7 @@ impl FormFields {
 
     pub(super) fn clear(&mut self) {
         self.inputs.clear();
+        self.select_commits.clear();
         self.scrub_previews.clear();
         self.pickers.clear();
         self.sliders.clear();
@@ -451,6 +494,7 @@ impl FormFields {
             let items_changed = previous != &items;
             let model_changed = model_value != selected;
             let current = state.read(cx).selected_value().cloned();
+            let widget_stale = current.as_deref().unwrap_or_default() != selected;
             if items_changed {
                 state.update(cx, |state, cx| {
                     state.set_items(
@@ -461,13 +505,14 @@ impl FormFields {
                 });
                 *previous = items;
             }
-            if model_changed || items_changed {
-                let value = if model_changed {
+            if model_changed || items_changed || widget_stale {
+                let has_selected = previous.iter().any(|item| item.value == selected);
+                let target = if has_selected {
                     Some(selected.to_owned())
                 } else {
-                    current
+                    None
                 };
-                state.update(cx, |state, cx| match value {
+                state.update(cx, |state, cx| match target {
                     Some(value) => state.set_selected_value(&value, window, cx),
                     None => state.set_selected_index(None, window, cx),
                 });
@@ -529,6 +574,7 @@ impl FormFields {
     pub(super) fn reset_prefix(&mut self, prefix: &str) {
         self.values.retain(|key, _| !key.starts_with(prefix));
         self.choices.retain(|key, _| !key.starts_with(prefix));
+        self.select_commits.retain(|key, _| !key.starts_with(prefix));
     }
 
     pub(super) fn value(&self, key: &str, cx: &App) -> String {
@@ -549,6 +595,7 @@ impl FormFields {
     pub(super) fn reset(&mut self, key: &str) {
         self.values.remove(key);
         self.choices.remove(key);
+        self.select_commits.remove(key);
     }
 
     pub(super) fn input(
@@ -695,12 +742,60 @@ impl AppView {
         (drag.initial != Some(drag.value) || drag.previewed).then_some((drag.key, drag.value))
     }
 
+    pub(super) fn properties_ownership_locked(&self) -> bool {
+        if self.fields.presenting_element_locked || self.selection_has_locked() {
+            return true;
+        }
+        let sel = self.selection();
+        !sel.is_empty()
+            && sel.iter().any(|hit| {
+                self.request_locks_page(hit.page)
+                    || self.request_locks_layer(hit.page, hit.size, hit.element.id)
+            })
+    }
+
     pub(super) fn properties_busy(&self) -> bool {
-        self.pending.iter().any(|p| p.command == "edit_project")
+        self.properties_ownership_locked()
+            || self.pending.iter().any(|p| p.command == "edit_project")
             || self
                 .native_queue
                 .iter()
                 .any(|(command, ..)| command == "edit_project")
+    }
+
+    pub(super) fn cancel_focused_property_input(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some((key, state, initial, had_preview)) = self
+            .fields
+            .inputs
+            .iter()
+            .find(|(_, field)| field.state.read(cx).focus_handle(cx).is_focused(window))
+            .map(|(key, field)| {
+                (
+                    key.clone(),
+                    field.state.clone(),
+                    field.initial.clone(),
+                    field.preview.is_some(),
+                )
+            })
+        else {
+            return false;
+        };
+        if let Some(field) = self.fields.inputs.get_mut(&key) {
+            field.wheel_commit = None;
+        }
+        self.fields.constraints.remove(&key);
+        state.update(cx, |input, cx| {
+            input.set_value(initial, window, cx);
+        });
+        if had_preview && self.display_project.is_some() {
+            self.refresh();
+        }
+        window.focus(&self.focus);
+        true
     }
 
     pub(super) fn property_action(
@@ -709,10 +804,14 @@ impl AppView {
         click: impl Fn(&mut AppView, &mut Context<AppView>) + 'static,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        if self.properties_busy() {
+        if self.properties_ownership_locked() {
             return crate::ui::disabled(action);
         }
-        action.on_click(cx.listener(move |s, _, _, cx| click(s, cx)))
+        action.on_click(cx.listener(move |s, _, _, cx| {
+            if !s.properties_busy() {
+                click(s, cx);
+            }
+        }))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -728,12 +827,34 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<InputState> {
+        let ownership_locked = self.properties_ownership_locked();
         if let Some(existing) = self.fields.inputs.get(key) {
             let state = existing.state.clone();
             let active_scrub = self
                 .input_router
                 .property_scrub_drag()
                 .is_some_and(|scrub| scrub.key == key);
+            if ownership_locked {
+                let had_preview = existing.preview.is_some();
+                let needs_revert = state.read(cx).text() != value;
+                if let Some(existing) = self.fields.inputs.get_mut(key) {
+                    existing.locked = true;
+                    existing.wheel_commit = None;
+                    existing.initial = value.to_owned();
+                    existing.enter_commits = enter_commits;
+                    existing.rule = rule;
+                }
+                if needs_revert {
+                    state.update(cx, |input, cx| {
+                        input.set_value(value.to_owned(), window, cx)
+                    });
+                }
+                if had_preview && self.display_project.is_some() {
+                    self.refresh();
+                }
+                self.fields.scrub_previews.remove(key);
+                return state;
+            }
             let previewing_input = active_scrub
                 || (existing.preview.is_some()
                     && self.display_project.is_some()
@@ -741,18 +862,17 @@ impl AppView {
             let (replaced, adopt_initial) = {
                 let input = state.read(cx);
                 let current = input.text();
-                let focused = input.focus_handle(cx).is_focused(window);
                 sync_property_input_state(
                     existing.initial == value,
                     current == existing.initial.as_str(),
                     current == value,
-                    focused,
                     previewing_input,
                 )
             };
             // Adopt the authoritative baseline before set_value queues
             // Change, so readback cannot be interpreted as an unsaved draft.
             if let Some(existing) = self.fields.inputs.get_mut(key) {
+                existing.locked = false;
                 if adopt_initial {
                     existing.initial = value.to_owned();
                 }
@@ -790,6 +910,7 @@ impl AppView {
                 enter_commits,
                 wheel_commit: None,
                 rule,
+                locked: ownership_locked,
             },
         );
         self.fields.scrub_previews.remove(key);
@@ -818,14 +939,45 @@ impl AppView {
             {
                 return;
             }
+            let ownership_locked = s.properties_ownership_locked()
+                || s.fields
+                    .inputs
+                    .get(&owned)
+                    .is_some_and(|field| field.locked);
             if matches!(event, InputEvent::Change) {
-                let mut changed = s.fields.constraints.remove(&owned).is_some();
+                if ownership_locked {
+                    let Some((initial, had_preview)) = s.fields.inputs.get_mut(&owned).map(|field| {
+                        field.wheel_commit = None;
+                        (field.initial.clone(), field.preview.is_some())
+                    }) else {
+                        return;
+                    };
+                    if input.read(cx).value().as_str() != initial {
+                        input.update(cx, |input, cx| {
+                            input.set_value(initial, window, cx)
+                        });
+                    }
+                    if had_preview && s.display_project.is_some() {
+                        s.refresh();
+                        cx.notify();
+                    }
+                    return;
+                }
+                let focused = input.read(cx).focus_handle(cx).is_focused(window);
+                // Only clear an active constraint hint when the user edits while focused;
+                // programmatic revert `set_value(initial)` during `InputEvent::Blur` emits a
+                // deferred `Change` while unfocused and must not erase the blur constraint notice.
+                let mut changed = if focused {
+                    s.fields.constraints.remove(&owned).is_some()
+                } else {
+                    false
+                };
                 // InputState also emits Change when the inspector adopts a
                 // committed value programmatically (inline text, Undo/Redo,
                 // or a different selection). That is readback, not a user
                 // draft. Publishing a preview of the readback leaves CEF on
                 // a synthetic revision while the project is already committed.
-                if input.read(cx).focus_handle(cx).is_focused(window)
+                if focused
                     && let Some((initial, preview)) = s.fields.inputs.get(&owned)
                         .and_then(|field| field.preview.clone().map(|preview| (field.initial.clone(), preview)))
                 {
@@ -867,6 +1019,25 @@ impl AppView {
             if let Some(field) = s.fields.inputs.get_mut(&owned) {
                 field.wheel_commit = None;
             }
+            if ownership_locked {
+                if let Some((initial, had_preview)) = s
+                    .fields
+                    .inputs
+                    .get(&owned)
+                    .map(|field| (field.initial.clone(), field.preview.is_some()))
+                {
+                    if input.read(cx).value().as_str() != initial {
+                        input.update(cx, |input, cx| {
+                            input.set_value(initial, window, cx)
+                        });
+                    }
+                    if had_preview && s.display_project.is_some() {
+                        s.refresh();
+                        cx.notify();
+                    }
+                }
+                return;
+            }
             let Some((text, initial, commit, rule)) =
                 s.fields.inputs.get(&owned).map(|field| {
                     (
@@ -886,6 +1057,19 @@ impl AppView {
                 Some(rule) => match rule.resolve_commit(&text, &initial) {
                     Some(resolved) => resolved,
                     None => {
+                        if !is_enter_commit {
+                            input.update(cx, |input, cx| {
+                                input.set_value(initial.clone(), window, cx)
+                            });
+                            if s.fields
+                                .inputs
+                                .get(&owned)
+                                .is_some_and(|field| field.preview.is_some())
+                                && s.display_project.is_some()
+                            {
+                                s.refresh();
+                            }
+                        }
                         s.show_constraint(&owned, rule.constraint, cx);
                         return;
                     }
@@ -989,7 +1173,7 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let busy = self.properties_busy();
+        let locked = self.properties_ownership_locked();
         let state = self.property_state(
             key,
             value.unwrap_or_default(),
@@ -1004,8 +1188,8 @@ impl AppView {
         div()
             .w_full()
             .min_w(px(0.))
-            .when(busy, |field| field.opacity(0.4).cursor_default())
-            .child(crate::ui::field_input(&state, cx).disabled(busy))
+            .when(locked, |field| field.opacity(0.4).cursor_default())
+            .child(crate::ui::field_input(&state, cx).disabled(locked))
     }
 
     pub(super) fn field_labeled_text(
@@ -1032,7 +1216,7 @@ impl AppView {
             value,
             placeholder,
         } = field;
-        let busy = self.properties_busy();
+        let locked = self.properties_ownership_locked();
         let state = self.property_state(
             key,
             value.unwrap_or_default(),
@@ -1047,8 +1231,8 @@ impl AppView {
         let control = div()
             .w_full()
             .min_w(px(0.))
-            .when(busy, |field| field.opacity(0.4).cursor_default())
-            .child(crate::ui::field_input(&state, cx).disabled(busy));
+            .when(locked, |field| field.opacity(0.4).cursor_default())
+            .child(crate::ui::field_input(&state, cx).disabled(locked));
         let row = crate::ui::property_row(label, None, control, px(124.), cx);
         if let Some(hint) = self.constraint_hint(key, cx) {
             div().w_full().min_w(px(0.)).flex().flex_col().child(row).child(hint)
@@ -1111,6 +1295,7 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
+        let locked = self.properties_ownership_locked();
         let state = self.property_state(
             key,
             value.unwrap_or_default(),
@@ -1126,16 +1311,21 @@ impl AppView {
             field.preview = Some(Rc::new(preview));
         }
         let t = crate::theme::tokens(cx);
-        div().w_full().min_w(px(0.)).child(
-            Input::new(&state)
-                .small()
-                .h(px(96.))
-                .w_full()
-                .rounded(px(crate::theme::RADIUS_SM))
-                .border_color(t.border)
-                .bg(t.surface_raised)
-                .text_size(px(crate::theme::TEXT_SM)),
-        )
+        div()
+            .w_full()
+            .min_w(px(0.))
+            .when(locked, |field| field.opacity(0.4).cursor_default())
+            .child(
+                Input::new(&state)
+                    .small()
+                    .h(px(96.))
+                    .w_full()
+                    .rounded(px(crate::theme::RADIUS_SM))
+                    .border_color(t.border)
+                    .bg(t.surface_raised)
+                    .text_size(px(crate::theme::TEXT_SM))
+                    .disabled(locked),
+            )
     }
 
     pub(super) fn field_long_text(
@@ -1147,6 +1337,7 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
+        let locked = self.properties_ownership_locked();
         let state = self.property_state(
             key,
             value.unwrap_or_default(),
@@ -1159,19 +1350,30 @@ impl AppView {
             cx,
         );
         let t = crate::theme::tokens(cx);
-        div().w_full().min_w(px(0.)).child(
-            Input::new(&state)
-                .small()
-                .h(px(96.))
-                .w_full()
-                .rounded(px(crate::theme::RADIUS_SM))
-                .border_color(t.border)
-                .bg(t.surface_raised)
-                .text_size(px(crate::theme::TEXT_SM)),
-        )
+        div()
+            .w_full()
+            .min_w(px(0.))
+            .when(locked, |field| field.opacity(0.4).cursor_default())
+            .child(
+                Input::new(&state)
+                    .small()
+                    .h(px(96.))
+                    .w_full()
+                    .rounded(px(crate::theme::RADIUS_SM))
+                    .border_color(t.border)
+                    .bg(t.surface_raised)
+                    .text_size(px(crate::theme::TEXT_SM))
+                    .disabled(locked),
+            )
     }
 
     fn queue_property_wheel_commit(&mut self, key: String, value: String, cx: &mut Context<Self>) {
+        if self.properties_ownership_locked() {
+            if let Some(field) = self.fields.inputs.get_mut(&key) {
+                field.wheel_commit = None;
+            }
+            return;
+        }
         let Some(field) = self.fields.inputs.get_mut(&key) else {
             return;
         };
@@ -1180,6 +1382,17 @@ impl AppView {
                 // Accumulate a wheel burst and wait for any earlier edit to settle.
                 Timer::after(Duration::from_millis(75)).await;
                 let done = view.update(cx, |s, cx| {
+                    if s.properties_ownership_locked()
+                        || s.fields
+                            .inputs
+                            .get(&key)
+                            .is_none_or(|field| field.locked)
+                    {
+                        if let Some(field) = s.fields.inputs.get_mut(&key) {
+                            field.wheel_commit = None;
+                        }
+                        return true;
+                    }
                     if s.properties_busy() {
                         return false;
                     }
@@ -1213,7 +1426,7 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> (Entity<InputState>, Div, bool, Option<crate::ui::ScrubStart>, Option<Div>) {
         let text = value.map(shown_number).unwrap_or_default();
-        let busy = self.properties_busy();
+        let locked = self.properties_ownership_locked();
         let commit_rc: Commit = Rc::new(commit);
         let state = self.property_state(
             key,
@@ -1226,7 +1439,7 @@ impl AppView {
             window,
             cx,
         );
-        let scrub = if busy {
+        let scrub = if locked {
             None
         } else {
             Some(self.scrub_start(key, &rule, &state, cx))
@@ -1244,9 +1457,11 @@ impl AppView {
             .min_w(px(0.))
             .flex()
             .flex_col()
-            .when(busy, |field| field.opacity(0.4).cursor_default())
+            .when(locked, |field| field.opacity(0.4).cursor_default())
             .on_scroll_wheel(cx.listener(move |s, e: &ScrollWheelEvent, window, cx| {
-                if !scroll_state.read(cx).focus_handle(cx).is_focused(window) {
+                if s.properties_busy()
+                    || !scroll_state.read(cx).focus_handle(cx).is_focused(window)
+                {
                     return;
                 }
                 let dy = f64::from(e.delta.pixel_delta(px(16.)).y);
@@ -1255,15 +1470,17 @@ impl AppView {
                 }
                 cx.stop_propagation();
                 let dir = if dy > 0.0 { 1.0 } else { -1.0 };
-                let step = if e.modifiers.shift { 10.0 } else { 1.0 };
                 let text = scroll_state.read(cx).value();
                 let current = number(&text).unwrap_or(0.0);
-                let mut next = clamp_number(
-                    (current + dir * step).round(), scroll_rule.min, scroll_rule.max,
+                let next = step_number_value(
+                    current,
+                    dir,
+                    scroll_rule.step,
+                    e.modifiers.shift,
+                    scroll_rule.min,
+                    scroll_rule.max,
+                    scroll_rule.normalise.as_ref(),
                 );
-                if let Some(normalise) = &scroll_rule.normalise {
-                    next = normalise(next);
-                }
                 let formatted = shown_number(next);
                 if text.as_str() == formatted {
                     return;
@@ -1274,25 +1491,26 @@ impl AppView {
                 s.queue_property_wheel_commit(scroll_key.clone(), formatted, cx);
                 cx.notify();
             }))
-            .when(!busy, |field| {
+            .when(!locked, |field| {
                 field.on_key_down(cx.listener(move |s, e: &KeyDownEvent, window, cx| {
+                    if s.properties_busy() {
+                        return;
+                    }
                     let dir = match e.keystroke.key.as_str() {
                         "up" => 1.0,
                         "down" => -1.0,
                         _ => return,
                     };
                     let current = number(&nudge_state.read(cx).value()).unwrap_or(0.0);
-                    let step = if e.keystroke.modifiers.shift { 10.0 } else { 1.0 };
-                    let mut next = current + dir * step;
-                    if let Some(min) = nudge_rule.min {
-                        next = next.max(min);
-                    }
-                    if let Some(max) = nudge_rule.max {
-                        next = next.min(max);
-                    }
-                    if let Some(normalise) = &nudge_rule.normalise {
-                        next = normalise(next);
-                    }
+                    let next = step_number_value(
+                        current,
+                        dir,
+                        nudge_rule.step,
+                        e.keystroke.modifiers.shift,
+                        nudge_rule.min,
+                        nudge_rule.max,
+                        nudge_rule.normalise.as_ref(),
+                    );
                     let formatted = shown_number(next);
                     nudge_state.update(cx, |input, cx| {
                         input.set_value(formatted.clone(), window, cx)
@@ -1305,7 +1523,7 @@ impl AppView {
                     cx.notify();
                 }))
             });
-        (state, frame, busy, scrub, hint)
+        (state, frame, locked, scrub, hint)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1360,8 +1578,94 @@ impl AppView {
                     .id(SharedString::from(format!("label-{key}")))
             }
         };
-        let field = field.when_some(property_hover_name(key), |field, name| field.tooltip(crate::ui::tip(name)));
+        let dragging = self.input_router.property_slider_drag().is_some()
+            || self.input_router.property_scrub_drag().is_some();
+        let field = field.when_some(
+            (!dragging).then(|| property_hover_name(key)).flatten(),
+            |field, name| field.tooltip(crate::ui::tip(name)),
+        );
         frame.child(field).children(hint)
+    }
+
+    /// Allocate persistent group-local roving `FocusHandle`s for a segmented
+    /// control or tab bar. Only the active (or first enabled) option is a `Tab`
+    /// stop; `Left`/`Right`/`Home`/`End` stay strictly inside the group and skip
+    /// disabled items.
+    pub(super) fn roving_handles(
+        &mut self,
+        group_key: &str,
+        option_keys: &[&str],
+        active_idx: usize,
+        disabled_mask: &[bool],
+        cx: &mut Context<Self>,
+    ) -> (Rc<Vec<FocusHandle>>, Rc<Vec<bool>>) {
+        let fallback_tab = disabled_mask.iter().position(|d| !*d);
+        let tab_index = if disabled_mask.get(active_idx).copied().unwrap_or(false) {
+            fallback_tab
+        } else {
+            Some(active_idx)
+        };
+        let handles = option_keys
+            .iter()
+            .enumerate()
+            .map(|(idx, opt)| {
+                let disabled = disabled_mask.get(idx).copied().unwrap_or(false);
+                let handle = self
+                    .fields
+                    .segment_focus
+                    .entry(format!("roving:{group_key}:{opt}"))
+                    .or_insert_with(|| cx.focus_handle());
+                *handle = handle.clone().tab_stop(!disabled && tab_index == Some(idx));
+                handle.clone()
+            })
+            .collect::<Vec<_>>();
+        (Rc::new(handles), Rc::new(disabled_mask.to_vec()))
+    }
+
+    pub(super) fn attach_roving_keys(
+        button: Stateful<Div>,
+        idx: usize,
+        handles: Rc<Vec<FocusHandle>>,
+        disabled_mask: Rc<Vec<bool>>,
+        activate: impl Fn(&mut AppView, usize, &mut Window, &mut Context<AppView>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let tracked = button
+            .track_focus(&handles[idx])
+            .tab_stop(handles[idx].tab_stop);
+        if disabled_mask.get(idx).copied().unwrap_or(false) {
+            return tracked;
+        }
+        tracked.on_key_down(cx.listener(move |s, e: &KeyDownEvent, window, cx| {
+            let mods = e.keystroke.modifiers;
+            if mods.control || mods.alt || mods.platform || mods.shift {
+                return;
+            }
+            let len = handles.len();
+            if len == 0 {
+                return;
+            }
+            let next = match e.keystroke.key.as_str() {
+                "right" => (1..=len)
+                    .map(|step| (idx + step) % len)
+                    .find(|&i| !disabled_mask.get(i).copied().unwrap_or(false)),
+                "left" => (1..=len)
+                    .map(|step| (idx + len - step) % len)
+                    .find(|&i| !disabled_mask.get(i).copied().unwrap_or(false)),
+                "home" => (0..len).find(|&i| !disabled_mask.get(i).copied().unwrap_or(false)),
+                "end" => (0..len)
+                    .rev()
+                    .find(|&i| !disabled_mask.get(i).copied().unwrap_or(false)),
+                _ => return,
+            };
+            cx.stop_propagation();
+            if let Some(target) = next {
+                window.focus(&handles[target]);
+                if target != idx {
+                    activate(s, target, window, cx);
+                }
+            }
+        }))
     }
 
     pub(super) fn field_choice(
@@ -1373,7 +1677,7 @@ impl AppView {
         choose: impl Fn(&mut AppView, &str, &mut Context<AppView>) + 'static,
         cx: &mut Context<Self>,
     ) -> Div {
-        let busy = self.properties_busy();
+        let locked = self.properties_ownership_locked();
         let choose = Rc::new(choose);
         let mut segmented = crate::ui::segmented_track(cx);
         let choice_ids: Vec<&'static str> = choices.iter().map(|(id, _)| *id).collect();
@@ -1384,21 +1688,21 @@ impl AppView {
             .map(|(idx, (id, _))| {
                 let handle = self.fields.segment_focus.entry(format!("{key}-{id}"))
                     .or_insert_with(|| cx.focus_handle());
-                *handle = handle.clone().tab_stop(!busy && idx == tab_index);
+                *handle = handle.clone().tab_stop(!locked && idx == tab_index);
                 handle.clone()
             }).collect());
         for (idx, (id, text)) in choices.iter().enumerate() {
             let selected = value == Some(*id);
             let picked = (*id).to_owned();
             let choose = choose.clone();
-            let button = crate::ui::segmented_button(
+            let button = crate::ui::segmented_button_roving(
                 SharedString::from(format!("{key}-{id}")),
                 *text,
                 selected,
                 22.,
                 cx,
             ).track_focus(&handles[idx]);
-            segmented = segmented.child(if busy {
+            segmented = segmented.child(if locked {
                 button.tab_stop(false)
             } else {
                 let choose_key = choose.clone();
@@ -1406,23 +1710,28 @@ impl AppView {
                 let handles = handles.clone();
                 button
                     .on_click(cx.listener(move |s, _, _, cx| {
+                        if s.properties_busy() {
+                            return;
+                        }
                         s.cache.remove("property-hover-preview");
                         choose(s, &picked, cx);
                     }))
                     .on_key_down(cx.listener(move |s, e: &KeyDownEvent, window, cx| {
                         let mods = e.keystroke.modifiers;
-                        if mods.control || mods.alt || mods.platform {
+                        if mods.control || mods.alt || mods.platform || mods.shift || s.properties_busy() {
                             return;
                         }
                         // Enter/Space use GPUI's click activation. Only
-                        // roving left/right navigation needs a key handler.
-                        if matches!(e.keystroke.key.as_str(), "left" | "right") && !ids.is_empty() {
+                        // roving left/right/home/end navigation needs a key handler.
+                        let next = match e.keystroke.key.as_str() {
+                            "right" if !ids.is_empty() => Some((idx + 1) % ids.len()),
+                            "left" if !ids.is_empty() => Some((idx + ids.len() - 1) % ids.len()),
+                            "home" if !ids.is_empty() => Some(0),
+                            "end" if !ids.is_empty() => Some(ids.len() - 1),
+                            _ => None,
+                        };
+                        if let Some(next) = next {
                             cx.stop_propagation();
-                            let next = if e.keystroke.key == "right" {
-                                (idx + 1) % ids.len()
-                            } else {
-                                (idx + ids.len() - 1) % ids.len()
-                            };
                             window.focus(&handles[next]);
                             s.cache.remove("property-hover-preview");
                             choose_key(s, ids[next], cx);
@@ -1434,14 +1743,18 @@ impl AppView {
         if !label.is_empty() {
             row = row.child(
                 div()
+                    .id(SharedString::from(format!("{key}-label")))
                     .flex_none()
+                    .w(px(68.))
+                    .truncate()
+                    .tooltip(crate::ui::tip(label.to_owned()))
                     .text_size(px(crate::theme::TEXT_XS))
                     .font_weight(crate::theme::WEIGHT_REGULAR)
                     .text_color(crate::theme::tokens(cx).muted)
                     .child(label.to_owned()),
             );
         }
-        row.when(busy, |row| row.opacity(0.4).cursor_default())
+        row.when(locked, |row| row.opacity(0.4).cursor_default())
             .child(div().flex_1().min_w(px(0.)).child(segmented))
     }
 
@@ -1453,9 +1766,8 @@ impl AppView {
         preview: impl Fn(&AppView, f64) -> Option<(Project, Option<Uuid>)> + 'static,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let busy = self.properties_busy();
+        let locked = self.properties_ownership_locked();
         let shown = self.slider_value(key).or(percent).unwrap_or(0.);
-        let settling = self.fields.slider_released.is_some_and(|(active, _)| active == key);
         let commit = Rc::new(commit);
         self.fields.sliders.insert(key, PropertySlider {
             commit: commit.clone(),
@@ -1463,16 +1775,21 @@ impl AppView {
         });
         let t = crate::theme::tokens(cx);
         let rail = Rc::new(Cell::<Option<SliderRail>>::new(None));
+        let dragging = self.input_router.property_slider_drag().is_some()
+            || self.input_router.property_scrub_drag().is_some();
         div().id(SharedString::from(format!("{key}-hover")))
-            .when_some(property_hover_name(key), |field, name| field.tooltip(crate::ui::tip(name)))
+            .when_some(
+                (!dragging).then(|| property_hover_name(key)).flatten(),
+                |field, name| field.tooltip(crate::ui::tip(name)),
+            )
             .relative()
             .w_full()
             .h(px(crate::theme::PROPS_FIELD))
             .rounded(px(crate::theme::RADIUS_SM))
             .border_1()
             .border_color(rgba(0x00000000))
-            .when(busy && !settling, |el| el.opacity(0.4))
-            .when(!busy, |el| {
+            .when(locked, |el| el.opacity(0.4))
+            .when(!locked, |el| {
                 let rail = rail.clone();
                 let commit_key = commit.clone();
                 el.cursor_pointer()
@@ -1735,6 +2052,9 @@ impl AppView {
         let state = state.clone();
         let (min, max, normalise) = (rule.min, rule.max, rule.normalise.clone());
         Rc::new(cx.listener(move |s, e: &MouseDownEvent, _, cx| {
+            if s.properties_busy() {
+                return;
+            }
             let draft = state.read(cx).value().to_string();
             let current = draft
                 .trim()
@@ -1889,7 +2209,7 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let LabeledText { key, label, value, placeholder } = field;
-        let busy = self.properties_busy();
+        let locked = self.properties_ownership_locked();
         let (state, fresh) = self.fields.labelled_choice(
             key,
             choices
@@ -1903,14 +2223,27 @@ impl AppView {
             window,
             cx,
         );
+        self.fields.select_commits.insert(
+            key.to_owned(),
+            Rc::new(move |s, value, window, cx| {
+                choose(s, value, cx);
+                if commit_to_canvas {
+                    window.focus(&s.focus);
+                }
+            }),
+        );
         if fresh {
+            let owned_key = key.to_owned();
             cx.subscribe_in(&state, window, move |s, _, event, window, cx| {
                 if s.properties_busy() {
+                    cx.notify();
                     return;
                 }
-                if let SelectEvent::Confirm(Some(value)) = event {
-                    choose(s, value, cx);
-                    if commit_to_canvas{window.focus(&s.focus);}
+                if let SelectEvent::Confirm(Some(value)) = event
+                    && let Some(handler) = s.fields.select_commits.get(&owned_key).cloned()
+                {
+                    handler(s, value, window, cx);
+                    cx.notify();
                 }
             })
             .detach();
@@ -1922,12 +2255,12 @@ impl AppView {
                 .w_full()
                 .menu_width(crate::ui::COMPACT_SELECT_MENU_WIDTH)
                 .placeholder(placeholder.to_owned())
-                .disabled(busy),
+                .disabled(locked),
             px(92.),
             cx,
         )
             .id(SharedString::from(key.to_owned()))
-            .when(busy, |row| row.opacity(0.4).cursor_default())
+            .when(locked, |row| row.opacity(0.4).cursor_default())
     }
 
     pub(super) fn property_section(
@@ -2098,6 +2431,21 @@ mod section_tests {
     }
 
     #[test]
+    fn property_readback_updates_pristine_tab_target_but_preserves_drafts() {
+        use super::sync_property_input_state as sync;
+        // Width committed 200 -> 300 while Tab already focused Height.
+        // Height still contains its original 100; readback is now 150.
+        assert_eq!(sync(false, true, false, false), (true, true));
+        // If the user has already typed a different Height draft, leave it.
+        assert_eq!(sync(false, false, false, false), (false, false));
+        // A draft identical to the authoritative value becomes pristine.
+        assert_eq!(sync(false, false, true, false), (false, true));
+        // Do not adopt transient slider/scrub values or unchanged readback.
+        assert_eq!(sync(false, true, false, true), (false, false));
+        assert_eq!(sync(true, true, true, false), (false, false));
+    }
+
+    #[test]
     fn scrubbing_authored_x_commits_on_release_and_undoes_in_one_step() {
         use super::{Scrub, shown_number, sync_property_input_state};
         use desegnos_core::{
@@ -2158,7 +2506,6 @@ mod section_tests {
             initial == current_input,
             current_input == initial,
             current_input == current_input,
-            false,
             true,
         );
         assert!(!replaced);
@@ -2238,6 +2585,34 @@ mod section_tests {
         assert_eq!(super::slider_keyboard_value(50.0, "home", false), Some(0.0));
         assert_eq!(super::slider_keyboard_value(50.0, "end", false), Some(100.0));
         assert_eq!(super::slider_keyboard_value(50.0, "a", false), None);
+    }
+
+    #[test]
+    fn des329_step_number_value_preserves_fractional_steps_and_clamps_cleanly() {
+        // Fractional base_step (e.g. 0.1s animation duration or 0.05em letter-spacing)
+        // must never round 0.3 + 0.1 to 0 or 1.
+        assert_eq!(
+            super::step_number_value(0.3, 1.0, 0.1, false, Some(0.0), Some(10.0), None),
+            0.4
+        );
+        assert_eq!(
+            super::step_number_value(1.0, -1.0, 0.05, false, Some(0.0), Some(10.0), None),
+            0.95
+        );
+        assert_eq!(
+            super::step_number_value(0.2, 1.0, 0.1, true, Some(0.0), Some(10.0), None),
+            1.2
+        );
+        // Whole-number base_step = 1.0 on integer values stays crisp integer.
+        assert_eq!(
+            super::step_number_value(16.0, 1.0, 1.0, false, Some(1.0), Some(512.0), None),
+            17.0
+        );
+        // Whole-number base_step = 1.0 on fractional authored values (e.g. 16.5px) preserves .5!
+        assert_eq!(
+            super::step_number_value(16.5, 1.0, 1.0, false, Some(1.0), Some(512.0), None),
+            17.5
+        );
     }
 }
 

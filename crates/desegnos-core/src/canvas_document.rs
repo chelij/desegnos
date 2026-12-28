@@ -320,13 +320,20 @@ fn apply_slide_deck_chrome(project: &Project, page_id: Uuid, doc: &mut CanvasDoc
                 let scoped_master = scope_master_slide_css(&master_doc.css);
                 doc.css = format!("{scoped_master}\n{}", doc.css);
             }
-            let bg = if page.background.trim().is_empty() {
+            let raw_bg = if page.background.trim().is_empty() {
                 "#ffffff"
             } else {
                 page.background.trim()
             };
+            let bg = if let Some(&pin_id) = project.styles.page_backgrounds.get(&page.id)
+                && project.styles.colours.iter().any(|c| c.id == pin_id)
+            {
+                format!("var(--colour-{pin_id}, {raw_bg})")
+            } else {
+                raw_bg.to_owned()
+            };
             doc.css.push_str(&format!(
-                "\n/* desegnos-slide-master-layering */\nhtml{{background:{bg};}}\nbody{{background:transparent!important;isolation:isolate;}}\n.desegnos-slide-master .desegnos-viewport{{margin:0!important;width:{master_w}px!important;max-width:{master_w}px!important;background:transparent!important;}}\n.desegnos-slide-master .desegnos-page{{background:transparent!important;min-height:{master_h}px!important;}}\nbody > .desegnos-viewport,body > .desegnos-viewport > .desegnos-page{{background:transparent!important;}}\n"
+                "\n/* desegnos-slide-master-layering */\n@layer desegnos-page-background{{:where(:root){{background-color:{bg};}}}}\nbody{{background:transparent!important;isolation:isolate;}}\n.desegnos-slide-master .desegnos-viewport{{margin:0!important;width:{master_w}px!important;max-width:{master_w}px!important;background:transparent!important;}}\n.desegnos-slide-master .desegnos-page{{background:transparent!important;min-height:{master_h}px!important;}}\nbody > .desegnos-viewport,body > .desegnos-viewport > .desegnos-page{{background:transparent!important;}}\n"
             ));
             for (path, bytes) in master_doc.assets {
                 doc.assets.entry(path).or_insert(bytes);

@@ -181,7 +181,11 @@ impl AppView {
             .child(crate::ui::h3("Fonts", cx))
             .child(fonts);
         content = content.child(crate::ui::h3("How your canvas looks now", cx));
-        if found.colours.is_empty() && found.fonts.is_empty() {
+        let has_decisions = COLOUR_ROLES
+            .iter()
+            .chain(FONT_ROLES.iter())
+            .any(|topic| rule_value(&project, topic).is_some());
+        if found.colours.is_empty() && found.fonts.is_empty() && !has_decisions {
             content = content.child(
                 div()
                     .text_size(px(11.))
@@ -189,7 +193,7 @@ impl AppView {
                     .child("Add elements with colour or text styles to see samples."),
             );
         } else {
-            content = content.child(samples(&found, cx));
+            content = content.child(samples(&project, &found, cx));
         }
         content.child(self.panel_button(
             "open-project-brief",
@@ -227,26 +231,182 @@ impl AppView {
     }
 }
 
-fn samples(found: &SiteStyles, cx: &App) -> Div {
-    let colour = found
-        .colours
-        .first()
-        .cloned()
-        .unwrap_or_else(|| "#1f2937".into());
-    let accent = found
-        .colours
-        .get(1)
-        .cloned()
-        .unwrap_or_else(|| colour.clone());
-    let heading = found
-        .fonts
-        .first()
-        .map(|font| family(font))
+fn hex_luminance(hex: &str) -> f64 {
+    let hex = normal_colour(hex).unwrap_or_else(|| "#ffffff".into());
+    let bytes = hex.trim_start_matches('#');
+    if bytes.len() != 6 {
+        return 1.0;
+    }
+    let ch = |range: std::ops::Range<usize>| {
+        let srgb = u8::from_str_radix(&bytes[range], 16).unwrap_or(255) as f64 / 255.0;
+        if srgb <= 0.03928 {
+            srgb / 12.92
+        } else {
+            ((srgb + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * ch(0..2) + 0.7152 * ch(2..4) + 0.0722 * ch(4..6)
+}
+
+fn contrast_ratio(a: &str, b: &str) -> f64 {
+    let (la, lb) = (hex_luminance(a), hex_luminance(b));
+    let (hi, lo) = if la > lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SamplePalette {
+    bg: String,
+    text: String,
+    primary: String,
+    primary_ink: String,
+    accent: String,
+}
+
+fn pick_contrast_safe_fallback(bg: &str, candidates: &[&str], min_ratio: f64) -> String {
+    if let Some(&first) = candidates
+        .iter()
+        .find(|&&c| contrast_ratio(c, bg) >= min_ratio)
+    {
+        return first.to_owned();
+    }
+    if contrast_ratio("#000000", bg) >= contrast_ratio("#ffffff", bg) {
+        "#000000".into()
+    } else {
+        "#ffffff".into()
+    }
+}
+
+fn contrast_safe_sample_palette(project: &Project, found: &SiteStyles) -> SamplePalette {
+    let bg = rule_value(project, "Background colour")
+        .and_then(|d| normal_colour(&d.value))
+        .or_else(|| {
+            project
+                .pages
+                .first()
+                .and_then(|p| normal_colour(&p.background))
+        })
+        .unwrap_or_else(|| "#ffffff".into());
+    // Choose dark-on-light vs light-on-dark by actual WCAG contrast ratio rather than a
+    // fixed luminance cutoff so mid-gray backgrounds (e.g., #888888) always meet AA.
+    let dark_beats_light = contrast_ratio("#111827", &bg) >= contrast_ratio("#ffffff", &bg);
+    let fallback_ink = if dark_beats_light {
+        pick_contrast_safe_fallback(&bg, &["#1f2937", "#111827", "#000000", "#ffffff"], 4.5)
+    } else {
+        pick_contrast_safe_fallback(&bg, &["#f9fafb", "#ffffff", "#000000"], 4.5)
+    };
+    let fallback_primary = if dark_beats_light {
+        pick_contrast_safe_fallback(
+            &bg,
+            &["#1d4ed8", "#1e3a8a", "#111827", "#000000", "#ffffff"],
+            3.0,
+        )
+    } else {
+        pick_contrast_safe_fallback(
+            &bg,
+            &["#60a5fa", "#93c5fd", "#dbeafe", "#ffffff", "#000000"],
+            3.0,
+        )
+    };
+    let fallback_accent = if dark_beats_light {
+        pick_contrast_safe_fallback(
+            &bg,
+            &["#1d4ed8", "#1e3a8a", "#0f172a", "#000000", "#ffffff"],
+            4.5,
+        )
+    } else {
+        pick_contrast_safe_fallback(
+            &bg,
+            &["#60a5fa", "#93c5fd", "#dbeafe", "#ffffff", "#000000"],
+            4.5,
+        )
+    };
+    // WCAG AA normal text >= 4.5:1 (rejects low-contrast grays like #888 on white).
+    let text = rule_value(project, "Text colour")
+        .and_then(|d| normal_colour(&d.value))
+        .filter(|c| contrast_ratio(c, &bg) >= 4.5)
+        .or_else(|| {
+            found
+                .colours
+                .iter()
+                .find(|c| contrast_ratio(c, &bg) >= 4.5)
+                .cloned()
+        })
+        .unwrap_or(fallback_ink);
+    // Primary colour drives the CTA button (WCAG AA UI component >= 3.0:1 against bg).
+    let primary_decision = rule_value(project, "Primary colour")
+        .and_then(|d| normal_colour(&d.value))
+        .filter(|c| contrast_ratio(c, &bg) >= 3.0);
+    // Accent colour drives inline text links (WCAG AA normal text >= 4.5:1 against bg).
+    let accent_decision = rule_value(project, "Accent colour")
+        .and_then(|d| normal_colour(&d.value))
+        .filter(|c| contrast_ratio(c, &bg) >= 4.5);
+    let primary = primary_decision
+        .clone()
+        .or_else(|| {
+            rule_value(project, "Accent colour")
+                .and_then(|d| normal_colour(&d.value))
+                .filter(|c| contrast_ratio(c, &bg) >= 3.0)
+        })
+        .or_else(|| {
+            found
+                .colours
+                .iter()
+                .find(|c| *c != &text && contrast_ratio(c, &bg) >= 3.0)
+                .cloned()
+        })
+        .or_else(|| {
+            found
+                .colours
+                .iter()
+                .find(|c| contrast_ratio(c, &bg) >= 3.0)
+                .cloned()
+        })
+        .unwrap_or(fallback_primary);
+    let accent = accent_decision
+        .or_else(|| primary_decision.filter(|c| contrast_ratio(c, &bg) >= 4.5))
+        .or_else(|| {
+            found
+                .colours
+                .iter()
+                .find(|c| *c != &text && contrast_ratio(c, &bg) >= 4.5)
+                .cloned()
+        })
+        .or_else(|| {
+            (contrast_ratio(&primary, &bg) >= 4.5).then(|| primary.clone())
+        })
+        .unwrap_or(fallback_accent);
+    let primary_ink = if contrast_ratio("#ffffff", &primary) >= contrast_ratio("#111827", &primary)
+    {
+        "#ffffff".into()
+    } else {
+        "#111827".into()
+    };
+    SamplePalette {
+        bg,
+        text,
+        primary,
+        primary_ink,
+        accent,
+    }
+}
+
+fn samples(project: &Project, found: &SiteStyles, cx: &App) -> Div {
+    let palette = contrast_safe_sample_palette(project, found);
+    let bg = palette.bg;
+    let colour = palette.text;
+    let primary = palette.primary;
+    let button_ink = palette.primary_ink;
+    let accent = palette.accent;
+    let heading = rule_value(project, "Heading font")
+        .map(|d| family(&d.value))
+        .filter(|f| !f.is_empty())
+        .or_else(|| found.fonts.first().map(|font| family(font)))
         .unwrap_or_default();
-    let body = found
-        .fonts
-        .get(1)
-        .map(|font| family(font))
+    let body = rule_value(project, "Body font")
+        .map(|d| family(&d.value))
+        .filter(|f| !f.is_empty())
+        .or_else(|| found.fonts.get(1).map(|font| family(font)))
         .unwrap_or_else(|| heading.clone());
     let mut sample = div()
         .p_4()
@@ -256,7 +416,7 @@ fn samples(found: &SiteStyles, cx: &App) -> Div {
         .border_1()
         .border_color(chrome_color(0xd4d4d4, cx))
         .rounded_md()
-        .bg(rgb(0xffffff))
+        .bg(color(&bg))
         .text_color(color(&colour));
     if !body.is_empty() {
         sample = sample.font_family(body);
@@ -300,8 +460,8 @@ fn samples(found: &SiteStyles, cx: &App) -> Div {
                         .px_3()
                         .py_2()
                         .rounded_md()
-                        .bg(color(&accent))
-                        .text_color(rgb(0xffffff))
+                        .bg(color(&primary))
+                        .text_color(color(&button_ink))
                         .child("Button"),
                 )
                 .child(div().text_color(color(&accent)).child("Text link")),
@@ -422,7 +582,7 @@ fn style_guide_font_choices(
             .iter()
             .any(|used| used.eq_ignore_ascii_case(&choice))
         {
-            label.push_str(" · used in boundaries");
+            label.push_str(" (used on canvas)");
         }
         choices.push(ChoiceOption {
             label,
@@ -494,7 +654,109 @@ mod tests {
         let choices = style_guide_font_choices("", &found, &canvas);
         let values: Vec<&str> = choices.iter().map(|c| c.value.as_str()).collect();
         assert_eq!(values, vec!["", "Inter", "Archivo", "Space Grotesk"]);
-        assert_eq!(choices[1].label, "Inter · used in boundaries");
+        assert_eq!(choices[1].label, "Inter (used on canvas)");
         assert_eq!(choices[2].label, "Archivo");
+    }
+
+    #[test]
+    fn style_guide_sample_palette_avoids_white_on_white_and_honors_decisions() {
+        use super::{SiteStyles, contrast_ratio, contrast_safe_sample_palette};
+        use desegnos_core::{Appearance, Decision, Project, Scope, Viewport};
+        use uuid::Uuid;
+
+        let mut project =
+            Project::new("Light site".into(), Viewport { width: 800, height: 600 }, Appearance::Light)
+                .unwrap();
+        let found = SiteStyles {
+            colours: vec!["#ffffff".into(), "#f5f5f7".into(), "#888888".into(), "#a0a0a0".into()],
+            fonts: vec![],
+        };
+        let p = contrast_safe_sample_palette(&project, &found);
+        assert_eq!(p.bg, "#ffffff");
+        // Must meet WCAG AA >= 4.5 for normal text (rejecting #888888) and >= 3.0 for primary UI.
+        assert!(contrast_ratio(&p.text, &p.bg) >= 4.5, "text={} on bg={}", p.text, p.bg);
+        assert_ne!(p.text, "#888888");
+        assert!(contrast_ratio(&p.primary, &p.bg) >= 3.0, "primary={} on bg={}", p.primary, p.bg);
+        assert_ne!(p.primary, "#a0a0a0");
+        assert!(contrast_ratio(&p.accent, &p.bg) >= 4.5, "accent={} on bg={}", p.accent, p.bg);
+        assert!(contrast_ratio(&p.primary_ink, &p.primary) >= 4.5);
+
+        // Unset Background decision should honor the canvas page background rather than hardcoding white.
+        project.pages[0].background = "#0f172a".into();
+        let p_page_bg = contrast_safe_sample_palette(&project, &found);
+        assert_eq!(p_page_bg.bg, "#0f172a");
+        assert!(contrast_ratio(&p_page_bg.text, &p_page_bg.bg) >= 4.5);
+
+        // Both Primary colour and Accent colour decisions must be honored independently.
+        project.decisions.push(Decision {
+            id: Uuid::new_v4(),
+            topic: "Background colour".into(),
+            value: "#111827".into(),
+            scope: Scope::Project,
+            protected: false,
+            accepted_at_revision: 0,
+        });
+        project.decisions.push(Decision {
+            id: Uuid::new_v4(),
+            topic: "Primary colour".into(),
+            value: "#a855f7".into(),
+            scope: Scope::Project,
+            protected: false,
+            accepted_at_revision: 0,
+        });
+        project.decisions.push(Decision {
+            id: Uuid::new_v4(),
+            topic: "Accent colour".into(),
+            value: "#38bdf8".into(),
+            scope: Scope::Project,
+            protected: false,
+            accepted_at_revision: 0,
+        });
+        let p2 = contrast_safe_sample_palette(&project, &found);
+        assert_eq!(p2.bg, "#111827");
+        assert_eq!(p2.primary, "#a855f7");
+        assert_eq!(p2.accent, "#38bdf8");
+        assert!(contrast_ratio(&p2.text, &p2.bg) >= 4.5);
+
+        // Mid-gray and full grayscale sweep: fallback ink/accent/primary must ALWAYS meet WCAG AA!
+        let empty = SiteStyles { colours: vec![], fonts: vec![] };
+        for bg in [
+            "#000000", "#333333", "#666666", "#767676", "#777777", "#888888", "#999999", "#cccccc",
+            "#ffffff",
+        ] {
+            let mut sweep = Project::new(
+                "Mid Gray".into(),
+                Viewport { width: 800, height: 600 },
+                Appearance::Light,
+            )
+            .unwrap();
+            sweep.pages[0].background = bg.into();
+            let pal = contrast_safe_sample_palette(&sweep, &empty);
+            assert!(
+                contrast_ratio(&pal.text, &pal.bg) >= 4.5,
+                "bg={bg} text={} ratio={}",
+                pal.text,
+                contrast_ratio(&pal.text, &pal.bg)
+            );
+            assert!(
+                contrast_ratio(&pal.accent, &pal.bg) >= 4.5,
+                "bg={bg} accent={} ratio={}",
+                pal.accent,
+                contrast_ratio(&pal.accent, &pal.bg)
+            );
+            assert!(
+                contrast_ratio(&pal.primary, &pal.bg) >= 3.0,
+                "bg={bg} primary={} ratio={}",
+                pal.primary,
+                contrast_ratio(&pal.primary, &pal.bg)
+            );
+            assert!(
+                contrast_ratio(&pal.primary_ink, &pal.primary) >= 4.5,
+                "bg={bg} primary={} ink={} ratio={}",
+                pal.primary,
+                pal.primary_ink,
+                contrast_ratio(&pal.primary_ink, &pal.primary)
+            );
+        }
     }
 }

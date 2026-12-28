@@ -48,22 +48,28 @@ impl AppView {
     ) -> Div {
         let language = editor_language(language);
         let key = format!("{key}:{language}");
+        let busy = self.properties_busy();
+        let locked = self.properties_ownership_locked();
         let commit: Commit = Rc::new(commit);
         let state = if let Some(existing) = self.fields.inputs.get(&key) {
             let state = existing.state.clone();
             let initial = existing.initial.clone();
             let focused = state.read(cx).focus_handle(cx).is_focused(window);
             let current = state.read(cx).value().to_string();
-            let replaced = !focused && initial != source && current == initial;
-            if replaced {
+            // When locked/busy, revert any stale dirty draft immediately; otherwise
+            // adopt authoritative source updates when unfocused and pristine.
+            let should_sync = (busy && current != source)
+                || (!focused && initial != source && current == initial);
+            if should_sync {
                 state.update(cx, |input, cx| {
                     input.set_value(source.to_owned(), window, cx)
                 });
             }
-            if let Some(existing) = self.fields.inputs.get_mut(&key)
-                && (replaced || current == source)
-            {
-                existing.initial = source.to_owned();
+            if let Some(existing) = self.fields.inputs.get_mut(&key) {
+                existing.commit = commit;
+                if should_sync || current == source {
+                    existing.initial = source.to_owned();
+                }
             }
             state
         } else {
@@ -73,18 +79,33 @@ impl AppView {
                     .default_value(source.to_owned())
             });
             let owned = key.clone();
-            cx.subscribe_in(&state, window, move |s, input, event, _, cx| {
+            cx.subscribe_in(&state, window, move |s, input, event, window, cx| {
                 if !matches!(event, InputEvent::Blur) {
                     return;
                 }
-                let commit = s
+                let text = input.read(cx).value().to_string();
+                let Some((initial, commit)) = s
                     .fields
                     .inputs
                     .get(&owned)
-                    .map(|field| field.commit.clone());
-                if let Some(commit) = commit {
-                    commit(s, input.read(cx).value().as_ref(), cx);
+                    .map(|field| (field.initial.clone(), field.commit.clone()))
+                else {
+                    return;
+                };
+                if text == initial {
+                    return;
                 }
+                if s.properties_busy() || s.selection_has_locked() {
+                    input.update(cx, |state, cx| {
+                        state.set_value(initial.clone(), window, cx)
+                    });
+                    cx.notify();
+                    return;
+                }
+                if let Some(field) = s.fields.inputs.get_mut(&owned) {
+                    field.initial = text.clone();
+                }
+                commit(s, &text, cx);
             })
             .detach();
             self.fields.inputs.insert(
@@ -97,6 +118,7 @@ impl AppView {
                     enter_commits: false,
                     wheel_commit: None,
                     rule: None,
+                    locked: self.properties_ownership_locked(),
                 },
             );
             state
@@ -109,7 +131,14 @@ impl AppView {
             .border_1()
             .border_color(crate::theme::tokens(cx).border)
             .bg(crate::theme::tokens(cx).surface_raised)
-            .child(Input::new(&state).appearance(false).h_full().w_full())
+            .when(locked, |box_| box_.opacity(0.6))
+            .child(
+                Input::new(&state)
+                    .appearance(false)
+                    .disabled(locked)
+                    .h_full()
+                    .w_full(),
+            )
     }
 
     /// Image framing (`object-fit`), 3x3 focal-point grid (`object-position`),
@@ -124,65 +153,57 @@ impl AppView {
         let Some(first) = hits.first() else {
             return body;
         };
-        let page_id = first.page;
-        let size_id = first.size;
-        let targets: Vec<Uuid> = hits.iter().map(|hit| hit.element.id).collect();
-        let current_css = self
-            .session
-            .project()
-            .page(page_id)
-            .ok()
-            .and_then(|page| page.size(size_id))
-            .and_then(|size| size.code())
-            .map(|code| code.css.as_str())
-            .unwrap_or("");
-        let decls = desegnos_core::read_managed_css(
-            current_css,
-            &first.element.id.to_string(),
-            None,
-        );
-        let current_fit = match decls
-            .get("object-fit")
-            .map(|v| v.trim().to_ascii_lowercase())
-            .as_deref()
-        {
-            Some("contain") => "contain",
-            Some("fill") => "fill",
-            _ => "cover",
+        let fit_for = |hit: &Hit| -> &'static str {
+            let decls = self.read_hit_managed_css(hit);
+            match decls
+                .get("object-fit")
+                .map(|v| v.trim().to_ascii_lowercase())
+                .as_deref()
+            {
+                Some("contain") => "contain",
+                Some("fill") => "fill",
+                _ => "cover",
+            }
         };
-        let current_pos = decls
-            .get("object-position")
-            .map(|v| v.trim().to_owned())
-            .unwrap_or_else(|| "50% 50%".into());
-        let current_mask = match decls.get("clip-path").map(|v| v.trim()) {
-            Some("circle(50% at 50% 50%)") => "circle",
-            Some("inset(0 round 16px)") => "rounded",
-            Some("inset(0 round 9999px)") => "pill",
-            Some("polygon(50% 0%, 100% 50%, 50% 100%, 0% 50%)") => "diamond",
-            Some("polygon(25% 0%, 75% 0%, 100% 50%, 75% 100%, 25% 100%, 0% 50%)") => "hexagon",
-            _ => "none",
+        let pos_for = |hit: &Hit| -> String {
+            self.read_hit_managed_css(hit)
+                .get("object-position")
+                .map(|v| v.trim().to_owned())
+                .unwrap_or_else(|| "50% 50%".into())
         };
+        let mask_for = |hit: &Hit| -> &'static str {
+            let decls = self.read_hit_managed_css(hit);
+            match decls.get("clip-path").map(|v| v.trim()) {
+                Some("circle(50% at 50% 50%)") => "circle",
+                Some("inset(0 round 16px)") => "rounded",
+                Some("inset(0 round 9999px)") => "pill",
+                Some("polygon(50% 0%, 100% 50%, 50% 100%, 0% 50%)") => "diamond",
+                Some("polygon(25% 0%, 75% 0%, 100% 50%, 75% 100%, 25% 100%, 0% 50%)") => "hexagon",
+                _ => "none",
+            }
+        };
+        let first_fit = fit_for(first);
+        let current_fit = hits.iter().all(|h| fit_for(h) == first_fit).then_some(first_fit);
+        let first_pos = pos_for(first);
+        let current_pos = hits.iter().all(|h| pos_for(h) == first_pos).then_some(first_pos);
+        let first_mask = mask_for(first);
+        let current_mask = hits.iter().all(|h| mask_for(h) == first_mask).then_some(first_mask);
+        let targets = hits.to_vec();
 
         let fit_choice = self.field_choice(
             "property-image-fit",
             "Fit",
-            Some(current_fit),
+            current_fit,
             &[("cover", "Cover"), ("contain", "Contain"), ("fill", "Fill")],
             {
                 let targets = targets.clone();
                 move |s, value, cx| {
-                    let mut code = s.code_for_layout(page_id, size_id);
-                    for id in &targets {
+                    let val = value.to_owned();
+                    s.patch_managed_css_per_target(&targets, cx, move |_, _, _| {
                         let mut patch = BTreeMap::new();
-                        patch.insert("object-fit".into(), Some(value.to_owned()));
-                        code.css = desegnos_core::patch_managed_css(
-                            &code.css,
-                            &id.to_string(),
-                            None,
-                            &patch,
-                        );
-                    }
-                    s.execute(Command::SetLayoutCode { page_id, size_id, code }, cx);
+                        patch.insert("object-fit".into(), Some(val.clone()));
+                        patch
+                    });
                 }
             },
             cx,
@@ -190,6 +211,7 @@ impl AppView {
         body = body.child(fit_choice);
 
         let busy = self.properties_busy();
+        let locked = self.properties_ownership_locked();
         let t = crate::theme::tokens(cx);
         let mut grid = div()
             .w(px(54.))
@@ -201,12 +223,24 @@ impl AppView {
             .bg(t.surface_raised)
             .flex()
             .flex_col()
-            .justify_between();
-        for (row_idx, y_pct) in ["0%", "50%", "100%"].iter().enumerate() {
+            .justify_between()
+            .when(locked, |d| d.opacity(0.4));
+        for (row_idx, (y_pct, y_name)) in [("0%", "Top"), ("50%", "Center"), ("100%", "Bottom")]
+            .iter()
+            .enumerate()
+        {
             let mut row = div().w_full().flex().items_center().justify_between();
-            for (col_idx, x_pct) in ["0%", "50%", "100%"].iter().enumerate() {
+            for (col_idx, (x_pct, x_name)) in [("0%", "left"), ("50%", "center"), ("100%", "right")]
+                .iter()
+                .enumerate()
+            {
                 let pos_value = format!("{x_pct} {y_pct}");
-                let active = current_pos == pos_value;
+                let tip_label = if *y_name == "Center" && *x_name == "center" {
+                    "Center".to_owned()
+                } else {
+                    format!("{y_name} {x_name}")
+                };
+                let active = current_pos.as_deref() == Some(pos_value.as_str());
                 let cell = div()
                     .id(SharedString::from(format!(
                         "property-image-focal-{row_idx}-{col_idx}"
@@ -214,11 +248,12 @@ impl AppView {
                     .w(px(16.))
                     .h(px(16.))
                     .rounded(px(crate::theme::RADIUS_XS))
+                    .border_1()
+                    .border_color(rgba(0x00000000))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .cursor_pointer()
-                    .hover(move |style| style.bg(t.surface_muted))
+                    .tooltip(crate::ui::tip(tip_label))
                     .child(
                         div()
                             .w(px(if active { 6. } else { 4. }))
@@ -227,23 +262,22 @@ impl AppView {
                             .bg(if active { t.accent } else { t.muted }),
                     );
                 let cell = if busy {
-                    cell
+                    cell.cursor_default()
                 } else {
                     let targets = targets.clone();
-                    cell.on_click(cx.listener(move |s, _, _, cx| {
-                        let mut code = s.code_for_layout(page_id, size_id);
-                        for id in &targets {
-                            let mut patch = BTreeMap::new();
-                            patch.insert("object-position".into(), Some(pos_value.clone()));
-                            code.css = desegnos_core::patch_managed_css(
-                                &code.css,
-                                &id.to_string(),
-                                None,
-                                &patch,
-                            );
-                        }
-                        s.execute(Command::SetLayoutCode { page_id, size_id, code }, cx);
-                    }))
+                    cell.cursor_pointer()
+                        .focusable()
+                        .tab_stop(true)
+                        .focus(move |style| style.border_color(t.accent))
+                        .hover(move |style| style.bg(t.surface_muted))
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            let val = pos_value.clone();
+                            s.patch_managed_css_per_target(&targets, cx, move |_, _, _| {
+                                let mut patch = BTreeMap::new();
+                                patch.insert("object-position".into(), Some(val.clone()));
+                                patch
+                            });
+                        }))
                 };
                 row = row.child(cell);
             }
@@ -261,8 +295,8 @@ impl AppView {
             property_fields::LabeledText {
                 key: "property-image-mask",
                 label: "Mask",
-                value: Some(current_mask),
-                placeholder: "None",
+                value: current_mask,
+                placeholder: if current_mask.is_none() { "Mixed" } else { "None" },
             },
             &[
                 ("none", "None"),
@@ -288,18 +322,11 @@ impl AppView {
                         ),
                         _ => None,
                     };
-                    let mut code = s.code_for_layout(page_id, size_id);
-                    for id in &targets {
+                    s.patch_managed_css_per_target(&targets, cx, move |_, _, _| {
                         let mut patch = BTreeMap::new();
                         patch.insert("clip-path".into(), clip.clone());
-                        code.css = desegnos_core::patch_managed_css(
-                            &code.css,
-                            &id.to_string(),
-                            None,
-                            &patch,
-                        );
-                    }
-                    s.execute(Command::SetLayoutCode { page_id, size_id, code }, cx);
+                        patch
+                    });
                 }
             },
             window,
@@ -349,48 +376,87 @@ impl AppView {
             String::new()
         };
         let is_bound = !selected.is_empty();
-        let busy = self.properties_busy();
+        let locked = self.properties_ownership_locked();
         let (state, fresh) = self
             .fields
             .labelled_choice(key, items, &selected, window, cx);
-        if fresh {
-            let choice_key = key.to_owned();
-            cx.subscribe_in(&state, window, move |s, _, event, _, cx| {
+        let choice_key = key.to_owned();
+        self.fields.select_commits.insert(
+            key.to_owned(),
+            Rc::new(move |s, value, _, cx| {
                 let hits = s.selection();
-                let live_targets: Vec<_> = hits.iter().map(|hit| (hit.page,hit.element.id,hit.size)).collect();
+                let live_targets: Vec<_> =
+                    hits.iter().map(|hit| (hit.page, hit.element.id, hit.size)).collect();
                 if s.properties_busy() || s.request_owner_id() != owner || live_targets != targets {
                     return;
                 }
-                if let gpui_component::select::SelectEvent::Confirm(Some(value)) = event {
-                    if !value.is_empty() {
-                        let expr=value.to_string();
-                        if hits.iter().all(|hit| s.active_css_design_token(hit,css_property).as_deref()==Some(expr.as_str())) {
-                            return;
-                        }
-                        s.patch_authored_css_property_per_target(&hits,css_property,|_,_| expr.clone(),cx);
-                        s.fields.reset(&choice_key);
-                        cx.notify();
+                if !value.is_empty() {
+                    let expr = value.to_owned();
+                    if hits.iter().all(|hit| {
+                        s.active_css_design_token(hit, css_property).as_deref()
+                            == Some(expr.as_str())
+                    }) {
                         return;
                     }
-                    // Custom detaches only the token-bound instances, retaining
-                    // their effective value and the shared author rule/token.
-                    let bound: Vec<_> = hits.into_iter().filter(|hit| s.active_css_design_token(hit,css_property).is_some()).collect();
-                    let values: BTreeMap<_,_> = bound.iter().filter_map(|hit| {
+                    s.patch_authored_css_property_per_target(
+                        &hits,
+                        css_property,
+                        |_, _| expr.clone(),
+                        cx,
+                    );
+                    s.fields.reset(&choice_key);
+                    return;
+                }
+                // Custom detaches only the token-bound instances, retaining
+                // their effective value and the shared author rule/token.
+                let bound: Vec<_> = hits
+                    .into_iter()
+                    .filter(|hit| s.active_css_design_token(hit, css_property).is_some())
+                    .collect();
+                let values: BTreeMap<_, _> = bound
+                    .iter()
+                    .filter_map(|hit| {
                         let literal = s.resolved_css_design_value(hit, css_property)?;
-                        Some(((hit.page,hit.element.id,hit.size), literal))
-                    }).collect();
-                    if values.len()!=bound.len() {
-                        s.fields.reset(&choice_key);
-                        s.set_notice("This token cannot be detached safely. Edit its CSS value.", true,cx);
-                        cx.notify();
-                        return;
-                    }
-                    if !bound.is_empty() {
-                        s.patch_authored_css_property_per_target(&bound,css_property,
-                            |_,hit| values.get(&(hit.page,hit.element.id,hit.size)).expect("checked token").clone(),cx);
-                        s.fields.reset(&choice_key);
-                        cx.notify();
-                    }
+                        Some(((hit.page, hit.element.id, hit.size), literal))
+                    })
+                    .collect();
+                if values.len() != bound.len() {
+                    s.fields.reset(&choice_key);
+                    s.set_notice(
+                        "This token cannot be detached safely. Edit its CSS value.",
+                        true,
+                        cx,
+                    );
+                    return;
+                }
+                if !bound.is_empty() {
+                    s.patch_authored_css_property_per_target(
+                        &bound,
+                        css_property,
+                        |_, hit| {
+                            values
+                                .get(&(hit.page, hit.element.id, hit.size))
+                                .expect("checked token")
+                                .clone()
+                        },
+                        cx,
+                    );
+                    s.fields.reset(&choice_key);
+                }
+            }),
+        );
+        if fresh {
+            let owned_key = key.to_owned();
+            cx.subscribe_in(&state, window, move |s, _, event, window, cx| {
+                if s.properties_busy() {
+                    cx.notify();
+                    return;
+                }
+                if let gpui_component::select::SelectEvent::Confirm(Some(value)) = event
+                    && let Some(handler) = s.fields.select_commits.get(&owned_key).cloned()
+                {
+                    handler(s, value, window, cx);
+                    cx.notify();
                 }
             })
             .detach();
@@ -398,11 +464,11 @@ impl AppView {
         let picker = div()
             .w_full()
             .min_w(px(0.))
-            .when(busy, |row| row.opacity(0.4).cursor_default())
+            .when(locked, |row| row.opacity(0.4).cursor_default())
             .child(
                 crate::ui::props_select(&state, None, cx)
                     .w_full()
-                    .disabled(busy),
+                    .disabled(locked),
             );
         let display_label = if is_bound {
             format!("{label} •")
@@ -454,8 +520,8 @@ impl AppView {
         let layout=project.page(hit.page).ok()?.size(hit.size)?;
         let code=layout.code()?;
         let lens=desegnos_core::CascadeLens::from_shared(code,f64::from(layout.width));
-        let lens=if let Some(geometry)=self.cef_canvas.inspected_containers(
-            (hit.page,hit.size),hit.element.id,project.revision
+        let lens=if let Some(geometry)=self.inspector_containers(
+            (hit.page,hit.size),hit.element.id
         ) { lens.with_container_geometry(geometry) } else { lens };
         let read=|property:&str| desegnos_core::StyleBinding::raw(property,desegnos_core::CascadeState::Default)
             .read(&lens,hit.element.id);

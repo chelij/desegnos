@@ -166,12 +166,11 @@ impl AppView {
         let project = self.session.project();
         let layout = project.page(hit.page).ok()?.size(hit.size)?;
         let code = layout.document_source()?;
-        let map = self.cef_canvas.inspected_document((hit.page, hit.size), hit.element.id, project.revision)
-            .and_then(|_| self.cef_canvas.inspected_style((hit.page, hit.size), hit.element.id));
+        let map = self.inspector_style((hit.page, hit.size), hit.element.id);
         let measured = |key: &str| map.and_then(|map| map.get(&format!("--desegnos-inspected-layout-{key}"))).map(String::as_str);
         let lens = CascadeLens::from_shared(code, f64::from(layout.width));
-        let lens = if let Some(geometry) = self.cef_canvas.inspected_containers(
-            (hit.page, hit.size), hit.element.id, project.revision) {
+        let lens = if let Some(geometry) = self.inspector_containers(
+            (hit.page, hit.size), hit.element.id) {
             lens.with_container_geometry(geometry)
         } else { lens };
         // Keep the ordinary tagged Grid controls steady while CEF repaints

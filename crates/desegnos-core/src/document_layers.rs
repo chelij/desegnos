@@ -205,6 +205,13 @@ fn read_layer(
     }
     element.locked = layer.editor_locked == Some(true);
     element.visible = !layer.html_hidden;
+    element.meta.aspect_ratio_locked = layer.aspect_ratio_locked;
+    if layer.virtual_group {
+        element.children = index.logical_members(id).unwrap_or(&layer.children).iter().copied()
+            .filter(|&child| index.editor_parent(child) == Some(id))
+            .filter_map(|child| read_layer(project, layout, code, index, child, base_fills)).collect();
+        return Some(element);
+    }
     element.image = layer.image_source.as_deref().and_then(|src| {
         let filename = src.split(['?', '#']).next()?.rsplit('/').next()?;
         let (stem, _) = filename.rsplit_once('.')?;
@@ -229,10 +236,25 @@ fn read_layer(
     element.style = crate::resolve_element_style_from_shared_code_for_width(
         code, id, &element.style, width,
     );
-    if layer.stroke_box_align && let Some(base)=crate::document_box_stroke_base(code,id){
-        let underlying=crate::resolve_element_style_from_shared_code_for_width(&base,id,&element.style,width);
-        element.style.stroke=underlying.stroke;
-        element.style.references.stroke=underlying.references.stroke;
+    let stroke_base = layer
+        .stroke_box_align
+        .then(|| crate::document_box_stroke_base(code, id))
+        .flatten();
+    if let Some(ref base) = stroke_base {
+        let underlying = crate::resolve_element_style_from_shared_code_for_width(
+            base,
+            id,
+            &element.style,
+            width,
+        );
+        element.style.stroke = underlying.stroke;
+        element.style.references.stroke = underlying.references.stroke;
+    }
+    {
+        let target_code = stroke_base.as_ref().unwrap_or(code);
+        let lens = crate::CascadeLens::from_shared(target_code, width);
+        let sides = crate::resolve_border_sides_from_cascade(&lens, id);
+        element.meta.border_line_style = crate::classify_border_line_style(&sides);
     }
     // The command's before/after diff and the inspector must see the same
     // base Fill. An overlay is not an editable base gradient.

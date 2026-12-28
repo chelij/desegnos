@@ -267,8 +267,13 @@ impl AppView {
         let t = crate::theme::tokens(cx);
         let left = f32::from(choice.at.x)
             .clamp(8., (f32::from(window.viewport_size().width) - 300.).max(8.));
-        let top = f32::from(choice.at.y).max(8.);
-        let button = |id: &'static str| {
+        let vh = f32::from(window.viewport_size().height);
+        let top = f32::from(choice.at.y).clamp(
+            (TOP as f32) + 8.,
+            (vh - crate::theme::STATUS_BAR_HEIGHT - 84.).max((TOP as f32) + 8.),
+        );
+        let focus_accent = t.accent;
+        let button = move |id: &'static str| {
             div()
                 .id(id)
                 .flex()
@@ -280,6 +285,9 @@ impl AppView {
                 .rounded(px(crate::theme::RADIUS_SM))
                 .text_size(px(crate::theme::TEXT_SM))
                 .cursor_pointer()
+                .focusable()
+                .tab_stop(true)
+                .focus(move |s| s.border_color(focus_accent))
         };
         let mut row = div()
             .id("paste-choice")
@@ -339,9 +347,15 @@ impl AppView {
                 .items_center()
                 .gap(px(crate::theme::SPACE_1))
                 .px(px(crate::theme::SPACE_1))
+                .rounded(px(crate::theme::RADIUS_XS))
+                .border_1()
+                .border_color(rgba(0x00000000))
                 .text_size(px(crate::theme::TEXT_XS))
                 .text_color(t.muted)
                 .cursor_pointer()
+                .focusable()
+                .tab_stop(true)
+                .focus(move |s| s.border_color(t.accent))
                 .on_click(cx.listener(|s, _, _, cx| {
                     if let Some(choice) = s.input_router.overlays.paste_choice_mut() {
                         choice.use_default = !choice.use_default;

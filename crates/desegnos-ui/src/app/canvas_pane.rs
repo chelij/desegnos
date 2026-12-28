@@ -840,6 +840,24 @@ struct InspectedStyle {
     border_top_width: String,
     border_top_color: String,
     #[serde(default)]
+    border_right_style: String,
+    #[serde(default)]
+    border_right_width: String,
+    #[serde(default)]
+    border_right_color: String,
+    #[serde(default)]
+    border_bottom_style: String,
+    #[serde(default)]
+    border_bottom_width: String,
+    #[serde(default)]
+    border_bottom_color: String,
+    #[serde(default)]
+    border_left_style: String,
+    #[serde(default)]
+    border_left_width: String,
+    #[serde(default)]
+    border_left_color: String,
+    #[serde(default)]
     border_radius: String,
     border_top_left_radius: String,
     #[serde(default)]
@@ -939,14 +957,58 @@ impl InspectedStyle {
         if !self.text_decoration_line.is_empty() {
             map.insert("text-decoration".into(), self.text_decoration_line.clone());
         }
-        if self.border_top_style == "none" || self.border_top_width == "0px" {
+        let has_other_sides = !self.border_right_style.is_empty()
+            || !self.border_bottom_style.is_empty()
+            || !self.border_left_style.is_empty();
+        let all_sides: [(&str, &str, &str, &str); 4] = [
+            ("top", &self.border_top_style, &self.border_top_width, &self.border_top_color),
+            ("right", &self.border_right_style, &self.border_right_width, &self.border_right_color),
+            ("bottom", &self.border_bottom_style, &self.border_bottom_width, &self.border_bottom_color),
+            ("left", &self.border_left_style, &self.border_left_width, &self.border_left_color),
+        ];
+        for (side, style, width, color) in all_sides {
+            if !style.is_empty() {
+                map.insert(format!("border-{side}-style"), style.to_owned());
+            }
+            if !width.is_empty() {
+                map.insert(format!("border-{side}-width"), width.to_owned());
+            }
+            if !color.is_empty() {
+                map.insert(format!("border-{side}-color"), color.to_owned());
+            }
+        }
+        let side_is_active = |style: &str, width: &str| {
+            !style.is_empty()
+                && !matches!(style, "none" | "hidden")
+                && width
+                    .trim()
+                    .trim_end_matches("px")
+                    .parse::<f64>()
+                    .is_ok_and(|w| w > 0.0)
+        };
+        let active_sides: Vec<(&str, &str, &str)> = if has_other_sides {
+            all_sides
+                .into_iter()
+                .filter(|(_, style, width, _)| side_is_active(style, width))
+                .map(|(_, style, width, color)| (style, width, color))
+                .collect()
+        } else if side_is_active(&self.border_top_style, &self.border_top_width) {
+            vec![(&self.border_top_style, &self.border_top_width, &self.border_top_color)]
+        } else {
+            Vec::new()
+        };
+        if active_sides.is_empty() {
             map.insert("border".into(), "none".into());
         } else {
-            if !self.border_top_width.is_empty() {
-                map.insert("border-width".into(), self.border_top_width.clone());
+            let (first_style, first_width, first_color) = active_sides[0];
+            if active_sides.iter().all(|(s, _, _)| *s == first_style) && !first_style.is_empty() {
+                map.insert("border-style".into(), first_style.to_owned());
             }
-            if !self.border_top_color.is_empty() {
-                map.insert("border-color".into(), self.border_top_color.clone());
+            if active_sides.iter().all(|(_, w, _)| *w == first_width) && !first_width.is_empty() {
+                map.insert("border-width".into(), first_width.to_owned());
+            }
+            if active_sides.iter().all(|(_, _, c)| *c == first_color) && !first_color.is_empty() {
+                map.insert("border-color".into(), first_color.to_owned());
             }
         }
         if !self.border_radius.is_empty() {
@@ -1013,7 +1075,7 @@ struct InspectedScope {
     ids: Vec<Uuid>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct InspectedStyles {
     scope: Option<InspectedScope>,
     request: u64,
@@ -1358,13 +1420,12 @@ fn sample_browser_frame_hex(frame: &BrowserImage, x: f64, y: f64) -> Option<Stri
         from_patch.or_else(|| sample_bgra(&frame.image, frame.crop, x, y))
     };
     let [b, g, r, a] = sample?;
-    match a {
-        0 => None,
-        255 => Some(bgra_hex([b, g, r, a])),
-        _ => {
-            let channel = |c| ((u16::from(c) * 255) / u16::from(a)).min(255) as u8;
-            Some(bgra_hex([channel(b), channel(g), channel(r), a]))
-        }
+    // CEF frames are converted to straight BGRA upon arrival in canvas_worker,
+    // matching GPUI's RenderImage contract without a second unpremultiply pass.
+    if a == 0 {
+        None
+    } else {
+        Some(bgra_hex([b, g, r, a]))
     }
 }
 
@@ -1484,6 +1545,13 @@ pub(super) struct CefCanvas {
     doc_generation: u64,
     resize_timer: Option<Uuid>,
     inspected: InspectedStyles,
+    // Presentation-only baseline for a synthetic preview. Native mutations
+    // continue to require the strict current inspection.
+    property_preview_inspection: Option<(DocumentKey, InspectedStyles)>,
+    // Presentation-only last committed inspection for the same project/artboard
+    // while CEF compiles and re-inspects a newly committed revision, avoiding
+    // transient 1-5 frame sidebar fallbacks without authorizing stale mutations.
+    last_committed_inspection: Option<(DocumentKey, InspectedStyles)>,
     live_rects: BTreeMap<(Uuid, Uuid), BTreeMap<Uuid, Rect>>,
     live_unrotated_sizes: BTreeMap<(Uuid, Uuid), BTreeMap<Uuid, (f64, f64)>>,
     live_quads: BTreeMap<(Uuid, Uuid), BTreeMap<Uuid, super::scene_quad::SceneQuad>>,
@@ -2033,6 +2101,50 @@ impl CefCanvas {
             .get(pane.session, self.doc_generation, artboard, pane.doc.key.revision, id)
     }
 
+    /// Capture only a fully validated committed inspection before switching
+    /// to synthetic preview revisions. This keeps unrelated inspector rows
+    /// stable when CEF invalidates/replies on every drag sample.
+    pub(super) fn capture_property_preview_inspection(&mut self, project: Uuid, revision: u64) {
+        self.property_preview_inspection = self.pane.as_ref().and_then(|pane| {
+            let key = pane.doc.key;
+            if key.project != project || key.revision != revision || key.preview != 0 || key.playing() {
+                return None;
+            }
+            let scope = self.inspected.scope.as_ref()?;
+            let id = *scope.ids.first()?;
+            self.inspected_style(pane.artboard, id)?;
+            Some((key, self.inspected.clone()))
+        });
+    }
+
+    fn property_preview_readback(
+        &self, project: Uuid, revision: u64, artboard: Artboard, id: Uuid,
+    ) -> Option<&InspectedStyles> {
+        let (key, readback) = self.property_preview_inspection.as_ref()?;
+        if key.project != project || key.revision != revision || (key.page, key.size) != artboard {
+            return None;
+        }
+        readback.styles.contains_key(&id).then_some(readback)
+    }
+
+    fn committed_presentation_readback(
+        &self, project: Uuid, artboard: Artboard, id: Uuid,
+    ) -> Option<&InspectedStyles> {
+        let (key, readback) = self.last_committed_inspection.as_ref()?;
+        if key.project != project
+            || (key.page, key.size) != artboard
+            || key.preview != 0
+            || key.playing()
+        {
+            return None;
+        }
+        let pane = self.pane.as_ref()?;
+        if pane.doc.key.project != project || pane.artboard != artboard {
+            return None;
+        }
+        readback.styles.contains_key(&id).then_some(readback)
+    }
+
     /// The actual materialized stylesheet for a current, measured artboard.
     /// Used when detaching a project token without losing a scoped CSS value.
     pub(super) fn inspected_document(
@@ -2391,6 +2503,8 @@ impl CefCanvas {
         self.failed = None;
         self.doc_generation = self.doc_generation.wrapping_add(1);
         self.inspected.clear();
+        self.property_preview_inspection = None;
+        self.last_committed_inspection = None;
         self.live_rects.clear();
         self.live_unrotated_sizes.clear();
         self.live_quads.clear();
@@ -2690,6 +2804,10 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<(Uuid, Uuid)> {
+        #[cfg(test)]
+        if self.backend.is_mock() {
+            return None;
+        }
         let binary = canvas_worker::executable()?;
         // The released geometry preview moves the native selection immediately.
         // Keep CEF on the drag overlay until the backend confirms the edit.
@@ -2790,6 +2908,7 @@ impl AppView {
             self.cef_canvas.failed = None;
             self.cef_canvas.doc_generation = self.cef_canvas.doc_generation.wrapping_add(1);
             self.cef_canvas.inspected.clear();
+            self.cef_canvas.last_committed_inspection = None;
             self.cef_canvas.clear_cached_overviews(window);
             if let Some(pane) = self.cef_canvas.pane.as_mut() {
                 pane.visible = false;
@@ -3190,6 +3309,66 @@ impl AppView {
         }
     }
 
+    // Only inspector presentation uses the frozen preview baseline or the
+    // last committed inspection on the same project/artboard while CEF
+    // re-inspects a newly committed revision. The ordinary CEF accessors
+    // stay strictly fenced for edits and picking.
+    pub(super) fn inspector_style(&self, artboard: Artboard, id: Uuid) -> Option<&BTreeMap<String, String>> {
+        let project = self.session.project();
+        if self.fields.presenting_properties && self.width_preview.is_none() && self.play.is_none() {
+            if self.display_project.is_some() {
+                return self.cef_canvas.property_preview_readback(project.id, project.revision, artboard, id)?.styles.get(&id);
+            }
+            if self.cef_canvas.inspected_document(artboard, id, project.revision).is_some()
+                && let Some(live) = self.cef_canvas.inspected_style(artboard, id)
+            {
+                return Some(live);
+            }
+            return self.cef_canvas.committed_presentation_readback(project.id, artboard, id)?.styles.get(&id);
+        }
+        self.cef_canvas.inspected_document(artboard, id, project.revision)?;
+        self.cef_canvas.inspected_style(artboard, id)
+    }
+
+    pub(super) fn inspector_containers(&self, artboard: Artboard, id: Uuid) -> Option<&desegnos_core::BrowserLayerContainers> {
+        let project = self.session.project();
+        if self.fields.presenting_properties && self.width_preview.is_none() && self.play.is_none() {
+            if self.display_project.is_some() {
+                return self.cef_canvas.property_preview_readback(project.id, project.revision, artboard, id)?.containers.get(&id);
+            }
+            if let Some(live) = self.cef_canvas.inspected_containers(artboard, id, project.revision) {
+                return Some(live);
+            }
+            return self.cef_canvas.committed_presentation_readback(project.id, artboard, id)?.containers.get(&id);
+        }
+        self.cef_canvas.inspected_containers(artboard, id, project.revision)
+    }
+
+    pub(super) fn inspector_stack_flow(
+        &self,
+        artboard: Artboard,
+        id: Uuid,
+    ) -> Option<&desegnos_core::StackFlow> {
+        let project = self.session.project();
+        if let Some(live) = self.cef_canvas.stack_flow(artboard, id, project.revision) {
+            return Some(live);
+        }
+        if self.fields.presenting_properties
+            && self.width_preview.is_none()
+            && self.play.is_none()
+            && self.cef_canvas.pane.as_ref().is_some_and(|pane| {
+                pane.doc.key.project == project.id && pane.artboard == artboard
+            })
+        {
+            return self
+                .cef_canvas
+                .stack_flows
+                .get(&artboard)
+                .and_then(|(_, flows)| flows.get(&id));
+        }
+        None
+    }
+
     pub(super) fn sync_cef_inspected_styles(&mut self, artwork: Option<(Uuid, Uuid)>) {
         let pane = artwork
             .filter(|_| self.width_preview.is_none() && self.cef_canvas.compile.is_none())
@@ -3381,6 +3560,10 @@ impl AppView {
                             reply,
                         )
                     {
+                        if pane.doc.key.preview == 0 && !pane.doc.key.playing() {
+                            self.cef_canvas.last_committed_inspection =
+                                Some((pane.doc.key, self.cef_canvas.inspected.clone()));
+                        }
                         changed = true;
                         measured_style_changed |= !self.cef_canvas.inspected.containers.is_empty();
                     } else if message.len() <= canvas_worker::MAX_IPC_BYTES
@@ -3698,6 +3881,7 @@ impl AppView {
             }
         }
         if inline_stale {self.set_notice("This text changed in the page. Reopen text editing or edit it in Code.",false,cx);}
+        let mut inline_outcome = properties::InlineCommitOutcome::Refused;
         if let Some((target, payload)) = inline_commit
             && self.inline_text==Some(target)
         {
@@ -3713,7 +3897,11 @@ impl AppView {
                     .filter(|_|!self.request_locks_layer(target.0,target.2,target.1))
                     .map(|code|desegnos_core::patch_rich_inline_html(code,target.1,&rich.expected,&rich.html));
                 match next {
-                    Some(Ok(code))=>self.commit_layout_modifier(target.0,target.2,code,cx),
+                    Some(Ok(code))=>{
+                        if self.commit_layout_modifier_checked(target.0,target.2,code,cx) {
+                            inline_outcome = properties::InlineCommitOutcome::QueuedEdit;
+                        }
+                    }
                     Some(Err(error))=>{
                         self.cef_canvas.invalidate_document();
                         self.refresh();
@@ -3726,7 +3914,7 @@ impl AppView {
                     }
                 }
             } else if expected.is_none() {
-                self.commit_property(target,"/text",&Value::Null,&payload.text,cx);
+                inline_outcome = self.commit_property(target,"/text",&Value::Null,&payload.text,cx);
             }
             changed=true;
         }
@@ -3737,11 +3925,34 @@ impl AppView {
             // snapshot; the next render requests a fresh scoped inspection.
             self.cef_canvas.inspected.clear();
             let deferred=self.inline_deferred_native.take();
+            let deferred_mode = self.inline_deferred_mode.take();
             let exit=self.cef_canvas.pending_inline_exit.take();
             let replay=deferred.as_ref().is_none_or(|(command,_,_)|
                 matches!(command.as_str(),"save_project_checked"|"save_untitled_project"|"save_project_copy"));
             if let Some((command,args,owner))=deferred && owner==self.session.project().id {
                 self.invoke(&command,args,cx);
+            }
+            if let Some((mode, owner)) = deferred_mode
+                && owner == self.session.project().id
+            {
+                match inline_outcome {
+                    properties::InlineCommitOutcome::QueuedEdit => {
+                        // Do not enter Play/Preview until the backend accepts the queued edit_project.
+                        self.deferred_mode_after_edit = Some((mode, owner));
+                    }
+                    properties::InlineCommitOutcome::UnchangedNoop => {
+                        if self.has_pending_edit_project() {
+                            self.deferred_mode_after_edit = Some((mode, owner));
+                        } else {
+                            match mode {
+                                "play" => self.toggle_play(window, cx),
+                                "preview" => self.preview(window, cx),
+                                _ => {}
+                            }
+                        }
+                    }
+                    properties::InlineCommitOutcome::Refused => {}
+                }
             }
             if replay && let Some(exit)=exit &&
                 self.input_router.is_current_tab(Some(exit.project),exit.epoch,self.active_project_id()) && window.is_window_active() {
@@ -5071,6 +5282,15 @@ mod viewport_tests {
             border_top_style: "none".into(),
             border_top_width: "0px".into(),
             border_top_color: String::new(),
+            border_right_style: String::new(),
+            border_right_width: String::new(),
+            border_right_color: String::new(),
+            border_bottom_style: String::new(),
+            border_bottom_width: String::new(),
+            border_bottom_color: String::new(),
+            border_left_style: String::new(),
+            border_left_width: String::new(),
+            border_left_color: String::new(),
             border_radius: String::new(),
             border_top_left_radius: String::new(),
             border_top_right_radius: String::new(),
@@ -5188,6 +5408,18 @@ mod viewport_tests {
         };
         let main_req = cef.inspected.begin(main_scope).unwrap();
         let mut measured = inspected_style_with_opacity(element, "0.25");
+        measured.border_top_left_radius = "8px 12px".into();
+        measured.border_top_right_radius = "6px 12px".into();
+        measured.layout_display = "grid".into();
+        measured.layout_columns = "100px 200px".into();
+        measured.layout_aspect_ratio = "16 / 9".into();
+        measured.layout_text_wrap_style = "balance".into();
+        measured.layout_paragraph_spacing = "18px".into();
+        measured.font_size = "24px".into();
+        measured.filter = "invert(0.25)".into();
+        measured.box_shadow = "0px 2px 4px rgb(0, 0, 0)".into();
+        let palette_id = Uuid::new_v4();
+        measured.palette.insert(palette_id.to_string(), "rgb(10, 20, 30)".into());
         measured.containers = Some(desegnos_core::BrowserLayerContainers {
             outer: vec![desegnos_core::BrowserContainer { names: vec![], width: 600.0 }],
             child: None,
@@ -5215,8 +5447,53 @@ mod viewport_tests {
         assert!(cef.inspected_containers((page, size), element, 8).is_none());
         assert!(cef.inspected_containers((page, Uuid::new_v4()), element, 7).is_none());
 
+        // A property drag invalidates live CEF inspection on each synthetic
+        // revision. Presentation can keep committed CSS/geometry without
+        // allowing stale values through the strict mutation accessor.
+        cef.last_committed_inspection = Some((key, cef.inspected.clone()));
+        cef.capture_property_preview_inspection(project, 7);
+        for generation in 2..5 {
+            cef.doc_generation = generation;
+            cef.inspected.clear();
+            assert!(cef.inspected_style((page, size), element).is_none());
+            let baseline = cef.property_preview_readback(project, 7, (page, size), element).unwrap();
+            assert_eq!(baseline.styles[&element]["opacity"], "0.25");
+            let values = &baseline.styles[&element];
+            for (key, value) in [
+                ("border-top-left-radius", "8px 12px"),
+                ("border-top-right-radius", "6px 12px"),
+                ("--desegnos-inspected-layout-display", "grid"),
+                ("--desegnos-inspected-layout-columns", "100px 200px"),
+                ("--desegnos-inspected-layout-aspect-ratio", "16 / 9"),
+                ("--desegnos-inspected-layout-text-wrap-style", "balance"),
+                ("--desegnos-inspected-layout-paragraph-spacing", "18px"),
+                ("font-size", "24px"),
+                ("filter", "invert(0.25)"),
+                ("box-shadow", "0px 2px 4px rgb(0, 0, 0)"),
+            ] { assert_eq!(values[key], value, "stable committed readback for {key}"); }
+            assert_eq!(values[&format!("--desegnos-inspected-colour-{palette_id}")], "rgb(10, 20, 30)");
+            assert_eq!(baseline.containers[&element].outer[0].width, 600.0);
+        }
+        assert!(cef.property_preview_readback(project, 8, (page, size), element).is_none());
+        assert!(cef.property_preview_readback(Uuid::new_v4(), 7, (page, size), element).is_none());
+        assert!(cef.property_preview_readback(project, 7, (page, Uuid::new_v4()), element).is_none());
+        assert!(cef.property_preview_readback(project, 7, (page, size), Uuid::new_v4()).is_none());
+
+        // DES-325 post-commit transition: while revision 8 is compiling/re-inspecting on the same
+        // project/artboard, strict mutation accessors remain None, while committed_presentation_readback
+        // prevents sidebar controls/CSS fallbacks from blinking until live rev 8 arrives.
+        assert!(cef.inspected_containers((page, size), element, 8).is_none());
+        let post_commit = cef.committed_presentation_readback(project, (page, size), element).unwrap();
+        assert_eq!(post_commit.styles[&element]["border-top-left-radius"], "8px 12px");
+        assert_eq!(post_commit.containers[&element].outer[0].width, 600.0);
+        assert!(cef.committed_presentation_readback(Uuid::new_v4(), (page, size), element).is_none());
+        assert!(cef.committed_presentation_readback(project, (page, Uuid::new_v4()), element).is_none());
+        assert!(cef.committed_presentation_readback(project, (page, size), Uuid::new_v4()).is_none());
+
         // Alternative switch to Staging keeps the same project/page/size/revision/element.
         cef.invalidate_document();
+        assert!(cef.property_preview_readback(project, 7, (page, size), element).is_none());
+        assert!(cef.committed_presentation_readback(project, (page, size), element).is_none());
         assert!(cef.doc_generation > 1);
         assert!(cef.inspected_style((page, size), element).is_none());
 
@@ -5266,6 +5543,47 @@ mod viewport_tests {
                 .map(String::as_str),
             Some("0.75")
         );
+    }
+
+    #[test]
+    fn des325_inspected_style_emits_four_side_border_measurements() {
+        let id = Uuid::new_v4();
+        let mut dashed = inspected_style_with_opacity(id, "1");
+        dashed.border_top_style = "dashed".into();
+        dashed.border_top_width = "8px".into();
+        dashed.border_top_color = "rgb(210, 210, 210)".into();
+        dashed.border_right_style = "dashed".into();
+        dashed.border_right_width = "8px".into();
+        dashed.border_right_color = "rgb(210, 210, 210)".into();
+        dashed.border_bottom_style = "dashed".into();
+        dashed.border_bottom_width = "8px".into();
+        dashed.border_bottom_color = "rgb(210, 210, 210)".into();
+        dashed.border_left_style = "dashed".into();
+        dashed.border_left_width = "8px".into();
+        dashed.border_left_color = "rgb(210, 210, 210)".into();
+        let decls = dashed.to_declarations();
+        assert_eq!(decls.get("border-style").map(String::as_str), Some("dashed"));
+        assert_eq!(decls.get("border-width").map(String::as_str), Some("8px"));
+        assert_eq!(decls.get("border-top-style").map(String::as_str), Some("dashed"));
+        assert_eq!(decls.get("border-bottom-style").map(String::as_str), Some("dashed"));
+
+        // Mixed per-side borders (solid top, dashed bottom, none left/right) must emit
+        // distinct per-side styles and omit the uniform `border-style` summary.
+        let mut mixed = inspected_style_with_opacity(id, "1");
+        mixed.border_top_style = "solid".into();
+        mixed.border_top_width = "4px".into();
+        mixed.border_top_color = "rgb(0, 0, 0)".into();
+        mixed.border_right_style = "none".into();
+        mixed.border_right_width = "0px".into();
+        mixed.border_bottom_style = "dashed".into();
+        mixed.border_bottom_width = "4px".into();
+        mixed.border_bottom_color = "rgb(0, 0, 0)".into();
+        mixed.border_left_style = "none".into();
+        mixed.border_left_width = "0px".into();
+        let mixed_decls = mixed.to_declarations();
+        assert_eq!(mixed_decls.get("border-top-style").map(String::as_str), Some("solid"));
+        assert_eq!(mixed_decls.get("border-bottom-style").map(String::as_str), Some("dashed"));
+        assert!(!mixed_decls.contains_key("border-style"), "mixed borders must not claim a single border-style");
     }
 
     #[test]
@@ -5763,5 +6081,25 @@ mod viewport_tests {
         assert_eq!(sample(23.8, 32.25).as_deref(), Some("#37dc0f"));
         assert_eq!(sample(23.8, 32.5).as_deref(), Some("#0a141e"));
         assert_eq!(sample(24.1, 32.25), None, "Clip the crop to the artboard");
+    }
+
+    #[test]
+    fn des335_eyedropper_reads_straight_translucent_bgra_without_double_unpremultiply() {
+        let artwork = Rect { x: 0., y: 0., width: 2., height: 1. };
+        // Straight BGRA from canvas_worker: pixel 0 is #f2e9cf at 54% alpha (138), pixel 1 is transparent (0).
+        let frame = super::BrowserImage {
+            artwork,
+            crop: artwork,
+            patches: Vec::new(),
+            dimensions: [2, 1],
+            image: Arc::new(RenderImage::new([image::Frame::new(
+                image::RgbaImage::from_raw(2, 1, vec![207, 233, 242, 138, 0, 0, 0, 0]).unwrap(),
+            )])),
+        };
+        assert_eq!(
+            super::sample_browser_frame_hex(&frame, 0.25, 0.5).as_deref(),
+            Some("#f2e9cf")
+        );
+        assert_eq!(super::sample_browser_frame_hex(&frame, 1.25, 0.5), None);
     }
 }

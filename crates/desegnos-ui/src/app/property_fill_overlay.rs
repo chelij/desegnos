@@ -7,21 +7,21 @@ use desegnos_core::FillOverlay;
 enum Edit { Add, Colour(String,Option<Uuid>), Alpha(f64), Image(String), Remove }
 
 impl AppView {
-    pub(super) fn fill_overlay_available(&self,hits:&[Hit])->bool{
-        let project=self.session.project();
-        !hits.is_empty() && hits.iter().all(|h|{
-            if !h.editable || !self.is_document_hit(h)
-                || matches!(h.element.kind,ElementKind::Line|ElementKind::Path{..}|ElementKind::Image|ElementKind::Video|ElementKind::Audio|ElementKind::Embed){
+    fn fill_overlay_target_capable(&self, hits: &[Hit]) -> bool {
+        let project = self.session.project();
+        !hits.is_empty() && hits.iter().all(|h| {
+            if !self.is_document_hit(h)
+                || matches!(h.element.kind,ElementKind::Line|ElementKind::Path{..}|ElementKind::Image|ElementKind::Video|ElementKind::Audio|ElementKind::Embed) {
                 return false;
             }
-            // CSS backgrounds do not paint on top of replaced media. Check
-            // the actual tagged DOM node as well as its editor kind; an
-            // authored <img data-d-kind="box"> is still replaced content.
             project.page(h.page).ok().and_then(|p|p.size(h.size)).and_then(|s|s.document_source())
                 .and_then(|code|code.layer_index().ok()).is_some_and(|index|
                     index.get(h.element.id).is_some_and(|entry| !matches!(entry.tag.as_str(),
                         "img"|"video"|"audio"|"canvas"|"iframe"|"object"|"embed"|"svg")))
         })
+    }
+    pub(super) fn fill_overlay_available(&self,hits:&[Hit])->bool{
+        hits.iter().all(|h| h.editable) && self.fill_overlay_target_capable(hits)
     }
     fn fill_overlay_values(&self,hit:&Hit)->std::result::Result<Vec<FillOverlay>,String>{
         let project=self.session.project();
@@ -93,7 +93,7 @@ impl AppView {
     }
     pub(super) fn fill_overlay_rows(&mut self,hits:&[Hit],window:&mut Window,cx:&mut Context<Self>)->Div{
         let mut body=div().w_full().flex().flex_col().gap(px(crate::theme::PROPS_ROW));
-        if !self.fill_overlay_available(hits){return body;}
+        if !self.fill_overlay_target_capable(hits){return body;}
         let rows=match hits.iter().map(|h|self.fill_overlay_values(h)).collect::<std::result::Result<Vec<_>,_>>(){Ok(rows)=>rows,Err(error)=>return body.child(div().text_xs().text_color(crate::theme::tokens(cx).muted).child(error))};
         let mut order=vec![];for list in &rows{for item in list{if !order.contains(&item.id){order.push(item.id);}}}
         let busy=self.properties_busy();let t=crate::theme::tokens(cx);

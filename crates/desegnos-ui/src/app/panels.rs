@@ -943,6 +943,22 @@ impl AppView {
             self.next_fade += 1;
             self.notice_fades.insert(id, self.next_fade);
         }
+        let window_width = f64::from(window.viewport_size().width);
+        let raw_left = if self.panels_hidden || self.home || self.presenting() {
+            12.
+        } else {
+            tool_strip_inset(self.show_rulers) as f64 + 52.
+        };
+        let raw_right = if self.home || self.presenting() {
+            12.
+        } else {
+            self.right_inset(window_width)
+        };
+        let (left_inset, right_inset) = if window_width - raw_left - raw_right >= 200. {
+            (raw_left as f32, raw_right as f32)
+        } else {
+            (12., 12.)
+        };
         let top = notices
             .iter()
             .filter(|notice| !notice.toast())
@@ -952,13 +968,15 @@ impl AppView {
             return div()
                 .absolute()
                 .top(px(TOP as f32 + crate::theme::SPACE_3))
-                .left_0()
-                .w_full()
-                .px(px(crate::theme::SPACE_5))
+                .left(px(left_inset))
+                .right(px(right_inset))
+                .px(px(crate::theme::SPACE_4))
                 .flex()
                 .justify_center()
                 .child(
                     div()
+                        .id("top-notice-card")
+                        .occlude()
                         .min_w(px(0.))
                         .max_w(px(620.))
                         .flex()
@@ -979,8 +997,9 @@ impl AppView {
         let mut stack = div()
             .absolute()
             .bottom(px(96.))
-            .left_0()
-            .w_full()
+            .left(px(left_inset))
+            .right(px(right_inset))
+            .px(px(crate::theme::SPACE_4))
             .flex()
             .flex_col()
             .items_center()
@@ -1110,6 +1129,7 @@ impl AppView {
             .child(actions);
         let banner = div()
             .id("recovery-banner")
+            .occlude()
             .absolute()
             .top(px(TOP as f32))
             .left_0()
@@ -1207,6 +1227,7 @@ impl AppView {
             .child(actions);
         let banner = div()
             .id("save-conflict-banner")
+            .occlude()
             .absolute()
             .top(px(TOP as f32))
             .left_0()
@@ -1697,6 +1718,19 @@ impl AppView {
             cx,
         );
         let header = self.floating_header(header, "settings", rect, cx);
+        let settings_slugs: Vec<&str> = SettingsSection::ALL.iter().map(|s| s.slug()).collect();
+        let active_settings_idx = SettingsSection::ALL
+            .iter()
+            .position(|&t| t == section)
+            .unwrap_or(0);
+        let settings_disabled = vec![false; SettingsSection::ALL.len()];
+        let (settings_handles, settings_disabled_rc) = self.roving_handles(
+            "settings-tabs",
+            &settings_slugs,
+            active_settings_idx,
+            &settings_disabled,
+            cx,
+        );
         let mut tabs = div()
             .flex()
             .flex_wrap()
@@ -1705,19 +1739,28 @@ impl AppView {
             .border_b_1()
             .border_color(t.border_soft)
             .px(px(crate::theme::SPACE_6));
-        for tab in SettingsSection::ALL {
-            tabs = tabs.child(
-                crate::ui::tab(
-                    SharedString::from(format!("settings-tab-{}", tab.slug())),
-                    tab.label(),
-                    tab == section,
-                    cx,
-                )
-                .on_click(cx.listener(move |s, _, window, cx| {
-                    window.focus(&s.focus);
-                    s.open_settings(tab, cx);
-                })),
-            );
+        for (idx, tab) in SettingsSection::ALL.into_iter().enumerate() {
+            let btn = crate::ui::tab(
+                SharedString::from(format!("settings-tab-{}", tab.slug())),
+                tab.label(),
+                tab == section,
+                cx,
+            )
+            .on_click(cx.listener(move |s, _, _, cx| {
+                s.open_settings(tab, cx);
+            }));
+            tabs = tabs.child(Self::attach_roving_keys(
+                btn,
+                idx,
+                settings_handles.clone(),
+                settings_disabled_rc.clone(),
+                |s, target, _, cx| {
+                    if let Some(&sec) = SettingsSection::ALL.get(target) {
+                        s.open_settings(sec, cx);
+                    }
+                },
+                cx,
+            ));
         }
         let scroll = div()
             .id(SharedString::from(format!("settings-scroll-{}", section.slug())))
@@ -2070,6 +2113,7 @@ impl AppView {
             cx,
         );
         let query = self.fields.value("project-find-query", cx);
+        let query_empty = query.trim().is_empty();
         let replacement = self.fields.value("project-find-replace", cx);
         let scope = project_find_scope_from_cache(&self.cache);
         let case_sensitive = self
@@ -2077,12 +2121,16 @@ impl AppView {
             .get("project-find-case")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let matches = desegnos_core::project_find_matches(
-            self.session.project(),
-            &query,
-            scope,
-            case_sensitive,
-        );
+        let matches = if query_empty {
+            Vec::new()
+        } else {
+            desegnos_core::project_find_matches(
+                self.session.project(),
+                &query,
+                scope,
+                case_sensitive,
+            )
+        };
         let match_count = matches.len();
         let t = crate::theme::tokens(cx);
 
@@ -2110,22 +2158,46 @@ impl AppView {
                 )),
             );
 
+        let find_keys: Vec<&str> = PROJECT_FIND_SCOPES.iter().map(|(v, _)| *v).collect();
+        let active_find_idx = PROJECT_FIND_SCOPES
+            .iter()
+            .position(|(v, _)| *v == scope)
+            .unwrap_or(0);
+        let find_disabled = vec![false; PROJECT_FIND_SCOPES.len()];
+        let (find_handles, find_disabled_rc) = self.roving_handles(
+            "project-find-scope",
+            &find_keys,
+            active_find_idx,
+            &find_disabled,
+            cx,
+        );
         let mut scope_track = crate::ui::segmented_track(cx).flex_1();
-        for (value, label) in PROJECT_FIND_SCOPES {
+        for (idx, (value, label)) in PROJECT_FIND_SCOPES.into_iter().enumerate() {
             let selected = scope == value;
-            scope_track = scope_track.child(
-                crate::ui::segmented_button(
-                    SharedString::from(format!("project-find-scope-{value}")),
-                    label,
-                    selected,
-                    crate::theme::CONTROL_SM,
-                    cx,
-                )
-                .on_click(cx.listener(move |s, _, _, cx| {
-                    s.cache.insert("project-find-scope".into(), json!(value));
-                    cx.notify();
-                })),
-            );
+            let btn = crate::ui::segmented_button(
+                SharedString::from(format!("project-find-scope-{value}")),
+                label,
+                selected,
+                crate::theme::CONTROL_SM,
+                cx,
+            )
+            .on_click(cx.listener(move |s, _, _, cx| {
+                s.cache.insert("project-find-scope".into(), json!(value));
+                cx.notify();
+            }));
+            scope_track = scope_track.child(Self::attach_roving_keys(
+                btn,
+                idx,
+                find_handles.clone(),
+                find_disabled_rc.clone(),
+                |s, target, _, cx| {
+                    if let Some((val, _)) = PROJECT_FIND_SCOPES.get(target) {
+                        s.cache.insert("project-find-scope".into(), json!(val));
+                        cx.notify();
+                    }
+                },
+                cx,
+            ));
         }
 
         let controls = div()
@@ -2204,7 +2276,7 @@ impl AppView {
             .gap(px(1.))
             .p(px(crate::theme::SPACE_2));
 
-        if query.is_empty() {
+        if query_empty {
             list = list.child(
                 div()
                     .p(px(crate::theme::SPACE_4))
@@ -2232,10 +2304,15 @@ impl AppView {
                         .px(px(crate::theme::SPACE_4))
                         .py(px(crate::theme::SPACE_2))
                         .rounded(px(crate::theme::RADIUS_SM))
+                        .border_1()
+                        .border_color(rgba(0x00000000))
                         .flex()
                         .flex_col()
                         .gap(px(2.))
                         .cursor_pointer()
+                        .focusable()
+                        .tab_stop(true)
+                        .focus(move |d| d.border_color(t.accent))
                         .hover(move |d| d.bg(t.surface_muted))
                         .on_click(cx.listener(move |s, _, window, cx| {
                             s.jump_to_find_match(target.clone(), window, cx);
@@ -2283,29 +2360,29 @@ impl AppView {
             }
         }
 
-        let query_empty = query.is_empty();
         let can_replace = !query_empty && match_count > 0;
         let replace_btn = crate::ui::primary_button("project-find-replace-all", "Replace all", cx);
         let replace_btn = if can_replace {
             let scope_owned = scope.to_owned();
             replace_btn.on_click(cx.listener(move |s, _, _, cx| {
-                s.execute(
-                    Command::ProjectFindReplace {
+                if s.execute_edit_commands(
+                    vec![Command::ProjectFindReplace {
                         query: query.clone(),
                         replacement: replacement.clone(),
                         scope: scope_owned.clone(),
                         case_sensitive,
-                    },
+                    }],
                     cx,
-                );
-                s.set_notice(
-                    &format!(
-                        "Replaced {match_count} {}",
-                        if match_count == 1 { "match" } else { "matches" }
-                    ),
-                    true,
-                    cx,
-                );
+                ) {
+                    s.set_notice(
+                        &format!(
+                            "Replaced {match_count} {}",
+                            if match_count == 1 { "match" } else { "matches" }
+                        ),
+                        false,
+                        cx,
+                    );
+                }
                 cx.notify();
             }))
         } else {
@@ -2324,6 +2401,7 @@ impl AppView {
             .border_color(t.border_soft)
             .child(
                 div()
+                    .font_family(crate::theme::FONT_MONO)
                     .text_size(px(crate::theme::TEXT_XS))
                     .text_color(t.muted)
                     .child(project_find_count_label(match_count, query_empty)),

@@ -2,7 +2,21 @@ diff --git a/Cargo.toml b/Cargo.toml
 index 3843063..12c8a40 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
-@@ -455,7 +455,7 @@ version = "1"
+@@ -53,13 +53,7 @@ macos-blade = [
+ runtime_shaders = []
+ screen-capture = ["scap"]
+ test-support = [
+-    "leak-detection",
+-    "collections/test-support",
+     "rand",
+-    "util/test-support",
+-    "http_client/test-support",
+-    "wayland",
+-    "x11",
+ ]
+ wayland = [
+     "blade-graphics",
+@@ -455,7 +449,7 @@ version = "1"
  optional = true
  
  [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies.ashpd]
@@ -11,7 +25,7 @@ index 3843063..12c8a40 100644
  features = ["async-std"]
  optional = true
  default-features = false
-@@ -599,7 +599,7 @@ version = "=0.26.0"
+@@ -599,7 +593,7 @@ version = "=0.26.0"
  version = "=0.2.0"
  
  [target.'cfg(target_os = "macos")'.dependencies.core-foundation]
@@ -20,6 +34,93 @@ index 3843063..12c8a40 100644
  
  [target.'cfg(target_os = "macos")'.dependencies.core-foundation-sys]
  version = "0.8.6"
+diff --git a/src/app/test_context.rs b/src/app/test_context.rs
+--- a/src/app/test_context.rs
++++ b/src/app/test_context.rs
+@@ -127,7 +127,7 @@ impl TestAppContext {
+         let foreground_executor = ForegroundExecutor::new(arc_dispatcher);
+         let platform = TestPlatform::new(background_executor.clone(), foreground_executor.clone());
+         let asset_source = Arc::new(());
+-        let http_client = http_client::FakeHttpClient::with_404_response();
++        let http_client = Arc::new(super::NullHttpClient);
+         let text_system = Arc::new(TextSystem::new(platform.text_system()));
+ 
+         Self {
+@@ -142,6 +142,14 @@ impl TestAppContext {
+         }
+     }
+ 
++    /// Assign an asset source so SVG icons and bundled resources resolve during tests.
++    pub fn set_assets(&mut self, asset_source: impl crate::AssetSource) {
++        let mut lock = self.app.borrow_mut();
++        let asset_source = Arc::new(asset_source);
++        lock.asset_source = asset_source.clone();
++        lock.svg_renderer = crate::svg_renderer::SvgRenderer::new(asset_source);
++    }
++
+     /// Create a single TestAppContext, for non-multi-client tests
+     pub fn single() -> Self {
+         let dispatcher = TestDispatcher::new(StdRng::seed_from_u64(0));
+@@ -807,7 +815,7 @@ impl VisualTestContext {
+     }
+ 
+     /// debug_bounds returns the bounds of the element with the given selector.
+-    pub fn debug_bounds(&mut self, selector: &'static str) -> Option<Bounds<Pixels>> {
++    pub fn debug_bounds(&mut self, selector: &str) -> Option<Bounds<Pixels>> {
+         self.update(|window, _| window.rendered_frame.debug_bounds.get(selector).copied())
+     }
+ 
+diff --git a/src/elements/div.rs b/src/elements/div.rs
+--- a/src/elements/div.rs
++++ b/src/elements/div.rs
+@@ -605,7 +605,14 @@ pub trait InteractiveElement: Styled + Sized {
+ 
+     /// Assign this element an ID, so that it can be used with interactivity
+     fn id(mut self, id: impl Into<ElementId>) -> Stateful<Self> {
+-        self.interactivity().element_id = Some(id.into());
++        let id = id.into();
++        #[cfg(any(test, feature = "test-support"))]
++        if self.interactivity().debug_selector.is_none() {
++            if let ElementId::Name(name) = &id {
++                self.interactivity().debug_selector = Some(name.to_string());
++            }
++        }
++        self.interactivity().element_id = Some(id);
+ 
+         Stateful { element: self }
+     }
+diff --git a/src/platform/test/dispatcher.rs b/src/platform/test/dispatcher.rs
+--- a/src/platform/test/dispatcher.rs
++++ b/src/platform/test/dispatcher.rs
+@@ -1,6 +1,6 @@
+ use crate::{PlatformDispatcher, TaskLabel};
+ use async_task::Runnable;
+-use backtrace::Backtrace;
++use std::backtrace::Backtrace;
+ use collections::{HashMap, HashSet, VecDeque};
+ use parking::Unparker;
+ use parking_lot::Mutex;
+@@ -211,7 +211,7 @@ impl TestDispatcher {
+     }
+ 
+     pub fn start_waiting(&self) {
+-        self.state.lock().waiting_backtrace = Some(Backtrace::new_unresolved());
++        self.state.lock().waiting_backtrace = Some(Backtrace::capture());
+     }
+ 
+     pub fn finish_waiting(&self) {
+@@ -219,10 +219,7 @@ impl TestDispatcher {
+     }
+ 
+     pub fn waiting_backtrace(&self) -> Option<Backtrace> {
+-        self.state.lock().waiting_backtrace.take().map(|mut b| {
+-            b.resolve();
+-            b
+-        })
++        self.state.lock().waiting_backtrace.take()
+     }
+ 
+     pub fn rng(&self) -> StdRng {
 diff --git a/src/app.rs b/src/app.rs
 index d4bd779..870a204 100644
 --- a/src/app.rs

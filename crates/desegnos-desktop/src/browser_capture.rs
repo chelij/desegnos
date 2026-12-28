@@ -1545,10 +1545,26 @@ pub(crate) const DOM_PAINT_WALKER_CORE_JS: &str = r#"
     if (cs.clipPath && cs.clipPath !== 'none') flagUnsupported(`clip-path (${cs.clipPath}) on document root`);
   }
   const nodes = unsupported ? [] : collectContext(document.body, false);
-  const bodyBg = getComputedStyle(document.body).backgroundColor || '';
+  const isOpaqueOrVisible = c => c && c !== 'rgba(0, 0, 0, 0)' && c !== 'transparent';
+  const htmlCs = getComputedStyle(document.documentElement);
+  const bodyCs = getComputedStyle(document.body);
+  if ((htmlCs.backgroundImage && htmlCs.backgroundImage !== 'none')
+      || (bodyCs.backgroundImage && bodyCs.backgroundImage !== 'none')) {
+    flagUnsupported('root or body background-image');
+  }
+  const htmlBg = htmlCs.backgroundColor || '';
+  const bodyBg = bodyCs.backgroundColor || '';
+  if (isOpaqueOrVisible(htmlBg) && isOpaqueOrVisible(bodyBg) && htmlBg !== bodyBg) {
+    const br = document.body.getBoundingClientRect();
+    if (br.left > 0.5 || br.top > 0.5 || br.right < innerWidth - 0.5 || br.bottom < innerHeight - 0.5) {
+      flagUnsupported('distinct html and body canvas backgrounds');
+    }
+  }
   const pageEl = document.querySelector('.desegnos-page');
   const pageBg = pageEl ? getComputedStyle(pageEl).backgroundColor : '';
-  const bg = (pageBg && pageBg !== 'rgba(0, 0, 0, 0)' && pageBg !== 'transparent') ? pageBg : bodyBg;
+  const bg = isOpaqueOrVisible(pageBg)
+    ? pageBg
+    : (isOpaqueOrVisible(htmlBg) ? htmlBg : bodyBg);
   return JSON.stringify({ background: bg, unsupported, fontFaces, nodes });
 })()
 "#;
@@ -1754,6 +1770,7 @@ pub(crate) fn social_code_svg(
             &desegnos_core::page_file(page).to_lowercase(),
             (width, height),
             &page.background,
+            page.color_scheme() == "dark",
         ) {
             Ok(svg) => Ok(svg),
             Err(cef_err) if cef_err.contains("Unsupported CSS feature for vector SVG:") => {

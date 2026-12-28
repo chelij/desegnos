@@ -113,7 +113,7 @@ impl Project {
             js: js
                 .as_ref()
                 .map_or_else(|| source.js.clone(), |draft| draft.text.clone()),
-        }).with_private_layer_metadata(metadata)?.with_logical_groups(memberships)?
+        }).with_editor_metadata(memberships, metadata)?
             .with_dormant_layers(archives)?;
 
         // In-flow copies can shift siblings before they are translated and
@@ -170,6 +170,9 @@ impl Project {
             }
         }
         if layers.iter().any(|&(id, copy)| {
+            if index.get(id).is_some_and(|e| e.virtual_group) {
+                return false;
+            }
             let from = actual_parent(id);
             from.is_none() || from != actual_parent(copy)
         }) || motion_pairs.iter().any(|&(id, _)| !stable_position(before_paint.get(&id)))

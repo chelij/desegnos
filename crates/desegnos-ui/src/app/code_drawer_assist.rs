@@ -70,7 +70,7 @@ fn token_candidates(styles:&desegnos_core::ProjectStyles,roots:&BTreeMap<String,
             ("letter-spacing","Letter spacing",format!("{}px",style.letter_spacing)),
             ("font-style","Font style",if style.italic{"italic"}else{"normal"}.into()),
         ]{
-            let name=format!("{} · {label}",style.name);
+            let name=format!("{} ({label})",style.name);
             let variable=format!("--text-{}-{property}",style.id);
             insert(name,variable.clone(),variable,value,None);
         }
@@ -84,7 +84,7 @@ fn token_candidates(styles:&desegnos_core::ProjectStyles,roots:&BTreeMap<String,
         }else if let Some(c)=values.values().find(|c|c.alias==*variable).cloned(){
             // A locally declared alias may win over the generated alias;
             // insert its actual authored name as a distinct binding.
-            values.insert(variable.clone(),Candidate{name:format!("{} · CSS alias",c.name),variable:variable.clone(),alias:variable.clone(),
+            values.insert(variable.clone(),Candidate{name:format!("{} (CSS alias)",c.name),variable:variable.clone(),alias:variable.clone(),
                 value:value.clone(),swatches:None});
         }else{
             values.insert(variable.clone(),Candidate{name:variable.trim_start_matches("--").to_owned(),variable:variable.clone(),
@@ -183,7 +183,7 @@ impl AppView{
     fn code_popup_allowed(&self,window:&Window)->bool{
         self.code_editing(window)&&window.is_window_active()&&!self.code_layout_read_only()
             &&self.modal.is_none()&&!self.choosing_file()&&!self.preview_open()
-            &&self.input_router.overlays.is_empty()&&!self.code.cleanup_menu
+            &&self.input_router.overlays.is_empty()
     }
     fn actual_code_completion_caret(&mut self,window:&mut Window,cx:&mut Context<Self>)->bool{
         let Some(editor)=self.code.editors.get_mut(&Tab::Css)else{return false};

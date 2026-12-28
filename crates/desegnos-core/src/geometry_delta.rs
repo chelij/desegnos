@@ -96,6 +96,7 @@ pub(crate) fn rect_only_patch(patch: &ElementPatch) -> bool {
         layout,
         visible,
         locked,
+        aspect_ratio_locked,
         name,
         linked_name,
         input_type,
@@ -116,6 +117,7 @@ pub(crate) fn rect_only_patch(patch: &ElementPatch) -> bool {
         && layout.is_none()
         && visible.is_none()
         && locked.is_none()
+        && aspect_ratio_locked.is_none()
         && name.is_none()
         && linked_name.is_none()
         && input_type.is_none()

@@ -21,15 +21,14 @@ impl AppView {
     }
 
     fn ratio_control(&self,hit:&Hit)->Option<RatioControl>{
-        if !self.is_document_hit(hit)||!hit.editable||self.width_preview.is_some()||self.is_auto_fit_group(hit){return None;}
+        if !self.is_document_hit(hit)||self.width_preview.is_some()||self.is_auto_fit_group(hit){return None;}
         let project=self.session.project();
         let layout=project.page(hit.page).ok()?.size(hit.size)?;
         let source=layout.document_source()?;
-        let map=self.cef_canvas.inspected_document((hit.page,hit.size),hit.element.id,project.revision)
-            .and_then(|_|self.cef_canvas.inspected_style((hit.page,hit.size),hit.element.id));
+        let map=self.inspector_style((hit.page,hit.size),hit.element.id);
         let measured=|key:&str| map.and_then(|m|m.get(&format!("--desegnos-inspected-layout-{key}"))).map(String::as_str);
         let lens=CascadeLens::from_shared(source,f64::from(layout.width));
-        let lens=if let Some(g)=self.cef_canvas.inspected_containers((hit.page,hit.size),hit.element.id,project.revision){lens.with_container_geometry(g)}else{lens};
+        let lens=if let Some(g)=self.inspector_containers((hit.page,hit.size),hit.element.id){lens.with_container_geometry(g)}else{lens};
         let read=|prop|lens.get(hit.element.id,CascadeState::Default,prop).map(|v|v.resolved_value);
         let display=measured("display").map(str::to_owned).or_else(||read("display")).unwrap_or("block".into());
         if matches!(display.as_str(),"inline"|"contents"|"none"|"table-row"|"table-cell"){return None;}
@@ -71,14 +70,16 @@ impl AppView {
     }
 
     pub(super) fn can_add_aspect_ratio(&self,hit:&Hit)->bool{
-        self.ratio_control(hit).is_some_and(|c|c.value.is_none())
+        hit.editable && self.ratio_control(hit).is_some_and(|c|c.value.is_none())
     }
     pub(super) fn add_aspect_ratio(&mut self,hit:&Hit,cx:&mut Context<Self>){
+        if self.refuse_locked_hits(std::slice::from_ref(hit), cx) { return; }
         if let Some(control)=self.ratio_control(hit) {
             if control.value.is_none(){self.set_aspect_ratio(hit,control.measured,cx);}
         }
     }
     fn set_aspect_ratio(&mut self,hit:&Hit,value:DocumentRatio,cx:&mut Context<Self>){
+        if self.refuse_locked_hits(std::slice::from_ref(hit), cx) { return; }
         let Some(control)=self.ratio_control(hit) else{return;};
         let project=self.session.project();
         let Some(layout)=project.page(hit.page).ok().and_then(|p|p.size(hit.size)) else{return;};
@@ -95,6 +96,7 @@ impl AppView {
         }
     }
     fn remove_aspect_ratio(&mut self,hit:&Hit,cx:&mut Context<Self>){
+        if self.refuse_locked_hits(std::slice::from_ref(hit), cx) { return; }
         let project=self.session.project();
         let Some(layout)=project.page(hit.page).ok().and_then(|p|p.size(hit.size)) else{return;};
         let width=f64::from(layout.width);

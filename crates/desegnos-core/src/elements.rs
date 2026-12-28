@@ -1766,6 +1766,13 @@ impl ComponentOverrides {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BoxBorderLineStyle {
+    Uniform(StrokeStyle),
+    Mixed,
+    Authored(String),
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ElementMeta {
@@ -1776,6 +1783,9 @@ pub struct ElementMeta {
     pub document_compound:bool,
     #[serde(skip)]
     pub document_parametric:Option<crate::ParametricShape>,
+    /// Canonical 4-side box border line-style readback projected from `PageCode`; never serialized.
+    #[serde(skip)]
+    pub border_line_style: Option<BoxBorderLineStyle>,
     pub requests: Vec<RequestRecord>,
     pub context: Vec<RequestAttachment>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1788,6 +1798,8 @@ pub struct ElementMeta {
     pub alt_text: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub link_new_tab: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub aspect_ratio_locked: bool,
 }
 
 impl ElementMeta {

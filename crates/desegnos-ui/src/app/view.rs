@@ -274,15 +274,41 @@ impl AppView {
         let y = f64::from(drag.start.y);
         zoom_anchor(drag.camera, &mut self.camera, x, y, after);
     }
+    pub(super) fn dock_auto_collapsed(&self, width: f64) -> bool {
+        if width <= 0. {
+            return false;
+        }
+        const MIN_CANVAS_WIDTH: f64 = 580.;
+        const MIN_OPEN_DOCK_WIDTH: f64 = 220.;
+        let reserved_code = if self.code_is_docked() {
+            self.dock_layout.code_width.max(240.)
+        } else {
+            0.
+        };
+        (width - reserved_code - MIN_OPEN_DOCK_WIDTH) < MIN_CANVAS_WIDTH
+    }
+
+    pub(super) fn dock_effectively_collapsed(&self, width: f64) -> bool {
+        (self.dock_layout.properties_collapsed && self.dock_layout.layers_collapsed)
+            || (self.dock_auto_collapsed(width) && !self.narrow_dock_expanded)
+    }
+
     pub(super) fn dock_width(&self, width: f64) -> f64 {
         if self.panels_hidden {
             0.
-        } else if self.dock_layout.properties_collapsed && self.dock_layout.layers_collapsed {
+        } else if self.dock_effectively_collapsed(width) {
             dock::COLLAPSED_DOCK_WIDTH
-        } else if self.code_is_docked() {
-            code_drawer::dock_width_for_split(width, self.dock_layout.dock_width)
         } else {
-            self.dock_layout.dock_width
+            let base = if self.code_is_docked() {
+                code_drawer::dock_width_for_split(width, self.dock_layout.dock_width)
+            } else {
+                self.dock_layout.dock_width
+            };
+            if width > 0. && width < 1024. {
+                base.min((width * 0.34).clamp(220., 300.))
+            } else {
+                base
+            }
         }
     }
     pub(super) fn panel_right(&self, width: f64) -> f64 {
@@ -479,6 +505,9 @@ impl AppView {
             .text_color(colors.text)
             .whitespace_nowrap()
             .cursor_pointer()
+            .focusable()
+            .tab_stop(true)
+            .focus(move |s| s.border_color(t.accent))
             .hover(move |d| d.bg(colors.hover_bg).text_color(colors.hover_text))
             .active(move |d| d.bg(t.surface_sunken))
             .child(label)
@@ -559,8 +588,8 @@ impl AppView {
                             .items_baseline()
                             .gap(px(crate::theme::SPACE_3))
                             .text_color(t.muted)
-                            .child(format!("X {}", bounds.x.round() as i64))
-                            .child(format!("Y {}", bounds.y.round() as i64)),
+                            .child(div().min_w(px(54.)).child(format!("X {}", bounds.x.round() as i64)))
+                            .child(div().min_w(px(54.)).child(format!("Y {}", bounds.y.round() as i64))),
                     ),
             );
         }
@@ -570,6 +599,21 @@ impl AppView {
             .flex_shrink_0()
             .gap(px(crate::theme::SPACE_2))
             .ml_auto();
+        if self.paint_format {
+            let chip = self
+                .status_chip("status-paint-format", 3, "Paint format".into(), cx)
+                .cursor_pointer()
+                .focusable()
+                .tab_stop(true)
+                .focus(move |s| s.border_color(t.accent))
+                .tooltip(crate::ui::tip("Click or press Esc to cancel Paint format"))
+                .on_click(cx.listener(|s, _, window, cx| {
+                    s.paint_format = false;
+                    window.focus(&s.focus);
+                    cx.notify();
+                }));
+            actions = actions.child(chip);
+        }
         let clashes = self.clash_pointers();
         if !clashes.is_empty() {
             let label = format!(
@@ -580,6 +624,9 @@ impl AppView {
             let chip = self
                 .status_chip("status-clashes", 1, label, cx)
                 .cursor_pointer()
+                .focusable()
+                .tab_stop(true)
+                .focus(move |s| s.border_color(t.accent))
                 .tooltip(crate::ui::tip("Select the next pointer clash"))
                 .on_click(cx.listener(|s, _, _, cx| s.select_next_clash(cx)));
             actions = actions.child(chip);
@@ -726,12 +773,12 @@ impl AppView {
             desegnos_core::GridUnit::Percent => "%",
             _ => " px",
         };
-        let grid_label = format!(
-            "{}{} grid{}",
-            grid.spacing,
-            unit,
-            if grid.snap { " · Snap" } else { "" }
-        );
+        let grid_label = format!("{}{} grid", grid.spacing, unit);
+        let grid_tip = if grid.snap {
+            "Snap on · Click for snap settings"
+        } else {
+            "Snap off · Click for snap settings"
+        };
         actions = actions.child(
             self.status_button(
                 "status-code",
@@ -748,13 +795,21 @@ impl AppView {
             self.status_button(
                 "status-grid",
                 grid_label,
-                None,
+                Some(66.),
                 false,
-                false,
-                |s, _, cx| s.show_panel("grid", cx),
+                self.panel == Some("grid") || grid.snap,
+                |s, window, cx| {
+                    if s.panel == Some("grid") {
+                        s.panel = None;
+                        window.focus(&s.focus);
+                        cx.notify();
+                    } else {
+                        s.show_panel("grid", cx);
+                    }
+                },
                 cx,
             )
-            .tooltip(crate::ui::tip("Snap settings")),
+            .tooltip(crate::ui::tip(grid_tip)),
         );
         let saving_command = |command: &str| {
             matches!(
@@ -767,20 +822,33 @@ impl AppView {
         };
         let saving = self.pending.iter().any(|p| saving_command(&p.command))
             || self.native_queue.iter().any(|(cmd, _, _)| saving_command(cmd));
-        if saving {
-            actions = actions.child(self.status_chip("status-save", 3, "Saving…".into(), cx));
-        } else if self.workspace["dirty"] == true {
-            actions = actions.child(self.status_chip("status-save", 1, "Unsaved".into(), cx));
+        let has_code_drafts = self.code.has_drafts(Some(self.session.project().id));
+        let status_save = if saving {
+            self.status_chip("status-save", 3, "Saving…".into(), cx)
+                .w(px(68.))
+                .justify_center()
+                .into_any_element()
+        } else if self.workspace["dirty"] == true || has_code_drafts {
+            self.status_chip("status-save", 1, "Unsaved".into(), cx)
+                .w(px(68.))
+                .justify_center()
+                .into_any_element()
         } else {
-            actions = actions.child(
-                div()
-                    .id("status-save")
-                    .px(px(crate::theme::SPACE_2))
-                    .text_size(px(crate::theme::TEXT_XS))
-                    .text_color(t.muted)
-                    .child("Saved"),
-            );
-        }
+            div()
+                .id("status-save")
+                .w(px(68.))
+                .h(px(20.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .border_1()
+                .border_color(rgba(0x00000000))
+                .text_size(px(crate::theme::TEXT_XS))
+                .text_color(t.muted)
+                .child("Saved")
+                .into_any_element()
+        };
+        actions = actions.child(status_save);
         div()
             .absolute()
             .bottom_0()

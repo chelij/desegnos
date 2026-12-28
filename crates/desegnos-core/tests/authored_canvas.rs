@@ -239,7 +239,7 @@ fn authored_cut_restores_identity_and_exact_content_without_overwriting_newer_co
 
 #[test]
 fn deleting_layers_cleans_owned_authored_code_but_preserves_shared_rules_and_undo() {
-    use desegnos_core::{BoundaryKind, PageSize};
+    use desegnos_core::BoundaryKind;
     use uuid::Uuid;
     let mut project = new_project();
     let page = project.home_page_id;
@@ -331,7 +331,7 @@ fn deleting_layers_cleans_owned_authored_code_but_preserves_shared_rules_and_und
 
 #[test]
 fn a_manual_child_stays_inside_the_authored_parent_and_a_duplicate_remaps_its_slot() {
-    use desegnos_core::{BoundaryKind, PageSize};
+    use desegnos_core::BoundaryKind;
     let mut project = new_project();
     let page = project.pages[0].id;
     let size = project.pages[0].base_size_id();
@@ -513,7 +513,7 @@ fn moving_authored_artwork_changes_live_and_exported_position_and_undo_is_exact(
 
 #[test]
 fn projected_model_layer_moves_between_authored_layouts_but_custom_markup_cannot_disappear() {
-    use desegnos_core::{BoundaryKind, ElementMove, PageSize};
+    use desegnos_core::{BoundaryKind, ElementMove};
     let (mut project, button_id, _) = audited_button();
     let page = project.pages[0].id;
     let desktop = project.pages[0].base_size_id();

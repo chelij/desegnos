@@ -82,6 +82,14 @@ impl AppView {
             .map_or(gpui_component::Theme::global(cx).mode==gpui_component::ThemeMode::Dark,|a|a==desegnos_core::Appearance::Dark)
     }
 
+    pub(super) fn inspector_pin_value(&self,page:Uuid,size:Uuid,layer:Uuid,id:Uuid,cx:&Context<Self>)->Option<String>{
+        let project=self.session.project();
+        if project.styles.dark_colour_style(id).is_some()
+            && let Some(raw)=self.inspector_style((page,size),layer).and_then(|s|s.get(&format!("--desegnos-inspected-colour-{id}")))
+            && let Some(value)=desegnos_core::ProjectStyles::effective_css_colour(raw){return Some(value)}
+        project.styles.colour_value(id,self.palette_dark_for_page(page,cx)).map(str::to_owned)
+    }
+
     pub(super) fn effective_pin_value(&self,page:Uuid,size:Uuid,layer:Uuid,id:Uuid,cx:&Context<Self>)->Option<String>{
         let project=self.session.project();
         // Only variant tokens need new mode-aware readback. A fresh actual
@@ -537,7 +545,7 @@ impl AppView {
         };
         let pinned_entries = if let Some(hit)=self.selection().first(){
             self.session.project().styles.colours.iter().filter_map(|c|{
-                let value=self.effective_pin_value(hit.page,hit.size,hit.element.id,c.id,cx)?;
+                let value=self.inspector_pin_value(hit.page,hit.size,hit.element.id,c.id,cx)?;
                 Some((c.id,SharedString::from(format!("{} · {value}",c.name)),colour_hsla(&value)?))
             }).collect()
         }else{self.project_pinned_colours_with_ids()};
@@ -806,6 +814,7 @@ impl AppView {
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
         let grad_active = active_gradient.is_some();
+        let locked = self.properties_ownership_locked();
         let mut row = div()
             .relative()
             .flex()
@@ -813,12 +822,12 @@ impl AppView {
             .gap(px(crate::theme::SPACE_2))
             .w_full()
             .min_w(px(0.))
-            .when(busy, |row| row.opacity(0.4).cursor_default())
+            .when(locked, |row| row.opacity(0.4).cursor_default())
             .child(swatch)
             .child(
                 div()
                     .flex_1()
-                    .min_w(px(0.))
+                    .min_w(px(64.))
                     .h(px(crate::theme::PROPS_FIELD))
                     .flex()
                     .items_center()
@@ -833,7 +842,7 @@ impl AppView {
                             .appearance(false)
                             .w_full()
                             .text_size(px(crate::theme::TEXT_SM))
-                            .disabled(busy),
+                            .disabled(locked),
                     ),
             )
             .child(eyedropper_btn);
@@ -862,6 +871,9 @@ impl AppView {
                         t.surface_raised
                     })
                     .cursor_pointer()
+                    .focusable()
+                    .tab_stop(!busy)
+                    .focus(move |s| s.border_color(t.accent))
                     .hover(move |style| style.bg(t.surface_muted))
                     .child(icon(
                         if grad_open {
@@ -1221,25 +1233,41 @@ impl AppView {
             value: "__create".into(),
         });
         let selected = value.map(|id| id.to_string()).unwrap_or_default();
-        let busy = self.properties_busy();
+        let locked = self.properties_ownership_locked();
         let (state, fresh) = self
             .fields
             .labelled_choice(key, items, &selected, window, cx);
-        if fresh {
-            let targets = targets.to_vec();
-            cx.subscribe_in(&state, window, move |s, _, event, _, cx| {
-                if s.properties_busy() {
+        let targets_snapshot = targets.to_vec();
+        let choice_key = key.to_owned();
+        self.fields.select_commits.insert(
+            key.to_owned(),
+            Rc::new(move |s, value, _, cx| {
+                if value == "__create" {
+                    let created = targets_snapshot
+                        .first()
+                        .is_some_and(|hit| s.create_style_from(hit, reference, cx));
+                    if !created {
+                        s.fields.reset(&choice_key);
+                        cx.notify();
+                    }
                     return;
                 }
-                if let gpui_component::select::SelectEvent::Confirm(Some(value)) = event {
-                    if value == "__create" {
-                        if let Some(hit) = targets.first() {
-                            s.create_style_from(hit, reference, cx);
-                        }
-                        return;
-                    }
-                    let id = Uuid::parse_str(value).ok();
-                    s.set_style_reference(&targets, reference, id, cx);
+                let id = Uuid::parse_str(value).ok();
+                s.set_style_reference(&targets_snapshot, reference, id, cx);
+            }),
+        );
+        if fresh {
+            let owned_key = key.to_owned();
+            cx.subscribe_in(&state, window, move |s, _, event, window, cx| {
+                if s.properties_busy() {
+                    cx.notify();
+                    return;
+                }
+                if let gpui_component::select::SelectEvent::Confirm(Some(value)) = event
+                    && let Some(handler) = s.fields.select_commits.get(&owned_key).cloned()
+                {
+                    handler(s, value, window, cx);
+                    cx.notify();
                 }
             })
             .detach();
@@ -1247,15 +1275,23 @@ impl AppView {
         div()
             .w_full()
             .min_w(px(0.))
-            .when(busy, |row| row.opacity(0.4).cursor_default())
+            .when(locked, |row| row.opacity(0.4).cursor_default())
             .child(
                 crate::ui::props_select(&state, None, cx)
                     .w_full()
-                    .disabled(busy),
+                    .disabled(locked),
             )
     }
 
-    fn create_style_from(&mut self, hit: &Hit, reference: &'static str, cx: &mut Context<AppView>) {
+    fn create_style_from(
+        &mut self,
+        hit: &Hit,
+        reference: &'static str,
+        cx: &mut Context<AppView>,
+    ) -> bool {
+        if self.refuse_locked_hits(std::slice::from_ref(hit), cx) {
+            return false;
+        }
         let project = self.session.project();
         if reference == "text" {
             let style = hit.element.style.text_style.clone();
@@ -1272,7 +1308,7 @@ impl AppView {
             let id = style.id;
             self.execute(desegnos_core::Command::AddTextStyle { style }, cx);
             self.set_style_reference(std::slice::from_ref(hit), reference, Some(id), cx);
-            return;
+            return true;
         }
         let style = &hit.element.style;
         let value = match reference {
@@ -1281,7 +1317,7 @@ impl AppView {
             _ => Some(style.text_style.color.clone()),
         };
         let Some(value) = value else {
-            return;
+            return false;
         };
         let style = desegnos_core::ColourStyle {
             id: Uuid::new_v4(),
@@ -1291,6 +1327,7 @@ impl AppView {
         let id = style.id;
         self.execute(desegnos_core::Command::AddColourStyle { style }, cx);
         self.set_style_reference(std::slice::from_ref(hit), reference, Some(id), cx);
+        true
     }
 }
 

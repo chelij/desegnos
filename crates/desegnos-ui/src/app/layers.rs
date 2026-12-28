@@ -7,22 +7,6 @@ use desegnos_core::{
 use gpui_component::input::{Input, InputEvent};
 use std::{collections::HashMap, ops::Range};
 
-pub(super) fn layer_deletion(
-    elements: Vec<(Uuid, Uuid)>,
-    reference_ids: Vec<Uuid>,
-    request_ids: Vec<Uuid>,
-) -> Command {
-    Command::DeleteItems {
-        elements,
-        reference_ids,
-        pointer_ids: vec![],
-        request_ids,
-        page_ids: vec![],
-        size_ids: vec![],
-        linked_ids: vec![],
-    }
-}
-
 fn layer_row_content(id: SharedString) -> Stateful<Div> {
     div()
         .id(id)
@@ -1184,10 +1168,11 @@ impl AppView {
         &mut self,
         key: &'static str,
         title: &'static str,
+        query: &str,
         body: Div,
         cx: &mut Context<Self>,
     ) -> Div {
-        let open = self.section_open(key);
+        let open = !query.is_empty() || self.section_open(key);
         let mut section = div()
             .flex()
             .flex_col()
@@ -1248,12 +1233,12 @@ impl AppView {
             row = row.relative().child(overlay);
         }
         let mut content = layer_row_content(SharedString::from(format!("{kind}-row-{id}")))
+            .cursor_pointer()
             .when(picked, |d| d.bg(t.selected).border_color(t.accent))
             .when(!picked, move |d| d.hover(move |d| d.bg(t.surface_muted)))
             .child(icon(icon_name, 12., colour));
-        if let Some(tooltip) = tooltip {
-            content = content.tooltip(crate::ui::tip(tooltip));
-        }
+        let tip_text = tooltip.unwrap_or_else(|| SharedString::from(label.clone()));
+        content = content.tooltip(crate::ui::tip(tip_text));
         content = content
             .child(div().truncate().child(label))
             .on_click(cx.listener(move |s, _, window, cx| {
@@ -1308,16 +1293,10 @@ impl AppView {
             return;
         }
         let key = normalized(event.keystroke.key.as_str());
-        if matches!(key.as_str(), "down" | "up" | "left" | "right")
-            && (self.selected.is_some() || !self.additional.is_empty())
-        {
-            // Let the editor's nudge shortcuts handle the selected layers.
-            return;
-        }
         if !matches!(key.as_str(), "down" | "up" | "home" | "end" | "left" | "right") {
             return;
         }
-        let Some((page_id, size_id)) = self.boundary else {
+        let Some((page_id, size_id)) = self.boundary.or_else(|| self.selected.map(|(p, _, s)| (p, s))) else {
             return;
         };
         let query = self.fields.value("layers-search", cx).trim().to_lowercase();
@@ -1342,7 +1321,8 @@ impl AppView {
         let Some(rows) = self.layer_search.navigation.as_ref().map(|navigation| &navigation.rows) else {
             return;
         };
-        let Some(index) = self.layers_cursor.and_then(|id| rows.iter().position(|row| row.id == id)) else {
+        let cursor = self.layers_cursor.or_else(|| self.selected.map(|(_, id, _)| id));
+        let Some(index) = cursor.and_then(|id| rows.iter().position(|row| row.id == id)) else {
             return;
         };
         let row = rows[index];
@@ -1597,13 +1577,6 @@ impl AppView {
             .and_then(|layout| layout.document_source())
         {
             let Ok(layers) = code.layer_index() else { return };
-            let before = match parent {
-                Some(id) => match layers.get(id) {
-                    Some(parent) => parent.children.clone(),
-                    None => return,
-                },
-                None => layers.roots().to_vec(),
-            };
             let moving: BTreeSet<_> = drag.targets.iter()
                 .filter_map(|&(p, id, s)| (p == page && s == size).then_some(id)).collect();
             if moving.is_empty() { return; }
@@ -1612,6 +1585,116 @@ impl AppView {
                 cx.notify();
                 return;
             }
+            if let Some(group_id) = parent
+                && let Some(logical_children) = layers.logical_members(group_id)
+            {
+                if !moving.iter().all(|id| logical_children.contains(id)) {
+                    self.error = Some(
+                        "Ungroup and regroup these layers, or drop into a Box or Stack.".into(),
+                    );
+                    cx.notify();
+                    return;
+                }
+                let dom_parent = layers.get(group_id).and_then(|entry| entry.parent);
+                let dom_before = match dom_parent {
+                    Some(id) => match layers.get(id) {
+                        Some(entry) => entry.children.clone(),
+                        None => return,
+                    },
+                    None => layers.roots().to_vec(),
+                };
+                let at = index.min(logical_children.len());
+                let removed_before = logical_children[..at]
+                    .iter()
+                    .filter(|id| moving.contains(*id))
+                    .count();
+                let mut logical_after: Vec<_> = logical_children
+                    .iter()
+                    .copied()
+                    .filter(|id| !moving.contains(id))
+                    .collect();
+                let insert_logical = at.saturating_sub(removed_before).min(logical_after.len());
+                let moved_logical: Vec<_> = logical_children
+                    .iter()
+                    .copied()
+                    .filter(|id| moving.contains(id))
+                    .collect();
+                let next_stationary = logical_after.get(insert_logical).copied();
+                let prev_stationary = insert_logical
+                    .checked_sub(1)
+                    .and_then(|idx| logical_after.get(idx).copied());
+                logical_after.splice(insert_logical..insert_logical, moved_logical);
+                if logical_after == logical_children {
+                    return;
+                }
+                let mut dom_moving = moving.clone();
+                for &id in &moving {
+                    if code.logical_groups().contains_key(&id)
+                        && let Ok(sub) = layers.editor_subtree(&[id])
+                    {
+                        for member in sub {
+                            if dom_before.contains(&member) {
+                                dom_moving.insert(member);
+                            }
+                        }
+                    }
+                }
+                let mut dom_after: Vec<_> = dom_before
+                    .iter()
+                    .copied()
+                    .filter(|id| !dom_moving.contains(id))
+                    .collect();
+                let dom_insert = if let Some(anchor) = next_stationary {
+                    let anchor_set = if code.logical_groups().contains_key(&anchor) {
+                        layers.editor_subtree(&[anchor]).unwrap_or_default()
+                    } else {
+                        BTreeSet::from([anchor])
+                    };
+                    dom_after
+                        .iter()
+                        .position(|id| anchor_set.contains(id))
+                        .unwrap_or(dom_after.len())
+                } else if let Some(anchor) = prev_stationary {
+                    let anchor_set = if code.logical_groups().contains_key(&anchor) {
+                        layers.editor_subtree(&[anchor]).unwrap_or_default()
+                    } else {
+                        BTreeSet::from([anchor])
+                    };
+                    dom_after
+                        .iter()
+                        .rposition(|id| anchor_set.contains(id))
+                        .map_or(dom_after.len(), |idx| idx + 1)
+                } else {
+                    dom_after.len()
+                };
+                dom_after.splice(
+                    dom_insert..dom_insert,
+                    dom_before.iter().copied().filter(|id| dom_moving.contains(id)),
+                );
+                if dom_after != dom_before {
+                    self.execute(
+                        Command::ReorderDocumentLayers {
+                            orders: vec![desegnos_core::DocumentSiblingOrder {
+                                page_id: page,
+                                size_id: size,
+                                parent: dom_parent,
+                                before: dom_before,
+                                after: dom_after,
+                                moving: dom_moving.into_iter().collect(),
+                            }],
+                        },
+                        cx,
+                    );
+                }
+                return;
+            }
+            let before = match parent {
+                Some(id) => match layers.get(id) {
+                    Some(parent) => parent.children.clone(),
+                    None => return,
+                },
+                None => layers.roots().to_vec(),
+            };
             if !moving.iter().all(|id| before.contains(id)) {
                 let hits: Vec<_> = self.hits.iter()
                     .filter(|hit| hit.page == page && hit.size == size && moving.contains(&hit.element.id))
@@ -1625,8 +1708,13 @@ impl AppView {
                 });
                 // A Stack assigns the offset in flow; only the measured box
                 // size matters. A free Group needs its actual padding origin.
-                let Some(rects) = self.document_group_rects(&hits, if stack { None } else { parent })
-                    .filter(|rects| rects.len() == moving.len())
+                let rects = if stack {
+                    self.document_group_rects(&hits, None)
+                } else {
+                    self.mask_document_rects(&hits, None)
+                        .or_else(|| self.document_group_rects(&hits, parent))
+                };
+                let Some(rects) = rects.filter(|rects| rects.len() == moving.len())
                 else {
                     self.error = Some("Drop visible layers into a Group or Stack.".into());
                     cx.notify();
@@ -1639,16 +1727,28 @@ impl AppView {
                 }, cx);
                 return;
             }
+            let mut dom_moving = moving.clone();
+            for &id in &moving {
+                if code.logical_groups().contains_key(&id)
+                    && let Ok(sub) = layers.editor_subtree(&[id])
+                {
+                    for member in sub {
+                        if before.contains(&member) {
+                            dom_moving.insert(member);
+                        }
+                    }
+                }
+            }
             let at = index.min(before.len());
-            let removed_before = before[..at].iter().filter(|id| moving.contains(*id)).count();
-            let mut after: Vec<_> = before.iter().copied().filter(|id| !moving.contains(id)).collect();
+            let removed_before = before[..at].iter().filter(|id| dom_moving.contains(*id)).count();
+            let mut after: Vec<_> = before.iter().copied().filter(|id| !dom_moving.contains(id)).collect();
             let at = at.saturating_sub(removed_before).min(after.len());
-            after.splice(at..at, before.iter().copied().filter(|id| moving.contains(id)));
+            after.splice(at..at, before.iter().copied().filter(|id| dom_moving.contains(id)));
             if after != before {
                 self.execute(Command::ReorderDocumentLayers { orders: vec![
                     desegnos_core::DocumentSiblingOrder {
                         page_id: page, size_id: size, parent, before, after,
-                        moving: moving.into_iter().collect(),
+                        moving: dom_moving.into_iter().collect(),
                     },
                 ] }, cx);
             }
@@ -1745,7 +1845,10 @@ impl AppView {
             .flex()
             .flex_col()
             .gap(px(1.));
-        tree = tree.child(self.views_section(window, cx));
+        let (views_div, has_views) = self.views_section(&query, window, cx);
+        if query.is_empty() || has_views {
+            tree = tree.child(views_div);
+        }
         let (boundaries, has_boundaries) = self.boundary_sections(&query, window, cx);
         let references = self.reference_section(&query, cx);
         let linked = self.linked_section(&query, cx);
@@ -1753,6 +1856,7 @@ impl AppView {
         let show_empty = layers_search_is_empty(
             &query,
             has_boundaries,
+            has_views,
             references.is_some(),
             linked.is_some(),
             pointers.is_some(),
@@ -2046,9 +2150,16 @@ impl AppView {
             self.camera = [view.x + LEFT, view.y + TOP, view.zoom];
         }
     }
-    fn views_section(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        let open = self.section_open("views");
-        let views = self.session.project().views.clone();
+    fn views_section(&mut self, query: &str, window: &mut Window, cx: &mut Context<Self>) -> (Div, bool) {
+        let open = !query.is_empty() || self.section_open("views");
+        let views: Vec<_> = self
+            .session
+            .project()
+            .views
+            .iter()
+            .filter(|view| query.is_empty() || view.name.to_lowercase().contains(query))
+            .cloned()
+            .collect();
         let has_views = !views.is_empty();
         let t = crate::theme::tokens(cx);
         let mut body = div()
@@ -2175,7 +2286,7 @@ impl AppView {
         if open && has_views {
             section = section.child(body);
         }
-        section
+        (section, has_views)
     }
     pub(super) fn select_layer_boundary(&mut self, page_id: Uuid, size_id: Uuid, cx: &mut Context<Self>) {
         self.select_layer_boundary_with_modifiers(page_id, size_id, false, cx);
@@ -2793,7 +2904,7 @@ impl AppView {
         let items = reference_rows(
             &self.session.project().reference,
             query,
-            self.section_open("reference"),
+            !query.is_empty() || self.section_open("reference"),
         )?;
         let mut body = Self::item_section_body();
         for (id, label, icon_name) in items {
@@ -2814,7 +2925,7 @@ impl AppView {
             );
             body = body.child(row);
         }
-        Some(self.item_section("reference", "Reference", body, cx))
+        Some(self.item_section("reference", "Reference", query, body, cx))
     }
     fn linked_section(&mut self, query: &str, cx: &mut Context<Self>) -> Option<Div> {
         let mut linked = self
@@ -2857,6 +2968,7 @@ impl AppView {
                     .child(
                         layer_row_content(SharedString::from(format!("linked-row-{id}")))
                             .cursor_pointer()
+                            .hover(move |d| d.bg(t.surface_muted))
                             .tooltip(crate::ui::tip(format!("Linked element {name}")))
                             .child(icon("linked-copies", 12., t.muted))
                             .child(div().truncate().child(name))
@@ -2877,7 +2989,7 @@ impl AppView {
                     .tooltip(crate::ui::tip("Delete linked element"))),
             );
         }
-        Some(self.item_section("linked", "Linked", body, cx))
+        Some(self.item_section("linked", "Linked", query, body, cx))
     }
     fn pointer_section(&mut self, query: &str, cx: &mut Context<Self>) -> Option<Div> {
         let pointers = self
@@ -2918,9 +3030,9 @@ impl AppView {
             );
             body = body.child(row);
         }
-        Some(self.item_section("pointers", "Pointers", body, cx))
+        Some(self.item_section("pointers", "Pointers", query, body, cx))
     }
-    fn pointer_label(&self, pointer: &desegnos_core::Pointer) -> String {
+    pub(super) fn pointer_label(&self, pointer: &desegnos_core::Pointer) -> String {
         pointer_display_label(
             &pointer.comment,
             &self.endpoint_name(&pointer.from),
@@ -3140,14 +3252,14 @@ impl AppView {
                 selection.len() >= 2
                     && selection
                         .iter()
-                        .all(|hit| hit.page == selection[0].page)
+                        .all(|hit| hit.page == selection[0].page && hit.size == selection[0].size)
             }
             "ungroup" => self.ungroup_target().is_some(),
             "wrapInStack" => {
                 !selection.is_empty()
                     && selection
                         .iter()
-                        .all(|hit| hit.page == selection[0].page)
+                        .all(|hit| hit.page == selection[0].page && hit.size == selection[0].size)
             }
             "forward" | "backward" => !selection.is_empty(),
             "renameLayer" => selection.len() == 1 || self.boundary.is_some(),
@@ -4103,7 +4215,7 @@ mod tests {
         let generated = super::pointer_display_label("", "Crimson Block", "Azure Block");
         assert_eq!(generated, "Crimson Block → Azure Block");
         assert!(generated.to_lowercase().contains("→"));
-        assert!(!super::layers_search_is_empty("→", false, false, false, true));
+        assert!(!super::layers_search_is_empty("→", false, false, false, false, true));
 
         let multiline = super::pointer_display_label(
             "Open checkout\nHidden second line",
@@ -4118,27 +4230,35 @@ mod tests {
             false,
             false,
             false,
+            false,
             multiline.to_lowercase().contains("hidden"),
         ));
 
-        // Reference-only and linked-only matches suppress the empty state.
-        assert!(!super::layers_search_is_empty("ref", false, true, false, false));
-        assert!(!super::layers_search_is_empty("nav", false, false, true, false));
+        // Views-only, reference-only, and linked-only matches suppress the empty state.
+        assert!(!super::layers_search_is_empty("hero-view", false, true, false, false, false));
+        assert!(!super::layers_search_is_empty("ref", false, false, true, false, false));
+        assert!(!super::layers_search_is_empty("nav", false, false, false, true, false));
 
         // Truly unmatched query shows the empty state; clearing the query hides it.
-        assert!(super::layers_search_is_empty("zzznomatch", false, false, false, false));
-        assert!(!super::layers_search_is_empty("", false, false, false, false));
+        assert!(super::layers_search_is_empty("zzznomatch", false, false, false, false, false));
+        assert!(!super::layers_search_is_empty("", false, false, false, false, false));
     }
 }
 
 fn layers_search_is_empty(
     query: &str,
     has_boundaries: bool,
+    has_views: bool,
     has_references: bool,
     has_linked: bool,
     has_pointers: bool,
 ) -> bool {
-    !query.is_empty() && !has_boundaries && !has_references && !has_linked && !has_pointers
+    !query.is_empty()
+        && !has_boundaries
+        && !has_views
+        && !has_references
+        && !has_linked
+        && !has_pointers
 }
 
 fn pointer_display_label(comment: &str, from_name: &str, to_name: &str) -> String {

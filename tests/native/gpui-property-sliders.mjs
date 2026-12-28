@@ -46,7 +46,52 @@ export async function verifyPropertySliders({folder,path,input,shot,key,window,v
         `The editable ${name} value must be to the right of its label`);
     }
   }
-  const opacityLabel=phrase(fields,'Opacity');assert.ok(opacityLabel);
+  // DES-324: Tab transfers focus before the coupled dimension's browser
+  // readback arrives. A pristine focused field must adopt that new value.
+  const readSizeField = async (name, expected) => {
+    await shot('property-sliders');
+    const current = await words(screenshot,dock);
+    const label = phrase(current,name);
+    assert.ok(label, `Missing ${name} control`);
+    const value = current.find(w=>w.text===String(expected) && w.left>label.left+px(70)
+      && Math.abs(w.top-label.top)<px(6));
+    assert.ok(value, `${name} must display ${expected}`);
+    return {label,value};
+  };
+  const w0=await readSizeField('Width',260);
+  const h0=await readSizeField('Height',180);
+  // The aspect lock lives in the fixed-width layout rail beside both rows.
+  const lockPoint={x:right-px(51),y:Math.round((w0.label.top+h0.label.top)/2+w0.label.height/2)};
+  await input({action:'click',point:lockPoint});
+  await input({action:'click',point:{x:w0.value.left+w0.value.width/2,y:w0.value.top+w0.value.height/2}});
+  await key('a',['Control']);
+  await input({action:'text',text:'390'});
+  await key('Tab');
+  await delay(600);
+  await key('a',['Control']); await key('c',['Control']);
+  assert.equal(await clipboardText(),'270','Tab into Height must adopt proportional readback');
+  await key('Right');
+  const h1=await readSizeField('Height',270);
+  await input({action:'click',point:{x:h1.value.left+h1.value.width/2,y:h1.value.top+h1.value.height/2}});
+  await key('a',['Control']);
+  await input({action:'text',text:'180'});
+  await key('Tab',['Shift']);
+  await delay(600);
+  await key('a',['Control']); await key('c',['Control']);
+  assert.equal(await clipboardText(),'260','Shift+Tab into Width must adopt proportional readback');
+  await key('Right');
+  await input({action:'click',point:{x:pixels.x+pixels.width/2,y:pixels.y+pixels.height/2}});
+  await delay(200);
+  // Undo twice and leave the initial dimensions/lock for the other tests.
+  await key('z',['Control']); await delay(300);
+  await readSizeField('Width',390); await readSizeField('Height',270);
+  await key('z',['Control']); await delay(300);
+  await readSizeField('Width',260); await readSizeField('Height',180);
+  await input({action:'click',point:lockPoint});
+  await delay(200);
+  await shot('property-sliders');
+  const settledFields=await words(screenshot,dock);
+  const opacityLabel=phrase(settledFields,'Opacity');assert.ok(opacityLabel);
   const opacityText = {
     left:Math.floor(opacityLabel.left+px(76)),right:Math.floor(opacityLabel.left+px(134)),
     top:Math.floor(opacityLabel.top-px(7)),bottom:Math.ceil(opacityLabel.top+px(18)),

@@ -157,7 +157,20 @@ fn legacy_projection_validates_mixed_slots_and_preserves_actual_canvas_artwork()
             .exists()
     );
     assert_eq!(prepared.code.html, live.html);
-    assert_eq!(prepared.code.css, live.css);
+    // `prepared.code.css` preserves editable source without transient render-pass defaults;
+    // `live.css` appends the lowest-priority page background layer for live canvas rendering.
+    assert!(
+        live.css.contains("@layer desegnos-page-background{:where(:root){color-scheme:light;}:where(body){background-color:#ffffff;}}"),
+        "live canvas CSS must materialize default white page background: {}",
+        live.css
+    );
+    let live_without_bg_layer = live
+        .css
+        .strip_prefix("@layer desegnos-page-background;\n")
+        .unwrap_or(&live.css)
+        .strip_suffix("\n@layer desegnos-page-background{:where(:root){color-scheme:light;}:where(body){background-color:#ffffff;}}\n")
+        .unwrap_or(&live.css);
+    assert_eq!(prepared.code.css, live_without_bg_layer);
     assert!(prepared.code.css.starts_with(css));
     assert!(!prepared.code.html.contains("data-desegnos-model>"));
     assert!(

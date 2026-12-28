@@ -1,3 +1,5 @@
+import io
+import json
 from pathlib import Path
 from runpy import run_path
 import unittest
@@ -111,9 +113,137 @@ class RepoPolicyTests(unittest.TestCase):
         required = sorted(policy["REQUIRED_TESTS"])
         passed = [f"test {name} ... ok" for name in required]
         policy["check_tests"]("\n".join(passed))
+        # Verify EVERY required test (including harness mount, non-canvas shortcuts, and Style Guide contrast)
+        # causes a deterministic failure when omitted individually.
+        for idx, missing_name in enumerate(required):
+            without_one = passed[:idx] + passed[idx + 1 :]
+            with self.subTest(omitted=missing_name), self.assertRaisesRegex(ValueError, missing_name):
+                policy["check_tests"]("\n".join(without_one))
         for line in ("", f"test {required[0]} ... ignored", f"test {required[0]} ... FAILED", "test renamed ... ok"):
             with self.subTest(line=line), self.assertRaisesRegex(ValueError, required[0]):
                 policy["check_tests"]("\n".join([*passed[1:], line]))
+
+    def test_warnings_gate_blocks_first_party_and_allows_upstream_separately(self):
+        def msg(pkg_id, level, code, file_name, line_start, text):
+            return json.dumps({
+                "reason": "compiler-message",
+                "package_id": pkg_id,
+                "target": {"name": "sample", "kind": ["lib"]},
+                "message": {
+                    "level": level,
+                    "code": {"code": code} if code else None,
+                    "message": text,
+                    "spans": [{"file_name": file_name, "line_start": line_start, "is_primary": True}],
+                    "rendered": f"warning: {text}",
+                },
+            })
+
+        finished_ok = json.dumps({"reason": "build-finished", "success": True})
+        finished_fail = json.dumps({"reason": "build-finished", "success": False})
+
+        # Upstream warning alone passes and is reported separately.
+        buf = io.StringIO()
+        upstream_stream = "\n".join([
+            msg("registry+https://github.com/rust-lang/crates.io-index#some-dep@1.0.0", "warning", "deprecated", "src/lib.rs", 10, "deprecated item"),
+            finished_ok,
+        ])
+        counts = policy["check_warnings"](upstream_stream, stream=buf)
+        self.assertEqual(counts, {"first_party": 0, "upstream": 1})
+        self.assertIn("Upstream/dependency warnings (1, informational)", buf.getvalue())
+
+        # First-party warning fails with actionable details.
+        buf = io.StringIO()
+        first_party_stream = "\n".join([
+            msg("path+file:///repo/crates/desegnos-desktop#0.3.0", "warning", "dead_code", "crates/desegnos-desktop/src/lib.rs", 42, "function `old` is never used"),
+            finished_ok,
+        ])
+        with self.assertRaisesRegex(ValueError, "Found 1 first-party compiler warning"):
+            policy["check_warnings"](first_party_stream, stream=buf)
+        self.assertIn("First-party compiler warnings (1)", buf.getvalue())
+
+        # Failed or truncated build never passes even with 0 warnings.
+        with self.assertRaisesRegex(ValueError, "build-finished"):
+            policy["check_warnings"](finished_fail, stream=io.StringIO())
+        with self.assertRaisesRegex(ValueError, "build-finished"):
+            policy["check_warnings"]("", stream=io.StringIO())
+
+    def test_ui_hygiene_passes_on_live_repo_and_rejects_regressions(self):
+        import tempfile
+
+        repo_root = Path(__file__).resolve().parents[1]
+        policy["check_ui_hygiene"](repo_root)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            wf = root / ".github/workflows"
+            wf.mkdir(parents=True)
+            # Every non-executing or UI-excluding checks.yml variant must FAIL!
+            for bad_workflow in (
+                "run: cargo check -p desegnos-ui\nrun: cargo test -p desegnos-core\n",
+                "run: cargo test --no-run -p desegnos-ui\n",
+                "run: cargo test --workspace --exclude desegnos-ui\n",
+                "run: echo cargo test -p desegnos-ui\n",
+                "run: cargo test -p desegnos-ui -- --ignored\n",
+                "run: cargo test -p desegnos-ui -- --list\n",
+                "run: cargo test --doc -p desegnos-ui\n",
+                "run: cargo test -p desegnos-ui single_filter\n",
+            ):
+                (wf / "checks.yml").write_text(bad_workflow, "utf-8")
+                with self.subTest(bad_workflow=bad_workflow), self.assertRaisesRegex(ValueError, "-p desegnos-ui"):
+                    policy["check_ui_hygiene"](root)
+
+            (wf / "checks.yml").write_text("run: cargo test -p desegnos-core -p desegnos-ui\n", "utf-8")
+            ui_dir = root / "crates/desegnos-ui/src"
+            ui_dir.mkdir(parents=True)
+            app_dir = ui_dir / "app"
+            app_dir.mkdir(parents=True)
+            sample = ui_dir / "bad_panel.rs"
+            for bad, expected in (
+                ('fn render() -> String { format!("{:?}", kind) }', "Debug"),
+                ('fn render() -> String { format!("{:#?}", kind) }', "Debug"),
+                ('fn render() -> String { format!("Type: {:?}", kind) }', "Debug"),
+                ('fn render() -> String { format!("{kind:?}") }', "Debug"),
+                ('fn render() -> String { format!( "{:?}", kind) }', "Debug"),
+                ('fn render() -> String { format!(r#"{:?}"#, kind) }', "Debug"),
+                ('fn render() -> String { format!("{:>10?}", kind) }', "Debug"),
+                ('fn render() -> String { format! { "{:?}", kind } }', "Debug"),
+                ('fn render() -> String { format!["{:?}", kind] }', "Debug"),
+                ('fn render() -> String { format!("A \u00b7 B") }', "Middot"),
+                ('#[cfg(test)]\nmod t { fn ok() { let _ = format!("{:?}", 1); } }\nfn prod() -> String { format!("{:?}", 2) }\n', "Debug"),
+                ('fn label() -> &\'static str { "\u2713 Selected" }', "checkmark"),
+                ('fn radio() -> &\'static str { "\u25cb Unselected" }', "radio"),
+                ('fn close(cx: &App) { close_button("x", cx).tooltip(tip("X")); }', "already sets"),
+            ):
+                sample.write_text(bad, "utf-8")
+                with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, expected):
+                    policy["check_ui_hygiene"](root)
+
+            # New middot join inside a previously-legacy file (`app/properties.rs`) must ALSO fail!
+            sample.write_text("fn ok() {}\n", "utf-8")
+            props = app_dir / "properties.rs"
+            props.write_text('fn bad_new_label() -> String { format!("A \u00b7 B") }\n', "utf-8")
+            with self.assertRaisesRegex(ValueError, "Middot"):
+                policy["check_ui_hygiene"](root)
+            props.unlink()
+
+            # Debug formatting inside #[cfg(test)] is allowed.
+            sample.write_text('fn ok() {}\n#[cfg(test)]\nmod t { fn dbg() { let _ = format!("{:?}", 1); } }\n', "utf-8")
+            (ui_dir / "ui.rs").write_text(
+                "\n".join(
+                    f"{fn_sig}) {{ div() }}"
+                    for fn_sig in (
+                        "pub fn icon_action(",
+                        "pub fn close_button_with_tip(",
+                        "pub fn section_add_button(",
+                        "pub fn dock_link_action(",
+                        "pub fn segmented_button_roving(",
+                        "pub fn tab(",
+                    )
+                ),
+                "utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "focusable"):
+                policy["check_ui_hygiene"](root)
 
 
 if __name__ == "__main__":

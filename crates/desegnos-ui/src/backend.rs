@@ -384,6 +384,8 @@ fn spawn_response_reader(
 
 pub struct Backend {
     host: Option<desegnos_desktop::host::AppHandle>,
+    #[cfg(test)]
+    mock: Option<Arc<dyn Fn(&str, &Value) -> Reply + Send + Sync>>,
     input: Option<ChildStdin>,
     child: Option<Child>,
     next: AtomicU64,
@@ -419,6 +421,8 @@ impl Backend {
             .map_err(anyhow::Error::msg)?;
             return Ok(Self {
                 host: Some(host),
+                #[cfg(test)]
+                mock: None,
                 input: None,
                 child: None,
                 next: AtomicU64::new(1),
@@ -453,6 +457,8 @@ impl Backend {
         spawn_response_reader(output, pending.clone(), events, wake.clone())?;
         Ok(Self {
             host: None,
+            #[cfg(test)]
+            mock: None,
             input: Some(input),
             child: Some(child),
             next: AtomicU64::new(1),
@@ -461,6 +467,27 @@ impl Backend {
             executable,
             events: receive_events,
         })
+    }
+
+    #[cfg(test)]
+    pub fn mock(handler: impl Fn(&str, &Value) -> Reply + Send + Sync + 'static) -> Self {
+        let (_events_tx, events) = mpsc::channel();
+        Self {
+            host: None,
+            mock: Some(Arc::new(handler)),
+            input: None,
+            child: None,
+            next: AtomicU64::new(1),
+            pending: Pending::default(),
+            wake: Arc::new(WakeSignal::new()),
+            executable: PathBuf::new(),
+            events,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn is_mock(&self) -> bool {
+        self.mock.is_some()
     }
 
     pub fn wake_signal(&self) -> Arc<WakeSignal> {
@@ -531,6 +558,12 @@ impl Backend {
         picture_cache: Option<PictureCache>,
     ) -> Receiver<Reply> {
         let (send, receive) = mpsc::channel();
+        #[cfg(test)]
+        if let Some(handler) = &self.mock {
+            let _ = send.send(handler(command, &args));
+            self.wake.signal();
+            return receive;
+        }
         if let Some(app) = &self.host {
             let wake = self.wake.clone();
             desegnos_desktop::dispatch_in_process(
@@ -1135,6 +1168,7 @@ mod tests {
         let (_, events) = mpsc::channel();
         let mut backend = Backend {
             host: None,
+            mock: None,
             input,
             child: Some(child),
             next: AtomicU64::new(1),

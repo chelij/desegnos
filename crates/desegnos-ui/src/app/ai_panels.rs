@@ -440,11 +440,12 @@ impl AppView {
                 cx,
             ));
         }
+        let testing_ai = self.command_in_flight("test_ai_access");
         actions = actions.child(self.panel_button(
             "ai-test",
-            "Test connection",
+            if testing_ai { "Testing…" } else { "Test connection" },
             false,
-            pending_sign_in || ai["readiness"]["canTest"] != true,
+            pending_sign_in || testing_ai || ai["readiness"]["canTest"] != true,
             |s, _, cx| s.invoke("test_ai_access", json!({}), cx),
             cx,
         ));
@@ -476,35 +477,63 @@ impl AppView {
             credential["configured"] != true || replacing
         };
         if show_storage {
-            let mut keeps = crate::ui::segmented_track(cx).w_full();
-            for (value, label) in [
+            let keep_choices = [
                 ("system", "Save securely on this device"),
                 ("session", "Current session only"),
-            ] {
+            ];
+            let current_val = if uses_chatgpt {
+                chatgpt_storage.as_str()
+            } else {
+                storage.as_str()
+            };
+            let active_keep = keep_choices.iter().position(|(v, _)| *v == current_val).unwrap_or(0);
+            let (keep_handles, keep_disabled) = self.roving_handles(
+                if uses_chatgpt { "ai-keep-chatgpt" } else { "ai-keep-key" },
+                &["system", "session"],
+                active_keep,
+                &[false, false],
+                cx,
+            );
+            let mut keeps = crate::ui::segmented_track(cx).w_full();
+            for (idx, (value, label)) in keep_choices.into_iter().enumerate() {
                 let current = if uses_chatgpt {
                     chatgpt_storage.clone()
                 } else {
                     storage.clone()
                 };
                 let chatgpt = uses_chatgpt;
-                keeps = keeps.child(
-                    crate::ui::segmented_button(
-                        SharedString::from(format!("ai-keep-{value}")),
-                        label,
-                        current == value,
-                        crate::theme::CONTROL_SM,
-                        cx,
-                    )
-                    .on_click(cx.listener(move |s, _, _, cx| {
+                let btn = crate::ui::segmented_button(
+                    SharedString::from(format!("ai-keep-{value}")),
+                    label,
+                    current == value,
+                    crate::theme::CONTROL_SM,
+                    cx,
+                )
+                .on_click(cx.listener(move |s, _, _, cx| {
+                    let key = if chatgpt {
+                        "ai-chatgpt-storage"
+                    } else {
+                        "ai-key-storage"
+                    };
+                    s.cache.insert(key.into(), json!(value));
+                    cx.notify();
+                }));
+                keeps = keeps.child(Self::attach_roving_keys(
+                    btn,
+                    idx,
+                    keep_handles.clone(),
+                    keep_disabled.clone(),
+                    move |s, target, _, cx| {
                         let key = if chatgpt {
                             "ai-chatgpt-storage"
                         } else {
                             "ai-key-storage"
                         };
-                        s.cache.insert(key.into(), json!(value));
+                        s.cache.insert(key.into(), json!(keep_choices[target].0));
                         cx.notify();
-                    })),
-                );
+                    },
+                    cx,
+                ));
             }
             content = content.child(keeps);
         }
@@ -1109,28 +1138,49 @@ impl AppView {
             window,
             cx,
         ));
+        let img_keep_choices = [("system", "Secure storage"), ("session", "This session")];
+        let active_img_keep = img_keep_choices.iter().position(|(v, _)| storage == *v).unwrap_or(0);
+        let (img_handles, img_disabled) = self.roving_handles(
+            "ai-image-keep",
+            &["system", "session"],
+            active_img_keep,
+            &[false, false],
+            cx,
+        );
         let mut keeps = crate::ui::segmented_track(cx).w_full();
-        for (value, label) in [("system", "Secure storage"), ("session", "This session")] {
-            keeps = keeps.child(
-                crate::ui::segmented_button(
-                    SharedString::from(format!("ai-image-keep-{value}")),
-                    label,
-                    storage == value,
-                    crate::theme::CONTROL_SM,
-                    cx,
-                )
-                .on_click(cx.listener(move |s, _, _, cx| {
-                    s.cache.insert("ai-image-key-storage".into(), json!(value));
+        for (idx, (value, label)) in img_keep_choices.into_iter().enumerate() {
+            let btn = crate::ui::segmented_button(
+                SharedString::from(format!("ai-image-keep-{value}")),
+                label,
+                storage == value,
+                crate::theme::CONTROL_SM,
+                cx,
+            )
+            .on_click(cx.listener(move |s, _, _, cx| {
+                s.cache.insert("ai-image-key-storage".into(), json!(value));
+                cx.notify();
+            }));
+            keeps = keeps.child(Self::attach_roving_keys(
+                btn,
+                idx,
+                img_handles.clone(),
+                img_disabled.clone(),
+                move |s, target, _, cx| {
+                    s.cache
+                        .insert("ai-image-key-storage".into(), json!(img_keep_choices[target].0));
                     cx.notify();
-                })),
-            );
+                },
+                cx,
+            ));
         }
         features = features.child(keeps);
+        let image_key_empty = self.fields.value("image-key", cx).trim().is_empty();
+        let setting_key = self.command_in_flight("set_ai_key");
         let row = div().flex().flex_wrap().gap_2().child(self.panel_button(
             "ai-connect-image-key",
             "Connect image key",
             false,
-            false,
+            image_key_empty || setting_key,
             |s, _, cx| {
                 let key = s.fields.value("image-key", cx);
                 if key.trim().is_empty() {

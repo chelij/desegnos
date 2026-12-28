@@ -1,0 +1,58 @@
+name: DES-322 native warning verification
+on:
+  push:
+    branches: [review/des-322-warning-check-20261228]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  warnings:
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, target: x86_64-unknown-linux-gnu }
+          - { os: macos-15, target: aarch64-apple-darwin }
+          - { os: macos-15-intel, target: x86_64-apple-darwin }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install Linux desktop headers
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libdbus-1-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcb-randr0-dev libxcb-render0-dev libxcb-xinput-dev libvulkan-dev
+      - name: Prepare pinned Rust and GPUI
+        run: |
+          rustup toolchain install
+          rustup target add ${{ matrix.target }}
+          rustc -vV
+          node scripts/prepare-gpui.mjs
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: des322-${{ matrix.target }}
+      - name: Normal workspace and all targets (default features)
+        run: |
+          set -o pipefail
+          cargo check --locked --workspace --all-targets --message-format=json | python scripts/check-repo-policy.py warnings
+      - name: Workspace all targets and all features
+        run: |
+          set -o pipefail
+          cargo check --locked --workspace --all-targets --all-features --message-format=json | python scripts/check-repo-policy.py warnings
+      - name: Desktop alternate features
+        run: |
+          set -o pipefail
+          cargo check --locked -p desegnos-desktop --no-default-features --all-targets --message-format=json | python scripts/check-repo-policy.py warnings

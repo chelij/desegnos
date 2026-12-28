@@ -555,11 +555,87 @@ impl<'a> CascadeLens<'a> {
         }
     }
 
+    /// Returns all winning default-state declarations for `id` along with their
+    /// cascade priority keys, so shorthand/longhand precedence can be resolved
+    /// accurately across rules.
+    pub(crate) fn declarations_with_priorities(
+        &self,
+        id: Uuid,
+    ) -> (
+        BTreeMap<String, CascadeDeclaration>,
+        BTreeMap<String, CascadePriority>,
+    ) {
+        let (html, css) = self.html_css();
+        let (resolved_map, priorities, local_vars) = match self.source {
+            LensSource::Shared(code) => {
+                let (mut vals, mut prios, mut vars) = self.container_geometry.map_or_else(
+                    || layer_base_declarations_priorities_and_vars(code, self.viewport_width_px),
+                    |geometry| {
+                        crate::authored_geometry::measured_layer_declarations(
+                            code,
+                            id,
+                            self.viewport_width_px,
+                            geometry,
+                        )
+                    },
+                );
+                (
+                    vals.remove(&id).unwrap_or_default(),
+                    prios.remove(&id).unwrap_or_default(),
+                    vars.remove(&id).unwrap_or_default(),
+                )
+            }
+            LensSource::Borrowed { .. } => {
+                let (mut vals, mut prios, mut vars) =
+                    cascade_declarations_priorities_and_vars_for_width(
+                        html,
+                        css,
+                        self.viewport_width_px,
+                    );
+                (
+                    vals.remove(&id).unwrap_or_default(),
+                    prios.remove(&id).unwrap_or_default(),
+                    vars.remove(&id).unwrap_or_default(),
+                )
+            }
+        };
+        let mut out = BTreeMap::new();
+        let raw_map = self.raw_layer_declarations(id);
+        for (prop, val) in resolved_map {
+            let raw_value = raw_map.get(&prop).cloned().unwrap_or_else(|| val.clone());
+            let resolved_value = if has_css_var_function(&val) {
+                resolve_css_vars(&val, &local_vars)
+            } else {
+                val
+            };
+            let origin = Self::origin_for(
+                css,
+                id,
+                CascadeState::Default,
+                &prop,
+                priorities.get(&prop).copied(),
+            );
+            out.insert(
+                prop.clone(),
+                CascadeDeclaration {
+                    property: prop,
+                    raw_value: strip_css_important(&raw_value).to_owned(),
+                    resolved_value: strip_css_important(&resolved_value).to_owned(),
+                    origin,
+                },
+            );
+        }
+        (out, priorities)
+    }
+
     /// Returns all winning declarations for `(id, state)` at `viewport_width_px`.
     ///
     /// For pseudo-states (`Hover`, `Focus`, etc.), returns only declarations active
     /// in that pseudo-state (layered over `Default` consumers as needed).
     pub fn declarations(&self, id: Uuid, state: CascadeState) -> BTreeMap<String, CascadeDeclaration> {
+        if state.to_interaction().is_none() {
+            return self.declarations_with_priorities(id).0;
+        }
         let (html, css) = self.html_css();
         let mut out = BTreeMap::new();
         let (resolved_map, priorities, local_vars) = match self.source {
@@ -962,11 +1038,12 @@ impl<'a> CascadeLens<'a> {
     /// Resolves a layer's rest [`ElementStyle`] directly from the cascade AST.
     pub fn element_style(&self, id: Uuid, base: &ElementStyle) -> ElementStyle {
         if let (LensSource::Shared(code), Some(geometry)) = (&self.source, self.container_geometry) {
-            let (mut values, _, _) = crate::authored_geometry::measured_layer_declarations(
+            let (mut values, mut prios, _) = crate::authored_geometry::measured_layer_declarations(
                 code, id, self.viewport_width_px, geometry,
             );
             let mut style = base.clone();
             let values = values.remove(&id).unwrap_or_default();
+            let id_prios = prios.remove(&id);
             // The projected base can contain declarations from static query
             // evaluation. Reset properties that cease to have a winner.
             if let Some(static_values) = code.cached_declarations_for_width(self.viewport_width_px).get(&id) {
@@ -977,7 +1054,7 @@ impl<'a> CascadeLens<'a> {
                 resets.retain(|property, _| static_values.contains_key(property) && !values.contains_key(property));
                 crate::authored_geometry::apply_css_style_changes(None, &resets, &mut style, None);
             }
-            crate::authored_geometry::apply_css_style_changes(None, &values, &mut style, None);
+            crate::authored_geometry::apply_css_style_changes_with_priorities(None, &values, id_prios.as_ref(), &mut style, None);
             if self.html_css().1.contains("--desegnos-fill-base-"){crate::document_fills::project_base_fill(self,id,&mut style);}
             return style;
         }
@@ -999,7 +1076,7 @@ impl<'a> CascadeLens<'a> {
         if style.references.fill.is_some() || style.references.stroke.is_some()
             || style.references.text_colour.is_some()
         {
-            let (mut declarations, _, _) = match self.source {
+            let (mut declarations, mut prios, _) = match self.source {
                 LensSource::Shared(code) => {
                     layer_base_declarations_priorities_and_vars(code, self.viewport_width_px)
                 }
@@ -1007,13 +1084,18 @@ impl<'a> CascadeLens<'a> {
                     cascade_declarations_priorities_and_vars_for_width(html, css, self.viewport_width_px)
                 }
             };
+            let id_prios = prios.remove(&id);
             if let Some(mut values) = declarations.remove(&id) {
                 values.retain(|property, _| matches!(property.as_str(),
                     "background" | "background-color" | "background-image" | "border-color"
                     | "border-top-color" | "border-right-color" | "border-bottom-color"
-                    | "border-left-color" | "border" | "border-top" | "border-right" | "border-bottom" | "border-left" | "color"
+                    | "border-left-color" | "border" | "border-top" | "border-right"
+                    | "border-bottom" | "border-left" | "border-style" | "border-top-style"
+                    | "border-right-style" | "border-bottom-style" | "border-left-style"
+                    | "border-width" | "border-top-width" | "border-right-width"
+                    | "border-bottom-width" | "border-left-width" | "color"
                 ));
-                crate::authored_geometry::apply_css_style_changes(None, &values, &mut style, None);
+                crate::authored_geometry::apply_css_style_changes_with_priorities(None, &values, id_prios.as_ref(), &mut style, None);
             }
         }
         if self.html_css().1.contains("--desegnos-fill-base-"){crate::document_fills::project_base_fill(self,id,&mut style);}
@@ -1484,10 +1566,12 @@ impl CascadeWriter {
             .map_err(crate::Error)? { candidate.css = css; }
         let marker_value = markers.into_iter().collect::<Vec<_>>().join(" ");
         candidate.html = crate::code_index::patch_layer_attributes(&code.html, id, &[("data-desegnos-state-off", Some(&marker_value))])?;
-        let old = SharedPageCode::new(code.clone());
+        let old_raw = SharedPageCode::new(code.clone());
+        let old = crate::document_box_stroke_base(&old_raw, id).unwrap_or(old_raw);
         let old_lens = CascadeLens::from_shared(&old, viewport_width_px);
         let old_lens = if let Some(geometry) = geometry { old_lens.with_container_geometry(geometry) } else { old_lens };
-        let new = SharedPageCode::new(candidate.clone());
+        let new_raw = SharedPageCode::new(candidate.clone());
+        let new = crate::document_box_stroke_base(&new_raw, id).unwrap_or(new_raw);
         let lens = CascadeLens::from_shared(&new, viewport_width_px);
         let lens = if let Some(geometry) = geometry { lens.with_container_geometry(geometry) } else { lens };
         // The source edit must really remove the state declaration. Do not

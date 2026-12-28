@@ -740,3 +740,25 @@ diff --git a/src/input/state.rs b/src/input/state.rs
 +        assert_eq!(normalized_ime_offset(marked,5,false),7);
 +    }
 +}
+diff --git a/src/highlighter/diagnostics.rs b/src/highlighter/diagnostics.rs
+--- a/src/highlighter/diagnostics.rs
++++ b/src/highlighter/diagnostics.rs
+@@ -1,7 +1,6 @@
+ use std::{
+     cmp::Ordering,
+     ops::{Deref, Range},
+-    usize,
+ };
+ 
+ use gpui::{px, App, HighlightStyle, Hsla, SharedString, UnderlineStyle};
+diff --git a/src/highlighter/highlighter.rs b/src/highlighter/highlighter.rs
+--- a/src/highlighter/highlighter.rs
++++ b/src/highlighter/highlighter.rs
+@@ -8,7 +8,6 @@ use ropey::{ChunkCursor, Rope};
+ use std::{
+     collections::{BTreeSet, HashMap},
+     ops::Range,
+-    usize,
+ };
+ use sum_tree::Bias;
+ use tree_sitter::{

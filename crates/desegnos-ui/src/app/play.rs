@@ -663,7 +663,20 @@ impl AppView {
         let Some((boundary, size)) = target else {
             return;
         };
+        if self.cef_inline_editing() {
+            self.inline_deferred_mode = Some(("play", self.session.project().id));
+            self.commit_inline_text(cx);
+            return;
+        }
         self.flush_properties(cx);
+        if self.has_pending_edit_project() {
+            self.deferred_mode_after_edit = Some(("play", self.session.project().id));
+            return;
+        }
+        self.prepare_mode_or_tool_transition(cx);
+        if self.project_find_open() {
+            self.cache.insert("project-find-open".into(), json!(false));
+        }
         let needs_browser = self
             .session
             .project()
@@ -1199,7 +1212,7 @@ impl AppView {
                             div()
                                 .min_w(px(0.))
                                 .truncate()
-                                .child(format!("Playing {} · {}", page.name, size.label)),
+                                .child(format!("Playing {} ({})", page.name, size.label)),
                         )
                         .child(
                             div()
@@ -1216,7 +1229,14 @@ impl AppView {
                                 .text_color(t.accent_ink)
                                 .text_size(px(crate::theme::TEXT_XS))
                                 .cursor_pointer()
+                                .focusable()
+                                .tab_stop(true)
+                                .focus(move |s| s.border_color(t.accent_ink))
                                 .hover(move |d| d.bg(t.selected))
+                                .tooltip(crate::ui::tip(actions::action_tooltip(
+                                    "play",
+                                    "Stop playing",
+                                )))
                                 .child("Stop")
                                 .on_click(cx.listener(|s, _, w, cx| s.toggle_play(w, cx))),
                         ),

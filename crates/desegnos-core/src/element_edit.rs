@@ -895,6 +895,62 @@ impl Project {
         }
         let layers = document.layer_index()?;
         let owner = layers.get(patch.id).ok_or_else(|| Error("This document layer no longer exists.".into()))?;
+        if owner.virtual_group {
+            ensure(owner.editor_locked != Some(true) || patch.locked == Some(false),
+                "Unlock this layer before changing it.")?;
+            ensure(layers.editor_parent(patch.id).is_none_or(|parent| !layers.locked_by_ancestry(parent)),
+                "Unlock the layer's parent before changing it.")?;
+            ensure(
+                patch.rect.is_none()
+                    && patch.rotation.is_none()
+                    && patch.style.is_none()
+                    && patch.text.is_none()
+                    && patch.url.is_none()
+                    && patch.path.is_none()
+                    && patch.source.is_none()
+                    && patch.language.is_none()
+                    && patch.image.is_none()
+                    && patch.layout.is_none(),
+                "Edit a group's layers individually or convert it to a Stack to style the group container.",
+            )?;
+            let id = patch.id;
+            let mut before = crate::document_layers::editor_document_layer(self, layout, id)?;
+            let rename = patch.name.is_some();
+            let lock = patch.locked.is_some();
+            let visibility = patch.visible.is_some();
+            let ratio_lock = patch.aspect_ratio_locked;
+            let update_image_note = patch.image_source.is_some();
+            patch.apply(&mut before)?;
+            let source = layout.code().expect("document layout").clone();
+            if rename || lock || visibility || ratio_lock.is_some() {
+                let mut metadata = source.private_layer_metadata().clone();
+                let properties = metadata.entry(id).or_default();
+                if properties.kind.is_none() {
+                    properties.kind = Some("group".into());
+                }
+                if rename {
+                    properties.label = Some(before.name.unwrap_or_default());
+                }
+                if lock {
+                    properties.locked = Some(before.locked);
+                }
+                if visibility {
+                    properties.visible = Some(before.visible);
+                    properties.logical_hidden = Some(!before.visible);
+                }
+                if let Some(locked) = ratio_lock {
+                    properties.aspect_ratio_locked = locked.then_some(true);
+                }
+                let mut transaction = crate::DocTransaction::begin(&source);
+                transaction.replace_private_layer_metadata(metadata)?;
+                self.commit_layout_document(page, size, &source, transaction)?;
+            }
+            if update_image_note {
+                self.document_layer_notes.entry(size).or_default().entry(id).or_default()
+                    .image_source = before.meta.image_source;
+            }
+            return Ok(());
+        }
         let document_icon=owner.ui_icon;
         let managed_embed = owner.embed_page.is_some();
         let isolated_name = owner.isolated_name;
@@ -963,6 +1019,7 @@ impl Project {
         let rename = patch.name.is_some();
         let lock = patch.locked.is_some();
         let visibility = patch.visible.is_some();
+        let ratio_lock = patch.aspect_ratio_locked;
         let rotation = patch.rotation;
         let edits_snippet = patch.source.is_some() || patch.language.is_some();
         patch.apply(&mut after)?;
@@ -1114,15 +1171,27 @@ impl Project {
             if let Some(align)=box_align.as_deref(){*code=crate::document_vector::set_box_stroke_align(code,id,layout_width,align)?;}
             Ok(())
         })?;
-        if rename && private_name || lock && private_lock || visibility && private_visibility {
+        if rename && private_name || lock && private_lock || visibility && private_visibility || ratio_lock.is_some() {
             let mut metadata = source.private_layer_metadata().clone();
-            let properties = metadata.get_mut(&id).expect("private layer metadata");
-            if rename && private_name { properties.label = Some(after.name.unwrap_or_default()); }
-            if lock && private_lock { properties.locked = Some(after.locked); }
-            if visibility && private_visibility {
-                properties.visible = Some(after.visible);
-                if source.logical_groups().contains_key(&id) {
-                    properties.logical_hidden = Some(!after.visible);
+            if rename && private_name || lock && private_lock || visibility && private_visibility {
+                let properties = metadata.get_mut(&id).expect("private layer metadata");
+                if rename && private_name { properties.label = Some(after.name.unwrap_or_default()); }
+                if lock && private_lock { properties.locked = Some(after.locked); }
+                if visibility && private_visibility {
+                    properties.visible = Some(after.visible);
+                    if source.logical_groups().contains_key(&id) {
+                        properties.logical_hidden = Some(!after.visible);
+                    }
+                }
+            }
+            if let Some(locked) = ratio_lock {
+                if locked {
+                    metadata.entry(id).or_default().aspect_ratio_locked = Some(true);
+                } else if let Some(properties) = metadata.get_mut(&id) {
+                    properties.aspect_ratio_locked = None;
+                    if properties.is_empty() {
+                        metadata.remove(&id);
+                    }
                 }
             }
             transaction.replace_private_layer_metadata(metadata)?;
@@ -2061,21 +2130,52 @@ impl Project {
     ) -> Result<(BTreeSet<Uuid>, Option<crate::PageCode>)> {
         if layout.elements().is_empty() && let Some(code) = layout.code() {
             let layers = code.layer_index()?;
-            let deleted = layers.editor_subtree(ids)?;
+            let mut deleted = layers.editor_subtree(ids)?;
+            if !code.logical_groups().is_empty() {
+                let dom = dom_query::Document::from(code.html.as_str());
+                loop {
+                    let mut expanded = false;
+                    for (&group_id, members) in code.logical_groups() {
+                        if !deleted.contains(&group_id)
+                            && members.iter().all(|member| deleted.contains(member))
+                            && (layers.get(group_id).is_some_and(|e| e.virtual_group)
+                                || dom
+                                    .select(&format!(r#"[data-d="{group_id}"]"#))
+                                    .nodes()
+                                    .first()
+                                    .is_some_and(|node| {
+                                        node.attr("data-d-group").as_deref() == Some("group")
+                                    }))
+                        {
+                            deleted.insert(group_id);
+                            expanded = true;
+                        }
+                    }
+                    if !expanded {
+                        break;
+                    }
+                }
+            }
             ensure(deleted.iter().all(|id| !layers.locked_by_ancestry(*id)),
                 "Unlock the selected artwork before cutting or removing it.")?;
-            let retained = layers.document_order().iter().copied()
-                .filter(|id| !deleted.contains(id)).collect();
+            let dom_deleted: BTreeSet<Uuid> = deleted
+                .iter()
+                .copied()
+                .filter(|id| !layers.get(*id).is_some_and(|e| e.virtual_group))
+                .collect();
+            let retained: BTreeSet<Uuid> = layers.document_order().iter().copied()
+                .filter(|id| !deleted.contains(id) && !layers.get(*id).is_some_and(|e| e.virtual_group))
+                .collect();
             let mut working = (**code).clone();
             if working.html.contains("data-d-vector-clip") {
-                for &id in &deleted {
+                for &id in &dom_deleted {
                     if crate::document_vector_path(&working, id, crate::DocumentVector::Clip)?.is_some() {
                         working = crate::set_document_clip(&working, id, None)?;
                     }
                 }
             }
-            let removed_html = crate::code_index::remove_authored_elements(&working.html, &deleted, &retained)?;
-            let after = crate::code_index::clean_removed_code_with_source(&working, removed_html, &deleted, source).map(|mut code|{
+            let removed_html = crate::code_index::remove_authored_elements(&working.html, &dom_deleted, &retained)?;
+            let after = crate::code_index::clean_removed_code_with_source(&working, removed_html, &dom_deleted, source).map(|mut code|{
                 crate::document_mask::cleanup_unused_modifier_rules(&mut code);code
             });
             return Ok((deleted, after));
@@ -2247,8 +2347,12 @@ impl Project {
                 }
                 true
             }).map(|id| (page, size, id)).collect();
-            group_parent_anchors=copy_group_parent_anchors(&code.html,
-                &roots.iter().map(|&(_,_,id)|id).collect::<Vec<_>>())?;
+            let dom_roots: Vec<Uuid> = roots
+                .iter()
+                .map(|&(_, _, id)| id)
+                .filter(|id| !index.get(*id).is_some_and(|e| e.virtual_group))
+                .collect();
+            group_parent_anchors = copy_group_parent_anchors(&code.html, &dom_roots)?;
         }
 
         for (page_id, size_id, root_id) in roots {
@@ -2353,7 +2457,16 @@ impl Project {
                 }
             }
 
-            ensure(element.is_some() || markup.is_some(), "This artwork has no copyable document source.")?;
+            let is_virtual_group = logical_groups.contains_key(&root_id)
+                && layout.document_source()
+                    .and_then(|code| code.layer_index().ok())
+                    .and_then(|idx| idx.get(root_id).cloned())
+                    .is_some_and(|entry| entry.virtual_group);
+            if is_virtual_group {
+                any_authored = true;
+                subtree_ids = BTreeSet::from([root_id]);
+            }
+            ensure(element.is_some() || markup.is_some() || is_virtual_group, "This artwork has no copyable document source.")?;
             // Document artwork has no stored Element.image. Gather assets from
             // exactly the markup, CSS rules and listeners that travel with it.
             if include_assets {
@@ -2463,7 +2576,10 @@ impl Project {
     pub fn authored_clipboard_is_document_only(&self, bundle: &serde_json::Value) -> bool {
         serde_json::from_value::<AuthoredCopyBundle>(bundle.clone()).is_ok_and(|bundle| {
             !bundle.items.is_empty() && bundle.items.iter().all(|entry| {
-                entry.element.is_none() && (entry.markup.is_some() || entry.dormant.is_some())
+                entry.element.is_none()
+                    && (entry.markup.is_some()
+                        || entry.dormant.is_some()
+                        || bundle.logical_groups.contains_key(&entry.source_id))
                     && self.page(entry.source_page).ok().and_then(|p| p.size(entry.source_size))
                         .is_some_and(|layout| layout.elements().is_empty())
             })
@@ -2483,8 +2599,12 @@ impl Project {
         let layout=self.page(page)?.size(size).filter(|layout|layout.document_source().is_some())
             .ok_or_else(||Error("The copied group no longer has a document.".into()))?;
         let code=layout.document_source().expect("validated layout");
-        let roots:Vec<_>=snapshot.items.iter().map(|item|item.source_id).collect();
-        let mut contexts=copy_group_parent_anchors(&code.html,&roots)?;
+        let index = code.layer_index()?;
+        let roots: Vec<_> = snapshot.items.iter()
+            .map(|item| item.source_id)
+            .filter(|id| !index.get(*id).is_some_and(|e| e.virtual_group))
+            .collect();
+        let mut contexts = copy_group_parent_anchors(&code.html, &roots)?;
         contexts.retain(|id,_|!snapshot.logical_groups.contains_key(id)||
             !crate::document_hook_declares_no_box(code,*id,f64::from(layout.width)));
         Ok(Some(contexts))
@@ -2785,7 +2905,10 @@ impl Project {
         if copies_private_layer_metadata {
             ensure(target_layout.elements().is_empty() &&
                 (target_layout.document_source().is_some() || original_code.is_none())
-                && bundle.items.iter().all(|item| item.element.is_none() && item.markup.is_some()),
+                && bundle.items.iter().all(|item| {
+                    item.element.is_none()
+                        && (item.markup.is_some() || bundle.logical_groups.contains_key(&item.source_id))
+                }),
                 "Paste artwork with private layer metadata into a document layout.")?;
         }
         let empty_baseline = (original_code.is_none() && target_layout.elements().is_empty()
@@ -2808,7 +2931,10 @@ impl Project {
         if has_groups {
             ensure(target_layout.elements().is_empty() &&
                 (target_layout.code().is_none() || target_layout.document_source().is_some()) &&
-                bundle.items.iter().all(|item| item.element.is_none() && item.markup.is_some()),
+                bundle.items.iter().all(|item| {
+                    item.element.is_none()
+                        && (item.markup.is_some() || bundle.logical_groups.contains_key(&item.source_id))
+                }),
                 "Paste logical groups into standalone document artwork.")?;
             let occupied = original_code.as_ref().map(|code| code.layer_index()).transpose()?;
             for item in &bundle.items {
@@ -2837,8 +2963,11 @@ impl Project {
                 hidden_by_group.extend(mapped.iter().copied());
                 new_groups.insert(remap(group)?, mapped);
             }
-            let roots:Vec<_>=bundle.items.iter().map(|item|item.source_id).collect();
-            let root_ids:BTreeSet<_>=roots.iter().copied().collect();
+            let roots: Vec<_> = bundle.items.iter()
+                .filter(|item| item.markup.is_some())
+                .map(|item| item.source_id)
+                .collect();
+            let root_ids: BTreeSet<_> = roots.iter().copied().collect();
             let parent_receipt=&bundle.group_parent_anchors;
             ensure(parent_receipt.is_empty() || parent_receipt.keys().copied().collect::<BTreeSet<_>>()==root_ids
                 && parent_receipt.values().all(|key|parent_receipt.get(key)==Some(key)),
@@ -2940,6 +3069,16 @@ impl Project {
                     "The clipboard repeats a recovered child.")?;
             }
             let has_markup = item.markup.is_some();
+            let is_virtual_group = has_groups
+                && !has_markup
+                && element.is_none()
+                && bundle.logical_groups.contains_key(&item.source_id);
+            if is_virtual_group {
+                if !hidden_by_group.contains(&new_root_id) {
+                    pasted_root_ids.push(new_root_id);
+                }
+                continue;
+            }
             let snippet = match item.markup {
                 Some(raw_html) => remap_copied_html(&raw_html, uuid_map, html_id_map),
                 None => {
@@ -3159,13 +3298,12 @@ impl Project {
             }
             let mut metadata = original_code.as_ref().map(|code| code.private_layer_metadata().clone()).unwrap_or_default();
             metadata.extend(pasted_private_layer_metadata.clone());
-            let grouped = crate::SharedPageCode::new(next_code.clone()).with_private_layer_metadata(metadata)?;
+            let mut validate = original_code.as_ref().map(|code| code.logical_groups().clone()).unwrap_or_default();
+            validate.extend(new_groups.clone());
+            let grouped = crate::SharedPageCode::new(next_code.clone()).with_editor_metadata(validate, metadata)?;
             crate::authored_geometry::verify_document_placements(
                 &grouped, &measured_group_offsets, f64::from(target_layout.width),
             )?;
-            let mut validate = original_code.as_ref().map(|code| code.logical_groups().clone()).unwrap_or_default();
-            validate.extend(new_groups.clone());
-            grouped.with_logical_groups(validate)?;
         }
 
         let insert_index = match target_parent_id {
@@ -3284,7 +3422,9 @@ impl Project {
                 members.retain(|member| !deleted.contains(member));
                 !deleted.contains(group) && !members.is_empty()
             });
-            transaction.replace_logical_groups(groups)?;
+            let mut metadata = before.private_layer_metadata().clone();
+            metadata.retain(|id, _| !deleted.contains(id));
+            transaction.replace_logical_groups_and_metadata(groups, metadata)?;
         }
         self.commit_layout_document(page, size, &before, transaction)?;
         self.prune_requests();
@@ -3424,9 +3564,21 @@ impl Project {
             ensure(components.binding(*id).is_none_or(|binding| binding.instance == *id),
                 "Reorder component instances, not their shared slots.")?;
         }
+        let dom_before: Vec<Uuid> = edit
+            .before
+            .iter()
+            .copied()
+            .filter(|id| !index.get(*id).is_some_and(|e| e.virtual_group))
+            .collect();
+        let dom_after: Vec<Uuid> = edit
+            .after
+            .iter()
+            .copied()
+            .filter(|id| !index.get(*id).is_some_and(|e| e.virtual_group))
+            .collect();
         let dom = dom_query::Document::from(before.html.as_str());
         let mut actual_parent = None;
-        for id in &edit.before {
+        for id in &dom_before {
             let selector = format!(r#"[data-d="{id}"],[data-desegnos-id="{id}"]"#);
             let matched = dom.select(&selector);
             let [node] = matched.nodes() else {
@@ -3438,18 +3590,39 @@ impl Project {
             actual_parent = Some(parent);
         }
         let mut slices = BTreeMap::new();
-        for slice in crate::focused_page_html(&before.html, &edit.before) {
+        for slice in crate::focused_page_html(&before.html, &dom_before) {
             let start = slice.element.as_ptr() as usize - before.html.as_ptr() as usize;
             slices.insert(slice.id, (start..start + slice.element.len(), slice.element));
         }
-        ensure(slices.len() == edit.before.len(), "Reordering would rewrite surrounding HTML.")?;
+        ensure(slices.len() == dom_before.len(), "Reordering would rewrite surrounding HTML.")?;
         let mut transaction = crate::DocTransaction::begin(&before);
         // Replace fixed sibling slots in reverse byte order. Untracked DOM,
         // comments, scripts, CSS and listener selector IDs are left intact.
-        for (old, new) in edit.before.iter().zip(&edit.after).rev() {
+        for (old, new) in dom_before.iter().zip(&dom_after).rev() {
             if old != new {
                 let (span, expected) = &slices[old];
                 transaction.replace_html(span.clone(), expected, slices[new].1)?;
+            }
+        }
+        if !before.logical_groups().is_empty() {
+            let pos: BTreeMap<Uuid, usize> = edit
+                .after
+                .iter()
+                .copied()
+                .enumerate()
+                .map(|(i, id)| (id, i))
+                .collect();
+            let mut groups = before.logical_groups().clone();
+            let mut changed = false;
+            for members in groups.values_mut() {
+                if members.len() > 1 && members.iter().all(|id| pos.contains_key(id)) {
+                    let prev = members.clone();
+                    members.sort_by_key(|id| pos[id]);
+                    changed |= *members != prev;
+                }
+            }
+            if changed {
+                transaction.replace_logical_groups(groups)?;
             }
         }
         self.commit_layout_document(edit.page_id, edit.size_id, &before, transaction)
@@ -3690,9 +3863,7 @@ impl Project {
             ensure(parts.into_iter().all(|id| !index.locked_by_ancestry(id)
                 && components.binding(id).is_none_or(|binding| binding.instance == id)),
                 "Unlock the entire group and edit shared components in their own definition.")?;
-            // The layers are already siblings: release editor membership only.
-            // The anchor may paint, have a listener, or affect CSS sibling
-            // selectors even when boxless. It must stay in the actual DOM.
+            let is_virtual = index.get(*group_id).is_some_and(|e| e.virtual_group);
             let mut groups = before.logical_groups().clone();
             groups.remove(group_id);
             if let Some(parent) = index.editor_parent(*group_id)
@@ -3702,7 +3873,173 @@ impl Project {
                 siblings.splice(offset..=offset, members.iter().copied());
             }
             let mut transaction = crate::DocTransaction::begin(&before);
+            if is_virtual {
+                let mut metadata = before.private_layer_metadata().clone();
+                metadata.remove(group_id);
+                transaction.replace_logical_groups_and_metadata(groups, metadata)?;
+                return self.commit_layout_document(page, size, &before, transaction);
+            }
+            let actual_dom = dom_query::Document::from(before.html.as_str());
+            let editor_created = actual_dom
+                .select(&format!(r#"[data-d="{group_id}"]"#))
+                .nodes()
+                .first()
+                .is_some_and(|node| node.attr("data-d-group").as_deref() == Some("group"));
+            if editor_created {
+                let deleted = BTreeSet::from([*group_id]);
+                let retained = index
+                    .document_order()
+                    .iter()
+                    .copied()
+                    .filter(|id| !deleted.contains(id) && !index.get(*id).is_some_and(|e| e.virtual_group))
+                    .collect();
+                let removed_html =
+                    crate::code_index::remove_authored_elements(&before.html, &deleted, &retained)?
+                        .ok_or_else(|| Error("This group no longer exists.".into()))?;
+                let mut cleaned = crate::code_index::clean_removed_code(
+                    &before,
+                    Some(removed_html.clone()),
+                    &deleted,
+                )
+                .unwrap_or_else(|| crate::PageCode {
+                    html: removed_html,
+                    ..(*before).clone()
+                });
+                let compared: BTreeSet<Uuid> = index
+                    .document_order()
+                    .iter()
+                    .copied()
+                    .filter(|id| *id != *group_id && !index.get(*id).is_some_and(|e| e.virtual_group))
+                    .collect();
+                let snapshot = AuthoredCascadeSnapshot::capture(&before, width, compared);
+                ensure_untagged_selector_matches(&before, &actual_dom, &cleaned.html)?;
+                ensure(
+                    !snapshot.gains_unrepresented_styles(&cleaned),
+                    "Ungrouping would change another layer through an authored selector.",
+                )?;
+                snapshot.preserve_after_reparent(&mut cleaned);
+                transaction.replace_document(cleaned);
+            }
             transaction.replace_logical_groups(groups)?;
+            return self.commit_layout_document(page, size, &before, transaction);
+        }
+        if let DocumentStructure::Group {
+            group_id,
+            rects,
+            stack: false,
+        } = &edit
+        {
+            ensure(
+                !group_id.is_nil() && rects.len() > 1 && !rects.contains_key(group_id),
+                "Choose two or more layers and a new group ID.",
+            )?;
+            ensure(
+                index.get(*group_id).is_none() && !before.has_dormant_hook(*group_id),
+                "Choose two or more layers and a new group ID.",
+            )?;
+            let mut ids = Vec::new();
+            for &id in index.document_order() {
+                if let Some(rect) = rects.get(&id) {
+                    validate_element_rect(rect)?;
+                    ids.push(id);
+                }
+            }
+            ensure(
+                ids.len() == rects.len(),
+                "A selected layer no longer exists in this layout.",
+            )?;
+            let common_editor_parent = index.editor_parent(ids[0]);
+            let common_dom_parent = index.get(ids[0]).and_then(|layer| layer.parent);
+            ensure(
+                ids.iter().all(|&id| {
+                    index.editor_parent(id) == common_editor_parent
+                        && index.get(id).and_then(|n| n.parent) == common_dom_parent
+                }),
+                "Group only layers inside the same parent.",
+            )?;
+            let actual_dom = dom_query::Document::from(before.html.as_str());
+            let mut real_parents = BTreeSet::new();
+            for &id in &ids {
+                for physical_id in index
+                    .logical_paint_roots(id)
+                    .into_iter()
+                    .filter(|pid| !index.get(*pid).is_some_and(|e| e.virtual_group))
+                {
+                    let matched = actual_dom.select(&format!(
+                        r#"[data-d="{physical_id}"],[data-desegnos-id="{physical_id}"]"#
+                    ));
+                    let [node] = matched.nodes() else {
+                        return Err(Error(
+                            "A selected layer has an ambiguous document hook.".into(),
+                        ));
+                    };
+                    let parent = node
+                        .parent()
+                        .ok_or_else(|| Error("This layer has no document parent.".into()))?;
+                    real_parents.insert(parent.id);
+                }
+            }
+            ensure(
+                real_parents.len() == 1,
+                "Group only layers that are siblings in the actual document.",
+            )?;
+            let subtree = index.editor_subtree(&ids)?;
+            ensure(
+                subtree
+                    .iter()
+                    .copied()
+                    .chain([*group_id])
+                    .all(|id| !index.locked_by_ancestry(id)),
+                "Unlock the selected artwork before grouping or ungrouping it.",
+            )?;
+            let components = crate::DocumentComponentIndex::from_code(self, &before)?;
+            ensure(
+                ids.iter()
+                    .all(|&id| components.binding(id).is_none_or(|b| b.instance == id)),
+                "Group whole linked components rather than their internal slots.",
+            )?;
+            // Ordinary Group is purely organizational (metadata-only logical
+            // membership): never insert a DOM hook or CSS rule, so sibling
+            // selectors (`:nth-child`, `div::before`), flex/grid auto-placement,
+            // JS child indices, and painted pixels stay byte-for-byte identical.
+            let mut groups = before.logical_groups().clone();
+            let members = if let Some(outer) = common_editor_parent
+                && let Some(siblings) = groups.get_mut(&outer)
+            {
+                let id_set: BTreeSet<Uuid> = ids.iter().copied().collect();
+                let ordered: Vec<Uuid> = siblings
+                    .iter()
+                    .copied()
+                    .filter(|id| id_set.contains(id))
+                    .collect();
+                let last_pos = siblings
+                    .iter()
+                    .rposition(|id| id_set.contains(id))
+                    .unwrap_or(siblings.len());
+                let removed_before = siblings[..last_pos]
+                    .iter()
+                    .filter(|id| id_set.contains(id))
+                    .count();
+                siblings.retain(|id| !id_set.contains(id));
+                let insert_pos = last_pos.saturating_sub(removed_before).min(siblings.len());
+                siblings.insert(insert_pos, *group_id);
+                ordered
+            } else {
+                ids
+            };
+            groups.insert(*group_id, members);
+            let mut metadata = before.private_layer_metadata().clone();
+            metadata.insert(
+                *group_id,
+                crate::PrivateLayerProperties {
+                    kind: Some("group".into()),
+                    visible: Some(true),
+                    logical_hidden: Some(false),
+                    ..Default::default()
+                },
+            );
+            let mut transaction = crate::DocTransaction::begin(&before);
+            transaction.replace_logical_groups_and_metadata(groups, metadata)?;
             return self.commit_layout_document(page, size, &before, transaction);
         }
         let committed_before=before.clone();
@@ -4225,6 +4562,9 @@ fn document_subtree_ids(index: &crate::LayerIndex, roots: &[Uuid]) -> Result<BTr
 }
 
 fn set_document_structure_rect(code: &mut crate::PageCode, id: Uuid, rect: Rect, flow: bool) {
+    if flow {
+        code.css = crate::authored_geometry::restore_stack_placement(&code.css, id, None);
+    }
     let position = if flow { "static" } else { "absolute" };
     let coordinate = |value| if flow { "auto".to_owned() } else { format!("{value}px") };
     crate::page_code::patch_inspector_css(&mut code.css, id, BTreeMap::from([
@@ -4605,6 +4945,8 @@ pub struct ElementPatch {
     pub visible: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub locked: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aspect_ratio_locked: Option<bool>,
     #[serde(
         default,
         deserialize_with = "double_option",
@@ -4689,6 +5031,9 @@ impl ElementPatch {
         }
         if let Some(locked) = self.locked {
             element.locked = locked;
+        }
+        if let Some(aspect_ratio_locked) = self.aspect_ratio_locked {
+            element.meta.aspect_ratio_locked = aspect_ratio_locked;
         }
         if let Some(name) = self.name {
             if let Some(name) = &name {

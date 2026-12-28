@@ -5,6 +5,8 @@ use crate::SharedPageCode;
 
 const BOX_ALIGN:&str="data-d-stroke-box-align";
 const BOX_OWNED:&str=";/* desegnos:stroke-align */";
+const BOX_CSS_START_PREFIX:&str="/* desegnos-stroke-align:";
+const BOX_CSS_END_PREFIX:&str="/* end desegnos-stroke-align:";
 const SVG_ALIGN:&str="data-d-stroke-align";
 const MARKER_OVERFLOW:&str=";/* desegnos:marker-overflow */overflow:visible!important;";
 const SVG_OWNED:&str=";/* desegnos:stroke-visibility */--desegnos-stroke-visible:none;overflow:visible!important;";
@@ -416,13 +418,162 @@ pub(crate) fn refresh_vector_markers(code:&PageCode,id:Uuid,rect:Rect)->Result<P
     let mut next=code.clone();if g.start!="none"{next=set_marker(&next,id,rect,"start",&g.start)?;}if g.end!="none"{next=set_marker(&next,id,rect,"end",&g.end)?;}Ok(next)
 }
 
-fn clear_box_owned(code:&PageCode,id:Uuid)->Result<PageCode>{
-    let doc=Document::from(code.html.as_str());let node=layer(&doc,id)?.ok_or_else(invalid)?;
-    if !node.has_attr(BOX_ALIGN){return Ok(code.clone());}
-    let style=node.attr("style").map(|v|v.to_string()).unwrap_or_default();
-    let base=style.split_once(BOX_OWNED).map(|(v,_)|v).ok_or_else(||unsupported("The box stroke alignment was changed in Code."))?;
-    let mut next=code.clone();next.html=crate::code_index::patch_layer_attributes(&code.html,id,&[(BOX_ALIGN,None),("style",(!base.is_empty()).then_some(base))])?;Ok(next)
+fn wrapped_control_child<'a>(owner:NodeRef<'a>)->Option<NodeRef<'a>>{
+    let mut elems=owner.children().into_iter().filter(|n|n.is_element());
+    let child=elems.next()?;
+    if elems.next().is_some(){return None;}
+    let tag=child.node_name()?;
+    matches!(tag.as_ref(),"button"|"a"|"input"|"select"|"textarea").then_some(child)
 }
+
+fn strip_box_owned_suffix(style:&str)->Result<Option<&str>>{
+    let Some((base,suffix))=style.split_once(BOX_OWNED)else{return Ok(None);};
+    let mut parts=Vec::new();
+    let mut start=0usize;
+    let mut depth=0i32;
+    for (idx,ch) in suffix.char_indices(){
+        match ch{
+            '('=>depth+=1,
+            ')'=>depth-=1,
+            ';' if depth==0=>{
+                let item=suffix[start..idx].trim();
+                if !item.is_empty(){parts.push(item);}
+                start=idx+1;
+            }
+            _=>{}
+        }
+    }
+    let tail=suffix[start..].trim();
+    if !tail.is_empty(){parts.push(tail);}
+    let mut has_border_color=false;
+    let mut has_outline=false;
+    let mut has_outline_offset=false;
+    for part in &parts{
+        let Some((prop,val))=part.split_once(':')else{
+            return Err(unsupported("The box stroke alignment inline style was changed in Code. Put custom inline styles before /* desegnos:stroke-align */, or remove data-d-stroke-box-align."));
+        };
+        let prop=prop.trim().to_ascii_lowercase();
+        let val_trimmed=val.trim();
+        let clean=crate::css_ast::strip_css_important(val_trimmed).trim();
+        let important=clean.len()!=val_trimmed.len();
+        if !important{
+            return Err(unsupported("The box stroke alignment inline style was changed in Code. Put custom inline styles before /* desegnos:stroke-align */, or remove data-d-stroke-box-align."));
+        }
+        match prop.as_str(){
+            "border-color" if clean.eq_ignore_ascii_case("transparent")=>{has_border_color=true;}
+            "outline"=>{has_outline=true;}
+            "outline-offset"=>{has_outline_offset=true;}
+            _=>{
+                return Err(unsupported("The box stroke alignment inline style was changed in Code. Put custom inline styles before /* desegnos:stroke-align */, or remove data-d-stroke-box-align."));
+            }
+        }
+    }
+    if parts.len()!=3||!has_border_color||!has_outline||!has_outline_offset{
+        return Err(unsupported("The box stroke alignment inline style was changed in Code. Switch Align to Inside or remove data-d-stroke-box-align."));
+    }
+    Ok(Some(base))
+}
+
+fn box_css_markers(id:Uuid)->(String,String){
+    (format!("{BOX_CSS_START_PREFIX}{id} */"),format!("{BOX_CSS_END_PREFIX}{id} */"))
+}
+
+fn find_box_align_css_spans(css:&str)->Result<Vec<(Uuid,std::ops::Range<usize>)>>{
+    if !css.contains(BOX_CSS_START_PREFIX)&&!css.contains(BOX_CSS_END_PREFIX){
+        return Ok(Vec::new());
+    }
+    let mut spans=Vec::new();
+    let mut seen=std::collections::BTreeSet::new();
+    let mut cursor=0usize;
+    while let Some(rel)=css[cursor..].find(BOX_CSS_START_PREFIX){
+        let start=cursor+rel;
+        let after_prefix=start+BOX_CSS_START_PREFIX.len();
+        let Some(end_comment)=css[after_prefix..].find(" */")else{
+            return Err(unsupported("The managed box stroke alignment CSS block was edited incompletely. Remove the complete /* desegnos-stroke-align:... */ block or switch Align to Inside."));
+        };
+        let id_str=css[after_prefix..after_prefix+end_comment].trim();
+        let id=Uuid::parse_str(id_str).map_err(|_|unsupported("The managed box stroke alignment CSS block has an invalid layer ID. Remove the complete /* desegnos-stroke-align:... */ block or switch Align to Inside."))?;
+        if !seen.insert(id){
+            return Err(unsupported("Duplicate managed box stroke alignment CSS blocks found. Remove the duplicate /* desegnos-stroke-align:... */ block in Code."));
+        }
+        let end_marker=format!("{BOX_CSS_END_PREFIX}{id} */");
+        let search_from=after_prefix+end_comment+3;
+        let Some(end_rel)=css[search_from..].find(&end_marker)else{
+            return Err(unsupported("The managed box stroke alignment CSS block was edited incompletely. Remove the complete /* desegnos-stroke-align:... */ block or switch Align to Inside."));
+        };
+        let mut block_end=search_from+end_rel+end_marker.len();
+        if css.as_bytes().get(block_end)==Some(&b'\r'){block_end+=1;}
+        if css.as_bytes().get(block_end)==Some(&b'\n'){block_end+=1;}
+        spans.push((id,start..block_end));
+        cursor=block_end;
+    }
+    spans.sort_by_key(|(_,r)|r.start);
+    if spans.windows(2).any(|w|w[0].1.end>w[1].1.start){
+        return Err(unsupported("Overlapping managed box stroke alignment CSS blocks need Code repair."));
+    }
+    let mut stripped=css.to_owned();
+    for (_,range) in spans.iter().rev(){stripped.replace_range(range.clone(),"");}
+    if stripped.contains(BOX_CSS_START_PREFIX)||stripped.contains(BOX_CSS_END_PREFIX){
+        return Err(unsupported("The managed box stroke alignment CSS block was edited incompletely. Remove the complete /* desegnos-stroke-align:... */ block or switch Align to Inside."));
+    }
+    Ok(spans)
+}
+
+fn strip_all_box_align_css_blocks(css:&str)->Result<String>{
+    let spans=find_box_align_css_spans(css)?;
+    if spans.is_empty(){return Ok(css.to_owned());}
+    let mut next=css.to_owned();
+    for (_,range) in spans.into_iter().rev(){next.replace_range(range,"");}
+    Ok(next)
+}
+
+fn strip_box_align_css_block(css:&str,id:Uuid)->Result<String>{
+    let (start_marker,end_marker)=box_css_markers(id);
+    if !css.contains(&start_marker)&&!css.contains(&end_marker){
+        return Ok(css.to_owned());
+    }
+    let spans=find_box_align_css_spans(css)?;
+    let mut next=css.to_owned();
+    for (block_id,range) in spans.into_iter().rev(){
+        if block_id==id{next.replace_range(range,"");}
+    }
+    Ok(next)
+}
+
+fn clear_box_owned(code:&PageCode,id:Uuid)->Result<PageCode>{
+    let doc=Document::from(code.html.as_str());
+    let node=layer(&doc,id)?.ok_or_else(invalid)?;
+    let clean_css=strip_box_align_css_block(&code.css,id)?;
+    if !node.has_attr(BOX_ALIGN){
+        let mut next=code.clone();
+        next.css=clean_css;
+        return Ok(next);
+    }
+    let owner_style=node.attr("style").map(|v|v.to_string()).unwrap_or_default();
+    let owner_base=strip_box_owned_suffix(&owner_style)?;
+    let child=wrapped_control_child(node);
+    let child_style=child.and_then(|c|c.attr("style").map(|v|v.to_string())).unwrap_or_default();
+    let child_base=if child.is_some(){strip_box_owned_suffix(&child_style)?}else{None};
+    match (owner_base,child_base){
+        (Some(base),None)=>{
+            let mut next=code.clone();
+            next.css=clean_css;
+            next.html=crate::code_index::patch_layer_attributes(&code.html,id,&[(BOX_ALIGN,None),("style",(!base.is_empty()).then_some(base))])?;
+            Ok(next)
+        }
+        (None,Some(base))=>{
+            let child_node=child.ok_or_else(invalid)?;
+            let mut next=code.clone();
+            next.css=clean_css;
+            next.html=patch_svg_attrs(&code.html,layer_range(&code.html,id)?,&doc,child_node,None,&[("style",(!base.is_empty()).then_some(base))])?;
+            next.html=crate::code_index::patch_layer_attributes(&next.html,id,&[(BOX_ALIGN,None)])?;
+            Ok(next)
+        }
+        (Some(_),Some(_))=>Err(unsupported("The box stroke alignment was duplicated in Code. Switch Align to Inside or remove data-d-stroke-box-align.")),
+        (None,None)=>Err(unsupported("The box stroke alignment was changed in Code. Switch Align to Inside or remove data-d-stroke-box-align.")),
+    }
+}
+
 pub fn document_box_stroke_base(code:&SharedPageCode,id:Uuid)->Option<SharedPageCode>{
     if !code.html.contains(BOX_ALIGN){return None;}
     let doc=Document::from(code.html.as_str());if !layer(&doc,id).ok().flatten()?.has_attr(BOX_ALIGN){return None;}
@@ -433,42 +584,784 @@ pub(crate) fn box_stroke_alignment(code:&PageCode,id:Uuid)->Option<String>{
     let doc=Document::from(code.html.as_str());layer(&doc,id).ok().flatten()?.attr(BOX_ALIGN).map(|v|v.to_string())
 }
 pub(crate) fn restore_box_stroke_base(code:&PageCode,id:Uuid)->Result<PageCode>{clear_box_owned(code,id)}
-pub(crate) fn set_box_stroke_align(code:&PageCode,id:Uuid,width:f64,align:&str)->Result<PageCode>{
+
+fn is_box_border_or_outline_prop(prop:&str)->bool{
+    if prop=="all"||prop=="border"||prop=="outline"||prop.starts_with("outline-"){return true;}
+    if let Some(rest)=prop.strip_prefix("border-"){
+        return !matches!(rest,"radius"|"top-left-radius"|"top-right-radius"|"bottom-right-radius"|"bottom-left-radius"|"collapse"|"spacing");
+    }
+    false
+}
+
+fn has_responsive_border_or_outline_rule(code:&PageCode,id:Uuid,wrapped:bool)->bool{
+    let all_css=crate::code_index::find_inline_style_blocks(&code.html)
+        .into_iter().map(|(_,a,b,_)|&code.html[a..b])
+        .chain(std::iter::once(code.css.as_str()));
+    for css in all_css{
+        for rule in &crate::CssDocument::parse(css).rules{
+            if !rule.has_responsive_condition(){continue;}
+            if !rule.declarations.iter().any(|d|is_box_border_or_outline_prop(&d.property)){continue;}
+            if rule.selectors.iter().any(|arm|crate::authored_geometry::scoped_selector_matches_hook(&code.html,&rule.scopes,&arm.base_selector,id,wrapped)){
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_outline_active_from_decls(
+    outline:Option<(crate::authored_geometry::CascadePriority,&str)>,
+    outline_style:Option<(crate::authored_geometry::CascadePriority,&str)>,
+)->bool{
+    let mut active=false;
+    let mut entries:Vec<(crate::authored_geometry::CascadePriority,u8,bool,&str)>=Vec::new();
+    if let Some((p,v))=outline{entries.push((p,0,false,v));}
+    if let Some((p,v))=outline_style{entries.push((p,1,true,v));}
+    entries.sort_by_key(|(p,rank,_,_)|(*p,*rank));
+    for (_,_,is_style,val) in entries{
+        let clean=val.trim();
+        let lower=clean.to_ascii_lowercase();
+        if is_style{
+            active=!lower.is_empty()&&!matches!(lower.as_str(),"none"|"hidden"|"initial"|"unset");
+        }else if lower.is_empty()||matches!(lower.as_str(),"none"|"0"|"0px"|"hidden"|"initial"|"unset"){
+            active=false;
+        }else{
+            let tokens=crate::authored_geometry::split_css_tokens(clean);
+            let has_none=tokens.iter().any(|t|matches!(t.to_ascii_lowercase().as_str(),"none"|"hidden"));
+            let has_visible_style=tokens.iter().any(|t|matches!(t.to_ascii_lowercase().as_str(),"solid"|"dashed"|"dotted"|"double"|"groove"|"ridge"|"inset"|"outset"|"auto")||t.to_ascii_lowercase().contains("var("));
+            active=!has_none&&has_visible_style;
+        }
+    }
+    active
+}
+
+fn node_declarations_for_props(
+    code:&PageCode,
+    doc:&Document,
+    target:NodeRef<'_>,
+    width:f64,
+    include_states:bool,
+    keep:impl Fn(&str)->bool,
+)->std::collections::BTreeMap<String,(crate::authored_geometry::CascadePriority,String)>{
+    let mut map:std::collections::BTreeMap<String,(crate::authored_geometry::CascadePriority,String)>=Default::default();
+    let mut record=|prop:&str,val:&str,important:bool,inline:bool,layer:Option<usize>,spec:(u32,u32,u32),order:usize|{
+        if !keep(prop){return;}
+        let layer_prio=match (important,layer){
+            (false,None)=>i64::MAX,
+            (false,Some(rank))=>rank as i64,
+            (true,None)=>i64::MIN,
+            (true,Some(rank))=>-(rank as i64),
+        };
+        let prio=(important,inline,layer_prio,spec,0usize,order);
+        let value=crate::css_ast::strip_css_important(val).to_owned();
+        match map.get(prop){
+            Some((existing,_)) if *existing>prio=>{}
+            _=>{map.insert(prop.to_owned(),(prio,value));}
+        }
+    };
+    let all_css=crate::code_index::find_inline_style_blocks(&code.html)
+        .into_iter().map(|(_,a,b,_)|&code.html[a..b])
+        .chain(std::iter::once(code.css.as_str()));
+    let mut order=0usize;
+    for css in all_css{
+        let parsed=crate::CssDocument::parse(css);
+        for rule in &parsed.rules{
+            order+=1;
+            if !rule.media_applies(width)||rule.has_container_query(){continue;}
+            if !rule.declarations.iter().any(|d|keep(&d.property)){continue;}
+            let best_spec=rule.selectors.iter().filter_map(|sel|{
+                if !include_states&&(!sel.states.is_empty()||sel.has_non_base_pseudo){return None;}
+                if sel.base_selector.is_empty()||sel.full_selector.contains("::"){return None;}
+                let matched=doc.try_select(&sel.base_selector)?.nodes().iter().any(|n|n.id==target.id);
+                matched.then_some(sel.specificity)
+            }).max();
+            if let Some(spec)=best_spec{
+                for decl in &rule.declarations{
+                    record(&decl.property,&decl.value,decl.important,false,rule.layer_rank,spec,order);
+                }
+            }
+        }
+    }
+    order+=1;
+    if let Some(inline)=target.attr("style"){
+        for decl in crate::css_ast::parse_inline_style_declarations(&inline){
+            record(&decl.property,&decl.value,decl.important,true,None,(0,0,0),order);
+        }
+    }
+    map
+}
+
+fn has_authored_outline(
+    base:&PageCode,
+    doc:&Document,
+    owner:NodeRef<'_>,
+    target:NodeRef<'_>,
+    width:f64,
+    decls:&std::collections::BTreeMap<String,crate::CascadeDeclaration>,
+    priorities:&std::collections::BTreeMap<String,crate::authored_geometry::CascadePriority>,
+)->bool{
+    if target.id==owner.id{
+        let outline=decls.get("outline").and_then(|d|Some((*priorities.get("outline")?,d.resolved_value.as_str())));
+        let style=decls.get("outline-style").and_then(|d|Some((*priorities.get("outline-style")?,d.resolved_value.as_str())));
+        return is_outline_active_from_decls(outline,style);
+    }
+    let child_map=node_declarations_for_props(base,doc,target,width,false,|p|matches!(p,"outline"|"outline-style"));
+    let outline=child_map.get("outline").map(|(p,v)|(*p,v.as_str()));
+    let style=child_map.get("outline-style").map(|(p,v)|(*p,v.as_str()));
+    is_outline_active_from_decls(outline,style)
+}
+
+#[derive(Clone,Debug,Default,PartialEq)]
+struct AlignBorderSide{
+    width_px:Option<f64>,
+    raw_width:Option<String>,
+    style:Option<String>,
+    raw_style:Option<String>,
+    color:Option<String>,
+    raw_color:Option<String>,
+    unsupported:bool,
+}
+
+impl AlignBorderSide{
+    fn is_active(&self)->bool{
+        if self.unsupported{return true;}
+        let style_active=self.style.as_deref().is_some_and(|s|!matches!(s,"none"|"hidden"));
+        style_active&&self.width_px.unwrap_or(0.0)>0.0
+    }
+    fn style_supported(&self)->bool{
+        self.style.as_deref().is_some_and(|s|matches!(s,"solid"|"dashed"|"dotted"|"double"|"groove"|"ridge"|"inset"|"outset"))
+    }
+}
+
+fn is_valid_align_color_token(tok:&str)->bool{
+    let lower=tok.trim().to_ascii_lowercase();
+    lower=="currentcolor"||lower=="transparent"
+        ||crate::authored_geometry::parse_colour_var(tok).is_some()
+        ||crate::authored_geometry::parse_css_color(tok).is_some()
+}
+
+fn parse_align_border_shorthand(resolved:&str,raw:&str)->AlignBorderSide{
+    let clean_res=crate::css_ast::strip_css_important(resolved).trim();
+    let clean_raw=crate::css_ast::strip_css_important(raw).trim();
+    if clean_res.eq_ignore_ascii_case("none")||clean_res=="0"||clean_res=="0px"{
+        return AlignBorderSide{width_px:Some(0.0),style:Some("none".into()),..Default::default()};
+    }
+    let res_tokens=crate::authored_geometry::split_css_tokens(clean_res);
+    let raw_tokens=crate::authored_geometry::split_css_tokens(clean_raw);
+    let paired=raw_tokens.len()==res_tokens.len();
+    let mut side=AlignBorderSide::default();
+    for (idx,tok) in res_tokens.iter().enumerate(){
+        let lower=tok.to_ascii_lowercase();
+        let raw_tok=paired.then(||raw_tokens[idx]);
+        if crate::authored_geometry::is_css_border_style_keyword(&lower){
+            side.style=Some(lower);
+            if let Some(rt)=raw_tok.filter(|t|t.to_ascii_lowercase().contains("var(")){
+                side.raw_style=Some(rt.to_owned());
+            }
+        }else if let Some(w)=crate::authored_geometry::parse_css_border_width_token(tok){
+            side.width_px=Some(w);
+            if let Some(rt)=raw_tok.filter(|t|t.to_ascii_lowercase().contains("var(")){
+                side.raw_width=Some(rt.to_owned());
+            }
+        }else if is_valid_align_color_token(tok){
+            side.color=Some((*tok).to_owned());
+            if let Some(rt)=raw_tok.filter(|t|t.to_ascii_lowercase().contains("var(")){
+                side.raw_color=Some(rt.to_owned());
+            }else if crate::authored_geometry::parse_colour_var(tok).is_some(){
+                side.raw_color=Some((*tok).to_owned());
+            }
+        }else{
+            side.unsupported=true;
+        }
+    }
+    if !side.unsupported{
+        if side.style.is_none(){side.style=Some("none".into());}
+        if side.width_px.is_none(){
+            side.width_px=Some(if side.style.as_deref().is_some_and(|s|matches!(s,"none"|"hidden")){0.0}else{3.0});
+        }
+    }
+    side
+}
+
+fn align_border_key_rank(key:&str)->u8{
+    match key{
+        "border"=>0,
+        "border-top"|"border-right"|"border-bottom"|"border-left"=>1,
+        "border-width"|"border-style"|"border-color"=>2,
+        _=>3,
+    }
+}
+
+fn resolve_align_border_sides(
+    decls:&std::collections::BTreeMap<String,crate::CascadeDeclaration>,
+    priorities:&std::collections::BTreeMap<String,crate::authored_geometry::CascadePriority>,
+)->[AlignBorderSide;4]{
+    const KEYS:[&str;20]=[
+        "border","border-top","border-right","border-bottom","border-left",
+        "border-width","border-style","border-color",
+        "border-top-width","border-right-width","border-bottom-width","border-left-width",
+        "border-top-style","border-right-style","border-bottom-style","border-left-style",
+        "border-top-color","border-right-color","border-bottom-color","border-left-color",
+    ];
+    let mut present:Vec<&str>=KEYS.into_iter().filter(|k|decls.contains_key(*k)).collect();
+    present.sort_by_key(|k|(priorities.get(*k).copied(),align_border_key_rank(k)));
+    let mut sides:[AlignBorderSide;4]=Default::default();
+    for key in present{
+        let Some(decl)=decls.get(key)else{continue;};
+        let res=decl.resolved_value.trim();
+        let raw=decl.raw_value.trim();
+        match key{
+            "border"=>{
+                let s=parse_align_border_shorthand(res,raw);
+                sides=[s.clone(),s.clone(),s.clone(),s];
+            }
+            "border-top"=>sides[0]=parse_align_border_shorthand(res,raw),
+            "border-right"=>sides[1]=parse_align_border_shorthand(res,raw),
+            "border-bottom"=>sides[2]=parse_align_border_shorthand(res,raw),
+            "border-left"=>sides[3]=parse_align_border_shorthand(res,raw),
+            "border-width"=>{
+                let res_vals=crate::authored_geometry::expand_box_four_values(res);
+                let raw_vals=crate::authored_geometry::expand_box_four_values(raw);
+                if let Some(vals)=res_vals{
+                    for (idx,tok) in vals.into_iter().enumerate(){
+                        if let Some(w)=crate::authored_geometry::parse_css_border_width_token(tok){
+                            sides[idx].width_px=Some(w);
+                            sides[idx].raw_width=raw_vals.and_then(|rv|rv[idx].to_ascii_lowercase().contains("var(").then(||rv[idx].to_owned()));
+                        }else{
+                            sides[idx].unsupported=true;
+                        }
+                    }
+                }else{
+                    for s in &mut sides{s.unsupported=true;}
+                }
+            }
+            "border-style"=>{
+                let res_vals=crate::authored_geometry::expand_box_four_values(res);
+                let raw_vals=crate::authored_geometry::expand_box_four_values(raw);
+                if let Some(vals)=res_vals{
+                    for (idx,tok) in vals.into_iter().enumerate(){
+                        let lower=tok.trim().to_ascii_lowercase();
+                        if crate::authored_geometry::is_css_border_style_keyword(&lower){
+                            sides[idx].style=Some(lower);
+                            sides[idx].raw_style=raw_vals.and_then(|rv|rv[idx].to_ascii_lowercase().contains("var(").then(||rv[idx].to_owned()));
+                        }else{
+                            sides[idx].unsupported=true;
+                        }
+                    }
+                }else{
+                    for s in &mut sides{s.unsupported=true;}
+                }
+            }
+            "border-color"=>{
+                let res_vals=crate::authored_geometry::expand_box_four_values(res);
+                let raw_vals=crate::authored_geometry::expand_box_four_values(raw);
+                if let Some(vals)=res_vals{
+                    for (idx,tok) in vals.into_iter().enumerate(){
+                        if is_valid_align_color_token(tok){
+                            sides[idx].color=Some(tok.to_owned());
+                            sides[idx].raw_color=raw_vals.and_then(|rv|rv[idx].to_ascii_lowercase().contains("var(").then(||rv[idx].to_owned()))
+                                .or_else(||crate::authored_geometry::parse_colour_var(tok).map(|_|tok.to_owned()));
+                        }else{
+                            sides[idx].unsupported=true;
+                        }
+                    }
+                }else{
+                    for s in &mut sides{s.unsupported=true;}
+                }
+            }
+            _=>{
+                for (idx,side) in ["top","right","bottom","left"].into_iter().enumerate(){
+                    if key==format!("border-{side}-width"){
+                        if let Some(w)=crate::authored_geometry::parse_css_border_width_token(res){
+                            sides[idx].width_px=Some(w);
+                            sides[idx].raw_width=raw.to_ascii_lowercase().contains("var(").then(||raw.to_owned());
+                        }else{
+                            sides[idx].unsupported=true;
+                        }
+                    }else if key==format!("border-{side}-style"){
+                        let lower=res.to_ascii_lowercase();
+                        if crate::authored_geometry::is_css_border_style_keyword(&lower){
+                            sides[idx].style=Some(lower);
+                            sides[idx].raw_style=raw.to_ascii_lowercase().contains("var(").then(||raw.to_owned());
+                        }else{
+                            sides[idx].unsupported=true;
+                        }
+                    }else if key==format!("border-{side}-color"){
+                        if is_valid_align_color_token(res){
+                            sides[idx].color=Some(res.to_owned());
+                            sides[idx].raw_color=raw.to_ascii_lowercase().contains("var(").then(||raw.to_owned())
+                                .or_else(||crate::authored_geometry::parse_colour_var(res).map(|_|res.to_owned()));
+                        }else{
+                            sides[idx].unsupported=true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    sides
+}
+
+fn strip_outer_calc(raw:&str)->Option<&str>{
+    let trimmed=raw.trim();
+    let inner=trimmed.get(5..trimmed.len().checked_sub(1)?)?;
+    if !trimmed.get(..5)?.eq_ignore_ascii_case("calc(")||!trimmed.ends_with(')'){return None;}
+    let mut depth=0i32;
+    for ch in inner.chars(){
+        match ch{
+            '('=>depth+=1,
+            ')'=>{
+                depth-=1;
+                if depth<0{return None;}
+            }
+            _=>{}
+        }
+    }
+    (depth==0).then_some(inner.trim())
+}
+
+fn format_center_offset_css(width_px:f64,raw_width:Option<&str>,align:&str)->String{
+    if align!="center"{
+        return "0px".to_owned();
+    }
+    if let Some(raw_w)=raw_width{
+        if let Some(inner)=strip_outer_calc(raw_w){
+            format!("calc(({inner}) * -0.5)")
+        }else{
+            format!("calc({raw_w} * -0.5)")
+        }
+    }else if width_px==0.0{
+        "0px".to_owned()
+    }else{
+        format!("{}px",-width_px/2.)
+    }
+}
+
+#[derive(Clone,Copy,Default)]
+struct RestBorderPriorities{
+    width:Option<crate::authored_geometry::CascadePriority>,
+    style:Option<crate::authored_geometry::CascadePriority>,
+    color:Option<crate::authored_geometry::CascadePriority>,
+}
+
+fn rest_border_priorities(
+    priorities:&std::collections::BTreeMap<String,crate::authored_geometry::CascadePriority>,
+)->RestBorderPriorities{
+    let best=|keys:&[&str]|keys.iter().filter_map(|k|priorities.get(*k).copied()).max();
+    RestBorderPriorities{
+        width:best(&["border","border-top","border-right","border-bottom","border-left","border-width","border-top-width","border-right-width","border-bottom-width","border-left-width"]),
+        style:best(&["border","border-top","border-right","border-bottom","border-left","border-style","border-top-style","border-right-style","border-bottom-style","border-left-style"]),
+        color:best(&["border","border-top","border-right","border-bottom","border-left","border-color","border-top-color","border-right-color","border-bottom-color","border-left-color"]),
+    }
+}
+
+#[derive(Clone,Debug,Default,PartialEq)]
+struct StateBorderSide{
+    width:Option<(f64,Option<String>,bool)>,
+    style:Option<(String,Option<String>,bool)>,
+    color:Option<(String,Option<String>,bool)>,
+    unsupported:bool,
+}
+
+fn strip_extra_dynamic_pseudos(selector:&str)->String{
+    let mut out=selector.to_owned();
+    for pseudo in [":focus-within",":visited",":target"]{
+        out=out.replace(pseudo,"");
+    }
+    out.trim().to_owned()
+}
+
+fn parse_state_border_declarations(
+    declarations:&[crate::css_ast::CssDeclaration],
+    local_vars:&std::collections::BTreeMap<String,String>,
+)->[StateBorderSide;4]{
+    let mut sides:[StateBorderSide;4]=Default::default();
+    let resolve_val=|raw:&str|->String{
+        let clean=crate::css_ast::strip_css_important(raw).trim();
+        if crate::authored_geometry::has_css_var_function(clean){
+            crate::authored_geometry::resolve_css_vars(clean,local_vars)
+        }else{
+            clean.to_owned()
+        }
+    };
+    for decl in declarations{
+        let key=decl.property.as_str();
+        let raw=crate::css_ast::strip_css_important(&decl.value).trim();
+        let res=resolve_val(raw);
+        let imp=decl.important;
+        match key{
+            "border"|"border-top"|"border-right"|"border-bottom"|"border-left"=>{
+                let parsed=parse_align_border_shorthand(&res,raw);
+                let mut side=StateBorderSide{unsupported:parsed.unsupported,..Default::default()};
+                if !parsed.unsupported{
+                    side.width=parsed.width_px.map(|w|(w,parsed.raw_width.clone(),imp));
+                    side.style=parsed.style.clone().map(|s|(s,parsed.raw_style.clone(),imp));
+                    let c=parsed.color.clone().unwrap_or_else(||"currentColor".into());
+                    side.color=Some((c,parsed.raw_color.clone(),imp));
+                }
+                match key{
+                    "border"=>sides=[side.clone(),side.clone(),side.clone(),side],
+                    "border-top"=>sides[0]=side,
+                    "border-right"=>sides[1]=side,
+                    "border-bottom"=>sides[2]=side,
+                    _=>sides[3]=side,
+                }
+            }
+            "border-width"=>{
+                let res_vals=crate::authored_geometry::expand_box_four_values(&res);
+                let raw_vals=crate::authored_geometry::expand_box_four_values(raw);
+                if let Some(vals)=res_vals{
+                    for (idx,tok) in vals.into_iter().enumerate(){
+                        if let Some(w)=crate::authored_geometry::parse_css_border_width_token(tok){
+                            let rw=raw_vals.and_then(|rv|rv[idx].to_ascii_lowercase().contains("var(").then(||rv[idx].to_owned()));
+                            sides[idx].width=Some((w,rw,imp));
+                        }else{
+                            sides[idx].unsupported=true;
+                        }
+                    }
+                }else{
+                    for s in &mut sides{s.unsupported=true;}
+                }
+            }
+            "border-style"=>{
+                let res_vals=crate::authored_geometry::expand_box_four_values(&res);
+                let raw_vals=crate::authored_geometry::expand_box_four_values(raw);
+                if let Some(vals)=res_vals{
+                    for (idx,tok) in vals.into_iter().enumerate(){
+                        let lower=tok.trim().to_ascii_lowercase();
+                        if crate::authored_geometry::is_css_border_style_keyword(&lower){
+                            let rs=raw_vals.and_then(|rv|rv[idx].to_ascii_lowercase().contains("var(").then(||rv[idx].to_owned()));
+                            sides[idx].style=Some((lower,rs,imp));
+                        }else{
+                            sides[idx].unsupported=true;
+                        }
+                    }
+                }else{
+                    for s in &mut sides{s.unsupported=true;}
+                }
+            }
+            "border-color"=>{
+                let res_vals=crate::authored_geometry::expand_box_four_values(&res);
+                let raw_vals=crate::authored_geometry::expand_box_four_values(raw);
+                if let Some(vals)=res_vals{
+                    for (idx,tok) in vals.into_iter().enumerate(){
+                        if is_valid_align_color_token(tok){
+                            let rc=raw_vals.and_then(|rv|rv[idx].to_ascii_lowercase().contains("var(").then(||rv[idx].to_owned()))
+                                .or_else(||crate::authored_geometry::parse_colour_var(tok).map(|_|tok.to_owned()));
+                            sides[idx].color=Some((tok.to_owned(),rc,imp));
+                        }else{
+                            sides[idx].unsupported=true;
+                        }
+                    }
+                }else{
+                    for s in &mut sides{s.unsupported=true;}
+                }
+            }
+            _=>{
+                for (idx,side) in ["top","right","bottom","left"].into_iter().enumerate(){
+                    if key==format!("border-{side}-width"){
+                        if let Some(w)=crate::authored_geometry::parse_css_border_width_token(&res){
+                            let rw=raw.to_ascii_lowercase().contains("var(").then(||raw.to_owned());
+                            sides[idx].width=Some((w,rw,imp));
+                        }else{
+                            sides[idx].unsupported=true;
+                        }
+                    }else if key==format!("border-{side}-style"){
+                        let lower=res.to_ascii_lowercase();
+                        if crate::authored_geometry::is_css_border_style_keyword(&lower){
+                            let rs=raw.to_ascii_lowercase().contains("var(").then(||raw.to_owned());
+                            sides[idx].style=Some((lower,rs,imp));
+                        }else{
+                            sides[idx].unsupported=true;
+                        }
+                    }else if key==format!("border-{side}-color"){
+                        if is_valid_align_color_token(&res){
+                            let rc=raw.to_ascii_lowercase().contains("var(").then(||raw.to_owned())
+                                .or_else(||crate::authored_geometry::parse_colour_var(&res).map(|_|res.to_owned()));
+                            sides[idx].color=Some((res.clone(),rc,imp));
+                        }else{
+                            sides[idx].unsupported=true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    sides
+}
+
+fn collect_state_box_align_rules(
+    base:&PageCode,
+    doc:&Document,
+    id:Uuid,
+    target:NodeRef<'_>,
+    is_child:bool,
+    width:f64,
+    align:&str,
+    rest_prios:RestBorderPriorities,
+    local_vars:&std::collections::BTreeMap<String,String>,
+)->Result<Vec<String>>{
+    let mut parsed_docs:Vec<crate::CssDocument>=crate::code_index::find_inline_style_blocks(&base.html)
+        .into_iter().map(|(_,a,b,_)|crate::CssDocument::parse(&base.html[a..b]))
+        .collect();
+    parsed_docs.push(crate::CssDocument::parse(&base.css));
+    let merged=crate::CssDocument::merge_ordered(&parsed_docs);
+    let s_id=id.simple().to_string();
+    let child_tag=if is_child{target.node_name().map(|t|t.to_string()).unwrap_or_default()}else{String::new()};
+    let scope_where=if is_child{
+        format!(":where([data-d=\"{id}\"] > {child_tag},[data-desegnos-id=\"{id}\"] > {child_tag})")
+    }else{
+        format!(":where([data-d=\"{id}\"],[data-desegnos-id=\"{id}\"])")
+    };
+    let mut emitted=Vec::new();
+    for (order,rule) in merged.rules.iter().enumerate(){
+        if !rule.media_applies(width)||rule.has_container_query(){continue;}
+        if !rule.declarations.iter().any(|d|is_box_border_or_outline_prop(&d.property)){continue;}
+        let matching_arms:Vec<&crate::css_ast::CssSelectorArm>=rule.selectors.iter().filter(|arm|{
+            if arm.states.is_empty()&&!arm.has_non_base_pseudo{return false;}
+            if arm.full_selector.contains("::"){return false;}
+            let query=strip_extra_dynamic_pseudos(&arm.base_selector);
+            if query.is_empty(){return false;}
+            doc.try_select(&query).is_some_and(|m|m.nodes().iter().any(|n|n.id==target.id))
+        }).collect();
+        if matching_arms.is_empty(){continue;}
+        if rule.has_scopes(){
+            return Err(unsupported("This interactive border rule uses @scope, which cannot use Center or Outside alignment. Switch Align to Inside or edit stroke alignment in Code."));
+        }
+        let layer_name=if let Some(rank)=rule.layer_rank{
+            let name=merged.layer_order.get(rank).map(String::as_str).unwrap_or("");
+            if name.is_empty()||name.starts_with("__anon_"){
+                return Err(unsupported("This interactive border rule uses an anonymous @layer. Use a named @layer or switch Align to Inside."));
+            }
+            Some(name)
+        }else{None};
+        // Check for independently authored interactive outline (e.g. :focus focus ring) — never overwrite!
+        let mut outline_decl:Option<(crate::authored_geometry::CascadePriority,&str)>=None;
+        let mut outline_style_decl:Option<(crate::authored_geometry::CascadePriority,&str)>=None;
+        let mut rule_vars:Option<std::collections::BTreeMap<String,String>>=None;
+        for decl in &rule.declarations{
+            let clean=crate::css_ast::strip_css_important(&decl.value).trim();
+            if decl.property.starts_with("--"){
+                rule_vars.get_or_insert_with(||local_vars.clone()).insert(decl.property.clone(),clean.to_owned());
+                continue;
+            }
+            let p=(decl.important,false,0i64,(0,0,0),0usize,order);
+            if decl.property=="outline"{outline_decl=Some((p,clean));}
+            else if decl.property=="outline-style"{outline_style_decl=Some((p,clean));}
+            else if matches!(decl.property.as_str(),"border-image"|"border-image-source"){
+                let lower=clean.to_ascii_lowercase();
+                if !lower.is_empty()&&!matches!(lower.as_str(),"none"|"initial"|"unset"){
+                    return Err(unsupported("This box uses border-image in an interactive state, which cannot use Center or Outside alignment. Edit it in Code."));
+                }
+            }else if decl.property=="all"{
+                return Err(unsupported("This box resets all properties in an interactive state, which cannot use Center or Outside alignment. Switch Align to Inside or edit in Code."));
+            }
+        }
+        if is_outline_active_from_decls(outline_decl,outline_style_decl){
+            return Err(unsupported("This box already has an authored outline. Switch Align to Inside or edit stroke alignment in Code."));
+        }
+        let active_vars=rule_vars.as_ref().unwrap_or(local_vars);
+        let sides=parse_state_border_declarations(&rule.declarations,active_vars);
+        if sides.iter().any(|s|s.unsupported){
+            return Err(unsupported("Use a fixed or CSS-variable pixel border width and standard line style across interactive states before choosing Center or Outside."));
+        }
+        let first=&sides[0];
+        if !sides.iter().all(|s|s==first){
+            return Err(unsupported("Box stroke alignment (Center/Outside) requires the same border on all four sides across interactive states. Switch Align to Inside or edit stroke alignment in Code."));
+        }
+        if first.width.is_none()&&first.style.is_none()&&first.color.is_none(){
+            continue;
+        }
+        let make_prio=|important:bool,spec:(u32,u32,u32)|->crate::authored_geometry::CascadePriority{
+            let layer_prio=match (important,rule.layer_rank){
+                (false,None)=>i64::MAX,
+                (false,Some(rank))=>rank as i64,
+                (true,None)=>i64::MIN,
+                (true,Some(rank))=>-(rank as i64),
+            };
+            (important,false,layer_prio,spec,0usize,order)
+        };
+        for arm in matching_arms{
+            let mut decls_out=Vec::new();
+            if let Some((w,ref raw_w,imp))=first.width{
+                let p=make_prio(imp,arm.specificity);
+                if rest_prios.width.is_none_or(|rp|p>=rp){
+                    let imp_str=if imp{"!important"}else{""};
+                    let w_css=raw_w.clone().unwrap_or_else(||format!("{w}px"));
+                    let o_css=format_center_offset_css(w,raw_w.as_deref(),align);
+                    decls_out.push(format!("--d-sa-{s_id}-w:{w_css}{imp_str};"));
+                    decls_out.push(format!("--d-sa-{s_id}-o:{o_css}{imp_str};"));
+                }
+            }
+            if let Some((ref st,ref raw_s,imp))=first.style{
+                let p=make_prio(imp,arm.specificity);
+                if rest_prios.style.is_none_or(|rp|p>=rp){
+                    let imp_str=if imp{"!important"}else{""};
+                    let s_css=raw_s.as_deref().unwrap_or(st.as_str());
+                    decls_out.push(format!("--d-sa-{s_id}-s:{s_css}{imp_str};"));
+                }
+            }
+            if let Some((ref col,ref raw_c,imp))=first.color{
+                let p=make_prio(imp,arm.specificity);
+                if rest_prios.color.is_none_or(|rp|p>=rp){
+                    let imp_str=if imp{"!important"}else{""};
+                    let c_css=raw_c.as_deref().unwrap_or(col.as_str());
+                    decls_out.push(format!("--d-sa-{s_id}-c:{c_css}{imp_str};"));
+                }
+            }
+            if decls_out.is_empty(){continue;}
+            let body=decls_out.join("");
+            let selector=format!(":is({}){scope_where}",arm.full_selector.trim());
+            let rule_css=if let Some(layer)=layer_name{
+                format!("@layer {layer}{{{selector}{{{body}}}}}")
+            }else{
+                format!("{selector}{{{body}}}")
+            };
+            emitted.push(rule_css);
+        }
+    }
+    Ok(emitted)
+}
+
+fn set_box_stroke_align_inner(code:&PageCode,id:Uuid,width:f64,align:&str,check_lock:bool)->Result<PageCode>{
     choice(align,&["inside","center","outside"])?;
     let base=clear_box_owned(code,id)?;
     if align=="inside"{return Ok(base);}
-    let doc=Document::from(base.html.as_str());let node=layer(&doc,id)?.ok_or_else(invalid)?;check_editable(node)?;
-    let lens=crate::CascadeLens::new(&base.html,&base.css,width);
-    let read=|key:&str|lens.get(id,crate::CascadeState::Default,key);
-    crate::validation::ensure(read("outline-style").is_none_or(|d|d.resolved_value=="none")&&read("outline").is_none_or(|d|d.resolved_value=="none"),"This box already has an authored outline. Edit stroke alignment in Code.")?;
-    let mut sides=Vec::new();
-    let parse_border=|raw:&str|{
-        let tokens=crate::authored_geometry::split_css_tokens(raw);
-        let w=tokens.iter().find_map(|v|number(v)).unwrap_or_default();
-        let line=tokens.iter().find(|&&v|matches!(v,"solid"|"dashed"|"dotted"|"none"|"hidden"|"double"|"ridge"|"groove"|"inset"|"outset")).copied().unwrap_or("none").to_owned();
-        let paint=tokens.iter().find(|&&v|number(v).is_none()&&v!=line&& !matches!(v,"thin"|"medium"|"thick")).copied().unwrap_or("transparent").to_owned();
-        (w,line,paint)
-    };
-    let shorthand=read("border");
-    for side in ["top","right","bottom","left"]{
-        let one=read(&format!("border-{side}")).or_else(||shorthand.clone());
-        let (w,line,paint)=one.as_ref().map(|d|parse_border(&d.resolved_value)).unwrap_or((0.,"none".into(),"transparent".into()));
-        let w=read(&format!("border-{side}-width")).or_else(||read("border-width")).and_then(|d|number(&d.resolved_value)).unwrap_or(w);
-        let line=read(&format!("border-{side}-style")).or_else(||read("border-style")).map(|d|d.resolved_value).unwrap_or(line);
-        let raw_paint=one.as_ref().map(|d|parse_border(&d.raw_value).2).filter(|v|v.starts_with("var("));
-        let colour=read(&format!("border-{side}-color")).or_else(||read("border-color")).map(|d|{
-            if d.raw_value.trim().starts_with("var("){d.raw_value}else{raw_paint.clone().unwrap_or(d.resolved_value)}
-        }).or(raw_paint).unwrap_or(paint);
-        sides.push((w,line,colour));
+    let doc=Document::from(base.html.as_str());
+    let node=layer(&doc,id)?.ok_or_else(invalid)?;
+    if check_lock{check_editable(node)?;}
+    let child=wrapped_control_child(node);
+    let wrapped=child.is_some();
+    if has_responsive_border_or_outline_rule(&base,id,wrapped){
+        return Err(unsupported("This border changes with viewport or container size. Switch Align to Inside or edit stroke alignment in Code."));
     }
-    if sides.iter().all(|(w,s,_)|*w==0.||s=="none"){return Ok(base);}
-    let (w,line,paint)=&sides[0];
-    crate::validation::ensure(*w>0.&&matches!(line.as_str(),"solid"|"dotted"|"dashed")&&sides.iter().all(|s|s==&sides[0]),
-        "Use the same stroke on all four sides before choosing Center or Outside.")?;
-    let offset=if align=="center"{-*w/2.}else{0.};
-    let prior=node.attr("style").map(|v|v.to_string()).unwrap_or_default();
-    let style=format!("{prior}{BOX_OWNED}border-color:transparent!important;outline:{w}px {line} {paint}!important;outline-offset:{offset}px!important;");
-    let mut next=base.clone();next.html=crate::code_index::patch_layer_attributes(&base.html,id,&[(BOX_ALIGN,Some(align)),("style",Some(&style))])?;Ok(next)
+    let target=if let Some(child_node)=child{
+        let outer_map=crate::authored_geometry::direct_layer_declarations(&SharedPageCode::new(base.clone()),width)
+            .remove(&id).unwrap_or_default();
+        let outer_sides=crate::authored_geometry::resolve_border_sides_from_decls(&outer_map);
+        let outer_active=outer_sides.iter().any(|s|s.is_active());
+        let child_decls=node_declarations_for_props(&base,&doc,child_node,width,false,|p|p=="border"||p.starts_with("border-"));
+        let child_vals:std::collections::BTreeMap<String,String>=child_decls.iter().map(|(k,(_,v))|(k.clone(),v.clone())).collect();
+        let child_prios:std::collections::BTreeMap<String,crate::authored_geometry::CascadePriority>=child_decls.iter().map(|(k,(p,_))|(k.clone(),*p)).collect();
+        let child_sides=crate::authored_geometry::resolve_border_sides_with_priorities(&child_vals,Some(&child_prios));
+        let child_active=child_sides.iter().any(|s|s.is_active());
+        if outer_active&&child_active{
+            return Err(unsupported("This control has borders on both its wrapper and inner element. Edit stroke alignment in Code."));
+        }
+        if child_active{child_node}else{node}
+    }else{
+        node
+    };
+    let is_child=target.id!=node.id;
+    let lens=crate::CascadeLens::new(&base.html,&base.css,width);
+    let (decls,priorities)=lens.declarations_with_priorities(id);
+    if has_authored_outline(&base,&doc,node,target,width,&decls,&priorities){
+        return Err(unsupported("This box already has an authored outline. Switch Align to Inside or edit stroke alignment in Code."));
+    }
+    for key in ["border-image","border-image-source"]{
+        if let Some(decl)=decls.get(key){
+            let lower=decl.resolved_value.trim().to_ascii_lowercase();
+            if !lower.is_empty()&&!matches!(lower.as_str(),"none"|"initial"|"unset"){
+                return Err(unsupported("This box uses border-image, which cannot use Center or Outside alignment. Edit it in Code."));
+            }
+        }
+    }
+    let sides=resolve_align_border_sides(&decls,&priorities);
+    if sides.iter().any(|s|s.unsupported){
+        return Err(unsupported("Use a fixed or CSS-variable pixel border width and standard line style before choosing Center or Outside."));
+    }
+    if sides.iter().all(|s|!s.is_active()){return Ok(base);}
+    let first=&sides[0];
+    crate::validation::ensure(
+        first.is_active()&&first.style_supported()&&sides.iter().all(|s|s==first),
+        "Use the same stroke on all four sides before choosing Center or Outside.",
+    )?;
+    let (_,_,mut all_vars)=crate::authored_geometry::cascade_declarations_priorities_and_vars_for_width(&base.html,&base.css,width);
+    let local_vars=all_vars.remove(&id).unwrap_or_default();
+    let state_rules=collect_state_box_align_rules(
+        &base,&doc,id,target,is_child,width,align,rest_border_priorities(&priorities),&local_vars,
+    )?;
+    let w=first.width_px.unwrap_or_default();
+    let width_css=first.raw_width.clone().unwrap_or_else(||format!("{w}px"));
+    let offset_css=format_center_offset_css(w,first.raw_width.as_deref(),align);
+    let line_css=first.raw_style.as_deref().or(first.style.as_deref()).unwrap_or("solid");
+    let paint_css=first.raw_color.as_deref().or(first.color.as_deref()).unwrap_or("currentColor");
+    let prior=target.attr("style").map(|v|v.to_string()).unwrap_or_default();
+    let style=if state_rules.is_empty(){
+        format!("{prior}{BOX_OWNED}border-color:transparent!important;outline:{width_css} {line_css} {paint_css}!important;outline-offset:{offset_css}!important;")
+    }else{
+        let s_id=id.simple();
+        format!("{prior}{BOX_OWNED}border-color:transparent!important;outline:var(--d-sa-{s_id}-w,{width_css}) var(--d-sa-{s_id}-s,{line_css}) var(--d-sa-{s_id}-c,{paint_css})!important;outline-offset:var(--d-sa-{s_id}-o,{offset_css})!important;")
+    };
+    let mut next=base.clone();
+    if !is_child{
+        next.html=crate::code_index::patch_layer_attributes(&base.html,id,&[(BOX_ALIGN,Some(align)),("style",Some(&style))])?;
+    }else{
+        next.html=patch_svg_attrs(&base.html,layer_range(&base.html,id)?,&doc,target,None,&[("style",Some(&style))])?;
+        next.html=crate::code_index::patch_layer_attributes(&next.html,id,&[(BOX_ALIGN,Some(align))])?;
+    }
+    if !state_rules.is_empty(){
+        let (start_marker,end_marker)=box_css_markers(id);
+        if !next.css.is_empty()&&!next.css.ends_with('\n'){next.css.push('\n');}
+        next.css.push_str(&start_marker);
+        next.css.push('\n');
+        for rule in state_rules{
+            next.css.push_str(&rule);
+            next.css.push('\n');
+        }
+        next.css.push_str(&end_marker);
+        next.css.push('\n');
+    }
+    Ok(next)
+}
+
+pub(crate) fn set_box_stroke_align(code:&PageCode,id:Uuid,width:f64,align:&str)->Result<PageCode>{
+    set_box_stroke_align_inner(code,id,width,align,true)
+}
+
+/// Reconciles every managed Center/Outside box stroke alignment (both base
+/// inline bindings and interactive state CSS blocks) in a document layout
+/// against the current canonical cascade on commit (Code Apply, AI,
+/// Properties, Behavior, Duplicate, etc.). Refuses atomically if any aligned
+/// box has non-uniform sides, an authored outline, responsive border rules,
+/// or an incomplete/tampered alignment marker.
+pub(crate) fn reconcile_box_stroke_alignments(source:&SharedPageCode,width:f64)->Result<(String,String)>{
+    if !source.html.contains(BOX_ALIGN)
+        && !source.html.contains(BOX_OWNED)
+        && !source.css.contains(BOX_CSS_START_PREFIX)
+        && !source.css.contains(BOX_CSS_END_PREFIX)
+    {
+        return Ok((source.html.clone(),source.css.clone()));
+    }
+    let clean_css=strip_all_box_align_css_blocks(&source.css)?;
+    let doc=Document::from(source.html.as_str());
+    let mut targets:Vec<(Uuid,String)>=Vec::new();
+    for node in doc.select(&format!("[{BOX_ALIGN}]")).nodes(){
+        let id=node.attr("data-d").or_else(||node.attr("data-desegnos-id"))
+            .and_then(|v|Uuid::parse_str(&v).ok())
+            .ok_or_else(||unsupported("A box stroke alignment attribute is on an untracked element. Remove data-d-stroke-box-align in Code."))?;
+        let align=node.attr(BOX_ALIGN).map(|v|v.to_string()).unwrap_or_default();
+        choice(&align,&["inside","center","outside"])?;
+        targets.push((id,align));
+    }
+    let mut working:PageCode=(**source).clone();
+    working.css=clean_css;
+    for (id,align) in targets{
+        working=set_box_stroke_align_inner(&working,id,width,&align,false)?;
+    }
+    if working.html.contains(BOX_OWNED){
+        let final_doc=Document::from(working.html.as_str());
+        for node in final_doc.select("[style]").nodes(){
+            if node.attr("style").is_some_and(|s|s.contains(BOX_OWNED)){
+                let owned_by_self=node.has_attr(BOX_ALIGN);
+                let owned_by_parent=node.parent().is_some_and(|p|p.has_attr(BOX_ALIGN)&&wrapped_control_child(p).is_some_and(|c|c.id==node.id));
+                if !owned_by_self&&!owned_by_parent{
+                    return Err(unsupported("The managed box stroke alignment was removed incompletely. Remove the /* desegnos:stroke-align */ inline style too, or switch Align to Inside."));
+                }
+            }
+        }
+    }
+    Ok((working.html,working.css))
 }
 
 fn stroke_width_for_controls(code:&SharedPageCode,id:Uuid,width:f64)->Option<f64>{
@@ -657,5 +1550,612 @@ mod tests{
         let center=set_box_stroke_align(&code,id,900.,"center").unwrap();assert!(center.html.contains("outline-offset:-4px")&&center.html.contains("border-color:transparent"));
         let outside=set_box_stroke_align(&center,id,900.,"outside").unwrap();assert!(outside.html.contains("outline-offset:0px"));
         let restored=set_box_stroke_align(&outside,id,900.,"inside").unwrap();assert_eq!(restored.css,code.css);assert!(!restored.html.contains("desegnos:stroke-align")&&restored.html.contains("color:blue"));
+    }
+
+    #[test]
+    fn des325_box_stroke_align_reconciles_on_code_apply_center_outside_double_vars_and_wrapped() {
+        let id = Uuid::from_u128(0x3253_0001);
+        let wrapped_id = Uuid::from_u128(0x3253_0002);
+        let mut project = crate::Project::new(
+            "DES-325 V3 Box Align".into(),
+            crate::Viewport { width: 1280, height: 800 },
+            crate::Appearance::Light,
+        )
+        .unwrap();
+        let page = project.home_page_id;
+        let size = project.pages[0].base_size_id();
+        let initial_css = format!(
+            "@layer desegnos-override {{\n\
+             [data-d=\"{id}\"] {{ border: calc(12 * var(--desegnos-unit, 1px)) dotted #264d83 !important; }}\n\
+             }}\n\
+             .cta-btn {{ border: 6px solid #264d83; }}\n"
+        );
+        project.pages[0].sizes[0]
+            .install_document_source(
+                PageCode {
+                    html: format!(
+                        "<main>\
+                         <div data-d=\"{id}\" style=\"color:blue\"></div>\
+                         <div data-d=\"{wrapped_id}\"><button class=\"cta-btn\">Go</button></div>\
+                         </main>"
+                    ),
+                    css: initial_css,
+                    js: String::new(),
+                }
+                .into(),
+            )
+            .unwrap();
+
+        let mut session = crate::Session::new(project).unwrap();
+        let code_of = |s: &crate::Session| -> PageCode {
+            (**s.project().page(page).unwrap().size(size).unwrap().document_source().unwrap()).clone()
+        };
+        let run = |s: &mut crate::Session, cmd: crate::Command| -> Result<()> {
+            let rev = s.project().revision;
+            s.execute(rev, cmd)
+        };
+
+        // 1. Align Outside on rectangle -> outline matches 12px dotted #264d83 with live --desegnos-unit.
+        let aligned = set_box_stroke_align(&code_of(&session), id, 1280., "outside").unwrap();
+        run(&mut session, crate::Command::SetLayoutCode { page_id: page, size_id: size, code: aligned })
+            .unwrap();
+        let after_outside = code_of(&session);
+        assert!(after_outside.html.contains("data-d-stroke-box-align=\"outside\""));
+        assert!(
+            after_outside
+                .html
+                .contains("outline:calc(12 * var(--desegnos-unit, 1px)) dotted #264d83!important;outline-offset:0px!important;"),
+            "html: {}",
+            after_outside.html
+        );
+
+        // 2. Code Apply: dotted -> solid reconciles managed outline atomically.
+        let css_solid = after_outside.css.replace("dotted", "solid");
+        let draft_solid = crate::LayoutCodeDraft {
+            page_id: page,
+            size_id: size,
+            html: None,
+            css: Some(crate::CodeDraft { expected: after_outside.css.clone(), text: css_solid }),
+            js: None,
+        };
+        run(&mut session, crate::Command::ApplyCodeDrafts { layouts: vec![draft_solid] })
+            .unwrap();
+        let after_solid = code_of(&session);
+        assert!(
+            after_solid
+                .html
+                .contains("outline:calc(12 * var(--desegnos-unit, 1px)) solid #264d83!important;"),
+            "Code Apply dotted->solid must reconcile managed outline: {}",
+            after_solid.html
+        );
+        let proj_solid = crate::document_layer_projection(session.project(), page, size, id).unwrap();
+        assert_eq!(proj_solid.style.stroke.style, crate::StrokeStyle::Solid);
+
+        // 3. Code Apply: solid -> double reconciles managed outline to double (authored style).
+        let css_double = after_solid.css.replace("solid #264d83", "double #264d83");
+        run(&mut session, crate::Command::ApplyCodeDrafts {
+            layouts: vec![crate::LayoutCodeDraft {
+                page_id: page,
+                size_id: size,
+                html: None,
+                css: Some(crate::CodeDraft { expected: after_solid.css.clone(), text: css_double }),
+                js: None,
+            }],
+        })
+        .unwrap();
+        let after_double = code_of(&session);
+        assert!(
+            after_double
+                .html
+                .contains("outline:calc(12 * var(--desegnos-unit, 1px)) double #264d83!important;"),
+            "Code Apply solid->double must reconcile managed outline: {}",
+            after_double.html
+        );
+
+        // 4. Code Apply: 12 -> 20, double -> solid, #264d83 -> #c44020.
+        let css_red = after_double
+            .css
+            .replace("calc(12 * var(--desegnos-unit, 1px)) double #264d83", "calc(20 * var(--desegnos-unit, 1px)) solid #c44020");
+        run(&mut session, crate::Command::ApplyCodeDrafts {
+            layouts: vec![crate::LayoutCodeDraft {
+                page_id: page,
+                size_id: size,
+                html: None,
+                css: Some(crate::CodeDraft { expected: after_double.css.clone(), text: css_red }),
+                js: None,
+            }],
+        })
+        .unwrap();
+        let after_red = code_of(&session);
+        assert!(
+            after_red
+                .html
+                .contains("outline:calc(20 * var(--desegnos-unit, 1px)) solid #c44020!important;"),
+            "Code Apply 20px solid #c44020 must reconcile managed outline: {}",
+            after_red.html
+        );
+        let proj_red = crate::document_layer_projection(session.project(), page, size, id).unwrap();
+        assert_eq!(proj_red.style.stroke.width, 20.0);
+        assert_eq!(proj_red.style.stroke.color.as_deref(), Some("#c44020"));
+        assert_eq!(proj_red.style.stroke.style, crate::StrokeStyle::Solid);
+
+        // CanvasDocument compile / export parity check:
+        let compiled = crate::CanvasDocument::for_editor_layout(session.project(), page, size).unwrap();
+        assert!(compiled.html.contains("outline:calc(20 * var(--desegnos-unit, 1px)) solid #c44020!important;"));
+
+        // 5. Undo / Redo restores both CSS and HTML outline atomically in 1 step.
+        session.undo().unwrap();
+        let undone = code_of(&session);
+        assert!(undone.html.contains("outline:calc(12 * var(--desegnos-unit, 1px)) double #264d83!important;"));
+        session.redo().unwrap();
+        let redone = code_of(&session);
+        assert!(redone.html.contains("outline:calc(20 * var(--desegnos-unit, 1px)) solid #c44020!important;"));
+
+        // 6. Switch Outside -> Center preserves live --desegnos-unit offset expression.
+        let centered = set_box_stroke_align(&redone, id, 1280., "center").unwrap();
+        run(&mut session, crate::Command::SetLayoutCode { page_id: page, size_id: size, code: centered })
+            .unwrap();
+        let after_center = code_of(&session);
+        assert!(
+            after_center
+                .html
+                .contains("outline-offset:calc((20 * var(--desegnos-unit, 1px)) * -0.5)!important;"),
+            "Center offset must stay bound to --desegnos-unit: {}",
+            after_center.html
+        );
+
+        // 7. CSS variables + shorthand overriding lower-priority longhand!
+        let css_vars = format!(
+            ":root {{ --bw: 10px; --brand: #112233; }}\n\
+             [data-d=\"{id}\"] {{ border-style: dotted; }}\n\
+             @layer desegnos-override {{\n\
+             [data-d=\"{id}\"] {{ border: var(--bw) dashed var(--brand) !important; }}\n\
+             }}\n\
+             .cta-btn {{ border: 6px solid #264d83; }}\n"
+        );
+        run(&mut session, crate::Command::ApplyCodeDrafts {
+            layouts: vec![crate::LayoutCodeDraft {
+                page_id: page,
+                size_id: size,
+                html: None,
+                css: Some(crate::CodeDraft { expected: after_center.css.clone(), text: css_vars }),
+                js: None,
+            }],
+        })
+        .unwrap();
+        let after_vars = code_of(&session);
+        assert!(
+            after_vars
+                .html
+                .contains("outline:var(--bw) dashed var(--brand)!important;outline-offset:calc(var(--bw) * -0.5)!important;"),
+            "CSS vars & shorthand priority must reconcile live: {}",
+            after_vars.html
+        );
+        let proj_vars = crate::document_layer_projection(session.project(), page, size, id).unwrap();
+        assert_eq!(proj_vars.style.stroke.style, crate::StrokeStyle::Dashed);
+        assert_eq!(proj_vars.style.stroke.width, 10.0);
+        assert_eq!(proj_vars.style.stroke.color.as_deref(), Some("#112233"));
+
+        // 8. Removing border in CSS cleanly removes data-d-stroke-box-align and managed outline.
+        let css_removed = ".cta-btn { border: 6px solid #264d83; }\n".to_owned();
+        run(&mut session, crate::Command::ApplyCodeDrafts {
+            layouts: vec![crate::LayoutCodeDraft {
+                page_id: page,
+                size_id: size,
+                html: None,
+                css: Some(crate::CodeDraft { expected: after_vars.css.clone(), text: css_removed }),
+                js: None,
+            }],
+        })
+        .unwrap();
+        let after_removed = code_of(&session);
+        assert!(!after_removed.html.contains("data-d-stroke-box-align"));
+        assert!(!after_removed.html.contains("desegnos:stroke-align"));
+
+        // 9. Wrapped control (<div data-d><button>) puts managed outline on inner <button> and reconciles on Code Apply.
+        let wrapped_outside = set_box_stroke_align(&after_removed, wrapped_id, 1280., "outside").unwrap();
+        run(&mut session, crate::Command::SetLayoutCode { page_id: page, size_id: size, code: wrapped_outside })
+            .unwrap();
+        let w1 = code_of(&session);
+        assert!(w1.html.contains(&format!("data-d=\"{wrapped_id}\" data-d-stroke-box-align=\"outside\"")));
+        assert!(
+            w1.html.contains("<button class=\"cta-btn\" style=\";/* desegnos:stroke-align */border-color:transparent!important;outline:6px solid #264d83!important;outline-offset:0px!important;\">"),
+            "Wrapped button must receive managed outline on inner child: {}",
+            w1.html
+        );
+        let w_css_dashed = ".cta-btn { border: 10px dashed #cc3344; }\n".to_owned();
+        run(&mut session, crate::Command::ApplyCodeDrafts {
+            layouts: vec![crate::LayoutCodeDraft {
+                page_id: page,
+                size_id: size,
+                html: None,
+                css: Some(crate::CodeDraft { expected: w1.css.clone(), text: w_css_dashed }),
+                js: None,
+            }],
+        })
+        .unwrap();
+        let w2 = code_of(&session);
+        assert!(
+            w2.html.contains("outline:10px dashed #cc3344!important;outline-offset:0px!important;"),
+            "Wrapped button outline must reconcile on Code Apply: {}",
+            w2.html
+        );
+        let w_inside = set_box_stroke_align(&w2, wrapped_id, 1280., "inside").unwrap();
+        assert!(!w_inside.html.contains("data-d-stroke-box-align") && !w_inside.html.contains("desegnos:stroke-align"));
+    }
+
+    #[test]
+    fn des325_box_stroke_align_refuses_nonuniform_authored_outline_responsive_and_tampered() {
+        let id = Uuid::from_u128(0x3253_0010);
+        let locked_id = Uuid::from_u128(0x3253_0011);
+        let peer_id = Uuid::from_u128(0x3253_0012);
+        let mut project = crate::Project::new(
+            "DES-325 V3 Refusals".into(),
+            crate::Viewport { width: 1280, height: 800 },
+            crate::Appearance::Light,
+        )
+        .unwrap();
+        let page = project.home_page_id;
+        let size = project.pages[0].base_size_id();
+        let base_code = PageCode {
+            html: format!(
+                "<main>\
+                 <div data-d=\"{id}\"></div>\
+                 <div data-d=\"{locked_id}\" data-d-locked=\"true\"></div>\
+                 <div data-d=\"{peer_id}\"></div>\
+                 </main>"
+            ),
+            css: format!(
+                "[data-d=\"{id}\"] {{ border: 8px solid #264d83; }}\n\
+                 [data-d=\"{locked_id}\"] {{ border: 4px solid #445566; }}\n\
+                 [data-d=\"{peer_id}\"] {{ background: #eeeeee; }}\n"
+            ),
+            js: String::new(),
+        };
+        // Align both id and locked_id (locked_id before locking via inner setup).
+        let aligned = set_box_stroke_align(&base_code, id, 1280., "outside").unwrap();
+        let aligned = set_box_stroke_align_inner(&aligned, locked_id, 1280., "outside", false).unwrap();
+        project.pages[0].sizes[0].install_document_source(aligned.into()).unwrap();
+        let mut session = crate::Session::new(project).unwrap();
+        let rev_before = session.project().revision;
+        let code_before = (**session.project().page(page).unwrap().size(size).unwrap().document_source().unwrap()).clone();
+
+        // 1. Non-uniform per-side border edit on Outside box -> atomic refusal.
+        let err = session.execute(rev_before, crate::Command::ApplyCodeDrafts {
+            layouts: vec![crate::LayoutCodeDraft {
+                page_id: page,
+                size_id: size,
+                html: None,
+                css: Some(crate::CodeDraft {
+                    expected: code_before.css.clone(),
+                    text: format!(
+                        "[data-d=\"{id}\"] {{ border: 8px solid #264d83; border-bottom-style: dashed; }}\n\
+                         [data-d=\"{locked_id}\"] {{ border: 4px solid #445566; }}\n\
+                         [data-d=\"{peer_id}\"] {{ background: #eeeeee; }}\n"
+                    ),
+                }),
+                js: None,
+            }],
+        });
+        assert!(err.is_err(), "Non-uniform border on Outside box must be refused");
+        assert_eq!(session.project().revision, rev_before);
+
+        // 2. Independently authored outline added in CSS -> atomic refusal (never overwrites).
+        let err = session.execute(rev_before, crate::Command::ApplyCodeDrafts {
+            layouts: vec![crate::LayoutCodeDraft {
+                page_id: page,
+                size_id: size,
+                html: None,
+                css: Some(crate::CodeDraft {
+                    expected: code_before.css.clone(),
+                    text: format!(
+                        "[data-d=\"{id}\"] {{ border: 8px solid #264d83; outline: 3px solid #00aa44; }}\n\
+                         [data-d=\"{locked_id}\"] {{ border: 4px solid #445566; }}\n\
+                         [data-d=\"{peer_id}\"] {{ background: #eeeeee; }}\n"
+                    ),
+                }),
+                js: None,
+            }],
+        });
+        assert!(err.unwrap_err().to_string().contains("authored outline"));
+        assert_eq!(session.project().revision, rev_before);
+
+        // 3. Responsive @media border rule on Outside box -> atomic refusal.
+        let err = session.execute(rev_before, crate::Command::ApplyCodeDrafts {
+            layouts: vec![crate::LayoutCodeDraft {
+                page_id: page,
+                size_id: size,
+                html: None,
+                css: Some(crate::CodeDraft {
+                    expected: code_before.css.clone(),
+                    text: format!(
+                        "[data-d=\"{id}\"] {{ border: 8px solid #264d83; }}\n\
+                         @media (max-width: 600px) {{ [data-d=\"{id}\"] {{ border: 4px dashed #c44020; }} }}\n\
+                         [data-d=\"{locked_id}\"] {{ border: 4px solid #445566; }}\n\
+                         [data-d=\"{peer_id}\"] {{ background: #eeeeee; }}\n"
+                    ),
+                }),
+                js: None,
+            }],
+        });
+        assert!(err.unwrap_err().to_string().contains("viewport or container size"));
+        assert_eq!(session.project().revision, rev_before);
+
+        // 4. Tampered inline style after /* desegnos:stroke-align */ or orphaned marker -> atomic refusal.
+        let tampered_html = code_before.html.replace(
+            "outline-offset:0px!important;",
+            "outline-offset:0px!important;background:red;",
+        );
+        let err = session.execute(rev_before, crate::Command::ApplyCodeDrafts {
+            layouts: vec![crate::LayoutCodeDraft {
+                page_id: page,
+                size_id: size,
+                html: Some(crate::CodeDraft { expected: code_before.html.clone(), text: tampered_html }),
+                css: None,
+                js: None,
+            }],
+        });
+        assert!(err.is_err(), "Tampered managed inline style must be refused");
+        assert_eq!(session.project().revision, rev_before);
+
+        let orphaned_html = code_before.html.replacen(" data-d-stroke-box-align=\"outside\"", "", 1);
+        let err = session.execute(rev_before, crate::Command::ApplyCodeDrafts {
+            layouts: vec![crate::LayoutCodeDraft {
+                page_id: page,
+                size_id: size,
+                html: Some(crate::CodeDraft { expected: code_before.html.clone(), text: orphaned_html }),
+                css: None,
+                js: None,
+            }],
+        });
+        assert!(err.unwrap_err().to_string().contains("removed incompletely"));
+        assert_eq!(session.project().revision, rev_before);
+
+        // 5. Locked aligned sibling does NOT block editing an unrelated unlocked peer layer!
+        session
+            .execute(rev_before, crate::Command::ApplyCodeDrafts {
+                layouts: vec![crate::LayoutCodeDraft {
+                    page_id: page,
+                    size_id: size,
+                    html: None,
+                    css: Some(crate::CodeDraft {
+                        expected: code_before.css.clone(),
+                        text: code_before.css.replace("#eeeeee", "#dddddd"),
+                    }),
+                    js: None,
+                }],
+            })
+            .expect("Editing unrelated unlocked peer must succeed even when a locked sibling has Outside alignment");
+        assert!(session.project().revision > rev_before);
+    }
+
+    #[test]
+    fn des325_v4_interactive_states_reconcile_hover_active_focus_combined_center_wrapped_and_refusals() {
+        let card_id = Uuid::from_u128(0x3254_0001);
+        let sibling_id = Uuid::from_u128(0x3254_0002);
+        let wrapped_id = Uuid::from_u128(0x3254_0003);
+        let card_s = card_id.simple().to_string();
+        let wrapped_s = wrapped_id.simple().to_string();
+
+        let mut project = crate::Project::new(
+            "DES-325 V4 States".into(),
+            crate::Viewport { width: 1280, height: 800 },
+            crate::Appearance::Light,
+        )
+        .unwrap();
+        let page = project.home_page_id;
+        let size = project.pages[0].base_size_id();
+        project.pages[0].sizes[0]
+            .install_document_source(
+                PageCode {
+                    html: format!(
+                        "<main>\
+                         <div data-d=\"{card_id}\" class=\"control\"></div>\
+                         <div data-d=\"{sibling_id}\" class=\"control\"></div>\
+                         <div data-d=\"{wrapped_id}\" class=\"wrap\"><button class=\"cta\">Go</button></div>\
+                         </main>"
+                    ),
+                    css: ".control { border: 12px dotted #264d83; }\n\
+                          .cta { border: 6px solid #264d83; }\n"
+                        .into(),
+                    js: String::new(),
+                }
+                .into(),
+            )
+            .unwrap();
+
+        let mut session = crate::Session::new(project).unwrap();
+        let code_of = |s: &crate::Session| -> PageCode {
+            (**s.project().page(page).unwrap().size(size).unwrap().document_source().unwrap()).clone()
+        };
+        let run = |s: &mut crate::Session, cmd: crate::Command| -> Result<()> {
+            let rev = s.project().revision;
+            s.execute(rev, cmd)
+        };
+
+        // 1. Align card_id Outside (sibling_id stays Inside).
+        let aligned = set_box_stroke_align(&code_of(&session), card_id, 1280., "outside").unwrap();
+        run(&mut session, crate::Command::SetLayoutCode { page_id: page, size_id: size, code: aligned }).unwrap();
+        let after_outside = code_of(&session);
+        assert!(!after_outside.css.contains(BOX_CSS_START_PREFIX));
+
+        // 2. Codex V3 exact repro: append `.control:hover { border-color: #c44020; background-color: #f2cbe4; }`
+        let css_hover = format!(
+            "{}\n.control:hover {{ border-color: #c44020; background-color: #f2cbe4; }}\n",
+            after_outside.css
+        );
+        run(&mut session, crate::Command::ApplyCodeDrafts {
+            layouts: vec![crate::LayoutCodeDraft {
+                page_id: page,
+                size_id: size,
+                html: None,
+                css: Some(crate::CodeDraft { expected: after_outside.css.clone(), text: css_hover }),
+                js: None,
+            }],
+        })
+        .unwrap();
+        let after_hover = code_of(&session);
+        assert!(
+            after_hover.html.contains(&format!(
+                "outline:var(--d-sa-{card_s}-w,12px) var(--d-sa-{card_s}-s,dotted) var(--d-sa-{card_s}-c,#264d83)!important;outline-offset:var(--d-sa-{card_s}-o,0px)!important;"
+            )),
+            "html: {}",
+            after_hover.html
+        );
+        assert!(
+            after_hover.css.contains(&format!(
+                ":is(.control:hover):where([data-d=\"{card_id}\"],[data-desegnos-id=\"{card_id}\"]){{--d-sa-{card_s}-c:#c44020;}}"
+            )),
+            "css: {}",
+            after_hover.css
+        );
+        assert!(!after_hover.css.contains(&sibling_id.to_string()), "Unaligned sibling must not receive managed state rule");
+
+        // Verify document_box_stroke_base lets CascadeLens see Hover border-color (for Behavior panel!).
+        let shared_hover = SharedPageCode::new(after_hover.clone());
+        let base_hover = document_box_stroke_base(&shared_hover, card_id).unwrap();
+        let hover_decls = crate::CascadeLens::from_shared(&base_hover, 1280.)
+            .declarations(card_id, crate::CascadeState::Hover);
+        assert_eq!(hover_decls.get("border-color").map(|d| d.resolved_value.as_str()), Some("#c44020"));
+        assert_eq!(hover_decls.get("background-color").map(|d| d.resolved_value.as_str()), Some("#f2cbe4"));
+
+        // 3. Switch to Center + add :active (width+style+color) and combined :hover:focus-visible + state-scoped var!
+        let centered = set_box_stroke_align(&after_hover, card_id, 1280., "center").unwrap();
+        run(&mut session, crate::Command::SetLayoutCode { page_id: page, size_id: size, code: centered }).unwrap();
+        let after_center = code_of(&session);
+        assert!(after_center.html.contains(&format!("outline-offset:var(--d-sa-{card_s}-o,-6px)!important;")));
+
+        let css_multi_state = format!(
+            "{}\n\
+             .control:active {{ border: 20px solid #112233; }}\n\
+             .control:hover:focus-visible {{ --hv-ink: #009966; border-color: var(--hv-ink); border-style: dashed; }}\n",
+            after_center.css
+        );
+        run(&mut session, crate::Command::ApplyCodeDrafts {
+            layouts: vec![crate::LayoutCodeDraft {
+                page_id: page,
+                size_id: size,
+                html: None,
+                css: Some(crate::CodeDraft { expected: after_center.css.clone(), text: css_multi_state }),
+                js: None,
+            }],
+        })
+        .unwrap();
+        let after_multi = code_of(&session);
+        assert!(
+            after_multi.css.contains(&format!(
+                ":is(.control:active):where([data-d=\"{card_id}\"],[data-desegnos-id=\"{card_id}\"]){{--d-sa-{card_s}-w:20px;--d-sa-{card_s}-o:-10px;--d-sa-{card_s}-s:solid;--d-sa-{card_s}-c:#112233;}}"
+            )),
+            "Center :active must sync width, -width/2 offset, style, and color: {}",
+            after_multi.css
+        );
+        assert!(
+            after_multi.css.contains(&format!(
+                ":is(.control:hover:focus-visible):where([data-d=\"{card_id}\"],[data-desegnos-id=\"{card_id}\"]){{--d-sa-{card_s}-s:dashed;--d-sa-{card_s}-c:var(--hv-ink);}}"
+            )),
+            "Combined state + state-scoped var must bind cleanly: {}",
+            after_multi.css
+        );
+
+        // Standalone CanvasDocument compile includes the state-aware managed CSS block!
+        let compiled = crate::CanvasDocument::for_editor_layout(session.project(), page, size).unwrap();
+        assert!(compiled.css.contains(&format!("--d-sa-{card_s}-o:-10px;")));
+
+        // 4. Undo / Redo restores both HTML and state CSS atomically in 1 step.
+        session.undo().unwrap();
+        assert!(!code_of(&session).css.contains(".control:active"));
+        session.redo().unwrap();
+        assert!(code_of(&session).css.contains(&format!("--d-sa-{card_s}-o:-10px;")));
+
+        // 5. Refusals: direct :focus authored outline, non-uniform :hover border, malformed managed CSS block.
+        let rev_before = session.project().revision;
+        let cur = code_of(&session);
+        let err_outline = run(&mut session, crate::Command::ApplyCodeDrafts {
+            layouts: vec![crate::LayoutCodeDraft {
+                page_id: page,
+                size_id: size,
+                html: None,
+                css: Some(crate::CodeDraft {
+                    expected: cur.css.clone(),
+                    text: format!("{}\n.control:focus {{ outline: 4px solid #0055ff; }}\n", cur.css),
+                }),
+                js: None,
+            }],
+        });
+        assert!(err_outline.unwrap_err().to_string().contains("authored outline"));
+        assert_eq!(session.project().revision, rev_before);
+
+        let err_nonuniform = run(&mut session, crate::Command::ApplyCodeDrafts {
+            layouts: vec![crate::LayoutCodeDraft {
+                page_id: page,
+                size_id: size,
+                html: None,
+                css: Some(crate::CodeDraft {
+                    expected: cur.css.clone(),
+                    text: format!("{}\n.control:hover {{ border-bottom-color: #ff0000; }}\n", cur.css),
+                }),
+                js: None,
+            }],
+        });
+        assert!(err_nonuniform.unwrap_err().to_string().contains("four sides"));
+        assert_eq!(session.project().revision, rev_before);
+
+        let broken_marker = cur.css.replace(BOX_CSS_END_PREFIX, "/* broken:");
+        let err_marker = run(&mut session, crate::Command::ApplyCodeDrafts {
+            layouts: vec![crate::LayoutCodeDraft {
+                page_id: page,
+                size_id: size,
+                html: None,
+                css: Some(crate::CodeDraft { expected: cur.css.clone(), text: broken_marker }),
+                js: None,
+            }],
+        });
+        assert!(err_marker.unwrap_err().to_string().contains("edited incompletely"));
+        assert_eq!(session.project().revision, rev_before);
+
+        // 6. Wrapped button with pre-existing :hover border -> Align Outside binds on inner <button> cleanly;
+        //    and adding .wrap button:focus { outline: 4px solid #0055ff; } is explicitly refused!
+        let cur = code_of(&session);
+        let with_btn_hover = format!("{}\n.cta:hover {{ border-color: #c44020; border-width: 10px; }}\n", cur.css);
+        run(&mut session, crate::Command::ApplyCodeDrafts {
+            layouts: vec![crate::LayoutCodeDraft {
+                page_id: page,
+                size_id: size,
+                html: None,
+                css: Some(crate::CodeDraft { expected: cur.css.clone(), text: with_btn_hover }),
+                js: None,
+            }],
+        })
+        .unwrap();
+        let w_aligned = set_box_stroke_align(&code_of(&session), wrapped_id, 1280., "outside").unwrap();
+        run(&mut session, crate::Command::SetLayoutCode { page_id: page, size_id: size, code: w_aligned }).unwrap();
+        let w_cur = code_of(&session);
+        assert!(
+            w_cur.css.contains(&format!(
+                ":is(.cta:hover):where([data-d=\"{wrapped_id}\"] > button,[data-desegnos-id=\"{wrapped_id}\"] > button){{--d-sa-{wrapped_s}-w:10px;--d-sa-{wrapped_s}-o:0px;--d-sa-{wrapped_s}-c:#c44020;}}"
+            )),
+            "Wrapped button state rule must target inner button child: {}",
+            w_cur.css
+        );
+        let err_wrap_focus = run(&mut session, crate::Command::ApplyCodeDrafts {
+            layouts: vec![crate::LayoutCodeDraft {
+                page_id: page,
+                size_id: size,
+                html: None,
+                css: Some(crate::CodeDraft {
+                    expected: w_cur.css.clone(),
+                    text: format!("{}\n.wrap button:focus {{ outline: 4px solid #0055ff; outline-offset: 14px; }}\n", w_cur.css),
+                }),
+                js: None,
+            }],
+        });
+        assert!(err_wrap_focus.unwrap_err().to_string().contains("authored outline"));
+
+        // 7. Switching card_id Align -> Inside cleanly removes card_id's HTML & CSS markers while keeping wrapped_id intact.
+        let card_inside = set_box_stroke_align(&code_of(&session), card_id, 1280., "inside").unwrap();
+        run(&mut session, crate::Command::SetLayoutCode { page_id: page, size_id: size, code: card_inside }).unwrap();
+        let final_code = code_of(&session);
+        assert!(!final_code.css.contains(&format!("{BOX_CSS_START_PREFIX}{card_id} */")));
+        assert!(final_code.css.contains(&format!("{BOX_CSS_START_PREFIX}{wrapped_id} */")));
     }
 }

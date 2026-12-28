@@ -414,31 +414,31 @@ fn prepare_layout_artwork(project: &Project, candidate: &mut Project, page: &Pag
     };
     let private_logical_mask = !groups.is_empty() && isolate.private_visibility;
     let mut labels = crate::PrivateLayerMetadata::new();
-    if isolate.private_name || isolate.private_lock || isolate.private_kind || isolate.private_visibility || private_logical_mask {
-        fn retain_editor_metadata(
-            nodes: &[crate::Element], isolate: crate::web_codegen::IsolatedLayerMetadata,
-            groups: &crate::LogicalGroups, private_logical_mask: bool,
-            metadata: &mut crate::PrivateLayerMetadata,
-        ) {
-            for node in nodes {
-                let private_group = private_logical_mask && groups.contains_key(&node.id);
-                if isolate.private_name || isolate.private_lock || isolate.private_kind || isolate.private_visibility || private_group {
-                    metadata.insert(node.id, crate::PrivateLayerProperties {
-                        label: isolate.private_name.then(|| node.name.clone().unwrap_or_default()),
-                        locked: isolate.private_lock.then_some(node.locked),
-                        kind: isolate.private_kind.then(|| crate::web_codegen::layer_kind_token(&node.kind).into()),
-                        visible: (isolate.private_visibility || private_group).then_some(node.visible),
-                        // Before conversion the flat anchor did not hide its
-                        // physical siblings. Only a deliberate editor/Play
-                        // group visibility change activates the private mask.
-                        logical_hidden: private_group.then_some(false),
-                    });
-                }
-                retain_editor_metadata(&node.children, isolate, groups, private_logical_mask, metadata);
+    fn retain_editor_metadata(
+        nodes: &[crate::Element], isolate: crate::web_codegen::IsolatedLayerMetadata,
+        groups: &crate::LogicalGroups, private_logical_mask: bool,
+        metadata: &mut crate::PrivateLayerMetadata,
+    ) {
+        for node in nodes {
+            let private_group = private_logical_mask && groups.contains_key(&node.id);
+            let ratio_lock = node.meta.aspect_ratio_locked;
+            if isolate.private_name || isolate.private_lock || isolate.private_kind || isolate.private_visibility || private_group || ratio_lock {
+                metadata.insert(node.id, crate::PrivateLayerProperties {
+                    label: isolate.private_name.then(|| node.name.clone().unwrap_or_default()),
+                    locked: isolate.private_lock.then_some(node.locked),
+                    kind: isolate.private_kind.then(|| crate::web_codegen::layer_kind_token(&node.kind).into()),
+                    visible: (isolate.private_visibility || private_group).then_some(node.visible),
+                    // Before conversion the flat anchor did not hide its
+                    // physical siblings. Only a deliberate editor/Play
+                    // group visibility change activates the private mask.
+                    logical_hidden: private_group.then_some(false),
+                    aspect_ratio_locked: ratio_lock.then_some(true),
+                });
             }
+            retain_editor_metadata(&node.children, isolate, groups, private_logical_mask, metadata);
         }
-        retain_editor_metadata(&live, isolate, &groups, private_logical_mask, &mut labels);
     }
+    retain_editor_metadata(&live, isolate, &groups, private_logical_mask, &mut labels);
     crate::web_codegen::annotate_document_layers(&live,&mut code.html,false,isolate)?;
     if layout.code().is_none() {
         let mut composite_hooks = BTreeSet::new();

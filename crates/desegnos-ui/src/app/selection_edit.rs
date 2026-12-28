@@ -72,13 +72,30 @@ impl AppView {
             let orders: Vec<_> = document_picks.into_iter().filter_map(|((page_id, size_id, parent), picked)| {
                 let code = project.page(page_id).ok()?.size(size_id)?.document_source()?;
                 let index = code.layer_index().ok()?;
-                let before = match parent {
-                    Some(parent) => index.get(parent)?.children.clone(),
+                let dom_parent = match parent {
+                    Some(p) if code.logical_groups().contains_key(&p) => index.get(p)?.parent,
+                    other => other,
+                };
+                let before = match dom_parent {
+                    Some(p) => index.get(p)?.children.clone(),
                     None => index.roots().to_vec(),
                 };
-                let after = stack_order(before.clone(), &picked, operation);
+                let mut expanded_picked = picked.clone();
+                for &id in &picked {
+                    if code.logical_groups().contains_key(&id)
+                        && let Ok(sub) = index.editor_subtree(&[id])
+                    {
+                        for member in sub {
+                            if before.contains(&member) {
+                                expanded_picked.insert(member);
+                            }
+                        }
+                    }
+                }
+                let after = stack_order(before.clone(), &expanded_picked, operation);
                 (before != after).then(|| desegnos_core::DocumentSiblingOrder {
-                    page_id, size_id, parent, before, after, moving: picked.into_iter().collect(),
+                    page_id, size_id, parent: dom_parent, before, after,
+                    moving: expanded_picked.into_iter().collect(),
                 })
             }).collect();
             if !orders.is_empty() {
@@ -295,16 +312,77 @@ impl AppView {
         }).collect()
     }
 
+    fn stack_document_rects(&self, hits: &[Hit]) -> Option<BTreeMap<Uuid, Rect>> {
+        let first = hits.first()?;
+        if !hits.iter().all(|h| {
+            h.page == first.page && h.size == first.size && h.editable && self.is_document_hit(h)
+        }) {
+            return None;
+        }
+        let artboard = (first.page, first.size);
+        let origin = self
+            .cef_canvas
+            .live_quad(artboard, first.element.id)?
+            .containing_origin?;
+        hits.iter()
+            .map(|h| {
+                let q = self.cef_canvas.live_quad(artboard, h.element.id)?;
+                if !q.basis_exact
+                    || !q.is_plain_identity_linear()
+                    || q.containing_origin.is_none_or(|p| {
+                        (p.0 - origin.0).abs() > 0.001 || (p.1 - origin.1).abs() > 0.001
+                    })
+                {
+                    return None;
+                }
+                let aabb = q.aabb();
+                Some((
+                    h.element.id,
+                    Rect {
+                        x: aabb.x - origin.0,
+                        y: aabb.y - origin.1,
+                        width: q.local_size.0,
+                        height: q.local_size.1,
+                    },
+                ))
+            })
+            .collect()
+    }
+
     pub(super) fn group_document_selection(&mut self, hits: &[Hit], stack: bool, cx: &mut Context<Self>) -> bool {
         if !hits.iter().any(|hit| self.is_document_hit(hit)) {
             return false;
         }
         let Some(first) = hits.first() else { return true };
-        let Some(rects) = self.document_group_rects(hits, first.parent)
-            .filter(|_| hits.iter().all(|hit| hit.parent == first.parent))
-        else {
-            self.set_notice("Group visible sibling layers with untransformed bounds.", false, cx);
+        if hits.len() < 2 {
+            self.set_notice("Select at least two layers to group.", false, cx);
             return true;
+        }
+        if !hits.iter().all(|hit| hit.page == first.page && hit.size == first.size && self.is_document_hit(hit)) {
+            self.set_notice("Select layers in the same layout before grouping.", false, cx);
+            return true;
+        }
+        if !hits.iter().all(|hit| hit.parent == first.parent) {
+            self.set_notice("Group only sibling layers inside the same parent.", false, cx);
+            return true;
+        }
+        if hits.iter().any(|hit| !hit.editable || hit.element.locked || self.request_locks_layer(hit.page, hit.size, hit.element.id)) {
+            self.set_notice("Unlock the selected layers before grouping them.", false, cx);
+            return true;
+        }
+        let rects = if stack {
+            let Some(rects) = self
+                .stack_document_rects(hits)
+                .or_else(|| self.document_group_rects(hits, first.parent))
+            else {
+                self.set_notice("Group visible sibling layers with untransformed bounds.", false, cx);
+                return true;
+            };
+            rects
+        } else {
+            hits.iter()
+                .map(|hit| (hit.element.id, Rect { x: 0., y: 0., width: 1., height: 1. }))
+                .collect()
         };
         let group_id = Uuid::new_v4();
         let (page_id, size_id) = (first.page, first.size);
@@ -554,9 +632,9 @@ impl AppView {
             } else {
                 let existing = children.iter().filter_map(|&child|
                     self.hit_for_target((page, child, size)).cloned()).collect::<Vec<_>>();
-                let masking=self.session.project().page(page).ok().and_then(|p|p.size(size)).and_then(|s|s.document_source())
-                    .is_some_and(|source|desegnos_core::is_mask_group(source,id));
-                let Some(rects) = (if masking{self.mask_document_rects(&existing,Some(id))}else{self.document_group_rects(&existing, group.parent)})
+                let Some(rects) = self
+                    .mask_document_rects(&existing, Some(id))
+                    .or_else(|| self.document_group_rects(&existing, group.parent))
                     .filter(|rects| rects.len() == children.len())
                 else {
                     self.set_notice("The current group bounds could not be measured.", false, cx);
@@ -760,16 +838,33 @@ impl AppView {
                 let dw = target.width - hit.rect.width;
                 let dh = target.height - hit.rect.height;
                 if self.is_document_hit(hit) {
-                    if let Some(quad) = self.cef_canvas.live_quad((hit.page, hit.size), hit.element.id)
-                        && let Some((x, y)) = quad.parent_delta_for_world((dx, dy))
-                        && (quad.is_plain_identity_linear() || (dw.abs() < 1e-6 && dh.abs() < 1e-6))
+                    if let Some(quad) = self.cef_canvas.live_quad((hit.page, hit.size), hit.element.id) {
+                        if let Some((x, y)) = quad.parent_delta_for_world((dx, dy))
+                            && (quad.is_plain_identity_linear() || (dw.abs() < 1e-6 && dh.abs() < 1e-6))
+                        {
+                            let before = quad.local_rect();
+                            pages.entry(hit.page).or_default().push(ElementPatch {
+                                id: hit.element.id, size_id: Some(hit.size), document_before: Some(before),
+                                rect: Some(Rect { x, y, width: (before.width + dw).max(1.), height: (before.height + dh).max(1.) }),
+                                ..Default::default()
+                            });
+                        }
+                    } else if dw.abs() < 1e-6 && dh.abs() < 1e-6
+                        && let Some(members) =
+                            self.document_motion_origins(std::slice::from_ref(hit))
                     {
-                        let before = quad.local_rect();
-                        pages.entry(hit.page).or_default().push(ElementPatch {
-                            id: hit.element.id, size_id: Some(hit.size), document_before: Some(before),
-                            rect: Some(Rect { x, y, width: (before.width + dw).max(1.), height: (before.height + dh).max(1.) }),
-                            ..Default::default()
-                        });
+                        for member in members.iter() {
+                            if let Some(quad) = self.cef_canvas.live_quad((member.page, member.size), member.element.id)
+                                && let Some((x, y)) = quad.parent_delta_for_world((dx, dy))
+                            {
+                                let before = quad.local_rect();
+                                pages.entry(member.page).or_default().push(ElementPatch {
+                                    id: member.element.id, size_id: Some(member.size), document_before: Some(before),
+                                    rect: Some(Rect { x, y, width: before.width, height: before.height }),
+                                    ..Default::default()
+                                });
+                            }
+                        }
                     }
                     return;
                 }

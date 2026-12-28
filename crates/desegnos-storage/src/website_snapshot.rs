@@ -479,6 +479,24 @@ fn select_files<T>(
     Ok((files, pages))
 }
 
+fn portable_relative_archive_name(relative: &Path) -> Option<String> {
+    let mut parts = Vec::new();
+    for component in relative.components() {
+        let std::path::Component::Normal(segment) = component else {
+            return None;
+        };
+        let text = segment.to_str()?;
+        if text.is_empty() || text.contains(['/', '\\', '\0']) {
+            return None;
+        }
+        parts.push(text);
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    safe_archive_name(&parts.join("/"))
+}
+
 fn inventory_folder(
     root: &Path,
     directory: &Path,
@@ -496,7 +514,7 @@ fn inventory_folder(
         }
         let path = child.path();
         let relative = path.strip_prefix(root).map_err(io)?;
-        let Some(name) = safe_archive_name(&relative.to_string_lossy()) else {
+        let Some(name) = portable_relative_archive_name(relative) else {
             skipped.push(format!("{}: unsafe name", relative.display()));
             continue;
         };

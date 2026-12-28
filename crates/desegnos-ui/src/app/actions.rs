@@ -435,6 +435,11 @@ impl AppView {
                 cx.notify();
                 return;
             }
+            if self.cancel_focused_property_input(window, cx) {
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
             if self.project_find_open() {
                 self.close_project_find_replace(window, cx);
                 cx.stop_propagation();
@@ -528,6 +533,7 @@ impl AppView {
             } else if self.panel.is_some() {
                 self.clear_settings_credentials();
                 self.panel = None;
+                window.focus(&self.focus);
             } else if self.play.is_some() {
                 self.toggle_play(window, cx);
             } else if self.preview_open() {
@@ -626,16 +632,26 @@ impl AppView {
             } else {
                 None
             };
+            let canvas_focused = self.focus.is_focused(window);
+            let layers_focused = !self.panels_hidden && self.layers_focus.is_focused(window);
             if binding["scope"].as_str()!=scope || input&&binding["inText"]!=true
-                ||binding["canvasOnly"]==true&&!self.focus.is_focused(window)
+                ||binding["canvasOnly"]==true&&!canvas_focused
+                ||binding["canvasTool"]==true&&!canvas_focused
                 ||matches!(focus_scope,super::input_router::FocusScope::ActiveGesture|super::input_router::FocusScope::TopOverlay)
                     &&binding["inText"]!=true {
                 continue;
             }
-            let matches=binding["keys"].as_array().is_some_and(|keys|keys.iter().any(|combo|
-                (combo["canvasOnly"]!=true||!input&&self.focus.is_focused(window))&&combo_matches(combo,&event.keystroke)));
+            let action=binding["action"].as_str().unwrap_or_default();
+            let matches=binding["keys"].as_array().is_some_and(|keys|keys.iter().any(|combo|{
+                if combo["canvasOnly"]==true && (input || !canvas_focused) {
+                    return false;
+                }
+                if !non_canvas_binding_allowed(binding, combo, scope, canvas_focused, layers_focused) {
+                    return false;
+                }
+                combo_matches(combo,&event.keystroke)
+            }));
             if matches {
-                let action=binding["action"].as_str().unwrap_or_default();
                 if input&&binding["textLayer"]==true
                     && !(self.inline_text.is_some()||self.text_draft.is_some()){continue;}
                 if !input && self.cef_canvas.defer_canvas_selection_action(action, key) {
@@ -662,7 +678,13 @@ impl AppView {
             "redo" => self.can_redo_action(),
             "recoverUnsaved" => !self.recoveries().is_empty(),
             "checkUpdates" => !self.pending.iter().any(|p| p.command == "check_for_updates"),
-            "group" => self.selection().len() >= 2,
+            "group" => {
+                let selection = self.selection();
+                selection.len() >= 2
+                    && selection
+                        .iter()
+                        .all(|hit| hit.page == selection[0].page && hit.size == selection[0].size)
+            }
             "ungroup" => self.ungroup_target().is_some(),
             "wrapInStack" => wrap_in_stack_command(&self.selection()).is_some(),
             "distributeHorizontal" | "distributeVertical" => self.selection().len() >= 3,
@@ -734,7 +756,11 @@ impl AppView {
         let current=tabs.iter().position(|tab|tab["active"]==true).unwrap_or(0);
         let index=if next{(current+1)%tabs.len()}else{(current+tabs.len()-1)%tabs.len()};
         let Some(id)=tabs[index]["id"].as_str().map(str::to_owned)else{return};
-        self.flush_properties(cx);self.home=false;self.invoke("switch_project",json!({"projectId":id}),cx);
+        self.flush_properties(cx);
+        self.prepare_mode_or_tool_transition(cx);
+        self.input_router.overlays.clear();
+        self.home=false;
+        self.invoke("switch_project",json!({"projectId":id}),cx);
     }
     pub(super) fn perform(
         &mut self,
@@ -821,19 +847,19 @@ impl AppView {
                     self.begin_request_on_selection(cx);
                 }
             }
-            "boundaryTool" => self.set_tool("boundary"),
-            "requestTool" => self.set_tool("request"),
-            "pointerTool" => self.set_tool("pointer"),
-            "noteTool" => self.set_tool("note"),
+            "boundaryTool" => { self.prepare_mode_or_tool_transition(cx); self.set_tool("boundary"); }
+            "requestTool" => { self.prepare_mode_or_tool_transition(cx); self.set_tool("request"); }
+            "pointerTool" => { self.prepare_mode_or_tool_transition(cx); self.set_tool("pointer"); }
+            "noteTool" => { self.prepare_mode_or_tool_transition(cx); self.set_tool("note"); }
             "imageTool" => self.pick_image(cx),
             "insert" => self.show_panel("insert", cx),
-            "selectTool" => self.set_tool("select"),
-            "transformTool" => self.activate_artwork_tool(),
-            "panTool" => self.set_tool("pan"),
-            "rectTool" => self.set_tool("rectangle"),
-            "textTool" => self.set_tool("text"),
-            "ellipseTool" => self.set_tool("ellipse"),
-            "lineTool" => self.set_tool("line"),
+            "selectTool" => { self.prepare_mode_or_tool_transition(cx); self.set_tool("select"); }
+            "transformTool" => { self.prepare_mode_or_tool_transition(cx); self.activate_artwork_tool(); }
+            "panTool" => { self.prepare_mode_or_tool_transition(cx); self.set_tool("pan"); }
+            "rectTool" => { self.prepare_mode_or_tool_transition(cx); self.set_tool("rectangle"); }
+            "textTool" => { self.prepare_mode_or_tool_transition(cx); self.set_tool("text"); }
+            "ellipseTool" => { self.prepare_mode_or_tool_transition(cx); self.set_tool("ellipse"); }
+            "lineTool" => { self.prepare_mode_or_tool_transition(cx); self.set_tool("line"); }
             "penTool" => self.begin_pen_tool(cx),
             "pointEditorTool" => self.begin_point_editor_tool(cx),
             "eyedropper"=>self.begin_shortcut_eyedropper(cx),
@@ -1035,6 +1061,30 @@ impl AppView {
         cx.notify();
         true
     }
+}
+
+fn non_canvas_binding_allowed(
+    binding: &Value,
+    combo: &Value,
+    scope: Option<&str>,
+    canvas_focused: bool,
+    layers_focused: bool,
+) -> bool {
+    if canvas_focused {
+        return true;
+    }
+    if binding["canvasOnly"] == true || binding["canvasTool"] == true || combo["canvasOnly"] == true {
+        return false;
+    }
+    if combo["mod"] != true && combo["ctrl"] != true && combo["alt"] != true && scope.is_none() {
+        let action = binding["action"].as_str().unwrap_or_default();
+        return match action {
+            "help" => combo["key"].as_str() == Some("F1"),
+            "delete" | "renameLayer" => layers_focused,
+            _ => false,
+        };
+    }
+    true
 }
 
 fn can_finish_polygon_on_enter(tool: &str, polygon_points: &[desegnos_core::RequestPoint]) -> bool {
@@ -1354,5 +1404,39 @@ mod code_shortcut_tests {
                 if page_id == page_a && ids == vec![first.element.id, second.element.id]
         ));
         assert!(wrap_in_stack_command(&[first, other]).is_none());
+    }
+
+    #[test]
+    fn non_canvas_focus_blocks_single_key_tool_delete_opacity_and_nudge_shortcuts() {
+        for binding in super::keymap() {
+            if binding["scope"].as_str().is_some() {
+                continue;
+            }
+            let action = binding["action"].as_str().unwrap_or_default();
+            let Some(keys) = binding["keys"].as_array() else {
+                continue;
+            };
+            for combo in keys {
+                let single_key =
+                    combo["mod"] != true && combo["ctrl"] != true && combo["alt"] != true;
+                if !single_key {
+                    continue;
+                }
+                let allowed_chrome =
+                    super::non_canvas_binding_allowed(binding, combo, None, false, false);
+                let allowed_layers =
+                    super::non_canvas_binding_allowed(binding, combo, None, false, true);
+                let is_f1_help = action == "help" && combo["key"].as_str() == Some("F1");
+                assert_eq!(
+                    allowed_chrome, is_f1_help,
+                    "non-canvas chrome focus must block single-key binding {action:?} ({combo})"
+                );
+                let expected_layers = is_f1_help || matches!(action, "delete" | "renameLayer");
+                assert_eq!(
+                    allowed_layers, expected_layers,
+                    "Layers focus must allow only F1/delete/renameLayer for {action:?} ({combo})"
+                );
+            }
+        }
     }
 }

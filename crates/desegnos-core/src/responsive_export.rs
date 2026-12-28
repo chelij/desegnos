@@ -100,6 +100,7 @@ pub(super) fn layout_files(public_html: &str, layout_id: u128) -> LayoutFiles {
 pub(super) struct Frame<'a> {
     pub label: &'a str,
     pub file: &'a str,
+    pub scheme_css: String,
 }
 
 pub(super) struct Shell {
@@ -136,6 +137,12 @@ pub(super) fn framed_shell(
     html.push_str("</body></html>\n");
     let mut css = "html,body{width:100%;height:100%;margin:0;overflow:hidden}\n.desegnos-layout{width:100%;height:100%;border:0}\n".to_owned();
     css.push_str(&visibility_css(points));
+    for point in points {
+        let extra = &frames[point.index].scheme_css;
+        if !extra.is_empty() {
+            css.push_str(extra);
+        }
+    }
     Shell { html, css }
 }
 
@@ -220,10 +227,12 @@ mod tests {
                 Frame {
                     label: "Desktop",
                     file: &files.html,
+                    scheme_css: String::new(),
                 },
                 Frame {
                     label: "Phone \"compact\"",
                     file: "phone.html",
+                    scheme_css: String::new(),
                 },
             ],
         );

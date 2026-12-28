@@ -44,6 +44,7 @@ impl LogoEntry {
 
 pub(super) const LOGO_CATEGORIES: &[(&str, &str)] = &[
     ("all", "All"),
+    ("imported", "Imported"),
     ("social", "Social"),
     ("developer", "Developer"),
     ("cloud", "Cloud"),

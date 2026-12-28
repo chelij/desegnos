@@ -1459,7 +1459,14 @@ impl Project {
                 scope,
                 case_sensitive,
             } => {
-                apply_project_find_replace(&mut next, &query, &replacement, &scope, case_sensitive)?;
+                let changed = apply_project_find_replace(
+                    &mut next,
+                    &query,
+                    &replacement,
+                    &scope,
+                    case_sensitive,
+                )?;
+                ensure(changed, "No matching content could be replaced.")?;
             }
             Command::RenameProject { name } => next.name = name.trim().into(),
             Command::SetGrid { enabled } => next.show_grid = enabled,
@@ -1722,9 +1729,15 @@ impl Project {
                             .collect::<Result<BTreeSet<_>>>()?;
                         ensure(!selected.iter().any(|id| code.has_dormant_hook(*id)),
                             "Show recovered layers before including them in a selection-based adaptation.")?;
-                        let real_roots = code.layer_index()?.editor_subtree(
+                        let source_index = code.layer_index()?;
+                        let real_roots = source_index.editor_subtree(
                             &selected.iter().copied().collect::<Vec<_>>(),
                         )?;
+                        let physical_roots: BTreeSet<Uuid> = real_roots
+                            .iter()
+                            .copied()
+                            .filter(|id| !source_index.get(*id).is_some_and(|e| e.virtual_group))
+                            .collect();
                         let mut groups = code.logical_groups().clone();
                         let mut document = crate::DocTransaction::begin(&code);
                         if !selected.is_empty() && !code.dormant_layers().is_empty() {
@@ -1733,17 +1746,32 @@ impl Project {
                             document.replace_dormant_layers(crate::DormantLayers::new())?;
                         }
                         document.edit_code(|code| {
-                            crate::document_layers::detach_boundary_artwork(code, &real_roots)?;
+                            crate::document_layers::detach_boundary_artwork(code, &physical_roots)?;
                             if !groups.is_empty() {
                                 let physical = crate::LayerIndex::parse(&code.html)?;
-                                groups.retain(|group, members| {
-                                    members.retain(|id| physical.get(*id).is_some());
-                                    physical.get(*group).is_some() && !members.is_empty()
-                                });
+                                loop {
+                                    let before_len = groups.len();
+                                    let live_groups: BTreeSet<Uuid> = groups.keys().copied().collect();
+                                    groups.retain(|group, members| {
+                                        let is_virtual = source_index.get(*group).is_some_and(|e| e.virtual_group);
+                                        members.retain(|id| physical.get(*id).is_some() || live_groups.contains(id));
+                                        (is_virtual || physical.get(*group).is_some()) && !members.is_empty()
+                                    });
+                                    if groups.len() == before_len {
+                                        break;
+                                    }
+                                }
                             }
                             Ok(())
                         })?;
-                        document.replace_logical_groups(groups)?;
+                        let mut metadata = code.private_layer_metadata().clone();
+                        if !metadata.is_empty() {
+                            let valid_ids: BTreeSet<Uuid> = crate::LayerIndex::parse_with_editor(
+                                &document.draft_html(), &groups, &Default::default(),
+                            )?.document_order().iter().copied().collect();
+                            metadata.retain(|id, _| valid_ids.contains(id));
+                        }
+                        document.replace_logical_groups_and_metadata(groups, metadata)?;
                         adapted.install_document_source(document.commit(&code)?)?;
                     }
                 } else if !selected_element_ids.is_empty() {
@@ -2356,14 +2384,20 @@ impl Project {
                 } else {
                     let mut transaction = crate::DocTransaction::begin(&current);
                     transaction.replace_document(draft);
-                    transaction.add_copied_layer_metadata(private_layer_metadata)?;
-                    if !logical_groups.is_empty() {
+                    if !logical_groups.is_empty() || !private_layer_metadata.is_empty() {
+                        let before_idx = current.layer_index()?;
+                        ensure(
+                            private_layer_metadata.keys().all(|&id| before_idx.get(id).is_none()),
+                            "Pasted metadata must belong to newly pasted artwork.",
+                        )?;
                         let mut groups = current.logical_groups().clone();
                         for (id, members) in logical_groups {
                             ensure(!groups.contains_key(&id), "The pasted group already exists in this layout.")?;
                             groups.insert(id, members);
                         }
-                        transaction.replace_logical_groups(groups)?;
+                        let mut metadata = current.private_layer_metadata().clone();
+                        metadata.extend(private_layer_metadata);
+                        transaction.replace_logical_groups_and_metadata(groups, metadata)?;
                     }
                     if !dormant_layers.is_empty() {
                         let mut dormant = current.dormant_layers().clone();
@@ -2677,6 +2711,7 @@ impl Project {
         };
         let mut transaction = crate::DocTransaction::begin(&before);
         transaction.replace_document(code);
+        transaction.reconcile_logical_groups_for_code_edit()?;
         self.commit_document_or_upgrade(page, size, &before, transaction, try_upgrade)
     }
 
@@ -2716,6 +2751,7 @@ impl Project {
             }
         }
         if transaction.changed() {
+            transaction.reconcile_logical_groups_for_code_edit()?;
             self.commit_document_or_upgrade(draft.page_id, draft.size_id, &before, transaction, try_upgrade)?;
         }
         Ok(())
@@ -2920,6 +2956,19 @@ impl Project {
             && layout.code().map_or(!layout.elements().is_empty(), |code|
                 !code.html.trim().is_empty() && !code.has_model_slots());
         let before = self.layout_document_snapshot(page, size)?;
+        if let Some(target_id) = crate::page_code::selector_target_layer_id(selector_id) {
+            if let Ok(index) = before.layer_index()
+                && index.locked_by_ancestry(target_id)
+            {
+                return Err(Error("Unlock the layer before changing its style.".into()));
+            }
+            if !layout.elements().is_empty()
+                && crate::elements::find_element(layout.elements(), target_id)
+                    .is_some_and(|el| el.locked)
+            {
+                return Err(Error("Unlock the layer before changing its style.".into()));
+            }
+        }
         let mut transaction = crate::DocTransaction::begin(&before);
         transaction.patch_css(selector_id, breakpoint, declarations);
         let try_upgrade = try_upgrade && transaction.changed();
@@ -3246,11 +3295,952 @@ fn html_skip_raw_element(bytes: &[u8], tag_start: usize, tag_name: &[u8]) -> usi
     html_raw_element_bounds(bytes, tag_start, tag_name).map_or(bytes.len(), |(_, _, end)| end)
 }
 
-fn html_text_node_ranges(html: &str) -> Vec<std::ops::Range<usize>> {
-    let bytes = html.as_bytes();
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FindTargetKind {
+    Text,
+    UrlAttr,
+    SvgColourAttr,
+    InlineStyleUrl,
+    InlineStyleColour,
+    StyleTagUrl,
+    StyleTagColour,
+    CssUrl,
+    CssColour,
+}
+
+impl FindTargetKind {
+    fn matches_scope(self, scope: &str) -> bool {
+        match scope {
+            "text" => matches!(self, Self::Text),
+            "url" => matches!(self, Self::UrlAttr | Self::InlineStyleUrl | Self::StyleTagUrl | Self::CssUrl),
+            "colour" => matches!(
+                self,
+                Self::SvgColourAttr | Self::InlineStyleColour | Self::StyleTagColour | Self::CssColour
+            ),
+            "all" => true,
+            _ => false,
+        }
+    }
+
+    fn is_colour(self) -> bool {
+        matches!(
+            self,
+            Self::SvgColourAttr | Self::InlineStyleColour | Self::StyleTagColour | Self::CssColour
+        )
+    }
+
+    fn is_html_text(self) -> bool {
+        matches!(self, Self::Text)
+    }
+
+    fn is_html_attr(self) -> bool {
+        matches!(
+            self,
+            Self::UrlAttr | Self::SvgColourAttr | Self::InlineStyleUrl | Self::InlineStyleColour
+        )
+    }
+
+    fn is_css_source(self) -> bool {
+        matches!(self, Self::CssUrl | Self::CssColour)
+    }
+
+    fn is_css_url(self) -> bool {
+        matches!(self, Self::InlineStyleUrl | Self::StyleTagUrl | Self::CssUrl)
+    }
+
+    fn field_label(self, has_element: bool) -> &'static str {
+        match self {
+            Self::Text => if has_element { "text" } else { "html" },
+            Self::UrlAttr | Self::InlineStyleUrl | Self::StyleTagUrl | Self::CssUrl => "url",
+            Self::SvgColourAttr | Self::InlineStyleColour | Self::StyleTagColour => "colour",
+            Self::CssColour => if has_element { "colour" } else { "css" },
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct FindTarget {
+    range: std::ops::Range<usize>,
+    kind: FindTargetKind,
+    element_id: Option<Uuid>,
+    selector: Option<String>,
+    prop_name: Option<String>,
+    unquoted_attr: bool,
+    css_url_quoted: bool,
+}
+
+fn decode_html_entity(raw: &str) -> Option<(String, usize)> {
+    if !raw.starts_with('&') {
+        return None;
+    }
+    let semi = raw[1..].find(';')?;
+    if semi == 0 || semi > 32 {
+        return None;
+    }
+    let body = &raw[1..1 + semi];
+    let consumed = semi + 2;
+    if let Some(num) = body.strip_prefix('#') {
+        let code = if let Some(hex) = num.strip_prefix('x').or_else(|| num.strip_prefix('X')) {
+            u32::from_str_radix(hex, 16).ok()?
+        } else {
+            num.parse::<u32>().ok()?
+        };
+        let ch = char::from_u32(code)?;
+        return Some((ch.to_string(), consumed));
+    }
+    if !body.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return None;
+    }
+    // Fast path for the most common entities; full WHATWG HTML5 named character
+    // reference table fallback via html5ever (`dom_query`) for everything else
+    // (e.g., `&eacute;`, `&euro;`, `&frac12;`, etc.).
+    let fast = match body {
+        "amp" | "AMP" => Some("&"),
+        "lt" | "LT" => Some("<"),
+        "gt" | "GT" => Some(">"),
+        "quot" | "QUOT" => Some("\""),
+        "apos" => Some("'"),
+        "nbsp" => Some("\u{00A0}"),
+        _ => None,
+    };
+    if let Some(decoded) = fast {
+        return Some((decoded.to_owned(), consumed));
+    }
+    let raw_entity = &raw[..consumed];
+    let decoded = dom_query::Document::from(format!("<p>{raw_entity}</p>"))
+        .select("p")
+        .text()
+        .to_string();
+    if decoded != raw_entity && !decoded.is_empty() {
+        Some((decoded, consumed))
+    } else {
+        None
+    }
+}
+
+fn decode_html_entities_with_spans(raw: &str) -> (String, Vec<(usize, std::ops::Range<usize>)>) {
+    let mut decoded = String::with_capacity(raw.len());
+    let mut spans = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        if raw.as_bytes()[i] == b'&'
+            && let Some((rep, consumed)) = decode_html_entity(&raw[i..])
+        {
+            for ch in rep.chars() {
+                let d_start = decoded.len();
+                decoded.push(ch);
+                spans.push((d_start, i..i + consumed));
+            }
+            i += consumed;
+            continue;
+        }
+        let ch = raw[i..].chars().next().unwrap();
+        let clen = ch.len_utf8();
+        let d_start = decoded.len();
+        decoded.push(ch);
+        spans.push((d_start, i..i + clen));
+        i += clen;
+    }
+    (decoded, spans)
+}
+
+fn decoded_range_to_raw(
+    spans: &[(usize, std::ops::Range<usize>)],
+    range: std::ops::Range<usize>,
+) -> Option<std::ops::Range<usize>> {
+    if range.is_empty() {
+        return None;
+    }
+    let start_idx = spans.binary_search_by_key(&range.start, |(d, _)| *d).ok()?;
+    let mut end_idx = start_idx;
+    while end_idx + 1 < spans.len() && spans[end_idx + 1].0 < range.end {
+        end_idx += 1;
+    }
+    Some(spans[start_idx].1.start..spans[end_idx].1.end)
+}
+
+fn is_valid_css_colour_value(candidate: &str, allow_svg_none: bool) -> bool {
+    use lightningcss::traits::Parse;
+    let trimmed = candidate.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if allow_svg_none && trimmed.eq_ignore_ascii_case("none") {
+        return true;
+    }
+    lightningcss::values::color::CssColor::parse_string(trimmed).is_ok()
+}
+
+fn is_safe_css_url_replacement(replacement: &str, quoted: bool) -> bool {
+    if replacement.contains(['"', '\'', '(', ')', ';', '{', '}', '\\', '\n', '\r'])
+        || replacement.contains("/*")
+        || replacement.contains("*/")
+        || replacement.to_ascii_lowercase().contains("</style")
+    {
+        return false;
+    }
+    if !quoted && replacement.chars().any(char::is_whitespace) {
+        return false;
+    }
+    true
+}
+
+fn html_attr_value_needs_quoting(value: &str) -> bool {
+    value.is_empty()
+        || value
+            .chars()
+            .any(|c| c.is_ascii_whitespace() || matches!(c, '"' | '\'' | '=' | '<' | '>' | '`'))
+}
+
+fn find_all_occurrences(
+    haystack: &str,
+    needle: &str,
+    case_sensitive: bool,
+) -> Vec<std::ops::Range<usize>> {
     let mut ranges = Vec::new();
+    if needle.is_empty() {
+        return ranges;
+    }
+    if case_sensitive {
+        let mut start = 0;
+        while let Some(pos) = haystack[start..].find(needle) {
+            let abs = start + pos;
+            let end = abs + needle.len();
+            ranges.push(abs..end);
+            start = end;
+        }
+        return ranges;
+    }
+    let lower_hay = haystack.to_lowercase();
+    let lower_needle = needle.to_lowercase();
+    let mut start = 0;
+    while let Some(pos) = lower_hay[start..].find(&lower_needle) {
+        let abs = start + pos;
+        let end = abs + lower_needle.len();
+        if haystack.is_char_boundary(abs) && haystack.is_char_boundary(end) {
+            ranges.push(abs..end);
+            start = end;
+        } else {
+            break;
+        }
+    }
+    ranges
+}
+
+fn escape_html_text_replacement(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn escape_html_attr_replacement(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn is_void_html_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "area" | "base" | "br" | "col" | "embed" | "hr" | "img" | "input"
+            | "link" | "meta" | "param" | "source" | "track" | "wbr"
+    )
+}
+
+fn is_css_colour_property(prop: &str) -> bool {
+    let p = prop.trim();
+    p.starts_with("--")
+        || matches!(
+            p.to_ascii_lowercase().as_str(),
+            "color"
+                | "background"
+                | "background-color"
+                | "background-image"
+                | "border"
+                | "border-color"
+                | "border-top"
+                | "border-right"
+                | "border-bottom"
+                | "border-left"
+                | "border-top-color"
+                | "border-right-color"
+                | "border-bottom-color"
+                | "border-left-color"
+                | "outline"
+                | "outline-color"
+                | "box-shadow"
+                | "text-shadow"
+                | "fill"
+                | "stroke"
+                | "stop-color"
+                | "flood-color"
+                | "lighting-color"
+                | "caret-color"
+                | "accent-color"
+                | "text-decoration"
+                | "text-decoration-color"
+                | "column-rule"
+                | "column-rule-color"
+        )
+}
+
+fn is_css_named_colour(token: &str) -> bool {
+    matches!(
+        token.to_ascii_lowercase().as_str(),
+        "transparent" | "currentcolor" | "black" | "white" | "red" | "green" | "blue"
+            | "yellow" | "cyan" | "magenta" | "gray" | "grey" | "silver" | "maroon"
+            | "olive" | "lime" | "aqua" | "teal" | "navy" | "fuchsia" | "purple"
+            | "orange" | "pink" | "brown" | "gold" | "coral" | "crimson" | "indigo"
+            | "ivory" | "khaki" | "lavender" | "linen" | "mintcream" | "navyblue"
+            | "orchid" | "peru" | "plum" | "salmon" | "sienna" | "snow" | "tan"
+            | "thistle" | "tomato" | "turquoise" | "violet" | "wheat" | "rebeccapurple"
+            | "aliceblue" | "antiquewhite" | "aquamarine" | "azure" | "beige" | "bisque"
+            | "blanchedalmond" | "blueviolet" | "burlywood" | "cadetblue" | "chartreuse"
+            | "chocolate" | "cornflowerblue" | "cornsilk" | "darkblue" | "darkcyan"
+            | "darkgoldenrod" | "darkgray" | "darkgreen" | "darkgrey" | "darkkhaki"
+            | "darkmagenta" | "darkolivegreen" | "darkorange" | "darkorchid" | "darkred"
+            | "darksalmon" | "darkseagreen" | "darkslateblue" | "darkslategray" | "darkslategrey"
+            | "darkturquoise" | "darkviolet" | "deeppink" | "deepskyblue" | "dimgray"
+            | "dimgrey" | "dodgerblue" | "firebrick" | "floralwhite" | "forestgreen"
+            | "gainsboro" | "ghostwhite" | "goldenrod" | "greenyellow" | "honeydew"
+            | "hotpink" | "indianred" | "lawngreen" | "lemonchiffon" | "lightblue"
+            | "lightcoral" | "lightcyan" | "lightgoldenrodyellow" | "lightgray" | "lightgreen"
+            | "lightgrey" | "lightpink" | "lightsalmon" | "lightseagreen" | "lightskyblue"
+            | "lightslategray" | "lightslategrey" | "lightsteelblue" | "lightyellow"
+            | "limegreen" | "mediumaquamarine" | "mediumblue" | "mediumorchid"
+            | "mediumpurple" | "mediumseagreen" | "mediumslateblue" | "mediumspringgreen"
+            | "mediumturquoise" | "mediumvioletred" | "midnightblue" | "mistyrose"
+            | "moccasin" | "navajowhite" | "oldlace" | "olivedrab" | "orangered"
+            | "palegoldenrod" | "palegreen" | "paleturquoise" | "palevioletred"
+            | "papayawhip" | "peachpuff" | "powderblue" | "rosybrown" | "royalblue"
+            | "saddlebrown" | "sandybrown" | "seagreen" | "seashell" | "skyblue"
+            | "slateblue" | "slategray" | "slategrey" | "springgreen" | "steelblue"
+            | "whitesmoke" | "yellowgreen"
+    )
+}
+
+fn scan_css_value_tokens(
+    value: &str,
+    base_offset: usize,
+    prop_name: &str,
+    url_kind: FindTargetKind,
+    colour_kind: FindTargetKind,
+    element_id: Option<Uuid>,
+    selector: Option<&str>,
+    out: &mut Vec<FindTarget>,
+) {
+    let bytes = value.as_bytes();
+    let prop_lower = prop_name.trim().to_ascii_lowercase();
+    if prop_lower == "content" {
+        return;
+    }
+    let allow_named_colours = is_css_colour_property(prop_name);
+    let mut i = 0;
+    while i < bytes.len() {
+        // Skip CSS comments.
+        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        // Skip quoted strings outside url(...).
+        if bytes[i] == b'"' || bytes[i] == b'\'' {
+            let quote = bytes[i];
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                    continue;
+                }
+                if bytes[i] == quote {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        // Hex colour token: #rgb / #rgba / #rrggbb / #rrggbbaa
+        if bytes[i] == b'#' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_hexdigit() {
+                i += 1;
+            }
+            let hex_len = i - start - 1;
+            if matches!(hex_len, 3 | 4 | 6 | 8)
+                && !bytes.get(i).is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
+            {
+                out.push(FindTarget {
+                    range: (base_offset + start)..(base_offset + i),
+                    kind: colour_kind,
+                    element_id,
+                    selector: selector.map(str::to_owned),
+                    prop_name: Some(prop_name.trim().to_owned()),
+                    unquoted_attr: false,
+                    css_url_quoted: false,
+                });
+            }
+            continue;
+        }
+        // Identifier / function call
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'-' || bytes[i] == b'_' {
+            let start = i;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-' || bytes[i] == b'_')
+            {
+                i += 1;
+            }
+            let ident = &value[start..i];
+            if bytes.get(i) == Some(&b'(') {
+                let lower = ident.to_ascii_lowercase();
+                // Find balanced closing ')'
+                let args_start = i + 1;
+                let mut depth = 1usize;
+                let mut j = args_start;
+                while j < bytes.len() && depth > 0 {
+                    match bytes[j] {
+                        b'"' | b'\'' => {
+                            let q = bytes[j];
+                            j += 1;
+                            while j < bytes.len() {
+                                if bytes[j] == b'\\' {
+                                    j = (j + 2).min(bytes.len());
+                                    continue;
+                                }
+                                if bytes[j] == q {
+                                    j += 1;
+                                    break;
+                                }
+                                j += 1;
+                            }
+                        }
+                        b'(' => {
+                            depth += 1;
+                            j += 1;
+                        }
+                        b')' => {
+                            depth -= 1;
+                            j += 1;
+                        }
+                        _ => j += 1,
+                    }
+                }
+                let args_end = if depth == 0 { j - 1 } else { j };
+                if lower == "url" {
+                    let mut u_start = args_start;
+                    let mut u_end = args_end;
+                    while u_start < u_end && bytes[u_start].is_ascii_whitespace() {
+                        u_start += 1;
+                    }
+                    while u_end > u_start && bytes[u_end - 1].is_ascii_whitespace() {
+                        u_end -= 1;
+                    }
+                    let mut quoted = false;
+                    if u_end >= u_start + 2
+                        && ((bytes[u_start] == b'"' && bytes[u_end - 1] == b'"')
+                            || (bytes[u_start] == b'\'' && bytes[u_end - 1] == b'\''))
+                    {
+                        u_start += 1;
+                        u_end -= 1;
+                        quoted = true;
+                    }
+                    if u_end > u_start {
+                        out.push(FindTarget {
+                            range: (base_offset + u_start)..(base_offset + u_end),
+                            kind: url_kind,
+                            element_id,
+                            selector: selector.map(str::to_owned),
+                            prop_name: Some(prop_name.trim().to_owned()),
+                            unquoted_attr: false,
+                            css_url_quoted: quoted,
+                        });
+                    }
+                    i = j;
+                    continue;
+                }
+                if matches!(
+                    lower.as_str(),
+                    "rgb" | "rgba" | "hsl" | "hsla" | "hwb" | "lab" | "lch" | "oklab" | "oklch" | "color"
+                ) {
+                    out.push(FindTarget {
+                        range: (base_offset + start)..(base_offset + j),
+                        kind: colour_kind,
+                        element_id,
+                        selector: selector.map(str::to_owned),
+                        prop_name: Some(prop_name.trim().to_owned()),
+                        unquoted_attr: false,
+                        css_url_quoted: false,
+                    });
+                    i = j;
+                    continue;
+                }
+                // For gradients, color-mix, var(), etc., keep scanning inside the arguments!
+                i = args_start;
+                continue;
+            }
+            if allow_named_colours && is_css_named_colour(ident) {
+                out.push(FindTarget {
+                    range: (base_offset + start)..(base_offset + i),
+                    kind: colour_kind,
+                    element_id,
+                    selector: selector.map(str::to_owned),
+                    prop_name: Some(prop_name.trim().to_owned()),
+                    unquoted_attr: false,
+                    css_url_quoted: false,
+                });
+            }
+            continue;
+        }
+        i += 1;
+    }
+}
+
+fn split_selector_arms(selector: &str) -> Vec<&str> {
+    let mut arms = Vec::new();
+    let bytes = selector.as_bytes();
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' | b'\'' => {
+                let q = bytes[i];
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i = (i + 2).min(bytes.len());
+                        continue;
+                    }
+                    if bytes[i] == q {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+            b'(' => paren += 1,
+            b')' => paren = paren.saturating_sub(1),
+            b'[' => bracket += 1,
+            b']' => bracket = bracket.saturating_sub(1),
+            b',' if paren == 0 && bracket == 0 => {
+                let arm = selector[start..i].trim();
+                if !arm.is_empty() {
+                    arms.push(arm);
+                }
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let tail = selector[start..].trim();
+    if !tail.is_empty() {
+        arms.push(tail);
+    }
+    arms
+}
+
+fn resolve_nested_selector(parent: Option<&str>, nested: &str) -> String {
+    let nested = nested.trim();
+    let Some(parent) = parent.map(str::trim).filter(|p| !p.is_empty()) else {
+        return nested.to_owned();
+    };
+    let parent_arms = split_selector_arms(parent);
+    let nested_arms = split_selector_arms(nested);
+    if parent_arms.is_empty() || nested_arms.is_empty() {
+        return nested.to_owned();
+    }
+    let mut combined = Vec::new();
+    for p in &parent_arms {
+        for n in &nested_arms {
+            if n.contains('&') {
+                combined.push(n.replace('&', p));
+            } else {
+                combined.push(format!("{p} {n}"));
+            }
+        }
+    }
+    combined.join(", ")
+}
+
+fn scan_css_declarations_with_offset(
+    decls: &str,
+    base_offset: usize,
+    url_kind: FindTargetKind,
+    colour_kind: FindTargetKind,
+    element_id: Option<Uuid>,
+    selector: Option<&str>,
+    out: &mut Vec<FindTarget>,
+) {
+    let bytes = decls.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b';') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        let stmt_start = i;
+        let mut paren = 0usize;
+        let mut bracket = 0usize;
+        let mut first_colon: Option<usize> = None;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                    i += 2;
+                    while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                        i += 1;
+                    }
+                    i = (i + 2).min(bytes.len());
+                }
+                b'"' | b'\'' => {
+                    let q = bytes[i];
+                    i += 1;
+                    while i < bytes.len() {
+                        if bytes[i] == b'\\' {
+                            i = (i + 2).min(bytes.len());
+                            continue;
+                        }
+                        if bytes[i] == q {
+                            i += 1;
+                            break;
+                        }
+                        i += 1;
+                    }
+                }
+                b'(' => {
+                    paren += 1;
+                    i += 1;
+                }
+                b')' => {
+                    paren = paren.saturating_sub(1);
+                    i += 1;
+                }
+                b'[' => {
+                    bracket += 1;
+                    i += 1;
+                }
+                b']' => {
+                    bracket = bracket.saturating_sub(1);
+                    i += 1;
+                }
+                b':' if paren == 0 && bracket == 0 && first_colon.is_none() => {
+                    first_colon = Some(i);
+                    i += 1;
+                }
+                b';' | b'{' if paren == 0 && bracket == 0 => break,
+                _ => i += 1,
+            }
+        }
+        if i < bytes.len() && bytes[i] == b'{' {
+            let nested_header = decls[stmt_start..i].trim();
+            let body_start = i + 1;
+            let mut depth = 1usize;
+            i = body_start;
+            while i < bytes.len() && depth > 0 {
+                match bytes[i] {
+                    b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                        i += 2;
+                        while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                            i += 1;
+                        }
+                        i = (i + 2).min(bytes.len());
+                    }
+                    b'"' | b'\'' => {
+                        let q = bytes[i];
+                        i += 1;
+                        while i < bytes.len() {
+                            if bytes[i] == b'\\' {
+                                i = (i + 2).min(bytes.len());
+                                continue;
+                            }
+                            if bytes[i] == q {
+                                i += 1;
+                                break;
+                            }
+                            i += 1;
+                        }
+                    }
+                    b'{' => {
+                        depth += 1;
+                        i += 1;
+                    }
+                    b'}' => {
+                        depth -= 1;
+                        i += 1;
+                    }
+                    _ => i += 1,
+                }
+            }
+            let body_end = if depth == 0 { i - 1 } else { i };
+            let body = &decls[body_start..body_end];
+            if nested_header.starts_with('@') {
+                scan_css_declarations_with_offset(
+                    body,
+                    base_offset + body_start,
+                    url_kind,
+                    colour_kind,
+                    element_id,
+                    selector,
+                    out,
+                );
+            } else {
+                let combined = resolve_nested_selector(selector, nested_header);
+                let nested_el_id = selector_single_layer_id(&combined);
+                scan_css_declarations_with_offset(
+                    body,
+                    base_offset + body_start,
+                    url_kind,
+                    colour_kind,
+                    nested_el_id,
+                    Some(&combined),
+                    out,
+                );
+            }
+            continue;
+        }
+        let stmt_end = i;
+        if let Some(colon) = first_colon {
+            let prop_name = decls[stmt_start..colon].trim();
+            let val_start = colon + 1;
+            if stmt_end > val_start && !prop_name.is_empty() {
+                scan_css_value_tokens(
+                    &decls[val_start..stmt_end],
+                    base_offset + val_start,
+                    prop_name,
+                    url_kind,
+                    colour_kind,
+                    element_id,
+                    selector,
+                    out,
+                );
+            }
+        }
+        if i < bytes.len() && bytes[i] == b';' {
+            i += 1;
+        }
+    }
+}
+
+fn selector_single_layer_id(selector: &str) -> Option<Uuid> {
+    if split_selector_arms(selector).len() != 1 {
+        return None;
+    }
+    let mut found = BTreeSet::new();
+    for attr in ["data-d=\"", "data-d='", "data-desegnos-id=\"", "data-desegnos-id='"] {
+        let mut cursor = 0;
+        while let Some(pos) = selector[cursor..].find(attr) {
+            let start = cursor + pos + attr.len();
+            let quote = attr.as_bytes()[attr.len() - 1] as char;
+            if let Some(end_rel) = selector[start..].find(quote) {
+                if let Ok(uuid) = Uuid::parse_str(&selector[start..start + end_rel]) {
+                    found.insert(uuid);
+                }
+                cursor = start + end_rel + 1;
+            } else {
+                break;
+            }
+        }
+    }
+    if found.len() == 1 {
+        found.into_iter().next()
+    } else {
+        None
+    }
+}
+
+fn scan_css_block_with_offset(
+    css: &str,
+    base_offset: usize,
+    url_kind: FindTargetKind,
+    colour_kind: FindTargetKind,
+    out: &mut Vec<FindTarget>,
+) {
+    let bytes = css.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        let header_start = i;
+        while i < bytes.len() && bytes[i] != b'{' && bytes[i] != b';' {
+            match bytes[i] {
+                b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                    i += 2;
+                    while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                        i += 1;
+                    }
+                    i = (i + 2).min(bytes.len());
+                }
+                b'"' | b'\'' => {
+                    let q = bytes[i];
+                    i += 1;
+                    while i < bytes.len() {
+                        if bytes[i] == b'\\' {
+                            i = (i + 2).min(bytes.len());
+                            continue;
+                        }
+                        if bytes[i] == q {
+                            i += 1;
+                            break;
+                        }
+                        i += 1;
+                    }
+                }
+                _ => i += 1,
+            }
+        }
+        let header = css[header_start..i].trim();
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i] == b';' {
+            if header.to_ascii_lowercase().starts_with("@import") {
+                scan_css_value_tokens(
+                    &css[header_start..i],
+                    base_offset + header_start,
+                    "@import",
+                    url_kind,
+                    colour_kind,
+                    None,
+                    None,
+                    out,
+                );
+            }
+            i += 1;
+            continue;
+        }
+        // bytes[i] == b'{'
+        let body_start = i + 1;
+        let mut depth = 1usize;
+        i = body_start;
+        while i < bytes.len() && depth > 0 {
+            match bytes[i] {
+                b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                    i += 2;
+                    while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                        i += 1;
+                    }
+                    i = (i + 2).min(bytes.len());
+                }
+                b'"' | b'\'' => {
+                    let q = bytes[i];
+                    i += 1;
+                    while i < bytes.len() {
+                        if bytes[i] == b'\\' {
+                            i = (i + 2).min(bytes.len());
+                            continue;
+                        }
+                        if bytes[i] == q {
+                            i += 1;
+                            break;
+                        }
+                        i += 1;
+                    }
+                }
+                b'{' => {
+                    depth += 1;
+                    i += 1;
+                }
+                b'}' => {
+                    depth -= 1;
+                    i += 1;
+                }
+                _ => i += 1,
+            }
+        }
+        let body_end = if depth == 0 { i - 1 } else { i };
+        let body = &css[body_start..body_end];
+        let header_lower = header.to_ascii_lowercase();
+        if header_lower.starts_with("@media")
+            || header_lower.starts_with("@supports")
+            || header_lower.starts_with("@layer")
+            || header_lower.starts_with("@container")
+            || header_lower.starts_with("@scope")
+            || header_lower.starts_with("@keyframes")
+            || header_lower.starts_with("@-webkit-keyframes")
+        {
+            scan_css_block_with_offset(body, base_offset + body_start, url_kind, colour_kind, out);
+        } else {
+            let el_id = selector_single_layer_id(header);
+            scan_css_declarations_with_offset(
+                body,
+                base_offset + body_start,
+                url_kind,
+                colour_kind,
+                el_id,
+                Some(header),
+                out,
+            );
+        }
+    }
+}
+
+fn scan_html_find_targets(html: &str) -> Vec<FindTarget> {
+    let bytes = html.as_bytes();
+    let mut out = Vec::new();
+    let mut stack: Vec<(String, Option<Uuid>)> = Vec::new();
     let mut i = 0;
     let mut text_start = 0;
+
+    let current_layer = |stack: &[(String, Option<Uuid>)]| -> Option<Uuid> {
+        stack.iter().rev().find_map(|(_, id)| *id)
+    };
+
+    let push_text = |out: &mut Vec<FindTarget>, range: std::ops::Range<usize>, element_id: Option<Uuid>| {
+        out.push(FindTarget {
+            range,
+            kind: FindTargetKind::Text,
+            element_id,
+            selector: None,
+            prop_name: None,
+            unquoted_attr: false,
+            css_url_quoted: false,
+        });
+    };
+
     while i < bytes.len() {
         if bytes[i] != b'<' {
             i += 1;
@@ -3258,36 +4248,41 @@ fn html_text_node_ranges(html: &str) -> Vec<std::ops::Range<usize>> {
         }
         if html_starts_with_ascii_ci(bytes, i, b"<!--") {
             if i > text_start {
-                ranges.push(text_start..i);
+                push_text(&mut out, text_start..i, current_layer(&stack));
             }
             i = html_find_ascii_ci(bytes, i + 4, b"-->")
                 .map_or(bytes.len(), |pos| pos + 3);
             text_start = i;
             continue;
         }
-        if let Some(&raw_tag) = [b"script".as_slice(), b"style".as_slice()]
-            .iter()
-            .find(|&&tag| html_matches_open_tag(bytes, i, tag))
-        {
+        if html_matches_open_tag(bytes, i, b"script") || html_matches_open_tag(bytes, i, b"template") {
             if i > text_start {
-                ranges.push(text_start..i);
+                push_text(&mut out, text_start..i, current_layer(&stack));
             }
-            i = html_skip_raw_element(bytes, i, raw_tag);
+            let tag = if html_matches_open_tag(bytes, i, b"script") {
+                b"script".as_slice()
+            } else {
+                b"template".as_slice()
+            };
+            i = html_skip_raw_element(bytes, i, tag);
             text_start = i;
             continue;
         }
-        if let Some(&rcdata_tag) = [b"textarea".as_slice(), b"title".as_slice()]
-            .iter()
-            .find(|&&tag| html_matches_open_tag(bytes, i, tag))
-        {
+        if html_matches_open_tag(bytes, i, b"style") {
             if i > text_start {
-                ranges.push(text_start..i);
+                push_text(&mut out, text_start..i, current_layer(&stack));
             }
             if let Some((body_start, body_end, element_end)) =
-                html_raw_element_bounds(bytes, i, rcdata_tag)
+                html_raw_element_bounds(bytes, i, b"style")
             {
                 if body_end > body_start {
-                    ranges.push(body_start..body_end);
+                    scan_css_block_with_offset(
+                        &html[body_start..body_end],
+                        body_start,
+                        FindTargetKind::StyleTagUrl,
+                        FindTargetKind::StyleTagColour,
+                        &mut out,
+                    );
                 }
                 i = element_end;
             } else {
@@ -3296,13 +4291,179 @@ fn html_text_node_ranges(html: &str) -> Vec<std::ops::Range<usize>> {
             text_start = i;
             continue;
         }
-        if bytes
-            .get(i + 1)
-            .is_some_and(|b| b.is_ascii_alphabetic() || matches!(b, b'/' | b'!' | b'?'))
+        if let Some(&rcdata_tag) = [b"textarea".as_slice(), b"title".as_slice()]
+            .iter()
+            .find(|&&tag| html_matches_open_tag(bytes, i, tag))
+        {
+            if i > text_start {
+                push_text(&mut out, text_start..i, current_layer(&stack));
+            }
+            let own_id = html_skip_tag(bytes, i + 1)
+                .and_then(|gt| parse_tag_data_d(&html[i..=gt]))
+                .or_else(|| current_layer(&stack));
+            if let Some((body_start, body_end, element_end)) =
+                html_raw_element_bounds(bytes, i, rcdata_tag)
+            {
+                if body_end > body_start {
+                    push_text(&mut out, body_start..body_end, own_id);
+                }
+                i = element_end;
+            } else {
+                i = bytes.len();
+            }
+            text_start = i;
+            continue;
+        }
+        // Closing tag
+        if bytes.get(i + 1) == Some(&b'/')
+            && let Some(gt) = html_skip_tag(bytes, i + 2)
+        {
+            if i > text_start {
+                push_text(&mut out, text_start..i, current_layer(&stack));
+            }
+            let close_name = html[i + 2..gt].trim().to_ascii_lowercase();
+            if let Some(pos) = stack.iter().rposition(|(t, _)| *t == close_name) {
+                stack.truncate(pos);
+            }
+            i = gt + 1;
+            text_start = i;
+            continue;
+        }
+        // Declaration / PI
+        if bytes.get(i + 1).is_some_and(|b| matches!(b, b'!' | b'?'))
             && let Some(gt) = html_skip_tag(bytes, i + 1)
         {
             if i > text_start {
-                ranges.push(text_start..i);
+                push_text(&mut out, text_start..i, current_layer(&stack));
+            }
+            i = gt + 1;
+            text_start = i;
+            continue;
+        }
+        // Opening tag
+        if bytes.get(i + 1).is_some_and(u8::is_ascii_alphabetic)
+            && let Some(gt) = html_skip_tag(bytes, i + 1)
+        {
+            if i > text_start {
+                push_text(&mut out, text_start..i, current_layer(&stack));
+            }
+            let mut j = i + 1;
+            let tag_start = j;
+            while j < gt && !bytes[j].is_ascii_whitespace() && bytes[j] != b'/' {
+                j += 1;
+            }
+            let tag_name = html[tag_start..j].to_ascii_lowercase();
+            let self_closing = gt > i + 1 && bytes[gt - 1] == b'/';
+            // Collect attributes first so data-d on this tag applies to all its attributes.
+            let mut tag_id: Option<Uuid> = None;
+            let mut attrs: Vec<(&str, std::ops::Range<usize>, bool)> = Vec::new();
+            while j < gt {
+                while j < gt && (bytes[j].is_ascii_whitespace() || bytes[j] == b'/') {
+                    j += 1;
+                }
+                if j >= gt {
+                    break;
+                }
+                let name_start = j;
+                while j < gt && !bytes[j].is_ascii_whitespace() && bytes[j] != b'=' && bytes[j] != b'/' {
+                    j += 1;
+                }
+                let name = &html[name_start..j];
+                while j < gt && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < gt && bytes[j] == b'=' {
+                    j += 1;
+                    while j < gt && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    let (val_range, unquoted) = if j < gt && (bytes[j] == b'"' || bytes[j] == b'\'') {
+                        let quote = bytes[j];
+                        j += 1;
+                        let vs = j;
+                        while j < gt && bytes[j] != quote {
+                            j += 1;
+                        }
+                        let ve = j;
+                        if j < gt {
+                            j += 1;
+                        }
+                        (vs..ve, false)
+                    } else {
+                        let vs = j;
+                        while j < gt && !bytes[j].is_ascii_whitespace() {
+                            j += 1;
+                        }
+                        (vs..j, true)
+                    };
+                    if name.eq_ignore_ascii_case("data-d")
+                        || name.eq_ignore_ascii_case("data-desegnos-id")
+                    {
+                        if let Ok(uuid) = Uuid::parse_str(html[val_range.clone()].trim()) {
+                            tag_id = Some(uuid);
+                        }
+                    } else if !val_range.is_empty() {
+                        attrs.push((name, val_range, unquoted));
+                    }
+                }
+            }
+            let owner_id = tag_id.or_else(|| current_layer(&stack));
+            for (name, val_range, unquoted) in attrs {
+                if name.eq_ignore_ascii_case("href")
+                    || name.eq_ignore_ascii_case("src")
+                    || name.eq_ignore_ascii_case("action")
+                    || name.eq_ignore_ascii_case("poster")
+                    || name.eq_ignore_ascii_case("xlink:href")
+                {
+                    out.push(FindTarget {
+                        range: val_range,
+                        kind: FindTargetKind::UrlAttr,
+                        element_id: owner_id,
+                        selector: None,
+                        prop_name: None,
+                        unquoted_attr: unquoted,
+                        css_url_quoted: false,
+                    });
+                } else if name.eq_ignore_ascii_case("fill")
+                    || name.eq_ignore_ascii_case("stroke")
+                    || name.eq_ignore_ascii_case("stop-color")
+                    || name.eq_ignore_ascii_case("flood-color")
+                    || name.eq_ignore_ascii_case("lighting-color")
+                {
+                    out.push(FindTarget {
+                        range: val_range,
+                        kind: FindTargetKind::SvgColourAttr,
+                        element_id: owner_id,
+                        selector: None,
+                        prop_name: None,
+                        unquoted_attr: unquoted,
+                        css_url_quoted: false,
+                    });
+                } else if name.eq_ignore_ascii_case("style") {
+                    let raw_style = &html[val_range.clone()];
+                    let (decoded_style, style_spans) = decode_html_entities_with_spans(raw_style);
+                    let mut style_targets = Vec::new();
+                    scan_css_declarations_with_offset(
+                        &decoded_style,
+                        0,
+                        FindTargetKind::InlineStyleUrl,
+                        FindTargetKind::InlineStyleColour,
+                        owner_id,
+                        None,
+                        &mut style_targets,
+                    );
+                    for mut target in style_targets {
+                        if let Some(raw_rel) = decoded_range_to_raw(&style_spans, target.range) {
+                            target.range =
+                                (val_range.start + raw_rel.start)..(val_range.start + raw_rel.end);
+                            target.unquoted_attr = unquoted;
+                            out.push(target);
+                        }
+                    }
+                }
+            }
+            if !self_closing && !is_void_html_tag(&tag_name) {
+                stack.push((tag_name, tag_id));
             }
             i = gt + 1;
             text_start = i;
@@ -3311,164 +4472,594 @@ fn html_text_node_ranges(html: &str) -> Vec<std::ops::Range<usize>> {
         i += 1;
     }
     if text_start < bytes.len() {
-        ranges.push(text_start..bytes.len());
+        push_text(&mut out, text_start..bytes.len(), current_layer(&stack));
     }
-    ranges
-}
-
-fn html_url_attr_value_ranges(html: &str) -> Vec<std::ops::Range<usize>> {
-    let bytes = html.as_bytes();
-    let mut ranges = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] != b'<' {
-            i += 1;
-            continue;
-        }
-        if html_starts_with_ascii_ci(bytes, i, b"<!--") {
-            i = html_find_ascii_ci(bytes, i + 4, b"-->")
-                .map_or(bytes.len(), |pos| pos + 3);
-            continue;
-        }
-        if let Some(&skip_tag) = [
-            b"script".as_slice(),
-            b"style".as_slice(),
-            b"textarea".as_slice(),
-            b"title".as_slice(),
-        ]
-        .iter()
-        .find(|&&tag| html_matches_open_tag(bytes, i, tag))
-        {
-            i = html_skip_raw_element(bytes, i, skip_tag);
-            continue;
-        }
-        if !bytes.get(i + 1).is_some_and(u8::is_ascii_alphabetic) {
-            if bytes
-                .get(i + 1)
-                .is_some_and(|b| matches!(b, b'/' | b'!' | b'?'))
-                && let Some(gt) = html_skip_tag(bytes, i + 1)
-            {
-                i = gt + 1;
-                continue;
-            }
-            i += 1;
-            continue;
-        }
-        let Some(gt) = html_skip_tag(bytes, i + 1) else {
-            break;
-        };
-        let mut j = i + 1;
-        while j < gt && !bytes[j].is_ascii_whitespace() && bytes[j] != b'/' {
-            j += 1;
-        }
-        while j < gt {
-            while j < gt && (bytes[j].is_ascii_whitespace() || bytes[j] == b'/') {
-                j += 1;
-            }
-            if j >= gt {
-                break;
-            }
-            let name_start = j;
-            while j < gt && !bytes[j].is_ascii_whitespace() && bytes[j] != b'=' && bytes[j] != b'/'
-            {
-                j += 1;
-            }
-            let name = &bytes[name_start..j];
-            let is_url_attr = name.eq_ignore_ascii_case(b"href")
-                || name.eq_ignore_ascii_case(b"src")
-                || name.eq_ignore_ascii_case(b"action");
-            while j < gt && bytes[j].is_ascii_whitespace() {
-                j += 1;
-            }
-            if j < gt && bytes[j] == b'=' {
-                j += 1;
-                while j < gt && bytes[j].is_ascii_whitespace() {
-                    j += 1;
-                }
-                if j < gt && (bytes[j] == b'"' || bytes[j] == b'\'') {
-                    let quote = bytes[j];
-                    j += 1;
-                    let val_start = j;
-                    while j < gt && bytes[j] != quote {
-                        j += 1;
-                    }
-                    if is_url_attr && j > val_start {
-                        ranges.push(val_start..j);
-                    }
-                    if j < gt {
-                        j += 1;
-                    }
-                } else {
-                    let val_start = j;
-                    while j < gt && !bytes[j].is_ascii_whitespace() {
-                        j += 1;
-                    }
-                    if is_url_attr && j > val_start {
-                        ranges.push(val_start..j);
-                    }
-                }
-            }
-        }
-        i = gt + 1;
-    }
-    ranges
-}
-
-fn replace_in_ranges(
-    source: &str,
-    ranges: &[std::ops::Range<usize>],
-    query: &str,
-    replacement: &str,
-    case_sensitive: bool,
-) -> String {
-    let mut out = String::with_capacity(source.len());
-    let mut cursor = 0;
-    for range in ranges {
-        out.push_str(&source[cursor..range.start]);
-        let slice = &source[range.clone()];
-        if contains_query(slice, query, case_sensitive) {
-            out.push_str(&replace_query(slice, query, replacement, case_sensitive));
-        } else {
-            out.push_str(slice);
-        }
-        cursor = range.end;
-    }
-    out.push_str(&source[cursor..]);
     out
 }
 
-fn html_contains_in_scope(html: &str, query: &str, scope: &str, case_sensitive: bool) -> bool {
-    match scope {
-        "text" => html_text_node_ranges(html)
-            .into_iter()
-            .any(|r| contains_query(&html[r], query, case_sensitive)),
-        "url" => html_url_attr_value_ranges(html)
-            .into_iter()
-            .any(|r| contains_query(&html[r], query, case_sensitive)),
-        "all" => contains_query(html, query, case_sensitive),
-        _ => false,
+fn parse_tag_data_d(opening_tag: &str) -> Option<Uuid> {
+    for attr in ["data-d=\"", "data-d='", "data-desegnos-id=\"", "data-desegnos-id='"] {
+        if let Some(pos) = opening_tag.find(attr) {
+            let start = pos + attr.len();
+            let quote = attr.as_bytes()[attr.len() - 1] as char;
+            if let Some(end) = opening_tag[start..].find(quote)
+                && let Ok(uuid) = Uuid::parse_str(opening_tag[start..start + end].trim())
+            {
+                return Some(uuid);
+            }
+        }
+    }
+    None
+}
+
+fn html_has_layer_hook_match(html: &str, query: &str, case_sensitive: bool) -> bool {
+    if query.is_empty() {
+        return false;
+    }
+    let doc = dom_query::Document::from(html);
+    for node in doc.select("[data-d],[data-desegnos-id]").nodes() {
+        for attr in ["data-d", "data-desegnos-id"] {
+            if let Some(val) = node.attr(attr)
+                && contains_query(&val, query, case_sensitive)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_css_inherited_property(prop: &str) -> bool {
+    let lower = prop.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "color"
+            | "caret-color"
+            | "accent-color"
+            | "fill"
+            | "stroke"
+            | "font"
+            | "line-height"
+            | "letter-spacing"
+            | "word-spacing"
+            | "text-align"
+            | "text-indent"
+            | "text-transform"
+            | "text-shadow"
+            | "white-space"
+            | "visibility"
+            | "cursor"
+            | "direction"
+            | "quotes"
+            | "tab-size"
+            | "writing-mode"
+            | "color-scheme"
+            | "all"
+    ) || lower.starts_with("font-")
+        || lower.starts_with("list-style")
+}
+
+fn layer_has_locked_descendant(index: &crate::LayerIndex, root: Uuid) -> bool {
+    let mut stack = vec![root];
+    let mut seen = BTreeSet::new();
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        if id != root && index.locked_by_ancestry(id) {
+            return true;
+        }
+        if let Some(members) = index.logical_members(id) {
+            stack.extend_from_slice(members);
+        }
+        if let Some(entry) = index.get(id) {
+            stack.extend_from_slice(&entry.children);
+        }
+    }
+    false
+}
+
+fn css_selector_has_locked_descendant(
+    selector: &str,
+    html: &str,
+    index: &crate::LayerIndex,
+) -> bool {
+    let dom = dom_query::Document::from(html);
+    for part in split_selector_arms(selector) {
+        let base = part
+            .split("::")
+            .next()
+            .unwrap_or("")
+            .replace(":hover", "")
+            .replace(":focus-visible", "")
+            .replace(":focus-within", "")
+            .replace(":focus", "")
+            .replace(":active", "")
+            .replace(":visited", "");
+        let trimmed = base.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let selected = dom.select(trimmed);
+        for node in selected.nodes() {
+            for desc in node.descendants_it() {
+                if let Ok(Some(id)) = crate::layer_index::layer_hook(&desc)
+                    && index.locked_by_ancestry(id)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn css_selector_touches_locked_layer(
+    selector: &str,
+    html: &str,
+    index: &crate::LayerIndex,
+) -> bool {
+    let dom = dom_query::Document::from(html);
+    for part in split_selector_arms(selector) {
+        let base = part
+            .split("::")
+            .next()
+            .unwrap_or("")
+            .replace(":hover", "")
+            .replace(":focus-visible", "")
+            .replace(":focus-within", "")
+            .replace(":focus", "")
+            .replace(":active", "")
+            .replace(":visited", "");
+        let trimmed = base.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let selected = dom.select(trimmed);
+        for node in selected.nodes() {
+            if let Ok(Some(id)) = crate::layer_index::layer_hook(node)
+                && index.locked_by_ancestry(id)
+            {
+                return true;
+            }
+            for ancestor in node.ancestors_it(None) {
+                if let Ok(Some(id)) = crate::layer_index::layer_hook(&ancestor)
+                    && index.locked_by_ancestry(id)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn extract_css_var_names(value: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let lower = value.to_ascii_lowercase();
+    let lbytes = lower.as_bytes();
+    let bytes = value.as_bytes();
+    let mut i = 0;
+    while i + 4 <= lbytes.len() {
+        if &lbytes[i..i + 4] == b"var(" {
+            let boundary = i == 0
+                || !(bytes[i - 1].is_ascii_alphanumeric()
+                    || bytes[i - 1] == b'-'
+                    || bytes[i - 1] == b'_');
+            if boundary {
+                let mut j = i + 4;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                let start = j;
+                while j < bytes.len()
+                    && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'-' || bytes[j] == b'_')
+                {
+                    j += 1;
+                }
+                let name = &value[start..j];
+                if name.starts_with("--") && name.len() > 2 {
+                    out.push(name.to_owned());
+                }
+                i = j;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn collect_css_var_deps_in_decls(
+    decls: &str,
+    selector: Option<&str>,
+    element_id: Option<Uuid>,
+    inline_has_locked_descendant: bool,
+    html: &str,
+    index: &crate::LayerIndex,
+    locked_vars: &mut BTreeSet<String>,
+    deps: &mut BTreeMap<String, BTreeSet<String>>,
+) {
+    let rule_locked = element_id.is_some_and(|id| index.locked_by_ancestry(id))
+        || selector.is_some_and(|sel| css_selector_touches_locked_layer(sel, html, index));
+    let rule_has_locked_descendant = inline_has_locked_descendant
+        || element_id.is_some_and(|id| layer_has_locked_descendant(index, id))
+        || selector.is_some_and(|sel| css_selector_has_locked_descendant(sel, html, index));
+    let bytes = decls.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b';') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        let stmt_start = i;
+        let mut paren = 0usize;
+        let mut bracket = 0usize;
+        let mut first_colon = None;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                    i += 2;
+                    while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                        i += 1;
+                    }
+                    i = (i + 2).min(bytes.len());
+                }
+                b'"' | b'\'' => {
+                    let q = bytes[i];
+                    i += 1;
+                    while i < bytes.len() {
+                        if bytes[i] == b'\\' {
+                            i = (i + 2).min(bytes.len());
+                            continue;
+                        }
+                        if bytes[i] == q {
+                            i += 1;
+                            break;
+                        }
+                        i += 1;
+                    }
+                }
+                b'(' => {
+                    paren += 1;
+                    i += 1;
+                }
+                b')' => {
+                    paren = paren.saturating_sub(1);
+                    i += 1;
+                }
+                b'[' => {
+                    bracket += 1;
+                    i += 1;
+                }
+                b']' => {
+                    bracket = bracket.saturating_sub(1);
+                    i += 1;
+                }
+                b':' if paren == 0 && bracket == 0 && first_colon.is_none() => {
+                    first_colon = Some(i);
+                    i += 1;
+                }
+                b';' | b'{' if paren == 0 && bracket == 0 => break,
+                _ => i += 1,
+            }
+        }
+        if i < bytes.len() && bytes[i] == b'{' {
+            let nested_header = decls[stmt_start..i].trim();
+            let body_start = i + 1;
+            let mut depth = 1usize;
+            i = body_start;
+            while i < bytes.len() && depth > 0 {
+                match bytes[i] {
+                    b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                        i += 2;
+                        while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                            i += 1;
+                        }
+                        i = (i + 2).min(bytes.len());
+                    }
+                    b'"' | b'\'' => {
+                        let q = bytes[i];
+                        i += 1;
+                        while i < bytes.len() {
+                            if bytes[i] == b'\\' {
+                                i = (i + 2).min(bytes.len());
+                                continue;
+                            }
+                            if bytes[i] == q {
+                                i += 1;
+                                break;
+                            }
+                            i += 1;
+                        }
+                    }
+                    b'{' => {
+                        depth += 1;
+                        i += 1;
+                    }
+                    b'}' => {
+                        depth -= 1;
+                        i += 1;
+                    }
+                    _ => i += 1,
+                }
+            }
+            let body_end = if depth == 0 { i - 1 } else { i };
+            let body = &decls[body_start..body_end];
+            if nested_header.starts_with('@') {
+                collect_css_var_deps_in_decls(
+                    body,
+                    selector,
+                    element_id,
+                    inline_has_locked_descendant,
+                    html,
+                    index,
+                    locked_vars,
+                    deps,
+                );
+            } else {
+                let combined = resolve_nested_selector(selector, nested_header);
+                let nested_el_id = selector_single_layer_id(&combined);
+                collect_css_var_deps_in_decls(
+                    body,
+                    Some(&combined),
+                    nested_el_id,
+                    false,
+                    html,
+                    index,
+                    locked_vars,
+                    deps,
+                );
+            }
+            continue;
+        }
+        let stmt_end = i;
+        if let Some(colon) = first_colon {
+            let prop = decls[stmt_start..colon].trim();
+            let val = &decls[colon + 1..stmt_end];
+            let vars = extract_css_var_names(val);
+            if prop.starts_with("--") {
+                if !vars.is_empty() {
+                    deps.entry(prop.to_owned()).or_default().extend(vars.iter().cloned());
+                }
+                if rule_locked {
+                    locked_vars.insert(prop.to_owned());
+                }
+            }
+            if rule_locked || (rule_has_locked_descendant && is_css_inherited_property(prop)) {
+                locked_vars.extend(vars);
+            }
+        }
+        if i < bytes.len() && bytes[i] == b';' {
+            i += 1;
+        }
     }
 }
 
-fn html_replace_in_scope(
+fn collect_css_var_deps_in_block(
+    css: &str,
     html: &str,
-    query: &str,
-    replacement: &str,
-    scope: &str,
-    case_sensitive: bool,
-) -> String {
-    match scope {
-        "text" => {
-            let ranges = html_text_node_ranges(html);
-            replace_in_ranges(html, &ranges, query, replacement, case_sensitive)
+    index: &crate::LayerIndex,
+    locked_vars: &mut BTreeSet<String>,
+    deps: &mut BTreeMap<String, BTreeSet<String>>,
+) {
+    let bytes = css.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
         }
-        "url" => {
-            let ranges = html_url_attr_value_ranges(html);
-            replace_in_ranges(html, &ranges, query, replacement, case_sensitive)
+        if i >= bytes.len() {
+            break;
         }
-        "all" => replace_query(html, query, replacement, case_sensitive),
-        _ => html.to_string(),
+        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        let header_start = i;
+        while i < bytes.len() && bytes[i] != b'{' && bytes[i] != b';' {
+            match bytes[i] {
+                b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                    i += 2;
+                    while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                        i += 1;
+                    }
+                    i = (i + 2).min(bytes.len());
+                }
+                b'"' | b'\'' => {
+                    let q = bytes[i];
+                    i += 1;
+                    while i < bytes.len() {
+                        if bytes[i] == b'\\' {
+                            i = (i + 2).min(bytes.len());
+                            continue;
+                        }
+                        if bytes[i] == q {
+                            i += 1;
+                            break;
+                        }
+                        i += 1;
+                    }
+                }
+                _ => i += 1,
+            }
+        }
+        let header = css[header_start..i].trim();
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i] == b';' {
+            i += 1;
+            continue;
+        }
+        let body_start = i + 1;
+        let mut depth = 1usize;
+        i = body_start;
+        while i < bytes.len() && depth > 0 {
+            match bytes[i] {
+                b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                    i += 2;
+                    while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                        i += 1;
+                    }
+                    i = (i + 2).min(bytes.len());
+                }
+                b'"' | b'\'' => {
+                    let q = bytes[i];
+                    i += 1;
+                    while i < bytes.len() {
+                        if bytes[i] == b'\\' {
+                            i = (i + 2).min(bytes.len());
+                            continue;
+                        }
+                        if bytes[i] == q {
+                            i += 1;
+                            break;
+                        }
+                        i += 1;
+                    }
+                }
+                b'{' => {
+                    depth += 1;
+                    i += 1;
+                }
+                b'}' => {
+                    depth -= 1;
+                    i += 1;
+                }
+                _ => i += 1,
+            }
+        }
+        let body_end = if depth == 0 { i - 1 } else { i };
+        let body = &css[body_start..body_end];
+        let header_lower = header.to_ascii_lowercase();
+        if header_lower.starts_with("@media")
+            || header_lower.starts_with("@supports")
+            || header_lower.starts_with("@layer")
+            || header_lower.starts_with("@container")
+            || header_lower.starts_with("@scope")
+            || header_lower.starts_with("@keyframes")
+            || header_lower.starts_with("@-webkit-keyframes")
+        {
+            collect_css_var_deps_in_block(body, html, index, locked_vars, deps);
+        } else {
+            let el_id = selector_single_layer_id(header);
+            collect_css_var_deps_in_decls(body, Some(header), el_id, false, html, index, locked_vars, deps);
+        }
     }
+}
+
+/// Computes the transitive set of CSS custom properties (`--*`) referenced by
+/// any locked layer in this layout (through stylesheet rules, `@media`/nested
+/// rules, `<style>` tags, inline `style="..."`, or chained `--a: var(--b)`).
+fn locked_css_custom_properties(
+    source: &crate::SharedPageCode,
+    index: &crate::LayerIndex,
+) -> BTreeSet<String> {
+    let mut locked_vars = BTreeSet::new();
+    let mut deps: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    if !source.css.is_empty() {
+        collect_css_var_deps_in_block(&source.css, &source.html, index, &mut locked_vars, &mut deps);
+    }
+    let doc = dom_query::Document::from(source.html.as_str());
+    for style_node in doc.select("style").nodes() {
+        let text = style_node.text();
+        if !text.is_empty() {
+            collect_css_var_deps_in_block(&text, &source.html, index, &mut locked_vars, &mut deps);
+        }
+    }
+    for styled in doc.select("[style]").nodes() {
+        let Some(style_attr) = styled.attr("style") else {
+            continue;
+        };
+        let mut owner_id = crate::layer_index::layer_hook(styled).ok().flatten();
+        if owner_id.is_none() {
+            for ancestor in styled.ancestors_it(None) {
+                if let Ok(Some(id)) = crate::layer_index::layer_hook(&ancestor) {
+                    owner_id = Some(id);
+                    break;
+                }
+            }
+        }
+        let inline_has_locked_desc = styled.descendants_it().any(|desc| {
+            crate::layer_index::layer_hook(&desc)
+                .ok()
+                .flatten()
+                .is_some_and(|id| index.locked_by_ancestry(id))
+        });
+        collect_css_var_deps_in_decls(
+            &style_attr,
+            None,
+            owner_id,
+            inline_has_locked_desc,
+            &source.html,
+            index,
+            &mut locked_vars,
+            &mut deps,
+        );
+    }
+    let mut queue: Vec<String> = locked_vars.iter().cloned().collect();
+    while let Some(var) = queue.pop() {
+        if let Some(children) = deps.get(&var) {
+            for child in children {
+                if locked_vars.insert(child.clone()) {
+                    queue.push(child.clone());
+                }
+            }
+        }
+    }
+    locked_vars
+}
+
+fn preview_for_slice(source: &str, range: &std::ops::Range<usize>) -> String {
+    let snippet = source[range.clone()].trim();
+    if !snippet.is_empty() {
+        snippet.chars().take(120).collect()
+    } else {
+        source[range.clone()].chars().take(120).collect()
+    }
+}
+
+fn collect_document_find_targets(
+    source: &crate::SharedPageCode,
+    scope: &str,
+) -> Vec<FindTarget> {
+    let mut targets = Vec::new();
+    for target in scan_html_find_targets(&source.html) {
+        if target.kind.matches_scope(scope) {
+            targets.push(target);
+        }
+    }
+    if matches!(scope, "all" | "colour" | "url") && !source.css.is_empty() {
+        let mut css_targets = Vec::new();
+        scan_css_block_with_offset(
+            &source.css,
+            0,
+            FindTargetKind::CssUrl,
+            FindTargetKind::CssColour,
+            &mut css_targets,
+        );
+        for target in css_targets {
+            if target.kind.matches_scope(scope) {
+                targets.push(target);
+            }
+        }
+    }
+    targets
 }
 
 fn collect_element_matches(
@@ -3489,28 +5080,30 @@ fn collect_element_matches(
             "{loc_prefix} / {}",
             el.name.as_deref().unwrap_or("Layer")
         );
-        if want_text && contains_query(&el.text, query, case_sensitive) {
-            out.push(ProjectFindMatch {
-                page_id,
-                size_id: Some(size_id),
-                element_id: Some(el.id),
-                location: location.clone(),
-                field: "text",
-                preview: el.text.clone(),
-            });
-        }
-        if want_url {
-            if let Some(link) = el.url.as_deref()
-                && contains_query(link, query, case_sensitive)
-            {
+        if want_text {
+            for _ in find_all_occurrences(&el.text, query, case_sensitive) {
                 out.push(ProjectFindMatch {
                     page_id,
                     size_id: Some(size_id),
                     element_id: Some(el.id),
                     location: location.clone(),
-                    field: "url",
-                    preview: link.to_string(),
+                    field: "text",
+                    preview: el.text.clone(),
                 });
+            }
+        }
+        if want_url {
+            if let Some(link) = el.url.as_deref() {
+                for _ in find_all_occurrences(link, query, case_sensitive) {
+                    out.push(ProjectFindMatch {
+                        page_id,
+                        size_id: Some(size_id),
+                        element_id: Some(el.id),
+                        location: location.clone(),
+                        field: "url",
+                        preview: link.to_string(),
+                    });
+                }
             }
         }
         if want_colour {
@@ -3521,31 +5114,31 @@ fn collect_element_matches(
                 ("shadow", el.style.shadow.color.as_deref()),
             ];
             for (field, val) in colour_fields {
-                if let Some(v) = val
-                    && contains_query(v, query, false)
-                {
-                    out.push(ProjectFindMatch {
-                        page_id,
-                        size_id: Some(size_id),
-                        element_id: Some(el.id),
-                        location: location.clone(),
-                        field,
-                        preview: v.to_string(),
-                    });
+                if let Some(v) = val {
+                    for _ in find_all_occurrences(v, query, false) {
+                        out.push(ProjectFindMatch {
+                            page_id,
+                            size_id: Some(size_id),
+                            element_id: Some(el.id),
+                            location: location.clone(),
+                            field,
+                            preview: v.to_string(),
+                        });
+                    }
                 }
             }
             for shadow in &el.style.shadows {
-                if let Some(v) = shadow.color.as_deref()
-                    && contains_query(v, query, false)
-                {
-                    out.push(ProjectFindMatch {
-                        page_id,
-                        size_id: Some(size_id),
-                        element_id: Some(el.id),
-                        location: location.clone(),
-                        field: "shadow",
-                        preview: v.to_string(),
-                    });
+                if let Some(v) = shadow.color.as_deref() {
+                    for _ in find_all_occurrences(v, query, false) {
+                        out.push(ProjectFindMatch {
+                            page_id,
+                            size_id: Some(size_id),
+                            element_id: Some(el.id),
+                            location: location.clone(),
+                            field: "shadow",
+                            preview: v.to_string(),
+                        });
+                    }
                 }
             }
         }
@@ -3569,59 +5162,108 @@ pub fn project_find_matches(
     case_sensitive: bool,
 ) -> Vec<ProjectFindMatch> {
     let mut out = Vec::new();
-    if query.is_empty() {
+    if query.trim().is_empty() {
         return out;
     }
     let want_colour = matches!(scope, "all" | "colour");
+    if want_colour {
+        for style in &project.styles.colours {
+            for _ in find_all_occurrences(&style.value, query, false) {
+                out.push(ProjectFindMatch {
+                    page_id: project.home_page_id,
+                    size_id: None,
+                    element_id: None,
+                    location: format!("Colour style ({})", style.name),
+                    field: "colour",
+                    preview: style.value.clone(),
+                });
+            }
+        }
+    }
     for page in &project.pages {
-        if want_colour && contains_query(&page.background, query, false) {
-            out.push(ProjectFindMatch {
-                page_id: page.id,
-                size_id: None,
-                element_id: None,
-                location: page.name.clone(),
-                field: "background",
-                preview: page.background.clone(),
-            });
+        if want_colour {
+            for _ in find_all_occurrences(&page.background, query, false) {
+                out.push(ProjectFindMatch {
+                    page_id: page.id,
+                    size_id: None,
+                    element_id: None,
+                    location: page.name.clone(),
+                    field: "background",
+                    preview: page.background.clone(),
+                });
+            }
         }
         for size in &page.sizes {
             let loc = format!("{} ({})", page.name, size.label);
+            if let Some(source) = size.document_source() {
+                let index = source.layer_index().ok();
+                let targets = collect_document_find_targets(source, scope);
+                for target in targets {
+                    let haystack_raw = if target.kind.is_css_source() {
+                        &source.css[target.range.clone()]
+                    } else {
+                        &source.html[target.range.clone()]
+                    };
+                    let cs = !target.kind.is_colour() && case_sensitive;
+                    let (decoded_opt, hits) = if target.kind.is_html_text()
+                        || target.kind.is_html_attr()
+                    {
+                        let (decoded, _spans) = decode_html_entities_with_spans(haystack_raw);
+                        let hits = find_all_occurrences(&decoded, query, cs);
+                        (Some(decoded), hits)
+                    } else {
+                        (None, find_all_occurrences(haystack_raw, query, cs))
+                    };
+                    if hits.is_empty() {
+                        continue;
+                    }
+                    let location = if let Some(id) = target.element_id {
+                        let name = index
+                            .as_ref()
+                            .and_then(|idx| idx.get(id))
+                            .and_then(|e| e.name.as_deref())
+                            .unwrap_or("Layer");
+                        format!("{loc} / {name}")
+                    } else {
+                        loc.clone()
+                    };
+                    let field = target.kind.field_label(target.element_id.is_some());
+                    let preview = if let Some(decoded) = decoded_opt.as_deref() {
+                        let trimmed = decoded.trim();
+                        if !trimmed.is_empty() {
+                            trimmed.chars().take(120).collect()
+                        } else {
+                            decoded.chars().take(120).collect()
+                        }
+                    } else if target.kind.is_css_source() {
+                        preview_for_slice(&source.css, &target.range)
+                    } else {
+                        preview_for_slice(&source.html, &target.range)
+                    };
+                    for _ in hits {
+                        out.push(ProjectFindMatch {
+                            page_id: page.id,
+                            size_id: Some(size.id),
+                            element_id: target.element_id,
+                            location: location.clone(),
+                            field,
+                            preview: preview.clone(),
+                        });
+                    }
+                }
+                continue;
+            }
+            // Legacy model-backed layout path
             collect_element_matches(
                 page.id,
                 size.id,
                 &loc,
-                &size.elements(),
+                size.elements(),
                 query,
                 scope,
                 case_sensitive,
                 &mut out,
             );
-            if let Some(code) = size.code() {
-                if matches!(scope, "all" | "text" | "url")
-                    && html_contains_in_scope(&code.html, query, scope, case_sensitive)
-                {
-                    out.push(ProjectFindMatch {
-                        page_id: page.id,
-                        size_id: Some(size.id),
-                        element_id: None,
-                        location: loc.clone(),
-                        field: "html",
-                        preview: "Authored HTML".into(),
-                    });
-                }
-                if matches!(scope, "all" | "colour" | "url")
-                    && contains_query(&code.css, query, scope != "colour" && case_sensitive)
-                {
-                    out.push(ProjectFindMatch {
-                        page_id: page.id,
-                        size_id: Some(size.id),
-                        element_id: None,
-                        location: loc,
-                        field: "css",
-                        preview: "Authored CSS".into(),
-                    });
-                }
-            }
         }
     }
     out
@@ -3633,51 +5275,89 @@ fn replace_in_elements(
     replacement: &str,
     scope: &str,
     case_sensitive: bool,
-) {
+) -> bool {
     let want_text = matches!(scope, "all" | "text");
     let want_url = matches!(scope, "all" | "url");
     let want_colour = matches!(scope, "all" | "colour");
+    let mut changed = false;
     for el in elements {
         if want_text && contains_query(&el.text, query, case_sensitive) {
-            el.text = replace_query(&el.text, query, replacement, case_sensitive);
+            let next = replace_query(&el.text, query, replacement, case_sensitive);
+            if next != el.text {
+                el.text = next;
+                changed = true;
+            }
         }
         if want_url {
             if let Some(link) = el.url.as_mut()
                 && contains_query(link, query, case_sensitive)
             {
-                *link = replace_query(link, query, replacement, case_sensitive);
+                let next = replace_query(link, query, replacement, case_sensitive);
+                if next != *link {
+                    *link = next;
+                    changed = true;
+                }
             }
         }
         if want_colour {
             if let Some(fill) = el.style.fill.as_mut()
                 && contains_query(fill, query, false)
             {
-                *fill = replace_query(fill, query, replacement, false);
+                let next = replace_query(fill, query, replacement, false);
+                if next != *fill {
+                    *fill = next;
+                    changed = true;
+                }
             }
             if let Some(stroke) = el.style.stroke.color.as_mut()
                 && contains_query(stroke, query, false)
             {
-                *stroke = replace_query(stroke, query, replacement, false);
+                let next = replace_query(stroke, query, replacement, false);
+                if next != *stroke {
+                    *stroke = next;
+                    changed = true;
+                }
             }
             if contains_query(&el.style.text_style.color, query, false) {
-                el.style.text_style.color =
-                    replace_query(&el.style.text_style.color, query, replacement, false);
+                let next = replace_query(&el.style.text_style.color, query, replacement, false);
+                if next != el.style.text_style.color {
+                    el.style.text_style.color = next;
+                    changed = true;
+                }
             }
             if let Some(shadow) = el.style.shadow.color.as_mut()
                 && contains_query(shadow, query, false)
             {
-                *shadow = replace_query(shadow, query, replacement, false);
+                let next = replace_query(shadow, query, replacement, false);
+                if next != *shadow {
+                    *shadow = next;
+                    changed = true;
+                }
             }
             for shadow in &mut el.style.shadows {
                 if let Some(c) = shadow.color.as_mut()
                     && contains_query(c, query, false)
                 {
-                    *c = replace_query(c, query, replacement, false);
+                    let next = replace_query(c, query, replacement, false);
+                    if next != *c {
+                        *c = next;
+                        changed = true;
+                    }
                 }
             }
         }
-        replace_in_elements(&mut el.children, query, replacement, scope, case_sensitive);
+        changed |= replace_in_elements(&mut el.children, query, replacement, scope, case_sensitive);
     }
+    changed
+}
+
+fn apply_byte_edits(source: &str, mut edits: Vec<(std::ops::Range<usize>, String)>) -> String {
+    edits.sort_by(|a, b| b.0.start.cmp(&a.0.start));
+    let mut out = source.to_owned();
+    for (range, rep) in edits {
+        out.replace_range(range, &rep);
+    }
+    out
 }
 
 fn apply_project_find_replace(
@@ -3686,94 +5366,312 @@ fn apply_project_find_replace(
     replacement: &str,
     scope: &str,
     case_sensitive: bool,
-) -> Result<()> {
-    if query.is_empty() {
-        return Ok(());
+) -> Result<bool> {
+    if query.trim().is_empty() {
+        return Ok(false);
     }
+    let mut any_changed = false;
     let want_colour = matches!(scope, "all" | "colour");
+    // Precompute transitive locked CSS custom properties across all layouts so
+    // project colour styles (`--colour-<id>`) cannot leak edits into locked layers.
+    let mut all_locked_vars = BTreeSet::new();
+    for page in &project.pages {
+        for size in &page.sizes {
+            if let Some(source) = size.document_source() {
+                let index = source.layer_index()?;
+                all_locked_vars.extend(locked_css_custom_properties(source, &index));
+            }
+        }
+    }
     if want_colour {
         for style in &mut project.styles.colours {
             if contains_query(&style.value, query, false) {
-                style.value = replace_query(&style.value, query, replacement, false);
+                let var_name = format!("--colour-{}", style.id);
+                ensure(
+                    !all_locked_vars.contains(&var_name),
+                    "Unlock the matching layer before replacing it across the project.",
+                )?;
+                let next = replace_query(&style.value, query, replacement, false);
+                ensure(
+                    is_valid_css_colour_value(&next, false),
+                    "Replacement produces an invalid CSS colour value.",
+                )?;
+                if next != style.value {
+                    style.value = next;
+                    any_changed = true;
+                }
             }
         }
     }
     let mut document_edits = Vec::new();
     for page in project.pages.as_mut() {
         if want_colour && contains_query(&page.background, query, false) {
-            page.background = replace_query(&page.background, query, replacement, false);
+            let next = replace_query(&page.background, query, replacement, false);
+            ensure(
+                is_valid_css_colour_value(&next, false),
+                "Replacement produces an invalid CSS colour value.",
+            )?;
+            if next != page.background {
+                page.background = next;
+                any_changed = true;
+            }
         }
         for size in page.sizes.as_mut() {
             if let Some(source) = size.document_source() {
-                let html = matches!(scope, "all" | "text" | "url")
-                    && html_contains_in_scope(&source.html, query, scope, case_sensitive);
-                let css = matches!(scope, "all" | "colour" | "url")
-                    && contains_query(&source.css, query, scope != "colour" && case_sensitive);
-                if html || css {
+                if scope == "all" && html_has_layer_hook_match(&source.html, query, case_sensitive) {
+                    return Err(Error(
+                        "Find and Replace cannot change layer identities or hierarchy. Edit the HTML in Code instead.".into(),
+                    ));
+                }
+                let index = source.layer_index()?;
+                let locked_vars = locked_css_custom_properties(source, &index);
+                let targets = collect_document_find_targets(source, scope);
+                let mut html_edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+                let mut css_edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+                for target in targets {
+                    let haystack_raw = if target.kind.is_css_source() {
+                        &source.css[target.range.clone()]
+                    } else {
+                        &source.html[target.range.clone()]
+                    };
+                    let cs = !target.kind.is_colour() && case_sensitive;
+                    let check_locks = || -> Result<()> {
+                        if let Some(id) = target.element_id {
+                            ensure(
+                                !index.locked_by_ancestry(id),
+                                "Unlock the matching layer before replacing it across the project.",
+                            )?;
+                        }
+                        if let Some(sel) = target.selector.as_deref() {
+                            ensure(
+                                !css_selector_touches_locked_layer(sel, &source.html, &index),
+                                "Unlock the matching layer before replacing it across the project.",
+                            )?;
+                        }
+                        if let Some(prop) = target.prop_name.as_deref() {
+                            if prop.starts_with("--") {
+                                ensure(
+                                    !locked_vars.contains(prop),
+                                    "Unlock the matching layer before replacing it across the project.",
+                                )?;
+                            } else if is_css_inherited_property(prop) {
+                                if let Some(sel) = target.selector.as_deref() {
+                                    ensure(
+                                        !css_selector_has_locked_descendant(sel, &source.html, &index),
+                                        "Unlock the matching layer before replacing it across the project.",
+                                    )?;
+                                }
+                                if let Some(id) = target.element_id {
+                                    ensure(
+                                        !layer_has_locked_descendant(&index, id),
+                                        "Unlock the matching layer before replacing it across the project.",
+                                    )?;
+                                }
+                            }
+                        }
+                        Ok(())
+                    };
+
+                    if target.kind.is_html_text() {
+                        let (decoded, spans) = decode_html_entities_with_spans(haystack_raw);
+                        let hits = find_all_occurrences(&decoded, query, cs);
+                        if hits.is_empty() {
+                            continue;
+                        }
+                        check_locks()?;
+                        let encoded = escape_html_text_replacement(replacement);
+                        for hit in hits {
+                            if let Some(raw_rel) = decoded_range_to_raw(&spans, hit) {
+                                let abs = (target.range.start + raw_rel.start)
+                                    ..(target.range.start + raw_rel.end);
+                                if &source.html[abs.clone()] != encoded {
+                                    html_edits.push((abs, encoded.clone()));
+                                }
+                            }
+                        }
+                        continue;
+                    }
+
+                    if matches!(target.kind, FindTargetKind::UrlAttr) {
+                        let (decoded, spans) = decode_html_entities_with_spans(haystack_raw);
+                        let hits = find_all_occurrences(&decoded, query, cs);
+                        if hits.is_empty() {
+                            continue;
+                        }
+                        check_locks()?;
+                        let encoded_rep = escape_html_attr_replacement(replacement);
+                        let next_decoded = replace_query(&decoded, query, replacement, cs);
+                        if target.unquoted_attr && html_attr_value_needs_quoting(&next_decoded) {
+                            let mut rel_edits = Vec::new();
+                            for hit in hits {
+                                if let Some(raw_rel) = decoded_range_to_raw(&spans, hit) {
+                                    rel_edits.push((raw_rel, encoded_rep.clone()));
+                                }
+                            }
+                            let updated_raw = apply_byte_edits(haystack_raw, rel_edits).replace('"', "&quot;");
+                            let rendered = format!("\"{updated_raw}\"");
+                            if rendered != haystack_raw {
+                                html_edits.push((target.range.clone(), rendered));
+                            }
+                        } else {
+                            for hit in hits {
+                                if let Some(raw_rel) = decoded_range_to_raw(&spans, hit) {
+                                    let abs = (target.range.start + raw_rel.start)
+                                        ..(target.range.start + raw_rel.end);
+                                    if &source.html[abs.clone()] != encoded_rep {
+                                        html_edits.push((abs, encoded_rep.clone()));
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    }
+
+                    if target.kind.is_css_url() {
+                        if target.kind.is_html_attr() {
+                            let (decoded, spans) = decode_html_entities_with_spans(haystack_raw);
+                            let hits = find_all_occurrences(&decoded, query, cs);
+                            if hits.is_empty() {
+                                continue;
+                            }
+                            check_locks()?;
+                            ensure(
+                                is_safe_css_url_replacement(
+                                    replacement,
+                                    target.css_url_quoted && !target.unquoted_attr,
+                                ),
+                                "Replacement cannot contain quotes, parentheses, whitespace, or CSS delimiters inside url(...). Edit the stylesheet in Code instead.",
+                            )?;
+                            let encoded = escape_html_attr_replacement(replacement);
+                            for hit in hits {
+                                if let Some(raw_rel) = decoded_range_to_raw(&spans, hit) {
+                                    let abs = (target.range.start + raw_rel.start)
+                                        ..(target.range.start + raw_rel.end);
+                                    if &source.html[abs.clone()] != encoded {
+                                        html_edits.push((abs, encoded.clone()));
+                                    }
+                                }
+                            }
+                        } else {
+                            let hits = find_all_occurrences(haystack_raw, query, cs);
+                            if hits.is_empty() {
+                                continue;
+                            }
+                            check_locks()?;
+                            ensure(
+                                is_safe_css_url_replacement(replacement, target.css_url_quoted),
+                                "Replacement cannot contain quotes, parentheses, whitespace, or CSS delimiters inside url(...). Edit the stylesheet in Code instead.",
+                            )?;
+                            for hit in hits {
+                                let abs =
+                                    (target.range.start + hit.start)..(target.range.start + hit.end);
+                                let current = if target.kind.is_css_source() {
+                                    &source.css[abs.clone()]
+                                } else {
+                                    &source.html[abs.clone()]
+                                };
+                                if current != replacement {
+                                    if target.kind.is_css_source() {
+                                        css_edits.push((abs, replacement.to_owned()));
+                                    } else {
+                                        html_edits.push((abs, replacement.to_owned()));
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    }
+
+                    if target.kind.is_colour() {
+                        let decoded_opt = target
+                            .kind
+                            .is_html_attr()
+                            .then(|| decode_html_entities_with_spans(haystack_raw).0);
+                        let haystack = decoded_opt.as_deref().unwrap_or(haystack_raw);
+                        let hits = find_all_occurrences(haystack, query, false);
+                        if hits.is_empty() {
+                            continue;
+                        }
+                        check_locks()?;
+                        ensure(
+                            !replacement.contains(['{', '}', ';'])
+                                && !replacement.to_ascii_lowercase().contains("</style"),
+                            "Replacement cannot inject CSS block delimiters. Edit the stylesheet in Code instead.",
+                        )?;
+                        let next_colour = replace_query(haystack, query, replacement, false);
+                        let allow_svg_none = matches!(target.kind, FindTargetKind::SvgColourAttr);
+                        ensure(
+                            is_valid_css_colour_value(&next_colour, allow_svg_none),
+                            "Replacement produces an invalid CSS colour value. Edit the stylesheet in Code instead.",
+                        )?;
+                        let rendered = if target.kind.is_html_attr() {
+                            if target.unquoted_attr && html_attr_value_needs_quoting(&next_colour) {
+                                ensure(
+                                    matches!(target.kind, FindTargetKind::SvgColourAttr),
+                                    "Replacement requires quoting an unquoted style attribute. Edit the HTML in Code instead.",
+                                )?;
+                                format!("\"{}\"", escape_html_attr_replacement(&next_colour))
+                            } else {
+                                escape_html_attr_replacement(&next_colour)
+                            }
+                        } else {
+                            next_colour
+                        };
+                        if rendered != haystack_raw {
+                            if target.kind.is_css_source() {
+                                css_edits.push((target.range.clone(), rendered));
+                            } else {
+                                html_edits.push((target.range.clone(), rendered));
+                            }
+                        }
+                        continue;
+                    }
+                }
+                if !html_edits.is_empty() || !css_edits.is_empty() {
                     let mut transaction = crate::DocTransaction::begin(source);
                     transaction.edit_code(|draft| {
-                        if html {
-                            draft.html = html_replace_in_scope(
-                                &draft.html, query, replacement, scope, case_sensitive,
-                            );
-                            let index = crate::LayerIndex::parse(&draft.html)?;
-                            let old = source.layer_index()?;
-                            ensure(index.document_order() == old.document_order()
-                                && old.document_order().iter().all(|&id| {
-                                    old.get(id).zip(index.get(id)).is_some_and(|(before, after)|
-                                        before.parent == after.parent)
-                                }),
-                                "Find and Replace cannot change layer identities or hierarchy. Edit the HTML in Code instead.")?;
+                        if !html_edits.is_empty() {
+                            draft.html = apply_byte_edits(&draft.html, html_edits);
+                            let next_index = crate::LayerIndex::parse_with_editor(
+                                &draft.html,
+                                source.logical_groups(),
+                                source.private_layer_metadata(),
+                            )?;
+                            ensure(
+                                next_index.document_order() == index.document_order()
+                                    && index.document_order().iter().all(|&id| {
+                                        index.get(id).zip(next_index.get(id)).is_some_and(
+                                            |(before, after)| before.parent == after.parent,
+                                        )
+                                    }),
+                                "Find and Replace cannot change layer identities or hierarchy. Edit the HTML in Code instead.",
+                            )?;
                         }
-                        if css {
-                            draft.css = replace_query(
-                                &draft.css, query, replacement, scope != "colour" && case_sensitive,
-                            );
+                        if !css_edits.is_empty() {
+                            draft.css = apply_byte_edits(&draft.css, css_edits);
                         }
                         Ok(())
                     })?;
                     if transaction.changed() {
                         document_edits.push((page.id, size.id, source.clone(), transaction));
+                        any_changed = true;
                     }
                 }
                 continue;
             }
-            replace_in_elements(
+            any_changed |= replace_in_elements(
                 size.legacy_model_mut().ok_or_else(|| missing("legacy layout"))?,
                 query,
                 replacement,
                 scope,
                 case_sensitive,
             );
-            if let Some(code) = size.legacy_code_mut() {
-                if matches!(scope, "all" | "text" | "url")
-                    && html_contains_in_scope(&code.html, query, scope, case_sensitive)
-                {
-                    code.html = html_replace_in_scope(
-                        &code.html,
-                        query,
-                        replacement,
-                        scope,
-                        case_sensitive,
-                    );
-                }
-                if matches!(scope, "all" | "colour" | "url")
-                    && contains_query(&code.css, query, scope != "colour" && case_sensitive)
-                {
-                    code.css = replace_query(
-                        &code.css,
-                        query,
-                        replacement,
-                        scope != "colour" && case_sensitive,
-                    );
-                }
-            }
         }
     }
     for (page, size, source, transaction) in document_edits {
         project.commit_layout_document(page, size, &source, transaction)?;
     }
-    Ok(())
+    Ok(any_changed)
 }
 
 #[cfg(test)]
@@ -4078,5 +5976,972 @@ mod code_drafts_tests {
             )
             .unwrap_err();
         assert!(!err.to_string().is_empty());
+    }
+
+    #[test]
+    fn des332_canonical_find_replace_isolates_css_url_colour_escapes_text_honors_locks_and_rejects_noops() {
+        let mut site = Project::new(
+            "FindContract".into(),
+            crate::Viewport { width: 1280, height: 800 },
+            crate::Appearance::Light,
+        )
+        .unwrap();
+        let page_id = site.pages[0].id;
+        let size_id = site.pages[0].base_size_id();
+        let link_id = Uuid::new_v4();
+        let locked_parent = Uuid::new_v4();
+        let locked_child = Uuid::new_v4();
+        let inline_id = Uuid::new_v4();
+        site = site
+            .apply(
+                site.revision,
+                Command::SetLayoutCode {
+                    page_id,
+                    size_id,
+                    code: crate::PageCode {
+                        html: format!(
+                            r#"<main><a data-d="{link_id}" href="/ship">ship ship</a><div data-d="{locked_parent}" data-d-locked="true"><span data-d="{locked_child}">needle</span></div><p data-d="{inline_id}" style="color:#aa1122">Inline</p></main>"#
+                        ),
+                        css: r#".ship { background-image: url('/ship.png'); } .ship::before { content: "ship"; }"#.into(),
+                        js: String::new(),
+                    },
+                },
+            )
+            .unwrap();
+
+        // 1. Repeated occurrence counting: "ship ship" yields 2 text matches with exact element_id.
+        let text_matches = project_find_matches(&site, "ship", "text", true);
+        assert_eq!(text_matches.len(), 2, "expected 2 occurrences in text node: {text_matches:?}");
+        assert!(text_matches.iter().all(|m| m.element_id == Some(link_id)));
+
+        // 2. URL scope replaces href="/ship" and url('/ship.png'), NEVER CSS selector `.ship`,
+        //    pseudo `content: "ship"`, or HTML visible text.
+        let url_matches = project_find_matches(&site, "ship", "url", true);
+        assert_eq!(url_matches.len(), 2, "expected href + css url(): {url_matches:?}");
+        let url_site = site
+            .apply(
+                site.revision,
+                Command::ProjectFindReplace {
+                    query: "ship".into(),
+                    replacement: "send".into(),
+                    scope: "url".into(),
+                    case_sensitive: true,
+                },
+            )
+            .unwrap();
+        let url_code = url_site.pages[0].base_size().code().unwrap();
+        assert!(url_code.html.contains(r#"href="/send">ship ship</a>"#), "{}", url_code.html);
+        assert!(url_code.css.contains(".ship { background-image: url('/send.png'); }"), "{}", url_code.css);
+        assert!(url_code.css.contains(r#".ship::before { content: "ship"; }"#), "{}", url_code.css);
+
+        // 3. Locked ancestry refuses text replacement atomically (0 mutation, 0 revision bump).
+        let mut session = crate::Session::new(url_site).unwrap();
+        let rev_locked = session.project().revision;
+        assert!(
+            session
+                .execute(
+                    rev_locked,
+                    Command::ProjectFindReplace {
+                        query: "needle".into(),
+                        replacement: "thread".into(),
+                        scope: "text".into(),
+                        case_sensitive: true,
+                    },
+                )
+                .is_err()
+        );
+        assert_eq!(session.project().revision, rev_locked);
+        assert!(session.project().pages[0].base_size().code().unwrap().html.contains(">needle<"));
+
+        // 4. Active RequestLayerLock refuses Find & Replace targeting a locked layer atomically.
+        let req_lock = std::sync::Arc::new(crate::RequestLayerLock::new(page_id, size_id));
+        req_lock.add(session.project(), &[link_id]);
+        session.protect_request_layers(&req_lock);
+        assert!(
+            session
+                .execute(
+                    rev_locked,
+                    Command::ProjectFindReplace {
+                        query: "ship".into(),
+                        replacement: "boat".into(),
+                        scope: "text".into(),
+                        case_sensitive: true,
+                    },
+                )
+                .is_err()
+        );
+        assert_eq!(session.project().revision, rev_locked);
+        drop(req_lock);
+
+        // 5. Inline style="color:#aa1122" colour replacement actually updates HTML inline style!
+        let colour_matches = project_find_matches(session.project(), "#aa1122", "colour", false);
+        assert_eq!(colour_matches.len(), 1);
+        assert_eq!(colour_matches[0].element_id, Some(inline_id));
+        session
+            .execute(
+                session.project().revision,
+                Command::ProjectFindReplace {
+                    query: "#aa1122".into(),
+                    replacement: "#bb3344".into(),
+                    scope: "colour".into(),
+                    case_sensitive: false,
+                },
+            )
+            .unwrap();
+        assert!(
+            session.project().pages[0]
+                .base_size()
+                .code()
+                .unwrap()
+                .html
+                .contains("style=\"color:#bb3344\"")
+        );
+
+        // 6. No-op replace produces Err with 0 revision bump and 0 extra history step.
+        let rev_noop = session.project().revision;
+        assert!(
+            session
+                .execute(
+                    rev_noop,
+                    Command::ProjectFindReplace {
+                        query: "#deadbe".into(),
+                        replacement: "#112233".into(),
+                        scope: "colour".into(),
+                        case_sensitive: false,
+                    },
+                )
+                .is_err()
+        );
+        assert_eq!(session.project().revision, rev_noop);
+
+        // 7. Text replacement escapes HTML markup (`<em>X</em>`) as literal text!
+        session
+            .execute(
+                session.project().revision,
+                Command::ProjectFindReplace {
+                    query: "ship".into(),
+                    replacement: "<em>X</em>".into(),
+                    scope: "text".into(),
+                    case_sensitive: true,
+                },
+            )
+            .unwrap();
+        let escaped_html = &session.project().pages[0].base_size().code().unwrap().html;
+        assert!(
+            escaped_html.contains(">&lt;em&gt;X&lt;/em&gt; &lt;em&gt;X&lt;/em&gt;<"),
+            "{escaped_html}"
+        );
+        assert!(!escaped_html.contains("<em>X</em>"), "{escaped_html}");
+    }
+
+    #[test]
+    fn des332_find_replace_closes_transitive_locks_injection_entities_colours_and_nesting() {
+        let mut project = Project::new(
+            "DES-332 V2 Hardening".into(),
+            crate::Viewport { width: 1280, height: 800 },
+            crate::Appearance::Light,
+        )
+        .unwrap();
+        let page_id = project.pages[0].id;
+        let size_id = project.pages[0].base_size_id();
+        let [locked_parent, unlocked_id, entity_id, unquoted_id, nested_id] = [
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+        ];
+        project = project
+            .apply(
+                project.revision,
+                Command::SetLayoutCode {
+                    page_id,
+                    size_id,
+                    code: crate::PageCode {
+                        html: format!(
+                            "<main>\
+                             <section data-d='{locked_parent}' data-d-locked='true'><div class='locked'>Protected</div></section>\
+                             <div data-d='{unlocked_id}'>Open</div>\
+                             <p data-d='{entity_id}'>Fish &amp; Chips</p>\
+                             <a data-d='{unquoted_id}' href=/ship>Go</a>\
+                             <div data-d='{nested_id}' class='card'><span>Nested</span></div>\
+                             </main>"
+                        ),
+                        css: format!(
+                            ":root {{ --tone: #2468ac; --alias: var(--tone); }}\n\
+                             @media (min-width: 500px) {{ .locked {{ color: var(--alias); }} }}\n\
+                             [data-d='{unlocked_id}'], .locked {{ background: #123456; }}\n\
+                             .hero {{ background-image: url(\"/img/ship.png\"); color: #aabbcc; border-color: rgb(10, 20, 30); }}\n\
+                             .card {{ & span {{ color: #334455; }} }}\n"
+                        ),
+                        js: String::new(),
+                    },
+                },
+            )
+            .unwrap();
+        let mut session = crate::Session::new(project).unwrap();
+        let base_rev = session.project().revision;
+
+        // 1. Transitive CSS custom property used by locked layer inside @media refuses atomically.
+        assert!(
+            session
+                .execute(
+                    base_rev,
+                    Command::ProjectFindReplace {
+                        query: "#2468ac".into(),
+                        replacement: "#aaaaaa".into(),
+                        scope: "colour".into(),
+                        case_sensitive: false,
+                    },
+                )
+                .is_err()
+        );
+        assert_eq!(session.project().revision, base_rev);
+
+        // 2. Multi-arm selector `[data-d="<unlocked>"], .locked` refuses atomically.
+        assert!(
+            session
+                .execute(
+                    base_rev,
+                    Command::ProjectFindReplace {
+                        query: "#123456".into(),
+                        replacement: "#abcdef".into(),
+                        scope: "colour".into(),
+                        case_sensitive: false,
+                    },
+                )
+                .is_err()
+        );
+        assert_eq!(session.project().revision, base_rev);
+
+        // 3. CSS url() injection payload refuses atomically.
+        assert!(
+            session
+                .execute(
+                    base_rev,
+                    Command::ProjectFindReplace {
+                        query: "ship".into(),
+                        replacement: "x\" ); color:red; /*".into(),
+                        scope: "url".into(),
+                        case_sensitive: true,
+                    },
+                )
+                .is_err()
+        );
+        assert_eq!(session.project().revision, base_rev);
+
+        // 4. Invalid CSS colour replacements refuse atomically (`#aabbcc -> banana`, `10 -> red` in `rgb(10, 20, 30)`).
+        assert!(
+            session
+                .execute(
+                    base_rev,
+                    Command::ProjectFindReplace {
+                        query: "#aabbcc".into(),
+                        replacement: "banana".into(),
+                        scope: "colour".into(),
+                        case_sensitive: false,
+                    },
+                )
+                .is_err()
+        );
+        assert!(
+            session
+                .execute(
+                    base_rev,
+                    Command::ProjectFindReplace {
+                        query: "10".into(),
+                        replacement: "red".into(),
+                        scope: "colour".into(),
+                        case_sensitive: false,
+                    },
+                )
+                .is_err()
+        );
+        assert_eq!(session.project().revision, base_rev);
+
+        // 5. HTML entity decoding: `Fish &amp; Chips` matches `Fish & Chips` and never matches `amp`.
+        assert_eq!(
+            project_find_matches(session.project(), "Fish & Chips", "text", true).len(),
+            1
+        );
+        assert!(project_find_matches(session.project(), "amp", "text", false).is_empty());
+        session
+            .execute(
+                session.project().revision,
+                Command::ProjectFindReplace {
+                    query: "Fish & Chips".into(),
+                    replacement: "Salt & Vinegar".into(),
+                    scope: "text".into(),
+                    case_sensitive: true,
+                },
+            )
+            .unwrap();
+        assert!(
+            session.project().pages[0]
+                .base_size()
+                .code()
+                .unwrap()
+                .html
+                .contains(">Salt &amp; Vinegar<")
+        );
+
+        // 6. Unquoted HTML attribute replacement with space quotes the value instead of injecting a new attribute!
+        session
+            .execute(
+                session.project().revision,
+                Command::ProjectFindReplace {
+                    query: "ship".into(),
+                    replacement: "x target=_blank".into(),
+                    scope: "url".into(),
+                    case_sensitive: true,
+                },
+            )
+            .unwrap();
+        let after_url = &session.project().pages[0].base_size().code().unwrap().html;
+        let dom = dom_query::Document::from(after_url.as_str());
+        let link = dom.select(&format!("a[data-d='{unquoted_id}']"));
+        assert_eq!(link.attr("target"), None, "injected target attr in {after_url}");
+        assert_eq!(link.attr("href").as_deref(), Some("/x target=_blank"));
+
+        // 7. Nested CSS rule (`& span { color: #334455; }`) is found and replaced cleanly.
+        assert_eq!(
+            project_find_matches(session.project(), "#334455", "colour", false).len(),
+            1
+        );
+        session
+            .execute(
+                session.project().revision,
+                Command::ProjectFindReplace {
+                    query: "#334455".into(),
+                    replacement: "#667788".into(),
+                    scope: "colour".into(),
+                    case_sensitive: false,
+                },
+            )
+            .unwrap();
+        assert!(
+            session.project().pages[0]
+                .base_size()
+                .code()
+                .unwrap()
+                .css
+                .contains("& span { color: #667788; }")
+        );
+
+        // 8. URL query preservation (no double-escaping `&` / `&amp;`), full copied URL matching,
+        //    complete WHATWG named entities (`Caf&eacute;` -> `Café`), and inherited ancestor CSS var locks.
+        let mut p2 = Project::new(
+            "DES-332 V3".into(),
+            crate::Viewport { width: 1280, height: 800 },
+            crate::Appearance::Light,
+        )
+        .unwrap();
+        let page2 = p2.pages[0].id;
+        let size2 = p2.pages[0].base_size_id();
+        let [raw_url_id, enc_url_id, cafe_id, inherited_locked_id, open_id] = [
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+        ];
+        p2 = p2
+            .apply(
+                p2.revision,
+                Command::SetLayoutCode {
+                    page_id: page2,
+                    size_id: size2,
+                    code: crate::PageCode {
+                        html: format!(
+                            "<main>\
+                             <a data-d='{raw_url_id}' href=\"/shop?sku=1&currency=IDR\">Raw</a>\
+                             <a data-d='{enc_url_id}' href=\"/shop?sku=1&amp;currency=IDR\">Enc</a>\
+                             <p data-d='{cafe_id}'>Caf&eacute; Mocha</p>\
+                             <div class=\"theme\"><span data-d='{inherited_locked_id}' data-d-locked='true'>Inherited Locked</span></div>\
+                             <div data-d='{open_id}' class=\"open\">Unlocked</div>\
+                             </main>"
+                        ),
+                        css: ":root { --theme: #224466; --open-tone: #445566; }\n\
+                              .theme { color: var(--theme); }\n\
+                              .open { color: var(--open-tone); }\n"
+                            .into(),
+                        js: String::new(),
+                    },
+                },
+            )
+            .unwrap();
+        let mut session = crate::Session::new(p2).unwrap();
+
+        // 8a. Partial URL replacement (`shop` -> `store`) must NEVER corrupt untouched `&` or double-escape `&amp;`!
+        session
+            .execute(
+                session.project().revision,
+                Command::ProjectFindReplace {
+                    query: "shop".into(),
+                    replacement: "store".into(),
+                    scope: "url".into(),
+                    case_sensitive: true,
+                },
+            )
+            .unwrap();
+        let after_partial_url = &session.project().pages[0].base_size().code().unwrap().html;
+        assert!(
+            after_partial_url.contains("href=\"/store?sku=1&currency=IDR\""),
+            "raw & damaged: {after_partial_url}"
+        );
+        assert!(
+            after_partial_url.contains("href=\"/store?sku=1&amp;currency=IDR\""),
+            "encoded &amp; double-escaped: {after_partial_url}"
+        );
+
+        // 8b. Searching full decoded URL with literal `&` finds BOTH raw and `&amp;`-encoded hrefs!
+        assert_eq!(
+            project_find_matches(session.project(), "/store?sku=1&currency=IDR", "url", true).len(),
+            2
+        );
+
+        // 8c. Complete HTML5 named entity (`Caf&eacute;`) matches visible `Café`!
+        assert_eq!(
+            project_find_matches(session.project(), "Café", "text", true).len(),
+            1
+        );
+        session
+            .execute(
+                session.project().revision,
+                Command::ProjectFindReplace {
+                    query: "Café".into(),
+                    replacement: "Bistro".into(),
+                    scope: "text".into(),
+                    case_sensitive: true,
+                },
+            )
+            .unwrap();
+        assert!(
+            session.project().pages[0]
+                .base_size()
+                .code()
+                .unwrap()
+                .html
+                .contains(">Bistro Mocha<")
+        );
+
+        // 8d. Inherited ancestor rule `.theme { color: var(--theme); }` wrapping locked descendant refuses `--theme` replacement!
+        let rev_inherited = session.project().revision;
+        assert!(
+            session
+                .execute(
+                    rev_inherited,
+                    Command::ProjectFindReplace {
+                        query: "#224466".into(),
+                        replacement: "#993311".into(),
+                        scope: "colour".into(),
+                        case_sensitive: false,
+                    },
+                )
+                .is_err()
+        );
+        assert_eq!(session.project().revision, rev_inherited);
+
+        // 8e. Unrelated unlocked `:root { --open-tone: #445566; }` still replaces cleanly!
+        session
+            .execute(
+                session.project().revision,
+                Command::ProjectFindReplace {
+                    query: "#445566".into(),
+                    replacement: "#117733".into(),
+                    scope: "colour".into(),
+                    case_sensitive: false,
+                },
+            )
+            .unwrap();
+        assert!(
+            session.project().pages[0]
+                .base_size()
+                .code()
+                .unwrap()
+                .css
+                .contains("--open-tone: #117733")
+        );
+    }
+
+    #[test]
+    fn des332_find_replace_decodes_inline_style_urls_across_href_inline_and_css() {
+        let mut project = Project::new(
+            "DES-332 V5".into(),
+            crate::Viewport { width: 1280, height: 800 },
+            crate::Appearance::Light,
+        )
+        .unwrap();
+        let page_id = project.pages[0].id;
+        let desktop_id = project.pages[0].base_size_id();
+        let [link_id, bg_single_id, bg_quot_id, bg_sattr_id, bg_raw_id, css_box_id] = [
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+        ];
+        let desktop_html = format!(
+            "<main>\
+             <a data-d='{link_id}' href=\"/photo?width=100&amp;height=200\">Photo</a>\
+             <div data-d='{bg_single_id}' style=\"background-image: url('/photo?width=100&amp;height=200')\">A</div>\
+             <div data-d='{bg_quot_id}' style=\"background-image: url(&quot;/photo?width=100&amp;height=200&quot;)\">B</div>\
+             <div data-d='{bg_sattr_id}' style='background-image: url(\"/photo?width=100&amp;height=200\")'>C</div>\
+             <div data-d='{bg_raw_id}' style=\"background-image: url('/photo?width=100&height=200')\">D</div>\
+             <div data-d='{css_box_id}' class=\"hero\">E</div>\
+             </main>"
+        );
+        let desktop_css =
+            ".hero { background-image: url('/photo?width=100&height=200'); }\n".to_owned();
+        project = project
+            .apply(
+                project.revision,
+                Command::SetLayoutCode {
+                    page_id,
+                    size_id: desktop_id,
+                    code: crate::PageCode {
+                        html: desktop_html,
+                        css: desktop_css,
+                        js: String::new(),
+                    },
+                },
+            )
+            .unwrap();
+        let desktop_snapshot = project.pages[0].base_size().clone();
+        let phone_id = Uuid::new_v4();
+        let phone_bg_id = Uuid::new_v4();
+        let phone_code = crate::PageCode {
+            html: format!(
+                "<main><div data-d='{phone_bg_id}' style=\"background-image: url('/photo?width=100&amp;height=200')\">Mobile</div></main>"
+            ),
+            css: String::new(),
+            js: String::new(),
+        };
+        project = project
+            .apply(
+                project.revision,
+                Command::AddPageSize {
+                    page_id,
+                    size: crate::StoredPageSize {
+                        id: phone_id,
+                        label: "Phone".into(),
+                        x: 1600.,
+                        width: 390,
+                        code: Some(phone_code.into()),
+                        ..desktop_snapshot.into()
+                    }
+                    .into(),
+                    moves: vec![],
+                    reference: vec![],
+                },
+            )
+            .unwrap();
+
+        // 1. Full copied URL matches ALL 7 targets (href + 4 desktop inline styles + desktop CSS + phone inline style).
+        let matches =
+            project_find_matches(&project, "/photo?width=100&height=200", "url", true);
+        assert_eq!(matches.len(), 7, "expected 7 matches across href/inline/css/phone, got {matches:?}");
+
+        let mut session = crate::Session::new(project).unwrap();
+        let before_desktop_html = session.project().pages[0].sizes[0].code().unwrap().html.clone();
+        let before_desktop_css = session.project().pages[0].sizes[0].code().unwrap().css.clone();
+        let before_phone_html = session.project().pages[0].sizes[1].code().unwrap().html.clone();
+
+        // 2. Global URL Replace all updates href, all inline styles (encoded once), stylesheet CSS (raw &), and Phone.
+        session
+            .execute(
+                session.project().revision,
+                Command::ProjectFindReplace {
+                    query: "/photo?width=100&height=200".into(),
+                    replacement: "/replacement?width=200&height=300".into(),
+                    scope: "url".into(),
+                    case_sensitive: true,
+                },
+            )
+            .unwrap();
+
+        let after_desktop = session.project().pages[0].sizes[0].code().unwrap();
+        let after_phone = session.project().pages[0].sizes[1].code().unwrap();
+        assert!(!after_desktop.html.contains("/photo?width=100"), "stale URL in desktop html: {}", after_desktop.html);
+        assert!(!after_desktop.css.contains("/photo?width=100"), "stale URL in desktop css: {}", after_desktop.css);
+        assert!(!after_phone.html.contains("/photo?width=100"), "stale URL in phone html: {}", after_phone.html);
+        assert!(!after_desktop.html.contains("&amp;amp;"), "double-escaped entity in desktop html: {}", after_desktop.html);
+        assert!(after_desktop.html.contains("href=\"/replacement?width=200&amp;height=300\""));
+        assert!(after_desktop.html.contains("style=\"background-image: url('/replacement?width=200&amp;height=300')\""));
+        assert!(after_desktop.html.contains("style=\"background-image: url(&quot;/replacement?width=200&amp;height=300&quot;)\""));
+        assert!(after_desktop.html.contains("style='background-image: url(\"/replacement?width=200&amp;height=300\")'"));
+        assert!(after_desktop.css.contains("url('/replacement?width=200&height=300')"));
+        assert!(after_phone.html.contains("style=\"background-image: url('/replacement?width=200&amp;height=300')\""));
+
+        // Verify browser-decoded DOM attributes match the exact replacement URL everywhere.
+        let dom = dom_query::Document::from(after_desktop.html.as_str());
+        assert_eq!(
+            dom.select(&format!("[data-d='{link_id}']")).attr("href").as_deref(),
+            Some("/replacement?width=200&height=300")
+        );
+        for (id, expected_quote) in [
+            (bg_single_id, "'"),
+            (bg_quot_id, "\""),
+            (bg_sattr_id, "\""),
+            (bg_raw_id, "'"),
+        ] {
+            let style = dom.select(&format!("[data-d='{id}']")).attr("style").unwrap();
+            assert_eq!(
+                style.as_ref(),
+                format!("background-image: url({expected_quote}/replacement?width=200&height=300{expected_quote})")
+            );
+        }
+
+        // Verify standalone exported HTML & CSS bundle (including nested per-layout HTML files)
+        // contains zero stale `/photo?width=100` URLs and has the exact replacement across href,
+        // inline style, and stylesheet CSS.
+        let bundle = crate::export::direct_export_bundle(session.project(), &[page_id]).unwrap();
+        let exported_html: String = bundle
+            .files
+            .iter()
+            .filter(|(k, _)| k.ends_with(".html"))
+            .map(|(_, v)| String::from_utf8_lossy(v).into_owned())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let exported_css: String = bundle
+            .files
+            .iter()
+            .filter(|(k, _)| k.ends_with(".css"))
+            .map(|(_, v)| String::from_utf8_lossy(v).into_owned())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !exported_html.contains("/photo?width=100"),
+            "stale URL leaked into exported HTML: {exported_html}"
+        );
+        assert!(
+            !exported_css.contains("/photo?width=100"),
+            "stale URL leaked into exported CSS: {exported_css}"
+        );
+        assert!(
+            !exported_html.contains("&amp;amp;"),
+            "double-escaped entity in exported HTML: {exported_html}"
+        );
+        assert!(
+            exported_html.contains("href=\"/replacement?width=200&amp;height=300\""),
+            "href replacement missing from exported HTML: {exported_html}"
+        );
+        assert!(
+            exported_html.contains("style=\"background-image: url('/replacement?width=200&amp;height=300')\""),
+            "inline style replacement missing from exported HTML: {exported_html}"
+        );
+        assert!(
+            exported_html.contains("style=\"background-image: url(&quot;/replacement?width=200&amp;height=300&quot;)\""),
+            "entity-quoted inline style replacement missing from exported HTML: {exported_html}"
+        );
+        assert!(
+            exported_css.contains("/replacement?width=200&height=300")
+                || exported_html.contains("url('/replacement?width=200&height=300')"),
+            "CSS replacement missing from exported bundle: html={exported_html} css={exported_css}"
+        );
+
+        // 3. Partial URL replacement (`replacement` -> `banner`) preserves untouched `&amp;` without double-escaping.
+        session
+            .execute(
+                session.project().revision,
+                Command::ProjectFindReplace {
+                    query: "replacement".into(),
+                    replacement: "banner".into(),
+                    scope: "url".into(),
+                    case_sensitive: true,
+                },
+            )
+            .unwrap();
+        let after_partial = &session.project().pages[0].sizes[0].code().unwrap().html;
+        assert!(!after_partial.contains("&amp;amp;"), "partial replace double-escaped: {after_partial}");
+        assert!(after_partial.contains("style=\"background-image: url(&quot;/banner?width=200&amp;height=300&quot;)\""));
+
+        // 4. CSS quote-escape injection into inline style URL must fail closed atomically.
+        let rev_before_inj = session.project().revision;
+        for bad in [
+            "evil');background:red",
+            "evil\");background:red",
+            "evil\\27",
+        ] {
+            assert!(
+                session
+                    .execute(
+                        rev_before_inj,
+                        Command::ProjectFindReplace {
+                            query: "banner".into(),
+                            replacement: bad.into(),
+                            scope: "url".into(),
+                            case_sensitive: true,
+                        },
+                    )
+                    .is_err(),
+                "expected refusal for CSS quote injection {bad}"
+            );
+            assert_eq!(session.project().revision, rev_before_inj);
+        }
+
+        // 5. Undo twice restores the exact original Desktop + Phone sources; Redo re-applies cleanly.
+        session.undo().unwrap();
+        session.undo().unwrap();
+        assert_eq!(session.project().pages[0].sizes[0].code().unwrap().html, before_desktop_html);
+        assert_eq!(session.project().pages[0].sizes[0].code().unwrap().css, before_desktop_css);
+        assert_eq!(session.project().pages[0].sizes[1].code().unwrap().html, before_phone_html);
+        session.redo().unwrap();
+        assert!(
+            session.project().pages[0].sizes[0]
+                .code()
+                .unwrap()
+                .html
+                .contains("style=\"background-image: url(&quot;/replacement?width=200&amp;height=300&quot;)\"")
+        );
+
+        // 6. Locked element with inline style `&amp;` URL refuses atomically.
+        let lock_rev = session.project().revision;
+        session
+            .execute(
+                lock_rev,
+                Command::UpdateElements {
+                    page_id,
+                    patches: vec![crate::ElementPatch {
+                        id: bg_single_id,
+                        size_id: Some(desktop_id),
+                        locked: Some(true),
+                        ..Default::default()
+                    }],
+                },
+            )
+            .unwrap();
+        let locked_rev = session.project().revision;
+        assert!(
+            session
+                .execute(
+                    locked_rev,
+                    Command::ProjectFindReplace {
+                        query: "/replacement?width=200&height=300".into(),
+                        replacement: "/blocked?x=1&y=2".into(),
+                        scope: "url".into(),
+                        case_sensitive: true,
+                    },
+                )
+                .is_err()
+        );
+        assert_eq!(session.project().revision, locked_rev);
+    }
+
+    #[test]
+    fn des334_update_design_tokens_rejects_invalid_css_syntax_and_accepts_valid_values() {
+        let project = Project::new(
+            "Tokens".into(),
+            crate::Viewport { width: 1280, height: 800 },
+            crate::Appearance::Light,
+        )
+        .unwrap();
+        let mut session = crate::Session::new(project).unwrap();
+        let base_rev = session.project().revision;
+
+        // Invalid spacing (`banana`), radius (`red`), and shadow (`banana`) must fail closed with 0 revision/history bump.
+        for bad in [
+            crate::DesignTokens {
+                spacing: vec![crate::model::TokenEntry {
+                    id: Uuid::new_v4(),
+                    name: "Bad".into(),
+                    value: "banana".into(),
+                }],
+                ..Default::default()
+            },
+            crate::DesignTokens {
+                radii: vec![crate::model::TokenEntry {
+                    id: Uuid::new_v4(),
+                    name: "Bad".into(),
+                    value: "red".into(),
+                }],
+                ..Default::default()
+            },
+            crate::DesignTokens {
+                radii: vec![crate::model::TokenEntry {
+                    id: Uuid::new_v4(),
+                    name: "Neg".into(),
+                    value: "-4px".into(),
+                }],
+                ..Default::default()
+            },
+            crate::DesignTokens {
+                shadows: vec![crate::model::TokenEntry {
+                    id: Uuid::new_v4(),
+                    name: "Bad".into(),
+                    value: "banana".into(),
+                }],
+                ..Default::default()
+            },
+            crate::DesignTokens {
+                spacing: vec![crate::model::TokenEntry {
+                    id: Uuid::new_v4(),
+                    name: "BadCalcIdent".into(),
+                    value: "calc(banana)".into(),
+                }],
+                ..Default::default()
+            },
+            crate::DesignTokens {
+                spacing: vec![crate::model::TokenEntry {
+                    id: Uuid::new_v4(),
+                    name: "BadCalcOp".into(),
+                    value: "calc(1px + )".into(),
+                }],
+                ..Default::default()
+            },
+            crate::DesignTokens {
+                spacing: vec![crate::model::TokenEntry {
+                    id: Uuid::new_v4(),
+                    name: "BadVarFallback".into(),
+                    value: "var(--missing, banana)".into(),
+                }],
+                ..Default::default()
+            },
+            crate::DesignTokens {
+                radii: vec![crate::model::TokenEntry {
+                    id: Uuid::new_v4(),
+                    name: "BadRadiusVarFallback".into(),
+                    value: "var(--missing, banana)".into(),
+                }],
+                ..Default::default()
+            },
+            crate::DesignTokens {
+                shadows: vec![crate::model::TokenEntry {
+                    id: Uuid::new_v4(),
+                    name: "BadShadowRgb".into(),
+                    value: "0 4px rgb(banana)".into(),
+                }],
+                ..Default::default()
+            },
+            crate::DesignTokens {
+                shadows: vec![crate::model::TokenEntry {
+                    id: Uuid::new_v4(),
+                    name: "BadShadowVarFallback".into(),
+                    value: "0 4px 12px var(--missing, banana)".into(),
+                }],
+                ..Default::default()
+            },
+            crate::DesignTokens {
+                spacing: vec![crate::model::TokenEntry {
+                    id: Uuid::new_v4(),
+                    name: "UnitlessSpacing".into(),
+                    value: "12".into(),
+                }],
+                ..Default::default()
+            },
+            crate::DesignTokens {
+                radii: vec![crate::model::TokenEntry {
+                    id: Uuid::new_v4(),
+                    name: "UnitlessRadius".into(),
+                    value: "12".into(),
+                }],
+                ..Default::default()
+            },
+            crate::DesignTokens {
+                shadows: vec![crate::model::TokenEntry {
+                    id: Uuid::new_v4(),
+                    name: "NegativeBlur".into(),
+                    value: "0 2px -4px #000".into(),
+                }],
+                ..Default::default()
+            },
+            crate::DesignTokens {
+                shadows: vec![crate::model::TokenEntry {
+                    id: Uuid::new_v4(),
+                    name: "UnitlessShadowOffset".into(),
+                    value: "0 2 4px #000".into(),
+                }],
+                ..Default::default()
+            },
+        ] {
+            assert!(
+                session
+                    .execute(base_rev, Command::UpdateDesignTokens { tokens: bad })
+                    .is_err()
+            );
+            assert_eq!(session.project().revision, base_rev);
+            assert!(!session.can_undo());
+        }
+
+        // Valid lengths (including zero, negative spread, calc() with division, typed var() fallbacks, and multi-shadow).
+        let valid = crate::DesignTokens {
+            spacing: vec![
+                crate::model::TokenEntry {
+                    id: Uuid::new_v4(),
+                    name: "Zero".into(),
+                    value: "0".into(),
+                },
+                crate::model::TokenEntry {
+                    id: Uuid::new_v4(),
+                    name: "Base".into(),
+                    value: "16px".into(),
+                },
+                crate::model::TokenEntry {
+                    id: Uuid::new_v4(),
+                    name: "Fluid".into(),
+                    value: "calc(1rem + 4px)".into(),
+                },
+                crate::model::TokenEntry {
+                    id: Uuid::new_v4(),
+                    name: "Fallback".into(),
+                    value: "var(--missing, 12px)".into(),
+                },
+            ],
+            radii: vec![
+                crate::model::TokenEntry {
+                    id: Uuid::new_v4(),
+                    name: "Pill".into(),
+                    value: "9999px".into(),
+                },
+                crate::model::TokenEntry {
+                    id: Uuid::new_v4(),
+                    name: "Alias".into(),
+                    value: "var(--radius-sm)".into(),
+                },
+                crate::model::TokenEntry {
+                    id: Uuid::new_v4(),
+                    name: "Half".into(),
+                    value: "calc(12px / 2)".into(),
+                },
+            ],
+            shadows: vec![
+                crate::model::TokenEntry {
+                    id: Uuid::new_v4(),
+                    name: "Card".into(),
+                    value: "0 4px 12px rgba(0, 0, 0, 0.12)".into(),
+                },
+                crate::model::TokenEntry {
+                    id: Uuid::new_v4(),
+                    name: "NegSpread".into(),
+                    value: "0 2px 4px -2px #000".into(),
+                },
+                crate::model::TokenEntry {
+                    id: Uuid::new_v4(),
+                    name: "Flat".into(),
+                    value: "none".into(),
+                },
+                crate::model::TokenEntry {
+                    id: Uuid::new_v4(),
+                    name: "TokenShadow".into(),
+                    value: "0 4px 12px var(--shadow-color, rgba(0, 0, 0, 0.2))".into(),
+                },
+            ],
+            ..Default::default()
+        };
+        session
+            .execute(base_rev, Command::UpdateDesignTokens { tokens: valid.clone() })
+            .unwrap();
+        assert_eq!(session.project().revision, base_rev + 1);
+        assert_eq!(session.project().styles.tokens.spacing.len(), 4);
+        assert_eq!(session.project().styles.tokens.radii.len(), 3);
+        assert_eq!(session.project().styles.tokens.shadows.len(), 4);
+        // Save/reopen validation round-trip preserves valid tokens and rejects tampered files.
+        let serialized = serde_json::to_string(session.project()).unwrap();
+        let reopened: Project = serde_json::from_str(&serialized).unwrap();
+        reopened.validate().unwrap();
+        let tampered_json = serialized.replace("calc(12px / 2)", "calc(banana)");
+        let tampered: Project = serde_json::from_str(&tampered_json).unwrap();
+        assert!(tampered.validate().is_err());
     }
 }

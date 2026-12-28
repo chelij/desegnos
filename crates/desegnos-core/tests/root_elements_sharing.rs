@@ -1,6 +1,6 @@
 use desegnos_core::{
     Appearance, BoundaryKind, CanvasTemplate, Command, ElementKind, ElementMove, OutputType, Page,
-    PageSize, Project, Rect, empty_element,
+    Project, Rect, empty_element,
 };
 use uuid::Uuid;
 

@@ -274,6 +274,32 @@ impl Inbox {
 
 const MAX_STAGED_PATCHES: usize = 16;
 
+/// Converts CEF OSR premultiplied BGRA pixels to straight (unpremultiplied) BGRA
+/// expected by GPUI's `RenderImage` (`PolychromeSprite` uses `SRC_ALPHA, INV_SRC_ALPHA`
+/// across DirectX, Blade, and Metal). Returns `true` if any pixel has alpha < 255.
+pub(super) fn unpremultiply_bgra_in_place(bgra: &mut [u8]) -> bool {
+    let mut has_alpha = false;
+    for px in bgra.chunks_exact_mut(4) {
+        let a = px[3];
+        if a == 255 {
+            continue;
+        }
+        has_alpha = true;
+        if a == 0 {
+            px[0] = 0;
+            px[1] = 0;
+            px[2] = 0;
+        } else {
+            let a32 = u32::from(a);
+            let half = a32 / 2;
+            px[0] = ((u32::from(px[0]) * 255 + half) / a32).min(255) as u8;
+            px[1] = ((u32::from(px[1]) * 255 + half) / a32).min(255) as u8;
+            px[2] = ((u32::from(px[2]) * 255 + half) / a32).min(255) as u8;
+        }
+    }
+    has_alpha
+}
+
 fn blit_bgra_rect(dst: &mut [u8], width: usize, rect: [usize; 4], src: &[u8]) {
     let [px, py, pw, ph] = rect;
     let row_bytes = pw * 4;
@@ -288,6 +314,7 @@ fn blit_bgra_rect(dst: &mut [u8], width: usize, rect: [usize; 4], src: &[u8]) {
 struct FrameBuffer {
     width: usize,
     height: usize,
+    has_alpha: bool,
     staged: Option<Vec<u8>>,
     staged_patches: Vec<PendingPatch>,
     last: Option<Arc<RenderImage>>,
@@ -352,9 +379,11 @@ impl FrameBuffer {
         );
         let full_frame = rects == [[0, 0, width, height]];
         let total_bytes = pixels * 4;
+        let mut incoming_patches: Option<Vec<PendingPatch>> = None;
         if (self.width, self.height) == (width, height)
             && self.staged.is_none()
             && !full_frame
+            && !self.has_alpha
             && self.last.is_some()
         {
             let queued_bytes: usize = self.staged_patches.iter().map(|p| p.bgra.len()).sum();
@@ -362,15 +391,26 @@ impl FrameBuffer {
                 <= MAX_STAGED_PATCHES
                 && queued_bytes.saturating_add(bytes) * 2 < total_bytes
             {
+                let mut patches = Vec::with_capacity(rects.len());
+                let mut any_alpha = false;
                 for &[x, y, w, h] in rects {
                     let mut patch = vec![0u8; w * h * 4];
                     read.read_exact(&mut patch)?;
-                    self.staged_patches.push(PendingPatch {
+                    any_alpha |= unpremultiply_bgra_in_place(&mut patch);
+                    patches.push(PendingPatch {
                         rect: [x, y, w, h],
                         bgra: patch,
                     });
                 }
-                return Ok(());
+                if !any_alpha {
+                    self.staged_patches.extend(patches);
+                    return Ok(());
+                }
+                // A translucent dirty rect cannot be alpha-blended on top of `base_image`
+                // without double-compositing or leaving stale ghosts behind; fall through
+                // to replace those pixels in a full CPU frame.
+                self.has_alpha = true;
+                incoming_patches = Some(patches);
             }
         }
         let mut bgra = if (self.width, self.height) != (width, height) {
@@ -381,6 +421,7 @@ impl FrameBuffer {
             self.last = None;
             self.published_patches.clear();
             self.staged_patches.clear();
+            self.has_alpha = false;
             let mut buf = self.staged.take().unwrap_or_default();
             buf.resize(total_bytes, 0);
             buf
@@ -389,6 +430,7 @@ impl FrameBuffer {
         } else if full_frame {
             self.published_patches.clear();
             self.staged_patches.clear();
+            self.has_alpha = false;
             vec![0u8; total_bytes]
         } else {
             let previous = self
@@ -408,16 +450,28 @@ impl FrameBuffer {
             }
             buf
         };
-        for &[x, y, w, h] in rects {
-            if x == 0 && w == width {
-                let start = y * width * 4;
-                let end = (y + h) * width * 4;
-                read.read_exact(&mut bgra[start..end])?;
-            } else {
-                let row_bytes = w * 4;
-                for row in y..y + h {
-                    let offset = (row * width + x) * 4;
-                    read.read_exact(&mut bgra[offset..offset + row_bytes])?;
+        if let Some(patches) = incoming_patches {
+            for patch in patches {
+                blit_bgra_rect(&mut bgra, width, patch.rect, &patch.bgra);
+            }
+        } else if full_frame {
+            read.read_exact(&mut bgra)?;
+            self.has_alpha = unpremultiply_bgra_in_place(&mut bgra);
+        } else {
+            for &[x, y, w, h] in rects {
+                if x == 0 && w == width {
+                    let start = y * width * 4;
+                    let end = (y + h) * width * 4;
+                    read.read_exact(&mut bgra[start..end])?;
+                    self.has_alpha |= unpremultiply_bgra_in_place(&mut bgra[start..end]);
+                } else {
+                    let row_bytes = w * 4;
+                    for row in y..y + h {
+                        let offset = (row * width + x) * 4;
+                        read.read_exact(&mut bgra[offset..offset + row_bytes])?;
+                        self.has_alpha |=
+                            unpremultiply_bgra_in_place(&mut bgra[offset..offset + row_bytes]);
+                    }
                 }
             }
         }
@@ -729,12 +783,19 @@ impl Worker {
             &std::env::temp_dir(),
             &format!("desegnos-osr-{}", &suffix[..16]),
         );
-        let mut dir = std::fs::DirBuilder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            dir.mode(0o700);
-        }
+        let dir = {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                let mut builder = std::fs::DirBuilder::new();
+                builder.mode(0o700);
+                builder
+            }
+            #[cfg(not(unix))]
+            {
+                std::fs::DirBuilder::new()
+            }
+        };
         dir.create(&root)?;
         let mut command = Command::new(binary);
         command
@@ -940,13 +1001,18 @@ mod tests {
     #[test]
     fn cef_frame_deltas_preserve_pixels_outside_dirty_rects() {
         let mut frame = FrameBuffer::default();
+        let base: Vec<u8> = [1, 1, 1, 255].repeat(6);
+        let delta: Vec<u8> = [6, 6, 6, 255].repeat(2);
         frame
-            .update(&mut [1u8; 24].as_slice(), 3, 2, &[[0, 0, 3, 2]], 24)
+            .update(&mut base.as_slice(), 3, 2, &[[0, 0, 3, 2]], 24)
             .unwrap();
         frame
-            .update(&mut [6u8; 8].as_slice(), 3, 2, &[[1, 0, 1, 2]], 8)
+            .update(&mut delta.as_slice(), 3, 2, &[[1, 0, 1, 2]], 8)
             .unwrap();
-        assert_eq!(&frame.pixels()[..12], &[1, 1, 1, 1, 6, 6, 6, 6, 1, 1, 1, 1]);
+        assert_eq!(
+            &frame.pixels()[..12],
+            &[1, 1, 1, 255, 6, 6, 6, 255, 1, 1, 1, 255]
+        );
         assert_eq!(&frame.pixels()[..12], &frame.pixels()[12..]);
         assert!(
             frame
@@ -963,8 +1029,10 @@ mod tests {
     #[test]
     fn cef_frame_handoff_moves_full_frame_without_cloning_and_patches_after_publish() {
         let mut frame = FrameBuffer::default();
+        let base: Vec<u8> = [2, 2, 2, 255].repeat(6);
+        let patch_bytes: Vec<u8> = [9, 9, 9, 255].repeat(2);
         frame
-            .update(&mut [2u8; 24].as_slice(), 3, 2, &[[0, 0, 3, 2]], 24)
+            .update(&mut base.as_slice(), 3, 2, &[[0, 0, 3, 2]], 24)
             .unwrap();
         let staged_ptr = frame.staged.as_ref().unwrap().as_ptr();
         let first = frame.take_image();
@@ -974,19 +1042,19 @@ mod tests {
 
         // Dirty-rect update after publish emits a sub-rect patch without copying or re-uploading the full frame.
         frame
-            .update(&mut [9u8; 8].as_slice(), 3, 2, &[[1, 0, 1, 2]], 8)
+            .update(&mut patch_bytes.as_slice(), 3, 2, &[[1, 0, 1, 2]], 8)
             .unwrap();
         assert!(
             frame.staged.is_none(),
-            "post-publication small dirty rect must not allocate a full-frame buffer"
+            "post-publication small opaque dirty rect must not allocate a full-frame buffer"
         );
         let paint = frame.take_pending(2).into_paint();
-        assert_eq!(first.as_bytes(0).unwrap(), &[2u8; 24]);
+        assert_eq!(first.as_bytes(0).unwrap(), base.as_slice());
         match paint.content {
             PaintContent::Patches(patches) => {
                 assert_eq!(patches.len(), 1);
                 assert_eq!(patches[0].rect, [1, 0, 1, 2]);
-                assert_eq!(patches[0].image.as_bytes(0).unwrap(), &[9u8; 8]);
+                assert_eq!(patches[0].image.as_bytes(0).unwrap(), patch_bytes.as_slice());
             }
             PaintContent::Full(_) => panic!("expected dirty-rect patch, not full-frame upload"),
         }
@@ -1005,10 +1073,13 @@ mod tests {
         };
         let inbox = Inbox::default();
         let mut frame = FrameBuffer::default();
+        let base_bytes: Vec<u8> = [2, 2, 2, 255].repeat(16);
+        let p1_bytes: Vec<u8> = vec![9, 9, 9, 255];
+        let p2_bytes: Vec<u8> = [7, 7, 7, 255].repeat(8);
 
-        // 1. Publish a 4x4 base frame (all bytes = 2) and keep the RenderImage held.
+        // 1. Publish a 4x4 opaque base frame and keep the RenderImage held.
         frame
-            .update(&mut [2u8; 64].as_slice(), 4, 4, &[[0, 0, 4, 4]], 64)
+            .update(&mut base_bytes.as_slice(), 4, 4, &[[0, 0, 4, 4]], 64)
             .unwrap();
         let pending = frame.take_pending(1);
         inbox.update(|queue| queue.frame = Some(pending));
@@ -1016,23 +1087,23 @@ mod tests {
             panic!("expected Full base frame");
         };
 
-        // 2. Publish a 1x1 dirty patch at (0, 0) (bytes = 9) while base is still held.
+        // 2. Publish a 1x1 opaque dirty patch at (0, 0) while base is still held.
         inbox.reclaim_for(&mut frame);
         frame
-            .update(&mut [9u8; 4].as_slice(), 4, 4, &[[0, 0, 1, 1]], 4)
+            .update(&mut p1_bytes.as_slice(), 4, 4, &[[0, 0, 1, 1]], 4)
             .unwrap();
         let pending = frame.take_pending(2);
         inbox.update(|queue| queue.frame = Some(pending));
         let PaintContent::Patches(patches) = poll_next(&inbox).content else {
-            panic!("expected Patches for 1x1 dirty rect");
+            panic!("expected Patches for 1x1 opaque dirty rect");
         };
         assert_eq!(patches.len(), 1);
         assert_eq!(patches[0].rect, [0, 0, 1, 1]);
 
-        // 3. Submit a disjoint 4x2 dirty rect at (0, 2) (bytes = 7), hitting the 50% fallback.
+        // 3. Submit a disjoint 4x2 dirty rect at (0, 2), hitting the 50% fallback.
         inbox.reclaim_for(&mut frame);
         frame
-            .update(&mut [7u8; 32].as_slice(), 4, 4, &[[0, 2, 4, 2]], 32)
+            .update(&mut p2_bytes.as_slice(), 4, 4, &[[0, 2, 4, 2]], 32)
             .unwrap();
         let pending = frame.take_pending(3);
         inbox.update(|queue| queue.frame = Some(pending));
@@ -1041,12 +1112,12 @@ mod tests {
         };
 
         // Original held base image is untouched.
-        assert_eq!(held_base.as_bytes(0).unwrap(), &[2u8; 64]);
+        assert_eq!(held_base.as_bytes(0).unwrap(), base_bytes.as_slice());
         let bytes = rebuilt.as_bytes(0).unwrap();
         // (0, 0) retains the published 1x1 patch (9), (1, 0) retains base (2), rows 2..4 have (7).
-        assert_eq!(&bytes[0..4], &[9, 9, 9, 9]);
-        assert_eq!(&bytes[4..8], &[2, 2, 2, 2]);
-        assert_eq!(&bytes[32..64], &[7u8; 32]);
+        assert_eq!(&bytes[0..4], &[9, 9, 9, 255]);
+        assert_eq!(&bytes[4..8], &[2, 2, 2, 255]);
+        assert_eq!(&bytes[32..64], p2_bytes.as_slice());
     }
 
     #[test]
@@ -1056,8 +1127,8 @@ mod tests {
             uuid::Uuid::new_v4().simple()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join(".frame-0"), [3u8; 24]).unwrap();
-        std::fs::write(dir.join(".frame-1"), [7u8; 8]).unwrap();
+        std::fs::write(dir.join(".frame-0"), [3, 3, 3, 255].repeat(6)).unwrap();
+        std::fs::write(dir.join(".frame-1"), [7, 7, 7, 255].repeat(2)).unwrap();
 
         let stream = concat!(
             "{\"event\":\"paint\",\"generation\":1,\"width\":3,\"height\":2,\"rects\":[[0,0,3,2]],\"bytes\":24,\"slot\":0}\n",
@@ -1091,11 +1162,80 @@ mod tests {
         assert_eq!(
             image.as_bytes(0).unwrap(),
             &[
-                3, 3, 3, 3, 7, 7, 7, 7, 3, 3, 3, 3,
-                3, 3, 3, 3, 7, 7, 7, 7, 3, 3, 3, 3,
+                3, 3, 3, 255, 7, 7, 7, 255, 3, 3, 3, 255,
+                3, 3, 3, 255, 7, 7, 7, 255, 3, 3, 3, 255,
             ]
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn des335_unpremultiplies_cef_bgra_and_replaces_translucent_dirty_rects() {
+        // Reproduces DES-335: #f2e9cf = RGB(242, 233, 207) at 54% opacity (a = 138).
+        // CEF OSR OnPaint emits premultiplied BGRA: [112, 126, 131, 138].
+        let mut frame = FrameBuffer::default();
+        let premul_bgra = [112u8, 126, 131, 138];
+        let full_in = premul_bgra.repeat(4); // 2x2
+        frame
+            .update(&mut full_in.as_slice(), 2, 2, &[[0, 0, 2, 2]], 16)
+            .unwrap();
+        let first = frame.take_image();
+        let first_px = &first.as_bytes(0).unwrap()[0..4];
+        assert_eq!(
+            first_px,
+            &[207, 233, 242, 138],
+            "CEF premultiplied BGRA must unpremultiply to exact straight BGRA for GPUI RenderImage"
+        );
+        // Simulate GPUI's SRC_ALPHA / INV_SRC_ALPHA blend over white (255, 255, 255):
+        let a = f64::from(first_px[3]) / 255.0;
+        let out_r = (a * f64::from(first_px[2]) + (1.0 - a) * 255.0).round() as u8;
+        let out_g = (a * f64::from(first_px[1]) + (1.0 - a) * 255.0).round() as u8;
+        let out_b = (a * f64::from(first_px[0]) + (1.0 - a) * 255.0).round() as u8;
+        assert_eq!(
+            (out_r, out_g, out_b),
+            (248, 243, 229),
+            "Compositing straight BGRA over white must match canvas RGB(248,243,229), not darkened (188,185,178)"
+        );
+
+        // Verify 0%, 25%, 50%, 75%, 100% alpha round-trip cleanly without dark double-multiplication.
+        for (alpha_u8, r, g, b) in [
+            (0u8, 0u8, 0u8, 0u8),
+            (64, 242, 233, 207),
+            (128, 242, 233, 207),
+            (191, 242, 233, 207),
+            (255, 242, 233, 207),
+        ] {
+            let pm = |c: u8| ((u32::from(c) * u32::from(alpha_u8) + 127) / 255) as u8;
+            let mut px = [pm(b), pm(g), pm(r), alpha_u8];
+            let has_alpha = unpremultiply_bgra_in_place(&mut px);
+            assert_eq!(has_alpha, alpha_u8 < 255);
+            if alpha_u8 == 0 {
+                assert_eq!(px, [0, 0, 0, 0]);
+            } else {
+                assert!((i16::from(px[2]) - i16::from(r)).abs() <= 2);
+                assert!((i16::from(px[1]) - i16::from(g)).abs() <= 2);
+                assert!((i16::from(px[0]) - i16::from(b)).abs() <= 2);
+                assert_eq!(px[3], alpha_u8);
+            }
+        }
+
+        // Dirty-rect clearing pixel (0,0) to transparent [0,0,0,0] on a translucent frame
+        // must replace pixels via PaintContent::Full (never alpha-blend a patch over stale pixels)
+        // and must NOT double-unpremultiply untouched sibling pixels!
+        frame
+            .update(&mut [0u8, 0, 0, 0].as_slice(), 2, 2, &[[0, 0, 1, 1]], 4)
+            .unwrap();
+        let paint = frame.take_pending(2).into_paint();
+        let PaintContent::Full(updated) = paint.content else {
+            panic!("Translucent frame dirty rect must emit Full replacement, not alpha-blended Patches");
+        };
+        let bytes = updated.as_bytes(0).unwrap();
+        assert_eq!(&bytes[0..4], &[0, 0, 0, 0], "Cleared pixel must become fully transparent");
+        assert_eq!(
+            &bytes[4..8],
+            &[207, 233, 242, 138],
+            "Untouched translucent pixel must not be unpremultiplied a second time"
+        );
     }
 
     #[test]

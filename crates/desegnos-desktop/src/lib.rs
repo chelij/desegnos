@@ -30,7 +30,6 @@ mod recent;
 mod release;
 mod shutdown;
 mod system_open;
-#[cfg(target_os = "linux")]
 mod temporary_searxng;
 mod testing;
 mod updates;

@@ -1,6 +1,6 @@
 use desegnos_core::{
     Appearance, BoundaryKind, Command, Element, ElementKind, ElementOperation, GenerationCandidate,
-    GenerationCapabilities, PageSize, PendingRequest, PlayAction, Pointer, PointerSource,
+    GenerationCapabilities, PendingRequest, PlayAction, Pointer, PointerSource,
     PointerTarget, Project, Rect, ReferenceItem, ReferenceKind, RequestTarget, Session,
     ValidationEventKind, Viewport, apply_generation_output, empty_element,
 };

@@ -2043,10 +2043,24 @@ async fn run_inline_pass(
     let workspace_dir = app
         .try_state::<Mutex<Workspace>>()
         .map(|ws| ws.locked().directory().to_path_buf());
-    let web_search_enabled = app.try_state::<crate::web_reference::WebSearchState>().is_some()
-        && workspace_dir
-            .as_deref()
-            .is_some_and(crate::web_reference::implicit_search_configured);
+    let frozen_web_search = match (
+        app.try_state::<crate::web_reference::WebSearchState>(),
+        workspace_dir.clone(),
+    ) {
+        (Some(web_search), Some(dir)) => {
+            crate::web_reference::resolve_inline_search_config(
+                web_search.inner(),
+                dir,
+                cancel,
+            )
+            .await
+        }
+        _ => None,
+    };
+    let web_search_enabled = frozen_web_search.is_some();
+    if cancel.is_cancelled() {
+        return None;
+    }
     let mut tools = tool_definitions();
     if target.adaptation.is_some() && adaptation_error.is_none() {
         tools.push(json!({"type":"function","function":{
@@ -2253,9 +2267,10 @@ Never invent image URLs or IDs. Use only existing image IDs or search_images res
             .map(|reason| desegnos_ai::scrub_diagnostic_reply(reason, Some(key)));
         trace_steps.push(json!({
             "step": step_idx,
-            "finishReason": turn.finish_reason,
+            "finishReason": last_finish_reason,
             "refused": turn.is_refusal(),
             "usage": turn.usage,
+            "usageComplete": turn.usage_complete,
             "content": turn.content,
             "toolCalls": turn.tool_calls.iter().map(|c| json!({"name": c.name, "arguments": c.arguments})).collect::<Vec<_>>(),
         }));
@@ -2273,6 +2288,15 @@ Never invent image URLs or IDs. Use only existing image IDs or search_images res
                 "No changes applied. The AI ran out of output tokens before finishing the edit. Try raising Max output tokens in Settings → AI or simplifying the request.".into()
             } else {
                 "The AI ran out of output tokens before making an edit. Try raising Max output tokens in Settings → AI or simplifying the request.".into()
+            });
+            break;
+        }
+        if !turn.is_clean_completion() {
+            failure = Some(match last_finish_reason.as_deref() {
+                Some(reason) => format!(
+                    "No changes applied. The AI provider ended the turn with an unexpected stop reason ({reason})."
+                ),
+                None => "No changes applied. The AI provider ended the turn without a valid completion status.".into(),
             });
             break;
         }
@@ -2486,17 +2510,16 @@ Never invent image URLs or IDs. Use only existing image IDs or search_images res
                 "search_web" if web_search_enabled => {
                     let query = args["query"].as_str().unwrap_or_default().trim().to_owned();
                     update_step(&app, project_id, run_id, format!("{step_prefix}Searching web: {query}…"));
-                    let (Some(web_search), Some(directory)) = (
-                        app.try_state::<crate::web_reference::WebSearchState>(),
+                    let (Some(frozen), Some(directory)) = (
+                        frozen_web_search.as_ref(),
                         workspace_dir.as_deref(),
                     ) else {
                         return None;
                     };
-                    match crate::web_reference::search_configured(
-                        web_search.inner(),
+                    match crate::web_reference::search_with_frozen_config(
+                        frozen,
                         directory,
                         &query,
-                        false,
                         cancel,
                     )
                     .await
@@ -2522,7 +2545,7 @@ Never invent image URLs or IDs. Use only existing image IDs or search_images res
                             .to_string()
                         }
                         Ok(crate::web_reference::ConfiguredSearch::NeedsImage) => json!({
-                            "error": "Temporary SearXNG requires rootless Podman with docker.io/searxng/searxng:latest already pulled (podman pull docker.io/searxng/searxng:latest), or configure My SearXNG or Firecrawl in Settings → Web Search."
+                            "error": "Temporary SearXNG image docker.io/searxng/searxng:latest is not downloaded yet. Open Settings → Web Search to download it, or configure My SearXNG or Firecrawl."
                         })
                         .to_string(),
                         Err(error) => {
@@ -2855,8 +2878,7 @@ Never invent image URLs or IDs. Use only existing image IDs or search_images res
                         .filter(|reason| !reason.trim().is_empty())
                         .map(|reason| desegnos_ai::scrub_diagnostic_reply(reason, Some(key)));
                     preview_confirmed = turn.tool_calls.is_empty()
-                        && !turn.is_refusal()
-                        && !turn.is_length_cutoff()
+                        && turn.is_clean_completion()
                         && turn.content.as_deref() == Some("CONFIRMED");
                     trace_steps.push(json!({
                         "step": MAX_AGENT_STEPS, "finalCheck": true, "confirmed": preview_confirmed,
@@ -3730,6 +3752,7 @@ fn apply_update_layer(
     apply_update_layer_measured(project, args, anchor, found_images, touched, None)
 }
 
+#[cfg(test)]
 fn apply_update_layer_measured(
     project: &mut Project,
     args: &Value,
@@ -3741,6 +3764,7 @@ fn apply_update_layer_measured(
     apply_update_layer_measured_recording(project, args, anchor, found_images, touched, measured, None)
 }
 
+#[cfg(test)]
 fn apply_update_layer_measured_recording(
     project: &mut Project,
     args: &Value,
@@ -3979,6 +4003,7 @@ fn insertion_rect(args: &Value, area: Option<Rect>, default_height: f64) -> Rect
     }
 }
 
+#[cfg(test)]
 fn apply_add_layer(
     project: &mut Project,
     args: &Value,
@@ -4087,6 +4112,7 @@ fn apply_add_layer_recording(
     })
 }
 
+#[cfg(test)]
 fn apply_reorder_layer(project: &mut Project, args: &Value, anchor: Option<Layout>) -> String {
     apply_reorder_layer_recording(project, args, anchor, None)
 }
@@ -4259,6 +4285,7 @@ fn validate_element_scope_add(
     Ok(())
 }
 
+#[cfg(test)]
 fn apply_code_patch_in_region_scoped(
     project: &mut Project,
     args: &Value,
@@ -9860,8 +9887,37 @@ mod code_tool_tests {
             let ant_server = tokio::spawn(async move {
                 while let Ok((mut sock, _)) = ant_listener.accept().await {
                     ant_calls_server.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    let mut buf = [0u8; 8192];
-                    let _ = sock.read(&mut buf).await;
+                    let mut raw = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let mut expected_total: Option<usize> = None;
+                    loop {
+                        let Ok(n) = sock.read(&mut tmp).await else { break };
+                        if n == 0 {
+                            break;
+                        }
+                        raw.extend_from_slice(&tmp[..n]);
+                        if expected_total.is_none()
+                            && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                        {
+                            let header = String::from_utf8_lossy(&raw[..pos]);
+                            let content_len = header
+                                .lines()
+                                .find_map(|line| {
+                                    let (k, v) = line.split_once(':')?;
+                                    k.trim()
+                                        .eq_ignore_ascii_case("content-length")
+                                        .then(|| v.trim().parse::<usize>().ok())
+                                        .flatten()
+                                })
+                                .unwrap_or(0);
+                            expected_total = Some(pos + 4 + content_len);
+                        }
+                        if let Some(total) = expected_total
+                            && raw.len() >= total
+                        {
+                            break;
+                        }
+                    }
                     let partial_sse = concat!(
                         "event: message_start\n",
                         "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_v1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"stop_reason\":null,\"usage\":{\"input_tokens\":600,\"output_tokens\":0}}}\n\n",
@@ -9874,6 +9930,8 @@ mod code_tool_tests {
                         partial_sse
                     );
                     let _ = sock.write_all(head.as_bytes()).await;
+                    let _ = sock.flush().await;
+                    let _ = sock.shutdown().await;
                 }
             });
 
@@ -9992,6 +10050,502 @@ mod code_tool_tests {
             assert_eq!(view2.variations[2].status, "stopped");
             assert_eq!(view2.variations[2].finish_reason.as_deref(), Some("spending_limit"));
 
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn malformed_terminal_usage_after_interim_delta_halts_3x_and_preserves_refusal_reason() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let dir = std::env::temp_dir().join(format!(
+                "desegnos-des318-v4-{}",
+                Uuid::new_v4()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+
+            let mut project = Project::new(
+                "DES-318 V4".into(),
+                Viewport { width: 1200, height: 800 },
+                Appearance::Light,
+            )
+            .unwrap();
+            let page_id = project.pages[0].id;
+            let size_id = project.pages[0].sizes[0].id;
+            let h1_id = Uuid::new_v4();
+            project.pages[0].sizes[0].replace_file_code(Some(
+                PageCode {
+                    html: format!(r#"<!doctype html><html><body><main class="desegnos-page"><h1 data-d="{h1_id}">Title</h1></main></body></html>"#),
+                    css: String::new(),
+                    js: String::new(),
+                }
+                .into(),
+            ));
+
+            let app = test_app_with_project(project.clone(), &dir).await;
+            let (scope, owner, opened) = {
+                let ws_state = app.state::<Mutex<crate::workspace::Workspace>>();
+                let ws = ws_state.locked();
+                (
+                    ws.inline_edit_scope().unwrap(),
+                    ws.request_owner().unwrap(),
+                    ws.project().unwrap().clone(),
+                )
+            };
+            let initial_rev = opened.revision;
+
+            // Exact Codex V3 repro: Anthropic 3x, $0.01 cap, $1/M input, $1000/M output:
+            // message_start (600/0) -> interim message_delta (stop_reason: null, output_tokens: 1)
+            // -> terminal message_delta (stop_reason: "refusal", malformed output_tokens: "unknown").
+            let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let calls_srv = calls.clone();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                while let Ok((mut sock, _)) = listener.accept().await {
+                    calls_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let mut raw = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let mut expected_total: Option<usize> = None;
+                    loop {
+                        let Ok(n) = sock.read(&mut tmp).await else { break };
+                        if n == 0 {
+                            break;
+                        }
+                        raw.extend_from_slice(&tmp[..n]);
+                        if expected_total.is_none()
+                            && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                        {
+                            let header = String::from_utf8_lossy(&raw[..pos]);
+                            let content_len = header
+                                .lines()
+                                .find_map(|line| {
+                                    let (k, v) = line.split_once(':')?;
+                                    k.trim()
+                                        .eq_ignore_ascii_case("content-length")
+                                        .then(|| v.trim().parse::<usize>().ok())
+                                        .flatten()
+                                })
+                                .unwrap_or(0);
+                            expected_total = Some(pos + 4 + content_len);
+                        }
+                        if let Some(total) = expected_total
+                            && raw.len() >= total
+                        {
+                            break;
+                        }
+                    }
+                    let sse = concat!(
+                        "event: message_start\n",
+                        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"stop_reason\":null,\"usage\":{\"input_tokens\":600,\"output_tokens\":0}}}\n\n",
+                        "event: message_delta\n",
+                        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":null},\"usage\":{\"output_tokens\":1}}\n\n",
+                        "event: message_delta\n",
+                        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"},\"usage\":{\"output_tokens\":\"unknown\"}}\n\n",
+                        "event: message_stop\n",
+                        "data: {\"type\":\"message_stop\"}\n\n"
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        sse.len(),
+                        sse
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.flush().await;
+                    let _ = sock.shutdown().await;
+                }
+            });
+
+            let run_id = Uuid::new_v4();
+            let target = EditTarget::for_prompt_with_selection(
+                &opened,
+                (page_id, size_id),
+                &[],
+                "Try 3 hero options",
+            )
+            .unwrap();
+            app.state::<Mutex<InlineEditState>>().locked().by_project.insert(
+                opened.id,
+                ActiveInlineEdit {
+                    view: InlineEditView {
+                        run_id,
+                        thread_id: run_id,
+                        project_id: opened.id,
+                        owner,
+                        status: "working".into(),
+                        created_at: crate::native_files::now(),
+                        step: "Thinking…".into(),
+                        summary: None,
+                        error: None,
+                        finish_reason: None,
+                        page_id: Some(page_id),
+                        size_id: Some(size_id),
+                        destination_label: None,
+                        area_rect: None,
+                        element_ids: vec![],
+                        pointer_ids: vec![],
+                        locked_element_ids: vec![],
+                        locked_element_targets: vec![],
+                        locked_page_ids: vec![],
+                        changed: false,
+                        applied_revision: None,
+                        conflicts: Default::default(),
+                        history: vec![],
+                        generation_mode: desegnos_core::GenerationMode::Page,
+                        variations: VARIATION_DIRECTIONS
+                            .iter()
+                            .enumerate()
+                            .map(|(index, (label, _))| InlineVariationView {
+                                index,
+                                label: (*label).to_owned(),
+                                status: "pending".into(),
+                                summary: None,
+                                error: None,
+                                finish_reason: None,
+                                preview_path: None,
+                                changed: false,
+                                pinned: false,
+                            })
+                            .collect(),
+                        variation_count: 3,
+                        applying_variation: None,
+                    },
+                    targets: vec![],
+                    changes: None,
+                    cancel: CancellationToken::new(),
+                    pending_variations: None,
+                    applying_variation: None,
+                    lock: None,
+                },
+            );
+            let mut settings = desegnos_ai::ProviderSettings::default();
+            settings.endpoint = Some(format!("http://{addr}/v1"));
+            settings.model = "claude-sonnet-4-5".into();
+            settings.spending_limit_usd = 0.01;
+            settings.pricing = Some(desegnos_ai::ModelPricing {
+                model: "claude-sonnet-4-5".into(),
+                input_usd_per_million: 1.0,
+                output_usd_per_million: 1000.0,
+                request_usd: 0.0,
+                image_usd: 0.0,
+            });
+            let key = desegnos_ai::ApiKey::new("sk-ant-v4-repro-key".into()).unwrap();
+
+            run_inline_variations_loop(
+                app.clone(),
+                run_id,
+                opened.clone(),
+                scope,
+                ProviderId::Anthropic,
+                settings,
+                key,
+                target,
+                None,
+                vec![],
+                vec![],
+                vec![InlineTurn { role: "user".into(), text: "Try 3 hero options".into() }],
+                CancellationToken::new(),
+            )
+            .await;
+            server.abort();
+
+            assert_eq!(
+                calls.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "malformed terminal usage after valid interim delta must stop Variations 2 and 3"
+            );
+            let view = app
+                .state::<Mutex<InlineEditState>>()
+                .locked()
+                .by_project
+                .get(&opened.id)
+                .unwrap()
+                .view
+                .clone();
+            assert_eq!(view.status, "failed");
+            assert_eq!(view.variations[0].status, "failed");
+            assert_eq!(view.variations[0].finish_reason.as_deref(), Some("refusal"));
+            assert!(
+                view.variations[0]
+                    .error
+                    .as_deref()
+                    .is_some_and(|e| e.to_ascii_lowercase().contains("refused")),
+                "variation 0 must surface honest provider refusal, got: {:?}",
+                view.variations[0].error
+            );
+            assert_eq!(view.variations[1].status, "stopped");
+            assert_eq!(view.variations[1].finish_reason.as_deref(), Some("spending_limit"));
+            assert_eq!(view.variations[2].status, "stopped");
+            assert_eq!(view.variations[2].finish_reason.as_deref(), Some("spending_limit"));
+            assert_eq!(
+                app.state::<Mutex<Workspace>>().locked().project().unwrap().revision,
+                initial_rev,
+                "zero project mutation on failed run"
+            );
+            let detail = crate::request_log::get(&dir, opened.id, run_id).unwrap();
+            assert_eq!(detail.variation_finish_reasons[0].as_deref(), Some("refusal"));
+            assert_eq!(detail.variation_finish_reasons[1].as_deref(), Some("spending_limit"));
+            assert_eq!(detail.variation_finish_reasons[2].as_deref(), Some("spending_limit"));
+
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn staged_edit_with_missing_or_unknown_finish_reason_fails_closed_for_both_providers() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            use tokio::net::TcpListener;
+
+            async fn drain_http_request(sock: &mut tokio::net::TcpStream) {
+                let mut req = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut content_length: Option<usize> = None;
+                let mut header_end: Option<usize> = None;
+                loop {
+                    let n = match tokio::time::timeout(
+                        std::time::Duration::from_millis(500),
+                        sock.read(&mut tmp),
+                    )
+                    .await
+                    {
+                        Ok(Ok(n)) if n > 0 => n,
+                        _ => break,
+                    };
+                    req.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let headers = String::from_utf8_lossy(&req[..pos]);
+                        for line in headers.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.trim().eq_ignore_ascii_case("content-length")
+                            {
+                                content_length = v.trim().parse::<usize>().ok();
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end {
+                        let expected = end + content_length.unwrap_or(0);
+                        if req.len() >= expected {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let responses = [
+                    // Case A (OpenAI): Turn 1 stages CSS edit; Turn 2 JSON omits finish_reason
+                    json!({
+                        "choices": [{
+                            "finish_reason": "tool_calls",
+                            "message": {
+                                "role": "assistant",
+                                "content": null,
+                                "tool_calls": [{
+                                    "id": "call_oa_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "patch_css",
+                                        "arguments": "{\"replace\":[{\"find\":\".card{color:#111;}\",\"with\":\".card{color:#c00;}\"}]}"
+                                    }
+                                }]
+                            }
+                        }],
+                        "usage": {"prompt_tokens": 50, "completion_tokens": 20, "total_tokens": 70}
+                    }),
+                    json!({
+                        "choices": [{
+                            "message": {"role": "assistant", "content": "Applied."}
+                        }],
+                        "usage": {"prompt_tokens": 60, "completion_tokens": 10, "total_tokens": 70}
+                    }),
+                    // Case B (Anthropic): Turn 1 stages CSS edit; Turn 2 JSON returns unknown stop_reason "pause_turn"
+                    json!({
+                        "stop_reason": "tool_use",
+                        "content": [{
+                            "type": "tool_use",
+                            "id": "toolu_ant_1",
+                            "name": "patch_css",
+                            "input": {"replace": [{"find": ".card{color:#111;}", "with": ".card{color:#090;}"}]}
+                        }],
+                        "usage": {"input_tokens": 50, "output_tokens": 20}
+                    }),
+                    json!({
+                        "stop_reason": "pause_turn",
+                        "content": [{"type": "text", "text": "Applied."}],
+                        "usage": {"input_tokens": 60, "output_tokens": 10}
+                    }),
+                ];
+                for body in responses {
+                    let (mut sock, _) = listener.accept().await.unwrap();
+                    drain_http_request(&mut sock).await;
+                    let text = body.to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        text.len(),
+                        text
+                    );
+                    sock.write_all(resp.as_bytes()).await.unwrap();
+                    let _ = sock.shutdown().await;
+                }
+            });
+
+            let dir = std::env::temp_dir().join(format!("desegnos-clean-stop-{}", Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+
+            let mut project = Project::new(
+                "Clean Stop Gate".into(),
+                Viewport { width: 1200, height: 800 },
+                Appearance::Light,
+            )
+            .unwrap();
+            let page_id = project.pages[0].id;
+            let size_id = project.pages[0].sizes[0].id;
+            let card_id = Uuid::new_v4();
+            project.pages[0].sizes[0].replace_file_code(Some(
+                PageCode {
+                    html: format!(
+                        "<!doctype html><html><head><link rel=\"stylesheet\" href=\"index.css\"></head><body><main class=\"desegnos-page\"><div data-d=\"{card_id}\" class=\"card\">Hello</div></main></body></html>"
+                    ),
+                    css: ".card{color:#111;}".into(),
+                    js: String::new(),
+                }
+                .into(),
+            ));
+            let app = test_app_with_project(project.clone(), &dir).await;
+            let (scope, owner, opened) = {
+                let ws_state = app.state::<Mutex<crate::workspace::Workspace>>();
+                let ws = ws_state.locked();
+                (
+                    ws.inline_edit_scope().unwrap(),
+                    ws.request_owner().unwrap(),
+                    ws.project().unwrap().clone(),
+                )
+            };
+            let initial_rev = opened.revision;
+
+            for (provider, model, expected_reason) in [
+                (ProviderId::Custom, "gpt-5-mini", None),
+                (ProviderId::Anthropic, "claude-sonnet-4-5", Some("pause_turn")),
+            ] {
+                let run_id = Uuid::new_v4();
+                let target = EditTarget::for_prompt_with_selection(
+                    &opened,
+                    (page_id, size_id),
+                    &[],
+                    "Change card color",
+                )
+                .unwrap();
+                app.state::<Mutex<InlineEditState>>().locked().by_project.insert(
+                    opened.id,
+                    ActiveInlineEdit {
+                        view: InlineEditView {
+                            run_id,
+                            thread_id: run_id,
+                            project_id: opened.id,
+                            owner,
+                            status: "working".into(),
+                            created_at: crate::native_files::now(),
+                            step: "Thinking…".into(),
+                            summary: None,
+                            error: None,
+                            finish_reason: None,
+                            page_id: Some(page_id),
+                            size_id: Some(size_id),
+                            destination_label: None,
+                            area_rect: None,
+                            element_ids: vec![],
+                            pointer_ids: vec![],
+                            locked_element_ids: vec![],
+                            locked_element_targets: vec![],
+                            locked_page_ids: vec![],
+                            changed: false,
+                            applied_revision: None,
+                            conflicts: Default::default(),
+                            history: vec![],
+                            generation_mode: desegnos_core::GenerationMode::Page,
+                            variations: vec![],
+                            variation_count: 1,
+                            applying_variation: None,
+                        },
+                        targets: vec![],
+                        changes: None,
+                        lock: None,
+                        cancel: CancellationToken::new(),
+                        pending_variations: None,
+                        applying_variation: None,
+                    },
+                );
+                let mut settings = desegnos_ai::ProviderSettings::default();
+                settings.endpoint = Some(format!("http://{addr}/v1"));
+                settings.model = model.into();
+                let key = desegnos_ai::ApiKey::new("sk-clean-stop-key".into()).unwrap();
+
+                run_inline_agent_loop(
+                    app.clone(),
+                    run_id,
+                    opened.clone(),
+                    scope.clone(),
+                    provider,
+                    settings,
+                    key,
+                    target,
+                    None,
+                    vec![],
+                    vec![],
+                    vec![InlineTurn { role: "user".into(), text: "Change card color".into() }],
+                    CancellationToken::new(),
+                )
+                .await;
+
+                let view = app
+                    .state::<Mutex<InlineEditState>>()
+                    .locked()
+                    .by_project
+                    .get(&opened.id)
+                    .unwrap()
+                    .view
+                    .clone();
+                assert_eq!(view.status, "failed", "{provider:?} must fail closed");
+                assert!(!view.changed, "{provider:?} must not commit staged edit");
+                assert_eq!(view.finish_reason.as_deref(), expected_reason);
+                assert!(view.locked_element_ids.is_empty() && view.locked_page_ids.is_empty());
+                assert_eq!(
+                    app.state::<Mutex<Workspace>>().locked().project().unwrap().revision,
+                    initial_rev,
+                    "{provider:?} must leave project revision untouched"
+                );
+                assert_eq!(
+                    app.state::<Mutex<Workspace>>()
+                        .locked()
+                        .project()
+                        .unwrap()
+                        .pages[0]
+                        .sizes[0]
+                        .code()
+                        .unwrap()
+                        .css,
+                    ".card{color:#111;}",
+                    "{provider:?} must leave CSS untouched"
+                );
+            }
+
+            server.await.unwrap();
             let _ = std::fs::remove_dir_all(&dir);
         });
     }

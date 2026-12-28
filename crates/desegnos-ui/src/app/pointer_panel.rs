@@ -113,10 +113,42 @@ impl AppView {
                     .iter()
                     .find(|p| p.id == *other)
                 {
-                    body = body.child(p.comment.clone());
+                    let summary = if p.comment.trim().is_empty() {
+                        self.pointer_label(p)
+                    } else {
+                        p.comment.clone()
+                    };
+                    body = body.child(summary);
                 }
             }
             let removed = drop.clone();
+            let merge_key = format!("pointer-merge-{id}");
+            let merge_empty = self
+                .fields
+                .existing_state(&merge_key)
+                .map_or(pointer.comment.trim().is_empty(), |st| {
+                    st.read(cx).value().trim().is_empty()
+                });
+            let merge_btn = crate::ui::button("pointer-merge", "Merge", cx);
+            let merge_btn = if merge_empty {
+                crate::ui::disabled(merge_btn)
+            } else {
+                let removed_merge = drop.clone();
+                merge_btn.on_click(cx.listener(move |s, _, _, cx| {
+                    let comment = s.fields.value(&format!("pointer-merge-{id}"), cx);
+                    if comment.trim().is_empty() {
+                        return;
+                    }
+                    s.execute(
+                        Command::ResolvePointerClash {
+                            keep: id,
+                            drop: removed_merge.clone(),
+                            merged_comment: Some(comment),
+                        },
+                        cx,
+                    );
+                }))
+            };
             body = body
                 .child(self.button(
                     "pointer-keep-one",
@@ -134,29 +166,14 @@ impl AppView {
                     cx,
                 ))
                 .child(self.fields.surface_input(
-                    &format!("pointer-merge-{id}"),
+                    &merge_key,
                     "Merged instruction",
                     pointer.comment.clone(),
                     FieldMode::Multiline,
                     window,
                     cx,
                 ))
-                .child(self.button(
-                    "pointer-merge",
-                    "Merge",
-                    move |s, _, cx| {
-                        let comment = s.fields.value(&format!("pointer-merge-{id}"), cx);
-                        s.execute(
-                            Command::ResolvePointerClash {
-                                keep: id,
-                                drop: drop.clone(),
-                                merged_comment: Some(comment),
-                            },
-                            cx,
-                        );
-                    },
-                    cx,
-                ));
+                .child(merge_btn);
         }
         body
     }

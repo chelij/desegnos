@@ -4263,7 +4263,7 @@ async fn local_discovery_authentication_failure_asks_for_a_key() {
 
 fn large_export_page(layers: usize) -> (desegnos_core::Project, Vec<Uuid>) {
     use desegnos_core::{
-        Appearance, BoundaryKind, Command, Element, ElementKind, PageSize, Pointer, PointerKind,
+        Appearance, BoundaryKind, Command, Element, ElementKind, Pointer, PointerKind,
         PointerSource, PointerTarget, Project, Rect, Viewport, empty_element,
     };
     let project = Project::new(

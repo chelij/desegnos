@@ -201,6 +201,19 @@ impl RequestLayerLock {
             if pages.iter().any(|&p| Self::command_touches_page(command, p)) {
                 return Err(Error(PAGE_LOCKED.into()));
             }
+            if let Command::ProjectFindReplace {
+                query,
+                scope,
+                case_sensitive,
+                ..
+            } = command
+                && !pages.is_empty()
+                && crate::project_find_matches(project, query, scope, *case_sensitive)
+                    .iter()
+                    .any(|m| pages.contains(&m.page_id))
+            {
+                return Err(Error(PAGE_LOCKED.into()));
+            }
             if let Command::SetPointerOverlay { pointer_id, .. }
             | Command::SetPointerScrollToSection { pointer_id, .. } = command
                 && let Some(ptr) = project.pointers.iter().find(|ptr| ptr.id == *pointer_id)
@@ -297,7 +310,8 @@ impl RequestLayerLock {
                 ..
             } => {
                 (*page_id, *size_id) == layout
-                    && Uuid::parse_str(selector_id).is_ok_and(touches_id)
+                    && crate::page_code::selector_target_layer_id(selector_id)
+                        .is_some_and(touches_id)
             }
             Command::RemoveDocumentLayers { page_id, size_id, ids } => {
                 (*page_id, *size_id) == layout && ids.iter().any(|id| touches_id(*id))
@@ -397,6 +411,18 @@ impl RequestLayerLock {
                         })
                 }
             }
+            Command::ProjectFindReplace {
+                query,
+                scope,
+                case_sensitive,
+                ..
+            } => crate::project_find_matches(project, query, scope, *case_sensitive)
+                .iter()
+                .any(|m| {
+                    m.page_id == self.page
+                        && m.size_id.is_none_or(|s| s == self.size)
+                        && m.element_id.is_none_or(touches_id)
+                }),
             Command::DeleteItems {
                 elements,
                 page_ids,

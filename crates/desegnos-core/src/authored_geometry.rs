@@ -1917,7 +1917,7 @@ pub(crate) fn split_css_tokens(raw: &str) -> Vec<&str> {
     tokens
 }
 
-fn parse_css_length_px(token: &str, base_px: f64) -> Option<f64> {
+pub(crate) fn parse_css_length_px(token: &str, base_px: f64) -> Option<f64> {
     let token = strip_important(token).trim();
     if let Some(inner) = token
         .strip_prefix("calc(")
@@ -2339,11 +2339,24 @@ fn is_wrapper_propagated_property(key: &str) -> bool {
             | "color"
             | "border"
             | "border-width"
+            | "border-style"
             | "border-color"
             | "border-top"
             | "border-right"
             | "border-bottom"
             | "border-left"
+            | "border-top-width"
+            | "border-right-width"
+            | "border-bottom-width"
+            | "border-left-width"
+            | "border-top-style"
+            | "border-right-style"
+            | "border-bottom-style"
+            | "border-left-style"
+            | "border-top-color"
+            | "border-right-color"
+            | "border-bottom-color"
+            | "border-left-color"
             | "border-radius"
             | "padding"
             | "padding-top"
@@ -2377,10 +2390,6 @@ pub(crate) fn declarations_by_id_for_width(
     viewport_width_px: f64,
 ) -> DeclarationsMap {
     cascade_declarations_for_width(html, css, viewport_width_px, true)
-}
-
-pub(crate) fn raw_filter_declaration(html: &str, css: &str, id: Uuid, width: f64) -> Option<String> {
-    raw_element_declaration(html, css, id, width, "filter")
 }
 
 pub(crate) fn raw_element_declaration(html: &str, css: &str, id: Uuid, width: f64, property: &str) -> Option<String> {
@@ -3692,23 +3701,353 @@ fn cascade_declarations_from_ast_with_typography(
     map
 }
 
-fn parse_css_border_shorthand(raw: &str, style: &mut crate::ElementStyle) {
-    if raw.eq_ignore_ascii_case("none") || raw == "0" {
-        style.stroke.color = None;
-        style.stroke.width = 0.0;
-        style.references.stroke = None;
-    } else {
-        for token in split_css_tokens(raw) {
-            if let Some(w) = parse_css_length_px(token, 16.0).filter(|w| *w >= 0.0) {
-                style.stroke.width = w;
-            } else if let Some(id) = parse_colour_var(token) {
-                style.references.stroke = Some(id);
-            } else if let Some(color) = parse_css_color(token) {
-                style.stroke.color = color;
-                style.references.stroke = None;
+/// Resolved border properties for one physical side (`top`, `right`, `bottom`, or `left`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ResolvedBorderSide {
+    pub width: Option<f64>,
+    pub style: Option<String>,
+    pub color: Option<Option<String>>,
+    pub color_var: Option<Uuid>,
+    pub explicitly_cleared: bool,
+}
+
+impl ResolvedBorderSide {
+    pub fn is_active(&self) -> bool {
+        if self.explicitly_cleared && self.width.unwrap_or(0.0) <= 0.0 {
+            return false;
+        }
+        if self
+            .style
+            .as_deref()
+            .is_some_and(|s| matches!(s, "none" | "hidden"))
+        {
+            return false;
+        }
+        if self.width.is_some_and(|w| w <= 0.0) {
+            return false;
+        }
+        self.width.is_some()
+            || self.style.is_some()
+            || self.color.is_some()
+            || self.color_var.is_some()
+    }
+}
+
+pub(crate) fn is_css_border_style_keyword(lower: &str) -> bool {
+    matches!(
+        lower,
+        "none"
+            | "hidden"
+            | "solid"
+            | "dashed"
+            | "dotted"
+            | "double"
+            | "groove"
+            | "ridge"
+            | "inset"
+            | "outset"
+    )
+}
+
+pub(crate) fn parse_css_border_width_token(token: &str) -> Option<f64> {
+    let clean = strip_important(token).trim();
+    match clean.to_ascii_lowercase().as_str() {
+        "thin" => Some(1.0),
+        "medium" => Some(3.0),
+        "thick" => Some(5.0),
+        _ => parse_css_length_px(clean, 16.0).filter(|w| *w >= 0.0),
+    }
+}
+
+pub(crate) fn expand_box_four_values<'a>(raw: &'a str) -> Option<[&'a str; 4]> {
+    let tokens = split_css_tokens(strip_important(raw).trim());
+    match tokens.as_slice() {
+        [a] => Some([*a, *a, *a, *a]),
+        [tb, lr] => Some([*tb, *lr, *tb, *lr]),
+        [t, lr, b] => Some([*t, *lr, *b, *lr]),
+        [t, r, b, l, ..] => Some([*t, *r, *b, *l]),
+        [] => None,
+    }
+}
+
+fn parse_css_border_shorthand_value(raw: &str) -> ResolvedBorderSide {
+    let trimmed = strip_important(raw).trim();
+    if trimmed.eq_ignore_ascii_case("none") || trimmed == "0" {
+        return ResolvedBorderSide {
+            width: Some(0.0),
+            style: Some("none".into()),
+            color: Some(None),
+            color_var: None,
+            explicitly_cleared: true,
+        };
+    }
+    let mut parsed = ResolvedBorderSide::default();
+    for token in split_css_tokens(trimmed) {
+        let lower = token.to_ascii_lowercase();
+        if is_css_border_style_keyword(&lower) {
+            parsed.explicitly_cleared = matches!(lower.as_str(), "none" | "hidden");
+            parsed.style = Some(lower);
+        } else if let Some(w) = parse_css_border_width_token(token) {
+            parsed.width = Some(w);
+        } else if let Some(id) = parse_colour_var(token) {
+            parsed.color_var = Some(id);
+            parsed.color = None;
+        } else if let Some(color) = parse_css_color(token) {
+            parsed.color = Some(color);
+            parsed.color_var = None;
+        }
+    }
+    if parsed.width == Some(0.0) {
+        parsed.explicitly_cleared = true;
+    }
+    parsed
+}
+
+const BORDER_STYLE_KEYS: [&str; 16] = [
+    "border",
+    "border-top",
+    "border-right",
+    "border-bottom",
+    "border-left",
+    "border-width",
+    "border-top-width",
+    "border-right-width",
+    "border-bottom-width",
+    "border-left-width",
+    "border-style",
+    "border-top-style",
+    "border-right-style",
+    "border-bottom-style",
+    "border-left-style",
+    "border-color",
+];
+
+const BORDER_COLOR_SIDE_KEYS: [&str; 4] = [
+    "border-top-color",
+    "border-right-color",
+    "border-bottom-color",
+    "border-left-color",
+];
+
+fn border_key_specificity_rank(key: &str) -> u8 {
+    match key {
+        "border" => 0,
+        "border-top" | "border-right" | "border-bottom" | "border-left" => 1,
+        "border-width" | "border-style" | "border-color" => 2,
+        _ => 3,
+    }
+}
+
+fn has_mixed_border_shorthand_and_longhand(
+    decls: &std::collections::BTreeMap<String, String>,
+) -> bool {
+    let mut border_keys = 0usize;
+    let mut has_shorthand = false;
+    for key in BORDER_STYLE_KEYS.into_iter().chain(BORDER_COLOR_SIDE_KEYS) {
+        if decls.contains_key(key) {
+            border_keys += 1;
+            if border_key_specificity_rank(key) <= 1 {
+                has_shorthand = true;
+            }
+            if border_keys >= 2 && has_shorthand {
+                return true;
             }
         }
     }
+    false
+}
+
+fn apply_border_key_to_sides(sides: &mut [ResolvedBorderSide; 4], key: &str, raw: &str) {
+    match key {
+        "border" => {
+            let base = parse_css_border_shorthand_value(raw);
+            *sides = [base.clone(), base.clone(), base.clone(), base];
+        }
+        "border-top" => sides[0] = parse_css_border_shorthand_value(raw),
+        "border-right" => sides[1] = parse_css_border_shorthand_value(raw),
+        "border-bottom" => sides[2] = parse_css_border_shorthand_value(raw),
+        "border-left" => sides[3] = parse_css_border_shorthand_value(raw),
+        "border-width" => {
+            if let Some(vals) = expand_box_four_values(raw) {
+                for (idx, tok) in vals.into_iter().enumerate() {
+                    if let Some(w) = parse_css_border_width_token(tok) {
+                        sides[idx].width = Some(w);
+                        if w > 0.0 {
+                            sides[idx].explicitly_cleared = false;
+                        } else {
+                            sides[idx].explicitly_cleared = true;
+                        }
+                    }
+                }
+            }
+        }
+        "border-style" => {
+            if let Some(vals) = expand_box_four_values(raw) {
+                for (idx, tok) in vals.into_iter().enumerate() {
+                    let lower = tok.trim().to_ascii_lowercase();
+                    if is_css_border_style_keyword(&lower) {
+                        sides[idx].explicitly_cleared = matches!(lower.as_str(), "none" | "hidden");
+                        sides[idx].style = Some(lower);
+                    }
+                }
+            }
+        }
+        "border-color" => {
+            if let Some(vals) = expand_box_four_values(raw) {
+                for (idx, tok) in vals.into_iter().enumerate() {
+                    if let Some(id) = parse_colour_var(tok) {
+                        sides[idx].color_var = Some(id);
+                        sides[idx].color = None;
+                    } else if let Some(color) = parse_css_color(tok) {
+                        sides[idx].color = Some(color);
+                        sides[idx].color_var = None;
+                    }
+                }
+            }
+        }
+        _ => {
+            for (idx, side) in ["top", "right", "bottom", "left"].into_iter().enumerate() {
+                if key == format!("border-{side}-width") {
+                    if let Some(first) = split_css_tokens(strip_important(raw).trim())
+                        .into_iter()
+                        .next()
+                        && let Some(w) = parse_css_border_width_token(first)
+                    {
+                        sides[idx].width = Some(w);
+                        sides[idx].explicitly_cleared = w <= 0.0;
+                    }
+                    return;
+                }
+                if key == format!("border-{side}-style") {
+                    if let Some(first) = split_css_tokens(strip_important(raw).trim())
+                        .into_iter()
+                        .next()
+                    {
+                        let lower = first.to_ascii_lowercase();
+                        if is_css_border_style_keyword(&lower) {
+                            sides[idx].explicitly_cleared =
+                                matches!(lower.as_str(), "none" | "hidden");
+                            sides[idx].style = Some(lower);
+                        }
+                    }
+                    return;
+                }
+                if key == format!("border-{side}-color") {
+                    let trimmed = strip_important(raw).trim();
+                    if let Some(id) = parse_colour_var(trimmed) {
+                        sides[idx].color_var = Some(id);
+                        sides[idx].color = None;
+                    } else if let Some(color) = parse_css_color(trimmed) {
+                        sides[idx].color = Some(color);
+                        sides[idx].color_var = None;
+                    }
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Resolves the 4 physical border sides `[top, right, bottom, left]` from a
+/// map of winning CSS declarations, respecting CSS cascade priority between
+/// shorthands and longhands when `priorities` are provided.
+pub(crate) fn resolve_border_sides_with_priorities(
+    decls: &std::collections::BTreeMap<String, String>,
+    priorities: Option<&std::collections::BTreeMap<String, CascadePriority>>,
+) -> [ResolvedBorderSide; 4] {
+    let mut keys: Vec<&str> = BORDER_STYLE_KEYS
+        .into_iter()
+        .chain(BORDER_COLOR_SIDE_KEYS)
+        .filter(|key| decls.contains_key(*key))
+        .collect();
+    if let Some(prios) = priorities {
+        keys.sort_by_key(|key| (prios.get(*key).copied(), border_key_specificity_rank(key)));
+    } else {
+        keys.sort_by_key(|key| border_key_specificity_rank(key));
+    }
+    let mut sides: [ResolvedBorderSide; 4] = Default::default();
+    for key in keys {
+        if let Some(raw) = decls.get(key) {
+            apply_border_key_to_sides(&mut sides, key, raw);
+        }
+    }
+    sides
+}
+
+/// Resolves the 4 physical border sides `[top, right, bottom, left]` from a
+/// map of winning CSS declarations (shorthands layered before per-side longhands).
+pub fn resolve_border_sides_from_decls(
+    decls: &std::collections::BTreeMap<String, String>,
+) -> [ResolvedBorderSide; 4] {
+    resolve_border_sides_with_priorities(decls, None)
+}
+
+/// Resolves the 4 physical border sides `[top, right, bottom, left]` from a
+/// [`crate::CascadeLens`] for `id` (respecting `@media`, `@container`, and
+/// shorthand/longhand cascade priority).
+pub fn resolve_border_sides_from_cascade(
+    lens: &crate::CascadeLens<'_>,
+    id: Uuid,
+) -> [ResolvedBorderSide; 4] {
+    let (decls, priorities) = lens.declarations_with_priorities(id);
+    let mut map = std::collections::BTreeMap::new();
+    for key in BORDER_STYLE_KEYS.into_iter().chain(BORDER_COLOR_SIDE_KEYS) {
+        if let Some(decl) = decls.get(key) {
+            let value = if decl.raw_value.trim().starts_with("var(--colour-") {
+                decl.raw_value.clone()
+            } else {
+                decl.resolved_value.clone()
+            };
+            map.insert(key.to_owned(), value);
+        }
+    }
+    resolve_border_sides_with_priorities(&map, Some(&priorities))
+}
+
+/// Classifies the 4 resolved border sides into `Uniform`, `Mixed`, or `Authored`
+/// (e.g. `double`, `groove`, `ridge`), returning `None` if no side is active.
+pub fn classify_border_line_style(
+    sides: &[ResolvedBorderSide; 4],
+) -> Option<crate::BoxBorderLineStyle> {
+    let active_styles: Vec<&str> = sides
+        .iter()
+        .filter(|s| s.is_active())
+        .filter_map(|s| s.style.as_deref())
+        .collect();
+    let &first = active_styles.first()?;
+    if active_styles.iter().all(|s| *s == first) {
+        Some(
+            crate::StrokeStyle::parse(first)
+                .map(crate::BoxBorderLineStyle::Uniform)
+                .unwrap_or_else(|| crate::BoxBorderLineStyle::Authored(first.to_owned())),
+        )
+    } else {
+        Some(crate::BoxBorderLineStyle::Mixed)
+    }
+}
+
+/// Classifies 4-side border line style directly from a declaration map (such as
+/// live CEF `InspectedStyle` measurements).
+pub fn classify_border_line_style_from_decls(
+    decls: &std::collections::BTreeMap<String, String>,
+) -> Option<crate::BoxBorderLineStyle> {
+    let sides = resolve_border_sides_from_decls(decls);
+    classify_border_line_style(&sides)
+}
+
+/// Extracts active [`crate::StrokeSides`] from a declaration map (such as live
+/// CEF `InspectedStyle` 4-side measurements), returning `None` if no side is active.
+pub fn classify_border_sides_from_decls(
+    decls: &std::collections::BTreeMap<String, String>,
+) -> Option<crate::StrokeSides> {
+    let sides = resolve_border_sides_from_decls(decls);
+    let measured = crate::StrokeSides {
+        top: sides[0].is_active(),
+        right: sides[1].is_active(),
+        bottom: sides[2].is_active(),
+        left: sides[3].is_active(),
+    };
+    measured.any().then_some(measured)
 }
 
 pub(crate) fn parse_colour_var(raw: &str) -> Option<Uuid> {
@@ -3723,6 +4062,16 @@ pub(crate) fn parse_colour_var(raw: &str) -> Option<Uuid> {
 pub(crate) fn apply_css_style_changes(
     old_decls: Option<&std::collections::BTreeMap<String, String>>,
     new_decls: &std::collections::BTreeMap<String, String>,
+    style: &mut crate::ElementStyle,
+    rect: Option<crate::Rect>,
+) {
+    apply_css_style_changes_with_priorities(old_decls, new_decls, None, style, rect);
+}
+
+pub(crate) fn apply_css_style_changes_with_priorities(
+    old_decls: Option<&std::collections::BTreeMap<String, String>>,
+    new_decls: &std::collections::BTreeMap<String, String>,
+    priorities: Option<&std::collections::BTreeMap<String, CascadePriority>>,
     style: &mut crate::ElementStyle,
     rect: Option<crate::Rect>,
 ) {
@@ -3794,36 +4143,48 @@ pub(crate) fn apply_css_style_changes(
     {
         style.radius = r;
     }
-    if let Some(raw) = changed("border") {
-        parse_css_border_shorthand(raw, style);
-    } else {
-        for side in ["border-top", "border-right", "border-bottom", "border-left"] {
-            if let Some(raw) = changed(side) {
-                parse_css_border_shorthand(raw, style);
-            }
-        }
-    }
-    if let Some(raw) = changed("border-width")
-        .or_else(|| changed("border-top-width"))
-        .or_else(|| changed("border-right-width"))
-        .or_else(|| changed("border-bottom-width"))
-        .or_else(|| changed("border-left-width"))
-        && let Some(first) = split_css_tokens(raw).into_iter().next()
-        && let Some(w) = parse_css_length_px(first, 16.0).filter(|w| *w >= 0.0)
-    {
-        style.stroke.width = w;
-    }
-    if let Some(raw) = changed("border-color")
-        .or_else(|| changed("border-top-color"))
-        .or_else(|| changed("border-right-color"))
-        .or_else(|| changed("border-bottom-color"))
-        .or_else(|| changed("border-left-color"))
-    {
-        if let Some(id) = parse_colour_var(raw) {
-            style.references.stroke = Some(id);
-        } else if let Some(color) = parse_css_color(raw) {
-            style.stroke.color = color;
+    let border_changed = BORDER_STYLE_KEYS
+        .into_iter()
+        .chain(BORDER_COLOR_SIDE_KEYS)
+        .any(|key| changed(key).is_some());
+    if border_changed {
+        let sides = resolve_border_sides_with_priorities(new_decls, priorities);
+        let active: [bool; 4] = [
+            sides[0].is_active(),
+            sides[1].is_active(),
+            sides[2].is_active(),
+            sides[3].is_active(),
+        ];
+        if !active.iter().any(|&a| a) {
+            style.stroke.width = 0.0;
+            style.stroke.color = None;
             style.references.stroke = None;
+            style.stroke.sides = crate::StrokeSides::all();
+        } else {
+            style.stroke.sides = crate::StrokeSides {
+                top: active[0],
+                right: active[1],
+                bottom: active[2],
+                left: active[3],
+            };
+            if let Some(first) = sides.iter().enumerate().find_map(|(i, s)| active[i].then_some(s)) {
+                if let Some(w) = first.width {
+                    style.stroke.width = w;
+                }
+                if let Some(id) = first.color_var {
+                    style.references.stroke = Some(id);
+                } else if let Some(color) = &first.color {
+                    style.stroke.color = color.clone();
+                    style.references.stroke = None;
+                }
+                if let Some(st) = first
+                    .style
+                    .as_deref()
+                    .and_then(crate::StrokeStyle::parse)
+                {
+                    style.stroke.style = st;
+                }
+            }
         }
     }
     if let Some(raw) = changed("padding") {
@@ -4165,6 +4526,14 @@ pub(crate) fn apply_css_style_changes(
             style.blend_mode = *mode;
         }
     }
+    if let Some(raw) = changed("overflow")
+        && let Some(first) = split_css_tokens(strip_important(raw).trim())
+            .into_iter()
+            .next()
+        && let Some(overflow) = crate::elements::Overflow::parse(first)
+    {
+        style.overflow = overflow;
+    }
 
     let mut had_box_shadow = false;
     if let Some(raw) = changed("box-shadow") {
@@ -4347,6 +4716,14 @@ pub fn resolve_element_css_property_from_shared_code_for_width(
 /// resolved, explicit boxless display value makes its hook a placeholder
 /// for document placement at this layout width.
 pub fn document_hook_declares_no_box(code: &crate::SharedPageCode, id: Uuid, width: f64) -> bool {
+    if code.logical_groups().contains_key(&id)
+        && code
+            .layer_index()
+            .ok()
+            .is_some_and(|idx| idx.get(id).is_some_and(|entry| entry.virtual_group))
+    {
+        return true;
+    }
     resolve_element_css_property_from_shared_code_for_width(code, id, "display", width)
         .is_some_and(|display| {
             let display = strip_important(&display).trim();
@@ -4521,7 +4898,14 @@ pub fn resolve_element_style_from_code_for_width(
     let mut style = base.clone();
     let decls = declarations_by_id_cached_for_width(html, css, viewport_width_px);
     if let Some(map) = decls.get(&id) {
-        apply_css_style_changes(None, map, &mut style, None);
+        if has_mixed_border_shorthand_and_longhand(map) {
+            let (_, mut prios, _) =
+                cascade_declarations_priorities_and_vars_for_width(html, css, viewport_width_px);
+            let id_prios = prios.remove(&id);
+            apply_css_style_changes_with_priorities(None, map, id_prios.as_ref(), &mut style, None);
+        } else {
+            apply_css_style_changes(None, map, &mut style, None);
+        }
     }
     style
 }
@@ -4536,7 +4920,14 @@ pub fn resolve_element_style_from_shared_code_for_width(
     let mut style = base.clone();
     let decls = code.cached_declarations_for_width(viewport_width_px);
     if let Some(map) = decls.get(&id) {
-        apply_css_style_changes(None, map, &mut style, None);
+        if has_mixed_border_shorthand_and_longhand(map) {
+            let (_, mut prios, _) =
+                layer_base_declarations_priorities_and_vars(code, viewport_width_px);
+            let id_prios = prios.remove(&id);
+            apply_css_style_changes_with_priorities(None, map, id_prios.as_ref(), &mut style, None);
+        } else {
+            apply_css_style_changes(None, map, &mut style, None);
+        }
     }
     style
 }
@@ -6999,5 +7390,135 @@ mod precision_placement_regression {
         // normalized precision; this isn't an arbitrary widened tolerance.
         code.css.push_str("#member#member {translate:1009px 110px!important}");
         assert!(verify_document_placements(&code.into(),&placements,1440.).is_err());
+    }
+
+    #[test]
+    fn des325_border_line_style_sides_and_overflow_roundtrip_in_canonical_css() {
+        let mut project = crate::Project::new(
+            "DES-325 Border".into(),
+            crate::Viewport { width: 1280, height: 800 },
+            crate::Appearance::Light,
+        )
+        .unwrap();
+        let page_id = project.home_page_id;
+        let size_id = project.pages[0].base_size_id();
+        let rect_id = Uuid::new_v4();
+        let mixed_id = Uuid::new_v4();
+        let double_id = Uuid::new_v4();
+        project = project
+            .apply(
+                project.revision,
+                crate::Command::SetLayoutCode {
+                    page_id,
+                    size_id,
+                    code: PageCode {
+                        html: format!(
+                            "<main>\
+                             <div data-d='{rect_id}' class='card'></div>\
+                             <div data-d='{mixed_id}' class='mixed'></div>\
+                             <div data-d='{double_id}' class='dbl'></div>\
+                             </main>"
+                        ),
+                        css: ".card { border: calc(8 * var(--desegnos-unit, 1px)) solid #d2d2d2 !important; overflow: hidden !important; }\n\
+                              .mixed { border-top: 4px solid #112233; border-bottom: 4px dashed #112233; }\n\
+                              .dbl { border: 3px double #445566; }\n"
+                            .into(),
+                        js: String::new(),
+                    },
+                },
+            )
+            .unwrap();
+
+        let proj_rect = crate::document_layer_projection(&project, page_id, size_id, rect_id).unwrap();
+        assert_eq!(proj_rect.style.stroke.width, 8.0);
+        assert_eq!(proj_rect.style.stroke.style, crate::StrokeStyle::Solid);
+        assert_eq!(proj_rect.style.stroke.sides, crate::StrokeSides::all());
+        assert_eq!(proj_rect.style.overflow, crate::Overflow::Hidden);
+
+        // 1. Switch Solid -> Dashed -> Dotted -> Solid through real UpdateElements commands.
+        let mut session = crate::Session::new(project).unwrap();
+        for next_style in [
+            crate::StrokeStyle::Dashed,
+            crate::StrokeStyle::Dotted,
+            crate::StrokeStyle::Solid,
+        ] {
+            let mut next = crate::document_layer_projection(session.project(), page_id, size_id, rect_id)
+                .unwrap()
+                .style;
+            next.stroke.style = next_style;
+            session
+                .execute(
+                    session.project().revision,
+                    crate::Command::UpdateElements {
+                        page_id,
+                        patches: vec![crate::ElementPatch {
+                            id: rect_id,
+                            size_id: Some(size_id),
+                            style: Some(next),
+                            ..Default::default()
+                        }],
+                    },
+                )
+                .unwrap();
+            let projected =
+                crate::document_layer_projection(session.project(), page_id, size_id, rect_id).unwrap();
+            assert_eq!(
+                projected.style.stroke.style, next_style,
+                "projected stroke style must match {next_style:?}"
+            );
+            assert_eq!(projected.style.stroke.width, 8.0);
+        }
+
+        // 2. Switch to Dashed + single side (Top only) and verify `border: 0 solid transparent` +
+        //    `border-top: ... dashed ...` preserves width, style, colour, and sides accurately.
+        let mut top_dashed =
+            crate::document_layer_projection(session.project(), page_id, size_id, rect_id)
+                .unwrap()
+                .style;
+        top_dashed.stroke.style = crate::StrokeStyle::Dashed;
+        top_dashed.stroke.sides = crate::StrokeSides {
+            top: true,
+            right: false,
+            bottom: false,
+            left: false,
+        };
+        session
+            .execute(
+                session.project().revision,
+                crate::Command::UpdateElements {
+                    page_id,
+                    patches: vec![crate::ElementPatch {
+                        id: rect_id,
+                        size_id: Some(size_id),
+                        style: Some(top_dashed),
+                        ..Default::default()
+                    }],
+                },
+            )
+            .unwrap();
+        let projected_top =
+            crate::document_layer_projection(session.project(), page_id, size_id, rect_id).unwrap();
+        assert_eq!(projected_top.style.stroke.width, 8.0);
+        assert_eq!(projected_top.style.stroke.style, crate::StrokeStyle::Dashed);
+        assert_eq!(
+            projected_top.style.stroke.sides,
+            crate::StrokeSides {
+                top: true,
+                right: false,
+                bottom: false,
+                left: false,
+            }
+        );
+
+        // 3. Mixed per-side and unsupported `double` border styles resolve cleanly from CascadeLens.
+        let code = session.project().pages[0].base_size().document_source().unwrap();
+        let lens = crate::CascadeLens::from_shared(code, 1280.0);
+        let mixed_sides = resolve_border_sides_from_cascade(&lens, mixed_id);
+        assert!(mixed_sides[0].is_active() && mixed_sides[0].style.as_deref() == Some("solid"));
+        assert!(!mixed_sides[1].is_active());
+        assert!(mixed_sides[2].is_active() && mixed_sides[2].style.as_deref() == Some("dashed"));
+        assert!(!mixed_sides[3].is_active());
+        let double_sides = resolve_border_sides_from_cascade(&lens, double_id);
+        assert!(double_sides.iter().all(|s| s.is_active() && s.style.as_deref() == Some("double")));
     }
 }

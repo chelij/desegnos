@@ -947,11 +947,14 @@ impl AppView {
                             .child(crate::ui::field_input(&input, cx)),
                     )
                     .child(
-                        crate::ui::close_button(&format!("guide-remove-{id}"), cx)
-                            .tooltip(crate::ui::tip("Remove guide"))
-                            .on_click(cx.listener(move |s, _, _, cx| {
-                                s.remove_ruler_guide(id, cx);
-                            })),
+                        crate::ui::close_button_with_tip(
+                            format!("guide-remove-{id}"),
+                            "Remove guide",
+                            cx,
+                        )
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            s.remove_ruler_guide(id, cx);
+                        })),
                     );
                 list = list.child(row);
             }

@@ -1,4 +1,4 @@
-use crate::{ApiKey, CancellationToken, ProviderId, ProviderSettings, TokenUsage, transport::{AnthropicUsage, LlmTransport, chat_usage, reasoning_effort_for_turn, route_suffix, uses_max_completion_tokens}};
+use crate::{ApiKey, CancellationToken, ProviderId, ProviderSettings, TokenUsage, transport::{LlmTransport, reasoning_effort_for_turn, route_suffix, uses_max_completion_tokens}};
 use image::ImageReader;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -36,28 +36,53 @@ pub struct AgentTurnResponse {
     pub usage_complete: bool,
 }
 
+fn is_refusal_reason(reason: Option<&str>) -> bool {
+    reason.is_some_and(|reason| {
+        matches!(
+            reason.to_ascii_lowercase().as_str(),
+            "refusal"
+                | "content_filter"
+                | "safety"
+                | "prohibited_content"
+                | "blocklist"
+                | "spii"
+        )
+    })
+}
+
+fn is_length_reason(reason: Option<&str>) -> bool {
+    reason.is_some_and(|reason| {
+        reason.eq_ignore_ascii_case("length") || reason.eq_ignore_ascii_case("max_tokens")
+    })
+}
+
 impl AgentTurnResponse {
     pub fn is_refusal(&self) -> bool {
-        if self.refusal.is_some() {
-            return true;
-        }
-        self.finish_reason.as_deref().is_some_and(|reason| {
-            matches!(
-                reason.to_ascii_lowercase().as_str(),
-                "refusal"
-                    | "content_filter"
-                    | "safety"
-                    | "prohibited_content"
-                    | "blocklist"
-                    | "spii"
-            )
-        })
+        self.refusal.is_some() || is_refusal_reason(self.finish_reason.as_deref())
     }
 
     pub fn is_length_cutoff(&self) -> bool {
-        self.finish_reason.as_deref().is_some_and(|reason| {
-            reason.eq_ignore_ascii_case("length") || reason.eq_ignore_ascii_case("max_tokens")
-        })
+        is_length_reason(self.finish_reason.as_deref())
+    }
+
+    /// True only when the provider reported an explicit, recognized clean
+    /// completion or tool-call terminal state matching the turn payload.
+    pub fn is_clean_completion(&self) -> bool {
+        if self.is_refusal() || self.is_length_cutoff() {
+            return false;
+        }
+        let Some(reason) = self.finish_reason.as_deref() else {
+            return false;
+        };
+        let lower = reason.to_ascii_lowercase();
+        if self.tool_calls.is_empty() {
+            matches!(lower.as_str(), "stop" | "end_turn" | "stop_sequence")
+        } else {
+            matches!(
+                lower.as_str(),
+                "tool_calls" | "tool_use" | "function_call" | "stop" | "end_turn"
+            )
+        }
     }
 }
 
@@ -311,11 +336,524 @@ fn build_anthropic_body(settings: &ProviderSettings, messages: &[Value], tools: 
     body
 }
 
-fn parse_anthropic_response(parsed: &Value) -> Result<AgentTurnResponse, String> {
-    let blocks = parsed
-        .get("content")
-        .and_then(Value::as_array)
-        .ok_or_else(|| "AI provider returned no content.".to_owned())?;
+fn is_clean_reason_token(reason: &str) -> bool {
+    matches!(
+        reason.to_ascii_lowercase().as_str(),
+        "stop" | "end_turn" | "stop_sequence" | "tool_calls" | "tool_use" | "function_call"
+    )
+}
+
+fn record_stream_finish_reason(
+    slot: &mut Option<String>,
+    conflict: &mut bool,
+    incoming: &str,
+) {
+    let trimmed = incoming.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    match slot.as_deref() {
+        None => *slot = Some(trimmed.to_owned()),
+        Some(existing) if existing.eq_ignore_ascii_case(trimmed) => {}
+        Some(existing) => {
+            *conflict = true;
+            // Never allow a later clean stop reason to overwrite an earlier
+            // non-clean reason (refusal, content_filter, length, unknown).
+            // Conversely, if an earlier clean reason is followed by a non-clean
+            // reason, retain the non-clean reason for truthful diagnostics.
+            if is_clean_reason_token(existing) && !is_clean_reason_token(trimmed) {
+                *slot = Some(trimmed.to_owned());
+            }
+        }
+    }
+}
+
+fn reason_priority(reason: &str) -> u8 {
+    if is_refusal_reason(Some(reason)) {
+        4
+    } else if is_length_reason(Some(reason)) {
+        3
+    } else if !is_clean_reason_token(reason) {
+        2
+    } else {
+        1
+    }
+}
+
+fn pick_higher_priority_reason(current: Option<String>, candidate: Option<String>) -> Option<String> {
+    match (current, candidate) {
+        (None, c) => c,
+        (cur, None) => cur,
+        (Some(cur), Some(cand)) => {
+            if reason_priority(&cand) > reason_priority(&cur) {
+                Some(cand)
+            } else {
+                Some(cur)
+            }
+        }
+    }
+}
+
+fn parse_reason_field(raw: Option<&Value>, anthropic: bool) -> Result<Option<String>, String> {
+    match raw {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else if anthropic {
+                Ok(Some(normalize_anthropic_stop_reason(trimmed)))
+            } else {
+                Ok(Some(trimmed.to_owned()))
+            }
+        }
+        Some(_) => Err("AI provider returned an invalid stop reason value.".to_owned()),
+    }
+}
+
+fn extract_error_reason(err_obj: &Value, anthropic: bool) -> Option<String> {
+    let mut best: Option<String> = None;
+    for key in ["finish_reason", "stop_reason", "code", "type"] {
+        if let Some(raw) = err_obj.get(key).and_then(Value::as_str) {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let normalized = if anthropic {
+                normalize_anthropic_stop_reason(trimmed)
+            } else {
+                trimmed.to_owned()
+            };
+            if is_refusal_reason(Some(normalized.as_str()))
+                || is_length_reason(Some(normalized.as_str()))
+                || matches!(key, "finish_reason" | "stop_reason")
+            {
+                best = pick_higher_priority_reason(best, Some(normalized));
+            }
+        }
+    }
+    best
+}
+
+fn error_message_with_reason(raw_msg: &str, reason: Option<&str>) -> String {
+    if is_refusal_reason(reason) {
+        format!("The AI provider refused this request ({raw_msg}).")
+    } else if is_length_reason(reason) {
+        format!(
+            "The AI ran out of output tokens ({raw_msg}). Try raising Max output tokens in Settings → AI or simplifying the request."
+        )
+    } else {
+        raw_msg.to_owned()
+    }
+}
+
+fn conflict_terminal_message(reason: Option<&str>) -> String {
+    if is_refusal_reason(reason) {
+        "No changes applied. The AI provider refused this request (conflicting terminal status).".into()
+    } else if is_length_reason(reason) {
+        "No changes applied. The AI ran out of output tokens (conflicting terminal status). Try raising Max output tokens in Settings → AI or simplifying the request.".into()
+    } else {
+        "No changes applied. The AI provider returned conflicting terminal stop reasons.".into()
+    }
+}
+
+struct ParsedTurn {
+    turn: AgentTurnResponse,
+    usage_error: Option<String>,
+    terminal_conflict: bool,
+    protocol_error: Option<String>,
+}
+
+struct ParseFailure {
+    message: String,
+    usage: Option<TokenUsage>,
+    usage_complete: bool,
+    finish_reason: Option<String>,
+}
+
+fn malformed_usage_message() -> String {
+    inline_error(crate::ProviderError::new(
+        crate::ErrorKind::Malformed,
+        crate::SubmissionOutcome::Unknown,
+    ))
+}
+
+/// Authoritative per-turn OpenAI-compatible usage ledger.
+/// Validates per-component monotonic counters across JSON and SSE frames,
+/// never lets a later contradictory/malformed frame overwrite known subtotals,
+/// and latches `corrupted` so incomplete/contradictory streams cannot report
+/// `usage_complete = true`.
+#[derive(Default)]
+struct OpenAiUsageTracker {
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    total_tokens: Option<u64>,
+    corrupted: bool,
+    saw_terminal_complete: bool,
+    error: Option<String>,
+}
+
+impl OpenAiUsageTracker {
+    fn mark_corrupted(&mut self) {
+        self.corrupted = true;
+        self.saw_terminal_complete = false;
+        if self.error.is_none() {
+            self.error = Some(malformed_usage_message());
+        }
+    }
+
+    fn absorb_counter(
+        target: &mut Option<u64>,
+        primary: Option<&Value>,
+        alternate: Option<&Value>,
+    ) -> (Option<u64>, bool) {
+        let mut parsed_vals = Vec::new();
+        let mut had_key = false;
+        let mut valid = true;
+        for raw in [primary, alternate].into_iter().flatten() {
+            had_key = true;
+            if let Some(v) = raw.as_u64() {
+                parsed_vals.push(v);
+            } else {
+                valid = false;
+            }
+        }
+        if !had_key {
+            return (None, true);
+        }
+        if parsed_vals.len() == 2 && parsed_vals[0] != parsed_vals[1] {
+            valid = false;
+        }
+        let Some(&best) = parsed_vals.iter().max() else {
+            return (None, false);
+        };
+        if target.is_some_and(|prev| best < prev) {
+            // Decreasing cumulative counter is a contradiction; preserve prior maximum.
+            return (Some(best), false);
+        }
+        *target = Some(best);
+        (Some(best), valid)
+    }
+
+    fn absorb(&mut self, value: &Value, is_terminal: bool) {
+        let Some(usage_val) = value.get("usage") else {
+            return;
+        };
+        if usage_val.is_null() {
+            return;
+        }
+        let Some(usage) = usage_val.as_object() else {
+            self.mark_corrupted();
+            return;
+        };
+        if usage.is_empty() {
+            return;
+        }
+
+        let (frame_in, in_ok) = Self::absorb_counter(
+            &mut self.input_tokens,
+            usage.get("prompt_tokens"),
+            usage.get("input_tokens"),
+        );
+        let (frame_out, out_ok) = Self::absorb_counter(
+            &mut self.output_tokens,
+            usage.get("completion_tokens"),
+            usage.get("output_tokens"),
+        );
+
+        let mut total_ok = true;
+        let cum_counted = self
+            .input_tokens
+            .unwrap_or(0)
+            .checked_add(self.output_tokens.unwrap_or(0));
+        if cum_counted.is_none() {
+            total_ok = false;
+        }
+        let frame_counted = match (frame_in, frame_out) {
+            (Some(i), Some(o)) => i.checked_add(o),
+            _ => None,
+        };
+        if frame_in.is_some() && frame_out.is_some() && frame_counted.is_none() {
+            total_ok = false;
+        }
+
+        if let Some(raw_total) = usage.get("total_tokens") {
+            if let Some(v) = raw_total.as_u64() {
+                let mut ok = true;
+                if self.total_tokens.is_some_and(|prev| v < prev) {
+                    ok = false;
+                }
+                if frame_counted.is_some_and(|counted| v < counted) {
+                    ok = false;
+                }
+                if cum_counted.is_some_and(|counted| v < counted) {
+                    ok = false;
+                }
+                if ok {
+                    self.total_tokens = Some(self.total_tokens.map_or(v, |prev| prev.max(v)));
+                } else {
+                    total_ok = false;
+                }
+            } else {
+                total_ok = false;
+            }
+        }
+
+        let frame_complete =
+            in_ok && out_ok && total_ok && frame_in.is_some() && frame_out.is_some() && frame_counted.is_some();
+        if !frame_complete {
+            self.mark_corrupted();
+        } else if !self.corrupted && is_terminal {
+            self.saw_terminal_complete = true;
+        }
+    }
+
+    fn known_usage(&self) -> Option<TokenUsage> {
+        if self.input_tokens.is_none()
+            && self.output_tokens.is_none()
+            && self.total_tokens.is_none()
+        {
+            return None;
+        }
+        let input_tokens = self.input_tokens.unwrap_or(0);
+        let output_tokens = self.output_tokens.unwrap_or(0);
+        let counted = input_tokens.saturating_add(output_tokens);
+        let total_tokens = self
+            .total_tokens
+            .filter(|total| *total >= counted)
+            .unwrap_or(counted);
+        let effective_output = total_tokens.saturating_sub(input_tokens);
+        Some(TokenUsage {
+            input_tokens,
+            output_tokens: effective_output,
+            total_tokens,
+        })
+    }
+
+    fn is_complete(&self) -> bool {
+        !self.corrupted && self.saw_terminal_complete && self.known_usage().is_some()
+    }
+}
+
+#[derive(Clone, Copy)]
+enum AnthropicUsageMode {
+    Json,
+    MessageStart,
+    MessageDelta { has_stop_reason: bool },
+    ErrorFrame,
+}
+
+/// Authoritative per-turn Anthropic usage ledger.
+#[derive(Default)]
+struct AnthropicUsageTracker {
+    input_tokens: Option<u64>,
+    cache_creation_input_tokens: Option<u64>,
+    cache_read_input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    corrupted: bool,
+    saw_terminal_complete: bool,
+    error: Option<String>,
+}
+
+impl AnthropicUsageTracker {
+    fn mark_corrupted(&mut self) {
+        self.corrupted = true;
+        self.saw_terminal_complete = false;
+        if self.error.is_none() {
+            self.error = Some(malformed_usage_message());
+        }
+    }
+
+    fn absorb_field(target: &mut Option<u64>, raw: Option<&Value>) -> (Option<u64>, bool) {
+        let Some(raw) = raw else {
+            return (None, true);
+        };
+        let Some(v) = raw.as_u64() else {
+            return (None, false);
+        };
+        if target.is_some_and(|prev| v < prev) {
+            return (Some(v), false);
+        }
+        *target = Some(v);
+        (Some(v), true)
+    }
+
+    fn checked_total(&self) -> Option<u64> {
+        self.input_tokens
+            .unwrap_or(0)
+            .checked_add(self.cache_creation_input_tokens.unwrap_or(0))?
+            .checked_add(self.cache_read_input_tokens.unwrap_or(0))?
+            .checked_add(self.output_tokens.unwrap_or(0))
+    }
+
+    fn absorb(&mut self, value: &Value, mode: AnthropicUsageMode) {
+        if value.is_null() {
+            return;
+        }
+        let Some(usage) = value.as_object() else {
+            self.mark_corrupted();
+            return;
+        };
+        if usage.is_empty() {
+            return;
+        }
+        let (frame_in, in_ok) = Self::absorb_field(&mut self.input_tokens, usage.get("input_tokens"));
+        let (_, cc_ok) = Self::absorb_field(
+            &mut self.cache_creation_input_tokens,
+            usage.get("cache_creation_input_tokens"),
+        );
+        let (_, cr_ok) = Self::absorb_field(
+            &mut self.cache_read_input_tokens,
+            usage.get("cache_read_input_tokens"),
+        );
+        let (frame_out, out_ok) =
+            Self::absorb_field(&mut self.output_tokens, usage.get("output_tokens"));
+
+        let overflowed = self.checked_total().is_none();
+        let fields_ok = in_ok && cc_ok && cr_ok && out_ok && !overflowed;
+        if !fields_ok {
+            self.mark_corrupted();
+            return;
+        }
+
+        match mode {
+            AnthropicUsageMode::Json => {
+                if frame_in.is_some() && frame_out.is_some() && !self.corrupted {
+                    self.saw_terminal_complete = true;
+                } else {
+                    self.mark_corrupted();
+                }
+            }
+            AnthropicUsageMode::MessageStart => {}
+            AnthropicUsageMode::MessageDelta { has_stop_reason } => {
+                if has_stop_reason
+                    && !self.corrupted
+                    && frame_out.is_some()
+                    && self.input_tokens.is_some()
+                    && self.output_tokens.is_some()
+                {
+                    self.saw_terminal_complete = true;
+                }
+            }
+            AnthropicUsageMode::ErrorFrame => {}
+        }
+    }
+
+    fn known_usage(&self) -> Option<TokenUsage> {
+        if self.input_tokens.is_none()
+            && self.cache_creation_input_tokens.is_none()
+            && self.cache_read_input_tokens.is_none()
+            && self.output_tokens.is_none()
+        {
+            return None;
+        }
+        let input_tokens = self
+            .input_tokens
+            .unwrap_or(0)
+            .saturating_add(self.cache_creation_input_tokens.unwrap_or(0))
+            .saturating_add(self.cache_read_input_tokens.unwrap_or(0));
+        let output_tokens = self.output_tokens.unwrap_or(0);
+        let total_tokens = input_tokens.saturating_add(output_tokens);
+        Some(TokenUsage {
+            input_tokens,
+            output_tokens,
+            total_tokens,
+        })
+    }
+
+    fn is_complete(&self) -> bool {
+        !self.corrupted && self.saw_terminal_complete && self.known_usage().is_some()
+    }
+}
+
+fn normalize_anthropic_stop_reason(reason: &str) -> String {
+    match reason {
+        "tool_use" => "tool_calls".to_owned(),
+        "end_turn" => "stop".to_owned(),
+        "max_tokens" => "length".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+fn parse_anthropic_response_parsed(parsed: &Value) -> Result<ParsedTurn, ParseFailure> {
+    // Extract usage and stop_reason independently BEFORE validating content
+    // blocks or error envelopes so nested error.usage and known provider
+    // refusals/cutoffs are never discarded.
+    let has_error = parsed.get("error").is_some_and(|v| !v.is_null());
+    let mut tracker = AnthropicUsageTracker::default();
+    tracker.absorb(
+        &parsed["usage"],
+        if has_error {
+            AnthropicUsageMode::ErrorFrame
+        } else {
+            AnthropicUsageMode::Json
+        },
+    );
+    tracker.absorb(&parsed["message"]["usage"], AnthropicUsageMode::ErrorFrame);
+    tracker.absorb(&parsed["error"]["usage"], AnthropicUsageMode::ErrorFrame);
+    let usage = tracker.known_usage();
+    let usage_complete = !has_error && tracker.is_complete();
+    let usage_error = tracker.error;
+
+    let raw_stop_reason = parsed
+        .get("stop_reason")
+        .or_else(|| parsed.pointer("/message/stop_reason"))
+        .or_else(|| parsed.pointer("/delta/stop_reason"));
+    let (mut finish_reason, invalid_reason_err) = match parse_reason_field(raw_stop_reason, true) {
+        Ok(r) => (r, None),
+        Err(err) => (None, Some(err)),
+    };
+    if let Some(err_obj) = parsed.get("error").filter(|v| !v.is_null()) {
+        finish_reason =
+            pick_higher_priority_reason(finish_reason, extract_error_reason(err_obj, true));
+    }
+
+    if has_error {
+        let raw_msg = parsed
+            .pointer("/error/message")
+            .and_then(Value::as_str)
+            .unwrap_or("Anthropic request error.");
+        return Err(ParseFailure {
+            message: error_message_with_reason(raw_msg, finish_reason.as_deref()),
+            usage,
+            usage_complete: false,
+            finish_reason,
+        });
+    }
+    if let Some(err) = invalid_reason_err {
+        return Err(ParseFailure {
+            message: err,
+            usage,
+            usage_complete: false,
+            finish_reason,
+        });
+    }
+
+    let Some(blocks) = parsed.get("content").and_then(Value::as_array) else {
+        if is_refusal_reason(finish_reason.as_deref()) || is_length_reason(finish_reason.as_deref())
+        {
+            let refusal = (finish_reason.as_deref() == Some("refusal")).then(String::new);
+            return Ok(ParsedTurn {
+                turn: AgentTurnResponse {
+                    content: None,
+                    refusal,
+                    tool_calls: Vec::new(),
+                    finish_reason,
+                    usage,
+                    usage_complete,
+                },
+                usage_error,
+                terminal_conflict: false,
+                protocol_error: None,
+            });
+        }
+        return Err(ParseFailure {
+            message: "AI provider returned no content.".to_owned(),
+            usage,
+            usage_complete,
+            finish_reason,
+        });
+    };
 
     let mut text_parts = Vec::new();
     let mut tool_calls = Vec::new();
@@ -355,34 +893,116 @@ fn parse_anthropic_response(parsed: &Value) -> Result<AgentTurnResponse, String>
     }
 
     let content = (!text_parts.is_empty()).then(|| text_parts.join("\n"));
-    let finish_reason = parsed.get("stop_reason").and_then(Value::as_str).map(|r| match r {
-        "tool_use" => "tool_calls".to_owned(),
-        "end_turn" => "stop".to_owned(),
-        "max_tokens" => "length".to_owned(),
-        other => other.to_owned(),
-    });
-
     let refusal = (finish_reason.as_deref() == Some("refusal"))
         .then(|| content.clone().unwrap_or_default());
-    let usage = AnthropicUsage::default()
-        .absorb(&parsed["usage"])
-        .map_err(inline_error)?;
-    let usage_complete = usage.is_some();
 
-    Ok(AgentTurnResponse {
-        content,
-        refusal,
-        tool_calls,
-        finish_reason,
-        usage,
-        usage_complete,
+    Ok(ParsedTurn {
+        turn: AgentTurnResponse {
+            content,
+            refusal,
+            tool_calls,
+            finish_reason,
+            usage,
+            usage_complete,
+        },
+        usage_error,
+        terminal_conflict: false,
+        protocol_error: None,
     })
 }
 
-fn parse_openai_response(parsed: &Value) -> Result<AgentTurnResponse, String> {
-    let message = parsed
+#[cfg(test)]
+fn parse_anthropic_response(parsed: &Value) -> Result<AgentTurnResponse, String> {
+    let parsed_turn = parse_anthropic_response_parsed(parsed).map_err(|e| e.message)?;
+    if let Some(err) = parsed_turn.protocol_error {
+        return Err(err);
+    }
+    if parsed_turn.terminal_conflict {
+        return Err(conflict_terminal_message(
+            parsed_turn.turn.finish_reason.as_deref(),
+        ));
+    }
+    if parsed_turn.turn.is_refusal() || parsed_turn.turn.is_length_cutoff() {
+        return Ok(parsed_turn.turn);
+    }
+    if let Some(err) = parsed_turn.usage_error {
+        return Err(err);
+    }
+    Ok(parsed_turn.turn)
+}
+
+fn parse_openai_response_parsed(parsed: &Value) -> Result<ParsedTurn, ParseFailure> {
+    // Extract usage and finish_reason independently BEFORE validating message
+    // shape or error envelopes so nested error.usage and content_filter/length
+    // responses without a message object never lose reason or counters.
+    let has_error = parsed.get("error").is_some_and(|v| !v.is_null());
+    let mut tracker = OpenAiUsageTracker::default();
+    tracker.absorb(parsed, !has_error);
+    if let Some(err_obj) = parsed.get("error") {
+        tracker.absorb(err_obj, false);
+    }
+    let usage = tracker.known_usage();
+    let usage_complete = !has_error && tracker.is_complete();
+    let usage_error = tracker.error;
+
+    let (mut finish_reason, invalid_reason_err) =
+        match parse_reason_field(parsed.pointer("/choices/0/finish_reason"), false) {
+            Ok(r) => (r, None),
+            Err(err) => (None, Some(err)),
+        };
+    if let Some(err_obj) = parsed.get("error").filter(|v| !v.is_null()) {
+        finish_reason =
+            pick_higher_priority_reason(finish_reason, extract_error_reason(err_obj, false));
+    }
+
+    if has_error {
+        let raw_msg = parsed
+            .pointer("/error/message")
+            .and_then(Value::as_str)
+            .unwrap_or("AI provider error.");
+        return Err(ParseFailure {
+            message: error_message_with_reason(raw_msg, finish_reason.as_deref()),
+            usage,
+            usage_complete: false,
+            finish_reason,
+        });
+    }
+    if let Some(err) = invalid_reason_err {
+        return Err(ParseFailure {
+            message: err,
+            usage,
+            usage_complete: false,
+            finish_reason,
+        });
+    }
+
+    let Some(message) = parsed
         .pointer("/choices/0/message")
-        .ok_or_else(|| "AI provider returned no message.".to_owned())?;
+        .filter(|m| !m.is_null())
+    else {
+        if is_refusal_reason(finish_reason.as_deref()) || is_length_reason(finish_reason.as_deref())
+        {
+            return Ok(ParsedTurn {
+                turn: AgentTurnResponse {
+                    content: None,
+                    refusal: None,
+                    tool_calls: Vec::new(),
+                    finish_reason,
+                    usage,
+                    usage_complete,
+                },
+                usage_error,
+                terminal_conflict: false,
+                protocol_error: None,
+            });
+        }
+        return Err(ParseFailure {
+            message: "AI provider returned no message.".to_owned(),
+            usage,
+            usage_complete,
+            finish_reason,
+        });
+    };
 
     let content = message
         .get("content")
@@ -427,24 +1047,43 @@ fn parse_openai_response(parsed: &Value) -> Result<AgentTurnResponse, String> {
         }
     }
 
-    let mut finish_reason = parsed
-        .pointer("/choices/0/finish_reason")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
     if refusal.is_some() && matches!(finish_reason.as_deref(), None | Some("stop")) {
         finish_reason = Some("refusal".to_owned());
     }
-    let usage = chat_usage(parsed).map_err(inline_error)?;
-    let usage_complete = usage.is_some();
 
-    Ok(AgentTurnResponse {
-        content,
-        refusal,
-        tool_calls,
-        finish_reason,
-        usage,
-        usage_complete,
+    Ok(ParsedTurn {
+        turn: AgentTurnResponse {
+            content,
+            refusal,
+            tool_calls,
+            finish_reason,
+            usage,
+            usage_complete,
+        },
+        usage_error,
+        terminal_conflict: false,
+        protocol_error: None,
     })
+}
+
+#[cfg(test)]
+fn parse_openai_response(parsed: &Value) -> Result<AgentTurnResponse, String> {
+    let parsed_turn = parse_openai_response_parsed(parsed).map_err(|e| e.message)?;
+    if let Some(err) = parsed_turn.protocol_error {
+        return Err(err);
+    }
+    if parsed_turn.terminal_conflict {
+        return Err(conflict_terminal_message(
+            parsed_turn.turn.finish_reason.as_deref(),
+        ));
+    }
+    if parsed_turn.turn.is_refusal() || parsed_turn.turn.is_length_cutoff() {
+        return Ok(parsed_turn.turn);
+    }
+    if let Some(err) = parsed_turn.usage_error {
+        return Err(err);
+    }
+    Ok(parsed_turn.turn)
 }
 
 #[derive(Default)]
@@ -455,6 +1094,15 @@ struct PartialToolCall {
     extra_content: Option<Value>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum StreamPhase {
+    #[default]
+    BeforeStart,
+    Open,
+    Terminated,
+    Ended,
+}
+
 #[derive(Default)]
 struct OpenAiStreamAssembler {
     content: String,
@@ -462,34 +1110,132 @@ struct OpenAiStreamAssembler {
     saw_refusal: bool,
     tool_calls: std::collections::BTreeMap<usize, PartialToolCall>,
     finish_reason: Option<String>,
-    usage: Option<TokenUsage>,
-    saw_usage: bool,
+    terminal_conflict: bool,
+    phase: StreamPhase,
+    protocol_error: Option<String>,
+    usage_tracker: OpenAiUsageTracker,
     saw_event: bool,
+}
+
+fn openai_delta_has_payload(delta: &Value) -> bool {
+    delta
+        .get("role")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty())
+        || delta
+            .get("content")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty())
+        || match delta.get("refusal") {
+            Some(Value::String(s)) => !s.is_empty(),
+            Some(other) => !other.is_null(),
+            None => false,
+        }
+        || delta
+            .get("tool_calls")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| !arr.is_empty())
 }
 
 impl OpenAiStreamAssembler {
     fn feed_data(&mut self, data: &str) -> Result<(), String> {
         let trimmed = data.trim();
-        if trimmed.is_empty() || trimmed == "[DONE]" {
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        if trimmed == "[DONE]" {
+            if self.phase == StreamPhase::Ended {
+                if self.protocol_error.is_none() {
+                    self.protocol_error = Some(
+                        "No changes applied. AI provider emitted duplicate [DONE] markers."
+                            .to_owned(),
+                    );
+                }
+            } else {
+                self.phase = StreamPhase::Ended;
+            }
             return Ok(());
         }
         let parsed: Value = serde_json::from_str(trimmed)
             .map_err(|e| format!("AI provider returned invalid SSE JSON: {e}"))?;
-        if let Some(err) = parsed.pointer("/error/message").and_then(Value::as_str) {
-            return Err(err.to_owned());
+
+        let already_terminated = matches!(self.phase, StreamPhase::Terminated | StreamPhase::Ended);
+
+        // Extract any valid finish_reason (and reject non-string invalid types)
+        // plus usage counters BEFORE error/protocol checks so accounting and
+        // provider refusal/cutoff diagnostics are never lost.
+        match parse_reason_field(parsed.pointer("/choices/0/finish_reason"), false) {
+            Ok(Some(reason)) => {
+                record_stream_finish_reason(
+                    &mut self.finish_reason,
+                    &mut self.terminal_conflict,
+                    &reason,
+                );
+                if self.phase != StreamPhase::Ended {
+                    self.phase = StreamPhase::Terminated;
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                if self.protocol_error.is_none() {
+                    self.protocol_error = Some(err);
+                }
+            }
         }
+        if let Some(err_obj) = parsed.get("error").filter(|v| !v.is_null()) {
+            if let Some(reason) = extract_error_reason(err_obj, false) {
+                self.finish_reason =
+                    pick_higher_priority_reason(self.finish_reason.take(), Some(reason));
+            }
+            self.usage_tracker.absorb(&parsed, false);
+            self.usage_tracker.absorb(err_obj, false);
+            let raw_msg = err_obj
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("AI provider stream error.");
+            return Err(error_message_with_reason(
+                raw_msg,
+                self.finish_reason.as_deref(),
+            ));
+        }
+
         self.saw_event = true;
-        if let Some(usage) = chat_usage(&parsed).map_err(inline_error)? {
-            self.usage = Some(usage);
-            self.saw_usage = true;
+        if self.phase == StreamPhase::Ended {
+            self.usage_tracker.absorb(&parsed, false);
+            if self.protocol_error.is_none() {
+                self.protocol_error = Some(
+                    "No changes applied. AI provider emitted data after stream completion ([DONE])."
+                        .to_owned(),
+                );
+            }
+            return Ok(());
         }
+
         if let Some(choice) = parsed.pointer("/choices/0") {
-            if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str)
-                && !reason.is_empty()
-            {
-                self.finish_reason = Some(reason.to_owned());
+            if already_terminated && choice.get("message").is_some_and(|v| !v.is_null()) {
+                self.usage_tracker.absorb(&parsed, false);
+                if self.protocol_error.is_none() {
+                    self.protocol_error = Some(
+                        "No changes applied. AI provider started a new message after turn termination."
+                            .to_owned(),
+                    );
+                }
+                return Ok(());
             }
             if let Some(delta) = choice.get("delta") {
+                if already_terminated && openai_delta_has_payload(delta) {
+                    self.usage_tracker.absorb(&parsed, false);
+                    if self.protocol_error.is_none() {
+                        self.protocol_error = Some(
+                            "No changes applied. AI provider emitted late content or tool calls after turn termination."
+                                .to_owned(),
+                        );
+                    }
+                    return Ok(());
+                }
+                if self.phase == StreamPhase::BeforeStart {
+                    self.phase = StreamPhase::Open;
+                }
                 if let Some(text) = delta.get("content").and_then(Value::as_str) {
                     self.content.push_str(text);
                 }
@@ -520,7 +1266,9 @@ impl OpenAiStreamAssembler {
                         if let Some(name) = call.pointer("/function/name").and_then(Value::as_str) {
                             entry.name.push_str(name);
                         }
-                        if let Some(args) = call.pointer("/function/arguments").and_then(Value::as_str) {
+                        if let Some(args) =
+                            call.pointer("/function/arguments").and_then(Value::as_str)
+                        {
                             entry.arguments.push_str(args);
                         }
                         if let Some(extra) = call.get("extra_content").filter(|v| !v.is_null()) {
@@ -530,10 +1278,12 @@ impl OpenAiStreamAssembler {
                 }
             }
         }
+        self.usage_tracker
+            .absorb(&parsed, self.finish_reason.is_some() && self.protocol_error.is_none());
         Ok(())
     }
 
-    fn finish(self) -> Result<AgentTurnResponse, String> {
+    fn finish_parsed(self) -> Result<ParsedTurn, String> {
         if !self.saw_event {
             return Err("AI provider returned an empty stream.".to_owned());
         }
@@ -573,15 +1323,44 @@ impl OpenAiStreamAssembler {
                 extra_content: call.extra_content,
             })
             .collect();
-        let usage_complete = self.saw_usage && self.usage.is_some();
-        Ok(AgentTurnResponse {
-            content,
-            refusal,
-            tool_calls,
-            finish_reason,
-            usage: self.usage,
-            usage_complete,
+        let usage = self.usage_tracker.known_usage();
+        let usage_complete = !self.terminal_conflict
+            && self.protocol_error.is_none()
+            && self.usage_tracker.is_complete();
+        let usage_error = self.usage_tracker.error;
+        Ok(ParsedTurn {
+            turn: AgentTurnResponse {
+                content,
+                refusal,
+                tool_calls,
+                finish_reason,
+                usage,
+                usage_complete,
+            },
+            usage_error,
+            terminal_conflict: self.terminal_conflict,
+            protocol_error: self.protocol_error,
         })
+    }
+
+    #[cfg(test)]
+    fn finish(self) -> Result<AgentTurnResponse, String> {
+        let parsed = self.finish_parsed()?;
+        if let Some(err) = parsed.protocol_error {
+            return Err(err);
+        }
+        if parsed.terminal_conflict {
+            return Err(conflict_terminal_message(
+                parsed.turn.finish_reason.as_deref(),
+            ));
+        }
+        if parsed.turn.is_refusal() || parsed.turn.is_length_cutoff() {
+            return Ok(parsed.turn);
+        }
+        if let Some(err) = parsed.usage_error {
+            return Err(err);
+        }
+        Ok(parsed.turn)
     }
 }
 
@@ -599,9 +1378,11 @@ enum AnthropicStreamBlock {
 struct AnthropicStreamAssembler {
     blocks: std::collections::BTreeMap<usize, AnthropicStreamBlock>,
     finish_reason: Option<String>,
-    counters: AnthropicUsage,
-    usage: Option<TokenUsage>,
-    saw_delta_usage: bool,
+    terminal_conflict: bool,
+    phase: StreamPhase,
+    saw_message_start: bool,
+    protocol_error: Option<String>,
+    usage_tracker: AnthropicUsageTracker,
     saw_event: bool,
 }
 
@@ -614,30 +1395,114 @@ impl AnthropicStreamAssembler {
         let parsed: Value = serde_json::from_str(trimmed)
             .map_err(|e| format!("AI provider returned invalid SSE JSON: {e}"))?;
         let event_type = parsed.get("type").and_then(Value::as_str).unwrap_or("");
+        if event_type == "ping" {
+            return Ok(());
+        }
+        if event_type == "error" || parsed.get("error").is_some_and(|v| !v.is_null()) {
+            let top_reason = parsed
+                .pointer("/delta/stop_reason")
+                .or_else(|| parsed.pointer("/message/stop_reason"))
+                .or_else(|| parsed.get("stop_reason"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(normalize_anthropic_stop_reason);
+            let err_reason = parsed
+                .get("error")
+                .and_then(|e| extract_error_reason(e, true));
+            let combined = pick_higher_priority_reason(top_reason, err_reason);
+            if let Some(reason) = combined {
+                self.finish_reason =
+                    pick_higher_priority_reason(self.finish_reason.take(), Some(reason));
+            }
+            self.usage_tracker
+                .absorb(&parsed["usage"], AnthropicUsageMode::ErrorFrame);
+            self.usage_tracker
+                .absorb(&parsed["message"]["usage"], AnthropicUsageMode::ErrorFrame);
+            self.usage_tracker
+                .absorb(&parsed["error"]["usage"], AnthropicUsageMode::ErrorFrame);
+            let raw_msg = parsed
+                .pointer("/error/message")
+                .and_then(Value::as_str)
+                .unwrap_or("Anthropic stream error.");
+            return Err(error_message_with_reason(
+                raw_msg,
+                self.finish_reason.as_deref(),
+            ));
+        }
+
+        if self.phase == StreamPhase::Ended {
+            self.usage_tracker
+                .absorb(&parsed["usage"], AnthropicUsageMode::ErrorFrame);
+            self.usage_tracker
+                .absorb(&parsed["message"]["usage"], AnthropicUsageMode::ErrorFrame);
+            if self.protocol_error.is_none() {
+                self.protocol_error = Some(
+                    "No changes applied. AI provider emitted events after message_stop.".to_owned(),
+                );
+            }
+            return Ok(());
+        }
+
+        let already_terminated = self.phase == StreamPhase::Terminated;
         match event_type {
-            "error" => {
-                let msg = parsed
-                    .pointer("/error/message")
-                    .and_then(Value::as_str)
-                    .unwrap_or("Anthropic stream error.");
-                return Err(msg.to_owned());
+            "message_stop" => {
+                self.saw_event = true;
+                self.phase = StreamPhase::Ended;
             }
             "message_start" => {
                 self.saw_event = true;
-                if let Some(reason) = parsed.pointer("/message/stop_reason").and_then(Value::as_str)
-                    && !reason.is_empty()
-                {
-                    self.finish_reason = Some(match reason {
-                        "tool_use" => "tool_calls".to_owned(),
-                        "end_turn" => "stop".to_owned(),
-                        "max_tokens" => "length".to_owned(),
-                        other => other.to_owned(),
-                    });
+                match parse_reason_field(parsed.pointer("/message/stop_reason"), true) {
+                    Ok(Some(normalized)) => {
+                        record_stream_finish_reason(
+                            &mut self.finish_reason,
+                            &mut self.terminal_conflict,
+                            &normalized,
+                        );
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        if self.protocol_error.is_none() {
+                            self.protocol_error = Some(err);
+                        }
+                    }
                 }
-                self.usage = self.counters.absorb(&parsed["message"]["usage"]).map_err(inline_error)?;
+                if self.phase != StreamPhase::BeforeStart || self.saw_message_start {
+                    // Reject duplicate/restarted logical messages whether before
+                    // or after termination while preserving monotonic known usage.
+                    self.usage_tracker.absorb(
+                        &parsed["message"]["usage"],
+                        AnthropicUsageMode::ErrorFrame,
+                    );
+                    if self.protocol_error.is_none() {
+                        self.protocol_error = Some(
+                            "No changes applied. AI provider started a duplicate message within a single response stream."
+                                .to_owned(),
+                        );
+                    }
+                    return Ok(());
+                }
+                self.saw_message_start = true;
+                self.phase = if self.finish_reason.is_some() {
+                    StreamPhase::Terminated
+                } else {
+                    StreamPhase::Open
+                };
+                self.usage_tracker
+                    .absorb(&parsed["message"]["usage"], AnthropicUsageMode::MessageStart);
             }
             "content_block_start" => {
                 self.saw_event = true;
+                if already_terminated {
+                    if self.protocol_error.is_none() {
+                        self.protocol_error = Some(
+                            "No changes applied. AI provider emitted late content or tool blocks after turn termination."
+                                .to_owned(),
+                        );
+                    }
+                    return Ok(());
+                }
+                self.phase = StreamPhase::Open;
                 let idx = parsed
                     .get("index")
                     .and_then(Value::as_u64)
@@ -685,6 +1550,16 @@ impl AnthropicStreamAssembler {
             }
             "content_block_delta" => {
                 self.saw_event = true;
+                if already_terminated {
+                    if self.protocol_error.is_none() {
+                        self.protocol_error = Some(
+                            "No changes applied. AI provider emitted late content or tool deltas after turn termination."
+                                .to_owned(),
+                        );
+                    }
+                    return Ok(());
+                }
+                self.phase = StreamPhase::Open;
                 let idx = parsed
                     .get("index")
                     .and_then(Value::as_u64)
@@ -718,31 +1593,53 @@ impl AnthropicStreamAssembler {
                     }
                 }
             }
-            "message_delta" => {
+            "content_block_stop" => {
                 self.saw_event = true;
-                if let Some(reason) = parsed.pointer("/delta/stop_reason").and_then(Value::as_str) {
-                    self.finish_reason = Some(match reason {
-                        "tool_use" => "tool_calls".to_owned(),
-                        "end_turn" => "stop".to_owned(),
-                        "max_tokens" => "length".to_owned(),
-                        other => other.to_owned(),
-                    });
-                }
-                let delta_has_output = parsed
-                    .pointer("/usage/output_tokens")
-                    .and_then(Value::as_u64)
-                    .is_some();
-                self.usage = self.counters.absorb(&parsed["usage"]).map_err(inline_error)?;
-                if delta_has_output && self.usage.is_some() {
-                    self.saw_delta_usage = true;
+                if self.phase == StreamPhase::BeforeStart {
+                    self.phase = StreamPhase::Open;
                 }
             }
-            _ => {}
+            "message_delta" => {
+                self.saw_event = true;
+                match parse_reason_field(parsed.pointer("/delta/stop_reason"), true) {
+                    Ok(Some(normalized)) => {
+                        record_stream_finish_reason(
+                            &mut self.finish_reason,
+                            &mut self.terminal_conflict,
+                            &normalized,
+                        );
+                        self.phase = StreamPhase::Terminated;
+                    }
+                    Ok(None) => {
+                        if self.phase == StreamPhase::BeforeStart {
+                            self.phase = StreamPhase::Open;
+                        }
+                    }
+                    Err(err) => {
+                        if self.protocol_error.is_none() {
+                            self.protocol_error = Some(err);
+                        }
+                    }
+                }
+                self.usage_tracker.absorb(
+                    &parsed["usage"],
+                    AnthropicUsageMode::MessageDelta {
+                        has_stop_reason: self.finish_reason.is_some()
+                            && self.protocol_error.is_none(),
+                    },
+                );
+            }
+            _ => {
+                self.usage_tracker
+                    .absorb(&parsed["usage"], AnthropicUsageMode::ErrorFrame);
+                self.usage_tracker
+                    .absorb(&parsed["message"]["usage"], AnthropicUsageMode::ErrorFrame);
+            }
         }
         Ok(())
     }
 
-    fn finish(self) -> Result<AgentTurnResponse, String> {
+    fn finish_parsed(self) -> Result<ParsedTurn, String> {
         if !self.saw_event {
             return Err("AI provider returned an empty stream.".to_owned());
         }
@@ -787,15 +1684,44 @@ impl AnthropicStreamAssembler {
         let content = (!text_parts.is_empty()).then(|| text_parts.join("\n"));
         let refusal = (self.finish_reason.as_deref() == Some("refusal"))
             .then(|| content.clone().unwrap_or_default());
-        let usage_complete = self.saw_delta_usage && self.usage.is_some();
-        Ok(AgentTurnResponse {
-            content,
-            refusal,
-            tool_calls,
-            finish_reason: self.finish_reason,
-            usage: self.usage,
-            usage_complete,
+        let usage = self.usage_tracker.known_usage();
+        let usage_complete = !self.terminal_conflict
+            && self.protocol_error.is_none()
+            && self.usage_tracker.is_complete();
+        let usage_error = self.usage_tracker.error;
+        Ok(ParsedTurn {
+            turn: AgentTurnResponse {
+                content,
+                refusal,
+                tool_calls,
+                finish_reason: self.finish_reason,
+                usage,
+                usage_complete,
+            },
+            usage_error,
+            terminal_conflict: self.terminal_conflict,
+            protocol_error: self.protocol_error,
         })
+    }
+
+    #[cfg(test)]
+    fn finish(self) -> Result<AgentTurnResponse, String> {
+        let parsed = self.finish_parsed()?;
+        if let Some(err) = parsed.protocol_error {
+            return Err(err);
+        }
+        if parsed.terminal_conflict {
+            return Err(conflict_terminal_message(
+                parsed.turn.finish_reason.as_deref(),
+            ));
+        }
+        if parsed.turn.is_refusal() || parsed.turn.is_length_cutoff() {
+            return Ok(parsed.turn);
+        }
+        if let Some(err) = parsed.usage_error {
+            return Err(err);
+        }
+        Ok(parsed.turn)
     }
 }
 
@@ -913,19 +1839,14 @@ pub async fn run_tool_turn_accounted(
                 Ok(Some(batch)) => batch,
                 Ok(None) => break,
                 Err(error) => {
-                    let (usage, complete, reason) = if provider == ProviderId::Anthropic {
-                        (
-                            anthropic.usage,
-                            anthropic.saw_delta_usage && anthropic.finish_reason.is_some() && anthropic.usage.is_some(),
-                            anthropic.finish_reason,
-                        )
+                    let (usage, reason) = if provider == ProviderId::Anthropic {
+                        (anthropic.usage_tracker.known_usage(), anthropic.finish_reason)
                     } else {
-                        (
-                            openai.usage,
-                            openai.saw_usage && openai.finish_reason.is_some() && openai.usage.is_some(),
-                            openai.finish_reason,
-                        )
+                        (openai.usage_tracker.known_usage(), openai.finish_reason)
                     };
+                    let clean_reason = reason
+                        .as_deref()
+                        .map(|r| crate::scrub_diagnostic_reply(r, Some(key)));
                     let msg = if cancellation.is_cancelled() {
                         "Cancelled.".to_owned()
                     } else if saw_key_in_wire {
@@ -933,7 +1854,7 @@ pub async fn run_tool_turn_accounted(
                     } else {
                         crate::scrub_diagnostic_reply(&inline_error(error), Some(key))
                     };
-                    return Err(TurnFailure::charged(msg, usage, complete, reason));
+                    return Err(TurnFailure::charged(msg, usage, false, clean_reason));
                 }
             };
             for frame in batch {
@@ -946,57 +1867,78 @@ pub async fn run_tool_turn_accounted(
                     openai.feed_data(&frame.data)
                 };
                 if let Err(detail) = feed_result {
-                    let (usage, complete, reason) = if provider == ProviderId::Anthropic {
-                        (
-                            anthropic.usage,
-                            anthropic.saw_delta_usage && anthropic.finish_reason.is_some() && anthropic.usage.is_some(),
-                            anthropic.finish_reason,
-                        )
+                    let (usage, reason) = if provider == ProviderId::Anthropic {
+                        (anthropic.usage_tracker.known_usage(), anthropic.finish_reason)
                     } else {
-                        (
-                            openai.usage,
-                            openai.saw_usage && openai.finish_reason.is_some() && openai.usage.is_some(),
-                            openai.finish_reason,
-                        )
+                        (openai.usage_tracker.known_usage(), openai.finish_reason)
                     };
+                    let clean_reason = reason
+                        .as_deref()
+                        .map(|r| crate::scrub_diagnostic_reply(r, Some(key)));
                     let msg = if saw_key_in_wire || key.appears_in(&detail) {
                         "AI provider returned a credential in its response.".to_owned()
                     } else {
                         crate::scrub_diagnostic_reply(&detail, Some(key))
                     };
-                    return Err(TurnFailure::charged(msg, usage, complete, reason));
+                    return Err(TurnFailure::charged(msg, usage, false, clean_reason));
                 }
             }
         }
-        let (partial_usage, partial_complete, partial_reason) = if provider == ProviderId::Anthropic {
+        let (partial_usage, partial_reason) = if provider == ProviderId::Anthropic {
             (
-                anthropic.usage,
-                anthropic.saw_delta_usage && anthropic.finish_reason.is_some() && anthropic.usage.is_some(),
+                anthropic.usage_tracker.known_usage(),
                 anthropic.finish_reason.clone(),
             )
         } else {
             (
-                openai.usage,
-                openai.saw_usage && openai.finish_reason.is_some() && openai.usage.is_some(),
+                openai.usage_tracker.known_usage(),
                 openai.finish_reason.clone(),
             )
         };
         let turn = if provider == ProviderId::Anthropic {
-            anthropic.finish()
+            anthropic.finish_parsed()
         } else {
-            openai.finish()
+            openai.finish_parsed()
         };
         return match turn {
-            Ok(turn) => {
+            Ok(ParsedTurn {
+                turn,
+                usage_error,
+                terminal_conflict,
+                protocol_error,
+            }) => {
+                let clean_reason = turn
+                    .finish_reason
+                    .as_deref()
+                    .map(|r| crate::scrub_diagnostic_reply(r, Some(key)));
                 if saw_key_in_wire || turn_contains_key(&turn, key) {
-                    let clean_reason = turn
-                        .finish_reason
-                        .as_deref()
-                        .map(|r| crate::scrub_diagnostic_reply(r, Some(key)));
                     Err(TurnFailure::charged(
                         "AI provider returned a credential in its response.",
                         turn.usage,
                         turn.usage_complete,
+                        clean_reason,
+                    ))
+                } else if let Some(err) = protocol_error {
+                    Err(TurnFailure::charged(
+                        crate::scrub_diagnostic_reply(&err, Some(key)),
+                        turn.usage,
+                        false,
+                        clean_reason,
+                    ))
+                } else if terminal_conflict {
+                    Err(TurnFailure::charged(
+                        conflict_terminal_message(clean_reason.as_deref()),
+                        turn.usage,
+                        false,
+                        clean_reason,
+                    ))
+                } else if turn.is_refusal() || turn.is_length_cutoff() {
+                    Ok(turn)
+                } else if let Some(err) = usage_error {
+                    Err(TurnFailure::charged(
+                        crate::scrub_diagnostic_reply(&err, Some(key)),
+                        turn.usage,
+                        false,
                         clean_reason,
                     ))
                 } else {
@@ -1012,7 +1954,7 @@ pub async fn run_tool_turn_accounted(
                 let clean_reason = partial_reason
                     .as_deref()
                     .map(|r| crate::scrub_diagnostic_reply(r, Some(key)));
-                Err(TurnFailure::charged(msg, partial_usage, partial_complete, clean_reason))
+                Err(TurnFailure::charged(msg, partial_usage, false, clean_reason))
             }
         };
     }
@@ -1035,44 +1977,70 @@ pub async fn run_tool_turn_accounted(
     })?;
     let json_has_key = raw_has_key || key.appears_in(&parsed.to_string());
     let turn_res = if provider == ProviderId::Anthropic {
-        parse_anthropic_response(&parsed)
+        parse_anthropic_response_parsed(&parsed)
     } else {
-        parse_openai_response(&parsed)
-    };
-    let fallback_usage = if provider == ProviderId::Anthropic {
-        AnthropicUsage::default().absorb(&parsed["usage"]).ok().flatten()
-    } else {
-        chat_usage(&parsed).ok().flatten()
+        parse_openai_response_parsed(&parsed)
     };
     match turn_res {
-        Ok(turn) => {
+        Ok(ParsedTurn {
+            turn,
+            usage_error,
+            terminal_conflict,
+            protocol_error,
+        }) => {
+            let clean_reason = turn
+                .finish_reason
+                .as_deref()
+                .map(|r| crate::scrub_diagnostic_reply(r, Some(key)));
             if json_has_key || turn_contains_key(&turn, key) {
-                let clean_reason = turn
-                    .finish_reason
-                    .as_deref()
-                    .map(|r| crate::scrub_diagnostic_reply(r, Some(key)));
-                let merged_usage = turn.usage.or(fallback_usage);
                 Err(TurnFailure::charged(
                     "AI provider returned a credential in its response.",
-                    merged_usage,
-                    turn.usage_complete || fallback_usage.is_some(),
+                    turn.usage,
+                    turn.usage_complete,
+                    clean_reason,
+                ))
+            } else if let Some(err) = protocol_error {
+                Err(TurnFailure::charged(
+                    crate::scrub_diagnostic_reply(&err, Some(key)),
+                    turn.usage,
+                    false,
+                    clean_reason,
+                ))
+            } else if terminal_conflict {
+                Err(TurnFailure::charged(
+                    conflict_terminal_message(clean_reason.as_deref()),
+                    turn.usage,
+                    false,
+                    clean_reason,
+                ))
+            } else if turn.is_refusal() || turn.is_length_cutoff() {
+                Ok(turn)
+            } else if let Some(err) = usage_error {
+                Err(TurnFailure::charged(
+                    crate::scrub_diagnostic_reply(&err, Some(key)),
+                    turn.usage,
+                    false,
                     clean_reason,
                 ))
             } else {
                 Ok(turn)
             }
         }
-        Err(detail) => {
-            let msg = if json_has_key || key.appears_in(&detail) {
+        Err(failure) => {
+            let msg = if json_has_key || key.appears_in(&failure.message) {
                 "AI provider returned a credential in its response.".to_owned()
             } else {
-                crate::scrub_diagnostic_reply(&detail, Some(key))
+                crate::scrub_diagnostic_reply(&failure.message, Some(key))
             };
+            let clean_reason = failure
+                .finish_reason
+                .as_deref()
+                .map(|r| crate::scrub_diagnostic_reply(r, Some(key)));
             Err(TurnFailure::charged(
                 msg,
-                fallback_usage,
-                fallback_usage.is_some(),
-                None,
+                failure.usage,
+                failure.usage_complete,
+                clean_reason,
             ))
         }
     }
@@ -1834,6 +2802,852 @@ mod tests {
         let mut flat_spend = crate::LlmSpend::new(&flat_settings);
         flat_spend.record_accounted(err.usage, err.usage_complete);
         assert_eq!(flat_spend.stop_before("variation 2"), None);
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn malformed_terminal_usage_preserves_reason_and_latches_spending_cap() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let responses = [
+                // 1. Anthropic SSE: message_start (600/0) -> interim message_delta (stop_reason: null, output_tokens: 1)
+                //    -> terminal message_delta (stop_reason: "refusal", malformed output_tokens: "unknown").
+                (
+                    "text/event-stream",
+                    concat!(
+                        "event: message_start\n",
+                        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"stop_reason\":null,\"usage\":{\"input_tokens\":600,\"output_tokens\":0}}}\n\n",
+                        "event: message_delta\n",
+                        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":null},\"usage\":{\"output_tokens\":1}}\n\n",
+                        "event: message_delta\n",
+                        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"},\"usage\":{\"output_tokens\":\"unknown\"}}\n\n",
+                        "event: message_stop\n",
+                        "data: {\"type\":\"message_stop\"}\n\n"
+                    ),
+                ),
+                // 2. OpenAI JSON length cutoff with malformed usage.
+                (
+                    "application/json",
+                    r#"{"choices":[{"finish_reason":"length","message":{"role":"assistant","content":"Partial"}}],"usage":{"prompt_tokens":500,"completion_tokens":"unknown"}}"#,
+                ),
+                // 3. Same-frame OpenAI SSE content_filter with malformed usage.
+                (
+                    "text/event-stream",
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"\"},\"finish_reason\":\"content_filter\"}],\"usage\":{\"prompt_tokens\":\"bad\",\"completion_tokens\":\"bad\"}}\n\ndata: [DONE]\n\n",
+                ),
+                // 4. Anthropic JSON max_tokens with malformed usage.
+                (
+                    "application/json",
+                    r#"{"stop_reason":"max_tokens","content":[{"type":"text","text":"Cut off"}],"usage":{"input_tokens":400,"output_tokens":"unknown"}}"#,
+                ),
+                // 5. Normal OpenAI SSE stop with valid interim usage then malformed terminal usage.
+                (
+                    "text/event-stream",
+                    concat!(
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"Done.\"},\"finish_reason\":null}],\"usage\":{\"prompt_tokens\":600,\"completion_tokens\":1,\"total_tokens\":601}}\n\n",
+                        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":600,\"completion_tokens\":\"unknown\"}}\n\n",
+                        "data: [DONE]\n\n"
+                    ),
+                ),
+                // 6. Anthropic SSE refusal + credential echo + malformed terminal usage.
+                (
+                    "text/event-stream",
+                    concat!(
+                        "event: message_start\n",
+                        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_2\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"stop_reason\":null,\"usage\":{\"input_tokens\":600,\"output_tokens\":0}}}\n\n",
+                        "event: content_block_start\n",
+                        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+                        "event: content_block_delta\n",
+                        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Leaked sk-malformed-cap-key-99\"}}\n\n",
+                        "event: message_delta\n",
+                        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"},\"usage\":{\"output_tokens\":\"unknown\"}}\n\n",
+                        "event: message_stop\n",
+                        "data: {\"type\":\"message_stop\"}\n\n"
+                    ),
+                ),
+            ];
+            for (ctype, body) in responses {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let mut ant_settings = ProviderSettings::default();
+        ant_settings.endpoint = Some(format!("http://{addr}/v1"));
+        ant_settings.model = "claude-sonnet-4-5".into();
+        ant_settings.spending_limit_usd = 0.01;
+        ant_settings.pricing = Some(crate::ModelPricing {
+            model: "claude-sonnet-4-5".into(),
+            input_usd_per_million: 1.0,
+            output_usd_per_million: 1000.0,
+            request_usd: 0.0,
+            image_usd: 0.0,
+        });
+        let mut oa_settings = ant_settings.clone();
+        oa_settings.model = "gpt-5-mini".into();
+        oa_settings.pricing.as_mut().unwrap().model = "gpt-5-mini".into();
+        let key = ApiKey::new("sk-malformed-cap-key-99".into()).unwrap();
+        let msgs = [json!({"role": "user", "content": "Edit"})];
+
+        // 1. Anthropic SSE interim delta + malformed terminal refusal
+        let t1 = run_tool_turn_accounted(
+            ProviderId::Anthropic,
+            &ant_settings,
+            &key,
+            "s1",
+            &msgs,
+            &[],
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert!(t1.is_refusal());
+        assert_eq!(t1.finish_reason.as_deref(), Some("refusal"));
+        assert_eq!(
+            t1.usage,
+            Some(TokenUsage { input_tokens: 600, output_tokens: 1, total_tokens: 601 })
+        );
+        assert!(!t1.usage_complete, "malformed terminal counter must not mark usage complete");
+        let mut spend = crate::LlmSpend::new(&ant_settings);
+        spend.record_accounted(t1.usage, t1.usage_complete);
+        assert!(spend.stop_before("variation 2").is_some());
+
+        // 2. OpenAI JSON length + malformed usage
+        let t2 = run_tool_turn_accounted(
+            ProviderId::Custom,
+            &oa_settings,
+            &key,
+            "s2",
+            &msgs,
+            &[],
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert!(t2.is_length_cutoff());
+        assert_eq!(t2.finish_reason.as_deref(), Some("length"));
+        assert_eq!(t2.usage.map(|u| u.input_tokens), Some(500));
+        assert!(!t2.usage_complete);
+
+        // 3. Same-frame OpenAI SSE content_filter + malformed usage
+        let t3 = run_tool_turn_accounted(
+            ProviderId::Custom,
+            &oa_settings,
+            &key,
+            "s3",
+            &msgs,
+            &[],
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert!(t3.is_refusal());
+        assert_eq!(t3.finish_reason.as_deref(), Some("content_filter"));
+        assert!(!t3.usage_complete);
+
+        // 4. Anthropic JSON max_tokens + malformed usage
+        let t4 = run_tool_turn_accounted(
+            ProviderId::Anthropic,
+            &ant_settings,
+            &key,
+            "s4",
+            &msgs,
+            &[],
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert!(t4.is_length_cutoff());
+        assert_eq!(t4.finish_reason.as_deref(), Some("length"));
+        assert_eq!(t4.usage.map(|u| u.input_tokens), Some(400));
+        assert!(!t4.usage_complete);
+
+        // 5. Normal OpenAI SSE stop with malformed terminal usage fails closed, preserves subtotal & stop reason
+        let e5 = run_tool_turn_accounted(
+            ProviderId::Custom,
+            &oa_settings,
+            &key,
+            "s5",
+            &msgs,
+            &[],
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(e5.charged);
+        assert!(!e5.usage_complete);
+        assert_eq!(e5.finish_reason.as_deref(), Some("stop"));
+        assert_eq!(e5.usage.map(|u| u.total_tokens), Some(601));
+
+        // 6. Anthropic SSE credential echo + malformed terminal usage scrubs key and latches incomplete usage
+        let e6 = run_tool_turn_accounted(
+            ProviderId::Anthropic,
+            &ant_settings,
+            &key,
+            "s6",
+            &msgs,
+            &[],
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(e6.charged);
+        assert!(!e6.usage_complete);
+        assert_eq!(e6.finish_reason.as_deref(), Some("refusal"));
+        assert!(!e6.message.contains("sk-malformed-cap-key-99"));
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn valid_terminal_counters_are_merged_when_sibling_counter_is_malformed_or_missing() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let responses = [
+                // 1. Exact Codex V4 repro: OpenAI SSE interim {600, 1} -> terminal length {prompt_tokens:"unknown", completion_tokens:50}
+                (
+                    "text/event-stream",
+                    concat!(
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"Part 1\"},\"finish_reason\":null}],\"usage\":{\"prompt_tokens\":600,\"completion_tokens\":1,\"total_tokens\":601}}\n\n",
+                        "data: {\"choices\":[{\"delta\":{\"content\":\" Part 2\"},\"finish_reason\":\"length\"}],\"usage\":{\"prompt_tokens\":\"unknown\",\"completion_tokens\":50}}\n\n",
+                        "data: [DONE]\n\n"
+                    ),
+                ),
+                // 2. Input-only Anthropic message_start (no output_tokens) + malformed terminal output_tokens
+                (
+                    "text/event-stream",
+                    concat!(
+                        "event: message_start\n",
+                        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m_in\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"stop_reason\":null,\"usage\":{\"input_tokens\":600}}}\n\n",
+                        "event: message_delta\n",
+                        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"},\"usage\":{\"output_tokens\":\"unknown\"}}\n\n",
+                        "event: message_stop\n",
+                        "data: {\"type\":\"message_stop\"}\n\n"
+                    ),
+                ),
+                // 3. Input-only Anthropic JSON (missing output_tokens) with max_tokens
+                (
+                    "application/json",
+                    r#"{"stop_reason":"max_tokens","content":[{"type":"text","text":"Truncated"}],"usage":{"input_tokens":750}}"#,
+                ),
+            ];
+            for (ctype, body) in responses {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let mut oa_settings = ProviderSettings::default();
+        oa_settings.endpoint = Some(format!("http://{addr}/v1"));
+        oa_settings.model = "gpt-5-mini".into();
+        oa_settings.spending_limit_usd = 0.01;
+        oa_settings.pricing = Some(crate::ModelPricing {
+            model: "gpt-5-mini".into(),
+            input_usd_per_million: 1.0,
+            output_usd_per_million: 1000.0,
+            request_usd: 0.0,
+            image_usd: 0.0,
+        });
+        let mut ant_settings = oa_settings.clone();
+        ant_settings.model = "claude-sonnet-4-5".into();
+        ant_settings.pricing.as_mut().unwrap().model = "claude-sonnet-4-5".into();
+        let key = ApiKey::new("sk-merge-counters-key".into()).unwrap();
+        let msgs = [json!({"role": "user", "content": "Edit"})];
+
+        // 1. OpenAI SSE: 600 input (from interim) + 50 output (from terminal) = 650 total => $0.0506!
+        let t1 = run_tool_turn_accounted(
+            ProviderId::Custom,
+            &oa_settings,
+            &key,
+            "m1",
+            &msgs,
+            &[],
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert!(t1.is_length_cutoff());
+        assert_eq!(t1.finish_reason.as_deref(), Some("length"));
+        assert!(!t1.usage_complete);
+        assert_eq!(
+            t1.usage,
+            Some(TokenUsage {
+                input_tokens: 600,
+                output_tokens: 50,
+                total_tokens: 650,
+            })
+        );
+        let cost = oa_settings.usage_cost_usd(t1.usage.unwrap()).unwrap();
+        assert!((cost - 0.0506).abs() < 1e-6, "expected $0.0506 known spend, got ${cost:.6}");
+        let mut spend = crate::LlmSpend::new(&oa_settings);
+        spend.record_accounted(t1.usage, t1.usage_complete);
+        assert!(spend.stop_before("variation 2").is_some());
+
+        // 2. Anthropic SSE input-only message_start + malformed terminal output_tokens preserves 600 input
+        let t2 = run_tool_turn_accounted(
+            ProviderId::Anthropic,
+            &ant_settings,
+            &key,
+            "m2",
+            &msgs,
+            &[],
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert!(t2.is_refusal());
+        assert!(!t2.usage_complete);
+        assert_eq!(
+            t2.usage,
+            Some(TokenUsage {
+                input_tokens: 600,
+                output_tokens: 0,
+                total_tokens: 600,
+            })
+        );
+
+        // 3. Anthropic JSON input-only preserves 750 input and marks usage_complete=false
+        let t3 = run_tool_turn_accounted(
+            ProviderId::Anthropic,
+            &ant_settings,
+            &key,
+            "m3",
+            &msgs,
+            &[],
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert!(t3.is_length_cutoff());
+        assert!(!t3.usage_complete);
+        assert_eq!(
+            t3.usage,
+            Some(TokenUsage {
+                input_tokens: 750,
+                output_tokens: 0,
+                total_tokens: 750,
+            })
+        );
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn unified_ledger_rejects_decreasing_counters_preserves_messageless_filter_and_error_frame_usage() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let responses = [
+                // 1. Codex V5 repro: decreasing cumulative OpenAI SSE counters 600/50/650 -> 600/1/601
+                (
+                    "text/event-stream",
+                    concat!(
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"Part\"},\"finish_reason\":null}],\"usage\":{\"prompt_tokens\":600,\"completion_tokens\":50,\"total_tokens\":650}}\n\n",
+                        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}],\"usage\":{\"prompt_tokens\":600,\"completion_tokens\":1,\"total_tokens\":601}}\n\n",
+                        "data: [DONE]\n\n"
+                    ),
+                ),
+                // 2. Codex V5 zero-reset decreasing Anthropic SSE counters 600/50 -> 600/0
+                (
+                    "text/event-stream",
+                    concat!(
+                        "event: message_start\n",
+                        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m_dec\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"stop_reason\":null,\"usage\":{\"input_tokens\":600,\"output_tokens\":50}}}\n\n",
+                        "event: message_delta\n",
+                        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"},\"usage\":{\"output_tokens\":0}}\n\n",
+                        "event: message_stop\n",
+                        "data: {\"type\":\"message_stop\"}\n\n"
+                    ),
+                ),
+                // 3. Codex sweep repro: OpenAI JSON choices:[{finish_reason:"content_filter"}] with NO message field + valid usage 600/50
+                (
+                    "application/json",
+                    r#"{"choices":[{"finish_reason":"content_filter"}],"usage":{"prompt_tokens":600,"completion_tokens":50,"total_tokens":650}}"#,
+                ),
+                // 4. Anthropic JSON stop_reason:"refusal" with NO content array + valid usage 600/50
+                (
+                    "application/json",
+                    r#"{"stop_reason":"refusal","usage":{"input_tokens":600,"output_tokens":50}}"#,
+                ),
+                // 5. Codex sweep repro: OpenAI SSE post-terminal error frame carrying updated 600/70 known usage
+                (
+                    "text/event-stream",
+                    concat!(
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"Done\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":600,\"completion_tokens\":50,\"total_tokens\":650}}\n\n",
+                        "data: {\"error\":{\"message\":\"upstream reset\"},\"usage\":{\"prompt_tokens\":600,\"completion_tokens\":70,\"total_tokens\":670}}\n\n"
+                    ),
+                ),
+                // 6. Anthropic SSE post-terminal error frame carrying updated 600/70 known usage
+                (
+                    "text/event-stream",
+                    concat!(
+                        "event: message_start\n",
+                        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m_err\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"stop_reason\":null,\"usage\":{\"input_tokens\":600,\"output_tokens\":1}}}\n\n",
+                        "event: message_delta\n",
+                        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":50}}\n\n",
+                        "event: error\n",
+                        "data: {\"type\":\"error\",\"error\":{\"message\":\"overloaded\"},\"usage\":{\"output_tokens\":70}}\n\n"
+                    ),
+                ),
+                // 7. OpenAI JSON missing finish_reason and unknown finish_reason
+                (
+                    "application/json",
+                    r#"{"choices":[{"message":{"role":"assistant","content":"Done"}}],"usage":{"prompt_tokens":100,"completion_tokens":20,"total_tokens":120}}"#,
+                ),
+                (
+                    "application/json",
+                    r#"{"choices":[{"finish_reason":"unexpected_state","message":{"role":"assistant","content":"Done"}}],"usage":{"prompt_tokens":100,"completion_tokens":20,"total_tokens":120}}"#,
+                ),
+            ];
+            for (ctype, body) in responses {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let mut oa_settings = ProviderSettings::default();
+        oa_settings.endpoint = Some(format!("http://{addr}/v1"));
+        oa_settings.model = "gpt-5-mini".into();
+        oa_settings.spending_limit_usd = 0.01;
+        oa_settings.pricing = Some(crate::ModelPricing {
+            model: "gpt-5-mini".into(),
+            input_usd_per_million: 1.0,
+            output_usd_per_million: 1000.0,
+            request_usd: 0.0,
+            image_usd: 0.0,
+        });
+        let mut ant_settings = oa_settings.clone();
+        ant_settings.model = "claude-sonnet-4-5".into();
+        ant_settings.pricing.as_mut().unwrap().model = "claude-sonnet-4-5".into();
+        let key = ApiKey::new("sk-unified-ledger-key".into()).unwrap();
+        let msgs = [json!({"role": "user", "content": "Edit"})];
+
+        // 1. Decreasing OpenAI SSE counters preserve 600/50/650 ($0.0506) and latch usage_complete=false
+        let t1 = run_tool_turn_accounted(ProviderId::Custom, &oa_settings, &key, "u1", &msgs, &[], &CancellationToken::new()).await.unwrap();
+        assert!(t1.is_length_cutoff());
+        assert!(!t1.usage_complete, "decreasing counters must latch incomplete");
+        assert_eq!(t1.usage, Some(TokenUsage { input_tokens: 600, output_tokens: 50, total_tokens: 650 }));
+        let mut spend = crate::LlmSpend::new(&oa_settings);
+        spend.record_accounted(t1.usage, t1.usage_complete);
+        assert!(spend.stop_before("variation 2").is_some());
+
+        // 2. Zero-reset decreasing Anthropic SSE counters preserve 600/50/650 and latch incomplete
+        let t2 = run_tool_turn_accounted(ProviderId::Anthropic, &ant_settings, &key, "u2", &msgs, &[], &CancellationToken::new()).await.unwrap();
+        assert!(t2.is_length_cutoff());
+        assert!(!t2.usage_complete);
+        assert_eq!(t2.usage, Some(TokenUsage { input_tokens: 600, output_tokens: 50, total_tokens: 650 }));
+
+        // 3. OpenAI JSON content_filter with no message preserves finish_reason & usage
+        let t3 = run_tool_turn_accounted(ProviderId::Custom, &oa_settings, &key, "u3", &msgs, &[], &CancellationToken::new()).await.unwrap();
+        assert!(t3.is_refusal());
+        assert_eq!(t3.finish_reason.as_deref(), Some("content_filter"));
+        assert!(t3.usage_complete);
+        assert_eq!(t3.usage, Some(TokenUsage { input_tokens: 600, output_tokens: 50, total_tokens: 650 }));
+
+        // 4. Anthropic JSON refusal with no content array preserves finish_reason & usage
+        let t4 = run_tool_turn_accounted(ProviderId::Anthropic, &ant_settings, &key, "u4", &msgs, &[], &CancellationToken::new()).await.unwrap();
+        assert!(t4.is_refusal());
+        assert_eq!(t4.finish_reason.as_deref(), Some("refusal"));
+        assert!(t4.usage_complete);
+        assert_eq!(t4.usage, Some(TokenUsage { input_tokens: 600, output_tokens: 50, total_tokens: 650 }));
+
+        // 5. OpenAI SSE post-terminal error frame preserves updated 600/70/670 usage & stop reason
+        let e5 = run_tool_turn_accounted(ProviderId::Custom, &oa_settings, &key, "u5", &msgs, &[], &CancellationToken::new()).await.unwrap_err();
+        assert!(e5.charged);
+        assert!(!e5.usage_complete);
+        assert_eq!(e5.finish_reason.as_deref(), Some("stop"));
+        assert_eq!(e5.usage, Some(TokenUsage { input_tokens: 600, output_tokens: 70, total_tokens: 670 }));
+
+        // 6. Anthropic SSE post-terminal error frame preserves updated 600/70/670 usage & stop reason
+        let e6 = run_tool_turn_accounted(ProviderId::Anthropic, &ant_settings, &key, "u6", &msgs, &[], &CancellationToken::new()).await.unwrap_err();
+        assert!(e6.charged);
+        assert!(!e6.usage_complete);
+        assert_eq!(e6.finish_reason.as_deref(), Some("stop"));
+        assert_eq!(e6.usage, Some(TokenUsage { input_tokens: 600, output_tokens: 70, total_tokens: 670 }));
+
+        // 7. Missing and unknown finish_reason fail is_clean_completion()
+        let t7 = run_tool_turn_accounted(ProviderId::Custom, &oa_settings, &key, "u7", &msgs, &[], &CancellationToken::new()).await.unwrap();
+        assert_eq!(t7.finish_reason, None);
+        assert!(!t7.is_clean_completion());
+        let t8 = run_tool_turn_accounted(ProviderId::Custom, &oa_settings, &key, "u8", &msgs, &[], &CancellationToken::new()).await.unwrap();
+        assert_eq!(t8.finish_reason.as_deref(), Some("unexpected_state"));
+        assert!(!t8.is_clean_completion());
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn conflicting_sse_terminal_transitions_and_nested_json_error_usage_fail_closed() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let responses = [
+                // 1. OpenAI SSE: length followed by stop -> conflicting terminal transition, preserve length
+                (
+                    "text/event-stream",
+                    concat!(
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"Part\"},\"finish_reason\":\"length\"}],\"usage\":{\"prompt_tokens\":600,\"completion_tokens\":50,\"total_tokens\":650}}\n\n",
+                        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":600,\"completion_tokens\":50,\"total_tokens\":650}}\n\n",
+                        "data: [DONE]\n\n"
+                    ),
+                ),
+                // 2. Anthropic SSE: refusal followed by end_turn -> conflicting terminal transition, preserve refusal
+                (
+                    "text/event-stream",
+                    concat!(
+                        "event: message_start\n",
+                        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m_c1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"stop_reason\":null,\"usage\":{\"input_tokens\":600,\"output_tokens\":1}}}\n\n",
+                        "event: message_delta\n",
+                        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"},\"usage\":{\"output_tokens\":50}}\n\n",
+                        "event: message_delta\n",
+                        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":50}}\n\n",
+                        "event: message_stop\n",
+                        "data: {\"type\":\"message_stop\"}\n\n"
+                    ),
+                ),
+                // 3. OpenAI SSE identical clean repeat (stop -> stop) remains valid
+                (
+                    "text/event-stream",
+                    concat!(
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"Ok\"},\"finish_reason\":\"stop\"}]}\n\n",
+                        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15}}\n\n",
+                        "data: [DONE]\n\n"
+                    ),
+                ),
+                // 4. OpenAI JSON error envelope with nested error.usage 600/70 and code content_filter
+                (
+                    "application/json",
+                    r#"{"error":{"message":"blocked by policy","code":"content_filter","usage":{"prompt_tokens":600,"completion_tokens":70,"total_tokens":670}}}"#,
+                ),
+                // 5. Anthropic JSON error envelope with nested error.usage 600/70 and stop_reason max_tokens
+                (
+                    "application/json",
+                    r#"{"type":"error","error":{"type":"max_tokens","message":"token limit hit","usage":{"input_tokens":600,"output_tokens":70}}}"#,
+                ),
+            ];
+            for (ctype, body) in responses {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let mut oa_settings = ProviderSettings::default();
+        oa_settings.endpoint = Some(format!("http://{addr}/v1"));
+        oa_settings.model = "gpt-5-mini".into();
+        let mut ant_settings = oa_settings.clone();
+        ant_settings.model = "claude-sonnet-4-5".into();
+        let key = ApiKey::new("sk-conflict-terminal-key".into()).unwrap();
+        let msgs = [json!({"role": "user", "content": "Edit"})];
+
+        // 1. OpenAI length -> stop fails closed and preserves length + 600/50
+        let e1 = run_tool_turn_accounted(ProviderId::Custom, &oa_settings, &key, "c1", &msgs, &[], &CancellationToken::new()).await.unwrap_err();
+        assert!(e1.charged);
+        assert!(!e1.usage_complete);
+        assert_eq!(e1.finish_reason.as_deref(), Some("length"));
+        assert_eq!(e1.usage, Some(TokenUsage { input_tokens: 600, output_tokens: 50, total_tokens: 650 }));
+        assert!(e1.message.to_ascii_lowercase().contains("output tokens"), "{}", e1.message);
+
+        // 2. Anthropic refusal -> end_turn fails closed and preserves refusal + 600/50
+        let e2 = run_tool_turn_accounted(ProviderId::Anthropic, &ant_settings, &key, "c2", &msgs, &[], &CancellationToken::new()).await.unwrap_err();
+        assert!(e2.charged);
+        assert!(!e2.usage_complete);
+        assert_eq!(e2.finish_reason.as_deref(), Some("refusal"));
+        assert_eq!(e2.usage, Some(TokenUsage { input_tokens: 600, output_tokens: 50, total_tokens: 650 }));
+        assert!(e2.message.to_ascii_lowercase().contains("refused"), "{}", e2.message);
+
+        // 3. Identical clean repeat stop -> stop passes
+        let t3 = run_tool_turn_accounted(ProviderId::Custom, &oa_settings, &key, "c3", &msgs, &[], &CancellationToken::new()).await.unwrap();
+        assert!(t3.is_clean_completion());
+        assert!(t3.usage_complete);
+        assert_eq!(t3.finish_reason.as_deref(), Some("stop"));
+
+        // 4. OpenAI JSON error envelope preserves nested error.usage 600/70 + content_filter reason
+        let e4 = run_tool_turn_accounted(ProviderId::Custom, &oa_settings, &key, "c4", &msgs, &[], &CancellationToken::new()).await.unwrap_err();
+        assert!(e4.charged);
+        assert!(!e4.usage_complete);
+        assert_eq!(e4.finish_reason.as_deref(), Some("content_filter"));
+        assert_eq!(e4.usage, Some(TokenUsage { input_tokens: 600, output_tokens: 70, total_tokens: 670 }));
+        assert!(e4.message.to_ascii_lowercase().contains("refused"), "{}", e4.message);
+
+        // 5. Anthropic JSON error envelope preserves nested error.usage 600/70 + length reason
+        let e5 = run_tool_turn_accounted(ProviderId::Anthropic, &ant_settings, &key, "c5", &msgs, &[], &CancellationToken::new()).await.unwrap_err();
+        assert!(e5.charged);
+        assert!(!e5.usage_complete);
+        assert_eq!(e5.finish_reason.as_deref(), Some("length"));
+        assert_eq!(e5.usage, Some(TokenUsage { input_tokens: 600, output_tokens: 70, total_tokens: 670 }));
+        assert!(e5.message.to_ascii_lowercase().contains("output tokens"), "{}", e5.message);
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn late_sse_deltas_invalid_reasons_and_json_error_priority_fail_closed() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let responses = [
+                // 1. OpenAI SSE: stop followed by late content delta
+                (
+                    "text/event-stream",
+                    concat!(
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"Done\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":600,\"completion_tokens\":50,\"total_tokens\":650}}\n\n",
+                        "data: {\"choices\":[{\"delta\":{\"content\":\" late trailer\"},\"finish_reason\":null}]}\n\n",
+                        "data: [DONE]\n\n"
+                    ),
+                ),
+                // 2. OpenAI SSE: stop followed by late tool_calls delta
+                (
+                    "text/event-stream",
+                    concat!(
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"Done\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":600,\"completion_tokens\":50,\"total_tokens\":650}}\n\n",
+                        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_late\",\"type\":\"function\",\"function\":{\"name\":\"patch_css\",\"arguments\":\"{}\"}}]},\"finish_reason\":null}]}\n\n",
+                        "data: [DONE]\n\n"
+                    ),
+                ),
+                // 3. OpenAI SSE: payload after [DONE]
+                (
+                    "text/event-stream",
+                    concat!(
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"Done\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":10,\"total_tokens\":110}}\n\n",
+                        "data: [DONE]\n\n",
+                        "data: {\"choices\":[{\"delta\":{\"content\":\" after done\"}}]}\n\n"
+                    ),
+                ),
+                // 4. OpenAI SSE: numeric finish_reason: 123
+                (
+                    "text/event-stream",
+                    concat!(
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"Done\"},\"finish_reason\":123}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":10,\"total_tokens\":110}}\n\n",
+                        "data: [DONE]\n\n"
+                    ),
+                ),
+                // 5. Anthropic SSE: end_turn followed by late content_block_delta
+                (
+                    "text/event-stream",
+                    concat!(
+                        "event: message_start\n",
+                        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m_late1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"stop_reason\":null,\"usage\":{\"input_tokens\":600,\"output_tokens\":1}}}\n\n",
+                        "event: content_block_start\n",
+                        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"Done\"}}\n\n",
+                        "event: message_delta\n",
+                        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":50}}\n\n",
+                        "event: content_block_delta\n",
+                        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\" late\"}}\n\n",
+                        "event: message_stop\n",
+                        "data: {\"type\":\"message_stop\"}\n\n"
+                    ),
+                ),
+                // 6. Anthropic SSE: event after message_stop
+                (
+                    "text/event-stream",
+                    concat!(
+                        "event: message_start\n",
+                        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m_late2\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"stop_reason\":null,\"usage\":{\"input_tokens\":100,\"output_tokens\":1}}}\n\n",
+                        "event: message_delta\n",
+                        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":10}}\n\n",
+                        "event: message_stop\n",
+                        "data: {\"type\":\"message_stop\"}\n\n",
+                        "event: content_block_start\n",
+                        "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_late\",\"name\":\"patch_css\",\"input\":{}}}\n\n"
+                    ),
+                ),
+                // 7. OpenAI JSON error envelope with top stop + nested error.code=content_filter + nested usage
+                (
+                    "application/json",
+                    r#"{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"Done"}}],"error":{"message":"policy blocked","code":"content_filter","usage":{"prompt_tokens":600,"completion_tokens":70,"total_tokens":670}}}"#,
+                ),
+                // 8. OpenAI JSON error envelope with error.finish_reason=unknown + error.code=content_filter
+                (
+                    "application/json",
+                    r#"{"error":{"message":"policy blocked","finish_reason":"unknown","code":"content_filter","usage":{"prompt_tokens":200,"completion_tokens":30,"total_tokens":230}}}"#,
+                ),
+                // 9. Anthropic JSON error envelope with top end_turn + nested error.type=refusal + nested usage
+                (
+                    "application/json",
+                    r#"{"stop_reason":"end_turn","content":[{"type":"text","text":"Done"}],"error":{"type":"refusal","message":"declined","usage":{"input_tokens":600,"output_tokens":70}}}"#,
+                ),
+                // 10. OpenAI JSON with numeric finish_reason: 123
+                (
+                    "application/json",
+                    r#"{"choices":[{"finish_reason":123,"message":{"role":"assistant","content":"Done"}}],"usage":{"prompt_tokens":100,"completion_tokens":10,"total_tokens":110}}"#,
+                ),
+                // 11. Anthropic SSE: duplicate message_start AFTER message_delta end_turn (exact V8 repro, usage 650/55)
+                (
+                    "text/event-stream",
+                    concat!(
+                        "event: message_start\n",
+                        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m_dup1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"stop_reason\":null,\"usage\":{\"input_tokens\":600,\"output_tokens\":1}}}\n\n",
+                        "event: content_block_start\n",
+                        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"complete\"}}\n\n",
+                        "event: message_delta\n",
+                        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":50}}\n\n",
+                        "event: message_start\n",
+                        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m_dup2\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"second completion\"}],\"stop_reason\":null,\"usage\":{\"input_tokens\":650,\"output_tokens\":55}}}\n\n",
+                        "event: message_stop\n",
+                        "data: {\"type\":\"message_stop\"}\n\n"
+                    ),
+                ),
+                // 12. Anthropic SSE: duplicate message_start BEFORE message_delta (in Open phase)
+                (
+                    "text/event-stream",
+                    concat!(
+                        "event: message_start\n",
+                        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m_pre1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"stop_reason\":null,\"usage\":{\"input_tokens\":200,\"output_tokens\":1}}}\n\n",
+                        "event: message_start\n",
+                        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m_pre2\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"stop_reason\":null,\"usage\":{\"input_tokens\":250,\"output_tokens\":2}}}\n\n",
+                        "event: message_delta\n",
+                        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":20}}\n\n",
+                        "event: message_stop\n",
+                        "data: {\"type\":\"message_stop\"}\n\n"
+                    ),
+                ),
+                // 13. OpenAI SSE: stop followed by new role delta (starting second message after termination)
+                (
+                    "text/event-stream",
+                    concat!(
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"Done\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":300,\"completion_tokens\":20,\"total_tokens\":320}}\n\n",
+                        "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n",
+                        "data: [DONE]\n\n"
+                    ),
+                ),
+            ];
+            for (ctype, body) in responses {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let mut oa_settings = ProviderSettings::default();
+        oa_settings.endpoint = Some(format!("http://{addr}/v1"));
+        oa_settings.model = "gpt-5-mini".into();
+        let mut ant_settings = oa_settings.clone();
+        ant_settings.model = "claude-sonnet-4-5".into();
+        let key = ApiKey::new("sk-late-sse-key".into()).unwrap();
+        let msgs = [json!({"role": "user", "content": "Edit"})];
+
+        // 1. OpenAI late content delta after stop
+        let e1 = run_tool_turn_accounted(ProviderId::Custom, &oa_settings, &key, "l1", &msgs, &[], &CancellationToken::new()).await.unwrap_err();
+        assert!(e1.charged && !e1.usage_complete);
+        assert_eq!(e1.usage, Some(TokenUsage { input_tokens: 600, output_tokens: 50, total_tokens: 650 }));
+
+        // 2. OpenAI late tool_calls delta after stop
+        let e2 = run_tool_turn_accounted(ProviderId::Custom, &oa_settings, &key, "l2", &msgs, &[], &CancellationToken::new()).await.unwrap_err();
+        assert!(e2.charged && !e2.usage_complete);
+        assert_eq!(e2.usage, Some(TokenUsage { input_tokens: 600, output_tokens: 50, total_tokens: 650 }));
+
+        // 3. OpenAI payload after [DONE]
+        let e3 = run_tool_turn_accounted(ProviderId::Custom, &oa_settings, &key, "l3", &msgs, &[], &CancellationToken::new()).await.unwrap_err();
+        assert!(e3.charged && !e3.usage_complete);
+        assert_eq!(e3.usage, Some(TokenUsage { input_tokens: 100, output_tokens: 10, total_tokens: 110 }));
+
+        // 4. OpenAI numeric finish_reason: 123
+        let e4 = run_tool_turn_accounted(ProviderId::Custom, &oa_settings, &key, "l4", &msgs, &[], &CancellationToken::new()).await.unwrap_err();
+        assert!(e4.charged && !e4.usage_complete);
+
+        // 5. Anthropic late content_block_delta after end_turn
+        let e5 = run_tool_turn_accounted(ProviderId::Anthropic, &ant_settings, &key, "l5", &msgs, &[], &CancellationToken::new()).await.unwrap_err();
+        assert!(e5.charged && !e5.usage_complete);
+        assert_eq!(e5.usage, Some(TokenUsage { input_tokens: 600, output_tokens: 50, total_tokens: 650 }));
+
+        // 6. Anthropic event after message_stop
+        let e6 = run_tool_turn_accounted(ProviderId::Anthropic, &ant_settings, &key, "l6", &msgs, &[], &CancellationToken::new()).await.unwrap_err();
+        assert!(e6.charged && !e6.usage_complete);
+        assert_eq!(e6.usage, Some(TokenUsage { input_tokens: 100, output_tokens: 10, total_tokens: 110 }));
+
+        // 7. OpenAI JSON top stop + error.code=content_filter -> content_filter + refusal message + 600/70
+        let e7 = run_tool_turn_accounted(ProviderId::Custom, &oa_settings, &key, "l7", &msgs, &[], &CancellationToken::new()).await.unwrap_err();
+        assert!(e7.charged && !e7.usage_complete);
+        assert_eq!(e7.finish_reason.as_deref(), Some("content_filter"));
+        assert_eq!(e7.usage, Some(TokenUsage { input_tokens: 600, output_tokens: 70, total_tokens: 670 }));
+        assert!(e7.message.to_ascii_lowercase().contains("refused"), "{}", e7.message);
+
+        // 8. OpenAI JSON error.finish_reason=unknown + error.code=content_filter -> content_filter
+        let e8 = run_tool_turn_accounted(ProviderId::Custom, &oa_settings, &key, "l8", &msgs, &[], &CancellationToken::new()).await.unwrap_err();
+        assert!(e8.charged && !e8.usage_complete);
+        assert_eq!(e8.finish_reason.as_deref(), Some("content_filter"));
+        assert!(e8.message.to_ascii_lowercase().contains("refused"), "{}", e8.message);
+
+        // 9. Anthropic JSON top end_turn + error.type=refusal -> refusal + 600/70
+        let e9 = run_tool_turn_accounted(ProviderId::Anthropic, &ant_settings, &key, "l9", &msgs, &[], &CancellationToken::new()).await.unwrap_err();
+        assert!(e9.charged && !e9.usage_complete);
+        assert_eq!(e9.finish_reason.as_deref(), Some("refusal"));
+        assert_eq!(e9.usage, Some(TokenUsage { input_tokens: 600, output_tokens: 70, total_tokens: 670 }));
+        assert!(e9.message.to_ascii_lowercase().contains("refused"), "{}", e9.message);
+
+        // 10. OpenAI JSON numeric finish_reason: 123
+        let e10 = run_tool_turn_accounted(ProviderId::Custom, &oa_settings, &key, "l10", &msgs, &[], &CancellationToken::new()).await.unwrap_err();
+        assert!(e10.charged && !e10.usage_complete);
+
+        // 11. Anthropic duplicate message_start AFTER end_turn fails closed and preserves monotonic 650/55 subtotal
+        let e11 = run_tool_turn_accounted(ProviderId::Anthropic, &ant_settings, &key, "l11", &msgs, &[], &CancellationToken::new()).await.unwrap_err();
+        assert!(e11.charged && !e11.usage_complete);
+        assert_eq!(e11.usage, Some(TokenUsage { input_tokens: 650, output_tokens: 55, total_tokens: 705 }));
+
+        // 12. Anthropic duplicate message_start BEFORE end_turn fails closed and preserves monotonic 250/20 subtotal
+        let e12 = run_tool_turn_accounted(ProviderId::Anthropic, &ant_settings, &key, "l12", &msgs, &[], &CancellationToken::new()).await.unwrap_err();
+        assert!(e12.charged && !e12.usage_complete);
+        assert_eq!(e12.usage, Some(TokenUsage { input_tokens: 250, output_tokens: 20, total_tokens: 270 }));
+
+        // 13. OpenAI stop followed by new role delta fails closed
+        let e13 = run_tool_turn_accounted(ProviderId::Custom, &oa_settings, &key, "l13", &msgs, &[], &CancellationToken::new()).await.unwrap_err();
+        assert!(e13.charged && !e13.usage_complete);
+        assert_eq!(e13.usage, Some(TokenUsage { input_tokens: 300, output_tokens: 20, total_tokens: 320 }));
 
         server.await.unwrap();
     }

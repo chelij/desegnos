@@ -582,7 +582,7 @@ impl AppView {
     }
 
     pub(super) fn general_settings_panel(
-        &self,
+        &mut self,
         mut content: Stateful<Div>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -653,8 +653,17 @@ impl AppView {
                 )));
         let linked = self.pastes_linked_by_default();
         let saving_paste = self.pending.iter().any(|job| job.command == "set_paste_mode");
+        let paste_choices = [("unlinked", "Independent copies", !linked), ("linked", "Linked copies", linked)];
+        let paste_active = if linked { 1 } else { 0 };
+        let (paste_handles, paste_disabled) = self.roving_handles(
+            "settings-paste",
+            &["unlinked", "linked"],
+            paste_active,
+            &[saving_paste, saving_paste],
+            cx,
+        );
         let mut paste_options = crate::ui::segmented_track(cx).w_full();
-        for (value, label, selected) in [("unlinked", "Independent copies", !linked), ("linked", "Linked copies", linked)] {
+        for (idx, (value, label, selected)) in paste_choices.into_iter().enumerate() {
             let button = crate::ui::segmented_button(
                 SharedString::from(format!("settings-paste-{value}")),
                 label,
@@ -663,11 +672,21 @@ impl AppView {
                 cx,
             );
             let button = if saving_paste {
-                crate::ui::disabled(button)
+                crate::ui::disabled(button).track_focus(&paste_handles[idx])
             } else {
-                button.on_click(cx.listener(move |s, _, _, cx| {
-                    s.invoke("set_paste_mode", json!({"value":value}), cx);
-                }))
+                Self::attach_roving_keys(
+                    button.on_click(cx.listener(move |s, _, _, cx| {
+                        s.invoke("set_paste_mode", json!({"value":value}), cx);
+                    })),
+                    idx,
+                    paste_handles.clone(),
+                    paste_disabled.clone(),
+                    move |s, target, _, cx| {
+                        let next = paste_choices[target].0;
+                        s.invoke("set_paste_mode", json!({"value": next}), cx);
+                    },
+                    cx,
+                )
             };
             paste_options = paste_options.child(button);
         }
@@ -679,11 +698,20 @@ impl AppView {
             .pending
             .iter()
             .any(|job| job.command == "set_request_enter_sends");
-        let mut enter_options = crate::ui::segmented_track(cx).w_full();
-        for (value, label, selected) in [
+        let enter_choices = [
             (true, "Enter sends", enter_sends),
             (false, "Enter adds new line", !enter_sends),
-        ] {
+        ];
+        let enter_active = if enter_sends { 0 } else { 1 };
+        let (enter_handles, enter_disabled) = self.roving_handles(
+            "settings-request-enter",
+            &["send", "newline"],
+            enter_active,
+            &[saving_enter, saving_enter],
+            cx,
+        );
+        let mut enter_options = crate::ui::segmented_track(cx).w_full();
+        for (idx, (value, label, selected)) in enter_choices.into_iter().enumerate() {
             let button = crate::ui::segmented_button(
                 SharedString::from(format!(
                     "settings-request-enter-{}",
@@ -695,11 +723,21 @@ impl AppView {
                 cx,
             );
             let button = if saving_enter {
-                crate::ui::disabled(button)
+                crate::ui::disabled(button).track_focus(&enter_handles[idx])
             } else {
-                button.on_click(cx.listener(move |s, _, _, cx| {
-                    s.invoke("set_request_enter_sends", json!({"value": value}), cx);
-                }))
+                Self::attach_roving_keys(
+                    button.on_click(cx.listener(move |s, _, _, cx| {
+                        s.invoke("set_request_enter_sends", json!({"value": value}), cx);
+                    })),
+                    idx,
+                    enter_handles.clone(),
+                    enter_disabled.clone(),
+                    move |s, target, _, cx| {
+                        let next = enter_choices[target].0;
+                        s.invoke("set_request_enter_sends", json!({"value": next}), cx);
+                    },
+                    cx,
+                )
             };
             enter_options = enter_options.child(button);
         }
@@ -795,15 +833,28 @@ impl AppView {
     }
 
     pub(super) fn appearance_settings_panel(
-        &self,
+        &mut self,
         mut content: Stateful<Div>,
-        cx: &Context<Self>,
+        cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let settings = self.cache.get("get_app_settings");
-        let theme = settings.and_then(|v| v["editorTheme"].as_str()).unwrap_or("system");
+        let settings = self.cache.get("get_app_settings").cloned();
+        let theme = settings
+            .as_ref()
+            .and_then(|v| v["editorTheme"].as_str())
+            .unwrap_or("system")
+            .to_owned();
         let saving = settings.is_none() || self.pending.iter().any(|job| job.command == "set_editor_theme");
+        let theme_choices = [("system", "System"), ("light", "Light"), ("dark", "Dark")];
+        let active_theme = theme_choices.iter().position(|(v, _)| theme == *v).unwrap_or(0);
+        let (theme_handles, theme_disabled) = self.roving_handles(
+            "settings-theme",
+            &["system", "light", "dark"],
+            active_theme,
+            &[saving, saving, saving],
+            cx,
+        );
         let mut themes = crate::ui::segmented_track(cx).w_full();
-        for (value, label) in [("system", "System"), ("light", "Light"), ("dark", "Dark")] {
+        for (idx, (value, label)) in theme_choices.into_iter().enumerate() {
             let button = crate::ui::segmented_button(
                 SharedString::from(format!("settings-theme-{value}")),
                 label,
@@ -812,11 +863,21 @@ impl AppView {
                 cx,
             );
             let button = if saving {
-                crate::ui::disabled(button)
+                crate::ui::disabled(button).track_focus(&theme_handles[idx])
             } else {
-                button.on_click(cx.listener(move |s, _, _, cx| {
-                    s.invoke("set_editor_theme", json!({"value":value}), cx);
-                }))
+                Self::attach_roving_keys(
+                    button.on_click(cx.listener(move |s, _, _, cx| {
+                        s.invoke("set_editor_theme", json!({"value":value}), cx);
+                    })),
+                    idx,
+                    theme_handles.clone(),
+                    theme_disabled.clone(),
+                    move |s, target, _, cx| {
+                        let next = theme_choices[target].0;
+                        s.invoke("set_editor_theme", json!({"value": next}), cx);
+                    },
+                    cx,
+                )
             };
             themes = themes.child(button);
         }
@@ -843,10 +904,26 @@ impl AppView {
             ("temporary", "Temporary SearXNG"),
         ];
         let t = crate::theme::tokens(cx);
-        let busy = self.pending.iter().any(|job| matches!(job.command.as_str(),
-            "get_web_search_settings" | "set_web_search_settings" | "remove_web_search_key"));
+        let pulling = self
+            .pending
+            .iter()
+            .any(|job| job.command == "pull_temporary_web_search_image");
+        let checking = self
+            .pending
+            .iter()
+            .any(|job| job.command == "check_temporary_web_search");
+        let busy = pulling
+            || checking
+            || self.pending.iter().any(|job| {
+                matches!(
+                    job.command.as_str(),
+                    "get_web_search_settings"
+                        | "set_web_search_settings"
+                        | "remove_web_search_key"
+                )
+            });
         content = content.child(div().text_sm().text_color(t.muted).child(
-            "When a provider is configured, Requests can search the web using a query chosen by the AI model.",
+            "When a ready provider is configured, Requests (F / Ctrl+K) can search the web using queries issued by the AI model.",
         ));
         if let Some(error) = self.cache.get("web-search-settings-error").and_then(Value::as_str) {
             content = content.child(
@@ -875,22 +952,113 @@ impl AppView {
                     s.fields.reset("web-search-setting-key");
                     s.cache.insert("web-search-provider-draft".into(), json!(id));
                     s.cache.remove("web-search-settings-error");
+                    if id == "temporary" {
+                        let has_status = s
+                            .cache
+                            .get("web-search-settings-view")
+                            .and_then(|v| v.get("temporaryStatus"))
+                            .is_some_and(|v| !v.is_null());
+                        if !has_status {
+                            s.invoke("check_temporary_web_search", json!({}), cx);
+                        }
+                    }
                     cx.notify();
                 }, cx,
             ));
         }
         content = content.child(choices);
+        let temp_status = view.get("temporaryStatus").filter(|v| !v.is_null());
+        let temp_state = temp_status
+            .and_then(|s| s.get("state"))
+            .and_then(Value::as_str);
         let description = match selected.as_str() {
             "searxng" => "Enter your instance’s base URL and enable JSON results on that instance.",
             "firecrawl" => "The API key is stored in your system credential vault, not in project files. Searches may use Firecrawl credits.",
-            "temporary" => "On Linux, runs a cached docker.io/searxng/searxng:latest image in rootless Podman for each search and stops it afterward. Pull the image first; Desegnos will not download it automatically.",
+            "temporary" => "Runs a temporary local SearXNG container for each search, then stops and removes it. Container images are never downloaded automatically.",
             _ => match view["automaticProvider"].as_str() {
-                Some("searxng") => "Automatic uses the SearXNG URL configured at launch.",
-                Some("firecrawl") => "Automatic uses the Firecrawl key configured at launch.",
-                _ => "No search provider was configured at launch. Web search is off until you choose a provider above and click Save.",
+                Some("searxng") => "Uses your preconfigured SearXNG endpoint.",
+                Some("firecrawl") => "Uses your preconfigured Firecrawl key.",
+                _ if view["automaticError"].as_str().is_some() => "Preconfigured search settings are invalid. Web search is off until fixed or another provider is saved.",
+                _ => "Web search is off until you choose a provider above and click Save.",
             },
         };
         content = content.child(div().text_sm().text_color(t.muted).child(description));
+        if selected == "automatic"
+            && let Some(auto_err) = view["automaticError"].as_str()
+        {
+            content = content.child(
+                selectable_text("settings-search-automatic-error", auto_err, window, cx)
+                    .text_sm()
+                    .text_color(t.danger),
+            );
+        }
+        if selected == "temporary" {
+            if checking {
+                content = content.child(
+                    div()
+                        .text_sm()
+                        .text_color(t.muted)
+                        .child("Checking local Docker and Podman availability…"),
+                );
+            } else if pulling {
+                content = content.child(
+                    div()
+                        .text_sm()
+                        .text_color(t.muted)
+                        .child("Downloading SearXNG container image…"),
+                );
+            } else if let Some(message) = temp_status.and_then(|s| s.get("message")).and_then(Value::as_str) {
+                let color = if temp_state == Some("ready") {
+                    t.muted
+                } else {
+                    t.danger
+                };
+                content = content.child(
+                    selectable_text("settings-search-temporary-status", message, window, cx)
+                        .text_sm()
+                        .text_color(color),
+                );
+            }
+            let mut setup_actions = div().flex().flex_wrap().gap_2();
+            if pulling {
+                setup_actions = setup_actions.child(self.panel_button(
+                    "web-search-temporary-cancel-pull",
+                    "Cancel download",
+                    false,
+                    false,
+                    |s, _, cx| {
+                        s.invoke("cancel_temporary_web_search_setup", json!({}), cx);
+                    },
+                    cx,
+                ));
+            } else {
+                if temp_state == Some("needsImage") {
+                    setup_actions = setup_actions.child(self.panel_button(
+                        "web-search-temporary-pull",
+                        "Download SearXNG image",
+                        true,
+                        busy,
+                        |s, _, cx| {
+                            s.cache.remove("web-search-settings-error");
+                            s.invoke("pull_temporary_web_search_image", json!({}), cx);
+                        },
+                        cx,
+                    ));
+                }
+                setup_actions = setup_actions.child(self.panel_button(
+                    "web-search-temporary-check",
+                    "Check again",
+                    false,
+                    busy,
+                    |s, _, cx| {
+                        s.cache.remove("web-search-settings-error");
+                        s.invoke("check_temporary_web_search", json!({}), cx);
+                    },
+                    cx,
+                ));
+            }
+            content = content.child(setup_actions);
+        }
         if selected == "searxng" {
             content = content.child(self.fields.surface_input(
                 "web-search-setting-url", "SearXNG URL",
@@ -942,30 +1110,60 @@ impl AppView {
                 |s, _, cx| s.invoke("remove_web_search_key", json!({}), cx), cx,
             ));
         }
-        let active = OPTIONS.iter().find(|(id, _)| *id == saved).map_or("Automatic", |(_, label)| *label);
+        let active_label = match saved {
+            "automatic" => match view["automaticProvider"].as_str() {
+                Some("searxng") => "Automatic (SearXNG)".to_owned(),
+                Some("firecrawl") => "Automatic (Firecrawl)".to_owned(),
+                _ => "Automatic (off)".to_owned(),
+            },
+            "temporary" => match temp_state {
+                Some("ready") => {
+                    let engine = temp_status
+                        .and_then(|s| s.get("engine"))
+                        .and_then(Value::as_str)
+                        .map(|e| if e == "docker" { "Docker" } else { "Podman" })
+                        .unwrap_or("local container engine");
+                    format!("Temporary SearXNG (ready via {engine})")
+                }
+                _ => "Temporary SearXNG (not ready for Requests until local engine and image are ready)".to_owned(),
+            },
+            "searxng" => "My SearXNG".to_owned(),
+            "firecrawl" => "Firecrawl".to_owned(),
+            _ => "Automatic".to_owned(),
+        };
         content.child(buttons).child(div().text_sm().text_color(t.muted).child(
-            format!("Saved provider: {active}")
+            format!("Saved provider: {active_label}")
         ))
     }
 
     pub(super) fn interface_size_panel(
-        &self,
+        &mut self,
         mut content: Stateful<Div>,
-        cx: &Context<Self>,
+        cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let settings = self.cache.get("get_app_settings");
-        let selected = settings.and_then(|settings| settings["editorUiScale"].as_u64());
+        let settings = self.cache.get("get_app_settings").cloned();
+        let selected = settings.as_ref().and_then(|settings| settings["editorUiScale"].as_u64());
         let saving = self.pending.iter().any(|job| job.command == "set_editor_ui_scale");
         let override_set = std::env::var_os("GPUI_X11_SCALE_FACTOR").is_some_and(|value| !value.is_empty());
         let needs_restart = settings.is_some() && !override_set && selected != self.applied_interface_size;
-        let mut sizes = crate::ui::segmented_track(cx).w_full();
-        for (value, label) in [
+        let size_choices = [
             (None, "System default"),
             (Some(90), "90%"),
             (Some(110), "110%"),
             (Some(125), "125%"),
             (Some(150), "150%"),
-        ] {
+        ];
+        let active_size = size_choices.iter().position(|(v, _)| *v == selected).unwrap_or(0);
+        let all_disabled = settings.is_none() || saving || override_set;
+        let (size_handles, size_disabled) = self.roving_handles(
+            "interface-size",
+            &["100", "90", "110", "125", "150"],
+            active_size,
+            &[all_disabled; 5],
+            cx,
+        );
+        let mut sizes = crate::ui::segmented_track(cx).w_full();
+        for (idx, (value, label)) in size_choices.into_iter().enumerate() {
             let id = format!("interface-size-{}", value.unwrap_or(100));
             let button = crate::ui::segmented_button(
                 SharedString::from(id),
@@ -974,12 +1172,22 @@ impl AppView {
                 crate::theme::CONTROL_SM,
                 cx,
             );
-            let button = if settings.is_none() || saving || override_set {
-                crate::ui::disabled(button)
+            let button = if all_disabled {
+                crate::ui::disabled(button).track_focus(&size_handles[idx])
             } else {
-                button.on_click(cx.listener(move |s, _, _, cx| {
-                    s.invoke("set_editor_ui_scale", json!({"value":value}), cx);
-                }))
+                Self::attach_roving_keys(
+                    button.on_click(cx.listener(move |s, _, _, cx| {
+                        s.invoke("set_editor_ui_scale", json!({"value":value}), cx);
+                    })),
+                    idx,
+                    size_handles.clone(),
+                    size_disabled.clone(),
+                    move |s, target, _, cx| {
+                        let next = size_choices[target].0;
+                        s.invoke("set_editor_ui_scale", json!({"value": next}), cx);
+                    },
+                    cx,
+                )
             };
             sizes = sizes.child(button);
         }
@@ -2851,11 +3059,7 @@ fn find_notes_pdf_browser() -> Option<std::path::PathBuf> {
     None
 }
 
-fn render_presenter_notes_html_to_pdf(
-    project: &Project,
-    slides: &[&desegnos_core::Page],
-    browser: &std::path::Path,
-) -> std::result::Result<Vec<u8>, String> {
+fn presenter_notes_html(project: &Project, slides: &[&desegnos_core::Page]) -> String {
     let total = slides.len();
     let mut sections = String::new();
     for (index, page) in slides.iter().enumerate() {
@@ -2874,7 +3078,7 @@ fn render_presenter_notes_html_to_pdf(
             escape_html_text(note),
         ));
     }
-    let html = format!(
+    format!(
         "<!doctype html><html><head><meta charset=\"utf-8\"><style>\
          @page {{ size: letter; margin: 18mm; }}\
          body {{ font-family: system-ui, -apple-system, \"Noto Sans\", \"Noto Sans CJK JP\", \"Noto Sans CJK SC\", \"DejaVu Sans\", sans-serif; font-size: 11pt; line-height: 1.5; color: #111; margin: 0; }}\
@@ -2883,7 +3087,15 @@ fn render_presenter_notes_html_to_pdf(
          h1 {{ font-size: 14pt; font-weight: 600; margin: 0 0 12pt; }}\
          .note {{ white-space: pre-wrap; overflow-wrap: anywhere; }}\
          </style></head><body>{sections}</body></html>"
-    );
+    )
+}
+
+fn render_presenter_notes_html_to_pdf(
+    project: &Project,
+    slides: &[&desegnos_core::Page],
+    browser: &std::path::Path,
+) -> std::result::Result<Vec<u8>, String> {
+    let html = presenter_notes_html(project, slides);
     let temp_dir = std::env::temp_dir().join(format!("desegnos-notes-pdf-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&temp_dir)
         .map_err(|e| format!("Could not prepare presenter notes export folder: {e}"))?;
@@ -3099,36 +3311,51 @@ mod tests {
         cache.insert("export-include-presenter-notes".into(), json!(false));
         assert!(!export_include_presenter_notes(&cache, &project));
 
-        let pdf = build_presenter_notes_pdf(&project)
-            .expect("notes pdf result")
-            .expect("notes pdf bytes");
-        assert!(pdf.starts_with(b"%PDF-"));
-        let raw = String::from_utf8_lossy(&pdf);
-        assert!(raw.contains("%%EOF"));
+        let slides: Vec<&desegnos_core::Page> = desegnos_core::slide_order(&project)
+            .into_iter()
+            .filter(|page| page.included && page.output == desegnos_core::OutputType::Slide)
+            .collect();
+        let html = super::presenter_notes_html(&project, &slides);
+        assert!(html.contains("Open with Q4 retention numbers (up 18%)."));
+        assert!(html.contains("Highlight roadmap milestones."));
+        assert!(!html.contains("Ignored web note"));
 
-        let temp_dir = std::env::temp_dir().join(format!("desegnos-notes-test-{}", Uuid::new_v4()));
-        std::fs::create_dir_all(&temp_dir).unwrap();
-        let pdf_path = temp_dir.join("notes.pdf");
-        std::fs::write(&pdf_path, &pdf).unwrap();
-        if let Ok(out) = std::process::Command::new("pdftotext")
-            .args([pdf_path.to_str().unwrap(), "-"])
-            .output()
-            && out.status.success()
-        {
-            let extracted = String::from_utf8_lossy(&out.stdout);
-            assert!(
-                extracted.contains("Open with Q4 retention numbers (up 18%)."),
-                "{extracted}"
-            );
-            assert!(extracted.contains("Highlight roadmap milestones."), "{extracted}");
-            assert!(!extracted.contains("Ignored web note"), "{extracted}");
+        if let Some(browser) = super::find_notes_pdf_browser() {
+            let pdf = super::build_presenter_notes_pdf_with_browser(&project, Some(&browser))
+                .expect("notes pdf result")
+                .expect("notes pdf bytes");
+            assert!(pdf.starts_with(b"%PDF-"));
+            let raw = String::from_utf8_lossy(&pdf);
+            assert!(raw.contains("%%EOF"));
+
+            let temp_dir =
+                std::env::temp_dir().join(format!("desegnos-notes-test-{}", Uuid::new_v4()));
+            std::fs::create_dir_all(&temp_dir).unwrap();
+            let pdf_path = temp_dir.join("notes.pdf");
+            std::fs::write(&pdf_path, &pdf).unwrap();
+            if let Ok(out) = std::process::Command::new("pdftotext")
+                .args([pdf_path.to_str().unwrap(), "-"])
+                .output()
+                && out.status.success()
+            {
+                let extracted = String::from_utf8_lossy(&out.stdout);
+                assert!(
+                    extracted.contains("Open with Q4 retention numbers (up 18%)."),
+                    "{extracted}"
+                );
+                assert!(
+                    extracted.contains("Highlight roadmap milestones."),
+                    "{extracted}"
+                );
+                assert!(!extracted.contains("Ignored web note"), "{extracted}");
+            }
+            let _ = std::fs::remove_dir_all(&temp_dir);
         }
-        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
     #[test]
     fn presenter_notes_pdf_preserves_unicode_and_paginates_long_notes() {
-        use super::{build_presenter_notes_pdf, build_presenter_notes_pdf_with_browser};
+        use super::build_presenter_notes_pdf_with_browser;
         use desegnos_core::{Appearance, CanvasTemplate, Project};
 
         let mut project =
@@ -3152,7 +3379,16 @@ mod tests {
             .expect_err("missing browser must return an explicit error");
         assert!(missing_err.contains("Chromium"), "{missing_err}");
 
-        let pdf = build_presenter_notes_pdf(&project)
+        let slides: Vec<&desegnos_core::Page> = project.pages.iter().collect();
+        let html = super::presenter_notes_html(&project, &slides);
+        assert!(html.contains("Café 日本語"));
+        assert!(html.contains("Line 42"));
+        assert!(html.contains("break-before: page"));
+
+        let Some(browser) = super::find_notes_pdf_browser() else {
+            return;
+        };
+        let pdf = build_presenter_notes_pdf_with_browser(&project, Some(&browser))
             .expect("notes pdf result")
             .expect("notes pdf bytes");
         assert!(pdf.starts_with(b"%PDF-"));

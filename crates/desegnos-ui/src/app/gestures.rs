@@ -1,6 +1,6 @@
 use super::*;
 use desegnos_core::{
-    BoundaryKind, OutputType, PageSize, ReferenceItem, ReferenceKind, RequestShape, RequestTarget,
+    BoundaryKind, OutputType, ReferenceItem, ReferenceKind, RequestShape, RequestTarget,
 };
 
 const SHAPE_FILL: &str = "#d9d9d9";
@@ -63,9 +63,44 @@ impl AppView {
         }
         element
     }
+    pub(super) fn prepare_mode_or_tool_transition(&mut self, cx: &mut Context<Self>) {
+        if self.inline_text.is_some() {
+            self.commit_inline_text(cx);
+        }
+        if self.text_draft.is_some() {
+            self.commit_text_draft(cx);
+        }
+        self.paint_format = false;
+        self.layer_field = None;
+        if self.panel == Some("insert") {
+            self.panel = None;
+            self.cache.remove("insert-kind");
+            self.cache.remove("insert-sub");
+        }
+        if self.project_find_open() {
+            self.cache.insert("project-find-open".into(), json!(false));
+        }
+        self.input_router.overlays.take_paste_choice();
+        self.input_router.overlays.close_tool_menu();
+        self.input_router.overlays.close_canvas_context_menu();
+        self.input_router.overlays.close_code_cleanup_menu();
+    }
     pub(super) fn set_tool(&mut self, tool: &'static str) {
         self.hold_pan=false;
         self.hold_zoom=false;
+        self.paint_format=false;
+        self.layer_field=None;
+        if self.panel == Some("insert") {
+            self.panel = None;
+            self.cache.remove("insert-kind");
+            self.cache.remove("insert-sub");
+        }
+        if self.project_find_open() {
+            self.cache.insert("project-find-open".into(), json!(false));
+        }
+        self.input_router.overlays.take_paste_choice();
+        self.input_router.overlays.close_tool_menu();
+        self.input_router.overlays.close_code_cleanup_menu();
         self.cef_canvas.cancel_deep_layout_pick();
         self.eyedropper=None;
         self.dismiss_modifier_menus();

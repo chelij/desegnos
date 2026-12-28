@@ -167,6 +167,7 @@ fn compare_width(lhs: f64, op: MediaFeatureComparison, rhs: f64) -> bool {
 pub struct CssRuleEntry {
     pub selectors: Vec<CssSelectorArm>,
     media: Vec<MediaQueryNode>,
+    pub(crate) media_conditions: Vec<String>,
     pub layer_rank: Option<usize>,
     pub(crate) scopes: Vec<CssScopeContext>,
     pub declarations: Vec<CssDeclaration>,
@@ -228,12 +229,206 @@ pub struct CssDocument {
 pub(crate) fn stylesheet_parser_options<'a>() -> ParserOptions<'a> {
     ParserOptions {error_recovery:true,..Default::default()}
 }
+
+fn attr_op_matches(
+    actual: &str,
+    expected: &str,
+    op: AttrSelectorOperator,
+    case_insensitive: bool,
+) -> bool {
+    let (a, e): (std::borrow::Cow<'_, str>, std::borrow::Cow<'_, str>) = if case_insensitive {
+        (actual.to_ascii_lowercase().into(), expected.to_ascii_lowercase().into())
+    } else {
+        (actual.into(), expected.into())
+    };
+    match op {
+        AttrSelectorOperator::Equal => a == e,
+        AttrSelectorOperator::Includes => !e.is_empty() && a.split_ascii_whitespace().any(|tok| tok == e),
+        AttrSelectorOperator::DashMatch => a == e || a.strip_prefix(e.as_ref()).is_some_and(|r| r.starts_with('-')),
+        AttrSelectorOperator::Prefix => !e.is_empty() && a.starts_with(e.as_ref()),
+        AttrSelectorOperator::Suffix => !e.is_empty() && a.ends_with(e.as_ref()),
+        AttrSelectorOperator::Substring => !e.is_empty() && a.contains(e.as_ref()),
+    }
+}
+
+fn selector_ast_matches_node(
+    selector: &Selector<'_>,
+    node: dom_query::NodeRef<'_>,
+    html_parent: Option<dom_query::NodeRef<'_>>,
+    is_root: bool,
+) -> bool {
+    use parcel_selectors::attr::ParsedCaseSensitivity;
+    use parcel_selectors::parser::Combinator;
+
+    let mut cur_node = node;
+    let mut cur_is_root = is_root;
+    let mut cur_parent = html_parent;
+    let mut iter = selector.iter_raw_match_order();
+    while let Some(component) = iter.next() {
+        match component {
+            Component::Combinator(comb) => {
+                if cur_is_root {
+                    return false;
+                }
+                match comb {
+                    Combinator::Child | Combinator::Descendant => {
+                        let Some(parent) = cur_parent.take() else {
+                            return false;
+                        };
+                        cur_node = parent;
+                        cur_is_root = true;
+                    }
+                    _ => return false,
+                }
+            }
+            Component::Root => {
+                if !cur_is_root {
+                    return false;
+                }
+            }
+            Component::ExplicitUniversalType | Component::ExplicitAnyNamespace => {}
+            Component::LocalName(name) => {
+                if !cur_node
+                    .node_name()
+                    .is_some_and(|tag| tag.eq_ignore_ascii_case(name.lower_name.as_ref()))
+                {
+                    return false;
+                }
+            }
+            Component::ID(id) => {
+                if !cur_node.attr("id").is_some_and(|v| v.as_ref() == id.as_ref()) {
+                    return false;
+                }
+            }
+            Component::Class(class) => {
+                if !cur_node
+                    .attr("class")
+                    .is_some_and(|v| v.split_ascii_whitespace().any(|tok| tok == class.as_ref()))
+                {
+                    return false;
+                }
+            }
+            Component::AttributeInNoNamespaceExists { local_name_lower, .. } => {
+                if !cur_node.has_attr(local_name_lower.as_ref()) {
+                    return false;
+                }
+            }
+            Component::AttributeInNoNamespace {
+                local_name,
+                operator,
+                value,
+                case_sensitivity,
+                ..
+            } => {
+                let ci = !matches!(case_sensitivity, ParsedCaseSensitivity::CaseSensitive);
+                let Some(actual) = cur_node.attr(local_name.as_ref()) else {
+                    return false;
+                };
+                if !attr_op_matches(&actual, value.as_ref(), *operator, ci) {
+                    return false;
+                }
+            }
+            Component::Where(list) | Component::Is(list) => {
+                if !list
+                    .iter()
+                    .any(|inner| selector_ast_matches_node(inner, cur_node, cur_parent, cur_is_root))
+                {
+                    return false;
+                }
+            }
+            Component::Negation(list) => {
+                if list
+                    .iter()
+                    .any(|inner| selector_ast_matches_node(inner, cur_node, cur_parent, cur_is_root))
+                {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Evaluates whether a CSS selector matches `<html>` (including `:where(:root)`,
+/// `:is(:root, html)`, `:not(...)`, classes, IDs, and attributes) without
+/// conflating `body` with `html`.
+pub(crate) fn selector_matches_html(
+    dom: &dom_query::Document,
+    html_node: Option<dom_query::NodeRef<'_>>,
+    selector: &str,
+) -> bool {
+    let Some(root) = html_node else {
+        return false;
+    };
+    let trimmed = selector.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if dom
+        .select(trimmed)
+        .nodes()
+        .iter()
+        .any(|matched| matched.id == root.id)
+    {
+        return true;
+    }
+    let raw = format!("{trimmed} {{}}");
+    let Ok(sheet) = StyleSheet::parse(&raw, stylesheet_parser_options()) else {
+        return false;
+    };
+    let Some(CssRule::Style(style)) = sheet.rules.0.first() else {
+        return false;
+    };
+    style
+        .selectors
+        .0
+        .iter()
+        .any(|sel| selector_ast_matches_node(sel, root, None, true))
+}
+
+/// Evaluates whether a CSS selector matches `<body>` (including `:where(body)`,
+/// `html > :where(body)`, `:is(body)`, etc.).
+pub(crate) fn selector_matches_body(
+    dom: &dom_query::Document,
+    html_node: Option<dom_query::NodeRef<'_>>,
+    body_node: Option<dom_query::NodeRef<'_>>,
+    selector: &str,
+) -> bool {
+    let Some(body) = body_node else {
+        return false;
+    };
+    let trimmed = selector.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if dom
+        .select(trimmed)
+        .nodes()
+        .iter()
+        .any(|matched| matched.id == body.id)
+    {
+        return true;
+    }
+    let raw = format!("{trimmed} {{}}");
+    let Ok(sheet) = StyleSheet::parse(&raw, stylesheet_parser_options()) else {
+        return false;
+    };
+    let Some(CssRule::Style(style)) = sheet.rules.0.first() else {
+        return false;
+    };
+    style
+        .selectors
+        .0
+        .iter()
+        .any(|sel| selector_ast_matches_node(sel, body, html_node, false))
+}
 impl CssDocument {
     /// Parse a standalone CSS stylesheet using `lightningcss` with error recovery enabled.
     pub fn parse(css: &str) -> Self { Self::parse_with_implicit_scope(css, None) }
     pub(crate) fn from_parsed_sheet(sheet:&StyleSheet<'_>,css:&str)->Self {
         let mut doc=Self::default();
-        doc.ingest_rules(&sheet.rules.0,&[],None,None,&[],None,None,css);
+        doc.ingest_rules(&sheet.rules.0,&[],&[],None,None,&[],None,None,css);
         doc
     }
 
@@ -246,7 +441,7 @@ impl CssDocument {
         let Ok(sheet) = StyleSheet::parse(css, stylesheet_parser_options()) else {
             return doc;
         };
-        doc.ingest_rules(&sheet.rules.0, &[], None, None, &[], None, implicit_scope_root, css);
+        doc.ingest_rules(&sheet.rules.0, &[], &[], None, None, &[], None, implicit_scope_root, css);
         doc
     }
 
@@ -280,10 +475,12 @@ impl CssDocument {
     /// Walk nested style rules and conditional/grouping rules with one context.
     /// A scope introduces a new root context, whereas media/container/layer
     /// rules preserve both the parent nesting selector and the scope stack.
+    #[allow(clippy::too_many_arguments)]
     fn ingest_rules(
         &mut self,
         rules: &[CssRule<'_>],
         media_stack: &[MediaQueryNode],
+        media_conditions: &[String],
         layer_prefix: Option<&str>,
         layer_rank: Option<usize>,
         scopes: &[CssScopeContext],
@@ -305,15 +502,22 @@ impl CssDocument {
                         None => qualify_layer_name(layer_prefix, &format!("__anon_{}", self.layer_order.len())),
                     };
                     let rank = register_layer_name(&mut self.layer_order, &full);
-                    self.ingest_rules(&block.rules.0, media_stack, Some(&full), Some(rank), scopes, parent, implicit_scope_root, source);
+                    self.ingest_rules(&block.rules.0, media_stack, media_conditions, Some(&full), Some(rank), scopes, parent, implicit_scope_root, source);
                 }
                 CssRule::Media(media) => {
                     let mut next = media_stack.to_vec(); next.push(convert_media_list(&media.query));
-                    self.ingest_rules(&media.rules.0, &next, layer_prefix, layer_rank, scopes, parent, implicit_scope_root, source);
+                    let mut next_conds = media_conditions.to_vec();
+                    if let Ok(cond) = media.query.to_css_string(PrinterOptions::default()) {
+                        let trimmed = cond.trim();
+                        if !trimmed.is_empty() {
+                            next_conds.push(trimmed.to_owned());
+                        }
+                    }
+                    self.ingest_rules(&media.rules.0, &next, &next_conds, layer_prefix, layer_rank, scopes, parent, implicit_scope_root, source);
                 }
                 CssRule::Supports(supports) => {
                     if eval_supports_condition(&supports.condition) {
-                        self.ingest_rules(&supports.rules.0, media_stack, layer_prefix, layer_rank, scopes, parent, implicit_scope_root, source);
+                        self.ingest_rules(&supports.rules.0, media_stack, media_conditions, layer_prefix, layer_rank, scopes, parent, implicit_scope_root, source);
                     }
                 }
                 CssRule::Container(container) => {
@@ -324,7 +528,7 @@ impl CssDocument {
                             condition: convert_container_condition(condition),
                         });
                     }
-                    self.ingest_rules(&container.rules.0, &next, layer_prefix, layer_rank, scopes, parent, implicit_scope_root, source);
+                    self.ingest_rules(&container.rules.0, &next, media_conditions, layer_prefix, layer_rank, scopes, parent, implicit_scope_root, source);
                 }
                 CssRule::Scope(scope) => {
                     let root = if let Some(start) = &scope.scope_start {
@@ -342,7 +546,7 @@ impl CssDocument {
                     // Scope contents resolve & relative to the new root, not the
                     // parent style selector. Its specificity is zero, while an
                     // explicit :scope remains a normal pseudo-class.
-                    self.ingest_rules(&scope.rules.0, media_stack, layer_prefix, layer_rank, &next, None, implicit_scope_root, source);
+                    self.ingest_rules(&scope.rules.0, media_stack, media_conditions, layer_prefix, layer_rank, &next, None, implicit_scope_root, source);
                 }
                 CssRule::Keyframes(rule) => {
                     use lightningcss::rules::keyframes::KeyframesName;
@@ -358,7 +562,7 @@ impl CssDocument {
                 CssRule::NestedDeclarations(declarations) => {
                     let selector = parent.or_else(|| (!scopes.is_empty()).then_some(":where(:scope)"));
                     if let Some(selector) = selector {
-                        self.push_resolved_rule(selector, extract_declaration_block(&declarations.declarations), media_stack, layer_rank, scopes);
+                        self.push_resolved_rule(selector, extract_declaration_block(&declarations.declarations), media_stack, media_conditions, layer_rank, scopes);
                     }
                 }
                 CssRule::Style(style) => {
@@ -366,7 +570,7 @@ impl CssDocument {
                         let selectors: Vec<_> = style.selectors.0.iter().map(convert_selector_arm).collect();
                         let declarations = extract_declaration_block(&style.declarations);
                         if !selectors.is_empty() && !declarations.is_empty() {
-                            self.rules.push(CssRuleEntry { selectors, media: media_stack.to_vec(), layer_rank, scopes: Vec::new(), declarations });
+                            self.rules.push(CssRuleEntry { selectors, media: media_stack.to_vec(), media_conditions: media_conditions.to_vec(), layer_rank, scopes: Vec::new(), declarations });
                         }
                         continue;
                     }
@@ -389,10 +593,10 @@ impl CssDocument {
                     } else { raw };
                     let declarations = extract_declaration_block(&style.declarations);
                     if !declarations.is_empty() {
-                        self.push_resolved_rule(&resolved, declarations, media_stack, layer_rank, scopes);
+                        self.push_resolved_rule(&resolved, declarations, media_stack, media_conditions, layer_rank, scopes);
                     }
                     if !style.rules.0.is_empty() {
-                        self.ingest_rules(&style.rules.0, media_stack, layer_prefix, layer_rank, scopes, Some(&resolved), implicit_scope_root, source);
+                        self.ingest_rules(&style.rules.0, media_stack, media_conditions, layer_prefix, layer_rank, scopes, Some(&resolved), implicit_scope_root, source);
                     }
                 }
                 _ => {}
@@ -400,7 +604,7 @@ impl CssDocument {
         }
     }
 
-    fn push_resolved_rule(&mut self, selector: &str, declarations: Vec<CssDeclaration>, media: &[MediaQueryNode], layer_rank: Option<usize>, scopes: &[CssScopeContext]) {
+    fn push_resolved_rule(&mut self, selector: &str, declarations: Vec<CssDeclaration>, media: &[MediaQueryNode], media_conditions: &[String], layer_rank: Option<usize>, scopes: &[CssScopeContext]) {
         if declarations.is_empty() { return; }
         let raw = format!("{selector} {{}}");
         if let Ok(sheet) = StyleSheet::parse(&raw, ParserOptions { error_recovery: true, ..Default::default() })
@@ -408,7 +612,7 @@ impl CssDocument {
         {
             let selectors: Vec<_> = style.selectors.0.iter().map(convert_selector_arm).collect();
             if !selectors.is_empty() {
-                self.rules.push(CssRuleEntry { selectors, media: media.to_vec(), layer_rank, scopes: scopes.to_vec(), declarations });
+                self.rules.push(CssRuleEntry { selectors, media: media.to_vec(), media_conditions: media_conditions.to_vec(), layer_rank, scopes: scopes.to_vec(), declarations });
             }
         }
     }

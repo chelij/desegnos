@@ -30,7 +30,6 @@ pub(super) struct SelectRotateOrigin {
     pub(super) next_rotation: f64,
     pub(super) flip_x: bool,
     pub(super) flip_y: bool,
-    pub(super) artwork_matrix: Option<String>,
     pub(super) document_quad: Option<super::scene_quad::SceneQuad>,
 }
 
@@ -250,6 +249,7 @@ pub(super) enum OverlaySurface {
     ElementRequest(super::requests::ElementDraftKey),
     Palette,
     ModifierMenu(String),
+    CodeCleanupMenu,
 }
 
 impl OverlaySurface {
@@ -264,6 +264,7 @@ impl OverlaySurface {
             (Self::ElementRequest(_), Self::ElementRequest(_)) => true,
             (Self::Palette, Self::Palette) => true,
             (Self::ModifierMenu(a), Self::ModifierMenu(b)) => a == b,
+            (Self::CodeCleanupMenu, Self::CodeCleanupMenu) => true,
             _ => false,
         }
     }
@@ -384,6 +385,20 @@ impl OverlayStack {
 
     pub(super) fn close_tool_menu(&mut self) -> bool {
         self.remove_matching(|s| matches!(s, OverlaySurface::ToolMenu { .. }))
+    }
+
+    pub(super) fn has_code_cleanup_menu(&self) -> bool {
+        self.surfaces
+            .iter()
+            .any(|s| matches!(s, OverlaySurface::CodeCleanupMenu))
+    }
+
+    pub(super) fn open_code_cleanup_menu(&mut self) {
+        self.push(OverlaySurface::CodeCleanupMenu);
+    }
+
+    pub(super) fn close_code_cleanup_menu(&mut self) -> bool {
+        self.remove_matching(|s| matches!(s, OverlaySurface::CodeCleanupMenu))
     }
 
     pub(super) fn paste_choice(&self) -> Option<super::paste::PasteChoice> {
@@ -701,6 +716,7 @@ impl AppView {
                 if self.cache.remove("property-hover-preview").is_some() {
                     self.refresh();
                 }
+                window.focus(&self.focus);
             }
             OverlaySurface::LayerMenu { .. } => {
                 if let Some(handle) = self.layer_menu_return.take() {
@@ -738,6 +754,9 @@ impl AppView {
                     self.cache.remove("property:behaviour-menu-index");
                 }
                 self.cache.remove("property:modifier-menu-index");
+                window.focus(&self.focus);
+            }
+            OverlaySurface::CodeCleanupMenu => {
                 window.focus(&self.focus);
             }
         }

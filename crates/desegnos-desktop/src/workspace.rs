@@ -5936,7 +5936,7 @@ main>div:not(#group,#nested){position:absolute;top:50px;width:65px;height:65px;}
 
     fn ordinary_internal_embed_migration(linked: bool,mixed:bool) {
         use desegnos_core::{BoundaryKind, CanvasDocument, Command, ElementKind, ElementPatch,
-            PageSize, Rect, empty_element};
+            Rect, empty_element};
         let (directory,mut workspace,old)=file_open_fixture("old-native-internal-embed");
         let page=old.home_page_id;
         let size=old.pages[0].base_size_id();

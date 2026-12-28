@@ -29,8 +29,17 @@ jobs:
       - run: node scripts/prepare-gpui.mjs
       - name: Check all-platform dependency boundaries and editor build settings
         run: cargo metadata --locked --all-features --format-version=1 | python3 scripts/check-repo-policy.py metadata
+      - name: Install lightweight Linux desktop check headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libdbus-1-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcb-randr0-dev libxcb-render0-dev libxcb-xinput-dev libvulkan-dev
+      - name: Reject first-party compiler warnings across workspace targets
+        run: |
+          set -o pipefail
+          cargo check --locked --workspace --all-targets --message-format=json \
+            | python3 scripts/check-repo-policy.py warnings
       - name: Require exact-byte storage, recovery, and editor transition regressions
         run: |
-          cargo test --locked --color never -p desegnos-core -p desegnos-storage \
+          cargo test --locked --color never -p desegnos-core -p desegnos-storage -p desegnos-ui \
             | tee "$RUNNER_TEMP/desegnos-test-results.txt"
           python3 scripts/check-repo-policy.py test-results < "$RUNNER_TEMP/desegnos-test-results.txt"

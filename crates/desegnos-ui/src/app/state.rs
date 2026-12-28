@@ -49,6 +49,11 @@ impl AppView {
         }
     }
 
+    pub(super) fn command_in_flight(&self, command: &str) -> bool {
+        self.pending.iter().any(|p| p.command == command)
+            || self.native_queue.iter().any(|(queued, _, _)| queued == command)
+    }
+
     pub(super) fn invoke(&mut self, command: &str, args: Value, cx: &mut Context<Self>) {
         if self.inline_rich_expected.is_some()&&self.cef_inline_editing()&&matches!(command,
             "save_project_checked"|"save_untitled_project"|"save_project_copy"|"switch_project"|"__close_project"|"close_project"|
@@ -56,6 +61,24 @@ impl AppView {
             self.inline_deferred_native=Some((command.into(),args,self.session.project().id));
             self.commit_inline_text(cx);
             return;
+        }
+        if matches!(
+            command,
+            "prepare_website_import_url"
+                | "pick_website_import_source"
+                | "prepare_identity_selection"
+                | "analyze_identity"
+                | "import_context"
+                | "test_ai_access"
+        ) && self.command_in_flight(command)
+        {
+            return;
+        }
+        if command == "switch_project" {
+            self.paint_format = false;
+            self.inline_deferred_mode = None;
+            self.deferred_mode_after_edit = None;
+            self.input_router.overlays.clear();
         }
         if matches!(command, "open_project" | "open_recent_project") {
             self.pending_recovery = None;
@@ -523,7 +546,15 @@ impl AppView {
                     {
                         self.request_drafts_loaded.insert(owner);
                     }
-                    if matches!(name.as_str(), "get_web_search_settings" | "set_web_search_settings" | "remove_web_search_key") {
+                    if matches!(
+                        name.as_str(),
+                        "get_web_search_settings"
+                            | "set_web_search_settings"
+                            | "remove_web_search_key"
+                            | "check_temporary_web_search"
+                            | "pull_temporary_web_search_image"
+                            | "cancel_temporary_web_search_setup"
+                    ) {
                         self.cache.insert("web-search-settings-error".into(), json!(
                             error["message"].as_str().unwrap_or("Could not update Web Search preferences.")
                         ));
@@ -620,7 +651,9 @@ impl AppView {
                         }
                     }
                     if name == "edit_project" {
-                        // A rejected edit also drops later queued edits for this gesture.
+                        // A rejected edit also drops later queued edits for this gesture
+                        // and cancels any deferred Play/Preview transition awaiting it.
+                        self.deferred_mode_after_edit = None;
                         self.released_selection = None;
                         self.guide_edit = None;
                         self.code.clear_pending_after_apply();
@@ -631,8 +664,10 @@ impl AppView {
                                 self.cache.insert("save-error".into(), error["message"].clone());
                             }
                         }
-                        self.native_queue
-                            .retain(|(command, _, _)| command != "edit_project");
+                        self.native_queue.retain(|(command, queued_args, _)| {
+                            command != "edit_project"
+                                && !(command == "prepare_export" && queued_args["preview"] == true)
+                        });
                         if args.get("projectId").is_some()
                             || matches!(args["command"]["type"].as_str(),Some("apply_code_drafts" | "publish_code_drafts"))
                         {
@@ -865,14 +900,35 @@ impl AppView {
         if name == "set_element_request_draft" {
             return;
         }
-        if matches!(name, "get_web_search_settings" | "set_web_search_settings" | "remove_web_search_key") {
+        if matches!(
+            name,
+            "get_web_search_settings"
+                | "set_web_search_settings"
+                | "remove_web_search_key"
+                | "check_temporary_web_search"
+                | "pull_temporary_web_search_image"
+        ) {
             self.cache.remove("web-search-settings-error");
-            self.cache.remove("web-search-provider-draft");
-            self.cache.insert("web-search-settings-view".into(), value);
-            self.fields.reset_prefix("web-search-setting-");
-            if name != "get_web_search_settings" {
-                self.set_notice(if name == "remove_web_search_key" { "Saved Firecrawl key removed." } else { "Web Search preferences saved." }, false, cx);
+            if matches!(
+                name,
+                "get_web_search_settings" | "set_web_search_settings" | "remove_web_search_key"
+            ) {
+                self.cache.remove("web-search-provider-draft");
+                self.fields.reset_prefix("web-search-setting-");
             }
+            self.cache.insert("web-search-settings-view".into(), value);
+            if name == "remove_web_search_key" {
+                self.set_notice("Saved Firecrawl key removed.", false, cx);
+            } else if name == "set_web_search_settings" {
+                self.set_notice("Web Search preferences saved.", false, cx);
+            } else if name == "pull_temporary_web_search_image" {
+                self.set_notice("SearXNG image downloaded and ready.", false, cx);
+            }
+            cx.notify();
+            return;
+        }
+        if name == "cancel_temporary_web_search_setup" {
+            self.set_notice("SearXNG image download canceled.", false, cx);
             cx.notify();
             return;
         }
@@ -1698,6 +1754,9 @@ impl AppView {
                 self.inline_text = None;
                 self.clear_inline_format();
                 self.inline_deferred_native=None;
+                self.inline_deferred_mode=None;
+                self.deferred_mode_after_edit=None;
+                self.paint_format=false;
                 self.text_draft = None;
                 self.layer_field = None;
                 self.vector_edit = None;
@@ -1814,6 +1873,9 @@ impl AppView {
                 self.inline_text = None;
                 self.clear_inline_format();
                 self.inline_deferred_native=None;
+                self.inline_deferred_mode=None;
+                self.deferred_mode_after_edit=None;
+                self.paint_format=false;
                 self.text_draft = None;
                 self.layer_field = None;
                 self.vector_edit = None;
@@ -1927,6 +1989,9 @@ impl AppView {
         self.inline_text = None;
                 self.clear_inline_format();
                 self.inline_deferred_native=None;
+                self.inline_deferred_mode=None;
+                self.deferred_mode_after_edit=None;
+                self.paint_format=false;
         self.text_draft = None;
         self.input_router.overlays.clear();
         self.polygon_points.clear();
@@ -1956,6 +2021,41 @@ impl AppView {
         self.needs_fit = true;
         // The Home renderer retires textures with a live Window. Don't
         // dispose of those GPUI handles early or skip that renderer pass.
+    }
+
+    pub(super) fn pending_edit_project_count(&self) -> usize {
+        self.pending
+            .iter()
+            .filter(|p| p.command == "edit_project")
+            .count()
+            + self
+                .native_queue
+                .iter()
+                .filter(|(command, ..)| command == "edit_project")
+                .count()
+    }
+
+    pub(super) fn has_pending_edit_project(&self) -> bool {
+        self.pending_edit_project_count() > 0
+    }
+
+    pub(super) fn flush_deferred_mode_after_edit(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.has_pending_edit_project() || self.cef_inline_editing() {
+            return;
+        }
+        if let Some((mode, owner)) = self.deferred_mode_after_edit.take()
+            && owner == self.session.project().id
+        {
+            match mode {
+                "play" => self.toggle_play(window, cx),
+                "preview" => self.preview(window, cx),
+                _ => {}
+            }
+        }
     }
 
     pub(super) fn working(&self) -> bool {
@@ -2127,6 +2227,8 @@ fn advertises_picture_cache(command: &str) -> bool {
             | "get_app_settings"
             | "get_ai_settings"
             | "get_web_search_settings"
+            | "check_temporary_web_search"
+            | "cancel_temporary_web_search_setup"
             | "get_project_history"
             | "set_editor_ui_scale"
             | "set_editor_layout"

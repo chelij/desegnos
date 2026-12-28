@@ -65,6 +65,9 @@ usage::record_usage
 web_reference::get_web_search_settings
 web_reference::set_web_search_settings
 web_reference::remove_web_search_key
+web_reference::check_temporary_web_search
+web_reference::pull_temporary_web_search_image
+web_reference::cancel_temporary_web_search_setup
 web_reference::search_web_reference
 web_reference::cancel_web_reference_search
 web_reference::inspect_website_reference

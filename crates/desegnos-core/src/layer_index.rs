@@ -26,6 +26,8 @@ pub struct LayerIndexEntry {
     pub dom_parent: Option<Uuid>,
     pub children: Vec<Uuid>,
     pub tag: String,
+    /// True when this layer is a pure metadata-only logical group with no DOM hook.
+    pub virtual_group: bool,
     pub(crate) legacy_runtime_hook: bool,
     pub(crate) input_type: Option<String>,
     pub owned_textarea: bool,
@@ -64,6 +66,7 @@ pub struct LayerIndexEntry {
     /// None denotes a legacy layer whose lock state has not been authored.
     pub editor_locked: Option<bool>,
     pub(crate) isolated_lock: bool,
+    pub aspect_ratio_locked: bool,
 }
 
 impl LayerIndexEntry {
@@ -123,6 +126,20 @@ pub struct PrivateLayerProperties {
     // group visibility edit preserve legacy author-observed DOM attributes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub logical_hidden: Option<bool>,
+    /// Editor-only per-element proportional resize lock (never emitted to exported DOM/CSS).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aspect_ratio_locked: Option<bool>,
+}
+
+impl PrivateLayerProperties {
+    pub fn is_empty(&self) -> bool {
+        self.label.is_none()
+            && self.locked.is_none()
+            && self.kind.is_none()
+            && self.visible.is_none()
+            && self.logical_hidden.is_none()
+            && self.aspect_ratio_locked.is_none()
+    }
 }
 
 pub type PrivateLayerMetadata = BTreeMap<Uuid, PrivateLayerProperties>;
@@ -236,6 +253,7 @@ impl LayerIndex {
                 dom_parent,
                 children: Vec::new(),
                 tag,
+                virtual_group: false,
                 legacy_runtime_hook: node.has_attr("data-desegnos-id"),
                 input_type: input.map(|input| input.attr("type")
                     .map_or_else(|| "text".into(), |value| value.to_ascii_lowercase())),
@@ -314,6 +332,9 @@ impl LayerIndex {
                         _ => None,
                     })),
                 isolated_lock: node.has_attr(ISOLATED_EDITOR_LOCK),
+                aspect_ratio_locked: private
+                    .and_then(|props| props.aspect_ratio_locked)
+                    .unwrap_or(false),
             };
             if index.by_id.insert(id, entry).is_some() {
                 return Err(Error(format!(
@@ -330,24 +351,30 @@ impl LayerIndex {
                 index.roots.push(id);
             }
         }
+        // Validate membership edges and detect cycles before resolving virtual groups.
+        let mut virtual_groups = Vec::new();
         for (&group, members) in groups {
-            let Some(owner) = index.get(group) else {
-                return Err(Error(format!("Logical group {group} has no document hook.")));
-            };
-            if owner.tag != "div" || owner.editor_kind.as_deref() != Some("group")
-                || !owner.children.is_empty() || !owner.text.trim().is_empty()
-                || owner.url.is_some() || members.is_empty() || members.len() > 32
-            {
-                return Err(Error(format!("Logical group {group} needs an empty Group hook and 1–32 members.")));
-            }
-            let owner_parent = owner.parent;
-            for &member in members {
-                let Some(entry) = index.get(member) else {
-                    return Err(Error(format!("Logical group {group} refers to missing layer {member}.")));
-                };
-                if owner_parent != entry.parent
-                    || index.editor_parents.insert(member, group).is_some()
+            if let Some(owner) = index.get(group) {
+                if owner.tag != "div" || owner.editor_kind.as_deref() != Some("group")
+                    || !owner.children.is_empty() || !owner.text.trim().is_empty()
+                    || owner.url.is_some() || members.is_empty() || members.len() > crate::limits::MAX_ELEMENTS
                 {
+                    return Err(Error(format!("Logical group {group} needs an empty Group hook and valid members.")));
+                }
+            } else {
+                if members.is_empty() || members.len() > crate::limits::MAX_ELEMENTS {
+                    return Err(Error(format!("Logical group {group} needs valid members.")));
+                }
+                virtual_groups.push(group);
+            }
+            for &member in members {
+                if member == group {
+                    return Err(Error("Logical group ancestry is cyclic or too deep.".into()));
+                }
+                if index.get(member).is_none() && !groups.contains_key(&member) {
+                    return Err(Error(format!("Logical group {group} refers to missing layer {member}.")));
+                }
+                if index.editor_parents.insert(member, group).is_some() {
                     return Err(Error(format!("Logical group {group} needs distinct paint roots under the same tagged ancestor.")));
                 }
             }
@@ -364,6 +391,112 @@ impl LayerIndex {
                     return Err(Error("Logical group ancestry is cyclic or too deep.".into()));
                 }
                 current = parent;
+            }
+        }
+        // Synthesize pure-metadata virtual logical groups bottom-up so nested
+        // virtual groups inherit their members' shared DOM ancestor without
+        // inserting any DOM node or CSS rule into authored markup.
+        let mut remaining_virtual = virtual_groups;
+        while !remaining_virtual.is_empty() {
+            let mut progressed = false;
+            let mut next_round = Vec::new();
+            for group in remaining_virtual {
+                let members = &groups[&group];
+                if !members.iter().all(|member| index.by_id.contains_key(member)) {
+                    next_round.push(group);
+                    continue;
+                }
+                let first = &index.by_id[&members[0]];
+                let common_parent = first.parent;
+                let first_dom_parent = first.dom_parent;
+                if !members.iter().all(|member| index.by_id[member].parent == common_parent) {
+                    return Err(Error(format!("Logical group {group} needs distinct paint roots under the same tagged ancestor.")));
+                }
+                let common_dom_parent = if members.iter().all(|member| index.by_id[member].dom_parent == first_dom_parent) {
+                    first_dom_parent
+                } else {
+                    common_parent
+                };
+                let private = metadata.get(&group);
+                let entry = LayerIndexEntry {
+                    id: group,
+                    parent: common_parent,
+                    dom_parent: common_dom_parent,
+                    children: Vec::new(),
+                    tag: String::new(),
+                    virtual_group: true,
+                    legacy_runtime_hook: false,
+                    input_type: None,
+                    owned_textarea: false,
+                    owned_media: None,
+                    option_count: None,
+                    options: Vec::new(),
+                    name: private.and_then(|props| props.label.as_ref())
+                        .filter(|label| !label.is_empty()).cloned(),
+                    isolated_name: false,
+                    html_hidden: private.and_then(|props| props.visible).is_some_and(|v| !v),
+                    hide_logical_members: private.and_then(|props| props.logical_hidden).unwrap_or(false),
+                    native_swap_paint: false,
+                    transform_pivot_enabled: false,
+                    mask_frame: false,
+                    ui_icon: false,
+                    compound_vector: false,
+                    parametric_shape: None,
+                    stroke_box_align: false,
+                    editor_kind: Some(private.and_then(|props| props.kind.clone()).unwrap_or_else(|| "group".into())),
+                    isolated_kind: false,
+                    code_language: None,
+                    text: String::new(),
+                    url: None,
+                    embed_page: None,
+                    embed_file: None,
+                    direct_remote_embed: false,
+                    inline_sandboxed_embed: false,
+                    image_source: None,
+                    alt_text: None,
+                    link_new_tab: false,
+                    editor_locked: private.and_then(|props| props.locked),
+                    isolated_lock: false,
+                    aspect_ratio_locked: private
+                        .and_then(|props| props.aspect_ratio_locked)
+                        .unwrap_or(false),
+                };
+                index.by_id.insert(group, entry);
+                let member_set: BTreeSet<Uuid> = members.iter().copied().collect();
+                let order_pos = index.order.iter().rposition(|id| member_set.contains(id))
+                    .map_or(index.order.len(), |pos| pos + 1);
+                index.order.insert(order_pos, group);
+                if let Some(parent_id) = common_parent {
+                    if let Some(parent_entry) = index.by_id.get_mut(&parent_id) {
+                        let child_pos = parent_entry.children.iter().rposition(|id| member_set.contains(id))
+                            .map_or(parent_entry.children.len(), |pos| pos + 1);
+                        parent_entry.children.insert(child_pos, group);
+                    }
+                } else {
+                    let root_pos = index.roots.iter().rposition(|id| member_set.contains(id))
+                        .map_or(index.roots.len(), |pos| pos + 1);
+                    index.roots.insert(root_pos, group);
+                }
+                progressed = true;
+            }
+            if !progressed {
+                return Err(Error("Logical group ancestry is cyclic or too deep.".into()));
+            }
+            remaining_virtual = next_round;
+        }
+        // Verify DOM-hooked groups also match their members' tagged ancestor.
+        for (&group, members) in groups {
+            let owner = &index.by_id[&group];
+            if !owner.virtual_group {
+                let owner_parent = owner.parent;
+                for &member in members {
+                    let Some(entry) = index.get(member) else {
+                        return Err(Error(format!("Logical group {group} refers to missing layer {member}.")));
+                    };
+                    if owner_parent != entry.parent {
+                        return Err(Error(format!("Logical group {group} needs distinct paint roots under the same tagged ancestor.")));
+                    }
+                }
             }
         }
         index.logical_groups = groups.clone();

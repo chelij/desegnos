@@ -124,27 +124,6 @@ pub(super) fn solve_ruler_guide(origin: f64, coordinate: f64, step: f64) -> f64 
     if snapped == 0. { 0. } else { snapped }
 }
 
-fn best_span_snap(
-    start: f64,
-    length: f64,
-    targets: impl Iterator<Item = f64>,
-    tolerance: f64,
-) -> Option<(f64, f64)> {
-    let edges = [start, start + length * 0.5, start + length];
-    let mut best: Option<(f64, f64)> = None;
-    for target in targets {
-        for edge in edges {
-            let diff = target - edge;
-            if diff.abs() <= tolerance
-                && best.is_none_or(|(best_diff, _)| diff.abs() < best_diff.abs())
-            {
-                best = Some((diff, target));
-            }
-        }
-    }
-    best
-}
-
 fn best_edge_snap(
     edge: f64,
     targets: impl Iterator<Item = f64>,
@@ -370,6 +349,7 @@ pub(super) fn solve_move_result(
     MoveSnapResult { delta: (dx,dy), guides, spacing }
 }
 
+#[cfg(test)]
 pub(super) fn solve_move_with_anchors(
     bounds: Rect, delta: (f64,f64), targets: &SnapTargets, options: &SnapOptions,
     locked: (bool,bool), extra_x: &[f64], extra_y: &[f64],
@@ -380,6 +360,7 @@ pub(super) fn solve_move_with_anchors(
 
 /// Solves snapping for a Move drag on `bounds` with proposed translation `delta`.
 /// Returns `(snapped_delta, [x_guide, y_guide])`.
+#[cfg(test)]
 pub(super) fn solve_move(
     bounds: Rect,
     delta: (f64, f64),

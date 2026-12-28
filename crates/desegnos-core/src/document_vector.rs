@@ -21,7 +21,7 @@ pub use parametric::{ParametricKind,ParametricShape,insert_document_parametric_s
 pub(crate) use parametric::{refresh_parametric_shape,parametric_from_owner};
 pub use icon::{DocumentIconOwnership,document_icon_ownership,insert_document_icon,update_document_icon_paint};
 pub use stroke::{DocumentStrokeGeometry,DocumentStrokeEdit,document_stroke_geometry,document_stroke_geometry_for_width,set_document_stroke,document_box_stroke_base};
-pub(crate) use stroke::{refresh_vector_markers,refresh_vector_stroke_width,box_stroke_alignment,restore_box_stroke_base,set_box_stroke_align};
+pub(crate) use stroke::{refresh_vector_markers,refresh_vector_stroke_width,box_stroke_alignment,restore_box_stroke_base,set_box_stroke_align,reconcile_box_stroke_alignments};
 const END_HANDLES: &str = "data-d-pen-end-handles";
 const CORNERS: &str = "data-d-pen-corners";
 

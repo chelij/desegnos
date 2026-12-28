@@ -6,6 +6,13 @@
 - Define what success looks like for each ticket. Verify each one independently through the real editor workflow; a code read or an implementation report alone is not proof that the workflow passes.
 - Review everything the change can affect, not just the submitted patch or reported symptom. Trace changed shared readers, writers, dispatchers, state, persistence and rendering paths to their actual callers. Inventory the affected controls, tools, modes, scopes and output routes before testing. Include nearby regressions and unchanged controls. Usability and accuracy take priority over release timing, architecture labels, or test counts.
 
+## Practical rejection standard (current build only)
+
+- Review what people can actually encounter while using the current supported Desegnos build. Prioritize ordinary authoring, editing, saving, reopening and output workflows; realistic variants and stress cases; accessibility; and consequences such as lost work, incorrect geometry, corrupt files, incorrect output, misleading controls, or blocked work. Do not make old-version compatibility, migration from retired formats, or hypothetical future features a review blocker unless Cheli explicitly requests that support.
+- Reject only a demonstrated material failure of the ticket's current contract. Show a reproducible user-facing action and its observable incorrect result on the current candidate, or a real command/backend/output reproduction with a clearly identified reachable UI route and user consequence. For software-only test/CI tickets, verify the specific enforcement contract and demonstrate the practical regression it would fail to catch; do not reject unrelated policy quirks or artificial bypasses that do not affect ordinary use.
+- Code inspection, mock-only anomalies, speculative races, obscure unsupported inputs, cosmetic preferences, and past-version behavior are not sufficient grounds for rejection by themselves. Use them to guide realistic tests; label unconfirmed concerns as such. If necessary behavior remains unverified, retain Review with the precise missing check, rather than invent a failure or claim a pass.
+- Keep broad coverage proportional to real use: test plausible sequences, meaningful variations, rapid normal interactions, and current-format persistence. Do not spend rounds constructing increasingly contrived permutations. Package or platform checks are relevant only where the ticket covers that current user workflow.
+
 ## Required review matrix
 
 Build a short coverage matrix before running tests. For each affected workflow, record the case, expected result, observed result and Pass / Fail / Unverified. Mark genuinely inapplicable cases with a reason. Use independent synthetic fixtures that the implementing agent's tests were not written around; do not rely solely on its tests or claims.
@@ -21,6 +28,12 @@ Build a short coverage matrix before running tests. For each affected workflow, 
 Use focused automated tests for the broad invariant/variant coverage, then verify real editor workflows on the ticket's single-slot frozen candidate (`target/.review-stage/<KEY>/`, reflinking binaries on the same Btrfs volume rather than `/tmp` `tmpfs` or versioned `-v1`/`-v2`/`~/.cache/*-frozen` copies). Record build `SHA256` and concrete evidence (saved values, pixels/coordinates, source, history, screenshots, logs). A helper test, clean compile, matching code string or implementation summary cannot substitute for end-to-end behavior. Avoid duplicate tests or exhaustive irrelevant permutations; cover every materially distinct affected path.
 
 On re-review (`V2+`), inspect the diff since the last reviewed candidate first, then run a **diff-proportional cumulative sweep**: rerun all previously failed cases, every route/caller reachable from the changed functions and shared state, and at least one end-to-end integration control, while carrying forward prior frozen-SHA evidence for provably untouched subsystems. Continue the sweep after the first failure; consolidate all verified findings, likely shared root causes, passed cases and remaining unverified checks into one handoff. Do not approve with necessary checks unverified or silently omit them. Never ask Cheli to discover failures that can reasonably be verified independently.
+
+## Mandatory shift-left after repeated review
+
+- Once a ticket has more than one reviewer comment (including earlier reviews), shift left before the next review verdict or handoff. Do not continue one-symptom-at-a-time rejection. Trace the underlying shared ownership, persistence, dispatch or render seam from the real user entry point through its callers and outputs; identify the violated invariant and the complete affected workflow matrix.
+- Reproduce the prior failures and plausible adjacent failures with independent, focused executable checks at the earliest authoritative boundary (model/command, transport, geometry, or compiled document/output), using real inputs and independent expected results. For rendering, compare actual browser pixels/geometry or exported artifacts, not just strings or helpers. Include positive/negative controls, realistic variants and stress, and test shared callers together.
+- Consolidate the proven root cause, repros, suggested fix direction, expected results, pass/fail evidence, and unverified cases in a single ticket comment. Make the shift-left matrix a pre-Review gate for the next implementation; the implementing agent should turn confirmed regressions into durable tests before resubmission. A fresh independent end-to-end check in the current staged editor remains mandatory; early tests complement, not replace, actual user workflows. Reject only demonstrated current-build failures; do not expand into legacy compatibility or hypothetical cases.
 
 ## Entry-point and regression gates
 
@@ -49,7 +62,7 @@ Review functional behavior. Documentation or licence concerns alone are not a fu
 | Finding | Action |
 | --- | --- |
 | The requested behavior passes | Move the ticket to **Done**. |
-| A functional failure is verified or Cheli requests a correction | Post a concise comment with the repro or requested correction, then move the ticket to **Rejected**. For a failure, include what was expected and what actually happened. |
+| A material current-build functional failure is demonstrated under the practical rejection standard, or Cheli requests a correction | Post a concise comment with the reproducible user workflow or requested correction, then move the ticket to **Rejected**. Include the expected result, observed result, current candidate, and user consequence. |
 | Evidence is inconclusive or a necessary check is blocked | Leave the ticket in **Review** and state what remains unverified. |
 
 - Act on clear ticket instructions. If a verified regression matches an existing ticket, add the new repro there and move it back to **Rejected** instead of filing a duplicate.

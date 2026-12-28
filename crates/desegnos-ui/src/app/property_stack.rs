@@ -19,8 +19,7 @@ impl AppView {
         let Some(layout) = project.page(hit.page).ok().and_then(|p|p.size(hit.size)) else {return false};
         let Some(code) = layout.document_source() else {return false};
         let Some(parent) = code.layer_index().ok().and_then(|idx|idx.get(hit.element.id)?.dom_parent) else {return false};
-        let map = self.cef_canvas.inspected_document((hit.page,hit.size),hit.element.id,project.revision)
-            .and_then(|_| self.cef_canvas.inspected_style((hit.page,hit.size),hit.element.id));
+        let map = self.inspector_style((hit.page,hit.size),hit.element.id);
         let measured = |key:&str| map.and_then(|m|m.get(&format!("--desegnos-inspected-layout-{key}"))).map(String::as_str);
         let flex = |s: &str| matches!(s,"flex"|"inline-flex"|"block flex"|"inline flex");
         if let Some(display) = measured("parent-display") {
@@ -131,7 +130,7 @@ impl AppView{
         let project=self.session.project();
         let layout=project.page(hit.page).ok()?.size(hit.size)?;
         let source=layout.document_source()?;
-        let flow=self.cef_canvas.stack_flow((hit.page,hit.size),hit.element.id,project.revision);
+        let flow = self.inspector_stack_flow((hit.page, hit.size), hit.element.id);
         if flow.is_none()&&!matches!(hit.element.layout,desegnos_core::ElementLayout::Stack{..}){return None;}
         let gap=desegnos_core::negative_stack_gap(&source.css,hit.element.id).or_else(||{
             let f=flow?;

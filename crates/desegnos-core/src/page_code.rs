@@ -176,8 +176,7 @@ impl<'de> Deserialize<'de> for SharedPageCode {
         }
         let Envelope { html, css, js, logical_groups, dormant_layers, private_layer_metadata } = Envelope::deserialize(deserializer)?;
         Self::new(PageCode { html, css, js })
-            .with_private_layer_metadata(private_layer_metadata)
-            .and_then(|code| code.with_logical_groups(logical_groups))
+            .with_editor_metadata(logical_groups, private_layer_metadata)
             .and_then(|code| code.with_dormant_layers(dormant_layers))
             .map_err(serde::de::Error::custom)
     }
@@ -205,6 +204,62 @@ fn index_dormant_layers(active: &SharedPageCode, layers: &DormantLayers) -> Resu
         ensure(ids.len() <= crate::limits::MAX_ELEMENTS, "Too many recovered layers.")?;
     }
     Ok(ids)
+}
+
+fn validate_private_layer_metadata(
+    index: &crate::LayerIndex,
+    labels: &crate::PrivateLayerMetadata,
+) -> Result<()> {
+    for (&id, properties) in labels {
+        crate::validation::ensure(
+            index.get(id).is_some()
+                && (properties.label.is_some()
+                    || properties.locked.is_some()
+                    || properties.kind.is_some()
+                    || properties.visible.is_some()
+                    || properties.aspect_ratio_locked.is_some()),
+            "Private metadata must belong to a live document layer and name at least one property.",
+        )?;
+        crate::validation::ensure(
+            properties.logical_hidden.is_none() || properties.visible.is_some(),
+            "Private logical visibility requires a private visibility value.",
+        )?;
+        if let Some(label) = properties.label.as_deref().filter(|label| !label.is_empty()) {
+            crate::validation::validate_text(
+                label,
+                "Layer name",
+                crate::limits::MAX_ELEMENT_NAME_CHARS,
+                false,
+            )?;
+        }
+        if let Some(kind) = properties.kind.as_deref() {
+            crate::validation::ensure(
+                matches!(
+                    kind,
+                    "box"
+                        | "group"
+                        | "ellipse"
+                        | "line"
+                        | "path"
+                        | "text"
+                        | "button"
+                        | "link"
+                        | "image"
+                        | "checkbox"
+                        | "radio"
+                        | "input"
+                        | "textarea"
+                        | "audio"
+                        | "video"
+                        | "embed"
+                        | "select"
+                        | "code"
+                ),
+                "Invalid private layer kind.",
+            )?;
+        }
+    }
+    Ok(())
 }
 
 fn validate_dormant_parent(live: &crate::LayerIndex, parent: Option<Uuid>) -> Result<()> {
@@ -245,24 +300,31 @@ impl SharedPageCode {
         &self.0.private_layer_metadata
     }
 
+    /// Attach logical memberships and private layer metadata together in one
+    /// validated pass (required when metadata belongs to pure-metadata virtual groups).
+    pub fn with_editor_metadata(
+        mut self,
+        groups: crate::LogicalGroups,
+        labels: crate::PrivateLayerMetadata,
+    ) -> Result<Self> {
+        if self.0.logical_groups == groups && *self.0.private_layer_metadata == labels {
+            return Ok(self);
+        }
+        let index = crate::LayerIndex::parse_with_editor(&self.html, &groups, &labels)?;
+        validate_private_layer_metadata(&index, &labels)?;
+        let inner = Arc::make_mut(&mut self.0);
+        inner.invalidate();
+        inner.logical_groups = groups;
+        inner.private_layer_metadata = Arc::new(labels);
+        let _ = inner.layer_index.set(Ok(Arc::new(index)));
+        self.validate_dormant_layers()?;
+        Ok(self)
+    }
+
     pub fn with_private_layer_metadata(mut self, labels: crate::PrivateLayerMetadata) -> Result<Self> {
         if *self.0.private_layer_metadata == labels { return Ok(self); }
         let index = crate::LayerIndex::parse_with_editor(&self.html,self.logical_groups(),&labels)?;
-        for (&id, properties) in &labels {
-            crate::validation::ensure(index.get(id).is_some() && (properties.label.is_some() || properties.locked.is_some() || properties.kind.is_some() || properties.visible.is_some()),
-                "Private metadata must belong to a live document layer and name at least one property.")?;
-            crate::validation::ensure(properties.logical_hidden.is_none() || properties.visible.is_some(),
-                "Private logical visibility requires a private visibility value.")?;
-            if let Some(label) = properties.label.as_deref().filter(|label| !label.is_empty()) {
-                crate::validation::validate_text(label, "Layer name", crate::limits::MAX_ELEMENT_NAME_CHARS, false)?;
-            }
-            if let Some(kind) = properties.kind.as_deref() {
-                crate::validation::ensure(matches!(kind,
-                    "box" | "group" | "ellipse" | "line" | "path" | "text" | "button" | "link"
-                    | "image" | "checkbox" | "radio" | "input" | "textarea" | "audio" | "video"
-                    | "embed" | "select" | "code"), "Invalid private layer kind.")?;
-            }
-        }
+        validate_private_layer_metadata(&index, &labels)?;
         let inner = Arc::make_mut(&mut self.0);
         inner.invalidate();
         inner.private_layer_metadata = Arc::new(labels);
@@ -1403,6 +1465,7 @@ fn split_selector_state(selector_id: &str) -> (&str, &str) {
         "::before",
         "::after",
         ":focus-visible",
+        ":focus-within",
         "[aria-checked=\"true\"]",
         "[aria-disabled=\"true\"]",
         ":hover",
@@ -1418,6 +1481,28 @@ fn split_selector_state(selector_id: &str) -> (&str, &str) {
         }
     }
     (selector_id, "")
+}
+
+/// Extracts the canonical target layer [`Uuid`] from any managed `selector_id`
+/// accepted by `PatchLayoutCss` / `SetLayoutCodeMode` (including `desegnos:`
+/// prefix, `:not(#_):not(#_):not(#_)` / `[data-d]` specificity suffixes,
+/// wrapped-control child selectors, and interactive pseudo-class/element suffixes).
+pub(crate) fn selector_target_layer_id(selector_id: &str) -> Option<Uuid> {
+    let (_, stripped) = split_managed_attr(selector_id.trim());
+    let (base, _) = split_selector_state(stripped);
+    if let Ok(id) = Uuid::parse_str(base) {
+        return Some(id);
+    }
+    if stripped.len() >= 36
+        && stripped.is_char_boundary(36)
+        && stripped
+            .as_bytes()
+            .get(36)
+            .is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'-')
+    {
+        return Uuid::parse_str(&stripped[..36]).ok();
+    }
+    None
 }
 
 fn split_managed_attr(selector_id: &str) -> (&'static str, &str) {
@@ -1524,6 +1609,11 @@ fn generated_boundary(css: &str, blocks: &[CssBlock]) -> Option<usize> {
     })
 }
 
+pub(crate) fn has_generated_boundary(css: &str) -> bool {
+    let blocks = scan_blocks(css);
+    generated_boundary(css, &blocks).is_some()
+}
+
 fn generated_viewport(css: &str, blocks: &[CssBlock]) -> Option<usize> {
     blocks.iter().position(|b| {
         let body = &css[b.body_start..b.body_end];
@@ -1583,6 +1673,7 @@ fn shared_token_usage<'a>(
 /// Refresh the generated project tokens in emitted CSS without rewriting
 /// authored declarations. New tokens get defaults only where referenced and
 /// not yet defined by either the generator or the author.
+#[cfg(test)]
 pub(crate) fn refresh_generated_style_tokens(css: &mut String, generated: &str, html: &str, editor_palette: bool) {
     refresh_generated_style_tokens_except(css,generated,html,editor_palette,&BTreeSet::new());
 }
@@ -2665,6 +2756,18 @@ pub(crate) fn is_wrapped_control_visual_property(property: &str) -> bool {
             | "border-right"
             | "border-bottom"
             | "border-left"
+            | "border-top-width"
+            | "border-right-width"
+            | "border-bottom-width"
+            | "border-left-width"
+            | "border-top-style"
+            | "border-right-style"
+            | "border-bottom-style"
+            | "border-left-style"
+            | "border-top-color"
+            | "border-right-color"
+            | "border-bottom-color"
+            | "border-left-color"
             | "border-radius"
             | "box-shadow"
             | "filter"

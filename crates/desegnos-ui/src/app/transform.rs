@@ -52,114 +52,6 @@ pub(super) fn copied_hits(hits: &[Hit]) -> Vec<Hit> {
         .collect()
 }
 
-pub(super) fn aligned(
-    bounds: Rect,
-    delta: (f64, f64),
-    x_targets: &[f64],
-    y_targets: &[f64],
-    tolerance: f64,
-    locked: (bool, bool),
-) -> ((f64, f64), [Option<f64>; 2]) {
-    let mut delta = [delta.0, delta.1];
-    let mut guides = [None, None];
-    let axes = [x_targets, y_targets];
-    for axis in 0..2 {
-        if [locked.0, locked.1][axis] {
-            continue;
-        }
-        let (start, length) = if axis == 0 {
-            (bounds.x, bounds.width)
-        } else {
-            (bounds.y, bounds.height)
-        };
-        let include_center = length > tolerance * 3.0;
-        let mut closest = tolerance;
-        let mut snapped_delta = None;
-        for &coordinate in axes[axis] {
-            for (index, edge_offset) in [0., length, length / 2.].into_iter().enumerate() {
-                if index == 2 && !include_center {
-                    continue;
-                }
-                let moving = start + edge_offset + delta[axis];
-                let difference = coordinate - moving;
-                if difference.abs() < closest {
-                    closest = difference.abs();
-                    snapped_delta = Some(coordinate - edge_offset - start);
-                    guides[axis] = Some(coordinate);
-                }
-            }
-        }
-        if let Some(exact) = snapped_delta {
-            delta[axis] = exact;
-        }
-    }
-    ((delta[0], delta[1]), guides)
-}
-
-pub(super) fn snapped_resize(
-    after: Rect,
-    corner: (i8, i8),
-    x_targets: &[f64],
-    y_targets: &[f64],
-    tolerance: f64,
-) -> (Rect, [Option<f64>; 2]) {
-    let mut rect = after;
-    let mut guides = [None, None];
-    if corner.0 != 0 {
-        let edge = if corner.0 < 0 {
-            rect.x
-        } else {
-            rect.x + rect.width
-        };
-        let mut closest = tolerance;
-        let mut snapped = None;
-        for &coordinate in x_targets {
-            let diff = (coordinate - edge).abs();
-            if diff < closest {
-                closest = diff;
-                snapped = Some(coordinate);
-            }
-        }
-        if let Some(coordinate) = snapped {
-            if corner.0 < 0 {
-                let right = rect.x + rect.width;
-                rect.x = coordinate.min(right - 1.);
-                rect.width = (right - rect.x).max(1.);
-            } else {
-                rect.width = (coordinate - rect.x).max(1.);
-            }
-            guides[0] = Some(coordinate);
-        }
-    }
-    if corner.1 != 0 {
-        let edge = if corner.1 < 0 {
-            rect.y
-        } else {
-            rect.y + rect.height
-        };
-        let mut closest = tolerance;
-        let mut snapped = None;
-        for &coordinate in y_targets {
-            let diff = (coordinate - edge).abs();
-            if diff < closest {
-                closest = diff;
-                snapped = Some(coordinate);
-            }
-        }
-        if let Some(coordinate) = snapped {
-            if corner.1 < 0 {
-                let bottom = rect.y + rect.height;
-                rect.y = coordinate.min(bottom - 1.);
-                rect.height = (bottom - rect.y).max(1.);
-            } else {
-                rect.height = (coordinate - rect.y).max(1.);
-            }
-            guides[1] = Some(coordinate);
-        }
-    }
-    (rect, guides)
-}
-
 pub(super) fn aligned_rect(rect: Rect, bounds: Rect, operation: &str) -> Rect {
     let mut rect = rect;
     match operation {
@@ -697,7 +589,6 @@ impl AppView {
 }
 
 pub(super) const CORNER_RADIUS_MIN_SCREEN_SIZE: f64 = 48.0;
-pub(super) const CORNER_RADIUS_DOT_INSET: f64 = 14.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum CornerRadiusHandle {
@@ -724,16 +615,6 @@ impl CornerRadiusHandle {
         }
     }
 
-    pub(super) fn from_str(value: &str) -> Option<Self> {
-        match value {
-            "tl" => Some(Self::TopLeft),
-            "tr" => Some(Self::TopRight),
-            "br" => Some(Self::BottomRight),
-            "bl" => Some(Self::BottomLeft),
-            _ => None,
-        }
-    }
-
     pub(super) const fn inward_sign(self) -> (f64, f64) {
         match self {
             Self::TopLeft => (1.0, 1.0),
@@ -755,27 +636,6 @@ impl CornerRadiusHandle {
 
 pub(super) fn supports_corner_radius_handles(kind: &ElementKind) -> bool {
     matches!(kind, ElementKind::Box | ElementKind::Image | ElementKind::Button)
-}
-
-pub(super) fn corner_radius_dot_screen_pos(
-    screen_rect: Rect,
-    corner: CornerRadiusHandle,
-    radius_px: f64,
-) -> (f64, f64) {
-    let max_inset = (screen_rect.width.min(screen_rect.height) / 2.0 - 4.0).max(0.0);
-    let inset = (CORNER_RADIUS_DOT_INSET + radius_px.max(0.0) * 0.25).min(max_inset);
-    let (sx, sy) = corner.inward_sign();
-    let cx = if sx > 0.0 {
-        screen_rect.x + inset
-    } else {
-        screen_rect.x + screen_rect.width - inset
-    };
-    let cy = if sy > 0.0 {
-        screen_rect.y + inset
-    } else {
-        screen_rect.y + screen_rect.height - inset
-    };
-    (cx, cy)
 }
 
 pub(super) fn apply_corner_radius_drag(
@@ -830,84 +690,9 @@ mod tests {
         assert!(!ratio((1, 0), false, true, false, true));
     }
 
-    use super::{
-        aligned, aligned_rect, copied_hits, distributed, renew_copy, resized, resized_layer,
-        snapped_resize,
-    };
+    use super::{aligned_rect, copied_hits, distributed, renew_copy, resized, resized_layer};
     use desegnos_core::{ElementKind, Rect, SizingMode, empty_element};
     use std::sync::Arc;
-    #[test]
-    fn guides_snap_the_whole_selection_and_respect_locked_axes() {
-        let bounds = Rect {
-            x: 10.,
-            y: 20.,
-            width: 100.,
-            height: 80.,
-        };
-        let target = Rect {
-            x: 200.,
-            y: 200.,
-            width: 40.,
-            height: 40.,
-        };
-        let tx = [target.x, target.x + target.width / 2., target.x + target.width];
-        let ty = [target.y, target.y + target.height / 2., target.y + target.height];
-        let (delta, guides) = aligned(bounds, (87., 102.), &tx, &ty, 6., (false, false));
-        assert_eq!(delta, (90., 100.));
-        assert_eq!(guides, [Some(200.), Some(200.)]);
-        let (delta, guides) = aligned(bounds, (87., 102.), &tx, &ty, 6., (false, true));
-        assert_eq!(delta, (90., 102.));
-        assert_eq!(guides, [Some(200.), None]);
-        assert_eq!(
-            aligned(bounds, (70., 80.), &tx, &ty, 6., (false, false)),
-            ((70., 80.), [None, None])
-        );
-
-        let logo = Rect {
-            x: 120.,
-            y: 100.,
-            width: 400.,
-            height: 80.,
-        };
-        let lx = [logo.x, logo.x + logo.width / 2., logo.x + logo.width];
-        let ly = [logo.y, logo.y + logo.height / 2., logo.y + logo.height];
-        let text_after = Rect {
-            x: 123.,
-            y: 200.,
-            width: 394.,
-            height: 40.,
-        };
-        let (snapped_left, g_left) = snapped_resize(text_after, (-1, 0), &lx, &ly, 6.);
-        assert_eq!(snapped_left.x, 120.);
-        assert_eq!(snapped_left.width, 397.);
-        assert_eq!(g_left, [Some(120.), None]);
-
-        let text_right = Rect {
-            x: 120.,
-            y: 200.,
-            width: 397.,
-            height: 40.,
-        };
-        let (snapped_right, g_right) = snapped_resize(text_right, (1, 0), &lx, &ly, 6.);
-        assert_eq!(snapped_right.x, 120.);
-        assert_eq!(snapped_right.width, 400.);
-        assert_eq!(g_right, [Some(520.), None]);
-    }
-
-    #[test]
-    fn a_resize_edge_snaps_to_a_ruler_guide_only_on_its_moving_axis() {
-        let handle = Rect {
-            x: 20.,
-            y: 60.,
-            width: 0.,
-            height: 0.,
-        };
-        assert_eq!(
-            aligned(handle, (17., 9.), &[41.], &[70.], 5., (false, true)),
-            ((21., 9.), [Some(41.), None]),
-        );
-    }
-
     #[test]
     fn alignment_edges_place_every_rectangle_inside_the_same_box() {
         let bounds = Rect {

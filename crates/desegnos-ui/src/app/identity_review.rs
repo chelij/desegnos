@@ -7,15 +7,16 @@ impl AppView {
             .get(&key)
             .and_then(Value::as_bool)
             .unwrap_or(default);
-        self.button(
-            &format!("pick-{key}"),
-            &format!("{}{label}", if enabled { "✓ " } else { "○ " }),
-            move |s, _, cx| {
-                s.cache.insert(key.clone(), json!(!enabled));
-                cx.notify();
-            },
+        crate::ui::check_row(
+            SharedString::from(format!("pick-{key}")),
+            label.to_owned(),
+            enabled,
             cx,
         )
+        .on_click(cx.listener(move |s, _, _, cx| {
+            s.cache.insert(key.clone(), json!(!enabled));
+            cx.notify();
+        }))
     }
     fn review_picture(&mut self, key: &str, uri: &str) -> Option<Div> {
         if !self.import_images.contains_key(key) {
@@ -124,17 +125,82 @@ impl AppView {
                 content = content.child(message.to_owned());
             }
         }
-        content.child(self.button("import-brand","Import reviewed context",|s,_,cx| {
-            let analysis=s.cache.get("identity-analysis").unwrap_or(&Value::Null);
-            let candidate=&analysis["candidate"];let source=&analysis["source"];
-            let enabled=|key:&str,default|s.cache.get(key).and_then(Value::as_bool).unwrap_or(default);
-            let findings=candidate["findings"].as_array().into_iter().flatten().enumerate().filter(|(i,_)|enabled(&format!("finding-{i}"),true)).map(|(i,_)|i).collect::<Vec<_>>();
-            let logos=source["files"].as_array().into_iter().flatten().filter_map(|f|f["asset"]["id"].as_str()).filter(|id|enabled(&format!("review-logo-{id}"),candidate["logoAssetIds"].as_array().is_some_and(|ids|ids.contains(&json!(id))))).map(str::to_owned).collect::<Vec<_>>();
-            let photos=source["photos"].as_array().into_iter().flatten().filter_map(|p|p["id"].as_str()).filter(|id|enabled(&format!("review-photo-{id}"),true)).map(str::to_owned).collect::<Vec<_>>();
-            let items=candidate["content"].as_array().into_iter().flatten().enumerate().filter(|(i,_)|enabled(&format!("review-item-{i}"),true)).map(|(i,_)|i).collect::<Vec<_>>();
-            let pages=source["pages"].as_array().into_iter().flatten().filter_map(|p|p["path"].as_str()).filter(|path|enabled(&format!("review-page-{path}"),true)).map(str::to_owned).collect::<Vec<_>>();
-            let attach=enabled("review-attach-pages",true);
-            s.invoke("import_context",json!({"revision":s.session.project().revision,"identityAnalysisId":analysis["jobId"],"identityFindingIndices":findings,"identityAssetIds":logos,"identityPhotoIds":photos,"identityItemIndices":items,"identityPagePaths":pages,"attachMatchingPages":attach}),cx);
-        },cx))
+        let importing_context = self.command_in_flight("import_context");
+        let import_disabled = importing_context
+            || self.identity_analysis_active()
+            || self.command_in_flight("analyze_identity")
+            || self.command_in_flight("cancel_identity_analysis");
+        content.child(self.panel_button(
+            "import-brand",
+            if importing_context {
+                "Importing…"
+            } else {
+                "Import reviewed context"
+            },
+            true,
+            import_disabled,
+            |s, _, cx| {
+                let analysis = s.cache.get("identity-analysis").unwrap_or(&Value::Null);
+                let candidate = &analysis["candidate"];
+                let source = &analysis["source"];
+                let enabled = |key: &str, default| {
+                    s.cache.get(key).and_then(Value::as_bool).unwrap_or(default)
+                };
+                let findings = candidate["findings"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .enumerate()
+                    .filter(|(i, _)| enabled(&format!("finding-{i}"), true))
+                    .map(|(i, _)| i)
+                    .collect::<Vec<_>>();
+                let logos = source["files"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|f| f["asset"]["id"].as_str())
+                    .filter(|id| {
+                        enabled(
+                            &format!("review-logo-{id}"),
+                            candidate["logoAssetIds"]
+                                .as_array()
+                                .is_some_and(|ids| ids.contains(&json!(id))),
+                        )
+                    })
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>();
+                let photos = source["photos"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|p| p["id"].as_str())
+                    .filter(|id| enabled(&format!("review-photo-{id}"), true))
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>();
+                let items = candidate["content"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .enumerate()
+                    .filter(|(i, _)| enabled(&format!("review-item-{i}"), true))
+                    .map(|(i, _)| i)
+                    .collect::<Vec<_>>();
+                let pages = source["pages"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|p| p["path"].as_str())
+                    .filter(|path| enabled(&format!("review-page-{path}"), true))
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>();
+                let attach = enabled("review-attach-pages", true);
+                s.invoke(
+                    "import_context",
+                    json!({"revision":s.session.project().revision,"identityAnalysisId":analysis["jobId"],"identityFindingIndices":findings,"identityAssetIds":logos,"identityPhotoIds":photos,"identityItemIndices":items,"identityPagePaths":pages,"attachMatchingPages":attach}),
+                    cx,
+                );
+            },
+            cx,
+        ))
     }
 }

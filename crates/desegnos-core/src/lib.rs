@@ -103,6 +103,9 @@ mod website_import;
 pub use web_codegen::{humanize_class_names, materialize_model_slots, sidebar_style, token_slug};
 pub use authored_geometry::{
     BrowserContainer, BrowserLayerContainers,
+    ResolvedBorderSide, classify_border_line_style, classify_border_line_style_from_decls,
+    classify_border_sides_from_decls, resolve_border_sides_from_cascade,
+    resolve_border_sides_from_decls,
     AuthoredButtonCopy, apply_computed_css_layout, apply_computed_css_style,
     authored_element_has_text, read_hover_effect_for_element, read_hover_effect_from_shared_code,
     read_pseudo_decorations,
@@ -156,7 +159,7 @@ pub use dossier::{
 };
 pub use elements::{
     PathNode, VectorPath,
-    BlendMode, ColorFilter, ColorFilterKind, ComponentOverrides, CornerRadii, CssGradient, Element,
+    BlendMode, BoxBorderLineStyle, ColorFilter, ColorFilterKind, ComponentOverrides, CornerRadii, CssGradient, Element,
     ElementKind, ElementLayout, ElementMeta, ElementPadding, ElementShadow, ElementSizing,
     ElementStroke, ElementStyle, ElementTextStyle, GradientKind, GradientStop, InputType,
     LinkedDefinition, LinkedPasteInstance, Overflow, RequestRecord, SEMANTIC_HTML_TAGS, SizingMode,
@@ -192,6 +195,7 @@ pub use json_parse::{complete_truncated_operations, parse_provider_json, parse_s
 pub use model::{
     Appearance, BoundaryKind, Brief, CanvasPlacement, CanvasTemplate, ColourStyle, Decision,
     DesignException, DesignTokens, DocumentReferenceArtwork, ExportRecord, ExportedPage, ExportedPointer, GenerationMode,
+    validate_design_token_value,
     GridKind, GridSettings, GridUnit, LayoutArtwork, LayoutFileMetadata, NamedView, OutputType, Page, PageSeo, PageSize, StoredPageSize,
     PendingRequest, PlayAction, OverlaySettings, OverlayPlacement, ScrollToSectionSettings, Pointer, PointerKind, PointerSource, PointerTarget, PointerWiring,
     Project, ProjectStyles, Rect, ReferenceItem, ReferenceKind, ReferencePlacement, RequestArea,
@@ -265,7 +269,7 @@ pub use layer_affine::LayerAffine;
 mod artwork_transform;
 pub use artwork_transform::ArtworkTransform;
 
-pub use model::DocumentLayerNotes;
+pub use model::{DocumentLayerNotes, is_portable_absolute_path, is_safe_host_absolute_dir};
 
 #[cfg(feature = "legacy-layout-fixtures")]
 pub use website_import::import_website;

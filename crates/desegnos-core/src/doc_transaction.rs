@@ -107,14 +107,101 @@ impl DocTransaction {
         }
     }
 
-    pub(crate) fn add_copied_layer_metadata(&mut self, incoming: crate::PrivateLayerMetadata) -> Result<()> {
-        if incoming.is_empty() { return Ok(()); }
-        let before = self.base.layer_index()?;
-        crate::validation::ensure(incoming.keys().all(|&id| before.get(id).is_none()),
-            "Pasted metadata must belong to newly pasted artwork.")?;
-        let mut blended = self.draft.private_layer_metadata().clone();
-        blended.extend(incoming);
-        self.replace_private_layer_metadata(blended)
+    pub(crate) fn draft_html(&self) -> &str {
+        &self.draft.html
+    }
+
+    pub(crate) fn replace_logical_groups_and_metadata(
+        &mut self,
+        groups: crate::LogicalGroups,
+        labels: crate::PrivateLayerMetadata,
+    ) -> Result<()> {
+        if let Some(error) = &self.error {
+            return Err(error.clone());
+        }
+        match self.draft.clone().with_editor_metadata(groups, labels) {
+            Ok(document) => { self.draft = document; Ok(()) }
+            Err(error) => { self.error = Some(error.clone()); Err(error) }
+        }
+    }
+
+    /// Preflight all removed physical layers (including nested descendants)
+    /// against pre-edit `locked_by_ancestry`, then reconcile unlocked
+    /// logical/virtual groups and private metadata when HTML removes members.
+    pub(crate) fn reconcile_logical_groups_for_code_edit(&mut self) -> Result<()> {
+        if let Some(error) = &self.error {
+            return Err(error.clone());
+        }
+        if self.draft.html == self.base.html {
+            return Ok(());
+        }
+        let result = (|| -> Result<Option<(crate::LogicalGroups, crate::PrivateLayerMetadata)>> {
+            let before_index = self.base.layer_index()?;
+            let physical = crate::LayerIndex::parse(&self.draft.html)?;
+            for &id in before_index.document_order() {
+                if before_index.get(id).is_some_and(|e| !e.virtual_group)
+                    && physical.get(id).is_none()
+                    && before_index.locked_by_ancestry(id)
+                {
+                    return Err(Error("Unlock the layer before removing it in Code.".into()));
+                }
+            }
+            if self.draft.logical_groups().is_empty() {
+                return Ok(None);
+            }
+            let mut groups = self.draft.logical_groups().clone();
+            let mut metadata = self.draft.private_layer_metadata().clone();
+            loop {
+                let mut changed = false;
+                let group_ids: Vec<Uuid> = groups.keys().copied().collect();
+                for group in group_ids {
+                    let was_virtual = before_index.get(group).is_some_and(|e| e.virtual_group);
+                    if !was_virtual && physical.get(group).is_none() {
+                        groups.remove(&group);
+                        metadata.remove(&group);
+                        changed = true;
+                        continue;
+                    }
+                    let existing_groups: std::collections::BTreeSet<Uuid> =
+                        groups.keys().copied().collect();
+                    if let Some(members) = groups.get_mut(&group) {
+                        let before_len = members.len();
+                        members.retain(|m| physical.get(*m).is_some() || existing_groups.contains(m));
+                        if members.len() != before_len {
+                            changed = true;
+                        }
+                        if members.is_empty() {
+                            groups.remove(&group);
+                            if was_virtual {
+                                metadata.remove(&group);
+                            }
+                            changed = true;
+                        }
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+            metadata.retain(|id, _| physical.get(*id).is_some() || groups.contains_key(id));
+            if groups != *self.draft.logical_groups()
+                || metadata != *self.draft.private_layer_metadata()
+            {
+                Ok(Some((groups, metadata)))
+            } else {
+                Ok(None)
+            }
+        })();
+        match result {
+            Ok(Some((groups, metadata))) => {
+                self.replace_logical_groups_and_metadata(groups, metadata)
+            }
+            Ok(None) => Ok(()),
+            Err(error) => {
+                self.error = Some(error.clone());
+                Err(error)
+            }
+        }
     }
 
     pub(crate) fn replace_dormant_layers(&mut self, layers: crate::DormantLayers) -> Result<()> {
@@ -216,9 +303,18 @@ impl DocTransaction {
 
     /// Set lock metadata without serializing the surrounding document.
     pub fn set_layer_lock(&mut self, id: Uuid, locked: bool) -> Result<()> {
-        if self.draft.private_layer_metadata().get(&id).is_some_and(|properties| properties.locked.is_some()) {
+        let is_virtual = self
+            .draft
+            .layer_index()
+            .ok()
+            .is_some_and(|idx| idx.get(id).is_some_and(|e| e.virtual_group));
+        if is_virtual || self.draft.private_layer_metadata().get(&id).is_some_and(|properties| properties.locked.is_some()) {
             let mut metadata = self.draft.private_layer_metadata().clone();
-            metadata.get_mut(&id).expect("private lock").locked = Some(locked);
+            let entry = metadata.entry(id).or_default();
+            if is_virtual && entry.kind.is_none() {
+                entry.kind = Some("group".into());
+            }
+            entry.locked = Some(locked);
             return self.replace_private_layer_metadata(metadata);
         }
         self.edit_code(|code| {

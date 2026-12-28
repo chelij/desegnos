@@ -61,17 +61,6 @@ impl From<ProviderError> for AccessFailure {
     }
 }
 
-impl AccessFailure {
-    pub fn into_provider_error(self) -> ProviderError {
-        self.provider_error.map(|error| *error).unwrap_or_else(|| {
-            ProviderError::new(
-                ErrorKind::MissingCredential,
-                SubmissionOutcome::NotSubmitted,
-            )
-        })
-    }
-}
-
 pub async fn bound_account(
     chatgpt: &ChatgptState,
     authentication: AuthenticationMethod,

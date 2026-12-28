@@ -489,6 +489,7 @@ impl SceneQuad {
     /// Oriented bounding box `(rect_about_center, rotation_degrees)` whose rotated corners
     /// land directly on `self.corners` for any 2D rotation/scale/translation transform
     /// (including CSS `rotate: 45deg`, `transform: rotate(45deg)`, and nested transforms).
+    #[cfg(test)]
     pub(super) fn oriented_box(&self) -> (Rect, f64) {
         let [tl, tr, _br, bl] = self.corners;
         let ux = tr.0 - tl.0;
@@ -523,23 +524,6 @@ impl SceneQuad {
         next.matrix[4] += dx;
         next.matrix[5] += dy;
         next
-    }
-
-    pub(super) fn with_local_size_delta(&self, dx: f64, dy: f64, dw: f64, dh: f64) -> Self {
-        let next_w = (self.local_size.0 + dw).max(1.);
-        let next_h = (self.local_size.1 + dh).max(1.);
-        let (old_cx, old_cy) = self.center();
-        let new_cx = old_cx + dx + dw * 0.5;
-        let new_cy = old_cy + dy + dh * 0.5;
-        let [a, b, c, d, _, _] = self.matrix;
-        let e = new_cx - (a * next_w + c * next_h) * 0.5;
-        let f = new_cy - (b * next_w + d * next_h) * 0.5;
-        Self::from_local_and_matrix(
-            (next_w, next_h),
-            [a, b, c, d, e, f],
-            self.eligibility,
-            self.paint_rank,
-        )
     }
 
     /// Combines multiple child quads into an axis-aligned enclosing `SceneQuad`

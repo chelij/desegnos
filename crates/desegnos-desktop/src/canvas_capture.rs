@@ -36,6 +36,7 @@ struct CapturePage {
     path: String,
     size: (u32, u32),
     scale: u32,
+    dark: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -45,6 +46,7 @@ struct CaptureTarget {
     size: (u32, u32),
     scale: u32,
     hide_tagged: bool,
+    dark: bool,
 }
 
 #[derive(Default)]
@@ -157,6 +159,7 @@ fn validate_viewport_allocation(
     Ok(())
 }
 
+#[cfg(test)]
 #[derive(Deserialize)]
 struct CaptureReadyMessage {
     token: String,
@@ -164,47 +167,10 @@ struct CaptureReadyMessage {
     height: u32,
 }
 
+#[cfg(test)]
 fn parse_ready_message(body: &str, expected_token: &str) -> Option<(u32, u32)> {
     let parsed: CaptureReadyMessage = serde_json::from_str(body).ok()?;
     (parsed.token == expected_token).then_some((parsed.width, parsed.height))
-}
-
-fn host_html(route_url: &str, token: &str, size: (u32, u32), scale: u32) -> String {
-    let source = json!(route_url);
-    let secret = json!(token);
-    let frame_css = if scale > 1 {
-        let lw = size.0 / scale;
-        let lh = size.1 / scale;
-        format!(
-            "html,body{{display:block;border:0;margin:0;width:100%;height:100%;overflow:hidden}}iframe{{display:block;border:0;margin:0;width:{lw}px;height:{lh}px;transform:scale({scale});transform-origin:top left;overflow:hidden}}"
-        )
-    } else {
-        "html,body,iframe{display:block;border:0;margin:0;width:100%;height:100%;overflow:hidden}"
-            .to_owned()
-    };
-    format!(
-        r#"<!doctype html><meta charset="utf-8"><style>{frame_css}</style>
-<iframe sandbox="allow-scripts" title="Export page"></iframe><script>
-const frame = document.querySelector("iframe");
-let sent = false;
-function notifyReady() {{
-    if (sent) return;
-    sent = true;
-    requestAnimationFrame(() => requestAnimationFrame(() => {{
-        window.ipc.postMessage(JSON.stringify({{ token: {secret}, width: window.innerWidth, height: window.innerHeight }}));
-    }}));
-}}
-addEventListener("message", event => {{
-    if (event.source === frame.contentWindow && event.data === "capture-ready") {{
-        notifyReady();
-    }}
-}});
-frame.addEventListener("load", () => {{
-    setTimeout(notifyReady, 120);
-}}, {{ once: true }});
-frame.src = {source};
-</script>"#
-    )
 }
 
 // Chromium's print compositor does not preserve -webkit-cross-fade
@@ -274,7 +240,13 @@ fn with_pdf_canvas_color_report(html: &str, token: &str) -> String {
 (() => {{
     const tag = document.currentScript;
     if (tag) tag.remove();
-    const send = color => parent.postMessage({{kind:"desegnos-pdf-canvas-color",token:{token},color}}, "*");
+    const send = color => {{
+        let scheme = "";
+        let prefersDark = false;
+        try {{ scheme = (getComputedStyle(document.documentElement).colorScheme || "").trim(); }} catch {{}}
+        try {{ prefersDark = !!matchMedia("(prefers-color-scheme: dark)").matches; }} catch {{}}
+        parent.postMessage({{kind:"desegnos-pdf-canvas-color",token:{token},color,scheme,prefersDark}}, "*");
+    }};
     const parseColor = value => {{
         if (value === "transparent") return [0,0,0,0];
         const m = /^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)(?:\s*,\s*(\d*\.?\d+))?\s*\)$/.exec(value);
@@ -385,12 +357,27 @@ frame.src = {route};
 </script>"#)
 }
 
+fn has_prefers_color_scheme_css(document: &CanvasDocument) -> bool {
+    fn uses_pref(source: &str) -> bool {
+        let lower = source.to_ascii_lowercase();
+        lower.contains("prefers-color-scheme") || lower.contains("light-dark(")
+    }
+    uses_pref(&document.html)
+        || uses_pref(&document.css)
+        || document.assets.iter().any(|(name, bytes)| {
+            name.to_ascii_lowercase().ends_with(".css")
+                && std::str::from_utf8(bytes.as_slice()).is_ok_and(uses_pref)
+        })
+}
+
 // Vector slides report again from the actual deck frame. This protects a
 // dynamic document that computed a different colour during preflight: do not
 // print a silent stale underlay. Raster slides already include the artwork.
 struct StagedPdfSlide {
     url: String,
     size: (u32, u32),
+    dark: bool,
+    uses_prefers_color_scheme: bool,
     backdrop_token: Option<String>,
     // Preserve the original uninstrumented document only until printing.
     // Assets remain Arc-shared with the capture source.
@@ -404,6 +391,7 @@ fn deck_host_html(slides: &[StagedPdfSlide], token: &str) -> String {
     );
     let mut frames = String::new();
     let mut tokens = Vec::with_capacity(slides.len());
+    let mut expected_prefers_dark = Vec::with_capacity(slides.len());
     for (idx, slide) in slides.iter().enumerate() {
         let (w, h) = slide.size;
         let w_pt = f64::from(w) * 0.75;
@@ -414,12 +402,15 @@ fn deck_host_html(slides: &[StagedPdfSlide], token: &str) -> String {
             "<div class=\"slide\" style=\"page:slide{idx};width:{w}px;height:{h}px\"><iframe sandbox=\"allow-scripts\" data-src=\"{escaped_url}\" title=\"Slide {idx}\"></iframe></div>"
         ));
         tokens.push(slide.backdrop_token.as_deref());
+        expected_prefers_dark.push(slide.uses_prefers_color_scheme.then_some(slide.dark));
     }
     let tokens = json!(tokens);
+    let expected_prefers_dark = json!(expected_prefers_dark);
     format!(
         r#"<!doctype html><meta charset="utf-8"><style>{page_rules}</style>{frames}<script>
 const frames = Array.from(document.querySelectorAll("iframe"));
 const tokens = {tokens};
+const expectedPrefersDark = {expected_prefers_dark};
 const ready = new Set();
 const unsupported = new Set();
 let sent = false;
@@ -446,6 +437,15 @@ function rgb(value) {{
         || typeof value[3] !== "number" || !Number.isFinite(value[3]) || value[3] < 0 || value[3] > 1) return null;
     return "rgba(" + value.join(",") + ")";
 }}
+function sanitizeScheme(raw) {{
+    if (typeof raw !== "string") return null;
+    const tokens = raw.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    if (!tokens.length || tokens.length > 3) return null;
+    if (!tokens.every(t => t === "normal" || t === "light" || t === "dark" || t === "only")) return null;
+    if (tokens.includes("normal")) return tokens.length === 1 ? "light" : null;
+    if (tokens.includes("only") && !tokens.includes("light") && !tokens.includes("dark")) return null;
+    return tokens.join(" ");
+}}
 addEventListener("message", event => {{
     if (sent) return;
     const idx = frames.findIndex(f => f.contentWindow === event.source);
@@ -455,6 +455,18 @@ addEventListener("message", event => {{
         return;
     }}
     if (event.data?.kind !== "desegnos-pdf-canvas-color" || event.data.token !== tokens[idx]) return;
+    const matched = sanitizeScheme(event.data.scheme);
+    const wantDark = expectedPrefersDark[idx];
+    const schemeForcesConflict = wantDark !== null && (
+        (matched === "dark" || matched === "only dark") && !wantDark
+        || (matched === "light" || matched === "only light") && wantDark
+    );
+    if (wantDark !== null && (event.data.prefersDark !== wantDark || schemeForcesConflict)) {{
+        unsupported.add(idx + 1);
+        mark(idx);
+        return;
+    }}
+    if (matched) frames[idx].style.colorScheme = matched;
     const color = rgb(event.data.color);
     if (color === null) unsupported.add(idx + 1);
     else frames[idx].parentElement.style.backgroundColor = color;
@@ -516,6 +528,7 @@ fn plan_page(page: &Page) -> Result<CaptureTarget, String> {
         size,
         scale: 1,
         hide_tagged: false,
+        dark: page.color_scheme() == "dark",
     })
 }
 
@@ -601,6 +614,7 @@ pub(super) fn render(
                                     size: scaled_size,
                                     scale,
                                     hide_tagged: false,
+                                    dark: target.dark,
                                 },
                             ));
                         }
@@ -642,8 +656,10 @@ pub(crate) fn capture_dom_vector_svg(
     path: &str,
     size: (u32, u32),
     fallback_bg: &str,
+    dark: bool,
 ) -> Result<Vec<u8>, String> {
     let mut session = CefCaptureSession::start(size)?;
+    session.set_dark(dark)?;
     let raw_json = session.eval_isolated_page(
         document,
         path,
@@ -668,6 +684,7 @@ pub(super) async fn preview(
     tokio::task::spawn_blocking(move || {
         let page = prepare_editor_layout(&project, page_id, size_id)?;
         let mut session = CefCaptureSession::start(page.size)?;
+        session.set_dark(page.dark)?;
         session.capture_png_page(page.document, &page.path, page.size, page.scale)
     })
     .await
@@ -802,6 +819,7 @@ fn prepare_editor_layout(
         path: desegnos_core::page_file(page).to_lowercase(),
         size,
         scale: 1,
+        dark: page.color_scheme() == "dark",
     })
 }
 
@@ -929,6 +947,7 @@ pub fn document_selection_raster_svg(
     Ok(crate::browser_capture::wrap_png_as_svg(&png,width,height))
 }
 
+#[cfg(test)]
 fn crop_selection_rgba(frame:&[u8],pixels:(u32,u32),rect:Rect,scale:u32) -> Result<Vec<u8>,String> {
     crop_selection_rgba_with_bounds(frame,pixels,rect,scale).map(|v|v.0)
 }
@@ -1016,6 +1035,9 @@ fn capture_batch(
 
 fn cef_worker_executable() -> Option<PathBuf> {
     if let Some(explicit) = std::env::var_os("DESEGNOS_CEF_WORKER") {
+        if explicit == "none" {
+            return None;
+        }
         let path = PathBuf::from(explicit);
         if path.is_file() {
             return Some(path);
@@ -1048,7 +1070,6 @@ enum WorkerEvent {
     Pdf { id: String, ok: bool, path: String },
     Snapshot { id: String, ok: bool, error: String },
     Eval { id: String, ok: bool, value: String, error: String },
-    Paint { width: u32, height: u32, bgra: Vec<u8> },
     Error(String),
     Closed,
 }
@@ -1060,12 +1081,6 @@ struct WorkerHeader {
     message: String,
     #[serde(default)]
     bytes: usize,
-    #[serde(default)]
-    width: usize,
-    #[serde(default)]
-    height: usize,
-    #[serde(default)]
-    rects: Vec<[usize; 4]>,
 }
 
 fn read_header(reader: &mut impl BufRead) -> std::io::Result<Option<String>> {
@@ -1112,7 +1127,6 @@ fn spawn_reader(stdout: impl Read + Send + 'static, tx: mpsc::Sender<WorkerEvent
         .name("desegnos-cef-capture-read".into())
         .spawn(move || {
             let mut reader = BufReader::with_capacity(256 * 1024, stdout);
-            let mut current_frame: Option<(usize, usize, Vec<u8>)> = None;
             while let Ok(Some(line)) = read_header(&mut reader) {
                 let Ok(header) = serde_json::from_str::<WorkerHeader>(&line) else {
                     let _ = tx.send(WorkerEvent::Error("Invalid CEF worker header".into()));
@@ -1181,61 +1195,10 @@ fn spawn_reader(stdout: impl Read + Send + 'static, tx: mpsc::Sender<WorkerEvent
                             let _ = tx.send(WorkerEvent::Error("CEF paint frame exceeded limit".into()));
                             break;
                         }
-                        let mut bytes = vec![0u8; header.bytes];
-                        if reader.read_exact(&mut bytes).is_err() {
-                            break;
-                        }
-                        let expected_full = header.width.saturating_mul(header.height).saturating_mul(4);
-                        if expected_full == 0 || expected_full > MAX_PAINT_BYTES {
-                            continue;
-                        }
-                        if header.rects.as_slice() == [[0, 0, header.width, header.height]]
-                            && bytes.len() == expected_full
-                        {
-                            current_frame = Some((header.width, header.height, bytes.clone()));
-                            let _ = tx.send(WorkerEvent::Paint {
-                                width: header.width as u32,
-                                height: header.height as u32,
-                                bgra: bytes,
-                            });
-                        } else {
-                            let (fw, fh, canvas) = match current_frame {
-                                Some((fw, fh, ref mut c))
-                                    if fw == header.width && fh == header.height =>
-                                {
-                                    (fw, fh, c)
-                                }
-                                _ => {
-                                    current_frame =
-                                        Some((header.width, header.height, vec![0u8; expected_full]));
-                                    let Some((fw, fh, ref mut c)) = current_frame else {
-                                        unreachable!()
-                                    };
-                                    (fw, fh, c)
-                                }
-                            };
-                            let mut offset = 0usize;
-                            for [rx, ry, rw, rh] in header.rects {
-                                let row_bytes = rw.saturating_mul(4);
-                                let rect_bytes = row_bytes.saturating_mul(rh);
-                                if offset + rect_bytes > bytes.len() {
-                                    break;
-                                }
-                                for y in 0..rh {
-                                    let src = offset + y * row_bytes;
-                                    let dst = ((ry + y) * fw + rx) * 4;
-                                    if dst + row_bytes <= canvas.len() {
-                                        canvas[dst..dst + row_bytes]
-                                            .copy_from_slice(&bytes[src..src + row_bytes]);
-                                    }
-                                }
-                                offset += rect_bytes;
-                            }
-                            let _ = tx.send(WorkerEvent::Paint {
-                                width: fw as u32,
-                                height: fh as u32,
-                                bgra: canvas.clone(),
-                            });
+                        let mut limited = (&mut reader).take(header.bytes as u64);
+                        match std::io::copy(&mut limited, &mut std::io::sink()) {
+                            Ok(copied) if copied == header.bytes as u64 => {}
+                            _ => break,
                         }
                     }
                     _ => {}
@@ -1252,6 +1215,7 @@ struct CefCaptureSession {
     events: mpsc::Receiver<WorkerEvent>,
     root: PathBuf,
     generation: i32,
+    dark: bool,
     staged_pdf_slides: Option<(Vec<StagedPdfSlide>, Map<String, Value>)>,
     rasterized_pdf_slides: Vec<usize>,
 }
@@ -1332,11 +1296,20 @@ impl CefCaptureSession {
             events,
             root,
             generation: 0,
+            dark: false,
             staged_pdf_slides: None,
             rasterized_pdf_slides: Vec::new(),
         };
         session.wait_ready()?;
         Ok(session)
+    }
+
+    fn set_dark(&mut self, dark: bool) -> Result<(), String> {
+        if self.dark != dark {
+            self.send(json!({ "cmd": "appearance", "dark": dark }))?;
+            self.dark = dark;
+        }
+        Ok(())
     }
 
     fn send(&mut self, command: Value) -> Result<(), String> {
@@ -1449,28 +1422,6 @@ impl CefCaptureSession {
         Ok(())
     }
 
-    fn wait_ipc_ready(&mut self, token: &str) -> Result<(u32, u32), String> {
-        let deadline = Instant::now() + TIMEOUT;
-        loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err("load: The export page did not finish loading.".into());
-            }
-            match self.events.recv_timeout(remaining) {
-                Ok(WorkerEvent::Ipc(body)) => {
-                    if let Some(viewport) = parse_ready_message(&body, token) {
-                        return Ok(viewport);
-                    }
-                }
-                Ok(WorkerEvent::Error(e)) => return Err(format!("load: {e}")),
-                Ok(WorkerEvent::Closed) | Err(_) => {
-                    return Err("load: The browser closed before the page was ready.".into());
-                }
-                Ok(_) => {}
-            }
-        }
-    }
-
     fn pdf_backdrop(
         &mut self,
         document: &CanvasDocument,
@@ -1505,7 +1456,7 @@ impl CefCaptureSession {
         let generation = self.generation;
         self.send(json!({
             "cmd": "load", "url": EDITOR_URL, "width": width, "height": height,
-            "scale": 1.0, "generation": generation,
+            "scale": 1.0, "dark": self.dark, "generation": generation,
         }))?;
         let deadline = Instant::now() + TIMEOUT;
         loop {
@@ -1536,62 +1487,34 @@ impl CefCaptureSession {
         scale: u32,
     ) -> Result<Vec<u8>, String> {
         validate_size((width, height))?;
-        let token = Uuid::new_v4().to_string();
-        let route_url = format!("{}/{path}", CanvasDocument::ORIGIN);
-        let host = host_html(&route_url, &token, (width, height), scale);
-
-        let mut manifest = Map::new();
-        self.mount_document(&mut manifest, "", path, &document)?;
-        self.write_asset(
-            &mut manifest,
-            "/__editor_canvas__",
-            "host.html",
-            host.as_bytes(),
-            "text/html; charset=utf-8",
+        let scale_factor = scale.max(1);
+        let logical = (
+            (width / scale_factor).max(1),
+            (height / scale_factor).max(1),
+        );
+        let clean_path = path.trim_start_matches('/');
+        // Load the page directly at top-level (no iframe wrapper, no script
+        // injection into author HTML, and no `window.ipc` exposure since worker
+        // restricts IPC to EDITOR_URL). This eliminates cross-frame color-scheme
+        // mismatches and sandboxed-iframe prefers-color-scheme overrides while
+        // rendering natively at `scale_factor` DPR.
+        let settle = "(async () => { await document.fonts.ready; await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))); return JSON.stringify([window.innerWidth, window.innerHeight]); })()";
+        let dims_raw = self.eval_isolated_page_scaled(
+            &document,
+            clean_path,
+            logical,
+            f64::from(scale_factor),
+            settle,
         )?;
-        self.send(json!({ "cmd": "files", "files": manifest }))?;
-
-        self.generation += 1;
-        let generation = self.generation;
-        self.send(json!({
-            "cmd": "load",
-            "url": EDITOR_URL,
-            "width": width,
-            "height": height,
-            "scale": 1.0,
-            "generation": generation,
-        }))?;
-
-        let reported = self.wait_ipc_ready(&token)?;
-        validate_viewport_allocation((width, height), (width as i32, height as i32), Some(reported))
+        let reported: (u32, u32) = serde_json::from_str(&dims_raw)
+            .map_err(|e| format!("resize: invalid viewport dimensions: {e}"))?;
+        validate_viewport_allocation(logical, (logical.0 as i32, logical.1 as i32), Some(reported))
             .map_err(|e| format!("resize: {e}"))?;
 
-        // Drain stale paints and request a fresh frame after ready.
-        while self.events.try_recv().is_ok() {}
-        self.send(json!({ "cmd": "invalidate" }))?;
-
-        let deadline = Instant::now() + TIMEOUT;
-        let mut bgra = loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err("snapshot: The browser snapshot timed out.".into());
-            }
-            match self.events.recv_timeout(remaining) {
-                Ok(WorkerEvent::Paint {
-                    width: pw,
-                    height: ph,
-                    bgra,
-                    ..
-                }) if pw == width && ph == height => break bgra,
-                Ok(WorkerEvent::Error(e)) => return Err(format!("snapshot: {e}")),
-                Ok(WorkerEvent::Closed) | Err(_) => {
-                    return Err("snapshot: The browser closed before painting.".into());
-                }
-                Ok(_) => {}
-            }
-        };
-
-        encode_bgra_png(&mut bgra, width, height)
+        // Use the request-correlated CDP compositor screenshot (`snapshot_png`,
+        // with transparent background override) instead of an uncorrelated OSR
+        // `invalidate` + `OnPaint` wait, which can return stale/partial frames.
+        self.snapshot_surface_png((width, height))
     }
 
     fn eval_isolated_page(
@@ -1621,6 +1544,7 @@ impl CefCaptureSession {
             "width": width,
             "height": height,
             "scale": scale,
+            "dark": self.dark,
             "generation": generation,
         }))?;
 
@@ -1679,32 +1603,69 @@ impl CefCaptureSession {
         }
     }
 
-    fn selection_surface_rgba(&mut self,pixels:(u32,u32)) -> Result<Vec<u8>,String> {
-        let id=Uuid::new_v4().to_string();
-        let name=format!("snapshot-{id}.png");
-        let path=self.root.join(&name);
-        self.send(json!({"cmd":"snapshot_png","id":id,"name":name}))?;
-        let deadline=Instant::now()+TIMEOUT*2;
+    fn snapshot_surface_png(&mut self, pixels: (u32, u32)) -> Result<Vec<u8>, String> {
+        let id = Uuid::new_v4().to_string();
+        let name = format!("snapshot-{id}.png");
+        let path = self.root.join(&name);
+        self.send(json!({"cmd": "snapshot_png", "id": id, "name": name}))?;
+        let deadline = Instant::now() + TIMEOUT * 2;
         loop {
-            let remaining=deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() { return Err("The current selection snapshot timed out.".into()); }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                let _ = fs::remove_file(&path);
+                return Err("snapshot: The compositor screenshot timed out.".into());
+            }
             match self.events.recv_timeout(remaining) {
-                Ok(WorkerEvent::Snapshot {id:got,ok,error}) if got==id => {
-                    if !ok { return Err(if error.is_empty() {"The browser could not capture the current selection.".into()}else{error}); }
-                    let info=fs::metadata(&path).map_err(|e|format!("Could not read the selection snapshot: {e}"))?;
-                    if info.len()>MAX_PAINT_BYTES as u64 { return Err("The selection screenshot exceeded the capture size limit.".into()); }
-                    let png=fs::read(&path).map_err(|e|format!("Could not read the selection screenshot: {e}"))?;
-                    let dims=image::ImageReader::with_format(std::io::Cursor::new(&png),image::ImageFormat::Png)
-                        .into_dimensions().map_err(|e|e.to_string())?;
-                    if dims!=pixels { return Err(format!("The compositor screenshot size {dims:?} did not match {pixels:?}.")); }
-                    let decoded=image::load_from_memory_with_format(&png,image::ImageFormat::Png).map_err(|e|e.to_string())?.to_rgba8();
-                    return Ok(decoded.into_raw());
+                Ok(WorkerEvent::Snapshot { id: got, ok, error }) if got == id => {
+                    if !ok {
+                        let _ = fs::remove_file(&path);
+                        return Err(if error.is_empty() {
+                            "snapshot: The browser could not capture the compositor surface.".into()
+                        } else {
+                            format!("snapshot: {error}")
+                        });
+                    }
+                    let info = fs::metadata(&path)
+                        .map_err(|e| format!("snapshot: Could not read compositor screenshot: {e}"))?;
+                    if info.len() > MAX_PAINT_BYTES as u64 {
+                        let _ = fs::remove_file(&path);
+                        return Err("snapshot: The compositor screenshot exceeded the capture size limit.".into());
+                    }
+                    let png = fs::read(&path)
+                        .map_err(|e| format!("snapshot: Could not read compositor screenshot: {e}"))?;
+                    let _ = fs::remove_file(&path);
+                    let dims = image::ImageReader::with_format(
+                        std::io::Cursor::new(&png),
+                        image::ImageFormat::Png,
+                    )
+                    .into_dimensions()
+                    .map_err(|e| format!("snapshot: Invalid PNG screenshot: {e}"))?;
+                    if dims != pixels {
+                        return Err(format!(
+                            "snapshot: The compositor screenshot size {dims:?} did not match {pixels:?}."
+                        ));
+                    }
+                    return Ok(png);
                 }
-                Ok(WorkerEvent::Error(error))=>return Err(error),
-                Ok(WorkerEvent::Closed)|Err(_)=>return Err("The browser closed before capturing the selection.".into()),
-                Ok(_)=>{}
+                Ok(WorkerEvent::Error(error)) => {
+                    let _ = fs::remove_file(&path);
+                    return Err(format!("snapshot: {error}"));
+                }
+                Ok(WorkerEvent::Closed) | Err(_) => {
+                    let _ = fs::remove_file(&path);
+                    return Err("snapshot: The browser closed before capturing the compositor surface.".into());
+                }
+                Ok(_) => {}
             }
         }
+    }
+
+    fn selection_surface_rgba(&mut self, pixels: (u32, u32)) -> Result<Vec<u8>, String> {
+        let png = self.snapshot_surface_png(pixels)?;
+        let decoded = image::load_from_memory_with_format(&png, image::ImageFormat::Png)
+            .map_err(|e| e.to_string())?
+            .to_rgba8();
+        Ok(decoded.into_raw())
     }
 
     fn capture_placement_page(
@@ -1735,6 +1696,7 @@ impl CefCaptureSession {
     ) -> Result<(), String> {
         let prefix = format!("slide-{idx}");
         let (width, height) = target.size;
+        self.set_dark(target.dark)?;
         let png = self.capture_png_page(document, &target.path, target.size, 1)?;
         let image_mount = format!("/{prefix}/__composition.png");
         self.write_asset(manifest, &image_mount, &format!("{prefix}/__composition.png"), &png, "image/png")?;
@@ -1753,6 +1715,17 @@ impl CefCaptureSession {
         manifest: &mut Map<String, Value>,
     ) -> Result<PdfDeckReady, String> {
         let (width,height) = slides[0].size;
+        let deck_dark = if slides.iter().any(|slide| {
+            slide.backdrop_token.is_some() && !slide.dark && slide.uses_prefers_color_scheme
+        }) {
+            false
+        } else {
+            slides
+                .iter()
+                .find(|slide| slide.backdrop_token.is_some())
+                .map_or(slides[0].dark, |slide| slide.dark)
+        };
+        self.set_dark(deck_dark)?;
         let token = Uuid::new_v4().to_string();
         let host = deck_host_html(slides, &token);
         self.write_asset(manifest, "/__editor_canvas__", "deck.html", host.as_bytes(), "text/html; charset=utf-8")?;
@@ -1760,7 +1733,7 @@ impl CefCaptureSession {
         self.generation += 1;
         let generation = self.generation;
         self.send(json!({ "cmd": "load", "url": EDITOR_URL, "width": width, "height": height,
-            "scale": 1.0, "generation": generation }))?;
+            "scale": 1.0, "dark": deck_dark, "generation": generation }))?;
         let deadline = Instant::now() + TIMEOUT;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -1804,7 +1777,16 @@ impl CaptureSink<CanvasDocument> for CefCaptureSession {
             target.path.trim_start_matches('/')
         );
         let token = Uuid::new_v4().to_string();
-        let vector_safe = if layered_print_paint(&document.html, &document.css) || has_print_sensitive_css(&document) {
+        self.set_dark(target.dark)?;
+        let uses_prefers_color_scheme = has_prefers_color_scheme_css(&document);
+        // Chromium's PrintToPDF switches media to print (forcing light
+        // prefers-color-scheme), which drops dark-mode @media rules on dark
+        // slides; capture those affected slides at screen media via snapshot_png
+        // with per-slide disclosure while keeping ordinary slides vector.
+        let vector_safe = if layered_print_paint(&document.html, &document.css)
+            || has_print_sensitive_css(&document)
+            || (target.dark && uses_prefers_color_scheme)
+        {
             false
         } else {
             self.pdf_backdrop(&document, target, &prefix, &token)?.is_some()
@@ -1824,7 +1806,14 @@ impl CaptureSink<CanvasDocument> for CefCaptureSession {
             document.css.truncate(original_css_len);
             (Some(token), Some((document, target.clone())))
         };
-        slides.push(StagedPdfSlide { url, size: target.size, backdrop_token, vector_source });
+        slides.push(StagedPdfSlide {
+            url,
+            size: target.size,
+            dark: target.dark,
+            uses_prefers_color_scheme,
+            backdrop_token,
+            vector_source,
+        });
         self.staged_pdf_slides = Some((slides, manifest));
         Ok(())
     }
@@ -1914,10 +1903,12 @@ impl CaptureSink<CanvasDocument> for CefCaptureSession {
         document: CanvasDocument,
         target: &CaptureTarget,
     ) -> Result<Vec<u8>, String> {
+        self.set_dark(target.dark)?;
         self.capture_png_page(document, &target.path, target.size, target.scale)
     }
 }
 
+#[cfg(test)]
 fn encode_bgra_png(bgra: &mut [u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
     let expected = (width as usize)
         .checked_mul(height as usize)
@@ -2088,6 +2079,7 @@ mod tests {
             size,
             scale: 1,
             hide_tagged: false,
+            dark: false,
         };
         let plan = CapturePlan {
             slides: Some((
@@ -2409,7 +2401,7 @@ mod tests {
             }else{"html,body{margin:0;background:white}div{position:absolute;left:20px;top:20px;color:black;font-size:22px;background-image:var(--desegnos-fill-overlay-opaque,linear-gradient(#eeeeee,#dddddd));background-blend-mode:normal}".into()},
             js:String::new(),assets:BTreeMap::new(),
         };
-        let target=CaptureTarget{page_id:Uuid::new_v4(),path:"index.html".into(),size:(320,180),scale:1,hide_tagged:false};
+        let target=CaptureTarget{page_id:Uuid::new_v4(),path:"index.html".into(),size:(320,180),scale:1,hide_tagged:false,dark:false};
         let mut session=CefCaptureSession::start(target.size).unwrap();
         let png=session.capture_png_page(document(true),&target.path,target.size,1).unwrap();
         let expected=image::load_from_memory(&png).unwrap().to_rgba8();
@@ -2461,7 +2453,7 @@ mod tests {
             doc(cases[4].1,cases[4].2),"index.html",cases[4].0,1).unwrap()).unwrap().to_rgb8();
         session.begin_pdf().unwrap();
         for (size,style,title,_,_) in cases {
-            let target = CaptureTarget{page_id:Uuid::new_v4(),path:"index.html".into(),size,scale:1,hide_tagged:false};
+            let target = CaptureTarget{page_id:Uuid::new_v4(),path:"index.html".into(),size,scale:1,hide_tagged:false,dark:false};
             session.capture_pdf_slide(doc(style,title),&target).unwrap();
         }
         let pdf = session.finish_pdf().unwrap();
@@ -2500,7 +2492,7 @@ mod tests {
     fn cef_pdf_recovers_only_unverified_final_slide() {
         if cef_worker_executable().is_none() { return; }
         let size=(320,180);
-        let target=CaptureTarget{page_id:Uuid::new_v4(),path:"index.html".into(),size,scale:1,hide_tagged:false};
+        let target=CaptureTarget{page_id:Uuid::new_v4(),path:"index.html".into(),size,scale:1,hide_tagged:false,dark:false};
         let doc=|title:&str|CanvasDocument{
             html:format!("<!doctype html><html><head><link rel=\"stylesheet\" href=\"index.css\"></head><body><h1>{title}</h1></body></html>"),
             css:"body{margin:0;background:#af284c;color:white}h1{font:30px sans-serif;margin:10px}".into(),
@@ -2592,10 +2584,142 @@ mod tests {
             size: (640, 360),
             scale: 1,
             hide_tagged: false,
+            dark: false,
         };
         session.capture_pdf_slide(doc, &target).unwrap();
         let pdf = session.finish_pdf().unwrap();
         assert!(pdf.starts_with(b"%PDF-"), "expected valid PDF header");
         assert!(pdf.len() > 500, "expected non-trivial PDF output");
+    }
+
+    #[test]
+    fn des335_v5_prefers_color_scheme_and_dark_transparent_snapshot_parity() {
+        let mk_doc = |css: &str, assets: BTreeMap<String, std::sync::Arc<Vec<u8>>>| CanvasDocument {
+            html: "<!doctype html><html><body></body></html>".into(),
+            css: css.into(),
+            js: String::new(),
+            assets,
+        };
+        assert!(!has_prefers_color_scheme_css(&mk_doc(
+            "body{background:#fff}",
+            BTreeMap::new()
+        )));
+        assert!(has_prefers_color_scheme_css(&mk_doc(
+            "@media (prefers-color-scheme: dark){.a{color:#fff}}",
+            BTreeMap::new()
+        )));
+        assert!(has_prefers_color_scheme_css(&mk_doc(
+            "body{background:#fff}",
+            BTreeMap::from([(
+                "theme.css".into(),
+                std::sync::Arc::new(b"body{color:light-dark(#111,#eee)}".to_vec()),
+            )]),
+        )));
+
+        if cef_worker_executable().is_none() {
+            return;
+        }
+        let mut session = CefCaptureSession::start((320, 180)).unwrap();
+        let close = |actual: [u8; 4], expected: [u8; 4]| {
+            actual
+                .iter()
+                .zip(expected)
+                .all(|(&a, b)| a.abs_diff(b) <= 3)
+        };
+        let box_html = r#"<!doctype html><html><head><meta charset="utf-8"><link rel="stylesheet" href="index.css"></head><body><div style="position:absolute;left:20px;top:20px;width:80px;height:60px;background:#f2e9cf;opacity:.54"></div><div style="position:absolute;left:120px;top:20px;width:80px;height:60px;background:#264d83"></div></body></html>"#;
+        let empty_html = r#"<!doctype html><html><head><meta charset="utf-8"><link rel="stylesheet" href="index.css"></head><body></body></html>"#;
+        let cases: &[(&str, bool, &str, &str, [u8; 4], [u8; 4], [u8; 4])] = &[
+            (
+                "dark-transparent",
+                true,
+                box_html,
+                "html,body{margin:0;height:100%}",
+                [0, 0, 0, 0],
+                [242, 233, 207, 138],
+                [38, 77, 131, 255],
+            ),
+            (
+                "body-gradient",
+                false,
+                box_html,
+                "html,body{margin:0;height:100%}body{background:linear-gradient(#275744,#275744)}",
+                [39, 87, 68, 255],
+                [148, 166, 143, 255],
+                [38, 77, 131, 255],
+            ),
+            (
+                "empty-transparent",
+                true,
+                empty_html,
+                "html,body{margin:0;height:100%}",
+                [0, 0, 0, 0],
+                [0, 0, 0, 0],
+                [0, 0, 0, 0],
+            ),
+        ];
+        for &(label, dark, html, css, exp_bg, exp_card, exp_opq) in cases {
+            session.set_dark(dark).unwrap();
+            for scale in [1u32, 2, 3] {
+                let doc = CanvasDocument {
+                    html: html.into(),
+                    css: css.into(),
+                    js: String::new(),
+                    assets: BTreeMap::new(),
+                };
+                let dims = (320 * scale, 180 * scale);
+                let png = session
+                    .capture_png_page(doc, "index.html", dims, scale)
+                    .unwrap();
+                let img = image::load_from_memory(&png).unwrap().to_rgba8();
+                assert_eq!(img.dimensions(), dims, "{label} {scale}x");
+                assert!(
+                    close(img.get_pixel(5 * scale, 5 * scale).0, exp_bg),
+                    "{label} {scale}x bg={:?}",
+                    img.get_pixel(5 * scale, 5 * scale).0
+                );
+                assert!(
+                    close(img.get_pixel(40 * scale, 40 * scale).0, exp_card),
+                    "{label} {scale}x card={:?}",
+                    img.get_pixel(40 * scale, 40 * scale).0
+                );
+                assert!(
+                    close(img.get_pixel(150 * scale, 40 * scale).0, exp_opq),
+                    "{label} {scale}x opaque={:?}",
+                    img.get_pixel(150 * scale, 40 * scale).0
+                );
+            }
+        }
+
+        // Mixed-theme preference PDF: Slide 1 (Dark + prefers-color-scheme) and
+        // Slide 2 (Light + html{color-scheme:dark} + prefers-color-scheme)
+        // rasterize for truthful preference parity while Slide 3 (ordinary Light
+        // + prefers-color-scheme) stays vector.
+        let pref_html = r#"<!doctype html><html><head><meta charset="utf-8"><link rel="stylesheet" href="index.css"></head><body><div class="s" style="position:absolute;left:20px;top:20px;width:80px;height:60px"></div><h1>OK</h1></body></html>"#;
+        let pref_css = "html,body{margin:0;height:100%}.s{background:#cc2222}@media(prefers-color-scheme:dark){.s{background:#22aa44}}";
+        session.begin_pdf().unwrap();
+        for (dark, extra_css) in [
+            (true, ""),
+            (false, "html{color-scheme:dark}"),
+            (false, ""),
+        ] {
+            let doc = CanvasDocument {
+                html: pref_html.into(),
+                css: format!("{pref_css}{extra_css}"),
+                js: String::new(),
+                assets: BTreeMap::new(),
+            };
+            let target = CaptureTarget {
+                page_id: Uuid::new_v4(),
+                path: "index.html".into(),
+                size: (320, 180),
+                scale: 1,
+                hide_tagged: false,
+                dark,
+            };
+            session.capture_pdf_slide(doc, &target).unwrap();
+        }
+        let pdf = session.finish_pdf().unwrap();
+        assert!(pdf.starts_with(b"%PDF-"));
+        assert_eq!(session.rasterized_pdf_slides, vec![1, 2]);
     }
 }

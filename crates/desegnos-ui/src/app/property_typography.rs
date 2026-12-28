@@ -32,10 +32,9 @@ impl AppView {
         let project=self.session.project();let layout=project.page(hit.page).ok()?.size(hit.size)?;
         let source=layout.document_source()?;
         if !project.linked.is_empty() && desegnos_core::DocumentComponentIndex::for_layout(project,hit.page,hit.size).ok()?.binding(hit.element.id).is_some(){return None;}
-        let map=self.cef_canvas.inspected_document((hit.page,hit.size),hit.element.id,project.revision)
-            .and_then(|_|self.cef_canvas.inspected_style((hit.page,hit.size),hit.element.id));
+        let map=self.inspector_style((hit.page,hit.size),hit.element.id);
         let lens=CascadeLens::from_shared(source,f64::from(layout.width));
-        let lens=if let Some(g)=self.cef_canvas.inspected_containers((hit.page,hit.size),hit.element.id,project.revision){lens.with_container_geometry(g)}else{lens};
+        let lens=if let Some(g)=self.inspector_containers((hit.page,hit.size),hit.element.id){lens.with_container_geometry(g)}else{lens};
         let read=|key:&str,prop:&str|map.and_then(|m|m.get(&format!("--desegnos-inspected-layout-{key}"))).cloned()
             .or_else(||lens.get(hit.element.id,CascadeState::Default,prop).map(|d|d.resolved_value));
         let measured=map.is_some();

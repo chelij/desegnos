@@ -2034,7 +2034,13 @@ fn behaviour_is_requested_once_and_wrapped_in_export_javascript() {
             js.matches(&format!("/* desegnos-pointer:{id} */")).count(),
             1
         );
-        assert!(js.contains("if (!document.querySelector('[data-desegnos-id="));
+        if boundary {
+            assert!(js.contains(&format!(
+                "if (!document.querySelector('body[data-desegnos-page=\"{page}\"], main[data-desegnos-id=\"{page}\"]')) return;"
+            )));
+        } else {
+            assert!(js.contains("if (!document.querySelector('[data-desegnos-id="));
+        }
         assert!(js.contains("console.log('ready')"));
         project.last_export = Some(ExportRecord {
             id: Uuid::new_v4(),
@@ -4323,5 +4329,426 @@ fn scroll_to_section_compiles_per_layout_preserves_raw_source_and_honors_locks_a
     assert!(
         scroll_js.contains(&link_trigger.to_string()),
         "deleted-target <a href> trigger must remain guarded by preventDefault in runtime: {scroll_js}"
+    );
+}
+
+#[test]
+fn des335_authored_page_background_materializes_without_overriding_author_html_or_body_or_transparency() {
+    use desegnos_core::{Appearance, CanvasDocument, ColourStyle, Command, PageCode, Session};
+
+    // 1. Multi-layout authored Website without `.desegnos-page` (Codex V1 rejection fixture).
+    let mut site = project();
+    let page = site.home_page_id;
+    let desktop = site.pages[0].base_size_id();
+    let mut phone = site.pages[0].sizes[0].clone();
+    phone.id = Uuid::new_v4();
+    phone.label = "Phone".into();
+    phone.width = 390;
+    phone.x = 1600.0;
+    let phone_id = phone.id;
+    site.pages[0].sizes.push(phone);
+
+    let card_id = Uuid::new_v4();
+    let authored = PageCode {
+        html: format!(
+            "<!doctype html><html><head><title>Preview Parity</title></head><body><main><div data-d=\"{card_id}\" class=\"card\">Card</div></main></body></html>"
+        ),
+        css: "body { margin: 0; }\n.card { width: 240px; height: 140px; background: #f2e9cf; opacity: 0.54; }\n".into(),
+        js: String::new(),
+    };
+    site.pages[0].sizes[0].replace_file_code(Some(authored.clone().into()));
+    site.pages[0].sizes[1].replace_file_code(Some(authored.clone().into()));
+
+    let mut session = Session::new(site).unwrap();
+    session
+        .execute(
+            session.project().revision,
+            Command::SetPageBackground {
+                page_id: page,
+                background: "#000000".into(),
+                style_id: None,
+            },
+        )
+        .unwrap();
+
+    // Authored source stays untouched while compiled CanvasDocument and exported layout CSS
+    // materialize the lowest-priority `@layer desegnos-page-background` with `#000000` and `color-scheme:dark`.
+    assert_eq!(session.project().pages[0].sizes[0].code().unwrap().css, authored.css);
+    let canvas_doc = CanvasDocument::for_editor_layout(session.project(), page, desktop).unwrap();
+    assert!(canvas_doc.css.starts_with(&authored.css));
+    assert!(
+        canvas_doc
+            .css
+            .contains("@layer desegnos-page-background{:where(:root){color-scheme:dark;}:where(body){background-color:#000000;}}"),
+        "CanvasDocument must materialize black page background: {}",
+        canvas_doc.css
+    );
+
+    let bundle = direct_export_bundle(session.project(), &[page]).unwrap();
+    let shell_html = String::from_utf8_lossy(&bundle.files["index.html"]);
+    assert!(shell_html.contains("<meta name=\"color-scheme\" content=\"dark\">"));
+    for layout_id in [desktop, phone_id] {
+        let css_name = format!("index.desegnos-layout-{:032x}.css", layout_id.as_u128());
+        let layout_css = String::from_utf8_lossy(&bundle.files[&css_name]);
+        assert!(
+            layout_css.contains(
+                "@layer desegnos-page-background{:where(:root){color-scheme:dark;}:where(body){background-color:#000000;}}"
+            ),
+            "Responsive exported layout {css_name} must materialize black page background: {layout_css}"
+        );
+    }
+
+    // 2. Pinned dual-mode (Light + Dark) project colour swatch on page background.
+    let pin = Uuid::new_v4();
+    session
+        .execute(
+            session.project().revision,
+            Command::AddColourStyle {
+                style: ColourStyle {
+                    id: pin,
+                    name: "Surface".into(),
+                    value: "#eef2ff".into(),
+                },
+            },
+        )
+        .unwrap();
+    session
+        .execute(
+            session.project().revision,
+            Command::SetColourStyleDark {
+                id: pin,
+                value: Some("#0f172a".into()),
+            },
+        )
+        .unwrap();
+    session
+        .execute(
+            session.project().revision,
+            Command::SetPageBackground {
+                page_id: page,
+                background: "#eef2ff".into(),
+                style_id: Some(pin),
+            },
+        )
+        .unwrap();
+    let pinned_bundle = direct_export_bundle(session.project(), &[page]).unwrap();
+    let pinned_css = String::from_utf8_lossy(
+        &pinned_bundle.files[&format!("index.desegnos-layout-{:032x}.css", desktop.as_u128())],
+    );
+    assert!(pinned_css.contains(&format!("background-color:var(--colour-{pin}, #eef2ff);")));
+    assert!(pinned_css.contains(&format!("--colour-{pin}:#eef2ff;")));
+    assert!(pinned_css.contains(&format!("--colour-{pin}:#0f172a;")));
+
+    // 3. Transparent page background in Dark appearance emits matching `color-scheme:dark`
+    //    and NO `background-color`, preserving genuine alpha=0 transparency.
+    session
+        .execute(
+            session.project().revision,
+            Command::SetPageAppearance {
+                page_id: page,
+                appearance: Some(Appearance::Dark),
+            },
+        )
+        .unwrap();
+    session
+        .execute(
+            session.project().revision,
+            Command::SetPageBackground {
+                page_id: page,
+                background: "transparent".into(),
+                style_id: None,
+            },
+        )
+        .unwrap();
+    let trans_bundle = direct_export_bundle(session.project(), &[page]).unwrap();
+    let trans_css = String::from_utf8_lossy(
+        &trans_bundle.files[&format!("index.desegnos-layout-{:032x}.css", desktop.as_u128())],
+    );
+    assert!(trans_css.contains(":where(:root){color-scheme:dark;}"));
+    assert!(
+        !trans_css.contains("background-color:"),
+        "transparent page must not inject any background-color: {trans_css}"
+    );
+
+    // 4. Author `html { background: #1e3a8a }` without `body` background targets `:where(:root)`
+    //    so `body` remains transparent; inline `<head><style>@layer theme;...</style>` registers
+    //    `@layer desegnos-page-background;` before the inline `<style>` in CSP-safe external CSS.
+    let mut single = project();
+    let sp = single.home_page_id;
+    single.pages[0].background = "#000000".into();
+    single.pages[0].sizes[0].replace_file_code(Some(
+        PageCode {
+            html: format!(
+                "<!doctype html><html><head><style>@layer theme; @layer theme {{ html {{ background: #1e3a8a; }} }}</style></head><body><div data-d=\"{card_id}\">Hi</div></body></html>"
+            ),
+            css: "[data-d] { color: #ffffff; }".into(),
+            js: String::new(),
+        }
+        .into(),
+    ));
+    let single_bundle = direct_export_bundle(&single, &[sp]).unwrap();
+    let single_css = String::from_utf8_lossy(&single_bundle.files["index.css"]);
+    let single_html = String::from_utf8_lossy(&single_bundle.files["index.html"]);
+    assert!(
+        single_css.contains(":where(:root){background-color:#000000;}"),
+        "root-styled page must bind fallback to :where(:root) so body stays transparent: {single_css}"
+    );
+    assert!(
+        single_bundle.files.contains_key("desegnos-page-background.css"),
+        "inline <head><style> must get preceding CSP-safe layer registration link"
+    );
+    let link_pos = single_html.find("href=\"desegnos-page-background.css\"").unwrap();
+    let style_pos = single_html.find("<style>").unwrap();
+    assert!(link_pos < style_pos, "layer registration must precede inline <style>: {single_html}");
+}
+
+#[test]
+fn des335_v3_shift_left_default_white_responsive_root_body_and_framed_color_scheme() {
+    use desegnos_core::{Appearance, CanvasDocument, OutputType, PageCode};
+
+    // 1. Default white `#ffffff` Light authored Social image MUST materialize opaque `#ffffff`
+    //    (never silently skipped and rendered transparent in CEF OSR).
+    let mut social = project();
+    let sp = social.home_page_id;
+    social.pages[0].output = OutputType::Image;
+    social.pages[0].background = "#ffffff".into();
+    social.pages[0].appearance = Some(Appearance::Light);
+    social.pages[0].sizes[0].replace_file_code(Some(
+        PageCode {
+            html: "<main><div style=\"width:120px;height:100px;background:#f2e9cf;opacity:.54\"></div></main>".into(),
+            css: "main{position:relative;width:100%;height:360px}".into(),
+            js: String::new(),
+        }
+        .into(),
+    ));
+    let social_doc = CanvasDocument::for_page(&social, sp).unwrap();
+    assert!(
+        social_doc.css.contains(
+            "@layer desegnos-page-background{:where(:root){color-scheme:light;}:where(body){background-color:#ffffff;}}"
+        ),
+        "default white Social document must materialize #ffffff background: {}",
+        social_doc.css
+    );
+
+    // 2. Unconditional author `html{background:#203050}` + conditional `@media(max-width:600px){body{background:#225533}}`
+    //    on metadata `#000000` must bind fallback to `:where(:root)`, NEVER `:where(body)`, so inactive media
+    //    cannot cause `#000000` to cover `#203050` at desktop widths.
+    let mut responsive_root = project();
+    let rp = responsive_root.home_page_id;
+    responsive_root.pages[0].background = "#000000".into();
+    responsive_root.pages[0].sizes[0].replace_file_code(Some(
+        PageCode {
+            html: "<!doctype html><html><head></head><body><main><div>Box</div></main></body></html>".into(),
+            css: "main{position:relative;width:100%;height:360px}html{background:#203050}@media(max-width:600px){body{background:#225533}}".into(),
+            js: String::new(),
+        }
+        .into(),
+    ));
+    let root_bundle = direct_export_bundle(&responsive_root, &[rp]).unwrap();
+    let root_css = String::from_utf8_lossy(&root_bundle.files["index.css"]);
+    assert!(
+        root_css.contains(":where(:root){background-color:#000000;}"),
+        "conditional body rule must not pull fallback onto body when html has unconditional bg: {root_css}"
+    );
+    assert!(
+        !root_css.contains(":where(body){background-color:#000000;}"),
+        "must not emit :where(body) fallback that masks active html bg: {root_css}"
+    );
+
+    // 3. Both `html` and `body` conditional (`@media(min-width:800px){html{background:#203050}}` and
+    //    `@media(max-width:600px){body{margin:24px;background:#225533}}`) emits `:where(:root)` default
+    //    and resets `:where(:root)` to `transparent` under the body's `@media` so body propagates to margins.
+    let mut hybrid = project();
+    let hp = hybrid.home_page_id;
+    hybrid.pages[0].background = "#000000".into();
+    hybrid.pages[0].sizes[0].replace_file_code(Some(
+        PageCode {
+            html: "<!doctype html><html><head></head><body><main><div>Box</div></main></body></html>".into(),
+            css: "@media(min-width:800px){html{background:#203050}}@media(max-width:600px){body{margin:24px;background:#225533}}".into(),
+            js: String::new(),
+        }
+        .into(),
+    ));
+    let hybrid_bundle = direct_export_bundle(&hybrid, &[hp]).unwrap();
+    let hybrid_css = String::from_utf8_lossy(&hybrid_bundle.files["index.css"]);
+    assert!(
+        hybrid_css.contains(":where(:root){background-color:#000000;}")
+            && hybrid_css.contains(":where(:root){background-color:transparent;}:where(body){background-color:#000000;}"),
+        "hybrid conditional html+body must yield media-scoped propagation handoff: {hybrid_css}"
+    );
+
+    // 4. Framed multi-layout site synchronizes per-child effective `color-scheme` onto each
+    //    `#desegnos-layout-{index}` iframe in both directions (CSS, meta, inline layer, and @media).
+    let mut framed = project();
+    let fp = framed.home_page_id;
+    let mut phone = framed.pages[0].sizes[0].clone();
+    phone.id = Uuid::new_v4();
+    phone.label = "Phone".into();
+    phone.width = 390;
+    phone.x = 1600.0;
+    framed.pages[0].sizes.push(phone);
+
+    // Case 4a: Dark transparent page with explicit light CSS on Desktop and explicit meta light on Phone.
+    framed.pages[0].appearance = Some(Appearance::Dark);
+    framed.pages[0].background = "transparent".into();
+    framed.pages[0].sizes[0].replace_file_code(Some(
+        PageCode {
+            html: "<!doctype html><html><head></head><body><main></main></body></html>".into(),
+            css: "html{color-scheme:light}".into(),
+            js: String::new(),
+        }
+        .into(),
+    ));
+    framed.pages[0].sizes[1].replace_file_code(Some(
+        PageCode {
+            html: "<!doctype html><html><head><meta name=\"color-scheme\" content=\"light\"></head><body><main></main></body></html>".into(),
+            css: "main{height:360px}".into(),
+            js: String::new(),
+        }
+        .into(),
+    ));
+    let dark_shell = direct_export_bundle(&framed, &[fp]).unwrap();
+    let dark_shell_css = String::from_utf8_lossy(&dark_shell.files["index.css"]);
+    assert!(
+        dark_shell_css.contains("#desegnos-layout-0{color-scheme:light}"),
+        "dark shell must match desktop child light CSS scheme: {dark_shell_css}"
+    );
+    assert!(
+        dark_shell_css.contains("#desegnos-layout-1{color-scheme:light}"),
+        "dark shell must match phone child light meta scheme: {dark_shell_css}"
+    );
+
+    // Case 4b: Light white `#ffffff` page with explicit dark CSS (and inline <head><style>@layer) on Desktop
+    //          plus conditional `@media (max-width: 500px)` dark scheme on Phone.
+    framed.pages[0].appearance = Some(Appearance::Light);
+    framed.pages[0].background = "#ffffff".into();
+    framed.pages[0].sizes[0].replace_file_code(Some(
+        PageCode {
+            html: "<!doctype html><html><head><style>@layer theme{html{color-scheme:dark}}</style></head><body><main></main></body></html>".into(),
+            css: "main{height:360px}".into(),
+            js: String::new(),
+        }
+        .into(),
+    ));
+    framed.pages[0].sizes[1].replace_file_code(Some(
+        PageCode {
+            html: "<!doctype html><html><head></head><body><main></main></body></html>".into(),
+            css: "@media (max-width: 500px){html{color-scheme:dark}}".into(),
+            js: String::new(),
+        }
+        .into(),
+    ));
+    let light_shell = direct_export_bundle(&framed, &[fp]).unwrap();
+    let light_shell_css = String::from_utf8_lossy(&light_shell.files["index.css"]);
+    assert!(
+        light_shell_css.contains("#desegnos-layout-0{color-scheme:dark}"),
+        "light shell must match desktop child layered dark scheme: {light_shell_css}"
+    );
+    assert!(
+        light_shell_css.contains("#desegnos-layout-1{color-scheme:dark}")
+            && light_shell_css.contains("@media"),
+        "light shell must mirror phone conditional dark scheme: {light_shell_css}"
+    );
+    let desktop_css_name = format!(
+        "index.desegnos-layout-{:032x}.css",
+        framed.pages[0].sizes[0].id.as_u128()
+    );
+    let desktop_css = String::from_utf8_lossy(&light_shell.files[&desktop_css_name]);
+    assert!(
+        desktop_css.contains(":where(body){background-color:#ffffff;}"),
+        "light white page with explicit dark scheme must still materialize #ffffff background: {desktop_css}"
+    );
+}
+
+#[test]
+fn des335_v4_dark_transparent_where_root_and_overlapping_media_cascade_priority() {
+    use desegnos_core::{Appearance, PageCode};
+
+    let make_site = |appearance: Appearance, css: &str| {
+        let mut site = project();
+        let fp = site.home_page_id;
+        let mut phone = site.pages[0].sizes[0].clone();
+        phone.id = Uuid::new_v4();
+        phone.label = "Phone".into();
+        phone.width = 390;
+        phone.x = 1600.0;
+        site.pages[0].sizes.push(phone);
+        site.pages[0].appearance = Some(appearance);
+        site.pages[0].background = "transparent".into();
+        for sz in &mut site.pages[0].sizes {
+            sz.replace_file_code(Some(
+                PageCode {
+                    html: "<!doctype html><html><head></head><body><main></main></body></html>".into(),
+                    css: css.into(),
+                    js: String::new(),
+                }
+                .into(),
+            ));
+        }
+        let bundle = direct_export_bundle(&site, &[fp]).unwrap();
+        String::from_utf8_lossy(&bundle.files["index.css"]).into_owned()
+    };
+
+    // 1. Dark + transparent authored page with NO explicit author scheme emits `:where(:root){color-scheme:dark;}`
+    //    in child CSS and must NOT emit `#desegnos-layout-0{color-scheme:light}` in shell CSS!
+    let dark_default_shell = make_site(Appearance::Dark, "main{position:relative;width:100%;height:360px}");
+    assert!(
+        !dark_default_shell.contains("#desegnos-layout-0{color-scheme:light}"),
+        "dark transparent shell must recognize :where(:root) dark fallback and not emit light: {dark_default_shell}"
+    );
+
+    // 2. Overlapping @media rules with `!important` priority:
+    //    `@media(min-width:600px){html{color-scheme:light!important}}` MUST appear AFTER
+    //    `@media(min-width:900px){html{color-scheme:dark}}` in shell.css so light wins at 1440px.
+    let imp_shell = make_site(
+        Appearance::Light,
+        "main{height:360px}@media(min-width:600px){html{color-scheme:light!important}}@media(min-width:900px){html{color-scheme:dark}}",
+    );
+    let pos_dark = imp_shell.find("{#desegnos-layout-0{color-scheme:dark}}")
+        .unwrap_or_else(|| panic!("900px dark rule missing: {imp_shell}"));
+    let pos_light = imp_shell.find("{#desegnos-layout-0{color-scheme:light}}")
+        .unwrap_or_else(|| panic!("600px light rule missing: {imp_shell}"));
+    assert!(pos_dark < pos_light, "!important light rule must be emitted after normal dark rule: {imp_shell}");
+
+    // 3. Overlapping @media rules with specificity (`:root` (0,1,0) vs `html` (0,0,1)):
+    let spec_shell = make_site(
+        Appearance::Light,
+        "main{height:360px}@media(min-width:600px){:root{color-scheme:light}}@media(min-width:900px){html{color-scheme:dark}}",
+    );
+    let pos_dark = spec_shell.find("{#desegnos-layout-0{color-scheme:dark}}")
+        .unwrap_or_else(|| panic!("dark rule missing: {spec_shell}"));
+    let pos_light = spec_shell.find("{#desegnos-layout-0{color-scheme:light}}")
+        .unwrap_or_else(|| panic!("light rule missing: {spec_shell}"));
+    assert!(pos_dark < pos_light, ":root higher specificity must emit after html: {spec_shell}");
+
+    // 4. Overlapping @media rules with `@layer a, b;` (normal: b > a; !important: a > b):
+    let layer_shell = make_site(
+        Appearance::Light,
+        "@layer a,b;main{height:360px}@media(min-width:600px){@layer b{html{color-scheme:light}}}@media(min-width:900px){@layer a{html{color-scheme:dark}}}",
+    );
+    let pos_dark = layer_shell.find("{#desegnos-layout-0{color-scheme:dark}}")
+        .unwrap_or_else(|| panic!("dark rule missing: {layer_shell}"));
+    let pos_light = layer_shell.find("{#desegnos-layout-0{color-scheme:light}}")
+        .unwrap_or_else(|| panic!("light rule missing: {layer_shell}"));
+    assert!(pos_dark < pos_light, "@layer b must emit after @layer a: {layer_shell}");
+
+    let layer_imp_shell = make_site(
+        Appearance::Light,
+        "@layer a,b;main{height:360px}@media(min-width:600px){@layer a{html{color-scheme:light!important}}}@media(min-width:900px){@layer b{html{color-scheme:dark!important}}}",
+    );
+    let pos_dark = layer_imp_shell.find("{#desegnos-layout-0{color-scheme:dark}}")
+        .unwrap_or_else(|| panic!("dark rule missing: {layer_imp_shell}"));
+    let pos_light = layer_imp_shell.find("{#desegnos-layout-0{color-scheme:light}}")
+        .unwrap_or_else(|| panic!("light rule missing: {layer_imp_shell}"));
+    assert!(pos_dark < pos_light, "@layer a !important must emit after @layer b !important: {layer_imp_shell}");
+
+    // 5. `:root` custom property indirection `color-scheme: var(--scheme)`:
+    let var_shell = make_site(
+        Appearance::Light,
+        ":root{--scheme:dark;color-scheme:var(--scheme)}main{height:360px}",
+    );
+    assert!(
+        var_shell.contains("#desegnos-layout-0{color-scheme:dark}"),
+        ":root var(--scheme) must resolve to dark in shell.css: {var_shell}"
     );
 }

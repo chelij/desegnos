@@ -115,13 +115,10 @@ impl AppView {
             wrapped["wrap"] = json!(layout["wrap"] != true);
             if layout["kind"] == "stack" {
                 let h = hit.clone();
-                content = content.child(self.button(
+                let is_wrapped = layout["wrap"] == true;
+                let wrap_btn = self.button(
                     "layout-wrap",
-                    if layout["wrap"] == true {
-                        "✓ Wrap"
-                    } else {
-                        "Wrap"
-                    },
+                    "Wrap",
                     move |s, _, cx| {
                         if let Ok(layout) = serde_json::from_value::<desegnos_core::ElementLayout>(wrapped.clone()) {
                             s.patch_targets(std::slice::from_ref(&h), cx, |hit| {
@@ -134,7 +131,12 @@ impl AppView {
                         }
                     },
                     cx,
-                ));
+                );
+                content = content.child(if is_wrapped {
+                    crate::ui::active(wrap_btn, cx)
+                } else {
+                    wrap_btn
+                });
             }
             content = content.child(self.button(
                 "apply-layout-spacing",
@@ -428,15 +430,14 @@ impl AppView {
                 .get("style-edit-italic")
                 .and_then(Value::as_bool)
                 .unwrap_or(style["italic"] == true);
-            content = content.child(self.button(
-                "style-edit-italic",
-                if italic { "✓ Italic" } else { "Italic" },
-                move |s, _, cx| {
-                    s.cache.insert("style-edit-italic".into(), json!(!italic));
-                    cx.notify();
-                },
-                cx,
-            ));
+            content = content.child(
+                crate::ui::check_row("style-edit-italic", "Italic", italic, cx).on_click(
+                    cx.listener(move |s, _, _, cx| {
+                        s.cache.insert("style-edit-italic".into(), json!(!italic));
+                        cx.notify();
+                    }),
+                ),
+            );
         }
         content.child(self.button(
             "style-edit-save",
@@ -575,32 +576,43 @@ impl AppView {
                     window,
                     cx,
                 )))
-                .child(div().flex_1().min_w_0().child(self.field_text(
-                    &format!("token-{group}-value-{id}"),
-                    Some(&entry.value),
-                    default_value,
-                    move |s, text, cx| {
-                        let trimmed = text.trim();
-                        if trimmed.is_empty() || trimmed == current_value {
-                            return;
-                        }
-                        s.update_design_tokens(
-                            |tokens| {
-                                let list = match group {
-                                    "spacing" => &mut tokens.spacing,
-                                    "radii" => &mut tokens.radii,
-                                    _ => &mut tokens.shadows,
-                                };
-                                if let Some(item) = list.iter_mut().find(|item| item.id == id) {
-                                    item.value = trimmed.to_owned();
-                                }
-                            },
-                            cx,
-                        );
-                    },
-                    window,
-                    cx,
-                )))
+                .child(div().flex_1().min_w_0().child({
+                    let field_key = format!("token-{group}-value-{id}");
+                    let field_key_cb = field_key.clone();
+                    self.field_text(
+                        &field_key,
+                        Some(&entry.value),
+                        default_value,
+                        move |s, text, cx| {
+                            let trimmed = text.trim();
+                            if trimmed.is_empty() || trimmed == current_value {
+                                return;
+                            }
+                            if let Err(err) =
+                                desegnos_core::validate_design_token_value(group, trimmed)
+                            {
+                                s.fields.reset(&field_key_cb);
+                                s.set_notice(&err.to_string(), true, cx);
+                                return;
+                            }
+                            s.update_design_tokens(
+                                |tokens| {
+                                    let list = match group {
+                                        "spacing" => &mut tokens.spacing,
+                                        "radii" => &mut tokens.radii,
+                                        _ => &mut tokens.shadows,
+                                    };
+                                    if let Some(item) = list.iter_mut().find(|item| item.id == id) {
+                                        item.value = trimmed.to_owned();
+                                    }
+                                },
+                                cx,
+                            );
+                        },
+                        window,
+                        cx,
+                    )
+                }))
                 .child(self.style_delete_button(
                     format!("delete-token-{group}-{id}"),
                     "Delete token",
@@ -765,9 +777,14 @@ impl AppView {
             if !scale_items.is_empty() {
                 preview = preview.child(
                     div()
-                        .text_size(px(crate::theme::TEXT_XS))
-                        .text_color(t.muted)
-                        .child(scale_items.join(" · ")),
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(crate::theme::SPACE_1))
+                        .children(
+                            scale_items
+                                .into_iter()
+                                .map(|item| crate::ui::badge(item, cx)),
+                        ),
                 );
             }
             let actions = div()
@@ -775,19 +792,8 @@ impl AppView {
                 .items_center()
                 .gap(px(crate::theme::SPACE_2))
                 .child(
-                    div()
-                        .id("apply-extracted-tokens")
-                        .px(px(crate::theme::SPACE_2))
-                        .h(px(22.))
-                        .flex()
-                        .items_center()
-                        .rounded(px(crate::theme::RADIUS_XS))
-                        .bg(t.accent)
-                        .text_size(px(crate::theme::TEXT_XS))
-                        .text_color(t.surface)
-                        .cursor_pointer()
-                        .child("Apply")
-                        .on_click(cx.listener(|s, _, _, cx| {
+                    crate::ui::primary_small("apply-extracted-tokens", "Apply", cx).on_click(
+                        cx.listener(|s, _, _, cx| {
                             if let Some(extracted) = s.pending_extracted_styles.take() {
                                 let token_count = extracted.tokens.spacing.len()
                                     + extracted.tokens.radii.len()
@@ -808,23 +814,15 @@ impl AppView {
                                 );
                                 s.set_notice(&summary, false, cx);
                             }
-                        })),
+                        }),
+                    ),
                 )
                 .child(
-                    div()
-                        .id("dismiss-extracted-tokens")
-                        .px(px(crate::theme::SPACE_2))
-                        .h(px(22.))
-                        .flex()
-                        .items_center()
-                        .rounded(px(crate::theme::RADIUS_XS))
-                        .border_1()
-                        .border_color(t.border)
+                    crate::ui::ghost_button("dismiss-extracted-tokens", "Dismiss", cx)
+                        .h(px(crate::theme::CONTROL_SM))
+                        .min_h(px(crate::theme::CONTROL_SM))
+                        .px(px(crate::theme::SPACE_3))
                         .text_size(px(crate::theme::TEXT_XS))
-                        .text_color(t.muted)
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(t.surface_muted).text_color(t.text))
-                        .child("Dismiss")
                         .on_click(cx.listener(|s, _, _, cx| {
                             s.pending_extracted_styles = None;
                             cx.notify();
@@ -862,7 +860,7 @@ impl AppView {
                 cx,
             ));
 
-        let mut dark_block=div().flex().flex_col().gap_1().w_full().child(crate::ui::section_label("Legacy dark-only tokens",cx));
+        let mut dark_block=div().flex().flex_col().gap_1().w_full().child(crate::ui::section_label("Unpaired dark colours",cx));
         for dark in &tokens.dark_colours {
             if self.session.project().styles.colours.iter().any(|c|self.session.project().styles.dark_colour_style(c.id).is_some_and(|d|d.id==dark.id)){continue}
             let id = dark.id;
@@ -1081,8 +1079,8 @@ impl AppView {
                 body=body.child(row).child(div().w_full().flex().items_center().gap_1()
                     .pl(px(crate::theme::SPACE_3))
                     .child(self.project_colour_swatch(&variant,true,window,cx))
-                    .child(div().flex_1().min_w_0().text_size(px(crate::theme::TEXT_XS))
-                        .child(format!("Dark · {}",variant.value)))
+                    .child(div().flex_1().min_w_0().truncate().text_size(px(crate::theme::TEXT_XS))
+                        .child(format!("Dark ({})",variant.value)))
                     .child(self.style_delete_button_ordered(format!("remove-colour-dark-{id}"),"Remove dark value",move|s,cx|{
                         if epoch==s.input_router.tab_epoch(){s.queue_palette_edit(Command::SetColourStyleDark{id,value:None},false,cx);}
                     },true,cx)));
@@ -1090,6 +1088,8 @@ impl AppView {
                 let value=style.value.clone();
                 body=body.child(row.child(crate::ui::dock_link_action(
                     SharedString::from(format!("add-colour-dark-{id}")),"Add dark",cx)
+                    .flex_none()
+                    .whitespace_nowrap()
                     .on_click(cx.listener(move|s,_,_,cx|{
                         if epoch==s.input_router.tab_epoch(){s.queue_palette_edit(Command::SetColourStyleDark{id,value:Some(value.clone())},false,cx);}
                     }))));

@@ -257,7 +257,7 @@ impl AppView {
     }
 
     pub(super) fn export_selection_section(
-        &self,
+        &mut self,
         el: &Element,
         _window: &mut Window,
         cx: &mut Context<Self>,
@@ -306,37 +306,68 @@ impl AppView {
         let raster_svg=self.hit().is_some_and(|hit| self.session.project().page(hit.page)
             .ok().and_then(|page| page.size(hit.size))
             .is_some_and(|layout| layout.document_source().is_some()));
+        let fmt_choices = [("png", "PNG"), ("svg", "SVG")];
+        let active_fmt = fmt_choices.iter().position(|(k, _)| format == *k).unwrap_or(0);
+        let (fmt_handles, fmt_disabled) = self.roving_handles(
+            "export-selection-fmt",
+            &["png", "svg"],
+            active_fmt,
+            &[false, false],
+            cx,
+        );
         let mut format_track = crate::ui::segmented_track(cx);
-        for (key, label) in [("png", "PNG"), ("svg", "SVG")] {
+        for (idx, (key, label)) in fmt_choices.into_iter().enumerate() {
             let selected = format == key;
-            format_track = format_track.child(
-                crate::ui::segmented_button(
-                    format!("export-selection-fmt-{key}"),
-                    label,
-                    selected,
-                    crate::theme::CONTROL_SM - 2.,
-                    cx,
-                )
-                .min_w(px(34.))
-                .px(px(crate::theme::SPACE_2))
-                .on_click(cx.listener(move |s, _, _, cx| {
-                    s.cache
-                        .insert("export-selection-format".into(), json!(key));
+            let btn = crate::ui::segmented_button(
+                format!("export-selection-fmt-{key}"),
+                label,
+                selected,
+                crate::theme::CONTROL_SM - 2.,
+                cx,
+            )
+            .min_w(px(34.))
+            .px(px(crate::theme::SPACE_2))
+            .on_click(cx.listener(move |s, _, _, cx| {
+                s.cache
+                    .insert("export-selection-format".into(), json!(key));
+                cx.notify();
+            }));
+            format_track = format_track.child(Self::attach_roving_keys(
+                btn,
+                idx,
+                fmt_handles.clone(),
+                fmt_disabled.clone(),
+                move |s, target, _, cx| {
+                    s.cache.insert(
+                        "export-selection-format".into(),
+                        json!(fmt_choices[target].0),
+                    );
                     cx.notify();
-                })),
-            );
+                },
+                cx,
+            ));
         }
         let mut row = div()
             .w_full()
             .flex()
+            .flex_wrap()
             .items_center()
             .gap(px(crate::theme::SPACE_2))
             .child(format_track);
-        let mut scale_track = crate::ui::segmented_track(cx);
-        for factor in [1u8, 2, 3] {
-            let selected = scale == factor;
-            scale_track = scale_track.child(
-                crate::ui::segmented_button(
+        if format != "svg" || raster_svg {
+            let scale_choices = [1u8, 2, 3];
+            let active_scale = scale_choices.iter().position(|&f| scale == f).unwrap_or(1);
+            let (scale_handles, scale_disabled) = self.roving_handles(
+                "export-selection-scale",
+                &["1x", "2x", "3x"],
+                active_scale,
+                &[false, false, false],
+                cx,
+            );
+            let mut scale_track = crate::ui::segmented_track(cx);
+            for (idx, factor) in scale_choices.into_iter().enumerate() {
+                let selected = scale == factor;
+                let btn = crate::ui::segmented_button(
                     format!("export-selection-scale-{factor}x"),
                     format!("{factor}×"),
                     selected,
@@ -349,10 +380,24 @@ impl AppView {
                     s.cache
                         .insert("export-selection-scale".into(), json!(factor));
                     cx.notify();
-                })),
-            );
+                }));
+                scale_track = scale_track.child(Self::attach_roving_keys(
+                    btn,
+                    idx,
+                    scale_handles.clone(),
+                    scale_disabled.clone(),
+                    move |s, target, _, cx| {
+                        s.cache.insert(
+                            "export-selection-scale".into(),
+                            json!(scale_choices[target]),
+                        );
+                        cx.notify();
+                    },
+                    cx,
+                ));
+            }
+            row = row.child(scale_track);
         }
-        row = row.child(scale_track);
         let format_for_export = format.clone();
         row = row.child(
             crate::ui::primary_small("export-selection-run", "Export", cx).on_click(cx.listener(

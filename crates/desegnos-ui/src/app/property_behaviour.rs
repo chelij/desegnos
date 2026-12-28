@@ -380,32 +380,6 @@ impl AppView {
         let Some(first) = hits.first() else {
             return body;
         };
-        let page_id = first.page;
-        let size_id = first.size;
-        let targets: Vec<Uuid> = hits.iter().map(|hit| hit.element.id).collect();
-        let current_css = self
-            .session
-            .project()
-            .page(page_id)
-            .ok()
-            .and_then(|page| page.size(size_id))
-            .and_then(|size| size.code())
-            .map(|code| code.css.as_str())
-            .unwrap_or("");
-        let decls = desegnos_core::read_managed_css(
-            current_css,
-            &first.element.id.to_string(),
-            None,
-        );
-        let mode = match decls
-            .get("position")
-            .map(|v| v.trim().to_ascii_lowercase())
-            .as_deref()
-        {
-            Some("sticky") => "sticky",
-            Some("fixed") => "fixed",
-            _ => "auto",
-        };
         let parse_px = |raw: Option<&String>| -> Option<f64> {
             let s = raw?.trim();
             s.strip_suffix("px")
@@ -415,32 +389,63 @@ impl AppView {
                 .ok()
                 .filter(|v| v.is_finite())
         };
-        let top_px = parse_px(decls.get("top"));
-        let bottom_px = parse_px(decls.get("bottom"));
-        let z_index = decls
-            .get("z-index")
-            .and_then(|v| v.trim().parse::<f64>().ok())
-            .filter(|v| v.is_finite());
+        let mode_for = |hit: &Hit| -> &'static str {
+            let decls = self.read_hit_managed_css(hit);
+            match decls
+                .get("position")
+                .map(|v| v.trim().to_ascii_lowercase())
+                .as_deref()
+            {
+                Some("sticky") => "sticky",
+                Some("fixed") => "fixed",
+                _ => "auto",
+            }
+        };
+        let top_for = |hit: &Hit| parse_px(self.read_hit_managed_css(hit).get("top"));
+        let bottom_for = |hit: &Hit| parse_px(self.read_hit_managed_css(hit).get("bottom"));
+        let z_for = |hit: &Hit| {
+            self.read_hit_managed_css(hit)
+                .get("z-index")
+                .and_then(|v| v.trim().parse::<f64>().ok())
+                .filter(|v| v.is_finite())
+        };
+        let first_mode = mode_for(first);
+        let shared_mode = hits.iter().all(|h| mode_for(h) == first_mode).then_some(first_mode);
+        let all_auto = shared_mode == Some("auto") || hits.iter().all(|h| mode_for(h) == "auto");
+        let first_top = top_for(first);
+        let same_top = hits.iter().all(|h| top_for(h) == first_top);
+        let top_px = same_top.then_some(first_top).flatten();
+        let top_placeholder = if same_top { "Auto" } else { "Mixed" };
+        let first_bottom = bottom_for(first);
+        let same_bottom = hits.iter().all(|h| bottom_for(h) == first_bottom);
+        let bottom_px = same_bottom.then_some(first_bottom).flatten();
+        let bottom_placeholder = if same_bottom { "Auto" } else { "Mixed" };
+        let first_z = z_for(first);
+        let same_z = hits.iter().all(|h| z_for(h) == first_z);
+        let z_index = same_z.then_some(first_z).flatten();
+        let z_placeholder = if same_z { "Auto" } else { "Mixed" };
+        let targets = hits.to_vec();
 
         let position_select = self.field_select(
             property_fields::LabeledText {
                 key: "property-layout-position",
                 label: "Position",
-                value: Some(mode),
-                placeholder: "Auto",
+                value: shared_mode,
+                placeholder: if shared_mode.is_none() { "Mixed" } else { "Auto" },
             },
             &[("auto", "Auto"), ("sticky", "Sticky"), ("fixed", "Fixed")],
             {
                 let targets = targets.clone();
-                let has_vertical_offset = top_px.is_some() || bottom_px.is_some();
                 move |s, value, cx| {
-                    let mut code = s.code_for_layout(page_id, size_id);
-                    for id in &targets {
+                    let val = value.to_owned();
+                    s.patch_managed_css_per_target(&targets, cx, move |_, _, decls| {
+                        let has_offset = parse_px(decls.get("top")).is_some()
+                            || parse_px(decls.get("bottom")).is_some();
                         let mut patch = BTreeMap::new();
-                        match value {
+                        match val.as_str() {
                             "sticky" | "fixed" => {
-                                patch.insert("position".into(), Some(value.to_owned()));
-                                if value == "sticky" && !has_vertical_offset {
+                                patch.insert("position".into(), Some(val.clone()));
+                                if val == "sticky" && !has_offset {
                                     patch.insert("top".into(), Some("0px".into()));
                                 }
                             }
@@ -451,14 +456,8 @@ impl AppView {
                                 patch.insert("z-index".into(), None);
                             }
                         }
-                        code.css = desegnos_core::patch_managed_css(
-                            &code.css,
-                            &id.to_string(),
-                            None,
-                            &patch,
-                        );
-                    }
-                    s.execute(Command::SetLayoutCode { page_id, size_id, code }, cx);
+                        patch
+                    });
                 }
             },
             window,
@@ -466,7 +465,7 @@ impl AppView {
         );
         body = body.child(position_select);
 
-        if mode == "auto" {
+        if all_auto {
             return body;
         }
 
@@ -475,7 +474,7 @@ impl AppView {
             property_fields::NumberFieldPrefix::Label("Top", None),
             Some("px"),
             top_px,
-            "Auto",
+            top_placeholder,
             {
                 let targets = targets.clone();
                 move |s, text, cx| {
@@ -489,18 +488,11 @@ impl AppView {
                     } else {
                         return;
                     };
-                    let mut code = s.code_for_layout(page_id, size_id);
-                    for id in &targets {
+                    s.patch_managed_css_per_target(&targets, cx, move |_, _, _| {
                         let mut patch = BTreeMap::new();
                         patch.insert("top".into(), next.clone());
-                        code.css = desegnos_core::patch_managed_css(
-                            &code.css,
-                            &id.to_string(),
-                            None,
-                            &patch,
-                        );
-                    }
-                    s.execute(Command::SetLayoutCode { page_id, size_id, code }, cx);
+                        patch
+                    });
                 }
             },
             property_fields::FieldRule::number(Some(-9999.), Some(9999.)),
@@ -513,7 +505,7 @@ impl AppView {
             property_fields::NumberFieldPrefix::Label("Bottom", None),
             Some("px"),
             bottom_px,
-            "Auto",
+            bottom_placeholder,
             {
                 let targets = targets.clone();
                 move |s, text, cx| {
@@ -527,18 +519,11 @@ impl AppView {
                     } else {
                         return;
                     };
-                    let mut code = s.code_for_layout(page_id, size_id);
-                    for id in &targets {
+                    s.patch_managed_css_per_target(&targets, cx, move |_, _, _| {
                         let mut patch = BTreeMap::new();
                         patch.insert("bottom".into(), next.clone());
-                        code.css = desegnos_core::patch_managed_css(
-                            &code.css,
-                            &id.to_string(),
-                            None,
-                            &patch,
-                        );
-                    }
-                    s.execute(Command::SetLayoutCode { page_id, size_id, code }, cx);
+                        patch
+                    });
                 }
             },
             property_fields::FieldRule::number(Some(-9999.), Some(9999.)),
@@ -551,7 +536,7 @@ impl AppView {
             property_fields::NumberFieldPrefix::Label("Z-index", None),
             None,
             z_index,
-            "Auto",
+            z_placeholder,
             {
                 let targets = targets.clone();
                 move |s, text, cx| {
@@ -565,18 +550,11 @@ impl AppView {
                     } else {
                         return;
                     };
-                    let mut code = s.code_for_layout(page_id, size_id);
-                    for id in &targets {
+                    s.patch_managed_css_per_target(&targets, cx, move |_, _, _| {
                         let mut patch = BTreeMap::new();
                         patch.insert("z-index".into(), next.clone());
-                        code.css = desegnos_core::patch_managed_css(
-                            &code.css,
-                            &id.to_string(),
-                            None,
-                            &patch,
-                        );
-                    }
-                    s.execute(Command::SetLayoutCode { page_id, size_id, code }, cx);
+                        patch
+                    });
                 }
             },
             property_fields::FieldRule::number(Some(-9999.), Some(9999.)),
@@ -890,8 +868,8 @@ impl AppView{
             .ok()
             .filter(|p| p.output == desegnos_core::OutputType::Webpage)
             .and_then(|p| p.size(*size))
-            .and_then(|l| Some((f64::from(l.width), l.document_source()?)))
-            .is_some_and(|(width, code)| {
+            .and_then(|l| l.document_source())
+            .is_some_and(|code| {
                 code.layer_index()
                     .ok()
                     .is_some_and(|idx| !idx.locked_by_ancestry(*source))
@@ -1227,7 +1205,7 @@ fn parse_slide_transition_duration(raw: &str) -> Option<f64> {
 
 fn format_slide_transition_summary(t: SlideTransition) -> String {
     let dur = (t.duration * 100.0).round() / 100.0;
-    format!("{} · {dur}s", t.kind.label())
+    format!("{} ({dur}s)", t.kind.label())
 }
 
 impl AppView {
@@ -1602,7 +1580,9 @@ impl AppView {
                     property_fields::FieldRule::new(
                         |raw| parse_slide_transition_duration(raw).is_some(),
                         "Enter a duration from 0.1 to 3.",
-                    ),
+                    )
+                    .range(Some(0.1), Some(3.0))
+                    .step(0.05),
                     window,
                     cx,
                 );

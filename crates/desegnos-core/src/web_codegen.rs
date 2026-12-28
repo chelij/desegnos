@@ -5933,7 +5933,7 @@ mod tests {
     use crate::export::*;
     use crate::{
         element_edit::empty_element, elements::ElementStroke,
-        elements::InputType, model::Appearance, model::BoundaryKind, model::PageSize,
+        elements::InputType, model::Appearance, model::BoundaryKind,
         model::PointerKind, model::Rect, model::Viewport,
     };
     use crate::{model::ExportRecord, model::Pointer, model::PointerSource, model::PointerTarget};

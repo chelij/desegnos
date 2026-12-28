@@ -564,6 +564,10 @@ pub struct AppView {
     layers_scroll: ScrollHandle,
     properties_scroll: ScrollHandle,
     asset_scroll: ScrollHandle,
+    font_picker_scroll: ScrollHandle,
+    project_tabs_scroll: ScrollHandle,
+    last_scrolled_project_tab: std::cell::RefCell<Option<(String, usize, i32, i32)>>,
+    narrow_dock_expanded: bool,
     layer_search: layers::LayerSearch,
     layers_reveal: Option<LayerReveal>,
     layers_reveal_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -687,6 +691,8 @@ pub struct AppView {
     inline_text: Option<(Uuid, Uuid, Uuid)>,
     inline_rich_expected: Option<String>,
     inline_deferred_native: Option<(String,Value,Uuid)>,
+    inline_deferred_mode: Option<(&'static str, Uuid)>,
+    deferred_mode_after_edit: Option<(&'static str, Uuid)>,
     inline_format: Option<inline_text::InlineFormat>,
     inline_format_panel: Option<inline_text::InlineFormatPanel>,
     text_draft: Option<TextDraft>,
@@ -755,6 +761,10 @@ impl AppView {
             layers_scroll: ScrollHandle::default(),
             properties_scroll: ScrollHandle::default(),
             asset_scroll: ScrollHandle::default(),
+            font_picker_scroll: ScrollHandle::default(),
+            project_tabs_scroll: ScrollHandle::default(),
+            last_scrolled_project_tab: std::cell::RefCell::new(None),
+            narrow_dock_expanded: false,
             layer_search: layers::LayerSearch::default(),
             layers_reveal: None,
             layers_reveal_bounds: Rc::default(),
@@ -876,6 +886,8 @@ impl AppView {
             inline_text: None,
             inline_rich_expected: None,
             inline_deferred_native: None,
+            inline_deferred_mode: None,
+            deferred_mode_after_edit: None,
             inline_format: None,
             inline_format_panel: None,
             text_draft: None,
@@ -1060,7 +1072,7 @@ impl AppView {
                 }
                 browser_backlog = crate::platform::pump_browser();
                 if entity
-                    .update_in(cx, |app, _window, cx| {
+                    .update_in(cx, |app, window, cx| {
                         let rows = app.messages.borrow_mut().drain(..).collect::<Vec<_>>();
                         for row in rows {
                             app.browser_message(row, cx);
@@ -1074,6 +1086,7 @@ impl AppView {
                         }
                         app.cef_canvas.sync_reduced_motion(reduced);
                         app.poll(cx);
+                        app.flush_deferred_mode_after_edit(window, cx);
                     })
                     .is_err()
                 {
@@ -1135,10 +1148,23 @@ impl AppView {
         );
     }
     fn preview(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        self.flush_properties(cx);
         if self.preview_open() {
             self.dismiss_preview(cx);
             return;
+        }
+        if self.cef_inline_editing() {
+            self.inline_deferred_mode = Some(("preview", self.session.project().id));
+            self.commit_inline_text(cx);
+            return;
+        }
+        self.flush_properties(cx);
+        if self.has_pending_edit_project() {
+            self.deferred_mode_after_edit = Some(("preview", self.session.project().id));
+            return;
+        }
+        self.prepare_mode_or_tool_transition(cx);
+        if self.project_find_open() {
+            self.cache.insert("project-find-open".into(), json!(false));
         }
         self.preview_epoch += 1;
         self.preview_failed = false;
@@ -1326,6 +1352,10 @@ impl AppView {
     fn show_preview(&mut self, preview: Project, page: Option<Uuid>) {
         if self.home {
             return;
+        }
+        if self.display_project.is_none() && self.width_preview.is_none() && self.play.is_none() {
+            let project = self.session.project();
+            self.cef_canvas.capture_property_preview_inspection(project.id, project.revision);
         }
         self.refresh_canvas(&preview);
         self.drag_preview_page = page;
@@ -1633,6 +1663,9 @@ impl AppView {
             .bg(if active { t.selected } else { rgba(0x00000000) })
             .text_color(t.text)
             .cursor_pointer()
+            .focusable()
+            .tab_stop(true)
+            .focus(move |s| s.border_color(t.accent))
             .hover(move |d| d.bg(if active { t.selected } else { t.surface_muted }))
             .active(move |d| d.bg(t.surface_sunken))
             .child(icon(icon_name, 16., t.text))
@@ -1640,39 +1673,48 @@ impl AppView {
 
     fn strip_flyout(&self, id: &'static str, icon_name: &str, cx: &Context<Self>) -> Stateful<Div> {
         let t = crate::theme::tokens(cx);
+        let group = SharedString::from(format!("flyout-{id}"));
         div()
             .id(id)
+            .group(group.clone())
+            .occlude()
             .absolute()
-            .right(px(-3.))
-            .bottom(px(-3.))
-            .w(px(17.))
-            .h(px(17.))
+            .right(px(0.))
+            .bottom(px(0.))
+            .w(px(14.))
+            .h(px(14.))
             .flex()
             .items_center()
             .justify_center()
-            .rounded(px(4.))
+            .rounded(px(3.))
             .border_1()
             .border_color(t.border_soft)
             .bg(t.surface_raised)
             .text_color(t.muted)
             .cursor_pointer()
+            .focusable()
+            .tab_stop(true)
+            .focus(move |s| s.border_color(t.accent))
             .hover(move |d| d.bg(t.surface_muted).text_color(t.text))
-            .child(icon(icon_name, 12., t.muted))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(icon(icon_name, 10., t.muted).group_hover(group, move |d| d.text_color(t.text)))
     }
 
     pub(super) fn render_tool_strip(&self, window: &Window, cx: &Context<Self>) -> Stateful<Div> {
         let t = crate::theme::tokens(cx);
         let shape = self.active_shape();
+        let inset = tool_strip_inset(self.show_rulers);
         let max_height = f64::from(window.viewport_size().height)
             - TOP
-            - 20.
+            - f64::from(inset - crate::theme::SPACE_4)
             - crate::theme::STATUS_BAR_HEIGHT as f64
             - 16.;
         let mut card = div()
             .id("tool-strip")
             .absolute()
-            .left(px(20. + crate::theme::SPACE_4))
-            .top(px(TOP as f32 + 20. + crate::theme::SPACE_4))
+            .left(px(inset))
+            .top(px(TOP as f32 + inset))
             .w(px(44.))
             .max_h(px(max_height as f32))
             .flex()
@@ -1696,14 +1738,17 @@ impl AppView {
             self.strip_button("tool-select", "tool-select", self.tool == "select", cx)
                 .tooltip(crate::ui::tip(actions::action_tooltip("selectTool","Select")))
                 .on_click(cx.listener(|s, _, _, cx| {
+                    s.prepare_mode_or_tool_transition(cx);
                     s.set_tool("select");
                     cx.notify();
                 })),
         );
-        let boundary_top = TOP as f32 + 20. + crate::theme::SPACE_4 + crate::theme::SPACE_2 + 34.;
+        let boundary_top = crate::theme::SPACE_2 + 34.;
         card = card.child(
             div()
                 .relative()
+                .w(px(32.))
+                .h(px(32.))
                 .child(
                     self.strip_button(
                         "tool-boundary",
@@ -1721,6 +1766,7 @@ impl AppView {
                         }
                     )))
                     .on_click(cx.listener(|s, _, _, cx| {
+                        s.prepare_mode_or_tool_transition(cx);
                         s.set_tool("boundary");
                         cx.notify();
                     })),
@@ -1742,6 +1788,7 @@ impl AppView {
                                     top: boundary_top,
                                 },
                             );
+                            cx.stop_propagation();
                             cx.notify();
                         })),
                 ),
@@ -1750,10 +1797,13 @@ impl AppView {
         card = card.child(
             div()
                 .relative()
+                .w(px(32.))
+                .h(px(32.))
                 .child(
                     self.strip_button("tool-request", "tool-request", self.tool == "request", cx)
                         .tooltip(crate::ui::tip(actions::action_tooltip("requestTool","Request")))
                         .on_click(cx.listener(|s, _, _, cx| {
+                            s.prepare_mode_or_tool_transition(cx);
                             s.set_tool("request");
                             cx.notify();
                         })),
@@ -1777,6 +1827,7 @@ impl AppView {
                                     top: request_top,
                                 },
                             );
+                            cx.stop_propagation();
                             cx.notify();
                         })),
                 ),
@@ -1785,6 +1836,7 @@ impl AppView {
             self.strip_button("tool-text", "tool-text", self.tool == "text", cx)
                 .tooltip(crate::ui::tip(actions::action_tooltip("textTool","Text")))
                 .on_click(cx.listener(|s, _, _, cx| {
+                    s.prepare_mode_or_tool_transition(cx);
                     s.set_tool("text");
                     cx.notify();
                 })),
@@ -1793,6 +1845,8 @@ impl AppView {
         card = card.child(
             div()
                 .relative()
+                .w(px(32.))
+                .h(px(32.))
                 .child(
                     self.strip_button(
                         "tool-shape",
@@ -1812,6 +1866,7 @@ impl AppView {
                         })
                     )))
                     .on_click(cx.listener(move |s, _, _, cx| {
+                        s.prepare_mode_or_tool_transition(cx);
                         s.set_tool(shape);
                         s.cache
                             .insert("remembered-shape".into(), json!(shape));
@@ -1835,6 +1890,7 @@ impl AppView {
                                     top: shape_top,
                                 },
                             );
+                            cx.stop_propagation();
                             cx.notify();
                         })),
                 ),
@@ -1884,6 +1940,7 @@ impl AppView {
                 self.strip_button(id, name, self.tool == tool, cx)
                     .tooltip(crate::ui::tip(actions::action_tooltip(action,title)))
                     .on_click(cx.listener(move |s, _, _, cx| {
+                        s.prepare_mode_or_tool_transition(cx);
                         s.set_tool(tool);
                         cx.notify();
                     })),
@@ -1927,7 +1984,7 @@ impl AppView {
             + crate::theme::SPACE_2 * 2.
             + 2.;
         let top = tool_flyout_top(
-            base_top,
+            TOP as f32 + tool_strip_inset(self.show_rulers) + base_top,
             f32::from(self.tool_strip_scroll.offset().y),
             menu_height,
             f32::from(window.viewport_size().height),
@@ -1935,7 +1992,7 @@ impl AppView {
         let mut popup = div()
             .id("tool-menu")
             .absolute()
-            .left(px(78.))
+            .left(px(tool_flyout_left(self.show_rulers)))
             .top(px(top))
             .w(px(190.))
             .flex()
@@ -1973,9 +2030,14 @@ impl AppView {
                 .gap(px(crate::theme::SPACE_3))
                 .px(px(crate::theme::SPACE_2))
                 .rounded(px(crate::theme::RADIUS_SM))
+                .border_1()
+                .border_color(rgba(0x00000000))
                 .text_size(px(crate::theme::TEXT_SM))
                 .text_color(t.text)
                 .cursor_pointer()
+                .focusable()
+                .tab_stop(true)
+                .focus(move |s| s.border_color(t.accent))
                 .hover(move |d| d.bg(t.surface_muted))
                 .child(
                     div()
@@ -1992,6 +2054,7 @@ impl AppView {
                 .child(icon(icon_name, 14., t.text))
                 .child(div().flex_1().min_w(px(0.)).truncate().child(label))
                 .on_click(cx.listener(move |s, _, _, cx| {
+                    s.prepare_mode_or_tool_transition(cx);
                     match kind {
                         "boundary" => {
                             s.boundary_kind = match value {
@@ -2112,6 +2175,7 @@ impl AppView {
 
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.flush_deferred_mode_after_edit(window, cx);
         self.fields.composer_rings.clear();
         if let Some(bounds) = self.history_reveal.take() {
             let (left, top, width, height) = self.surface_box(window);
@@ -2553,7 +2617,7 @@ impl Render for AppView {
             && !outlines.iter().any(|selection| selection.element.id == h.element.id)
         {
             let quad = self.scene_quad_for(h);
-            let [tl, tr, br, bl] = quad.corners;
+            let [tl, tr, _br, bl] = quad.corners;
             let axis_aligned = (tr.1 - tl.1).abs() < 1e-3 && (bl.0 - tl.0).abs() < 1e-3;
             if axis_aligned {
                 canvas = canvas.child(layer_outline(quad.aabb()).border_color(t.canvas_hover));
@@ -2986,7 +3050,7 @@ impl Render for AppView {
                 .flex_1().min_w(px(0.)).truncate()
                 .text_size(px(crate::theme::TEXT_XS))
                 .font_weight(crate::theme::WEIGHT_MEDIUM)
-                .child(if self.preview_stale() { "Preview · Out of date" } else { "Preview" });
+                .child(if self.preview_stale() { "Preview (out of date)" } else { "Preview" });
             let mut bar = div()
                 .h(px(36.)).flex_none()
                 .flex().items_center().gap(px(crate::theme::SPACE_2))
@@ -3001,8 +3065,7 @@ impl Render for AppView {
                     cx,
                 ).on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()));
             }
-            bar = bar.child(crate::ui::close_button("close-preview", cx)
-                .tooltip(crate::ui::tip("Close preview (Esc)"))
+            bar = bar.child(crate::ui::close_button_with_tip("close-preview", "Close preview (Esc)", cx)
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|s, _, _, cx| s.dismiss_preview(cx))));
             let controls = detached && !loading && !failed;
@@ -3033,15 +3096,30 @@ impl Render for AppView {
         if !self.panels_hidden {
             root = root.child(self.render_dock(window, cx));
         } else {
+            let inset = tool_strip_inset(self.show_rulers);
             root = root.child(
                 div()
+                    .id("restore-panels-float")
                     .absolute()
-                    .left(px(10.))
-                    .top(px((TOP + 10.) as f32))
+                    .left(px(inset))
+                    .top(px(TOP as f32 + inset))
+                    .occlude()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
                         crate::ui::button("restore-panels", "Show panels", cx)
                             .shadow(crate::theme::tokens(cx).shadow_2())
-                            .tooltip(crate::ui::tip("Show panels")),
+                            .tooltip(crate::ui::tip(actions::action_tooltip(
+                                "hidePanels",
+                                "Show panels",
+                            )))
+                            .on_click(cx.listener(|s, _, window, cx| {
+                                s.panels_hidden = false;
+                                window.focus(&s.focus);
+                                cx.notify();
+                            })),
                     ),
             );
         }
@@ -3163,6 +3241,8 @@ mod property_pivot;
 mod property_photo;
 mod property_fill_overlay;
 mod property_mask;
+#[cfg(test)]
+mod headless_harness;
 mod property_stroke;
 mod request_geometry;
 mod request_markers;
@@ -3179,6 +3259,14 @@ mod transform;
 mod artwork_transform;
 mod usage;
 mod view;
+
+fn tool_strip_inset(show_rulers: bool) -> f32 {
+    crate::theme::SPACE_4 + if show_rulers { 20. } else { 0. }
+}
+
+fn tool_flyout_left(show_rulers: bool) -> f32 {
+    tool_strip_inset(show_rulers) + 44. + crate::theme::SPACE_3
+}
 
 fn tool_flyout_top(
     base_top: f32,

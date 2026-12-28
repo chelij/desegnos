@@ -1029,6 +1029,7 @@ impl AppView {
     }
 
     pub(super) fn begin_point_editor_tool(&mut self, cx: &mut Context<Self>) {
+        self.prepare_mode_or_tool_transition(cx);
         self.panel = None;
         self.cache.remove("insert-kind");
         self.cache.remove("insert-sub");
@@ -1150,6 +1151,7 @@ impl AppView {
     }
 
     pub(super) fn begin_pen_tool(&mut self, cx: &mut Context<Self>) {
+        self.prepare_mode_or_tool_transition(cx);
         self.panel = None;
         self.cache.remove("insert-kind");
         self.cache.remove("insert-sub");
@@ -1169,6 +1171,7 @@ impl AppView {
     }
 
     pub(super) fn begin_clip_shape_tool(&mut self, cx: &mut Context<Self>) {
+        self.prepare_mode_or_tool_transition(cx);
         self.panel = None;
         self.cache.remove("insert-kind");
         self.cache.remove("insert-sub");

@@ -80,7 +80,7 @@ impl AppView {
         let footer=(entries.len()>UI_ICON_PAGE).then(||navigation.into_any_element());
         if footer.is_none(){content=content.child(div().id("lucide-license").text_size(px(crate::theme::TEXT_XS)).text_color(t.muted)
             .tooltip(crate::ui::tip("Lucide 1.8.0: ISC license; Feather-derived icons MIT. Notices included with exported SVG."))
-            .child(format!("{}–{} of {} · Lucide icons",first+1,last,entries.len())));}
+            .child(format!("{}–{} of {}",first+1,last,entries.len())));}
         (content,footer)
     }
 
@@ -90,12 +90,21 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> (Stateful<Div>,Option<AnyElement>) {
-        content = content.child(self.button(
-            "add-picture-file",
-            "Choose file…",
-            |s, _, cx| s.pick_image(cx),
-            cx,
-        ));
+        let category = self
+            .cache
+            .get("asset-category")
+            .and_then(Value::as_str)
+            .unwrap_or("pictures")
+            .to_owned();
+        let category=if category=="logos"{"icons".to_owned()}else{category};
+        if category == "pictures" {
+            content = content.child(self.button(
+                "add-picture-file",
+                "Add picture…",
+                |s, _, cx| s.pick_image(cx),
+                cx,
+            ));
+        }
         if !self.fields.contains("asset-search") {
             let input = self
                 .fields
@@ -117,13 +126,6 @@ impl AppView {
             })
             .detach();
         }
-        let category = self
-            .cache
-            .get("asset-category")
-            .and_then(Value::as_str)
-            .unwrap_or("pictures")
-            .to_owned();
-        let category=if category=="logos"{"icons".to_owned()}else{category};
         let mut tabs = div().flex().flex_wrap().gap_2();
         for (key, label) in [
             ("pictures", "Pictures"),
@@ -131,9 +133,9 @@ impl AppView {
             ("icons", "Icons & Logos"),
             ("photos", "Photos"),
         ] {
-            tabs = tabs.child(self.button(
+            let btn = self.button(
                 &format!("assets-{key}"),
-                &format!("{}{}", if category == key { "✓ " } else { "" }, label),
+                label,
                 move |s, _, cx| {
                     if key=="icons"&&s.cache.get("asset-category").and_then(Value::as_str)!=Some("icons"){
                         s.cache.insert("asset-icon-kind".into(),json!("ui"));
@@ -146,26 +148,85 @@ impl AppView {
                     cx.notify();
                 },
                 cx,
-            ));
+            );
+            tabs = tabs.child(if category == key {
+                crate::ui::active(btn, cx)
+            } else {
+                btn
+            });
         }
         content=content.child(tabs);
         let icon_tab=self.cache.get("asset-icon-kind").and_then(Value::as_str).unwrap_or("ui").to_owned();
         if category=="icons"{
+            let icon_tabs = [("ui", "UI Icons"), ("brand", "Brand Logos")];
+            let active_icon_idx = icon_tabs.iter().position(|(k, _)| icon_tab == *k).unwrap_or(0);
+            let (icon_handles, icon_disabled) = self.roving_handles(
+                "asset-icon-tabs",
+                &["ui", "brand"],
+                active_icon_idx,
+                &[false, false],
+                cx,
+            );
             let mut choices=crate::ui::segmented_track(cx).w_full();
-            for (key,label) in [("ui","UI Icons"),("brand","Brand Logos")]{
-                choices=choices.child(crate::ui::segmented_button(format!("asset-icon-tab-{key}"),label,icon_tab==key,crate::theme::CONTROL_SM,cx)
-                    .tab_stop(true).on_click(cx.listener(move|s,_,_,cx|{
+            for (idx, (key,label)) in icon_tabs.into_iter().enumerate() {
+                let btn = crate::ui::segmented_button(format!("asset-icon-tab-{key}"),label,icon_tab==key,crate::theme::CONTROL_SM,cx)
+                    .on_click(cx.listener(move|s,_,_,cx|{
                         s.cache.insert("asset-icon-kind".into(),json!(key));
                         s.cache.remove("asset-page");s.reset_asset_scroll();cx.notify();
-                    })));
+                    }));
+                choices = choices.child(Self::attach_roving_keys(
+                    btn,
+                    idx,
+                    icon_handles.clone(),
+                    icon_disabled.clone(),
+                    move |s, target, _, cx| {
+                        let next_key = icon_tabs[target].0;
+                        s.cache.insert("asset-icon-kind".into(), json!(next_key));
+                        s.cache.remove("asset-page");
+                        s.reset_asset_scroll();
+                        cx.notify();
+                    },
+                    cx,
+                ));
             }
             content=content.child(choices);
         }
+        let has_query = !self.fields.value("asset-search", cx).is_empty();
         if let Some(state)=self.fields.existing_state("asset-search"){
             let t=crate::theme::tokens(cx);
-            content=content.child(div().w_full().min_w(px(0.)).flex().flex_col().gap_1()
-                .child(div().text_size(px(crate::theme::TEXT_SM)).text_color(t.muted).child("Search"))
-                .child(crate::ui::field_input(&state,cx).min_w(px(160.))));
+            let mut header_row = div().w_full().flex().items_center().justify_between();
+            header_row = header_row.child(
+                div()
+                    .text_size(px(crate::theme::TEXT_SM))
+                    .text_color(t.muted)
+                    .child("Search"),
+            );
+            if has_query {
+                header_row = header_row.child(
+                    crate::ui::dock_link_action("asset-search-clear", "Clear", cx).on_click(
+                        cx.listener(|s, _, window, cx| {
+                            if let Some(st) = s.fields.existing_state("asset-search") {
+                                st.update(cx, |input, cx| {
+                                    input.set_value(String::new(), window, cx);
+                                });
+                            }
+                            s.cache.remove("asset-page");
+                            s.reset_asset_scroll();
+                            cx.notify();
+                        }),
+                    ),
+                );
+            }
+            content = content.child(
+                div()
+                    .w_full()
+                    .min_w(px(0.))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(header_row)
+                    .child(crate::ui::field_input(&state, cx).min_w(px(160.))),
+            );
         }
         if self.cache.remove("asset-focus-search").is_some()&&let Some(state)=self.fields.existing_state("asset-search"){
             let focus=state.read(cx).focus_handle(cx);
@@ -242,12 +303,21 @@ impl AppView {
             .and_then(Value::as_str)
             .unwrap_or("all")
             .to_owned();
+        let has_imported_logos = self
+            .session
+            .project()
+            .imported_identity
+            .as_ref()
+            .is_some_and(|id| !id.assets.is_empty());
         if category == "logos" {
             let mut cat_bar = div().flex().flex_wrap().gap_1();
             for &(key, label) in super::logo_library::LOGO_CATEGORIES {
-                cat_bar = cat_bar.child(self.button(
+                if key == "imported" && !has_imported_logos && logo_cat != "imported" {
+                    continue;
+                }
+                let btn = self.button(
                     &format!("logo-cat-{key}"),
-                    &format!("{}{}", if logo_cat == key { "✓ " } else { "" }, label),
+                    label,
                     move |s, _, cx| {
                         s.cache.insert("asset-logo-category".into(), json!(key));
                         s.cache.remove("asset-page");
@@ -255,40 +325,48 @@ impl AppView {
                         cx.notify();
                     },
                     cx,
-                ));
+                );
+                cat_bar = cat_bar.child(if logo_cat == key {
+                    crate::ui::active(btn, cx)
+                } else {
+                    btn
+                });
             }
             content = content.child(cat_bar);
         }
         let project = self.session.project();
         let assets: Vec<(Uuid, String, Arc<str>)> = match category.as_str() {
             "logos" => {
-                let mut list: Vec<(Uuid, String, Arc<str>)> = if logo_cat == "all" {
-                    project
-                        .imported_identity
-                        .as_ref()
-                        .map(|identity| {
-                            identity
-                                .assets
-                                .iter()
-                                .filter(|asset| asset.name.to_lowercase().contains(&query))
-                                .map(|asset| {
-                                    (
-                                        asset.id,
-                                        asset.name.clone(),
-                                        Arc::from(asset.data_uri.as_str()),
-                                    )
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default()
-                } else {
-                    Vec::new()
-                };
-                for entry in super::logo_library::LOGO_LIBRARY {
-                    if (logo_cat == "all" || entry.category == logo_cat)
-                        && entry.matches_query(&query)
-                    {
-                        list.push((entry.id(), entry.name.to_owned(), entry.data_uri()));
+                let mut list: Vec<(Uuid, String, Arc<str>)> =
+                    if logo_cat == "all" || logo_cat == "imported" {
+                        project
+                            .imported_identity
+                            .as_ref()
+                            .map(|identity| {
+                                identity
+                                    .assets
+                                    .iter()
+                                    .filter(|asset| asset.name.to_lowercase().contains(&query))
+                                    .map(|asset| {
+                                        (
+                                            asset.id,
+                                            asset.name.clone(),
+                                            Arc::from(asset.data_uri.as_str()),
+                                        )
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                if logo_cat != "imported" {
+                    for entry in super::logo_library::LOGO_LIBRARY {
+                        if (logo_cat == "all" || entry.category == logo_cat)
+                            && entry.matches_query(&query)
+                        {
+                            list.push((entry.id(), entry.name.to_owned(), entry.data_uri()));
+                        }
                     }
                 }
                 list
@@ -323,11 +401,12 @@ impl AppView {
             }
         };
         if assets.is_empty() {
-            return (content.child(if category == "logos" {
-                "No logos"
-            } else {
-                "No pictures"
-            }),None);
+            let empty_msg = match category.as_str() {
+                "logos" => "No logos",
+                "photos" => "No photos",
+                _ => "No pictures",
+            };
+            return (content.child(empty_msg), None);
         }
         let page = self
             .cache
@@ -398,25 +477,32 @@ impl AppView {
         }
         content = content.child(grid);
         let mut navigation = div().flex().gap_2();
-        if page > 0 {
-            navigation = navigation.child(self.button(
-                "assets-previous",
-                "Previous",
-                move |s, _, cx| {
-                    s.set_asset_page(page-1,cx);
-                },
-                cx,
-            ));
-        }
-        if (page + 1) * 40 < assets.len() {
-            navigation = navigation.child(self.button(
-                "assets-next",
-                "Next",
-                move |s, _, cx| {
-                    s.set_asset_page(page+1,cx);
-                },
-                cx,
-            ));
+        if assets.len() > 40 {
+            let prev = if page > 0 {
+                self.button(
+                    "assets-previous",
+                    "Previous",
+                    move |s, _, cx| {
+                        s.set_asset_page(page - 1, cx);
+                    },
+                    cx,
+                )
+            } else {
+                crate::ui::disabled(crate::ui::button("assets-previous", "Previous", cx))
+            };
+            let next = if (page + 1) * 40 < assets.len() {
+                self.button(
+                    "assets-next",
+                    "Next",
+                    move |s, _, cx| {
+                        s.set_asset_page(page + 1, cx);
+                    },
+                    cx,
+                )
+            } else {
+                crate::ui::disabled(crate::ui::button("assets-next", "Next", cx))
+            };
+            navigation = navigation.child(prev).child(next);
         }
         (content.child(navigation),None)
     }

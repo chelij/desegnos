@@ -12,7 +12,7 @@ pub(super) struct PivotControl {
 
 impl AppView {
     pub(super) fn pivot_control(&self, hit: &Hit) -> Option<PivotControl> {
-        if !self.is_document_hit(hit) || !hit.editable || self.is_auto_fit_group(hit)
+        if !self.is_document_hit(hit) || self.is_auto_fit_group(hit)
             || self.width_preview.is_some() || self.is_dormant_hit(hit)
             || self.request_locks_layer(hit.page,hit.size,hit.element.id) {
             return None;
@@ -26,7 +26,7 @@ impl AppView {
             return None;
         }
         let lens = CascadeLens::from_shared(source, f64::from(layout.width));
-        let geometry = self.cef_canvas.inspected_containers((hit.page, hit.size), hit.element.id, self.session.project().revision);
+        let geometry = self.inspector_containers((hit.page, hit.size), hit.element.id);
         let lens = if let Some(geometry) = geometry { lens.with_container_geometry(geometry) } else { lens };
         let authored = lens.get(hit.element.id,CascadeState::Default,"transform-origin")
             .and_then(|decl| DocumentPivot::parse(&decl.resolved_value));
@@ -40,14 +40,20 @@ impl AppView {
     }
 
     pub(super) fn can_add_transform_origin(&self, hit: &Hit) -> bool {
-        self.pivot_control(hit).is_some_and(|c| !c.active)
+        hit.editable && self.pivot_control(hit).is_some_and(|c| !c.active)
     }
     pub(super) fn add_transform_origin(&mut self, hit: &Hit, cx: &mut Context<Self>) {
+        if self.refuse_locked_hits(std::slice::from_ref(hit), cx) {
+            return;
+        }
         if let Some(control) = self.pivot_control(hit) {
             if !control.active { self.set_transform_origin(hit, Some(control.value), cx); }
         }
     }
     pub(super) fn set_transform_origin(&mut self, hit: &Hit, pivot: Option<DocumentPivot>, cx: &mut Context<Self>) {
+        if self.refuse_locked_hits(std::slice::from_ref(hit), cx) {
+            return;
+        }
         let Some(control) = self.pivot_control(hit) else {
             self.set_notice("This transform origin needs settled, planar artwork.",false,cx);
             return;

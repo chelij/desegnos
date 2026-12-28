@@ -503,13 +503,12 @@ pub(crate) fn join_project_with_schema(
             for size in &mut page.sizes {
                 if let Some(code) = take_code(size.id)? {
                     let code = desegnos_core::SharedPageCode::new(code);
-                    let code = match layout_labels.remove(&size.id) {
-                        Some(labels) => code.with_private_layer_metadata(labels)?,
-                        None => code,
-                    };
-                    let code = match layout_groups.remove(&size.id) {
-                        Some(groups) => code.with_logical_groups(groups)?,
-                        None => code,
+                    let labels = layout_labels.remove(&size.id).unwrap_or_default();
+                    let groups = layout_groups.remove(&size.id).unwrap_or_default();
+                    let code = if !labels.is_empty() || !groups.is_empty() {
+                        code.with_editor_metadata(groups, labels)?
+                    } else {
+                        code
                     };
                     size.try_replace_file_code(Some(match layout_dormant.remove(&size.id) {
                         Some(layers) => code.with_dormant_layers(layers)?,

@@ -588,6 +588,14 @@ impl AppView {
         )
         .size_full();
 
+        let is_transparent_page = self
+            .active_layout_in(self.canvas_project())
+            .is_some_and(|(p, _)| p.background.trim().eq_ignore_ascii_case("transparent"));
+        let frame_matte = if is_transparent_page {
+            t.surface_raised
+        } else {
+            gpui::rgb(0xffffff)
+        };
         let preview_focus = preview.focus.clone();
         let viewport_box = div()
             .id("cef-preview-frame")
@@ -597,7 +605,7 @@ impl AppView {
             .flex_none()
             .border_1()
             .border_color(t.border)
-            .bg(crate::theme::tokens(cx).surface_raised)
+            .bg(frame_matte)
             .overflow_hidden()
             .on_key_down(cx.listener(|s, e: &KeyDownEvent, window, cx| {
                 let mods = e.keystroke.modifiers;
@@ -723,7 +731,9 @@ impl AppView {
 
 #[cfg(test)]
 mod tests {
-    use super::{fit_preview_size, loopback_origin, preview_dpr, preview_viewport};
+    use super::{
+        fit_preview_size, loopback_origin, preview_dpr, preview_viewport,
+    };
 
     #[test]
     fn loopback_origin_accepts_only_local_http_ports() {

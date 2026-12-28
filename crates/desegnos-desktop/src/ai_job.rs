@@ -60,26 +60,10 @@ impl ActiveJobs {
         token
     }
 
-    pub fn is_registered(&self, job_id: Uuid, attempt: usize) -> bool {
-        self.jobs
-            .get(&job_id)
-            .is_some_and(|(live, _, _)| *live == attempt)
-    }
-
     pub fn is_current(&self, job_id: Uuid, attempt: usize) -> bool {
         self.jobs
             .get(&job_id)
             .is_some_and(|(live, token, _)| *live == attempt && !token.is_cancelled())
-    }
-
-    pub fn is_cancelled(&self, job_id: Uuid) -> bool {
-        self.jobs
-            .get(&job_id)
-            .is_some_and(|(_, token, _)| token.is_cancelled())
-    }
-
-    pub fn contains(&self, job_id: Uuid) -> bool {
-        self.jobs.contains_key(&job_id)
     }
 
     pub fn cancel(&self, job_id: Uuid) {
@@ -90,10 +74,6 @@ impl ActiveJobs {
 
     pub fn remove(&mut self, job_id: Uuid) {
         self.jobs.remove(&job_id);
-    }
-
-    pub fn len(&self) -> usize {
-        self.jobs.len()
     }
 
     pub fn is_empty(&self) -> bool {
