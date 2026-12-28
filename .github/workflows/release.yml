@@ -41,7 +41,7 @@ jobs:
           - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu }
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Linux build and packaging dependencies
         if: runner.os == 'Linux'
@@ -65,7 +65,7 @@ jobs:
             if ($dir -and (Test-Path $dir)) { Add-Content -Path $env:GITHUB_PATH -Value $dir }
           }
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: lts/*
 
@@ -112,7 +112,7 @@ jobs:
     needs: [draft, build]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # Fails unless every platform's signature is present, so a partial release never goes live.
       - env:
           GH_TOKEN: ${{ github.token }}
